@@ -44,6 +44,12 @@ const todayDate = () => new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
 }).format(new Date())
 const date = value => value?.slice(0, 10) ?? '—'
+// crypto.randomUUID 只在安全上下文（HTTPS 或 localhost）可用；内网 http 访问时退化为 getRandomValues。
+const newId = () => {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  return [...crypto.getRandomValues(new Uint8Array(16))]
+    .map(byte => byte.toString(16).padStart(2, '0')).join('')
+}
 const shortNumber = value => value.length > 25 ? value.slice(0, 12) + '…' + value.slice(-8) : value
 const moneyCents = value => {
   const match = /^(\d{1,9})(?:\.(\d{1,2}))?$/.exec(value.trim())
@@ -178,7 +184,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [customInvoiceType, setCustomInvoiceType] = useState(() =>
     !!priorHeader.invoice_type && !invoiceTypes.includes(priorHeader.invoice_type))
   const [orderNumber, setOrderNumber] = useState(() => draft?.order_number ?? returned?.order.number ??
-    'SO-' + todayDate().replaceAll('-', '') + '-' + crypto.randomUUID().replaceAll('-', '').slice(0, 8))
+    'SO-' + todayDate().replaceAll('-', '') + '-' + newId().replaceAll('-', '').slice(0, 8))
   const previousTerms = draft?.manual_terms ?? returned?.snapshot.manual_terms
   const [manual, setManual] = useState(() => editTerms(previousTerms))
   const [quote, setQuote] = useState(null)
@@ -186,9 +192,9 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [quoteStatus, setQuoteStatus] = useState('idle')
   const [draftRef, setDraftRef] = useState(() => draftEntry
     ? { id: draftEntry.id, revision: draftEntry.revision }
-    : { id: crypto.randomUUID(), revision: null })
+    : { id: newId(), revision: null })
   const [draftSaved, setDraftSaved] = useState('')
-  const [requestId, setRequestId] = useState(() => crypto.randomUUID())
+  const [requestId, setRequestId] = useState(() => newId())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const invoiceCatalog = useResource('/invoice-options')
@@ -276,7 +282,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     setQuoteResultKey('')
     setError('')
     setDraftSaved('')
-    setRequestId(crypto.randomUUID())
+    setRequestId(newId())
   }
   async function addProduct(choice) {
     if (!choice || !currentCustomer || items.some(item => String(item.product_id) === choice.id)) return
@@ -315,7 +321,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         } catch { /* The order was not durably created; keep the original error below. */ }
       }
       if (err.message.includes('已变化')) {
-        setRequestId(crypto.randomUUID())
+        setRequestId(newId())
         setError('订单资料已变化，正在自动更新价格与搭赠…')
         return
       }
