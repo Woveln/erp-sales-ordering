@@ -125,6 +125,10 @@ pub(super) struct Auth {
 }
 
 impl Auth {
+    pub(super) fn secure_cookies(&self) -> bool {
+        self.secure
+    }
+
     pub(super) async fn catalog_sessions(&self) -> HashSet<String> {
         let mut sessions = self.sessions.lock().await;
         sessions.retain(|_, (expires, _)| *expires > Instant::now());

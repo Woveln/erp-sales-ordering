@@ -31,7 +31,11 @@ use chrono::{FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{FromRow, SqliteConnection, SqlitePool, sqlite::SqliteConnectOptions};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    path::PathBuf,
+    time::Duration,
+};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
@@ -1838,6 +1842,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .transpose()?
             .unwrap_or(3000),
     };
+    let bind = match launch.bind {
+        Some(bind) => bind,
+        None => std::env::var("SALES_BIND")
+            .ok()
+            .map(|bind| bind.parse::<IpAddr>())
+            .transpose()?
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    };
     if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -1878,7 +1890,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .execute(&db)
             .await?;
     }
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    if !bind.is_loopback() && auth.secure_cookies() {
+        eprintln!(
+            "警告：已监听 {bind}，但会话 Cookie 仍要求 HTTPS；HTTP 登录将无法保持状态。请改用 HTTPS，或加 --insecure-http / 设置 SALES_COOKIE_SECURE=0。"
+        );
+    }
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     println!("Sales ordering: http://{}", listener.local_addr()?);
     let web = launch
         .web_dist

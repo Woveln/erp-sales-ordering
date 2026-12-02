@@ -2,6 +2,7 @@ use std::{
     env,
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Write},
+    net::IpAddr,
     path::PathBuf,
 };
 
@@ -13,13 +14,14 @@ const HELP: &str = "+原点销售开单
 
   --mode demo|zhibang          档案模式。Cargo 启动默认使用 demo
   --port 端口                  本机端口，默认 3000
+  --bind 地址                  监听地址，默认 127.0.0.1。内网 HTTP 直连可用 0.0.0.0
   --data-root 目录             应用数据目录，包含 data/sales.sqlite
   --db-path 路径               指定 SQLite 文件，与 --data-root 二选一
   --web-dist 目录              前端文件目录，默认 web/dist
   --catalog-fields 路径        智邦字段映射 JSON，默认使用包内的原点映射
   --zhibang-url 地址           智邦默认地址，管理员网页保存后优先使用网页设置
   --admin-password-file 路径   从文件首行读取管理员密码，- 表示标准输入
-  --insecure-http              本机 HTTP 试运行时允许 Cookie
+  --insecure-http              HTTP 访问时关闭 Cookie 的 Secure 要求
   -h, --help                   显示帮助
 
 智邦模式在交互终端隐藏输入管理员密码。无人值守可使用密码文件或既有的密码哈希配置。";
@@ -28,6 +30,7 @@ const HELP: &str = "+原点销售开单
 pub(super) struct Options {
     pub mode: Option<String>,
     pub port: Option<u16>,
+    pub bind: Option<IpAddr>,
     pub data_root: Option<PathBuf>,
     pub db_path: Option<PathBuf>,
     pub web_dist: Option<PathBuf>,
@@ -62,6 +65,15 @@ impl Options {
                 }
                 Some("--port") => {
                     options.port = Some(value()?.to_str().ok_or("端口格式无效")?.parse()?);
+                }
+                Some("--bind") => {
+                    let raw = value()?;
+                    options.bind = Some(
+                        raw.to_str()
+                            .ok_or("监听地址格式无效")?
+                            .parse()
+                            .map_err(|_| "监听地址须为 IP，例如 127.0.0.1 或 0.0.0.0")?,
+                    );
                 }
                 Some("--data-root") => options.data_root = Some(value()?.into()),
                 Some("--db-path") => options.db_path = Some(value()?.into()),

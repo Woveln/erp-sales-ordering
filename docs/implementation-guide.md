@@ -100,7 +100,8 @@ Stop-Process -Id $mockProcessId
 | --- | --- | --- |
 | `SALES_CATALOG` | 档案来源 | 生产设为 `zhibang`，演示环境使用 `demo` |
 | `SALES_DB_PATH` | SQLite 数据库文件位置 | 演示、模拟和生产必须分开保存，并纳入受控备份 |
-| `SALES_PORT` | 服务监听端口 | 服务仍只绑定本机回环地址，由 HTTPS 网关转发 |
+| `SALES_PORT` | 服务监听端口 | 默认绑定本机回环地址，由 HTTPS 网关转发 |
+| `SALES_BIND` | 服务监听地址 | 默认 `127.0.0.1`。直接对内网 HTTP 开放时可设 `0.0.0.0`，并同时将 `SALES_COOKIE_SECURE` 设为 `0` |
 | `SALES_WEB_DIST` | 前端构建文件目录 | 指向部署版本的 `web/dist` |
 | `ZHIBANG_URL` | 可选的智邦实例根地址 | 可在网页“系统设置 → 智邦连接”保存。只配置获准访问的实例地址 |
 | `SALES_ADMIN_PASSWORD_HASH` | 本地管理员密码哈希 | 生产必填。使用程序的密码哈希命令生成，不保存明文密码 |
