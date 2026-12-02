@@ -1,0 +1,9 @@
+/target/
+/data/
+/dist/
+/web/node_modules/
+/web/dist/
+.env
+.env.*
+!.env.example
+*.log

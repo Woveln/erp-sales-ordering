@@ -1,0 +1,16 @@
+{
+  "customer_id": "ord",
+  "customer_name": "name",
+  "customer_category": "sortname",
+  "customer_detail_address": "address",
+  "customer_detail_code": "khid",
+  "product_id": "ord",
+  "product_code": "cpbh",
+  "product_name": "cpname",
+  "product_model": "cpxh",
+  "unit": "unitname",
+  "unit_id": "unitjb",
+  "unit_names": "units",
+  "price": "price2jy",
+  "unit_prices": "unitPrices"
+}

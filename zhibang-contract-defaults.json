@@ -1,0 +1,126 @@
+{
+  "sort_name": "产品销售",
+  "status_name": "生效执行中",
+  "currency": "人民币",
+  "payment_status": 0,
+  "payback_mode": 1,
+  "invoice_status": 3,
+  "invoice_mode": 2,
+  "invoice_options": [
+    {
+      "name": "增值税专用发票（13%）",
+      "label": "增值税专用发票（13%） 13.00%",
+      "api_name": "增值税专用发票（13%）",
+      "rate": 13
+    },
+    {
+      "name": "增值税专用发票（9%）",
+      "label": "增值税专用发票（9%） 9.00%",
+      "api_name": "增值税专用发票（9%）",
+      "rate": 9
+    },
+    {
+      "name": "增值税专用发票（6%）",
+      "label": "增值税专用发票（6%） 6.00%",
+      "api_name": "增值税专用发票（6%）",
+      "rate": 6
+    },
+    {
+      "name": "增值税专用发票（3%）",
+      "label": "增值税专用发票（3%） 3.00%",
+      "api_name": "增值税专用发票（3%）",
+      "rate": 3
+    },
+    {
+      "name": "农产品发票（10%）",
+      "label": "农产品发票（10%） 10.00%",
+      "api_name": "农产品发票（10%）",
+      "rate": 10
+    },
+    {
+      "name": "增值税普通发票（6%）",
+      "label": "增值税普通发票（6%） 6.00%",
+      "api_name": "增值税普通发票（6%）",
+      "rate": 6
+    },
+    {
+      "name": "增值税普通发票（3%）",
+      "label": "增值税普通发票（3%） 3.00%",
+      "api_name": "增值税普通发票（3%）",
+      "rate": 3
+    },
+    {
+      "name": "收款收据",
+      "label": "收款收据 0.00%",
+      "api_name": "收款收据",
+      "rate": 0
+    },
+    {
+      "name": "出租车发票",
+      "label": "出租车发票 3.00%",
+      "api_name": "出租车发票",
+      "rate": 3
+    },
+    {
+      "name": "火车票",
+      "label": "火车票 9.00%",
+      "api_name": "火车票",
+      "rate": 9
+    },
+    {
+      "name": "航空行程单",
+      "label": "航空行程单 9.00%",
+      "api_name": "航空行程单",
+      "rate": 9
+    },
+    {
+      "name": "客运车票",
+      "label": "客运车票 3.00%",
+      "api_name": "客运车票",
+      "rate": 3
+    },
+    {
+      "name": "网约车行程单",
+      "label": "网约车行程单 0.00%",
+      "api_name": "网约车行程单",
+      "rate": 0
+    },
+    {
+      "name": "通行费发票",
+      "label": "通行费发票 3.00%",
+      "api_name": "通行费发票",
+      "rate": 3
+    },
+    {
+      "name": "过路过桥费",
+      "label": "过路过桥费 0.00%",
+      "api_name": "过路过桥费",
+      "rate": 0
+    },
+    {
+      "name": "费用发票",
+      "label": "费用发票 0.00%",
+      "api_name": "费用发票",
+      "rate": 0
+    },
+    {
+      "name": "不开票",
+      "label": "不开票",
+      "api_name": "不开票",
+      "rate": 0
+    }
+  ],
+  "deferred_invoice_status": 2,
+  "detail_total": "Money1",
+  "detail_price": "priceAfterTax",
+  "detail_unit": "Unit",
+  "detail_discount": "Concessions",
+  "header_fields": {
+    "salesperson": "SeleManName",
+    "business_type": "!B__SysCusmf_0_11001_506_0"
+  },
+  "detail_fields": {
+    "points": "Points"
+  },
+  "contract_list_json_text": true
+}

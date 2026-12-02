@@ -1,0 +1,1866 @@
+mod audit;
+mod auth;
+mod catalog;
+mod contract_write;
+mod credential_store;
+mod default_rules;
+mod directory;
+mod drafts;
+mod fulfillment;
+mod launch;
+mod manual_terms;
+use auth::{Auth, Identity};
+mod reports;
+mod rules;
+#[cfg(test)]
+mod tests;
+mod zhibang_settings;
+
+use axum::{
+    Json, Router,
+    extract::{FromRef, Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use catalog::Catalog;
+use chrono::{FixedOffset, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{FromRow, SqliteConnection, SqlitePool, sqlite::SqliteConnectOptions};
+use std::{path::PathBuf, time::Duration};
+use tower_http::services::ServeDir;
+use uuid::Uuid;
+
+#[derive(Debug)]
+struct Error(StatusCode, String);
+
+impl Error {
+    fn bad(message: &str) -> Self {
+        Self(StatusCode::BAD_REQUEST, message.into())
+    }
+    fn missing(message: &str) -> Self {
+        Self(StatusCode::NOT_FOUND, message.into())
+    }
+    fn conflict(message: &str) -> Self {
+        Self(StatusCode::CONFLICT, message.into())
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        eprintln!("database error: {error}");
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "数据库操作失败".into())
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        eprintln!("serialization error: {error}");
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "订单数据无法读取".into())
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Serialize)]
+struct Customer {
+    id: i64,
+    name: String,
+    address: String,
+    category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct Product {
+    id: i64,
+    code: String,
+    name: String,
+    unit: String,
+    price_cents: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stock: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auxiliary_unit: Option<String>,
+    minimum_quantity: i64,
+    quantity_multiple: i64,
+}
+
+#[derive(Clone, Deserialize, Serialize, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum DiscountMode {
+    #[default]
+    Amount,
+    Rate,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum InvoicePlan {
+    #[default]
+    Immediate,
+    Deferred,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+struct ContractHeader {
+    date: String,
+    department: String,
+    salesperson: String,
+    business_type: String,
+    recipient: String,
+    recipient_phone: String,
+    discount_mode: DiscountMode,
+    discount_value: i64,
+    invoice_plan: InvoicePlan,
+    invoice_type: Option<String>,
+    invoice_tax_rate: Option<u8>,
+}
+
+impl Default for ContractHeader {
+    fn default() -> Self {
+        Self {
+            date: String::new(),
+            department: String::new(),
+            salesperson: String::new(),
+            business_type: String::new(),
+            recipient: String::new(),
+            recipient_phone: String::new(),
+            discount_mode: DiscountMode::Amount,
+            discount_value: 0,
+            invoice_plan: InvoicePlan::Immediate,
+            invoice_type: None,
+            invoice_tax_rate: None,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, Default, PartialEq)]
+#[serde(default)]
+struct Item {
+    product_id: i64,
+    quantity: i64,
+    auxiliary_quantity: String,
+    warehouse: String,
+    storage_location: String,
+    outbound_method: String,
+    note: String,
+    points: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OrderInput {
+    request_id: Uuid,
+    customer_id: i64,
+    #[serde(default)]
+    order_number: Option<String>,
+    #[serde(default)]
+    header: ContractHeader,
+    items: Vec<Item>,
+    #[serde(default)]
+    remark: String,
+    #[serde(default)]
+    address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_method: Option<DeliveryMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<drafts::Reference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual_terms: Option<manual_terms::Terms>,
+    expected: Option<Snapshot>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum DeliveryMethod {
+    Delivery,
+    Pickup,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+struct Line {
+    product_id: i64,
+    code: String,
+    name: String,
+    unit: String,
+    quantity: i64,
+    price_cents: i64,
+    #[serde(default)]
+    discount_cents: i64,
+    gift: bool,
+    policy: Option<String>,
+    source_product_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rule_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_price_cents: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auxiliary_unit: Option<String>,
+    #[serde(default)]
+    auxiliary_quantity: String,
+    #[serde(default)]
+    warehouse: String,
+    #[serde(default)]
+    storage_location: String,
+    #[serde(default)]
+    outbound_method: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    points: i64,
+}
+
+impl Line {
+    fn new(product: &Product, quantity: i64, gift: bool) -> Self {
+        Self {
+            product_id: product.id,
+            code: product.code.clone(),
+            name: product.name.clone(),
+            unit: product.unit.clone(),
+            quantity,
+            price_cents: if gift { 0 } else { product.price_cents },
+            discount_cents: 0,
+            gift,
+            policy: None,
+            source_product_id: None,
+            rule_source: None,
+            catalog_price_cents: None,
+            model: product.model.clone(),
+            stock: product.stock.clone(),
+            auxiliary_unit: product.auxiliary_unit.clone(),
+            auxiliary_quantity: String::new(),
+            warehouse: String::new(),
+            storage_location: String::new(),
+            outbound_method: String::new(),
+            note: String::new(),
+            points: 0,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+struct Snapshot {
+    customer_name: String,
+    zhibang_name: String,
+    address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_method: Option<DeliveryMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual_terms: Option<manual_terms::Terms>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    customer_category: Option<String>,
+    rebate_bps: i64,
+    #[serde(default)]
+    header: ContractHeader,
+    #[serde(default)]
+    discount_cents: i64,
+    #[serde(default)]
+    rebate_cents: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    product_rebate_bps: std::collections::BTreeMap<i64, i64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    product_rebate_per_unit_cents: std::collections::BTreeMap<i64, i64>,
+    total_cents: i64,
+    lines: Vec<Line>,
+}
+
+impl Snapshot {
+    fn confirmed_rebate(&self) -> i64 {
+        self.rebate_cents
+            .unwrap_or_else(|| (self.total_cents * self.rebate_bps + 5000) / 10_000)
+    }
+
+    fn contract_total_cents(&self) -> i64 {
+        self.total_cents
+    }
+
+    fn for_viewer(mut self, identity: &Identity) -> Self {
+        if identity.customer().is_some() {
+            self.manual_terms = None;
+            self.rebate_bps = 0;
+            self.rebate_cents = None;
+            self.product_rebate_bps.clear();
+            self.product_rebate_per_unit_cents.clear();
+            self.customer_category = None;
+            for line in &mut self.lines {
+                line.policy = None;
+                line.rule_source = None;
+                line.catalog_price_cents = None;
+            }
+        }
+        self
+    }
+}
+
+#[derive(Serialize, FromRow)]
+struct Order {
+    return_revision: i64,
+    id: String,
+    number: String,
+    customer_id: i64,
+    state: String,
+    created_at: String,
+    approved_at: Option<String>,
+    #[serde(skip_serializing)]
+    snapshot: String,
+    total_cents: i64,
+    remark: String,
+    zhibang_number: Option<String>,
+    zhibang_id: Option<String>,
+    contract_submitted: bool,
+    created_by: Option<String>,
+    source: String,
+}
+
+const ORDER_FIELDS: &str =
+    "SELECT o.*, e.zhibang_number, e.zhibang_id, e.submitted_payload IS NOT NULL AS contract_submitted
+     FROM orders o LEFT JOIN contract_exports e ON e.order_id = o.id";
+
+fn local_time() -> chrono::DateTime<FixedOffset> {
+    Utc::now().with_timezone(&FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset"))
+}
+
+fn validate(input: &OrderInput) -> Result<()> {
+    if input.items.is_empty() || input.items.len() > 100 {
+        return Err(Error::bad("商品明细须为 1 至 100 行"));
+    }
+    if input.address.chars().count() > 200 {
+        return Err(Error::bad("收货地址不可超过 200 字"));
+    }
+    if input.remark.chars().count() > 200 {
+        return Err(Error::bad("备注不可超过 200 字"));
+    }
+    if input.order_number.as_ref().is_some_and(|number| {
+        number.trim().is_empty()
+            || number.trim().chars().count() > 50
+            || number.chars().any(char::is_control)
+    }) {
+        return Err(Error::bad("开单编号须为 1 至 50 个字符且不可包含控制字符"));
+    }
+    let header = &input.header;
+    for (value, limit, label) in [
+        (&header.department, 100, "所属部门"),
+        (&header.salesperson, 100, "销售人员"),
+        (&header.business_type, 40, "业务类型"),
+        (&header.recipient, 100, "收货人"),
+        (&header.recipient_phone, 50, "收货电话"),
+    ] {
+        if value.chars().count() > limit || value.chars().any(char::is_control) {
+            return Err(Error::bad(&format!(
+                "{label}不可超过 {limit} 字或包含控制字符"
+            )));
+        }
+    }
+    if !header.date.is_empty()
+        && chrono::NaiveDate::parse_from_str(&header.date, "%Y-%m-%d").is_err()
+    {
+        return Err(Error::bad("开单日期格式须为 YYYY-MM-DD"));
+    }
+    if !header.business_type.is_empty()
+        && !matches!(
+            header.business_type.as_str(),
+            "正常" | "促销" | "赠送" | "样品"
+        )
+    {
+        return Err(Error::bad("请选择有效的业务类型"));
+    }
+    if header.discount_value < 0
+        || (header.discount_mode == DiscountMode::Rate && header.discount_value > 10_000)
+        || (header.discount_mode == DiscountMode::Amount && header.discount_value > 100_000_000_000)
+    {
+        return Err(Error::bad("整单优惠金额或折扣比例超出范围"));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for item in &input.items {
+        if item.quantity < 1 || item.quantity > 100_000 || !ids.insert(item.product_id) {
+            return Err(Error::bad("每个商品只录一次，数量须为 1 至 100000 的整数"));
+        }
+        for (value, limit, label) in [
+            (&item.warehouse, 100, "仓库"),
+            (&item.storage_location, 100, "库位"),
+            (&item.outbound_method, 100, "出库方式"),
+            (&item.note, 200, "商品备注"),
+        ] {
+            if value.chars().count() > limit || value.chars().any(char::is_control) {
+                return Err(Error::bad(&format!(
+                    "{label}不可超过 {limit} 字或包含控制字符"
+                )));
+            }
+        }
+        if !item.auxiliary_quantity.is_empty() && !valid_decimal_quantity(&item.auxiliary_quantity)
+        {
+            return Err(Error::bad("辅助数量须为大于零且不超过 100000 的数字"));
+        }
+        if !(0..=1_000_000_000).contains(&item.points) {
+            return Err(Error::bad("积分数量超出范围"));
+        }
+    }
+    Ok(())
+}
+
+fn supported_invoice_rate(rate: u8) -> bool {
+    matches!(rate, 0 | 1 | 3 | 6 | 9 | 10 | 13)
+}
+
+fn require_invoice_type(header: &ContractHeader) -> Result<()> {
+    if header.invoice_type.as_ref().is_none_or(|kind| {
+        kind.trim().is_empty() || kind.chars().count() > 100 || kind.chars().any(char::is_control)
+    }) {
+        return Err(Error::bad("请选择本单票据类型"));
+    }
+    if !header.invoice_tax_rate.is_some_and(supported_invoice_rate) {
+        return Err(Error::bad("请选择本单适用的增值税税率或征收率"));
+    }
+    if header.invoice_tax_rate == Some(1) {
+        let date = if header.date.is_empty() {
+            local_time().date_naive()
+        } else {
+            chrono::NaiveDate::parse_from_str(&header.date, "%Y-%m-%d")
+                .map_err(|_| Error::bad("开单日期无效"))?
+        };
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let end = chrono::NaiveDate::from_ymd_opt(2027, 12, 31).unwrap();
+        if !(start..=end).contains(&date) {
+            return Err(Error::bad(
+                "1% 征收率选项仅适用于 2026 至 2027 年符合政策条件的交易",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_decimal_quantity(value: &str) -> bool {
+    let value = value.trim();
+    let mut parts = value.split('.');
+    let whole = parts.next().unwrap_or_default();
+    let fraction = parts.next();
+    if whole.is_empty()
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || fraction.is_some_and(|digits| {
+            digits.is_empty()
+                || digits.len() > 4
+                || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        || parts.next().is_some()
+    {
+        return false;
+    }
+    value
+        .parse::<f64>()
+        .is_ok_and(|quantity| quantity > 0.0 && quantity <= 100_000.0)
+}
+
+fn allocate_discount(lines: &mut [Line], discount_cents: i64, total_cents: i64) {
+    if discount_cents <= 0 || total_cents <= 0 {
+        return;
+    }
+    let mut shares = Vec::<(usize, i64, i128)>::new();
+    let mut assigned = 0i64;
+    for (index, line) in lines.iter().enumerate().filter(|(_, line)| !line.gift) {
+        let amount = line.price_cents * line.quantity;
+        let numerator = i128::from(discount_cents) * i128::from(amount);
+        let share = (numerator / i128::from(total_cents)) as i64;
+        let remainder = numerator % i128::from(total_cents);
+        assigned += share;
+        shares.push((index, share, remainder));
+    }
+    let mut remaining = discount_cents - assigned;
+    shares.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    for (index, share, _) in &mut shares {
+        if remaining > 0 {
+            *share += 1;
+            remaining -= 1;
+        }
+        lines[*index].discount_cents = *share;
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    db: SqlitePool,
+    catalog: Catalog,
+    auth: Auth,
+    order_number_prefix: String,
+}
+
+fn order_number_prefix(value: Option<String>) -> Result<String> {
+    let prefix = value.unwrap_or_else(|| "SO-".into());
+    let label = prefix.strip_suffix('-').unwrap_or("");
+    if label.is_empty() || label.chars().count() > 8 || !label.chars().all(char::is_alphanumeric) {
+        return Err(Error::bad(
+            "订单号前缀须为 1 至 8 个字母、汉字或数字，末尾加短横线",
+        ));
+    }
+    Ok(prefix)
+}
+
+impl FromRef<AppState> for SqlitePool {
+    fn from_ref(state: &AppState) -> Self {
+        state.db.clone()
+    }
+}
+
+#[derive(Clone, FromRow)]
+struct GiftRule {
+    label: String,
+    buy_product_id: i64,
+    buy_quantity: i64,
+    gift_product_id: i64,
+    gift_quantity: i64,
+    repeat: bool,
+    max_uses: Option<i64>,
+}
+
+async fn calculate(
+    state: &AppState,
+    identity: &Identity,
+    input: &OrderInput,
+    read: catalog::CatalogRead,
+) -> Result<Snapshot> {
+    validate(input)?;
+    identity.check_customer(input.customer_id)?;
+    manual_terms::validate_order(identity, input)?;
+    let customer = state
+        .catalog
+        .order_customer(identity.token.as_deref(), input.customer_id, read)
+        .await?
+        .ok_or_else(|| Error::bad("智邦没有该客户或当前账号不可查看"))?;
+    let address = match input.delivery_method {
+        Some(DeliveryMethod::Pickup) => String::new(),
+        _ if input.address.trim().is_empty() => customer.address.trim().into(),
+        _ => input.address.trim().into(),
+    };
+    if input.delivery_method == Some(DeliveryMethod::Delivery)
+        && (address.is_empty() || address.chars().count() > 200)
+    {
+        return Err(Error::bad("送货订单须填写 1 至 200 字的收货地址"));
+    }
+    let mut header = input.header.clone();
+    if header.date.trim().is_empty() {
+        header.date = local_time().date_naive().to_string();
+    }
+    if header.salesperson.trim().is_empty() {
+        header.salesperson.clone_from(&identity.username);
+    }
+    if header.business_type.trim().is_empty() {
+        header.business_type = "正常".into();
+    }
+    let mut policy_read = state.db.begin().await?;
+    let day = local_time().date_naive();
+    let legacy_rebate =
+        sqlx::query_scalar::<_, i64>("SELECT rate_bps FROM rebate_rates WHERE customer_id=?")
+            .bind(customer.id)
+            .fetch_optional(&mut *policy_read)
+            .await?;
+    let category_rate =
+        default_rules::category_rate(&mut policy_read, customer.category.as_deref(), day).await?;
+    let (rebate_bps, rebate_source) = match (legacy_rebate, category_rate) {
+        (Some(rate), _) => (rate, Some("customer_default")),
+        (None, Some(rate)) => (rate, Some("category_default")),
+        _ => (0, None),
+    };
+    let rules = sqlx::query_as::<_, GiftRule>(
+        "SELECT label,buy_product_id,buy_quantity,gift_product_id,gift_quantity,1 AS repeat,NULL AS max_uses
+          FROM gift_rules ORDER BY buy_quantity DESC,id",
+    )
+    .fetch_all(&mut *policy_read)
+    .await?;
+    let scoped = rules::for_customer(&mut policy_read, customer.id, day)
+        .await?
+        .into_iter()
+        .map(|rule| (rule.product_id, rule))
+        .collect::<std::collections::HashMap<_, _>>();
+    let product_defaults = default_rules::products(
+        &mut policy_read,
+        input.items.iter().map(|item| item.product_id).collect(),
+    )
+    .await?;
+    policy_read.commit().await?;
+    let mut ids = input
+        .items
+        .iter()
+        .map(|item| item.product_id)
+        .collect::<Vec<_>>();
+    let mut effective_rules = Vec::new();
+    for item in &input.items {
+        let (rule, source) = match (
+            scoped.get(&item.product_id),
+            product_defaults.get(&item.product_id),
+        ) {
+            (Some(rule), _) => (rule.gift(item.quantity), "customer_product"),
+            (None, Some(plan)) => (plan.select_gift(day, item.quantity)?, "product_default"),
+            (None, None) => (
+                rules
+                    .iter()
+                    .find(|r| {
+                        r.buy_product_id == item.product_id && r.buy_quantity <= item.quantity
+                    })
+                    .cloned(),
+                "legacy_product_default",
+            ),
+        };
+        if let Some(rule) = &rule {
+            ids.push(rule.gift_product_id);
+        }
+        effective_rules.push((rule, source));
+    }
+    if let Some(terms) = &input.manual_terms {
+        ids.extend(terms.gifts.iter().map(|gift| gift.product_id));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let products = state
+        .catalog
+        .products(identity.token.as_deref(), customer.id, &ids, "", read)
+        .await?
+        .into_iter()
+        .map(|p| (p.id, p))
+        .collect::<std::collections::HashMap<_, _>>();
+    if ids.iter().any(|id| !products.contains_key(id)) {
+        return Err(Error::bad("存在智邦未返回的商品或赠品，请重新选择"));
+    }
+    let mut total = 0;
+    let mut product_rebate_bps = std::collections::BTreeMap::new();
+    let mut product_rebate_per_unit_cents = std::collections::BTreeMap::new();
+    let mut lines = Vec::new();
+    for (item, (rule, gift_source)) in input.items.iter().zip(effective_rules) {
+        let p = &products[&item.product_id];
+        if p.price_cents == 0 {
+            return Err(Error::bad("销售商品缺少有效成交价，零价商品只能作为搭赠"));
+        }
+        if item.quantity < p.minimum_quantity || item.quantity % p.quantity_multiple != 0 {
+            return Err(Error::bad(&format!(
+                "{}起订 {} {}，订购数量须为 {} 的倍数",
+                p.name, p.minimum_quantity, p.unit, p.quantity_multiple
+            )));
+        }
+        let mut sale = Line::new(p, item.quantity, false);
+        if let Some(price) = input.manual_terms.as_ref().and_then(|terms| {
+            terms
+                .prices
+                .iter()
+                .find(|price| price.product_id == item.product_id)
+        }) {
+            sale.catalog_price_cents = Some(sale.price_cents);
+            sale.price_cents = price.price_cents;
+        }
+        sale.auxiliary_quantity.clone_from(&item.auxiliary_quantity);
+        sale.warehouse.clone_from(&item.warehouse);
+        sale.storage_location.clone_from(&item.storage_location);
+        sale.outbound_method.clone_from(&item.outbound_method);
+        sale.note.clone_from(&item.note);
+        sale.points = item.points;
+        let amount = sale.price_cents * item.quantity;
+        let scoped_rule = scoped.get(&item.product_id);
+        total += amount;
+        if let Some(per_unit) = scoped_rule.and_then(|rule| rule.rebate_per_unit_cents) {
+            product_rebate_per_unit_cents.insert(item.product_id, per_unit);
+        } else {
+            let rate = scoped_rule.map_or(rebate_bps, |rule| rule.rebate_bps);
+            product_rebate_bps.insert(item.product_id, rate);
+        }
+        sale.rule_source = if scoped.contains_key(&item.product_id) {
+            Some("customer_product".into())
+        } else {
+            rebate_source.map(str::to_owned)
+        };
+        lines.push(sale);
+        if let Some(rule) = rule {
+            let uses = if rule.repeat {
+                (item.quantity / rule.buy_quantity).min(rule.max_uses.unwrap_or(i64::MAX))
+            } else {
+                1
+            };
+            let quantity = uses
+                .checked_mul(rule.gift_quantity)
+                .filter(|n| *n <= 100_000)
+                .ok_or_else(|| Error::bad("搭赠数量超出上限"))?;
+            let mut line = Line::new(&products[&rule.gift_product_id], quantity, true);
+            line.policy = Some(rule.label.clone());
+            line.source_product_id = Some(item.product_id);
+            line.rule_source = Some(gift_source.into());
+            line.warehouse.clone_from(&item.warehouse);
+            line.storage_location.clone_from(&item.storage_location);
+            line.outbound_method.clone_from(&item.outbound_method);
+            line.note = format!("搭赠｜{}", rule.label);
+            lines.push(line);
+        }
+    }
+    if let Some(terms) = &input.manual_terms {
+        for gift in &terms.gifts {
+            let mut line = Line::new(&products[&gift.product_id], gift.quantity, true);
+            line.policy = Some("手工搭赠".into());
+            line.source_product_id = gift.source_product_id;
+            line.rule_source = Some("manual".into());
+            lines.push(line);
+        }
+    }
+    if lines.len() > 200 {
+        return Err(Error::bad("销售和搭赠明细合计不可超过 200 行"));
+    }
+    if total > 100_000_000_000 {
+        return Err(Error::bad("订单金额超出上限"));
+    }
+    let discount_cents = match header.discount_mode {
+        DiscountMode::Amount => header.discount_value,
+        DiscountMode::Rate => {
+            ((i128::from(total) * i128::from(header.discount_value) + 5_000) / 10_000) as i64
+        }
+    };
+    if discount_cents > total {
+        return Err(Error::bad("整单优惠不可超过商品金额"));
+    }
+    allocate_discount(&mut lines, discount_cents, total);
+    let mut weighted_rebate = 0i128;
+    let mut fixed_rebate = 0i64;
+    for line in lines.iter().filter(|line| !line.gift) {
+        if let Some(per_unit) = product_rebate_per_unit_cents.get(&line.product_id) {
+            fixed_rebate += per_unit * line.quantity;
+        } else {
+            let rate = product_rebate_bps
+                .get(&line.product_id)
+                .copied()
+                .unwrap_or(rebate_bps);
+            let net_line = line.price_cents * line.quantity - line.discount_cents;
+            weighted_rebate += i128::from(net_line) * i128::from(rate);
+        }
+    }
+    Ok(Snapshot {
+        customer_name: customer.name.clone(),
+        zhibang_name: customer.name,
+        customer_category: customer.category,
+        address,
+        delivery_method: input.delivery_method,
+        manual_terms: input.manual_terms.clone(),
+        rebate_bps,
+        header,
+        discount_cents,
+        rebate_cents: Some(fixed_rebate + ((weighted_rebate + 5000) / 10_000) as i64),
+        product_rebate_bps,
+        product_rebate_per_unit_cents,
+        total_cents: total - discount_cents,
+        lines,
+    })
+}
+
+#[derive(Deserialize)]
+struct Search {
+    search: Option<String>,
+    customer_id: Option<i64>,
+    product_id: Option<i64>,
+}
+
+fn search_text(value: Option<&str>) -> Result<&str> {
+    let q = value.unwrap_or_default().trim();
+    if q.chars().count() > 80 {
+        return Err(Error::bad("检索长度最多 80 字"));
+    }
+    Ok(q)
+}
+
+async fn customers(
+    identity: Identity,
+    State(state): State<AppState>,
+    Query(q): Query<Search>,
+) -> Result<Json<Vec<Customer>>> {
+    if let Some(id) = q.customer_id {
+        identity.check_customer(id)?;
+    }
+    let query = search_text(q.search.as_deref())?;
+    let id = identity.customer().or(q.customer_id);
+    let detailed = id.is_some() && query.is_empty();
+    let mut result = if let Some(id) = id.filter(|_| detailed) {
+        state
+            .catalog
+            .order_customer(identity.token.as_deref(), id, catalog::CatalogRead::Cached)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        state
+            .catalog
+            .customers(identity.token.as_deref(), id, query)
+            .await?
+    };
+    if identity.customer().is_some() {
+        for customer in &mut result {
+            customer.category = None;
+            customer.code = None;
+        }
+    }
+    Ok(Json(result))
+}
+
+async fn products(
+    identity: Identity,
+    State(state): State<AppState>,
+    Query(q): Query<Search>,
+) -> Result<Json<Vec<Product>>> {
+    if q.product_id.is_some_and(|id| !rules::valid_id(id)) {
+        return Err(Error::bad("商品 ID 无效"));
+    }
+    let id = q
+        .customer_id
+        .filter(|i| *i > 0)
+        .ok_or_else(|| Error::bad("请先选择客户"))?;
+    identity.check_customer(id)?;
+    if state
+        .catalog
+        .customers(identity.token.as_deref(), Some(id), "")
+        .await?
+        .is_empty()
+    {
+        return Err(Error::missing("智邦没有该客户或当前账号不可查看"));
+    }
+    let rows = state
+        .catalog
+        .products(
+            identity.token.as_deref(),
+            id,
+            q.product_id.as_slice(),
+            search_text(q.search.as_deref())?,
+            catalog::CatalogRead::Cached,
+        )
+        .await?;
+    Ok(Json(
+        rows.into_iter()
+            .filter(|p| identity.customer().is_none() || p.price_cents > 0)
+            .collect(),
+    ))
+}
+
+async fn quote(
+    identity: Identity,
+    State(state): State<AppState>,
+    Json(input): Json<OrderInput>,
+) -> Result<Json<Snapshot>> {
+    Ok(Json(
+        calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+            .await?
+            .for_viewer(&identity),
+    ))
+}
+
+const ORDER_SCOPE: &str =
+    "o.deleted_at IS NULL AND (? OR (CASE WHEN ? IS NOT NULL THEN o.customer_id=?
+    ELSE o.created_by=? OR o.customer_id IN (SELECT value FROM json_each(?)) END))";
+
+async fn read_order(conn: &mut SqliteConnection, id: &str, identity: &Identity) -> Result<Order> {
+    sqlx::query_as::<_, Order>(&format!("{ORDER_FIELDS} WHERE o.id=? AND {ORDER_SCOPE}"))
+        .bind(id)
+        .bind(identity.all_orders())
+        .bind(identity.customer())
+        .bind(identity.customer())
+        .bind(identity.owner())
+        .bind(serde_json::to_string(&identity.access.review_customers)?)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| Error::missing("订单不存在"))
+}
+
+fn visible_order(order: Order, identity: &Identity) -> Result<Value> {
+    let snapshot = serde_json::from_str::<Snapshot>(&order.snapshot)?.for_viewer(identity);
+    let can_edit = identity.can_access(order.created_by.as_deref());
+    let can_review = identity.can_review(order.customer_id);
+    let can_manage_contract = identity.customer().is_none() && (can_edit || can_review);
+    let can_delete = order.state == "pending"
+        && !order.contract_submitted
+        && order.zhibang_number.is_none()
+        && (can_edit || can_review);
+    let mut value = json!({
+        "order": order, "snapshot": snapshot,
+        "can_edit": can_edit, "can_review": can_review, "can_manage_contract": can_manage_contract,
+        "can_delete": can_delete
+    });
+    if identity.customer().is_some() {
+        let fields = value["order"].as_object_mut().expect("serialized order");
+        for key in [
+            "created_by",
+            "source",
+            "zhibang_number",
+            "zhibang_id",
+            "contract_submitted",
+        ] {
+            fields.remove(key);
+        }
+    }
+    Ok(value)
+}
+
+async fn existing_request(
+    db: &mut SqliteConnection,
+    id: &str,
+    request_body: &str,
+    identity: &Identity,
+) -> Result<Option<Value>> {
+    let existing = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT request_body,created_by FROM orders WHERE id=?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?;
+    match existing {
+        Some((_, owner)) if !identity.can_access(owner.as_deref()) => {
+            Err(Error::missing("订单不存在"))
+        }
+        Some((body, _)) if body != request_body => {
+            Err(Error::conflict("该请求编号已用于不同的订单"))
+        }
+        Some(_) => Ok(Some(visible_order(
+            read_order(db, id, identity).await?,
+            identity,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+async fn create(
+    identity: Identity,
+    State(state): State<AppState>,
+    Json(input): Json<OrderInput>,
+) -> Result<Json<Value>> {
+    audit::order(
+        "create",
+        input.request_id.to_string(),
+        create_order(identity, state, input),
+    )
+    .await
+}
+
+async fn create_order(
+    identity: Identity,
+    state: AppState,
+    input: OrderInput,
+) -> Result<Json<Value>> {
+    require_invoice_type(&input.header)?;
+    let id = input.request_id.to_string();
+    let request_body = serde_json::to_string(&input)?;
+    {
+        let mut conn = state.db.acquire().await?;
+        if let Some(order) = existing_request(&mut conn, &id, &request_body, &identity).await? {
+            return Ok(Json(order));
+        }
+    }
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Fresh).await?;
+    if input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
+        return Err(Error::conflict(
+            "价格、赠品或客户资料已变化，正在更新试算；请等待更新后重试",
+        ));
+    }
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(order) = existing_request(&mut tx, &id, &request_body, &identity).await? {
+        return Ok(Json(order));
+    }
+    if let Some(reference) = &input.draft {
+        drafts::remove(&mut tx, &identity, reference).await?;
+    }
+    let now = local_time();
+    let number = order_number(&state, &input, &now);
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM orders WHERE number=?)")
+        .bind(&number)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(Error::conflict("开单编号已存在，请修改编号后重试"));
+    }
+    sqlx::query("INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,remark,request_body,created_by,source)
+                 VALUES(?,?,?,'pending',?,?,?,?,?,?,?)")
+        .bind(&id).bind(number).bind(input.customer_id).bind(now.to_rfc3339())
+        .bind(serde_json::to_string(&snapshot)?).bind(snapshot.contract_total_cents()).bind(input.remark.trim())
+        .bind(request_body).bind(Some(identity.username.as_str()))
+        .bind(if identity.customer().is_some() { "customer" } else { "staff" })
+        .execute(&mut *tx).await?;
+    let order = read_order(&mut tx, &id, &identity).await?;
+    tx.commit().await?;
+    Ok(Json(visible_order(order, &identity)?))
+}
+
+fn order_number(
+    state: &AppState,
+    input: &OrderInput,
+    now: &chrono::DateTime<FixedOffset>,
+) -> String {
+    input
+        .order_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "{}{}-{}",
+                state.order_number_prefix,
+                now.format("%Y%m%d"),
+                input.request_id.simple()
+            )
+        })
+}
+
+async fn create_contract_order(
+    identity: Identity,
+    State(state): State<AppState>,
+    Json(input): Json<OrderInput>,
+) -> Result<Json<Value>> {
+    audit::order(
+        "create_contract",
+        input.request_id.to_string(),
+        create_and_submit(identity, state, input),
+    )
+    .await
+}
+
+async fn create_and_submit(
+    identity: Identity,
+    state: AppState,
+    input: OrderInput,
+) -> Result<Json<Value>> {
+    identity.require_staff()?;
+    require_invoice_type(&input.header)?;
+    if identity.token.is_none() || state.catalog.contract_write_settings().is_none() {
+        return Err(Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "请使用已启用合同写入的智邦账号开单".into(),
+        ));
+    }
+    let id = input.request_id.to_string();
+    let request_body = serde_json::to_string(&input)?;
+    {
+        let mut conn = state.db.acquire().await?;
+        if let Some(existing) = existing_request(&mut conn, &id, &request_body, &identity).await? {
+            if existing["order"]["state"] != "approved" {
+                return Err(Error::conflict("该请求编号已用于尚未确认的本地订单"));
+            }
+            return contract_write::submit(identity, State(state), Path(id)).await;
+        }
+    }
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Fresh).await?;
+    if input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
+        return Err(Error::conflict(
+            "价格、优惠、赠品或客户资料已变化，正在更新试算；请等待更新后重试",
+        ));
+    }
+    state
+        .catalog
+        .contract_write_settings()
+        .expect("checked above")
+        .validate_order_mappings(&snapshot)?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(existing) = existing_request(&mut tx, &id, &request_body, &identity).await? {
+        if existing["order"]["state"] != "approved" {
+            return Err(Error::conflict("该请求编号已用于尚未确认的本地订单"));
+        }
+        tx.rollback().await?;
+        return contract_write::submit(identity, State(state), Path(id)).await;
+    }
+    let now = local_time();
+    let number = order_number(&state, &input, &now);
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM orders WHERE number=?)")
+        .bind(&number)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(Error::conflict("开单编号已存在，请修改编号后重试"));
+    }
+    if let Some(reference) = &input.draft {
+        drafts::remove(&mut tx, &identity, reference).await?;
+    }
+    sqlx::query(
+        "INSERT INTO orders(id,number,customer_id,state,created_at,approved_at,snapshot,total_cents,remark,request_body,created_by,source)
+         VALUES(?,?,?,'approved',?,?,?,?,?,?,?,'staff')",
+    )
+    .bind(&id)
+    .bind(&number)
+    .bind(input.customer_id)
+    .bind(now.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .bind(serde_json::to_string(&snapshot)?)
+    .bind(snapshot.contract_total_cents())
+    .bind(input.remark.trim())
+    .bind(request_body)
+    .bind(Some(identity.username.as_str()))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO contract_exports(order_id,external_number) VALUES(?,?)")
+        .bind(&id)
+        .bind(&number)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO order_events(order_id,actor,action,created_at) VALUES(?,?,'approved',?)",
+    )
+    .bind(&id)
+    .bind(&identity.username)
+    .bind(now.to_rfc3339())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    contract_write::submit(identity, State(state), Path(id)).await
+}
+
+#[derive(Deserialize, Serialize)]
+struct Resubmission {
+    return_revision: i64,
+    input: OrderInput,
+}
+
+async fn resubmission_exists(
+    conn: &mut SqliteConnection,
+    order: &Order,
+    request_id: &str,
+    body: &str,
+    revision: i64,
+) -> Result<bool> {
+    let receipt: Option<(String, String)> =
+        sqlx::query_as("SELECT order_id,request_body FROM order_resubmissions WHERE request_id=?")
+            .bind(request_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some((order_id, saved_body)) = receipt {
+        if order_id == order.id && saved_body == body {
+            return Ok(true);
+        }
+        return Err(Error::conflict("该请求编号已用于其他修改"));
+    }
+    if order.state != "returned" || order.return_revision != revision {
+        return Err(Error::conflict("订单状态已变化，请刷新后重新打开编辑"));
+    }
+    Ok(false)
+}
+
+async fn resubmit(
+    identity: Identity,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(edit): Json<Resubmission>,
+) -> Result<Json<Value>> {
+    audit::order(
+        "resubmit",
+        id.clone(),
+        resubmit_order(identity, state, id, edit),
+    )
+    .await
+}
+
+async fn resubmit_order(
+    identity: Identity,
+    state: AppState,
+    id: String,
+    edit: Resubmission,
+) -> Result<Json<Value>> {
+    if edit.input.draft.is_some() {
+        return Err(Error::bad("退回重提请使用原订单"));
+    }
+    require_invoice_type(&edit.input.header)?;
+    let request_id = edit.input.request_id.to_string();
+    let body = serde_json::to_string(&edit)?;
+    {
+        let mut conn = state.db.acquire().await?;
+        let order = read_order(&mut conn, &id, &identity).await?;
+        auth::permitted(identity.can_access(order.created_by.as_deref()))?;
+        if resubmission_exists(&mut conn, &order, &request_id, &body, edit.return_revision).await? {
+            return Ok(Json(visible_order(order, &identity)?));
+        }
+    }
+    let snapshot = calculate(&state, &identity, &edit.input, catalog::CatalogRead::Fresh).await?;
+    if edit.input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
+        return Err(Error::conflict(
+            "价格、赠品或客户资料已变化，正在更新试算；请等待更新后重试",
+        ));
+    }
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let order = read_order(&mut tx, &id, &identity).await?;
+    auth::permitted(identity.can_access(order.created_by.as_deref()))?;
+    if resubmission_exists(&mut tx, &order, &request_id, &body, edit.return_revision).await? {
+        return Ok(Json(visible_order(order, &identity)?));
+    }
+    sqlx::query(
+        "INSERT INTO order_resubmissions
+         (request_id,order_id,return_revision,request_body,previous_snapshot,previous_remark,submitted_at)
+         VALUES(?,?,?,?,?,?,?)",
+    )
+    .bind(request_id).bind(&id).bind(edit.return_revision).bind(body)
+    .bind(order.snapshot).bind(order.remark).bind(local_time().to_rfc3339())
+    .execute(&mut *tx).await?;
+    sqlx::query("UPDATE orders SET customer_id=?,state='pending',snapshot=?,total_cents=?,remark=? WHERE id=?")
+        .bind(edit.input.customer_id).bind(serde_json::to_string(&snapshot)?)
+        .bind(snapshot.total_cents).bind(edit.input.remark.trim()).bind(&id)
+        .execute(&mut *tx).await?;
+    let order = read_order(&mut tx, &id, &identity).await?;
+    tx.commit().await?;
+    Ok(Json(visible_order(order, &identity)?))
+}
+
+#[derive(Deserialize, Default)]
+struct Filters {
+    month: Option<String>,
+    customer_id: Option<i64>,
+    state: Option<String>,
+    search: Option<String>,
+    operator: Option<String>,
+    contract_status: Option<ContractStatus>,
+    has_gifts: Option<bool>,
+    #[serde(skip)]
+    approved_month: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ContractStatus {
+    Linked,
+    Pending,
+    Uncertain,
+}
+
+fn checked_month(value: Option<String>) -> Result<String> {
+    let month = value.unwrap_or_else(|| local_time().format("%Y-%m").to_string());
+    if month.len() != 7
+        || chrono::NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").is_err()
+    {
+        return Err(Error::bad("月份格式为 YYYY-MM"));
+    }
+    Ok(month)
+}
+
+async fn filtered_orders(
+    db: &mut SqliteConnection,
+    q: Filters,
+    owner: Option<&str>,
+    identity: Option<&Identity>,
+) -> Result<Vec<Order>> {
+    let month = q.month.map(|m| checked_month(Some(m))).transpose()?;
+    let contract_status = q.contract_status.map(|status| match status {
+        ContractStatus::Linked => "linked",
+        ContractStatus::Pending => "pending",
+        ContractStatus::Uncertain => "uncertain",
+    });
+    let gift_filter = q.has_gifts;
+    let sql = format!(
+        "{ORDER_FIELDS} WHERE (? IS NULL OR substr(o.created_at,1,7)=?)
+        AND (? IS NULL OR o.customer_id=?) AND (? IS NULL OR o.state=?)
+        AND (? IS NULL OR instr(o.number,?)>0 OR (? AND instr(COALESCE(e.zhibang_number,''),?)>0)
+             OR instr(json_extract(o.snapshot,'$.customer_name'),?)>0)
+        AND {ORDER_SCOPE} AND (? IS NULL OR o.created_by=?)
+        AND (? IS NULL OR substr(o.approved_at,1,7)=?)
+        AND (? IS NULL OR (o.state='approved' AND CASE
+            WHEN e.zhibang_number IS NOT NULL THEN 'linked'
+            WHEN e.submitted_payload IS NOT NULL THEN 'uncertain' ELSE 'pending' END=?))
+        AND (? IS NULL OR EXISTS (
+            SELECT 1 FROM json_each(o.snapshot,'$.lines') AS line WHERE json_extract(line.value,'$.gift')=1
+        )=?)
+        ORDER BY o.created_at DESC,o.number DESC"
+    );
+    let search = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let operator = q
+        .operator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Ok(sqlx::query_as::<_, Order>(&sql)
+        .bind(&month)
+        .bind(&month)
+        .bind(q.customer_id)
+        .bind(q.customer_id)
+        .bind(&q.state)
+        .bind(&q.state)
+        .bind(search)
+        .bind(search)
+        .bind(identity.is_none_or(|user| user.customer().is_none()))
+        .bind(search)
+        .bind(search)
+        .bind(identity.map_or(owner.is_none(), Identity::all_orders))
+        .bind(identity.and_then(Identity::customer))
+        .bind(identity.and_then(Identity::customer))
+        .bind(identity.and_then(Identity::owner).or(owner))
+        .bind(serde_json::to_string(identity.map_or(&[][..], |user| {
+            user.access.review_customers.as_slice()
+        }))?)
+        .bind(operator)
+        .bind(operator)
+        .bind(&q.approved_month)
+        .bind(&q.approved_month)
+        .bind(contract_status)
+        .bind(contract_status)
+        .bind(gift_filter)
+        .bind(gift_filter)
+        .fetch_all(db)
+        .await?)
+}
+
+async fn orders(
+    identity: Identity,
+    State(db): State<SqlitePool>,
+    Query(mut q): Query<Filters>,
+) -> Result<Json<Vec<Value>>> {
+    if identity.customer().is_some() {
+        q.contract_status = None;
+        q.operator = None;
+    }
+    let mut conn = db.acquire().await?;
+    Ok(Json(
+        filtered_orders(&mut conn, q, None, Some(&identity))
+            .await?
+            .into_iter()
+            .map(|order| visible_order(order, &identity))
+            .collect::<Result<_>>()?,
+    ))
+}
+
+async fn order(
+    identity: Identity,
+    State(db): State<SqlitePool>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let mut conn = db.acquire().await?;
+    let mut value = visible_order(read_order(&mut conn, &id, &identity).await?, &identity)?;
+    if identity.customer().is_none() {
+        let events = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT actor,action,created_at FROM order_events WHERE order_id=? ORDER BY id",
+        )
+        .bind(&id)
+        .fetch_all(&mut *conn)
+        .await?;
+        value["events"] = json!(
+            events
+                .into_iter()
+                .map(|(actor, action, time)| { json!({"actor":actor,"action":action,"time":time}) })
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(Json(value))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Approve,
+    Return,
+    Cancel,
+}
+
+async fn transition(
+    identity: Identity,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(action): Json<Action>,
+) -> Result<Json<Value>> {
+    let operation = match action {
+        Action::Approve => "approve",
+        Action::Return => "return",
+        Action::Cancel => "cancel",
+    };
+    audit::order(
+        operation,
+        id.clone(),
+        transition_order(identity, state, id, action),
+    )
+    .await
+}
+
+async fn delete_order(
+    identity: Identity,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    audit::order("delete", id.clone(), async {
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let order = read_order(&mut tx, &id, &identity).await?;
+        auth::permitted(
+            identity.can_access(order.created_by.as_deref())
+                || identity.can_review(order.customer_id),
+        )?;
+        if order.state != "pending" || order.contract_submitted || order.zhibang_number.is_some() {
+            return Err(Error::conflict(
+                "只有待审核且未发起智邦合同写入的订单可以删除",
+            ));
+        }
+        sqlx::query("UPDATE orders SET deleted_at=?,deleted_by=? WHERE id=?")
+            .bind(local_time().to_rfc3339())
+            .bind(&identity.username)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Json(
+            json!({"order": {"number": order.number, "state": "deleted"}}),
+        ))
+    })
+    .await
+}
+
+async fn transition_order(
+    identity: Identity,
+    state: AppState,
+    id: String,
+    action: Action,
+) -> Result<Json<Value>> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let order = read_order(&mut tx, &id, &identity).await?;
+    let event = match action {
+        Action::Approve => "approved",
+        Action::Return => "returned",
+        Action::Cancel => "cancelled",
+    };
+    auth::permitted(match action {
+        Action::Approve | Action::Return => identity.can_review(order.customer_id),
+        Action::Cancel => {
+            identity.can_access(order.created_by.as_deref())
+                || identity.can_review(order.customer_id)
+        }
+    })?;
+    if matches!(action, Action::Approve) && !matches!(&state.catalog, Catalog::Demo) {
+        let revision = order.return_revision;
+        tx.rollback().await?;
+        return contract_write::approve_and_submit(identity, state, id, revision).await;
+    }
+    if order.state == "pending" && order.contract_submitted {
+        return Err(Error::conflict("智邦合同已发起写入，请先核对结果"));
+    }
+    let now = local_time();
+    match action {
+        Action::Approve if order.state == "pending" => {
+            let snapshot: Snapshot = serde_json::from_str(&order.snapshot)?;
+            let amount = snapshot.confirmed_rebate();
+            sqlx::query("UPDATE orders SET state='approved',approved_at=? WHERE id=?")
+                .bind(now.to_rfc3339())
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO rebate_entries(order_id,month,amount_cents,reason) VALUES(?,?,?,'订单审核')")
+                .bind(&id).bind(now.format("%Y-%m").to_string()).bind(amount).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO contract_exports(order_id,external_number) VALUES(?,?)")
+                .bind(&id)
+                .bind(order.number)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Action::Return if order.state == "pending" => {
+            sqlx::query(
+                "UPDATE orders SET state='returned',return_revision=return_revision+1 WHERE id=?",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Action::Cancel if order.state == "pending" || order.state == "returned" => {
+            sqlx::query("UPDATE orders SET state='cancelled' WHERE id=?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        _ => return Err(Error::conflict("当前订单状态不允许该操作")),
+    }
+    sqlx::query("INSERT INTO order_events(order_id,actor,action,created_at) VALUES(?,?,?,?)")
+        .bind(&id)
+        .bind(&identity.username)
+        .bind(event)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+    let response = visible_order(read_order(&mut tx, &id, &identity).await?, &identity)?;
+    tx.commit().await?;
+    Ok(Json(response))
+}
+
+#[derive(Deserialize)]
+struct ContractLink {
+    number: String,
+}
+
+async fn link_contract(
+    identity: Identity,
+    State(db): State<SqlitePool>,
+    Path(id): Path<String>,
+    Json(link): Json<ContractLink>,
+) -> Result<Json<Value>> {
+    identity.require_staff()?;
+    let number = link.number.trim();
+    if number.is_empty() || number.chars().count() > 50 {
+        return Err(Error::bad("请输入 50 字以内的智邦合同编号"));
+    }
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let order = read_order(&mut tx, &id, &identity).await?;
+    check_contract_manager(&identity, &order)?;
+    if order.state != "approved" {
+        return Err(Error::conflict("只有已审核订单可关联合同"));
+    }
+    if let Some(current) = order.zhibang_number.as_deref() {
+        if current != number {
+            return Err(Error::conflict("订单已关联其他合同"));
+        }
+        return Ok(Json(visible_order(order, &identity)?));
+    }
+    if order.contract_submitted {
+        return Err(Error::conflict("该订单已发起合同写入，请通过回查核对结果"));
+    }
+    let duplicate: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM contract_exports WHERE zhibang_number=?)")
+            .bind(number)
+            .fetch_one(&mut *tx)
+            .await?;
+    if duplicate {
+        return Err(Error::conflict("该智邦合同已关联其他订单"));
+    }
+    sqlx::query("UPDATE contract_exports SET zhibang_number=?,linked_at=? WHERE order_id=?")
+        .bind(number)
+        .bind(local_time().to_rfc3339())
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    let out = visible_order(read_order(&mut tx, &id, &identity).await?, &identity)?;
+    tx.commit().await?;
+    Ok(Json(out))
+}
+
+fn check_contract_manager(identity: &Identity, order: &Order) -> Result<()> {
+    identity.require_staff()?;
+    auth::permitted(
+        identity.can_access(order.created_by.as_deref()) || identity.can_review(order.customer_id),
+    )
+}
+
+async fn invoice_options(_identity: Identity, State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "options": state.catalog.contract_write_settings().and_then(|settings| settings.invoice_options()),
+    }))
+}
+
+fn contract_payload(
+    catalog: &Catalog,
+    order: &Order,
+    snapshot: &Snapshot,
+) -> (Value, usize, String) {
+    let invoice_type = catalog
+        .contract_write_settings()
+        .and_then(|settings| settings.invoice_name(&snapshot.header))
+        .or(snapshot.header.invoice_type.as_deref())
+        .unwrap_or_default();
+    let gift_count = snapshot.lines.iter().filter(|line| line.gift).count();
+    let gift_summary = if gift_count == 0 {
+        "无搭赠".into()
+    } else {
+        format!("搭赠 {gift_count} 行，数量及政策见赠品明细")
+    };
+    let rebate_cents = snapshot.confirmed_rebate();
+    let title = if order.number.starts_with("SO-") {
+        format!("销售合同 {}", order.number)
+    } else {
+        format!("{} 销售合同", order.number)
+    };
+    let mut contract = json!({
+        "HTId":order.number,"Title":title,"CompanyName":snapshot.zhibang_name,
+        "DeliveryAddress":snapshot.address,"Remark":order.remark.trim(),
+        "contractList":snapshot.lines.iter().map(|line| {
+            let intro = if !line.note.trim().is_empty() {
+                line.note.trim().to_owned()
+            } else if line.gift {
+                line.policy.as_deref().map(|p|format!("搭赠｜{p}")).unwrap_or_else(|| "搭赠".into())
+            } else {
+                String::new()
+            };
+            let mut item = json!({
+                "ProductName":line.name,"ProductCode":line.code,"productUnitName":line.unit,
+                "InvoiceTypeName":invoice_type,
+                "Num":line.quantity,"Price":line.price_cents as f64 / 100.0,"Discount":1,
+                "Concessions":line.discount_cents as f64 / 100.0,"Intro":intro,
+            });
+            if let Some(model) = &line.model { item["ProductType"] = json!(model); }
+            if let Some(rate) = snapshot.header.invoice_tax_rate {
+                item["TaxRate"] = json!(rate);
+                item["IsTax"] = json!(1);
+            }
+            if let Some(settings) = catalog.contract_write_settings() {
+                settings.fill_detail_fields(&mut item, line);
+            }
+            item
+        }).collect::<Vec<_>>()
+    });
+    if let Some(method) = snapshot.delivery_method {
+        contract["DeliveryWay"] = json!(match method {
+            DeliveryMethod::Delivery => "送货",
+            DeliveryMethod::Pickup => "自提",
+        });
+    }
+    catalog.fill_contract_policy_fields(&mut contract, rebate_cents, &gift_summary);
+    if let Some(settings) = catalog.contract_write_settings() {
+        settings.fill_header_fields(&mut contract, &snapshot.header);
+    }
+    (contract, gift_count, gift_summary)
+}
+
+async fn contract_preview(
+    identity: Identity,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    identity.require_staff()?;
+    let mut conn = state.db.acquire().await?;
+    let order = read_order(&mut conn, &id, &identity).await?;
+    if order.state != "approved" {
+        return Err(Error::conflict("请先审核订单"));
+    }
+    let snapshot: Snapshot = serde_json::from_str(&order.snapshot)?;
+    let (mut contract, gift_count, gift_summary) =
+        contract_payload(&state.catalog, &order, &snapshot);
+    if order.contract_submitted {
+        let stored: String =
+            sqlx::query_scalar("SELECT submitted_payload FROM contract_exports WHERE order_id=?")
+                .bind(&id)
+                .fetch_one(&mut *conn)
+                .await?;
+        contract = serde_json::from_str(&stored)?;
+    } else if let Some(settings) = state.catalog.contract_write_settings() {
+        settings.validate_order_mappings(&snapshot)?;
+        let date = contract_write::contract_date(&snapshot, &order)?;
+        settings.fill(&mut contract, date, &snapshot.header);
+    }
+    Ok(Json(json!({
+        "contract": contract,
+        "local_policy_summary": {
+            "order_rebate_cents": snapshot.confirmed_rebate(),
+            "gift_line_count": gift_count,
+            "gift_summary": gift_summary,
+        },
+        "pending_verification":["合同分类、状态、日期、收款与开票计划参数","票据类型及 Discount 的值域","零价搭赠对打印、发货与开票的影响"]
+    })))
+}
+
+async fn contract_lookup(
+    identity: Identity,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<catalog::ContractLookup>> {
+    identity.require_staff()?;
+    let order = {
+        let mut conn = state.db.acquire().await?;
+        read_order(&mut conn, &id, &identity).await?
+    };
+    if order.state != "approved" {
+        return Err(Error::conflict("请先审核订单"));
+    }
+    let snapshot: Snapshot = serde_json::from_str(&order.snapshot)?;
+    let number = order.zhibang_number.as_deref().unwrap_or(&order.number);
+    let result = state
+        .catalog
+        .lookup_contract(identity.token.as_deref(), number, &snapshot.zhibang_name)
+        .await?;
+    Ok(Json(result))
+}
+
+fn app(state: AppState, web: PathBuf) -> Router {
+    Router::new()
+        .route(
+            "/api/health",
+            get(|| async { Json(json!({"status":"ok"})) }),
+        )
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/session", get(auth::current))
+        .route("/api/auth/logout", post(auth::logout))
+        .route("/api/admin/rules", get(rules::list))
+        .route(
+            "/api/admin/zhibang-settings",
+            get(zhibang_settings::get).put(zhibang_settings::save),
+        )
+        .route(
+            "/api/admin/zhibang-settings/test",
+            post(zhibang_settings::test),
+        )
+        .route(
+            "/api/admin/zhibang-settings/sync-account",
+            axum::routing::put(zhibang_settings::save_sync_account),
+        )
+        .route(
+            "/api/admin/zhibang-settings/sync-account/test",
+            post(zhibang_settings::test_sync_account),
+        )
+        .route(
+            "/api/admin/members",
+            get(zhibang_settings::admin_members)
+                .post(zhibang_settings::add_admin_member)
+                .delete(zhibang_settings::remove_admin_member),
+        )
+        .route(
+            "/api/admin/zhibang-settings/advanced",
+            get(zhibang_settings::get_advanced).put(zhibang_settings::save_advanced),
+        )
+        .route("/api/admin/default-rules", get(default_rules::list))
+        .route(
+            "/api/admin/default-rules/category",
+            post(default_rules::save_category),
+        )
+        .route(
+            "/api/admin/default-rules/product/{product_id}",
+            post(default_rules::save_product).delete(default_rules::remove_product),
+        )
+        .route(
+            "/api/admin/rules/{customer_id}/{product_id}",
+            post(rules::save).delete(rules::remove),
+        )
+        .route("/api/customers", get(customers))
+        .route("/api/products", get(products))
+        .route("/api/catalog", get(directory::search))
+        .route("/api/quote", post(quote))
+        .route("/api/invoice-options", get(invoice_options))
+        .route("/api/sales-contracts", post(create_contract_order))
+        .route("/api/order-drafts", get(drafts::list))
+        .route("/api/order-drafts/{id}", get(drafts::get).put(drafts::save))
+        .route(
+            "/api/order-drafts/{id}/{revision}",
+            axum::routing::delete(drafts::discard),
+        )
+        .route("/api/orders", get(orders).post(create))
+        .route("/api/orders/export", get(reports::export_orders))
+        .route("/api/orders/{id}", get(order).delete(delete_order))
+        .route("/api/orders/{id}/fulfillment", fulfillment::routes())
+        .route(
+            "/api/orders/{id}/fulfillment/refresh-shipment",
+            post(fulfillment::refresh_shipment),
+        )
+        .route("/api/orders/{id}/actions", post(transition))
+        .route("/api/orders/{id}/resubmit", post(resubmit))
+        .route("/api/orders/{id}/contract-preview", get(contract_preview))
+        .route("/api/orders/{id}/contract-lookup", get(contract_lookup))
+        .route(
+            "/api/orders/{id}/contract-submit",
+            post(contract_write::submit),
+        )
+        .route("/api/orders/{id}/contract-link", post(link_contract))
+        .route("/api/gifts", get(reports::gifts))
+        .route("/api/gifts/export", get(reports::export_gifts))
+        .route("/api/rebates", get(reports::rebates))
+        .route("/api/rebates/export", get(reports::export_rebates))
+        .route("/api/month-end/export", get(reports::export_month_end))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::private_api,
+        ))
+        .fallback_service(ServeDir::new(web))
+        .with_state(state)
+}
+
+#[tokio::main]
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("hash-admin-password") {
+        use std::io::BufRead;
+        let password = std::io::stdin()
+            .lock()
+            .lines()
+            .next()
+            .transpose()?
+            .ok_or("password required on stdin")?;
+        println!("{}", auth::hash_password(&password).map_err(|e| e.1)?);
+        return Ok(());
+    }
+    let Some(launch) = launch::Options::parse()? else {
+        return Ok(());
+    };
+    let mode = launch
+        .mode
+        .clone()
+        .or_else(|| std::env::var("SALES_CATALOG").ok());
+    let file = launch
+        .db_path
+        .clone()
+        .or_else(|| {
+            launch
+                .data_root
+                .as_ref()
+                .map(|root| root.join("data/sales.sqlite"))
+        })
+        .or_else(|| std::env::var_os("SALES_DB_PATH").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            PathBuf::from(if mode.as_deref() == Some("demo") {
+                "data/demo.sqlite"
+            } else {
+                "data/sales.sqlite"
+            })
+        });
+    let catalog_fields = launch
+        .catalog_fields
+        .as_ref()
+        .map(std::fs::read_to_string)
+        .transpose()?;
+    let admin_hash = launch.password_hash(mode.as_deref() == Some("zhibang"))?;
+    let port = match launch.port {
+        Some(port) => port,
+        None => std::env::var("SALES_PORT")
+            .ok()
+            .map(|p| p.parse::<u16>())
+            .transpose()?
+            .unwrap_or(3000),
+    };
+    if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(file)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+    let db = SqlitePool::connect_with(options).await?;
+    sqlx::migrate!().run(&db).await?;
+    let overrides = zhibang_settings::startup_overrides(&db)
+        .await
+        .map_err(|e| e.1)?;
+    let zhibang_url = zhibang_settings::saved_url(&db)
+        .await
+        .map_err(|e| e.1)?
+        .or_else(|| launch.zhibang_url.clone())
+        .or_else(|| zhibang_settings::configured(&overrides, "ZHIBANG_URL"));
+    let settings = |name: &str| match name {
+        "SALES_CATALOG" => mode.clone(),
+        "ZHIBANG_URL" => zhibang_url.clone(),
+        _ => zhibang_settings::configured_with_fields(
+            &overrides,
+            name,
+            catalog_fields.as_deref(),
+            zhibang_url.as_deref(),
+        ),
+    };
+    let catalog = Catalog::configure(&settings, catalog_fields.clone()).map_err(|e| e.1)?;
+    let auth = Auth::configure(
+        matches!(catalog, Catalog::Demo),
+        admin_hash,
+        launch.insecure_http,
+    )
+    .map_err(|e| e.1)?;
+    if matches!(catalog, Catalog::Demo) {
+        sqlx::raw_sql(include_str!("../demo/seed.sql"))
+            .execute(&db)
+            .await?;
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    println!("Sales ordering: http://{}", listener.local_addr()?);
+    let web = launch
+        .web_dist
+        .or_else(|| std::env::var_os("SALES_WEB_DIST").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("web/dist"));
+    let order_number_prefix =
+        order_number_prefix(settings("SALES_ORDER_NUMBER_PREFIX")).map_err(|error| error.1)?;
+    let state = AppState {
+        db,
+        catalog,
+        auth,
+        order_number_prefix,
+    };
+    zhibang_settings::load(&state)
+        .await
+        .map_err(|error| error.1)?;
+    directory::start_refresh(state.catalog.clone(), state.auth.clone());
+    fulfillment::start_shipment_refresh(state.clone());
+    axum::serve(listener, app(state, web)).await?;
+    Ok(())
+}

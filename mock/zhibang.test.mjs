@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createMock, mockContractFields, paths } from './zhibang.mjs'
+
+test('mock logs requests without credentials and models catalog, contracts and duplicates', () => {
+  const logs = []
+  const handle = createMock({ log: entry => logs.push(JSON.parse(entry)), contractListJsonText: true })
+  const post = (path, body, headers) => handle({ path, body, headers, method: 'POST' })
+  const fields = values => Object.entries(values).map(([id, val]) => ({ id, val }))
+
+  assert.equal(post(paths.customers, { cmdkey: 'refresh' }).status, 401)
+  const login = post(paths.login, {
+    datas: fields({ user: 'txt:mock', password: 'txt:mock-password', serialnum: 'txt:testserial' }),
+  })
+  assert.equal(login.body.header.status, 0)
+  const session = login.body.header.session
+  const list = (path, filters) => post(path, { session, cmdkey: 'refresh', datas: fields(filters) })
+  assert.deepEqual(list(paths.customers, { telord: '2' }).body.body.source.table.rows.map(r => r[0]), [2])
+  assert.equal(list(paths.products, { company: '1', ords: '1' }).body.body.source.table.rows[0][5], 92)
+  assert.equal(list(paths.products, { company: '2', ords: '1' }).body.body.source.table.rows[0][5], 98)
+  assert.equal(list(paths.products, { searchKey: '发糕' }).body.body.source.table.page.recordcount, 1)
+
+  const row = { ProductCode: 'DEMO-001', ProductName: '荞麦窝窝头', productUnitName: '箱',
+    InvoiceTypeName: '增值税专用发票', Discount: 1, Concessions: 0, TaxRate: 13, IsTax: 1 }
+  const contract = { HTId: 'MOCK-01', Title: '模拟合同', CompanyName: '禾川商贸（模拟）',
+    SignDate: '2026-12-01', BeginDate: '2026-12-01', Currency: '人民币', SortName: '产品销售', StatusName: '生效执行中',
+    PaymentStatus: 1, PaybackMode: 1, InvoiceStatus: 2, InvoiceMode: 0,
+    [mockContractFields.rebateAmount]: 18.4,
+    [mockContractFields.giftSummary]: '搭赠 1 行，数量及政策见赠品明细',
+    contractList: [{ ...row, Num: 10, Price: 92 }, { ...row, Num: 2, Price: 0, Intro: '搭赠' }] }
+  const headers = { 'zbapi-token': session }
+  assert.equal(post(paths.contractAdd, contract).body.Code, 400)
+  assert.equal(post(paths.contractAdd, contract, headers).body.Code, 300)
+  contract.contractList = JSON.stringify(contract.contractList)
+  const missingTax = JSON.parse(contract.contractList)
+  delete missingTax[0].TaxRate
+  assert.equal(post(paths.contractAdd, { ...contract, contractList: JSON.stringify(missingTax) }, headers).body.Code, 4001)
+  const missingDiscount = JSON.parse(contract.contractList)
+  delete missingDiscount[0].Discount
+  assert.equal(post(paths.contractAdd, { ...contract, contractList: JSON.stringify(missingDiscount) }, headers).body.Code, 300)
+  assert.equal(post(paths.contractAdd, contract, headers).body.Code, 200)
+  assert.equal(post(paths.contractAdd, contract, headers).body.Code, 300)
+  const listRow = list(paths.contractList, { htbh: 'MOCK-01' }).body.body.source.table.rows[0]
+  const detail = post(paths.contractDetail, { ord: listRow[0] }, headers)
+  assert.equal(detail.body.Data.Htid, 'MOCK-01')
+  for (const field of Object.values(mockContractFields)) {
+    assert.equal(detail.body.Data[field], contract[field])
+  }
+  assert.deepEqual(detail.body.Data.contractlist.map(line => line.num1), [10, 2])
+  assert.equal(detail.body.Data.contractlist[1].Intro, '搭赠')
+  assert.equal(logs.find(log => log.path === paths.contractAdd && log.code === 200).request.items[1].quantity, 2)
+  const logOutput = JSON.stringify(logs)
+  assert(!logOutput.includes('mock-password'))
+  assert(!logOutput.includes(session))
+})

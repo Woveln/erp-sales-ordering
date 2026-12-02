@@ -1,0 +1,233 @@
+# 销售开单生产部署指南
+
+本文以一台能访问智邦的 Linux 内网服务器为例，使用 systemd 托管 Rust 服务，React 和 API 由同一个服务提供。应用固定监听本机回环地址。员工通过智邦登录，后续档案请求使用员工自己的会话。合同写入、客户入口账号和发货同步分别通过部署配置启用。
+
+## 1. 部署前准备
+
+- 使用 GitHub 私有仓库指定的交付提交，准备可用的 Rust、Node.js 22、npm、curl、C 编译器及 SQLite 命令行。服务机器需要 curl，Node.js 和编译工具可装在构建机。
+- 确认部署主机能访问真实智邦实例。使用获授权的智邦账号验证每个岗位的客户和商品可见范围。智邦链路优先使用 HTTPS。智邦只提供 HTTP 时，将该链路留在受控内网。开单入口使用 HTTPS。
+- 向智邦管理员取得真实客户和产品列表响应中的 `source.table.cols[].id` 样本。需要核实商品实际成交价和单位，并确认合同明细如何接收单据票据类型。商品税率不从商品档案读取。模拟服务字段 ID 仅适用于模拟联调。
+- 定义业务使用者、入口认证、数据库备份和恢复责任。普通员工可录入和撤回本人未审核订单。审核员与财务通过岗位配置授权，历史订单也按可见客户范围查询。
+
+## 2. 构建与安装
+
+在项目根目录执行：
+
+```bash
+cargo xtask build
+```
+
+在目标机创建用户并安装本次发行文件：
+
+```bash
+sudo useradd --system --home-dir /var/lib/sales-ordering --shell /usr/sbin/nologin sales-ordering
+sudo install -d -m 0755 /opt/sales-ordering /opt/sales-ordering/web
+sudo install -m 0755 target/release/sales-ordering /opt/sales-ordering/sales-ordering
+sudo cp -a web/dist /opt/sales-ordering/web/
+sudo install -d -m 0750 /etc/sales-ordering
+sudo install -m 0600 /dev/null /etc/sales-ordering/production.env
+sudoedit /etc/sales-ordering/production.env
+```
+
+首次安装执行 `useradd` 和环境文件创建。升级时保留已有账号和环境文件。不要用上面的空文件命令覆盖既有配置。
+
+本地管理员密码由部署方设置。下例通过标准输入生成 Argon2id 哈希，将输出填入配置文件并限制访问。密码无需写入配置。
+
+```bash
+read -rs -p 'Admin password: ' SALES_ADMIN_INPUT
+printf '\n'
+printf '%s\n' "$SALES_ADMIN_INPUT" | /opt/sales-ordering/sales-ordering hash-admin-password
+unset SALES_ADMIN_INPUT
+```
+
+环境文件内容如下。尖括号表示必须替换成现场的值。按 systemd EnvironmentFile 的语法填写，字段映射示例中的单引号用于保留 JSON 内部的双引号。
+
+```ini
+SALES_CATALOG=zhibang
+SALES_PORT=3000
+SALES_DB_PATH=/var/lib/sales-ordering/sales.sqlite
+SALES_WEB_DIST=/opt/sales-ordering/web/dist
+ZHIBANG_URL=https://<智邦内网主机与端口>
+SALES_ADMIN_PASSWORD_HASH='<上一步输出的 Argon2id 哈希串>'
+SALES_COOKIE_SECURE=1
+ZHIBANG_CATALOG_FIELDS='{"customer_id":"<客户ID列>","customer_name":"<客户名称列>","address":"<地址列>","product_id":"<商品ID列>","product_code":"<商品编号列>","product_name":"<商品名称列>","unit":"<销售单位列>","price":"<客户含税单价列>"}'
+```
+
+`address` 缺失时由开单员填写。要按客户编码检索，配置 `customer_code`，要在下拉选择客户类别，配置 `customer_category`，值都取实际客户列表列 ID。类别选项由返回的客户类别去重得到。`price` 需以元返回。订单头的票据类型由开单员按本单实际情况填写，并用于合同明细的 `InvoiceTypeName`；本系统不读取或计算商品税率。生产数据库保存交易快照、规则和返利明细。选品和试算使用当前智邦会话的短期查询缓存，正式提交和重新提交实时核对客户资料和价格。
+
+表单档案快照默认每 300 秒分页刷新。管理员可在「系统设置 → 智邦高级设置」修改档案同步及查询缓存时间，也可设置 `ZHIBANG_CATALOG_SYNC_SECONDS`。开单查询缓存按智邦会话和查询条件隔离，商品查询再按客户区分。到期后按需查询智邦，查询失败会返回错误。新会话首次打开档案下拉时按需加载。为本地管理员的档案选择及客户自助查询配置专用只读账号 `ZHIBANG_CATALOG_SYNC_USER` 和 `ZHIBANG_CATALOG_SYNC_PASSWORD`。客户价与档案可见范围须在启用客户入口前核实。档案快照遇到短暂拉取故障时保留上一次完整快照，鉴权失效时清除对应快照。当前以登录名记录操作员，重命名账号时需核对存量订单归属。
+
+### 岗位和客户账号
+
+`SALES_ACCOUNT_ACCESS` 是按登录名索引的 JSON 对象。以下 ID 和名称仅用于说明结构。
+
+```ini
+SALES_ACCOUNT_ACCESS='{"reviewer":{"review_customers":[101,102]},"sales":{"manual_order":true},"finance":{"finance":true},"buyer":{"customer_id":101,"password_hash":"<Argon2id 哈希>"}}'
+```
+
+审核、手工开单和财务岗位账号使用本人智邦凭据。未授予审核范围的员工不能审核或退回订单。客户账号由部署方为每个登录名配置一个智邦客户 ID，密码哈希使用同一个 `hash-admin-password` 命令生成。移除账号或调整授权后重启应用即可清除旧会话。销售端在选择客户和商品时使用智邦赋予的数据范围。上线前对照业务账户逐一验证。
+
+### 原点实例已核实的列
+
+```ini
+ZHIBANG_CATALOG_FIELDS='{"customer_id":"ord","customer_name":"name","customer_category":"sortname","customer_detail_address":"address","customer_detail_code":"khid","product_id":"ord","product_code":"cpbh","product_name":"cpname","product_model":"cpxh","unit":"unitname","unit_id":"unitjb","unit_names":"units","price":"price2jy","unit_prices":"unitPrices"}'
+ZHIBANG_CONTRACT_LIST_FIELDS='{"number":"htid","customer":"khmc","id":"ord"}'
+```
+
+本次读取的原点商品列表和商品详情没有返回票种或税率列，业务方也确认智邦商品没有票税信息。因此本系统移除商品级票种、税率读取与维护，订单头由开单员填写本单票据类型，并将该值传入智邦合同明细。`ZHIBANG_CATALOG_FIELDS` 不再配置商品票税列；旧的 `ZHIBANG_CATALOG_INVOICE_TERMS` 和本地已保存票税组合不再使用。客户专价应使用获授权的合成测试数据或测试账套核验。
+
+管理员可在「系统设置 → 智邦连接」保存专用只读档案同步账号。系统验证账号能读取客户和商品档案后即时生效。网页配置绑定到当前智邦地址，密码不会由页面或设置查询接口返回。可在「智邦高级设置」维护档案、合同和发货映射、同步间隔及订单编号前缀，这些设置保存后重启服务生效。
+
+网页保存的档案同步凭据加密存入数据库。恢复备份时，需要同时恢复数据库旁的 `*.credentials.key`，并限制服务运行账号和管理员读取该文件。旧的档案同步环境变量仍可作为初始配置。登录权限、发货同步账号和服务基础配置由部署环境管理。
+
+## 3. 注册服务
+
+在 `/etc/systemd/system/sales-ordering.service` 写入：
+
+```ini
+[Unit]
+Description=Sales Ordering
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sales-ordering
+Group=sales-ordering
+StateDirectory=sales-ordering
+StateDirectoryMode=0750
+WorkingDirectory=/opt/sales-ordering
+EnvironmentFile=/etc/sales-ordering/production.env
+ExecStart=/opt/sales-ordering/sales-ordering
+Restart=on-failure
+RestartSec=3
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
+```
+
+启动，检查服务、静态页面和档案接口：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now sales-ordering
+sudo systemctl status sales-ordering
+sudo journalctl -u sales-ordering -n 80 --no-pager
+curl -fsS http://127.0.0.1:3000/api/health
+curl -fsSI http://127.0.0.1:3000/
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/api/customers
+```
+
+最后一个命令在未登录时应返回 401。随后通过 HTTPS 页面用获授权的智邦测试账号登录并选品，核对返回的客户价、单位、订单金额和月度返利，并验证开单员填写的单据票据类型进入合同明细。健康检查只表示应用存活，需通过客户查询和商品试算验证智邦实际连通。
+
+## 4. 给内部用户访问
+
+复用已有企业网关或同机反向代理，通过内网 HTTPS 域名将整个站点代理至 `http://127.0.0.1:3000`。认证须覆盖页面、静态资源和 `/api/`。使用 Nginx 时可在已经启用企业认证的 HTTPS 站点中添加：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+此片段依赖已配置的 TLS 与网关认证。网关仅放行受控内部用户。应用内仍按自己的登录和订单归属判断权限。验收时分别用已授权和未授权会话访问页面及 API。智邦端口和应用回环端口不对公网开放。
+
+## 5. 备份与升级
+
+升级前保留上版二进制、前端构建及数据库备份。SQLite 运行中用 SQLite 的备份命令创建一致副本，下例目录应先创建并限制访问：
+
+```bash
+sudo sqlite3 /var/lib/sales-ordering/sales.sqlite \
+  ".backup '/受限备份目录/sales-before-release.sqlite'"
+```
+
+安装新二进制和新前端后重启。程序启动时应用数据库迁移。检查日志、健康、前端页面及档案试算。如果新版本的迁移不能与旧二进制兼容，需要停止应用并从备份恢复后再回滚程序。恢复数据库会丢弃备份之后的写入，应由业务负责人确认。定期在隔离环境试做恢复。
+
+获授权员工在开单确认时可直接创建智邦合同；其他已审核订单仍可由授权人员在订单详情提交。合同读回核对通过后，系统记录合同编号及内部 ID。手工登记入口用于未发起系统写入的订单。正式启用前，用真实测试实例确认必填项、源单号查重、字段映射、赠品写入、合同打印及下游出库发货。
+
+## 6. 返利、搭赠与合同字段联调
+
+- 政策维护人员需要搜索智邦档案时，在 `SALES_POLICY_OPERATORS` 填写获授权的既有智邦登录名（逗号分隔）。客户和商品查询沿用本人智邦会话，本地订单沿用本人归属。需要按客户类别维护规则时，在 `ZHIBANG_CATALOG_FIELDS` 中配置 `customer_category`，值取现场客户列表列 ID。
+- 原点生物生产实例于 2026-12-01 新增了两个非必填合同头字段。既有「返利金额」继续沿用原配置。新增字段在一张未保存的新合同表单中可分别录入 `12.34` 元和搭赠说明，录入后合同总额及优惠后总额仍为 `0.00`。
+
+| 合同头字段 | 智邦配置 | 合同新增 API 键 |
+| --- | --- | --- |
+| 订单确认返利金额 | 总价，公式留空。API Help 类型为 float | `!B__SysCusmf_0_11001_3972_0` |
+| 搭赠说明 | 单行文本，50 字。API Help 类型为 string | `!B__SysCusmf_0_11001_3973_0` |
+
+原点生物生产实例的合同预览映射如下。其他实例按各自合同新增 Help 配置。
+
+```ini
+ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","gift_summary":"!B__SysCusmf_0_11001_3973_0"}'
+```
+
+连接原点智邦 `http://erp.example.invalid:8080` 时，程序内置合同回查和写入配置。合同默认使用产品销售、生效执行中、人民币、自动生成汇总收款计划、明细开票和出库自动开票。原点票据下拉使用智邦销售开单页中的票据选项与税率。选延后开票时改用手动开票计划。其他智邦实例需设置 `ZHIBANG_CONTRACT_LIST_FIELDS` 和 `ZHIBANG_CONTRACT_WRITE`。管理员可在高级设置覆盖内置值或清除合同写入配置，保存后重启服务。除合同分类、状态、币种、收款和开票参数外，`ZHIBANG_CONTRACT_WRITE` 还可配置：
+
+- `header_fields`：部门、销售人员、业务类型、收货人和收货电话对应的合同头字段键。
+- `detail_fields`：辅助单位、辅助数量、仓库、库位、出库方式和积分对应的合同明细字段键。
+- `detail_discount`：合同详情返回的明细优惠字段；有整单优惠时必须配置，以便写入并读回核对。
+- `deferred_invoice_status`：延后开票时使用的开票计划。`deferred_invoice_mode` 可单独覆盖延后时的开票类型。
+- `detail_total`、`detail_price`、可选 `detail_unit`、`contract_list_json_text`：详情响应字段及明细传输格式。旧配置中的 `detail_tax_rate` 被忽略，不再用于写入或回读。
+
+这些合同字段键必须从目标智邦实例的新增接口帮助或实际详情列中核实。开单中有值却未映射的字段会在写入前被拒绝，避免静默遗漏。原点实例已实测明细须以 JSON 文本传入，详情单位字段为 `Unit`、价格为 `priceAfterTax`、总额为 `Money1`；本系统不再提交商品税率字段。合同备注使用智邦原生 `Remark`，不映射到自定义字段。物流公司和运费由智邦独立物流单据处理，本系统不把它们加入合同载荷。整单优惠、比例返利、零价搭赠和商品明细均需与回读结果一致。旧配置中如仍保留 `carrier_field`，当前版本会忽略该键；建议删除以免造成误解。
+
+`ZHIBANG_CONTRACT_POLICY_FIELDS` 可选，用于映射本系统算出的订单确认返利合计和搭赠摘要。默认保留在本系统，搭赠商品以独立零价明细写入合同。旧「政策」和「单件返利金额」字段不用配置。
+
+合同状态、收款计划、开票和预生产参数必须按目标实例策略单独核对。在获授权的测试账套验证合同新增副作用，包括自动收款计划、赠品识别、打印、出库和发货；不得将计划记录表述为已完成收款。现场试写参数及单据记录未随仓库迁移。模拟列名和参数见[模拟联调指南](zhibang-mock.md)。
+
+合同号由本地订单号确定。写入请求发出前持久化请求，超时或连接中断后只能回查同一编号。若列表显示不完整、返回多个同编号合同或详情与订单不符，订单保持待核对。智邦已入库但暂未能读回时，使用「核对写入结果」继续查同一合同。
+
+- 真正启用合同写入前，在授权测试账套验证新增请求和详情读回。搭赠数量以独立商品行及单位为准，行备注展示搭赠及政策。用测试合同核对打印、出库和发货对零价赠品行的处理，以及金额是否按实售商品行计算。
+- 月末由财务在「月度返利」选择月份并导出全公司月末汇总，再依据汇总和订单明细手工制证。搭赠工作表记录审核承诺数量，需要另行和智邦实际出库、发货核对。
+
+## 7. 履约导入和发货同步
+
+订单详情读取 `GET /api/orders/{order_id}/fulfillment`。员工和客户按订单权限查看，客户响应隐藏智邦内部编号和诊断字段。生产计划和发货分别保存最近一次可靠结果和最近一次尝试。超过 24 小时的成功快照显示待更新，失败时保留上次数据。
+
+在核实合同编号、智邦内部 ID 和业务页面明细后，本地管理员可向相同路径 POST 整批履约快照。人工关联只有合同编号时，第一次成功导入可补齐核实过的智邦内部 ID。同一时间的相同数据可安全重试，迟到的旧快照会被拒绝。一次快照只能覆盖一份合同及一个业务区段。
+
+```json
+{
+  "contract_number": "EXAMPLE-SO-001",
+  "contract_id": "123",
+  "source": "正式计划详情核对",
+  "observed_at": "2026-12-01T08:00:00+08:00",
+  "update": {
+    "section": "production",
+    "plans": [{
+      "id": "45",
+      "number": "PLAN-001",
+      "title": "示例正式计划",
+      "approval_status": "已审批",
+      "contract_ids": ["123"],
+      "preplan_numbers": ["PRE-001"],
+      "lines": [{
+        "id": "1",
+        "contract_id": "123",
+        "product_code": "SAMPLE",
+        "product_name": "示例商品",
+        "unit": "箱",
+        "quantity_millis": 2500,
+        "delivery_date": "2026-12-05"
+      }]
+    }]
+  }
+}
+```
+
+`quantity_millis` 用千分之一销售单位表示，示例为 2.5 箱。只有明确归属当前合同的明细可显示给该订单。发货段用 `{"section":"shipment","shipments":[...]}`，每个发货单提供 `id`、`number`、`shipped_date` 和同结构的 `lines`。完整核实为空时提交空数组。读取不全时提交 `{"section":"failure","failed_section":"production","issue":"incomplete"}`。可用的错误分类为 `unavailable`、`incomplete`、`access_denied` 和 `format_changed`。
+
+使用智邦发货 OpenAPI 时，分别从已验证的列表和明细响应取得列 ID，并配置只读账号。以下值需替换为实际列 ID。
+
+```ini
+ZHIBANG_SHIPMENT_USER=<智邦只读账号>
+ZHIBANG_SHIPMENT_PASSWORD=<只读账号密码>
+ZHIBANG_SHIPMENT_SYNC_SECONDS=900
+ZHIBANG_SHIPMENT_FIELDS='{"id":"<发货ID>","number":"<发货编号>","actual_date":"<实发日期>","line_id":"<明细ID>","line_contract_id":"<明细关联合同ID>","product_code":"<产品编号>","product_name":"<产品名称>","unit":"<销售单位>","quantity":"<实发数量>"}'
+```
+
+后台每轮处理最多八份已核实关联的合同，每份查询超时 30 秒。管理员也可通过 `POST /api/orders/{order_id}/fulfillment/refresh-shipment` 手动刷新。返回缺少分页总数、实发日期或行归属时记录失败并保留快照。移除 `ZHIBANG_SHIPMENT_FIELDS` 并重启即可关闭自动读取。正式计划继续使用核实后的快照导入，等待能稳定提供正式计划、关联合同和行归属的数据源。
+
+参考 [systemd 参数说明](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) 和 [Nginx 代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。

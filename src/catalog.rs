@@ -1,0 +1,1459 @@
+use super::{Customer, Error, Product, Result};
+use axum::http::{StatusCode, Uri};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io::Write,
+    process::{Command, Stdio},
+    sync::{Arc, RwLock},
+};
+use uuid::Uuid;
+mod query_cache;
+mod shipment;
+
+const CUSTOMERS: &str = "/sysa/mobilephone/salesmanage/custom/list.asp";
+const CUSTOMER_DETAIL: &str = "/sysa/mobilephone/salesmanage/custom/add.asp?edit=1";
+const PRODUCTS: &str = "/sysa/mobilephone/salesmanage/product/billlist.asp";
+const CONTRACTS: &str = "/sysa/mobilephone/salesmanage/contract/billlist.asp";
+const CONTRACT_ADD: &str = "/webapi/v3/sale/contract/add";
+const CONTRACT_DETAIL: &str = "/webapi/v3/sales/contract/detail";
+const CONTRACT_PAGE_SIZE: usize = 50;
+
+#[derive(Clone, Default)]
+struct CustomerDetail {
+    address: Option<String>,
+    code: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ContractColumns {
+    number: String,
+    customer: String,
+    id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ContractPolicyFields {
+    rebate_amount: String,
+    gift_summary: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum ContractLookup {
+    Found { number: String, id: String },
+    NotFound,
+    Ambiguous,
+    CustomerMismatch,
+    Incomplete,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct ConnectionTest {
+    pub(super) reachable: bool,
+    pub(super) http_status: u16,
+    pub(super) endpoint: String,
+}
+
+#[derive(Clone)]
+pub(super) enum Catalog {
+    Demo,
+    Live(Arc<LiveCatalog>),
+    Unconfigured,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CatalogRead {
+    Cached,
+    Fresh,
+}
+
+impl Catalog {
+    pub(super) fn shipment_interval(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Live(live) => live.shipment.as_ref().map(|config| config.interval),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn shipped_for(
+        &self,
+        contract: &str,
+    ) -> Result<Vec<super::fulfillment::Shipment>> {
+        if let Self::Live(live) = self
+            && let Some(config) = &live.shipment
+        {
+            return config.read(live, contract).await;
+        }
+        Err(unconfigured())
+    }
+
+    pub(super) async fn customer_session(&self) -> Result<Option<String>> {
+        match self {
+            Self::Demo => Ok(None),
+            Self::Live(live) => live.directory().readonly_session(live).await.map(Some),
+            Self::Unconfigured => Err(unconfigured()),
+        }
+    }
+
+    pub(super) fn contract_write_settings(&self) -> Option<&super::contract_write::Settings> {
+        match self {
+            Self::Live(live) if live.url() == live.contract_write_origin => {
+                live.contract_write.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn zhibang_url(&self) -> Option<String> {
+        match self {
+            Self::Live(live) => live.url(),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn set_zhibang_url(&self, value: &str) -> Result<()> {
+        match self {
+            Self::Live(live) => {
+                live.set_url(value)?;
+                live.directory.clear_snapshots().await;
+                Ok(())
+            }
+            _ => Err(unconfigured()),
+        }
+    }
+
+    pub(super) async fn test_zhibang_url(&self, value: &str) -> Result<ConnectionTest> {
+        let Self::Live(live) = self else {
+            return Err(unconfigured());
+        };
+        LiveCatalog::validate_url(value)?;
+        live.probe_url(value).await
+    }
+
+    pub(super) async fn add_contract(&self, token: Option<&str>, payload: Value) -> Result<()> {
+        self.contract_document(token, CONTRACT_ADD, payload).await?;
+        Ok(())
+    }
+
+    pub(super) async fn contract_detail(&self, token: Option<&str>, id: &str) -> Result<Value> {
+        let id = id
+            .parse::<i64>()
+            .map_err(|_| upstream("智邦合同内部 ID 无效"))?;
+        let doc = self
+            .contract_document(token, CONTRACT_DETAIL, json!({"ord":id}))
+            .await?;
+        Ok(doc["Data"].clone())
+    }
+
+    async fn contract_document(
+        &self,
+        token: Option<&str>,
+        path: &str,
+        data: Value,
+    ) -> Result<Value> {
+        let Self::Live(live) = self else {
+            return Err(unconfigured());
+        };
+        let token = require_token(token)?;
+        let base = live.url();
+        if path == CONTRACT_ADD && base != live.contract_write_origin {
+            return Err(Error::conflict(
+                "智邦连接地址已变更，请重启开单服务后再提交合同",
+            ));
+        }
+        let (status, doc) = live
+            .post_at(base.as_deref(), path, data, Some(token))
+            .await?;
+        match integer(&doc["Code"]) {
+            Some(200) if status.is_success() => Ok(doc),
+            Some(4001) if path == CONTRACT_ADD && status.is_success() => {
+                let message = doc["Msg"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect::<String>();
+                Err(Error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("智邦校验拒绝新增合同：{message}"),
+                ))
+            }
+            Some(400) => Err(Error(
+                StatusCode::UNAUTHORIZED,
+                "智邦会话失效，请重新登录".into(),
+            )),
+            _ if status == StatusCode::UNAUTHORIZED => Err(Error(
+                StatusCode::UNAUTHORIZED,
+                "智邦会话失效，请重新登录".into(),
+            )),
+            _ if status == StatusCode::FORBIDDEN => {
+                Err(Error(StatusCode::FORBIDDEN, "智邦拒绝该合同操作".into()))
+            }
+            _ => Err(upstream("智邦未确认合同操作成功")),
+        }
+    }
+
+    pub(super) fn fill_contract_policy_fields(
+        &self,
+        contract: &mut Value,
+        rebate_cents: i64,
+        gift_summary: &str,
+    ) {
+        if let Self::Live(live) = self
+            && let Some(fields) = &live.contract_policy_fields
+        {
+            contract[&fields.rebate_amount] = json!(rebate_cents as f64 / 100.);
+            contract[&fields.gift_summary] = json!(gift_summary);
+        }
+    }
+
+    pub(super) fn contract_policy_keys(&self) -> Option<(&str, &str)> {
+        let Self::Live(live) = self else {
+            return None;
+        };
+        let fields = live.contract_policy_fields.as_ref()?;
+        Some((&fields.rebate_amount, &fields.gift_summary))
+    }
+
+    pub(super) fn can_lookup_contracts(&self) -> bool {
+        matches!(self, Self::Live(live) if live.contract_columns.is_some())
+    }
+
+    pub(super) async fn lookup_contract(
+        &self,
+        token: Option<&str>,
+        number: &str,
+        customer: &str,
+    ) -> Result<ContractLookup> {
+        if let Self::Live(live) = self
+            && let Some(columns) = &live.contract_columns
+        {
+            return live
+                .lookup_contract(require_token(token)?, number, customer, columns)
+                .await;
+        }
+        Err(Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "智邦合同回查尚未配置".into(),
+        ))
+    }
+
+    pub(super) async fn login(&self, username: &str, password: &str) -> Result<String> {
+        match self {
+            Self::Live(live) => live.login(username, password).await,
+            _ => Err(unconfigured()),
+        }
+    }
+
+    pub(super) fn configure(
+        settings: &impl Fn(&str) -> Option<String>,
+        launch_catalog_fields: Option<String>,
+    ) -> Result<Self> {
+        match settings("SALES_CATALOG").as_deref() {
+            Some("demo") => Ok(Self::Demo),
+            Some("zhibang") => {
+                let mut live = LiveCatalog::configure(settings)?;
+                live.launch_catalog_fields = launch_catalog_fields;
+                Ok(Self::Live(Arc::new(live)))
+            }
+            Some(other) if other != "unconfigured" => Err(Error::bad("SALES_CATALOG 值无效")),
+            _ => Ok(Self::Unconfigured),
+        }
+    }
+
+    pub(super) async fn customers(
+        &self,
+        token: Option<&str>,
+        id: Option<i64>,
+        query: &str,
+    ) -> Result<Vec<Customer>> {
+        match self {
+            Self::Demo => Ok([
+                Customer {
+                    id: 1,
+                    code: Some("C001".into()),
+                    category: Some("经销商".into()),
+                    name: "禾川商贸（演示）".into(),
+                    address: "演示地址 · 苏州市工业园区".into(),
+                },
+                Customer {
+                    id: 2,
+                    code: Some("C002".into()),
+                    category: Some("零售客户".into()),
+                    name: "南浦食品（演示）".into(),
+                    address: "演示地址 · 上海市浦东新区".into(),
+                },
+                Customer {
+                    id: 3,
+                    code: Some("C003".into()),
+                    name: "北辰商贸（演示）".into(),
+                    address: "演示地址 · 杭州市".into(),
+                    category: Some("经销商".into()),
+                },
+            ]
+            .into_iter()
+            .filter(|c| {
+                id.is_none_or(|wanted| wanted == c.id)
+                    && (c.name.contains(query)
+                        || c.code.as_deref().is_some_and(|code| {
+                            code.to_lowercase().contains(&query.to_lowercase())
+                        }))
+            })
+            .collect()),
+            Self::Live(live) => {
+                live.cached_customers(require_token(token)?, id, query, CatalogRead::Cached)
+                    .await
+            }
+            Self::Unconfigured => Err(unconfigured()),
+        }
+    }
+
+    pub(super) async fn order_customer(
+        &self,
+        token: Option<&str>,
+        id: i64,
+        read: CatalogRead,
+    ) -> Result<Option<Customer>> {
+        if let Self::Live(live) = self {
+            let token = require_token(token)?;
+            let mut customer = live
+                .cached_customers(token, Some(id), "", read)
+                .await?
+                .into_iter()
+                .next();
+            if let Some(customer) = &mut customer
+                && ["customer_detail_address", "customer_detail_code"]
+                    .iter()
+                    .any(|key| live.fields.contains_key(*key))
+            {
+                let detail = live
+                    .query_cache()
+                    .customer_details
+                    .get(
+                        (token.to_owned(), id),
+                        live.directory.interval(),
+                        matches!(read, CatalogRead::Fresh),
+                        live.customer_detail(token, id),
+                    )
+                    .await?;
+                if let Some(address) = detail.address {
+                    customer.address = address;
+                }
+                if detail.code.is_some() {
+                    customer.code = detail.code;
+                }
+            }
+            return Ok(customer);
+        }
+        Ok(self
+            .customers(token, Some(id), "")
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    pub(super) async fn products(
+        &self,
+        token: Option<&str>,
+        customer: i64,
+        ids: &[i64],
+        query: &str,
+        read: CatalogRead,
+    ) -> Result<Vec<Product>> {
+        match self {
+            Self::Demo => Ok([
+                demo_product(
+                    1,
+                    "DEMO-001",
+                    "荞麦窝窝头",
+                    if customer == 1 { 9200 } else { 9800 },
+                ),
+                demo_product(2, "DEMO-002", "红糖馒头", 8600),
+                demo_product(3, "DEMO-003", "杂粮发糕", 11200),
+            ]
+            .into_iter()
+            .filter(|p| {
+                (ids.is_empty() || ids.contains(&p.id))
+                    && (p.name.contains(query)
+                        || p.code.to_lowercase().contains(&query.to_lowercase()))
+            })
+            .collect()),
+            Self::Live(live) => {
+                let token = require_token(token)?;
+                let mut key_ids = ids.to_vec();
+                key_ids.sort_unstable();
+                key_ids.dedup();
+                live.query_cache()
+                    .products
+                    .get(
+                        (
+                            token.to_owned(),
+                            customer,
+                            key_ids.clone(),
+                            query.to_owned(),
+                        ),
+                        live.directory.interval(),
+                        matches!(read, CatalogRead::Fresh),
+                        live.products(token, customer, &key_ids, query),
+                    )
+                    .await
+            }
+            Self::Unconfigured => Err(unconfigured()),
+        }
+    }
+}
+
+fn require_token(token: Option<&str>) -> Result<&str> {
+    token.ok_or_else(|| {
+        Error(
+            StatusCode::FORBIDDEN,
+            "查询真实智邦资料需要用智邦账号登录".into(),
+        )
+    })
+}
+
+fn demo_product(id: i64, code: &str, name: &str, price_cents: i64) -> Product {
+    Product {
+        id,
+        code: code.into(),
+        name: name.into(),
+        unit: "箱".into(),
+        price_cents,
+        model: None,
+        stock: None,
+        auxiliary_unit: None,
+        minimum_quantity: 1,
+        quantity_multiple: 1,
+    }
+}
+
+fn unconfigured() -> Error {
+    Error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "请配置智邦档案接口或启动演示模式".into(),
+    )
+}
+
+fn upstream(message: &str) -> Error {
+    Error(StatusCode::BAD_GATEWAY, message.into())
+}
+
+pub(super) struct LiveCatalog {
+    base: RwLock<String>,
+    pub(super) launch_catalog_fields: Option<String>,
+    fields: HashMap<String, String>,
+    contract_columns: Option<ContractColumns>,
+    contract_policy_fields: Option<ContractPolicyFields>,
+    contract_write: Option<super::contract_write::Settings>,
+    contract_write_origin: Option<String>,
+    pub(super) connection_settings: tokio::sync::Mutex<()>,
+    query_cache: RwLock<Arc<CatalogQueryCache>>,
+    directory: super::directory::Directory,
+    shipment: Option<shipment::Configuration>,
+    #[cfg(test)]
+    transport: Option<TestTransport>,
+}
+
+type CustomerQuery = (String, Option<i64>, String);
+type CustomerDetailQuery = (String, i64);
+type ProductQuery = (String, i64, Vec<i64>, String);
+
+#[derive(Default)]
+struct CatalogQueryCache {
+    customers: query_cache::QueryCache<CustomerQuery, Vec<Customer>>,
+    customer_details: query_cache::QueryCache<CustomerDetailQuery, CustomerDetail>,
+    products: query_cache::QueryCache<ProductQuery, Vec<Product>>,
+}
+
+#[cfg(test)]
+type TestTransport = fn(&str, Value) -> Result<(StatusCode, Value)>;
+
+#[cfg(test)]
+pub(super) fn test_catalog(transport: TestTransport) -> Catalog {
+    Catalog::Live(Arc::new(LiveCatalog {
+        base: RwLock::new(String::new()),
+        launch_catalog_fields: None,
+        fields: [
+            "customer_id",
+            "customer_name",
+            "product_id",
+            "product_code",
+            "product_name",
+            "unit",
+            "price",
+        ]
+        .into_iter()
+        .map(|k| (k.into(), k.into()))
+        .collect(),
+        contract_columns: Some(ContractColumns {
+            number: "htbh".into(),
+            customer: "CompanyName".into(),
+            id: "ord".into(),
+        }),
+        contract_policy_fields: Some(ContractPolicyFields {
+            rebate_amount: "!B__SysCusmf_0_11001_9001_0".into(),
+            gift_summary: "!B__SysCusmf_0_11001_9002_0".into(),
+        }),
+        contract_write: None,
+        contract_write_origin: None,
+        connection_settings: Default::default(),
+        query_cache: Default::default(),
+        directory: super::directory::Directory::default(),
+        shipment: None,
+        transport: Some(transport),
+    }))
+}
+
+impl LiveCatalog {
+    pub(super) fn configure(settings: &impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let required = |name| {
+            settings(name)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::bad("智邦客户及商品字段映射不能为空"))
+        };
+        let base = settings("ZHIBANG_URL")
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .to_owned();
+        if !base.is_empty() {
+            Self::validate_url(&base)?;
+        }
+        let fields: HashMap<String, String> =
+            serde_json::from_str(&required("ZHIBANG_CATALOG_FIELDS")?)
+                .map_err(|_| Error::bad("智邦档案字段配置不是 JSON 对象"))?;
+        for key in [
+            "customer_id",
+            "customer_name",
+            "product_id",
+            "product_code",
+            "product_name",
+            "unit",
+            "price",
+        ] {
+            if fields.get(key).is_none_or(|v| v.trim().is_empty()) {
+                return Err(Error::bad(&format!("智邦档案字段配置缺少 {key}")));
+            }
+        }
+        if ["unit_names", "unit_prices"]
+            .iter()
+            .any(|key| fields.contains_key(*key))
+            && fields.get("unit_id").is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(Error::bad("智邦销售单位字典配置需要 unit_id"));
+        }
+        let contract_columns = settings("ZHIBANG_CONTRACT_LIST_FIELDS")
+            .map(|value| {
+                let columns: ContractColumns = serde_json::from_str(&value)
+                    .map_err(|_| Error::bad("智邦合同列表列映射需要 number、customer 和 id"))?;
+                let mut names = [&columns.number, &columns.customer, &columns.id];
+                names.sort_unstable();
+                if names.iter().any(|name| name.trim().is_empty())
+                    || names.windows(2).any(|pair| pair[0] == pair[1])
+                {
+                    return Err(Error::bad("智邦合同列表列 ID 须非空且互不相同"));
+                }
+                Ok(columns)
+            })
+            .transpose()?;
+        let contract_policy_fields = settings("ZHIBANG_CONTRACT_POLICY_FIELDS")
+            .map(|value| {
+                let fields: ContractPolicyFields = serde_json::from_str(&value).map_err(|_| {
+                    Error::bad("智邦合同政策映射需要 rebate_amount 和 gift_summary")
+                })?;
+                let valid = |field: &str| {
+                    field.strip_prefix("!B__SysCusmf_").is_some_and(|suffix| {
+                        !suffix.is_empty()
+                            && suffix.len() <= 80
+                            && suffix.bytes().all(|c| c.is_ascii_digit() || c == b'_')
+                    })
+                };
+                if fields.rebate_amount == fields.gift_summary
+                    || !valid(&fields.rebate_amount)
+                    || !valid(&fields.gift_summary)
+                {
+                    return Err(Error::bad("合同政策映射须填写两个不同的智邦自定义字段键"));
+                }
+                Ok(fields)
+            })
+            .transpose()?;
+        let contract_write =
+            super::contract_write::Settings::configure(settings("ZHIBANG_CONTRACT_WRITE"))?;
+        if contract_write.is_some() && contract_columns.is_none() {
+            return Err(Error::bad("启用智邦合同写入前须配置合同回查列"));
+        }
+        let contract_write_origin = (!base.is_empty()).then(|| base.clone());
+        Ok(Self {
+            base: RwLock::new(base),
+            launch_catalog_fields: None,
+            fields,
+            contract_columns,
+            contract_policy_fields,
+            contract_write,
+            contract_write_origin,
+            connection_settings: Default::default(),
+            query_cache: Default::default(),
+            directory: super::directory::Directory::configure(settings(
+                "ZHIBANG_CATALOG_SYNC_SECONDS",
+            ))?,
+            shipment: shipment::Configuration::configure(
+                settings("ZHIBANG_SHIPMENT_FIELDS"),
+                settings("ZHIBANG_SHIPMENT_SYNC_SECONDS"),
+            )?,
+            #[cfg(test)]
+            transport: None,
+        })
+    }
+
+    async fn post(&self, path: &str, data: Value) -> Result<(StatusCode, Value)> {
+        self.post_authenticated(path, data, None).await
+    }
+
+    async fn post_authenticated(
+        &self,
+        path: &str,
+        data: Value,
+        token: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
+        self.post_at(None, path, data, token).await
+    }
+
+    async fn post_at(
+        &self,
+        base: Option<&str>,
+        path: &str,
+        data: Value,
+        token: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
+        let started = std::time::Instant::now();
+        let mut http_status = None;
+        let response = self
+            .send_at(base, path, data, token, &mut http_status)
+            .await;
+        match &response {
+            Ok((status, body)) => super::audit::zhibang(
+                path,
+                Some(status.as_u16()),
+                integer(&body["Code"]).or_else(|| integer(&body["header"]["status"])),
+                "received",
+                started,
+            ),
+            Err(error) => super::audit::zhibang(path, http_status, None, &error.1, started),
+        }
+        response
+    }
+
+    async fn send_at(
+        &self,
+        base: Option<&str>,
+        path: &str,
+        data: Value,
+        token: Option<&str>,
+        http_status: &mut Option<u16>,
+    ) -> Result<(StatusCode, Value)> {
+        #[cfg(test)]
+        if let Some(transport) = self.transport {
+            return transport(path, data);
+        }
+        let base = base
+            .map(str::to_owned)
+            .or_else(|| self.url())
+            .filter(|base| !base.is_empty())
+            .ok_or_else(|| {
+                Error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "请先在系统设置中配置智邦地址".into(),
+                )
+            })?;
+        let url = format!("{}{path}", base);
+        let payload = serde_json::to_string(&data)?;
+        let (input, stdin_args) = match token {
+            Some(token) => {
+                if token.is_empty() || !token.bytes().all(|byte| (33..=126).contains(&byte)) {
+                    return Err(upstream("智邦会话格式无效"));
+                }
+                let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+                let config = format!(
+                    "header = \"ZBAPI-Token: {}\"\ndata-binary = \"{}\"\n",
+                    escape(token),
+                    escape(&payload)
+                );
+                (config, ["--config", "-"])
+            }
+            None => (payload, ["--data-binary", "@-"]),
+        };
+        let (status, body) = tokio::task::spawn_blocking(move || {
+            // Pass credentials and session data through stdin; never expose them in arguments.
+            let mut child = Command::new("curl")
+                .args([
+                    "-q",
+                    "--silent",
+                    "--noproxy",
+                    "*",
+                    "--proto",
+                    "=http,https",
+                    "--connect-timeout",
+                    "4",
+                    "--max-time",
+                    "12",
+                    "--max-filesize",
+                    "8388608",
+                    "--header",
+                    "Content-Type: application/json",
+                    "--write-out",
+                    "\n%{http_code}",
+                ])
+                .args(stdin_args)
+                .arg(&url)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| upstream("智邦适配器需要可执行的 curl"))?;
+            let sent = child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(input.as_bytes());
+            let output = child
+                .wait_with_output()
+                .map_err(|_| upstream("无法读取智邦响应"))?;
+            if sent.is_err() || !output.status.success() {
+                return Err(upstream("无法连接智邦、查询超时或响应超限"));
+            }
+            let separator = output
+                .stdout
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .ok_or_else(|| upstream("智邦响应缺少 HTTP 状态"))?;
+            let status = StatusCode::from_bytes(&output.stdout[separator + 1..])
+                .map_err(|_| upstream("智邦响应状态无效"))?;
+            let mut body = output.stdout;
+            body.truncate(separator);
+            Ok::<_, Error>((status, body))
+        })
+        .await
+        .map_err(|_| upstream("智邦档案读取失败"))??;
+        *http_status = Some(status.as_u16());
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Ok((status, Value::Null));
+        }
+        if !status.is_success() {
+            return Err(upstream("智邦返回 HTTP 错误"));
+        }
+        let value =
+            serde_json::from_slice(&body).map_err(|_| upstream("智邦返回不是有效的 JSON"))?;
+        Ok((status, value))
+    }
+
+    pub(super) fn validate_url(value: &str) -> Result<String> {
+        let base = value.trim().trim_end_matches('/');
+        let uri: Uri = base.parse().map_err(|_| Error::bad("智邦地址无效"))?;
+        if base.is_empty()
+            || !matches!(uri.scheme_str(), Some("http" | "https"))
+            || uri.host().is_none()
+            || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+            || uri.path() != "/"
+            || uri.query().is_some()
+        {
+            return Err(Error::bad(
+                "智邦地址须是 HTTP 或 HTTPS 服务根地址，不能包含接口路径或查询参数",
+            ));
+        }
+        Ok(base.to_owned())
+    }
+
+    pub(super) fn url(&self) -> Option<String> {
+        self.base
+            .read()
+            .ok()
+            .map(|value| value.clone())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn set_url(&self, value: &str) -> Result<()> {
+        let normalized = Self::validate_url(value)?;
+        *self
+            .base
+            .write()
+            .map_err(|_| upstream("智邦连接配置写入失败"))? = normalized;
+        self.invalidate_query_cache();
+        Ok(())
+    }
+
+    fn query_cache(&self) -> Arc<CatalogQueryCache> {
+        self.query_cache.read().expect("catalog cache lock").clone()
+    }
+
+    pub(super) fn invalidate_query_cache(&self) {
+        *self.query_cache.write().expect("catalog cache lock") = Arc::default();
+    }
+
+    async fn probe_url(&self, value: &str) -> Result<ConnectionTest> {
+        let url = format!("{}/webapi/v3/ov1/login", Self::validate_url(value)?);
+        let status = tokio::task::spawn_blocking(move || {
+            let output = Command::new("curl")
+                .args([
+                    "-q",
+                    "--silent",
+                    "--show-error",
+                    "--noproxy",
+                    "*",
+                    "--proto",
+                    "=http,https",
+                    "--connect-timeout",
+                    "4",
+                    "--max-time",
+                    "12",
+                    "--header",
+                    "Content-Type: application/json",
+                    "--data-binary",
+                    "@-",
+                    "--write-out",
+                    "\n%{http_code}",
+                    &url,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| upstream("智邦适配器需要可执行的 curl"))?;
+            let mut child = output;
+            child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(br#"{"datas":[]}"#)
+                .map_err(|_| upstream("无法发送智邦连接测试"))?;
+            let output = child
+                .wait_with_output()
+                .map_err(|_| upstream("无法读取智邦连接测试结果"))?;
+            if !output.status.success() {
+                return Err(upstream("无法连接智邦、连接测试超时或响应超限"));
+            }
+            let separator = output
+                .stdout
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .ok_or_else(|| upstream("智邦连接测试未返回 HTTP 状态"))?;
+            let code = std::str::from_utf8(&output.stdout[separator + 1..])
+                .ok()
+                .and_then(|text| text.trim().parse::<u16>().ok())
+                .ok_or_else(|| upstream("智邦连接测试未返回 HTTP 状态"))?;
+            Ok(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY))
+        })
+        .await
+        .map_err(|_| upstream("智邦连接测试失败"))??;
+        Ok(ConnectionTest {
+            reachable: status.is_success()
+                || status.is_redirection()
+                || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            http_status: status.as_u16(),
+            endpoint: "/webapi/v3/ov1/login".into(),
+        })
+    }
+
+    pub(super) async fn login(&self, username: &str, password: &str) -> Result<String> {
+        self.login_at(None, username, password).await
+    }
+
+    pub(super) async fn login_at(
+        &self,
+        base: Option<&str>,
+        username: &str,
+        password: &str,
+    ) -> Result<String> {
+        let serial = Uuid::new_v4().simple().to_string();
+        let (status, doc) = self
+            .post_at(
+                base,
+                "/webapi/v3/ov1/login",
+                json!({"datas":[
+                    {"id":"user","val":format!("txt:{username}")},
+                    {"id":"password","val":format!("txt:{password}")},
+                    {"id":"serialnum","val":format!("txt:{}", &serial[..16])}
+                ]}),
+                None,
+            )
+            .await?;
+        match integer(&doc["header"]["status"]) {
+            Some(0) if status.is_success() => doc["header"]["session"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| upstream("智邦登录未返回会话")),
+            Some(_) => Err(Error(
+                StatusCode::UNAUTHORIZED,
+                "智邦拒绝登录，请核对账号或在智邦检查验证码要求".into(),
+            )),
+            None if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                Err(Error(StatusCode::UNAUTHORIZED, "智邦拒绝登录".into()))
+            }
+            None => Err(upstream("智邦登录响应格式无效")),
+        }
+    }
+
+    pub(super) async fn check_directory_permission(&self, token: &str) -> Result<()> {
+        self.list(token, CUSTOMERS, &[], 1).await?;
+        self.list(
+            token,
+            PRODUCTS,
+            &[("company", json!("")), ("ords", json!(""))],
+            1,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn list(
+        &self,
+        token: &str,
+        path: &str,
+        filters: &[(&str, Value)],
+        size: i64,
+    ) -> Result<Table> {
+        self.list_page(token, path, filters, size, 1).await
+    }
+
+    async fn list_page(
+        &self,
+        token: &str,
+        path: &str,
+        filters: &[(&str, Value)],
+        size: i64,
+        page: usize,
+    ) -> Result<Table> {
+        let mut datas = filters
+            .iter()
+            .map(|(id, val)| json!({"id":id,"val":val}))
+            .collect::<Vec<_>>();
+        datas.extend([
+            json!({"id":"pagesize","val":size}),
+            json!({"id":"pageindex","val":page}),
+        ]);
+        let (status, doc) = self
+            .post(
+                path,
+                json!({"session":token,"cmdkey":"refresh","datas":datas}),
+            )
+            .await?;
+        if status == StatusCode::UNAUTHORIZED
+            || integer(&doc["Code"]) == Some(400)
+            || integer(&doc["header"]["status"]) == Some(15)
+        {
+            return Err(Error(
+                StatusCode::UNAUTHORIZED,
+                "智邦会话失效，请重新登录".into(),
+            ));
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err(Error(
+                StatusCode::FORBIDDEN,
+                "当前智邦账号无权查询该档案".into(),
+            ));
+        }
+        if let Some(code) = integer(&doc["header"]["status"]).filter(|code| *code != 0) {
+            return Err(upstream(&format!("智邦档案查询失败（状态 {code}）")));
+        }
+        Table::parse(&doc)
+    }
+
+    async fn cached_customers(
+        &self,
+        token: &str,
+        id: Option<i64>,
+        query: &str,
+        read: CatalogRead,
+    ) -> Result<Vec<Customer>> {
+        self.query_cache()
+            .customers
+            .get(
+                (token.to_owned(), id, query.to_owned()),
+                self.directory.interval(),
+                matches!(read, CatalogRead::Fresh),
+                self.customers(token, id, query),
+            )
+            .await
+    }
+
+    async fn customers(&self, token: &str, id: Option<i64>, query: &str) -> Result<Vec<Customer>> {
+        let filters = [
+            ("searchKey", json!(query)),
+            (
+                "telord",
+                json!(id.map(|x| x.to_string()).unwrap_or_default()),
+            ),
+        ];
+        let table = self.list(token, CUSTOMERS, &filters, 50).await?;
+        self.customer_rows(&table, id)
+    }
+
+    async fn customer_detail(&self, token: &str, customer: i64) -> Result<CustomerDetail> {
+        let (status, doc) = self
+            .post(
+                CUSTOMER_DETAIL,
+                json!({
+                    "session":token, "datas":[{"id":"ord","val":customer},{"id":"edit","val":"1"}]
+                }),
+            )
+            .await?;
+        if status == StatusCode::UNAUTHORIZED || integer(&doc["header"]["status"]) == Some(15) {
+            return Err(Error(
+                StatusCode::UNAUTHORIZED,
+                "智邦会话失效，请重新登录".into(),
+            ));
+        }
+        let bill = &doc["body"]["bill"];
+        if status != StatusCode::OK
+            || integer(&doc["header"]["status"]) != Some(0)
+            || integer(&bill["value"]) != Some(customer)
+        {
+            return Err(upstream("智邦客户详情未返回同一客户"));
+        }
+        let groups = bill["groups"]
+            .as_array()
+            .ok_or_else(|| upstream("智邦客户详情没有字段组"))?;
+        let field = |key: &str| {
+            let id = self.fields.get(key)?;
+            groups
+                .iter()
+                .filter_map(|group| group["fields"].as_array())
+                .flatten()
+                .find(|field| field["id"].as_str() == Some(id.as_str()))
+                .and_then(|field| {
+                    [&field["text"], &field["value"]]
+                        .into_iter()
+                        .filter_map(string)
+                        .map(|value| value.trim().to_owned())
+                        .find(|value| !value.is_empty())
+                })
+        };
+        Ok(CustomerDetail {
+            address: field("customer_detail_address"),
+            code: field("customer_detail_code"),
+        })
+    }
+
+    fn customer_rows(&self, table: &Table, id: Option<i64>) -> Result<Vec<Customer>> {
+        let category_col = self.fields.get("customer_category");
+        if !table.rows.is_empty() && category_col.is_some_and(|col| !table.columns.contains(col)) {
+            return Err(upstream(
+                "智邦客户列表缺少已配置的类别列，请核对 customer_category 映射",
+            ));
+        }
+        let mut customers = Vec::new();
+        for row in &table.rows {
+            let id_col = self.field(&table, row, "customer_id")?;
+            let current = integer(id_col)
+                .filter(|i| super::rules::valid_id(*i))
+                .ok_or_else(|| upstream("智邦客户 ID 格式无效"))?;
+            if id.is_some_and(|wanted| current != wanted) {
+                continue;
+            }
+            let address = self
+                .fields
+                .get("address")
+                .and_then(|col| table.read(row, col))
+                .and_then(string)
+                .unwrap_or_default();
+            customers.push(Customer {
+                id: current,
+                name: self.text(table, row, "customer_name")?,
+                address,
+                code: self
+                    .fields
+                    .get("customer_code")
+                    .and_then(|col| table.read(row, col))
+                    .and_then(string),
+                category: category_col
+                    .and_then(|col| table.read(row, col))
+                    .and_then(string)
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+            });
+        }
+        Ok(customers)
+    }
+
+    pub(super) fn directory(&self) -> &super::directory::Directory {
+        &self.directory
+    }
+
+    pub(super) async fn download_directory(
+        &self,
+        token: &str,
+    ) -> Result<super::directory::Snapshot> {
+        let customers = self
+            .list_all(token, CUSTOMERS, &[], None, |table| {
+                self.customer_rows(table, None)
+                    .map(|rows| rows.into_iter().map(|row| (row.id, row)).collect())
+            })
+            .await?;
+        let products = self
+            .list_all(
+                token,
+                PRODUCTS,
+                &[("company", json!("")), ("ords", json!(""))],
+                None,
+                |table| {
+                    table
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            let id = integer(self.field(table, row, "product_id")?)
+                                .filter(|id| super::rules::valid_id(*id))
+                                .ok_or_else(|| upstream("智邦商品 ID 格式无效"))?;
+                            Ok((
+                                id,
+                                super::directory::ProductChoice {
+                                    id,
+                                    code: self.text(table, row, "product_code")?,
+                                    name: self.text(table, row, "product_name")?,
+                                    unit: self.product_unit(table, row)?,
+                                },
+                            ))
+                        })
+                        .collect()
+                },
+            )
+            .await?;
+        Ok(super::directory::Snapshot {
+            customers,
+            products,
+        })
+    }
+
+    async fn list_all<T>(
+        &self,
+        token: &str,
+        path: &str,
+        filters: &[(&str, Value)],
+        strict_limit: Option<usize>,
+        parse: impl Fn(&Table) -> Result<Vec<(i64, T)>>,
+    ) -> Result<Vec<T>> {
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut expected_total = None;
+        for page in 1..=1_000 {
+            let table = self.list_page(token, path, filters, 50, page).await?;
+            if let Some(limit) = strict_limit {
+                let total = table
+                    .total
+                    .filter(|total| *total <= limit)
+                    .ok_or_else(|| upstream("智邦履约分页缺少总数或超出单次范围"))?;
+                if expected_total
+                    .replace(total)
+                    .is_some_and(|old| old != total)
+                    || table.rows.len() > 50
+                {
+                    return Err(upstream("智邦履约分页总数已改变"));
+                }
+            }
+            if table.rows.is_empty() {
+                return if table.total.is_none_or(|total| total == result.len()) {
+                    Ok(result)
+                } else {
+                    Err(upstream("智邦档案分页提前结束"))
+                };
+            }
+            for (id, row) in parse(&table)? {
+                if !seen.insert(id) {
+                    return Err(upstream("智邦档案分页出现重复，请核对分页参数"));
+                }
+                result.push(row);
+            }
+            if let Some(total) = table.total {
+                match result.len().cmp(&total) {
+                    std::cmp::Ordering::Equal => return Ok(result),
+                    std::cmp::Ordering::Greater => return Err(upstream("智邦档案分页总数不一致")),
+                    std::cmp::Ordering::Less => (),
+                }
+            }
+        }
+        Err(upstream("智邦档案超过单次同步的分页上限"))
+    }
+
+    async fn lookup_contract(
+        &self,
+        token: &str,
+        number: &str,
+        customer: &str,
+        columns: &ContractColumns,
+    ) -> Result<ContractLookup> {
+        let table = self
+            .list(
+                token,
+                CONTRACTS,
+                &[("htbh", json!(number))],
+                CONTRACT_PAGE_SIZE as i64,
+            )
+            .await?;
+        if table.rows.is_empty() {
+            return Ok(if table.total == Some(0) {
+                ContractLookup::NotFound
+            } else {
+                ContractLookup::Incomplete
+            });
+        }
+        if [&columns.number, &columns.customer, &columns.id]
+            .iter()
+            .any(|column| table.columns.iter().filter(|name| *name == *column).count() != 1)
+        {
+            return Err(upstream("智邦合同列表列缺失或重复，请核对列映射"));
+        }
+        let mut exact = None;
+        for row in &table.rows {
+            let row_number = table
+                .read(row, &columns.number)
+                .and_then(string)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| upstream("智邦合同列表缺少合同编号"))?;
+            if row_number.trim() == number && exact.replace(row).is_some() {
+                return Ok(ContractLookup::Ambiguous);
+            }
+        }
+        if table.total != Some(table.rows.len()) {
+            return Ok(ContractLookup::Incomplete);
+        }
+        let Some(row) = exact else {
+            return Ok(ContractLookup::NotFound);
+        };
+        let row_customer = table
+            .read(row, &columns.customer)
+            .and_then(string)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| upstream("智邦合同列表缺少客户名称"))?;
+        if row_customer.trim() != customer.trim() {
+            return Ok(ContractLookup::CustomerMismatch);
+        }
+        let id = table
+            .read(row, &columns.id)
+            .and_then(integer)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| upstream("智邦合同内部 ID 格式无效"))?;
+        Ok(ContractLookup::Found {
+            number: number.into(),
+            id: id.to_string(),
+        })
+    }
+
+    async fn products(
+        &self,
+        token: &str,
+        customer: i64,
+        ids: &[i64],
+        query: &str,
+    ) -> Result<Vec<Product>> {
+        let mut products = Vec::new();
+        let chunks = if ids.is_empty() {
+            vec![&[][..]]
+        } else {
+            ids.chunks(25).collect()
+        };
+        for chunk in chunks {
+            let ords = chunk
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let filters = [
+                ("company", json!(customer.to_string())),
+                ("ords", json!(ords)),
+                ("searchKey", json!(query)),
+            ];
+            let table = self.list(token, PRODUCTS, &filters, 50).await?;
+            for row in &table.rows {
+                let id = integer(self.field(&table, row, "product_id")?)
+                    .filter(|i| *i > 0)
+                    .ok_or_else(|| upstream("智邦商品 ID 格式无效"))?;
+                if (!chunk.is_empty() && !chunk.contains(&id))
+                    || products.iter().any(|p: &Product| p.id == id)
+                {
+                    continue;
+                }
+                let price = if self.fields.contains_key("unit_prices") {
+                    self.unit_value(&table, row, "unit_prices")?
+                } else {
+                    self.field(&table, row, "price")?.clone()
+                };
+                let price_cents = hundredths(&price)
+                    .filter(|n| (0..=100_000_000).contains(n))
+                    .ok_or_else(|| upstream("智邦商品价格缺失或精度不符"))?;
+                products.push(Product {
+                    id,
+                    price_cents,
+                    code: self.text(&table, row, "product_code")?,
+                    name: self.text(&table, row, "product_name")?,
+                    unit: self.product_unit(&table, row)?,
+                    model: self
+                        .fields
+                        .get("product_model")
+                        .and_then(|col| table.read(row, col))
+                        .and_then(string)
+                        .filter(|value| !value.trim().is_empty()),
+                    stock: self.optional_text(&table, row, "product_stock"),
+                    auxiliary_unit: self.optional_text(&table, row, "product_auxiliary_unit"),
+                    minimum_quantity: self.quantity_term(&table, row, "minimum_quantity")?,
+                    quantity_multiple: self.quantity_term(&table, row, "quantity_multiple")?,
+                });
+            }
+        }
+        Ok(products)
+    }
+
+    fn product_unit(&self, table: &Table, row: &[Value]) -> Result<String> {
+        if let Ok(unit) = self.text(table, row, "unit") {
+            return Ok(unit);
+        }
+        if !self.fields.contains_key("unit_names") {
+            return Err(upstream("智邦商品缺少销售单位"));
+        }
+        string(&self.unit_value(table, row, "unit_names")?)
+            .filter(|unit| !unit.trim().is_empty())
+            .ok_or_else(|| upstream("智邦销售单位名称为空"))
+    }
+
+    fn unit_value(&self, table: &Table, row: &[Value], key: &str) -> Result<Value> {
+        let unit = integer(self.field(table, row, "unit_id")?)
+            .filter(|i| *i > 0)
+            .ok_or_else(|| upstream("智邦销售单位 ID 无效"))?;
+        let raw = self.field(table, row, key)?;
+        let values: Value = if let Some(text) = raw.as_str() {
+            serde_json::from_str(text).map_err(|_| upstream("智邦销售单位字典格式无效"))?
+        } else {
+            raw.clone()
+        };
+        values
+            .get(unit.to_string())
+            .filter(|value| !value.is_null())
+            .cloned()
+            .ok_or_else(|| upstream("智邦未返回销售单位对应的值"))
+    }
+
+    fn quantity_term(&self, table: &Table, row: &[Value], key: &str) -> Result<i64> {
+        if !self.fields.contains_key(key) {
+            return Ok(1);
+        }
+        integer(self.field(table, row, key)?)
+            .filter(|n| (1..=100_000).contains(n))
+            .ok_or_else(|| upstream(&format!("智邦订购数量字段 {key} 格式无效")))
+    }
+
+    fn field<'a>(&self, table: &'a Table, row: &'a [Value], key: &str) -> Result<&'a Value> {
+        table
+            .read(row, &self.fields[key])
+            .ok_or_else(|| upstream(&format!("智邦列表未返回所配置的列 {key}")))
+    }
+
+    fn text(&self, table: &Table, row: &[Value], key: &str) -> Result<String> {
+        string(self.field(table, row, key)?)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| upstream(&format!("智邦列 {key} 缺少文本值")))
+    }
+
+    fn optional_text(&self, table: &Table, row: &[Value], key: &str) -> Option<String> {
+        self.fields
+            .get(key)
+            .and_then(|column| table.read(row, column))
+            .and_then(string)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+}
+
+struct Table {
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
+    total: Option<usize>,
+}
+
+impl Table {
+    fn parse(doc: &Value) -> Result<Self> {
+        let table = [doc, &doc["body"], &doc["data"]]
+            .into_iter()
+            .find_map(|envelope| envelope.get("source")?.get("table"))
+            .ok_or_else(|| upstream("智邦响应没有文档声明的 source.table"))?;
+        let columns = table["cols"]
+            .as_array()
+            .ok_or_else(|| upstream("智邦响应缺少表格列"))?
+            .iter()
+            .map(|c| {
+                c["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| upstream("智邦响应列缺少 ID"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rows = table["rows"]
+            .as_array()
+            .ok_or_else(|| upstream("智邦响应缺少表格行"))?
+            .iter()
+            .map(|r| {
+                r.as_array()
+                    .cloned()
+                    .ok_or_else(|| upstream("智邦响应行格式不匹配"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let page = &table["page"];
+        let total = integer(&page["recordcount"])
+            .or_else(|| integer(&page["total"]))
+            .and_then(|n| usize::try_from(n).ok());
+        Ok(Self {
+            columns,
+            rows,
+            total,
+        })
+    }
+
+    fn read<'a>(&self, row: &'a [Value], column: &str) -> Option<&'a Value> {
+        let value = row.get(self.columns.iter().position(|name| name == column)?)?;
+        Some(
+            value
+                .get("value")
+                .or_else(|| value.get("val"))
+                .unwrap_or(value),
+        )
+    }
+}
+
+fn string(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value.as_number().map(ToString::to_string))
+}
+
+pub(super) fn integer(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.parse().ok())
+}
+
+pub(super) fn whole_quantity(value: &Value) -> Option<i64> {
+    integer(value).or_else(|| scaled_decimal(value, 0))
+}
+
+pub(super) fn hundredths(value: &Value) -> Option<i64> {
+    scaled_decimal(value, 2)
+}
+
+fn scaled_decimal(value: &Value, digits: usize) -> Option<i64> {
+    let text = string(value)?;
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let fraction = fraction.trim_end_matches('0');
+    if whole.is_empty()
+        || !whole.bytes().all(|c| c.is_ascii_digit())
+        || fraction.len() > digits
+        || !fraction.bytes().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole: i64 = whole.parse().ok()?;
+    let remainder = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<i64>().ok()? * 10_i64.pow((digits - fraction.len()) as u32)
+    };
+    whole
+        .checked_mul(10_i64.pow(digits as u32))?
+        .checked_add(remainder)
+}
