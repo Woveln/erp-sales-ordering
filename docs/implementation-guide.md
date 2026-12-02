@@ -92,7 +92,7 @@ Stop-Process -Id $mockProcessId
 
 生产系统以智邦为客户和商品档案来源。实施者应先完成只读登录、客户和商品搜索及价格验证，再开启合同写入。服务默认只监听服务器本机回环地址，需通过已设置 HTTPS 和认证的内网网关提供访问。
 
-在项目根目录执行 `cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --insecure-http` 启动本机试运行。启动后由管理员在「系统设置 → 智邦连接」填写智邦地址和只读档案同步账号。使用 `cargo xtask build` 生成发布包。无人值守运行参见[Windows 部署指南](deployment-windows.md)。
+在项目根目录执行 `cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --insecure-http` 启动本机试运行。启动后由管理员在「系统设置 → 智邦连接」填写智邦地址和只读档案同步账号。使用 `cargo xtask build` 生成发布包；也可用 `cargo xtask run --release` 直接构建并运行发布版。无人值守运行参见[Windows 部署指南](deployment-windows.md)。
 
 ### 核心服务配置
 

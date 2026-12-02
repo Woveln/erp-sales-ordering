@@ -19,7 +19,7 @@ cargo xtask run
 cargo xtask build
 ```
 
-`run` 先在 `web/` 构建前端，再以 debug 模式启动本地演示，因此 PATH 中的 `node` 必须能正常运行。打开 [127.0.0.1:3000](http://127.0.0.1:3000)，用 `admin` / `demo-sales-admin` 登录。演示数据默认使用 `data/demo.sqlite`。
+`run` 先在 `web/` 构建前端，再以 debug 模式启动本地演示，因此 PATH 中的 `node` 必须能正常运行。服务器部署使用 `cargo xtask run --release`：同样先构建前端，再以发布模式构建并启动；`--release` 由 xtask 处理，不会传给程序。打开 [127.0.0.1:3000](http://127.0.0.1:3000)，用 `admin` / `demo-sales-admin` 登录。演示数据默认使用 `data/demo.sqlite`。
 
 CentOS 7 等 glibc 2.17 的旧系统不能运行 Node 18+ 的官方预编译包（需要 glibc 2.28），表现为 `GLIBC_2.28 not found` 或 `CXXABI_1.3.11 not found`，`npm` 也随之失效。改用 Node 官方 unofficial-builds 的 glibc-217 构建（例如 `node-v22.23.1-linux-x64-glibc-217`）即可，前端可在该机器上直接构建。
 

@@ -11,7 +11,7 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "用法：\n  cargo xtask run [启动参数]\n  cargo xtask build [--output 目录]\n\n运行参数见 cargo xtask run --help。打包默认写入 dist/。";
+const USAGE: &str = "用法：\n  cargo xtask run [--release] [启动参数]\n  cargo xtask build [--output 目录]\n\n加 --release 构建并运行发布版本，用于服务器部署；不加则运行调试版本。\n运行参数见 cargo xtask run --help。打包默认写入 dist/。";
 
 fn main() {
     if let Err(error) = execute() {
@@ -66,6 +66,8 @@ fn cargo(root: &Path) -> Command {
 
 fn run(root: &Path, args: Vec<OsString>) -> Result<()> {
     let help = args.iter().any(|arg| arg == "--help" || arg == "-h");
+    let release = args.iter().any(|arg| arg == "--release");
+    let args: Vec<OsString> = args.into_iter().filter(|arg| arg != "--release").collect();
     if !help {
         frontend(root)?;
     }
@@ -78,8 +80,11 @@ fn run(root: &Path, args: Vec<OsString>) -> Result<()> {
         "sales-ordering",
         "--bin",
         "sales-ordering",
-        "--",
     ]);
+    if release {
+        command.arg("--release");
+    }
+    command.arg("--");
     if env::var_os("SALES_CATALOG").is_none() && !args.iter().any(|arg| arg == "--mode") {
         command.args(["--mode", "demo"]);
     }

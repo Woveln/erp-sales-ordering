@@ -17,6 +17,8 @@
 cargo xtask build
 ```
 
+如需在检出目录直接构建并运行发布版本，用 `cargo xtask run --release --mode zhibang --port 3000 --db-path ... --bind 0.0.0.0 --insecure-http`；xtask 会先构建前端，再编译并启动发布版二进制。正式托管仍建议按本节安装发布包后交给 systemd。
+
 在目标机创建用户并安装本次发行文件：
 
 ```bash

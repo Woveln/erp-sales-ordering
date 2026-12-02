@@ -187,6 +187,8 @@ env:
 cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --insecure-http
 ```
 
+需要按发布模式试运行时，加 `--release`：xtask 会先构建前端，再编译并启动发布版。
+
 程序提示隐藏输入本地管理员密码。打开页面后以本地 `admin` 登录，在「系统设置 → 智邦连接」保存智邦服务根地址和只读档案同步账号。使用发布包时，在解压目录直接执行等效命令：
 
 ```text
