@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
+import { PolicyImport } from './policy-import.jsx'
 
 const windowDefaults = { enabled: true, starts_on: '', ends_on: '' }
 const newTier = { buy_quantity: '', gift_product_id: '', gift_quantity: '', label: '', repeat: false, max_uses: '' }
@@ -120,6 +121,7 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
       <p className="muted">按销售商品设置搭赠档位，规则达到门槛后会自动加入开单试算。</p>
       <button className="button primary" type="button" onClick={createProductRule}>新增搭赠规则</button>
     </div>}
+    <PolicyImport kind={category ? 'category' : 'product'} api={api} onImported={data.refresh} />
     {!category && result && <p role="status" className={'inline-alert ' + (result.error ? 'error' : 'success')}>{result.message}</p>}
     <section className="card">
       <div className="filters"><label>{category ? '筛选客户类别' : '筛选销售商品 ID'}

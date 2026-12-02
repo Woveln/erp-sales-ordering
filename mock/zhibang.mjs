@@ -176,6 +176,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       const customer = text(body.CompanyName)
       const title = text(body.Title)
       const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(text(value))
+      const freightCents = body.Extras === undefined ? 0 : Math.round(body.Extras * 100)
       if (items.some(line => !record(line) || ![0, 1, 3, 6, 9, 13].includes(line.TaxRate) || line.IsTax !== 1)) {
         return reply(200, { Code: 4001, Msg: '合同明细税率和是否含税为必填项' })
       }
@@ -185,6 +186,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           ![0, 1, 3, 4, 5, 6].includes(body.PaymentStatus) || ![1, 2].includes(body.PaybackMode) ||
           ![1, 2, 3, 4, 5].includes(body.InvoiceStatus) || ![0, 1, 2].includes(body.InvoiceMode) ||
           (contractListJsonText && typeof body.contractList !== 'string') ||
+          (body.Extras !== undefined && (typeof body.Extras !== 'number' || !Number.isSafeInteger(freightCents) || freightCents < 0)) ||
           !items.length || items.length > 200 || !items.every(validLine)) {
         return reply(200, { Code: 300, Msg: 'Invalid mock contract fields or lines' })
       }
@@ -211,14 +213,16 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         Htid: contract.number, Title: contract.title, CompanyName: contract.customer,
         Money1: contract.items.reduce((sum, line) => sum + Math.round(line.Price * 100) * line.Num -
           Math.round(line.Concessions * 100), 0) / 100,
-        DeliveryAddress: contract.deliveryAddress, DeliveryWay: contract.deliveryWay,
-        Remark: contract.remark,
-        InvoiceMode: contract.invoiceMode,
+        Intro4: contract.deliveryAddress, Intro5: contract.deliveryWay,
+        Intro2: contract.remark,
+        InvoiceMode: String(contract.invoiceMode),
         ...contract.policy, ...contract.headerFields,
-        contractlist: contract.items.map(line => ({
+        contractlist: contract.items.map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => ({
           ...line,
+          InvoiceType: InvoiceTypeName, Type1: ProductType,
           Title: line.ProductName, Order1: line.ProductCode, Unit: line.productUnitName, num1: line.Num,
-          priceAfterTax: line.Price, Concessions: line.Concessions,
+          priceAfterTax: line.Price, concessions: String(Concessions),
+          ...(Points === undefined ? {} : { Jf: String(Points) }),
           taxRate: line.TaxRate, isTax: line.IsTax,
           IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',
         })),

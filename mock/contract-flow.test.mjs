@@ -227,13 +227,13 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   const { body: { Data: detail } } = await ok(mock, paths.contractDetail, { ord: linked.zhibang_id }, tokenHeader)
   assert.equal(detail.Money1, 920)
   assert.equal(detail.Extras, undefined)
-  assert.equal(detail.DeliveryAddress, '苏州模拟收货点')
-  assert.equal(detail.DeliveryWay, '送货')
-  assert.equal(detail.Remark, '写入联调 "报价" \\ 核对')
+  assert.equal(detail.Intro4, '苏州模拟收货点')
+  assert.equal(detail.Intro5, '送货')
+  assert.equal(detail.Intro2, '写入联调 "报价" \\ 核对')
   assert.equal(detail[mockContractFields.rebateAmount], 18.4)
   assert.match(detail[mockContractFields.giftSummary], /搭赠 1 行/)
   assert.deepEqual(detail.contractlist.map(line => [line.num1, line.priceAfterTax]), [[10, 92], [2, 0]])
-  assert(detail.contractlist.every(line => line.InvoiceTypeName === '模拟业务票据'))
+  assert(detail.contractlist.every(line => line.InvoiceType === '模拟业务票据'))
   assert(detail.contractlist.every(line => line.taxRate === 13 && line.isTax === 1))
 
   const fullForm = {
@@ -263,22 +263,22 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   const { body: { Data: fullDetail } } = await ok(mock, paths.contractDetail, { ord: fullOrder.order.zhibang_id }, tokenHeader)
   assert.equal(fullDetail.Money1, 910)
   assert.equal(fullDetail.Extras, undefined)
-  assert.equal(fullDetail.Remark, '整单备注')
+  assert.equal(fullDetail.Intro2, '整单备注')
   assert.equal(fullDetail[mockContractFields.businessType], '促销')
   assert.equal(fullDetail.DepartmentName, '销售一部')
   assert.equal(fullDetail.SalesPersonName, 'mock')
   assert.equal(fullDetail.DeliveryRecipient, '张三')
   assert.equal(fullDetail.DeliveryPhone, '13800000000')
-  assert.equal(fullDetail.InvoiceMode, 1)
-  assert.equal(fullDetail.contractlist[0].InvoiceTypeName, '单据专用票据')
+  assert.equal(fullDetail.InvoiceMode, '1')
+  assert.equal(fullDetail.contractlist[0].InvoiceType, '单据专用票据')
   assert.equal(fullDetail.contractlist[0].taxRate, 13)
   assert.equal(fullDetail.contractlist[0].isTax, 1)
-  assert.equal(fullDetail.contractlist[0].Concessions, 10)
+  assert.equal(fullDetail.contractlist[0].concessions, '10')
   assert.equal(fullDetail.contractlist[0].AssistNum, 20)
   assert.equal(fullDetail.contractlist[0].WarehouseName, '一号仓')
   assert.equal(fullDetail.contractlist[0].LocationName, 'A-01')
   assert.equal(fullDetail.contractlist[0].DeliveryMethod, '正常出库')
-  assert.equal(fullDetail.contractlist[0].Points, 3)
+  assert.equal(fullDetail.contractlist[0].Jf, '3')
   assert.equal(fullDetail.contractlist[0].Intro, '按原味包装')
   assert.equal((await api('/orders/' + fullOrder.order.id)).snapshot.header.invoice_plan, 'deferred')
 
@@ -317,15 +317,13 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert(!JSON.stringify(audit).includes('mock-password'))
 
   const adjustment = { request_id: randomUUID(), amount_cents: 400, reason: '测试部分退货' }
-  for (let attempt = 0; attempt < 2; attempt++) {
-    assert.equal((await http(sales, '/api' + first.root + '/rebate-adjustments', adjustment, browser)).status, 204)
-  }
+  assert([404, 405].includes((await http(sales, '/api' + first.root + '/rebate-adjustments', adjustment, browser)).status))
   const admin = await ok(sales, '/api/auth/login', { username: 'admin', password: 'mock-sales-admin' })
   const adminHeaders = { Cookie: admin.headers['set-cookie'][0].split(';')[0] }
   const adminCatalog = await ok(sales, '/api/catalog?kind=products&selected=2', undefined, adminHeaders)
   assert.ok(adminCatalog.body.some(row => row.id === '2'))
   const { body: report } = await ok(sales, '/api/rebates', undefined, adminHeaders)
-  assert.equal(report.customers[0].total_cents, 3444)
+  assert.equal(report.customers[0].total_cents, 3844)
   const workbook = await ok(sales, '/api/month-end/export', undefined, adminHeaders)
   assert.match(workbook.headers['content-type'], /spreadsheet/)
   assert.equal(workbook.body.subarray(0, 2).toString(), 'PK')
@@ -385,9 +383,6 @@ test('customer price, admin member access and normalized fulfillment through HTT
   assert.equal((await call(customer, root + '/actions', 'approve')).status, 403)
   assert.equal((await call(customer, root + '/contract-submit', {})).status, 403)
   assert.equal((await call(customer, root + '/contract-preview')).status, 403)
-  assert.equal((await call(customer, root + '/rebate-adjustments', {
-    request_id: randomUUID(), amount_cents: 1, reason: '越权测试',
-  })).status, 403)
   assert.equal((await get(reviewer, '/orders')).find(row => row.order.id === order.id).can_review, true)
   assert.equal((await call(admin, root + '/actions', 'approve')).status, 403)
   assert.equal((await get(admin, root)).order.state, 'pending')
@@ -558,4 +553,64 @@ test('gift and rebate matrix preserves calculated snapshots through contract mid
       assert.equal((await http(sales, rulePath + id, undefined, browser, 'DELETE')).status, 204)
     }
   }
+})
+
+test('customer-product freight is frozen at order creation and written as contract Extras', {
+  skip: !sales || !mock || !log,
+}, async () => {
+  const session = async (username, password) => {
+    const login = await ok(sales, '/api/auth/login', { username, password })
+    return { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  }
+  const [staff, customer] = await Promise.all([
+    session('mock', 'mock-password'), session('customer', 'mock-sales-customer'),
+  ])
+  const api = (path, data) => ok(sales, '/api' + path, data, staff).then(result => result.body)
+  const writeRate = (product, unit_cents) =>
+    http(sales, `/api/admin/freight/1/${product}`, { unit_cents }, staff, 'PUT')
+  const removeRate = product => http(sales, `/api/admin/freight/1/${product}`, undefined, staff, 'DELETE')
+  const input = {
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 10 }, { product_id: 3, quantity: 2 }],
+  }
+  const giftRule = '/admin/rules/1/1'
+  assert.equal((await http(sales, '/api/admin/freight', undefined, customer)).status, 403)
+  assert.equal((await writeRate(1, -1)).status, 400)
+  await api(giftRule, { rebate_bps: 200,
+    gift: { product_id: 2, buy_quantity: 10, quantity: 1, label: '运费联调赠品' } })
+  try {
+    const originalQuote = await api('/quote', input)
+    assert.equal((await writeRate(1, 125)).status, 200)
+    assert.equal((await writeRate(2, 500)).status, 200)
+    assert.equal((await writeRate(3, 101)).status, 200)
+    assert.deepEqual((await api('/admin/freight?customer_id=1&product_id=3')).rates,
+      [{ customer_id: 1, product_id: 3, unit_cents: 101 }])
+    const quote = await api('/quote', input)
+    assert.equal(quote.freight_cents, 1452)
+    assert.equal(quote.total_cents, originalQuote.total_cents)
+    assert.equal(quote.rebate_cents, originalQuote.rebate_cents)
+    assert(quote.lines.some(line => line.gift && line.product_id === 2))
+    assert(quote.lines.filter(line => line.gift).every(line => line.freight_cents === 0))
+    const other = await api('/quote', { ...input, customer_id: 2 })
+    assert.equal(other.freight_cents, 0)
+
+    const { order } = await api('/orders', { ...input, expected: quote })
+    assert.equal(order.total_cents, quote.total_cents + 1452)
+    assert.equal((await writeRate(1, 999)).status, 200)
+    const { order: linked } = await api(`/orders/${order.id}/actions`, 'approve')
+    const preview = await api(`/orders/${order.id}/contract-preview`)
+    assert.equal(preview.contract.Extras, 14.52)
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:freight' },
+    ] })).body.header.session
+    const detail = (await ok(mock, paths.contractDetail, { ord: Number(linked.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
+    assert.equal(detail.Extras, 14.52)
+    assert.equal(Math.round(detail.Money1 * 100), quote.total_cents)
+  } finally {
+    for (const product of [1, 2, 3]) assert.equal((await removeRate(product)).status, 204)
+    assert.equal((await http(sales, '/api' + giftRule, undefined, staff, 'DELETE')).status, 204)
+  }
+  assert.equal((await api('/quote', input)).freight_cents, 0)
 })

@@ -10,6 +10,101 @@ use tower::ServiceExt;
 use zip::ZipArchive;
 
 #[tokio::test]
+async fn typed_rebates_are_calculated_and_reported_independently() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "tester".into(),
+            token: None,
+            admin: true,
+            policy_operator: false,
+            access: Default::default(),
+        })
+        .await;
+    let router = app(
+        AppState {
+            db: db.clone(),
+            catalog: Catalog::Demo,
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::from("web/dist"),
+    );
+    let cookie = format!("sales_session={token}");
+    let response = respond_with_cookie(
+        &router,
+        "/api/admin/rebate-types",
+        Some(json!({"name":"陈列费"})),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let kind: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let kind_id = kind["id"].as_i64().unwrap();
+    for (id, rate) in [
+        (1, json!({"rate_bps":200,"per_unit_cents":null})),
+        (kind_id, json!({"rate_bps":0,"per_unit_cents":125})),
+    ] {
+        assert_eq!(
+            respond_with_cookie(
+                &router,
+                &format!("/api/admin/rebate-policies/1/1/{id}"),
+                Some(rate),
+                Some(&cookie)
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let id = Uuid::new_v4().to_string();
+    let mut input = json!({"request_id":id,"customer_id":1,"header":{
+        "invoice_type":"模拟票据","invoice_tax_rate":13,"discount_value":1000
+    },"items":[{"product_id":1,"quantity":10}]});
+    let response =
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let quote: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(quote["rebate_by_type"], json!({"1":1820,"2":1250}));
+    assert_eq!(quote["rebate_cents"], 3070);
+    input["expected"] = quote;
+    assert_eq!(
+        respond_with_cookie(&router, "/api/orders", Some(input), Some(&cookie))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            &format!("/api/orders/{id}/actions"),
+            Some(json!("approve")),
+            Some(&cookie)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let response = respond_with_cookie(&router, "/api/rebates", None, Some(&cookie)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let report: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(report["types"][1]["name"], "陈列费");
+    assert_eq!(
+        report["customers"][0]["by_type"],
+        json!({"1":1820,"2":1250})
+    );
+    assert_eq!(
+        report["customers"][0]["entries"][0]["by_type"],
+        json!({"1":1820,"2":1250})
+    );
+}
+
+#[tokio::test]
 async fn document_invoice_type_is_chosen_per_order_and_ignores_product_tax_fields() {
     let catalog = catalog::test_catalog(|path, _| {
         let (columns, row) = if path.ends_with("/custom/list.asp") {
@@ -986,10 +1081,10 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
     assert!(!preview.to_string().contains("rebate_bps"));
 
     let adjustment_path = format!("{root}/rebate-adjustments");
-    assert_eq!(
+    assert!(matches!(
         request(&app, &adjustment_path, Some(json!({}))).await.0,
-        StatusCode::NOT_FOUND
-    );
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    ));
     let (_, report) = request(&app, "/api/rebates", None).await;
     assert_eq!(report["customers"][0]["total_cents"], 1840);
     let (_, linked) = request(
@@ -1027,13 +1122,23 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
 
     let (_, unfiltered) = request(&app, "/api/rebates", None).await;
     assert_eq!(unfiltered["customers"][0]["total_cents"], 1840);
-    let rebate_query = format!("?order={id}&sort=total&direction=desc");
+    let number = created["order"]["number"].as_str().unwrap();
+    let rebate_query = format!("?order={number}&sort=total&direction=desc");
     let (_, filtered) = request(&app, &format!("/api/rebates{rebate_query}"), None).await;
     assert_eq!(filtered["customers"][0]["total_cents"], 1840);
-    assert_eq!(filtered["customers"][0]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        filtered["customers"][0]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let mut rebate_file = workbook(&app, &format!("/api/rebates/export{rebate_query}")).await;
     for part in ["xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"] {
-        assert!(xml(&mut rebate_file, part).contains("<v>18.4</v>"), "{part}");
+        assert!(
+            xml(&mut rebate_file, part).contains("<v>18.4</v>"),
+            "{part}"
+        );
     }
 
     let (_, empty) = request(&app, "/api/gifts?product=not-found", None).await;
@@ -1061,7 +1166,7 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
     for sheet in ["客户返利汇总", "返利明细", "搭赠数量汇总", "搭赠明细"] {
         assert!(sheets.contains(sheet));
     }
-    assert!(xml(&mut finance, "xl/worksheets/sheet1.xml").contains("<v>14.4</v>"));
+    assert!(xml(&mut finance, "xl/worksheets/sheet1.xml").contains("<v>18.4</v>"));
     assert!(xml(&mut finance, "xl/worksheets/sheet3.xml").contains("<v>2</v>"));
     let logout = respond_with_cookie(
         &router,

@@ -175,9 +175,16 @@ impl Catalog {
                     .filter(|c| !c.is_control())
                     .take(200)
                     .collect::<String>();
+                let hint = if message.contains("产品不支持的票据类型") {
+                    "。请在智邦商品档案核对报错行的「可开票据类型」，销售商品和搭赠商品均须支持本单票据"
+                } else if message.contains("票据类型不存在或已停用") {
+                    "。请核对所选票据类型在智邦是否启用"
+                } else {
+                    ""
+                };
                 Err(Error(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("智邦校验拒绝新增合同：{message}"),
+                    format!("智邦校验拒绝新增合同：{message}{hint}"),
                 ))
             }
             Some(400) => Err(Error(
@@ -578,8 +585,13 @@ impl LiveCatalog {
                 Ok(fields)
             })
             .transpose()?;
-        let contract_write =
+        let mut contract_write =
             super::contract_write::Settings::configure(settings("ZHIBANG_CONTRACT_WRITE"))?;
+        if base == super::zhibang_settings::ORIGIN_ERP
+            && let Some(settings) = &mut contract_write
+        {
+            settings.apply_origin_invoice_defaults()?;
+        }
         if contract_write.is_some() && contract_columns.is_none() {
             return Err(Error::bad("启用智邦合同写入前须配置合同回查列"));
         }

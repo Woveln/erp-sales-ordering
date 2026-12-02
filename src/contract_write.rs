@@ -31,7 +31,7 @@ struct DetailFields {
     points: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InvoiceOption {
     name: String,
@@ -152,23 +152,43 @@ impl Settings {
         self.invoice_options.as_deref()
     }
 
+    pub(super) fn apply_origin_invoice_defaults(&mut self) -> Result<()> {
+        let defaults = Self::configure(Some(
+            include_str!("../zhibang-contract-defaults.json").to_owned(),
+        ))?
+        .expect("embedded contract settings are present");
+        // 原点智邦只启用了明细和不开票。旧配置中保存的汇总模式与该实例不兼容。
+        if self.invoice_mode == 1 {
+            self.invoice_mode = defaults.invoice_mode;
+        }
+        if self.deferred_invoice_mode == Some(1) {
+            self.deferred_invoice_mode = Some(defaults.invoice_mode);
+        }
+        let canonical = defaults
+            .invoice_options()
+            .expect("embedded invoice options are present");
+        if let Some(options) = &mut self.invoice_options {
+            for option in options {
+                if let Some(matched) =
+                    match_invoice_option(canonical, &option.api_name, option.rate)
+                        .or_else(|| match_invoice_option(canonical, &option.name, option.rate))
+                {
+                    option.api_name.clone_from(&matched.api_name);
+                }
+            }
+        } else {
+            self.invoice_options = Some(canonical.to_vec());
+        }
+        Ok(())
+    }
+
     pub(super) fn invoice_name<'a>(&'a self, header: &'a ContractHeader) -> Option<&'a str> {
         let name = header.invoice_type.as_deref()?.trim();
         let Some(options) = self.invoice_options() else {
             return Some(name);
         };
         let rate = header.invoice_tax_rate?;
-        let legacy_name = match name {
-            "增值税专用发票" | "增值税普通发票" => Some(format!("{name}（{rate}%）")),
-            _ => None,
-        };
-        options
-            .iter()
-            .find(|option| {
-                option.rate == rate
-                    && (option.name == name || Some(option.name.as_str()) == legacy_name.as_deref())
-            })
-            .map(|option| option.api_name.as_str())
+        match_invoice_option(options, name, rate).map(|option| option.api_name.as_str())
     }
 
     pub(super) fn fill(
@@ -194,7 +214,7 @@ impl Settings {
         } else {
             self.invoice_status
         });
-        payload["InvoiceMode"] = json!(if header.invoice_type.as_deref() == Some("不开票") {
+        payload["InvoiceMode"] = json!(if self.invoice_name(header) == Some("不开票") {
             0
         } else {
             match header.invoice_plan {
@@ -382,8 +402,7 @@ impl Settings {
                         {
                             return true;
                         }
-                        saved
-                            .get(field)
+                        contract_detail_value(saved, field)
                             .is_some_and(|actual| equivalent_value(actual, expected))
                     })
                 });
@@ -392,11 +411,20 @@ impl Settings {
                 "智邦合同地址、交付方式、备注或开票计划与开单内容不一致，暂不关联",
             ));
         }
+        let saved_total = catalog::hundredths(&saved[&self.detail_total]);
+        let mut total_matches = saved_total == Some(total_cents);
+        if let Some(expected_freight) = sent.get("Extras").and_then(catalog::hundredths) {
+            let saved_freight = saved.get("Extras").or_else(|| saved.get("extras"));
+            if saved_freight.and_then(catalog::hundredths) != Some(expected_freight) {
+                return Err(Error::conflict("智邦合同运杂费与订单运费不一致，暂不关联"));
+            }
+            total_matches |= saved_total == Some(total_cents - expected_freight);
+        }
         if clean_text(&saved["Htid"]) != clean_text(&sent["HTId"])
             || saved
                 .get("CompanyName")
                 .is_some_and(|customer| clean_text(customer) != clean_text(&sent["CompanyName"]))
-            || catalog::hundredths(&saved[&self.detail_total]) != Some(total_cents)
+            || !total_matches
             || !policy_matches
         {
             return Err(Error::conflict(
@@ -419,10 +447,10 @@ impl Settings {
             [
                 "Order1",
                 self.detail_unit.as_deref().unwrap_or("UnitName"),
-                "ProductType",
+                "Type1",
                 "num1",
                 &self.detail_price,
-                "InvoiceTypeName",
+                "InvoiceType",
             ],
         );
         if actual
@@ -479,8 +507,7 @@ impl Settings {
         ];
         if mapped_header_fields.into_iter().flatten().any(|field| {
             sent.get(field).is_some_and(|expected| {
-                saved
-                    .get(field)
+                contract_detail_value(saved, field)
                     .is_none_or(|actual| !equivalent_value(actual, expected))
             })
         }) {
@@ -507,7 +534,11 @@ impl Settings {
                         .collect::<Vec<_>>();
                     let saved_values = saved_lines
                         .iter()
-                        .map(|line| line.get(field).cloned().unwrap_or(Value::Null))
+                        .map(|line| {
+                            contract_detail_value(line, field)
+                                .cloned()
+                                .unwrap_or(Value::Null)
+                        })
                         .collect::<Vec<_>>();
                     !equivalent_values(&sent_values, &saved_values)
                 })
@@ -519,6 +550,41 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+fn match_invoice_option<'a>(
+    options: &'a [InvoiceOption],
+    name: &str,
+    rate: u8,
+) -> Option<&'a InvoiceOption> {
+    let name = name.trim();
+    let matching_rate = || options.iter().filter(|option| option.rate == rate);
+    if let Some(exact) = matching_rate().find(|option| option.name == name) {
+        return Some(exact);
+    }
+    let normalized = name
+        .replace('(', "（")
+        .replace(')', "）")
+        .replace('％', "%");
+    let legacy_name = match normalized.as_str() {
+        "增值税专用发票" | "增值税普通发票" => format!("{normalized}（{rate}%）"),
+        _ => normalized,
+    };
+    let mut matches = matching_rate().filter(|option| {
+        let canonical = option.api_name.as_str();
+        option.name == legacy_name
+            || canonical == legacy_name
+            || option.label == legacy_name
+            || [format!("{rate}.00%"), format!("{rate}%")]
+                .iter()
+                .any(|suffix| {
+                    legacy_name
+                        .strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.trim_end() == canonical)
+                })
+    });
+    let matched = matches.next()?;
+    matches.next().is_none().then_some(matched)
 }
 
 fn equivalent_values(sent: &[Value], saved: &[Value]) -> bool {
@@ -557,11 +623,27 @@ fn valid_field_key(field: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn contract_detail_value<'a>(saved: &'a Value, field: &str) -> Option<&'a Value> {
+    let native = match field {
+        "DeliveryAddress" => "Intro4",
+        "DeliveryWay" => "Intro5",
+        "Remark" => "Intro2",
+        "SeleManName" => "CateName",
+        "Points" => "Jf",
+        "Concessions" => "concessions",
+        _ => field,
+    };
+    saved.get(native).or_else(|| saved.get(field))
+}
+
 fn equivalent_value(actual: &Value, expected: &Value) -> bool {
-    match (actual.as_f64(), expected.as_f64()) {
-        (Some(actual), Some(expected)) => actual == expected,
-        _ => actual == expected,
+    if let Some(expected) = expected.as_f64() {
+        return actual
+            .as_f64()
+            .or_else(|| actual.as_str()?.trim().parse().ok())
+            == Some(expected);
     }
+    actual == expected
 }
 
 type ContractLineSignature<'a> = (&'a str, &'a str, &'a str, i64, i64, &'a str, &'a str);
@@ -574,11 +656,13 @@ fn line_signatures<'a>(rows: &'a Value, keys: [&str; 6]) -> Option<Vec<ContractL
         .map(|line| {
             Some((
                 clean_text(&line[code])?,
-                clean_text(&line[unit])?,
-                clean_text(&line[model]).unwrap_or_default(),
+                clean_text(&line[unit]).or_else(|| clean_text(&line["Unit"]))?,
+                clean_text(&line[model])
+                    .or_else(|| clean_text(&line["ProductType"]))
+                    .unwrap_or_default(),
                 catalog::whole_quantity(&line[qty])?,
                 catalog::hundredths(&line[price])?,
-                clean_text(&line[invoice_type])?,
+                clean_text(&line[invoice_type]).or_else(|| clean_text(&line["InvoiceTypeName"]))?,
                 clean_text(&line["Intro"]).unwrap_or_default(),
             ))
         })
@@ -600,7 +684,7 @@ fn discount_signatures<'a>(
                 clean_text(&line["productUnitName"]).or_else(|| clean_text(&line["Unit"]))?,
                 catalog::whole_quantity(&line["Num"])
                     .or_else(|| catalog::whole_quantity(&line["num1"]))?,
-                catalog::hundredths(&line[discount_key])?,
+                catalog::hundredths(contract_detail_value(line, discount_key)?)?,
             ))
         })
         .collect::<Option<Vec<_>>>()?;
@@ -862,6 +946,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn verifies_native_contract_detail_with_separate_freight() {
+        let settings = Settings::configure(Some(
+            include_str!("../zhibang-contract-defaults.json").into(),
+        ))
+        .unwrap()
+        .unwrap();
+        let request = json!({
+            "HTId": "TEST-CURL", "DeliveryAddress": "测试地址", "DeliveryWay": "送货",
+            "Remark": "测试备注", "SeleManName": "测试销售员", "InvoiceMode": 0, "Extras": 1.23,
+            "contractList": [{
+                "ProductCode": "TEST-A", "productUnitName": "公斤", "ProductType": "测试型号",
+                "Num": 1, "Price": 12, "InvoiceTypeName": "不开票", "TaxRate": 0,
+                "Concessions": 0, "Points": 2
+            }]
+        });
+        let mut detail = json!({
+            "Htid": "TEST-CURL", "Intro4": "测试地址", "Intro5": "送货", "Intro2": "测试备注",
+            "CateName": "测试销售员", "InvoiceMode": "0", "Money1": "12.000000000000",
+            "Extras": "1.230000000000", "contractlist": [{
+                "Order1": "TEST-A", "Unit": "公斤", "Type1": "测试型号",
+                "num1": "1.000000000000", "priceAfterTax": "12.000000000000",
+                "InvoiceType": "不开票", "taxRate": "0.000000000000",
+                "concessions": "0.000000000000", "Jf": "2.00000000"
+            }]
+        });
+        assert!(settings.verify(&detail, &request, 1323, None).is_ok());
+        detail["Extras"] = json!("1.22");
+        assert!(settings.verify(&detail, &request, 1323, None).is_err());
+    }
+
+    #[test]
     fn origin_defaults_use_native_contract_status_and_respect_order_invoicing() {
         let settings = Settings::configure(Some(
             include_str!("../zhibang-contract-defaults.json").into(),
@@ -895,9 +1010,55 @@ mod tests {
             Some("增值税专用发票（13%）")
         );
         header.invoice_type = Some("增值税专用发票（13%）".into());
-        assert_eq!(settings.invoice_name(&header), Some("增值税专用发票（13%）"));
+        assert_eq!(
+            settings.invoice_name(&header),
+            Some("增值税专用发票（13%）")
+        );
         header.invoice_tax_rate = Some(6);
         assert_eq!(settings.invoice_name(&header), None);
+    }
+
+    #[test]
+    fn origin_replaces_legacy_summary_mode_and_display_text_in_saved_settings() {
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        legacy["invoice_mode"] = json!(1);
+        legacy["deferred_invoice_mode"] = json!(1);
+        legacy["invoice_options"][0]["api_name"] = json!("增值税专用发票（13%）13.00%");
+        let mut settings = Settings::configure(Some(legacy.to_string()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.invoice_mode, 1);
+        settings.apply_origin_invoice_defaults().unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let mut header = super::ContractHeader {
+            invoice_type: Some("增值税专用发票(13％) 13.00%".into()),
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        };
+        let mut payload = json!({});
+        settings.fill(&mut payload, date, &header);
+        assert_eq!(payload["InvoiceMode"], 2);
+        assert_eq!(
+            settings.invoice_name(&header),
+            Some("增值税专用发票（13%）")
+        );
+        header.invoice_plan = crate::InvoicePlan::Deferred;
+        settings.fill(&mut payload, date, &header);
+        assert_eq!(payload["InvoiceMode"], 2);
+        header.invoice_tax_rate = Some(9);
+        assert_eq!(settings.invoice_name(&header), None);
+        header.invoice_type = Some("收款收据0.00%".into());
+        header.invoice_tax_rate = Some(0);
+        assert_eq!(settings.invoice_name(&header), Some("收款收据"));
+        assert_eq!(settings.invoice_mode, 2);
+
+        legacy.as_object_mut().unwrap().remove("invoice_options");
+        let mut settings = Settings::configure(Some(legacy.to_string()))
+            .unwrap()
+            .unwrap();
+        settings.apply_origin_invoice_defaults().unwrap();
+        assert_eq!(settings.invoice_name(&header), Some("收款收据"));
     }
 
     #[test]

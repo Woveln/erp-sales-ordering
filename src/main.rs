@@ -6,9 +6,12 @@ mod credential_store;
 mod default_rules;
 mod directory;
 mod drafts;
+mod freight;
 mod fulfillment;
 mod launch;
 mod manual_terms;
+mod policy_import;
+mod rebate_types;
 use auth::{Auth, Identity};
 mod reports;
 mod rules;
@@ -222,6 +225,8 @@ struct Line {
     note: String,
     #[serde(default)]
     points: i64,
+    #[serde(default)]
+    freight_cents: i64,
 }
 
 impl Line {
@@ -248,6 +253,7 @@ impl Line {
             outbound_method: String::new(),
             note: String::new(),
             points: 0,
+            freight_cents: 0,
         }
     }
 }
@@ -270,11 +276,15 @@ struct Snapshot {
     discount_cents: i64,
     #[serde(default)]
     rebate_cents: Option<i64>,
+    #[serde(default, skip_serializing_if = "rebate_types::Amounts::is_empty")]
+    rebate_by_type: rebate_types::Amounts,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     product_rebate_bps: std::collections::BTreeMap<i64, i64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     product_rebate_per_unit_cents: std::collections::BTreeMap<i64, i64>,
     total_cents: i64,
+    #[serde(default)]
+    freight_cents: i64,
     lines: Vec<Line>,
 }
 
@@ -285,7 +295,7 @@ impl Snapshot {
     }
 
     fn contract_total_cents(&self) -> i64 {
-        self.total_cents
+        self.total_cents + self.freight_cents
     }
 
     fn for_viewer(mut self, identity: &Identity) -> Self {
@@ -293,6 +303,7 @@ impl Snapshot {
             self.manual_terms = None;
             self.rebate_bps = 0;
             self.rebate_cents = None;
+            self.rebate_by_type.clear();
             self.product_rebate_bps.clear();
             self.product_rebate_per_unit_cents.clear();
             self.customer_category = None;
@@ -560,6 +571,7 @@ async fn calculate(
         header.business_type = "正常".into();
     }
     let mut policy_read = state.db.begin().await?;
+    let rebate_policies = rebate_types::for_customer(&mut policy_read, customer.id).await?;
     let day = local_time().date_naive();
     let legacy_rebate =
         sqlx::query_scalar::<_, i64>("SELECT rate_bps FROM rebate_rates WHERE customer_id=?")
@@ -589,6 +601,7 @@ async fn calculate(
         input.items.iter().map(|item| item.product_id).collect(),
     )
     .await?;
+    let freight_rates = freight::for_customer(&mut policy_read, customer.id).await?;
     policy_read.commit().await?;
     let mut ids = input
         .items
@@ -634,6 +647,7 @@ async fn calculate(
         return Err(Error::bad("存在智邦未返回的商品或赠品，请重新选择"));
     }
     let mut total = 0;
+    let mut freight_cents = 0;
     let mut product_rebate_bps = std::collections::BTreeMap::new();
     let mut product_rebate_per_unit_cents = std::collections::BTreeMap::new();
     let mut lines = Vec::new();
@@ -664,6 +678,9 @@ async fn calculate(
         sale.outbound_method.clone_from(&item.outbound_method);
         sale.note.clone_from(&item.note);
         sale.points = item.points;
+        sale.freight_cents =
+            freight_rates.get(&item.product_id).copied().unwrap_or(0) * item.quantity;
+        freight_cents += sale.freight_cents;
         let amount = sale.price_cents * item.quantity;
         let scoped_rule = scoped.get(&item.product_id);
         total += amount;
@@ -715,6 +732,9 @@ async fn calculate(
     if total > 100_000_000_000 {
         return Err(Error::bad("订单金额超出上限"));
     }
+    if freight_cents > 100_000_000_000 {
+        return Err(Error::bad("订单运费超出上限"));
+    }
     let discount_cents = match header.discount_mode {
         DiscountMode::Amount => header.discount_value,
         DiscountMode::Rate => {
@@ -725,20 +745,12 @@ async fn calculate(
         return Err(Error::bad("整单优惠不可超过商品金额"));
     }
     allocate_discount(&mut lines, discount_cents, total);
-    let mut weighted_rebate = 0i128;
-    let mut fixed_rebate = 0i64;
-    for line in lines.iter().filter(|line| !line.gift) {
-        if let Some(per_unit) = product_rebate_per_unit_cents.get(&line.product_id) {
-            fixed_rebate += per_unit * line.quantity;
-        } else {
-            let rate = product_rebate_bps
-                .get(&line.product_id)
-                .copied()
-                .unwrap_or(rebate_bps);
-            let net_line = line.price_cents * line.quantity - line.discount_cents;
-            weighted_rebate += i128::from(net_line) * i128::from(rate);
-        }
-    }
+    let rebate_by_type = rebate_types::calculate(
+        &lines,
+        &rebate_policies,
+        &mut product_rebate_bps,
+        &mut product_rebate_per_unit_cents,
+    );
     Ok(Snapshot {
         customer_name: customer.name.clone(),
         zhibang_name: customer.name,
@@ -749,10 +761,12 @@ async fn calculate(
         rebate_bps,
         header,
         discount_cents,
-        rebate_cents: Some(fixed_rebate + ((weighted_rebate + 5000) / 10_000) as i64),
+        rebate_cents: Some(rebate_by_type.values().sum()),
+        rebate_by_type,
         product_rebate_bps,
         product_rebate_per_unit_cents,
         total_cents: total - discount_cents,
+        freight_cents,
         lines,
     })
 }
@@ -1197,7 +1211,7 @@ async fn resubmit_order(
     .execute(&mut *tx).await?;
     sqlx::query("UPDATE orders SET customer_id=?,state='pending',snapshot=?,total_cents=?,remark=? WHERE id=?")
         .bind(edit.input.customer_id).bind(serde_json::to_string(&snapshot)?)
-        .bind(snapshot.total_cents).bind(edit.input.remark.trim()).bind(&id)
+        .bind(snapshot.contract_total_cents()).bind(edit.input.remark.trim()).bind(&id)
         .execute(&mut *tx).await?;
     let order = read_order(&mut tx, &id, &identity).await?;
     tx.commit().await?;
@@ -1588,6 +1602,9 @@ fn contract_payload(
             item
         }).collect::<Vec<_>>()
     });
+    if snapshot.freight_cents > 0 {
+        contract["Extras"] = json!(snapshot.freight_cents as f64 / 100.0);
+    }
     if let Some(method) = snapshot.delivery_method {
         contract["DeliveryWay"] = json!(match method {
             DeliveryMethod::Delivery => "送货",
@@ -1697,6 +1714,11 @@ fn app(state: AppState, web: PathBuf) -> Router {
             get(zhibang_settings::get_advanced).put(zhibang_settings::save_advanced),
         )
         .route("/api/admin/default-rules", get(default_rules::list))
+        .route("/api/admin/freight", get(freight::list))
+        .route(
+            "/api/admin/freight/{customer_id}/{product_id}",
+            axum::routing::put(freight::save).delete(freight::remove),
+        )
         .route(
             "/api/admin/default-rules/category",
             post(default_rules::save_category),
@@ -1709,11 +1731,25 @@ fn app(state: AppState, web: PathBuf) -> Router {
             "/api/admin/rules/{customer_id}/{product_id}",
             post(rules::save).delete(rules::remove),
         )
+        .route(
+            "/api/admin/rebate-types",
+            get(rebate_types::list).post(rebate_types::add),
+        )
+        .route("/api/admin/rebate-policies", get(rebate_types::policies))
+        .route(
+            "/api/admin/rebate-policies/{customer_id}/{product_id}/{kind}",
+            post(rebate_types::save).delete(rebate_types::remove),
+        )
+        .route(
+            "/api/admin/policy-import/{kind}",
+            post(policy_import::import),
+        )
         .route("/api/customers", get(customers))
         .route("/api/products", get(products))
         .route("/api/catalog", get(directory::search))
         .route("/api/quote", post(quote))
         .route("/api/invoice-options", get(invoice_options))
+        .route("/api/rebate-types", get(rebate_types::staff_list))
         .route("/api/sales-contracts", post(create_contract_order))
         .route("/api/order-drafts", get(drafts::list))
         .route("/api/order-drafts/{id}", get(drafts::get).put(drafts::save))

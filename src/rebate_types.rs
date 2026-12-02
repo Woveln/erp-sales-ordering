@@ -1,0 +1,243 @@
+use super::{Error, Identity, Line, Result, rules};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
+use std::collections::BTreeMap;
+
+pub(super) const NORMAL: i64 = 1;
+pub(super) type Amounts = BTreeMap<i64, i64>;
+
+#[derive(Deserialize)]
+pub(super) struct NewType {
+    name: String,
+}
+
+#[derive(FromRow, Serialize)]
+pub(super) struct RebateType {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Deserialize, FromRow, Serialize)]
+pub(super) struct Rate {
+    pub type_id: i64,
+    pub rate_bps: i64,
+    pub per_unit_cents: Option<i64>,
+}
+
+#[derive(FromRow, Serialize)]
+pub(super) struct Policy {
+    pub customer_id: i64,
+    pub product_id: i64,
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub rate: Rate,
+}
+
+pub(super) async fn types(conn: &mut SqliteConnection) -> Result<Vec<RebateType>> {
+    Ok(
+        sqlx::query_as("SELECT id,name FROM rebate_types ORDER BY id")
+            .fetch_all(conn)
+            .await?,
+    )
+}
+
+pub(super) async fn list(
+    user: Identity,
+    State(db): State<SqlitePool>,
+) -> Result<Json<Vec<RebateType>>> {
+    rules::require_admin(user)?;
+    Ok(Json(types(&mut *db.acquire().await?).await?))
+}
+
+pub(super) async fn staff_list(
+    user: Identity,
+    State(db): State<SqlitePool>,
+) -> Result<Json<Vec<RebateType>>> {
+    user.require_staff()?;
+    Ok(Json(types(&mut *db.acquire().await?).await?))
+}
+
+pub(super) async fn add(
+    user: Identity,
+    State(db): State<SqlitePool>,
+    Json(input): Json<NewType>,
+) -> Result<Json<RebateType>> {
+    rules::require_admin(user)?;
+    let name = input.name.trim();
+    if !(1..=40).contains(&name.chars().count()) || name.chars().any(char::is_control) {
+        return Err(Error::bad("返利种类名称须为 1 至 40 个字符"));
+    }
+    let item = sqlx::query_as(
+        "INSERT INTO rebate_types(name) VALUES(?) ON CONFLICT(name) DO NOTHING RETURNING id,name",
+    )
+    .bind(name)
+    .fetch_optional(&db)
+    .await?
+    .ok_or_else(|| Error::conflict("返利种类已存在"))?;
+    Ok(Json(item))
+}
+
+pub(super) async fn type_id(conn: &mut SqliteConnection, name: &str) -> Result<i64> {
+    sqlx::query_scalar("SELECT id FROM rebate_types WHERE name=?")
+        .bind(name.trim())
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| Error::bad("返利种类不存在"))
+}
+
+pub(super) async fn put_rate(
+    conn: &mut SqliteConnection,
+    customer_id: i64,
+    product_id: i64,
+    type_id: i64,
+    rate_bps: i64,
+    per_unit_cents: Option<i64>,
+) -> Result<()> {
+    if !rules::valid_id(customer_id)
+        || !rules::valid_id(product_id)
+        || !(0..=10_000).contains(&rate_bps)
+        || per_unit_cents.is_some_and(|amount| rate_bps != 0 || !(0..=1_000_000).contains(&amount))
+    {
+        return Err(Error::bad(
+            "请选择客户和商品，并填写 0 至 100% 的返利比例或 0 至 10000 元的单位定额",
+        ));
+    }
+    let changed = sqlx::query("INSERT INTO customer_product_rebates(customer_id,product_id,type_id,rate_bps,per_unit_cents)
+        SELECT ?,?,id,?,? FROM rebate_types WHERE id=?
+        ON CONFLICT(customer_id,product_id,type_id) DO UPDATE SET rate_bps=excluded.rate_bps,per_unit_cents=excluded.per_unit_cents")
+        .bind(customer_id).bind(product_id).bind(rate_bps).bind(per_unit_cents).bind(type_id)
+        .execute(conn).await?.rows_affected();
+    if changed == 0 {
+        return Err(Error::bad("返利种类不存在"));
+    }
+    Ok(())
+}
+
+pub(super) async fn for_customer(
+    conn: &mut SqliteConnection,
+    customer_id: i64,
+) -> Result<Vec<Policy>> {
+    Ok(sqlx::query_as(
+        "SELECT * FROM customer_product_rebates WHERE customer_id=? ORDER BY product_id,type_id",
+    )
+    .bind(customer_id)
+    .fetch_all(conn)
+    .await?)
+}
+
+pub(super) async fn policies(
+    user: Identity,
+    State(db): State<SqlitePool>,
+) -> Result<Json<Vec<Policy>>> {
+    rules::require_admin(user)?;
+    Ok(Json(
+        sqlx::query_as(
+            "SELECT * FROM customer_product_rebates ORDER BY customer_id,product_id,type_id",
+        )
+        .fetch_all(&db)
+        .await?,
+    ))
+}
+
+pub(super) async fn save(
+    user: Identity,
+    State(db): State<SqlitePool>,
+    Path((customer_id, product_id, kind)): Path<(i64, i64, i64)>,
+    Json(input): Json<NewRate>,
+) -> Result<StatusCode> {
+    rules::require_admin(user)?;
+    put_rate(
+        &mut *db.acquire().await?,
+        customer_id,
+        product_id,
+        kind,
+        input.rate_bps,
+        input.per_unit_cents,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub(super) struct NewRate {
+    rate_bps: i64,
+    per_unit_cents: Option<i64>,
+}
+
+pub(super) async fn remove(
+    user: Identity,
+    State(db): State<SqlitePool>,
+    Path((customer_id, product_id, kind)): Path<(i64, i64, i64)>,
+) -> Result<StatusCode> {
+    rules::require_admin(user)?;
+    sqlx::query(
+        "DELETE FROM customer_product_rebates WHERE customer_id=? AND product_id=? AND type_id=?",
+    )
+    .bind(customer_id)
+    .bind(product_id)
+    .bind(kind)
+    .execute(&db)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn numerator(line: &Line, rate_bps: i64, per_unit_cents: Option<i64>) -> i128 {
+    let units = i128::from(line.quantity);
+    match per_unit_cents {
+        Some(amount) => units * i128::from(amount) * 10_000,
+        None => {
+            (i128::from(line.price_cents) * units - i128::from(line.discount_cents))
+                * i128::from(rate_bps)
+        }
+    }
+}
+
+pub(super) fn calculate(
+    lines: &[Line],
+    policies: &[Policy],
+    rates: &mut Amounts,
+    amounts: &mut Amounts,
+) -> Amounts {
+    let mut by_product = BTreeMap::<i64, Vec<&Rate>>::new();
+    for policy in policies {
+        by_product
+            .entry(policy.product_id)
+            .or_default()
+            .push(&policy.rate);
+    }
+    let mut totals = BTreeMap::from([(NORMAL, 0i128)]);
+    for line in lines.iter().filter(|line| !line.gift) {
+        if let Some(entries) = by_product.get(&line.product_id) {
+            for rate in entries {
+                *totals.entry(rate.type_id).or_default() +=
+                    numerator(line, rate.rate_bps, rate.per_unit_cents);
+                if rate.type_id == NORMAL {
+                    rates.remove(&line.product_id);
+                    amounts.remove(&line.product_id);
+                    if let Some(amount) = rate.per_unit_cents {
+                        amounts.insert(line.product_id, amount);
+                    } else {
+                        rates.insert(line.product_id, rate.rate_bps);
+                    }
+                }
+            }
+            if entries.iter().any(|rate| rate.type_id == NORMAL) {
+                continue;
+            }
+        }
+        *totals.entry(NORMAL).or_default() += numerator(
+            line,
+            rates.get(&line.product_id).copied().unwrap_or_default(),
+            amounts.get(&line.product_id).copied(),
+        );
+    }
+    totals
+        .into_iter()
+        .map(|(kind, amount)| (kind, ((amount + 5000) / 10_000) as i64))
+        .collect()
+}

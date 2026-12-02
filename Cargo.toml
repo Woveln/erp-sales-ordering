@@ -13,6 +13,7 @@ argon2 = "0.5.3"
 axum = { version = "0.8.9", features = ["query", "json"] }
 base64 = "0.22.1"
 chrono = { version = "0.4.45", features = ["serde"] }
+csv = "1"
 ring = "0.17.14"
 rust_xlsxwriter = "0.104.0"
 serde = { version = "1", features = ["derive"] }

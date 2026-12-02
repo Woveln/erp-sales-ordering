@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { DefaultRuleManagement, WindowFields } from './default-rule-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
+import { RebateManagement } from './rebate-management.jsx'
 
 const blank = { customer: '', product: '', rate: '0', rebateMode: 'rate', unitAmount: '0',
   enabled: true, starts_on: '', ends_on: '', gift: false, giftProduct: '', buy: '10', give: '1',
@@ -11,11 +12,12 @@ export function RuleManagement(props) {
   const [mode, setMode] = useState('category')
   return <div className="column">
     <nav className="rule-actions rule-tabs" aria-label="规则类型">
-      {[['category','客户类别返利'],['product','商品默认搭赠'],['specific','客户商品专属']].map(([key,label]) =>
+      {[['category','客户类别返利'],['rebate','返利种类与政策'],['product','商品默认搭赠'],['specific','客户商品专属']].map(([key,label]) =>
         <button key={key} type="button" aria-pressed={mode === key} className={'button secondary ' + (mode === key ? 'selected' : '')}
           onClick={() => setMode(key)}>{label}</button>)}
     </nav>
-    {mode === 'specific' ? <SpecificRules {...props} /> : <DefaultRuleManagement key={mode} mode={mode} {...props} />}
+    {mode === 'rebate' ? <RebateManagement {...props} /> : mode === 'specific'
+      ? <SpecificRules {...props} /> : <DefaultRuleManagement key={mode} mode={mode} {...props} />}
   </div>
 }
 

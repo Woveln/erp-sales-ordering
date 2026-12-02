@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import './style.css'
 import { ReportTable } from './report-table.jsx'
 import { RuleManagement } from './rule-management.jsx'
+import { FreightManagement } from './freight-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
 import { Fulfillment } from './fulfillment.jsx'
 import { ZhibangSettings } from './zhibang-settings.jsx'
@@ -14,6 +15,7 @@ const navigation = [
   ['gifts', '搭赠查询', 'gift'],
   ['rebates', '月度返利', 'chart'],
   ['rules', '返利与搭赠规则', 'rules'],
+  ['freight', '客户商品运费', 'rules'],
   ['settings', '系统设置', 'settings'],
 ]
 const status = { pending: '待审核', approved: '已审核', returned: '已退回', cancelled: '已取消' }
@@ -21,6 +23,19 @@ const deliveryMethods = { delivery: '送货', pickup: '自提' }
 const invoiceTypes = ['不开票', '增值税普通发票', '增值税专用发票']
 const invoiceTaxRates = [[13, '13%'], [9, '9%'], [6, '6%'], [3, '3%（简易计税）'],
   [10, '10%'], [0, '0%（按本单适用口径）']]
+const findInvoiceOption = (options, name, rate) => {
+  const matchingRate = options?.filter(option => option.rate === rate)
+  const exact = matchingRate?.find(option => option.name === name.trim())
+  if (exact) return exact
+  const normalized = name.trim().replaceAll('(', '（').replaceAll(')', '）').replaceAll('％', '%')
+  const legacyName = ['增值税普通发票', '增值税专用发票'].includes(normalized)
+    ? normalized + '（' + rate + '%）' : normalized
+  const matches = matchingRate?.filter(option =>
+    [option.name, option.api_name, option.label].includes(legacyName) ||
+    [rate + '.00%', rate + '%'].some(suffix =>
+      legacyName.endsWith(suffix) && legacyName.slice(0, -suffix.length).trimEnd() === option.api_name))
+  return matches?.length === 1 ? matches[0] : undefined
+}
 const yuan = cents => '¥' + (cents / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const todayMonth = () => new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit',
@@ -133,6 +148,7 @@ function useResource(path, refreshKey = 0) {
 
 function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftEntry, canDraft, canManual,
   canSubmitContract = false, username = '' }) {
+  const rebateTypes = useResource(customerId ? null : '/rebate-types').value ?? []
   const copyFrom = returned ?? repeated
   const draft = draftEntry?.draft
   const [customer, setCustomer] = useState(() => {
@@ -177,10 +193,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [error, setError] = useState('')
   const invoiceCatalog = useResource('/invoice-options')
   const invoiceOptions = invoiceCatalog.value?.options
-  const selectedInvoice = invoiceOptions?.find(({ name, rate }) =>
-    rate === header.invoice_tax_rate &&
-    (name === header.invoice_type ||
-      (invoiceTypes.includes(header.invoice_type) && name === header.invoice_type + '（' + rate + '%）')))
+  const selectedInvoice = findInvoiceOption(invoiceOptions, header.invoice_type, header.invoice_tax_rate)
   const invoiceReady = !!invoiceCatalog.value && (invoiceOptions
     ? !!selectedInvoice : !!header.invoice_type.trim() && header.invoice_tax_rate != null)
   const selectedId = customerId || customer?.id
@@ -505,10 +518,13 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         <div className="card-title"><h2>订单结算</h2></div>
         <dl><div><dt>计价商品</dt><dd>{totalQuantity}</dd></div>
           <div><dt>搭赠商品</dt><dd>{quoteReady ? quote.lines.filter(l => l.gift).reduce((sum, l) => sum + l.quantity, 0) : '—'}</dd></div></dl>
-        <div className="amount" role="status"><span>商品应收总额</span><strong>{quoteReady ? yuan(quote.total_cents) : '—'}</strong></div>
+        <div className="amount" role="status"><span>合同总额</span><strong>{quoteReady ? yuan(quote.total_cents + (quote.freight_cents ?? 0)) : '—'}</strong></div>
         {quoteReady && <dl><div><dt>商品总额</dt><dd>{yuan(quote.total_cents + quote.discount_cents)}</dd></div>
           <div><dt>整单优惠</dt><dd>{yuan(quote.discount_cents)}</dd></div>
-          <div><dt>确认返利</dt><dd>{yuan(quote.rebate_cents ?? 0)}</dd></div></dl>}
+          <div><dt>运费</dt><dd>{yuan(quote.freight_cents ?? 0)}</dd></div>
+          {!customerId && <div><dt>预计返利合计</dt><dd>{yuan(quote.rebate_cents ?? 0)}</dd></div>}
+          {rebateTypes.filter(kind => quote.rebate_by_type?.[kind.id] != null).map(kind =>
+            <div key={kind.id}><dt>{kind.name}</dt><dd>{yuan(quote.rebate_by_type[kind.id])}</dd></div>)}</dl>}
         {quoteReady && quote.lines.filter(l => l.gift).map((line, idx) => <div key={idx} className="gift-note">
           <Icon name="gift" /><div>{line.name} × {line.quantity} {line.unit}<small>{line.policy}</small></div>
         </div>)}
@@ -727,6 +743,7 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
   const queryString = query.toString()
   const resource = useResource('/' + page + '?' + queryString, refreshKey)
   const rows = (isRebate ? resource.value?.customers : resource.value) ?? []
+  const rebateTypes = isRebate ? resource.value?.types ?? [] : []
   const change = (key, value) => { setFilters(f => ({ ...f, [key]: value })); setExportError('') }
   const textFilter = (key, label, placeholder) => <label>{label}<input value={filters[key] ?? ''} maxLength={100}
     placeholder={placeholder} onChange={e => change(key, e.target.value)} /></label>
@@ -747,6 +764,8 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
   const columns = isRebate ? [
     { key: 'customer', label: '客户', sortable: true, render: row => <strong>{row.name}</strong> },
     { key: 'total', label: '返利金额', numeric: true, sortable: true, render: row => <strong>{yuan(row.total_cents)}</strong> },
+    ...rebateTypes.map(kind => ({ key: 'type-' + kind.id, label: kind.name, numeric: true,
+      render: row => yuan(row.by_type?.[kind.id] ?? 0) })),
     { key: 'entries', label: '明细笔数', numeric: true, sortable: true, render: row => row.entries.length },
   ] : [
     { key: 'date', label: '下单日期', sortable: true, render: row => date(row.date) },
@@ -795,10 +814,12 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
       emptyMessage={resource.error ? '查询失败' : (resource.value ? '暂无符合条件的记录' : '正在加载…')}
       rowKey={(row, index) => isRebate ? row.customer_id : row.order_id + ':' + index}
       detail={isRebate ? row => <div className="rebate-detail table-scroll">
-        <table><thead><tr><th>订单编号</th><th>智邦合同号</th><th>原因</th><th className="numeric">金额</th></tr></thead>
+        <table><thead><tr><th>订单编号</th><th>智邦合同号</th><th>原因</th><th className="numeric">金额</th>
+          {rebateTypes.map(kind => <th key={kind.id} className="numeric">{kind.name}</th>)}</tr></thead>
           <tbody>{row.entries.map((entry, index) => <tr key={index}><td>{orderLink(entry.order_id, entry.number)}</td>
             <td>{entry.zhibang_number ?? '—'}</td>
             <td>{entry.reason}</td><td className="numeric">{yuan(entry.amount_cents)}</td>
+            {rebateTypes.map(kind => <td key={kind.id} className="numeric">{yuan(entry.by_type?.[kind.id] ?? 0)}</td>)}
           </tr>)}</tbody>
         </table>
       </div> : undefined} />
@@ -806,6 +827,7 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
 }
 
 function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity }) {
+  const rebateTypes = useResource(identity.staff ? '/rebate-types' : null).value ?? []
   const { value, error, refresh } = useResource('/orders/' + id)
   const [errorAction, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -860,6 +882,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity }) {
         <span>商品原额 {yuan(snapshot.total_cents + snapshot.discount_cents)}</span>
         {snapshot.discount_cents > 0 && <span>整单优惠 {yuan(snapshot.discount_cents)}</span>}
         <span>商品应收 {yuan(snapshot.total_cents)}</span>
+        {(snapshot.freight_cents ?? 0) > 0 && <span>运费 {yuan(snapshot.freight_cents)}</span>}
         <span>合同总额 {yuan(order.total_cents)}</span>
         {snapshot.header.department && <span>所属部门 {snapshot.header.department}</span>}
         {snapshot.header.salesperson && <span>销售人员 {snapshot.header.salesperson}</span>}
@@ -874,6 +897,9 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity }) {
           {order.created_by && <> · {order.created_by}</>}</span>}
         {snapshot.rebate_cents != null && ['pending', 'approved'].includes(order.state) &&
           <span>{order.state === 'approved' ? '订单确认返利' : '预计返利'} {yuan(snapshot.rebate_cents)}</span>}
+        {['pending', 'approved'].includes(order.state) &&
+          rebateTypes.filter(kind => snapshot.rebate_by_type?.[kind.id] != null).map(kind =>
+            <span key={kind.id}>{kind.name} {yuan(snapshot.rebate_by_type[kind.id])}</span>)}
         {snapshot.address && <span>收货地址 {snapshot.address}</span>}
         {snapshot.delivery_method && <span>交付方式 {deliveryMethods[snapshot.delivery_method]}</span>}
         {identity.staff && <span>智邦合同 {order.zhibang_number ?? (order.contract_submitted ? '写入结果待确认' : (order.state === 'approved' ? '待关联' : '—'))}</span>}
@@ -882,7 +908,9 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity }) {
         <table><thead><tr><th scope="col">商品</th><th scope="col">型号</th><th scope="col">类型</th>
           <th scope="col">数量</th>
           <th scope="col" className="numeric">成交单价</th><th scope="col" className="numeric">整单优惠</th>
-          <th scope="col" className="numeric">行应收</th><th scope="col">备注</th><th scope="col">积分</th>
+          <th scope="col" className="numeric">行应收</th>
+          {(snapshot.freight_cents ?? 0) > 0 && <th scope="col" className="numeric">行运费</th>}
+          <th scope="col">备注</th><th scope="col">积分</th>
           {identity.staff && <th scope="col">搭赠规则</th>}</tr></thead>
         <tbody>{snapshot.lines.map((line, index) => <tr key={index}><td><strong>{line.name}</strong><small>{line.code}</small></td>
           <td>{line.model || '—'}</td>
@@ -890,6 +918,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity }) {
           <td>{line.quantity} {line.unit}</td>
           <td className="numeric">{yuan(line.price_cents)}</td><td className="numeric">{yuan(line.discount_cents)}</td>
           <td className="numeric">{yuan(line.price_cents * line.quantity - line.discount_cents)}</td>
+          {(snapshot.freight_cents ?? 0) > 0 && <td className="numeric">{line.gift ? '—' : yuan(line.freight_cents ?? 0)}</td>}
           <td>{line.note || '—'}</td><td>{line.points || 0}</td>
           {identity.staff && <td>{line.policy ?? '—'}</td>}</tr>)}</tbody></table></div>
       {order.remark && <p className="inline-alert">备注 · {order.remark}</p>}
@@ -1053,7 +1082,7 @@ function Workspace({ identity, signOut, notice }) {
   const previousTitle = useRef(title)
   const entries = navigation.filter(([key]) => (key !== 'new' || identity.can_open_order)
     && (key !== 'drafts' || canDraft)
-    && (key !== 'rules' || identity.can_manage_rules) && (key !== 'gifts' || identity.staff)
+    && (!['rules', 'freight'].includes(key) || identity.can_manage_rules) && (key !== 'gifts' || identity.staff)
     && (key !== 'rebates' || identity.can_view_rebates)
     && (key !== 'settings' || identity.can_manage_settings))
   useEffect(() => {
@@ -1133,6 +1162,8 @@ function Workspace({ identity, signOut, notice }) {
         {page === 'orders' && <div hidden={Boolean(orderId)}><OrderList onOpen={open} refreshKey={reportRefresh} identity={identity} /></div>}
         {page === 'rules' && identity.can_manage_rules && <RuleManagement
           useResource={useResource} api={api} sessionFetch={sessionFetch} />}
+        {page === 'freight' && identity.can_manage_rules && <FreightManagement
+          useResource={useResource} api={api} />}
         {page === 'settings' && identity.can_manage_settings && <ZhibangSettings
           useResource={useResource} api={api} />}
         {(page === 'rebates' || page === 'gifts') && <div hidden={Boolean(orderId)}>

@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Serialize, Deserialize)]
-struct Window {
-    enabled: bool,
-    starts_on: Option<NaiveDate>,
-    ends_on: Option<NaiveDate>,
+#[derive(Serialize, Deserialize, Eq, PartialEq)]
+pub(super) struct Window {
+    pub(super) enabled: bool,
+    pub(super) starts_on: Option<NaiveDate>,
+    pub(super) ends_on: Option<NaiveDate>,
 }
 
 impl Window {
@@ -32,10 +32,10 @@ impl Window {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct CategoryInput {
-    category: String,
-    rate_bps: i64,
+    pub(super) category: String,
+    pub(super) rate_bps: i64,
     #[serde(flatten)]
-    window: Window,
+    pub(super) window: Window,
 }
 
 #[derive(Serialize, FromRow)]
@@ -77,18 +77,18 @@ impl StoredWindow {
 #[derive(Serialize, Deserialize)]
 pub(super) struct ProductInput {
     #[serde(flatten)]
-    window: Window,
-    tiers: Vec<Tier>,
+    pub(super) window: Window,
+    pub(super) tiers: Vec<Tier>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Tier {
-    buy_quantity: i64,
-    gift_product_id: i64,
-    gift_quantity: i64,
-    label: String,
-    repeat: bool,
-    max_uses: Option<i64>,
+pub(super) struct Tier {
+    pub(super) buy_quantity: i64,
+    pub(super) gift_product_id: i64,
+    pub(super) gift_quantity: i64,
+    pub(super) label: String,
+    pub(super) repeat: bool,
+    pub(super) max_uses: Option<i64>,
 }
 
 #[derive(FromRow)]
@@ -189,6 +189,11 @@ pub(super) async fn save_category(
     Json(input): Json<CategoryInput>,
 ) -> Result<axum::http::StatusCode> {
     rules::require_admin(user)?;
+    upsert_category(&mut *db.acquire().await?, input).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn upsert_category(db: &mut SqliteConnection, input: CategoryInput) -> Result<()> {
     let key = input.category.trim();
     if key.is_empty()
         || key.chars().count() > 120
@@ -209,18 +214,27 @@ pub(super) async fn save_category(
     .bind(input.window.starts_on.map(|d| d.to_string()))
     .bind(input.window.ends_on.map(|d| d.to_string()))
     .bind(local_time().to_rfc3339())
-    .execute(&db)
+    .execute(db)
     .await?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 pub(super) async fn save_product(
     user: Identity,
     State(db): State<SqlitePool>,
     Path(id): Path<i64>,
-    Json(mut input): Json<ProductInput>,
+    Json(input): Json<ProductInput>,
 ) -> Result<axum::http::StatusCode> {
     rules::require_admin(user)?;
+    upsert_product(&mut *db.acquire().await?, id, input).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn upsert_product(
+    db: &mut SqliteConnection,
+    id: i64,
+    mut input: ProductInput,
+) -> Result<()> {
     if !rules::valid_id(id)
         || input.tiers.len() > 25
         || (input.window.enabled && input.tiers.is_empty())
@@ -258,9 +272,9 @@ pub(super) async fn save_product(
     .bind(input.window.ends_on.map(|d| d.to_string()))
     .bind(serde_json::to_string(&input.tiers)?)
     .bind(local_time().to_rfc3339())
-    .execute(&db)
+    .execute(db)
     .await?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 pub(super) async fn remove_product(

@@ -163,6 +163,10 @@ struct RebateEntry {
     zhibang_number: Option<String>,
     amount_cents: i64,
     reason: String,
+    #[serde(skip)]
+    breakdown_json: Option<String>,
+    #[sqlx(skip)]
+    by_type: super::rebate_types::Amounts,
 }
 
 #[derive(Default, Serialize)]
@@ -170,12 +174,14 @@ struct CustomerRebate {
     customer_id: i64,
     name: String,
     total_cents: i64,
+    by_type: super::rebate_types::Amounts,
     entries: Vec<RebateEntry>,
 }
 
 #[derive(Serialize)]
 pub(super) struct RebateReport {
     month: String,
+    types: Vec<super::rebate_types::RebateType>,
     customers: Vec<CustomerRebate>,
 }
 
@@ -187,7 +193,8 @@ async fn rebate_report(
     let month = checked_month(q.month.clone())?;
     let entries = sqlx::query_as::<_, RebateEntry>(
         "SELECT o.customer_id,json_extract(o.snapshot,'$.customer_name') AS customer,
-         o.id AS order_id,o.number,e.zhibang_number,r.amount_cents,r.reason
+         o.id AS order_id,o.number,e.zhibang_number,r.amount_cents,r.reason,
+         json_extract(o.snapshot,'$.rebate_by_type') AS breakdown_json
          FROM rebate_entries r JOIN orders o ON o.id=r.order_id
          LEFT JOIN contract_exports e ON e.order_id=o.id
          WHERE r.month=? AND r.request_id IS NULL AND (? IS NULL OR o.customer_id=?)
@@ -198,10 +205,10 @@ async fn rebate_report(
     .bind(q.customer_id)
     .bind(owner)
     .bind(owner)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     let mut customers = BTreeMap::<i64, CustomerRebate>::new();
-    for entry in entries {
+    for mut entry in entries {
         let contract = entry.zhibang_number.as_deref().unwrap_or_default();
         if !contains(&entry.customer, q.customer.as_deref())
             || !(contains(&entry.number, q.order.as_deref())
@@ -213,6 +220,13 @@ async fn rebate_report(
         customer.customer_id = entry.customer_id;
         customer.name.clone_from(&entry.customer);
         customer.total_cents += entry.amount_cents;
+        entry.by_type = match &entry.breakdown_json {
+            Some(json) => serde_json::from_str(json)?,
+            None => BTreeMap::from([(super::rebate_types::NORMAL, entry.amount_cents)]),
+        };
+        for (&kind, &amount) in &entry.by_type {
+            *customer.by_type.entry(kind).or_default() += amount;
+        }
         customer.entries.push(entry);
     }
     let mut customers = customers.into_values().collect::<Vec<_>>();
@@ -226,7 +240,11 @@ async fn rebate_report(
             q.direction.as_deref(),
         )
     });
-    Ok(RebateReport { month, customers })
+    Ok(RebateReport {
+        month,
+        types: super::rebate_types::types(db).await?,
+        customers,
+    })
 }
 
 pub(super) async fn gifts(
@@ -541,16 +559,18 @@ fn write_rebates(workbook: &mut Workbook, style: &SheetStyle, report: &RebateRep
         report.month,
         report.customers.len()
     );
+    let mut summary_columns = vec![
+        ("统计月份", 15.),
+        ("客户", 28.),
+        ("确认返利（元）", 19.),
+        ("明细笔数", 14.),
+    ];
+    summary_columns.extend(report.types.iter().map(|kind| (kind.name.as_str(), 19.)));
     let summary = style.sheet(
         workbook,
         "客户返利汇总",
         &caption,
-        &[
-            ("统计月份", 15.),
-            ("客户", 28.),
-            ("确认返利（元）", 19.),
-            ("明细笔数", 14.),
-        ],
+        &summary_columns,
         report.customers.len(),
     )?;
     for (i, customer) in report.customers.iter().enumerate() {
@@ -564,19 +584,30 @@ fn write_rebates(workbook: &mut Workbook, style: &SheetStyle, report: &RebateRep
             &style.money,
         )?;
         summary.write_number_with_format(row, 3, customer.entries.len() as f64, &style.cell)?;
+        for (index, kind) in report.types.iter().enumerate() {
+            let amount = customer.by_type.get(&kind.id).copied().unwrap_or_default();
+            summary.write_number_with_format(
+                row,
+                4 + index as u16,
+                amount as f64 / 100.,
+                &style.money,
+            )?;
+        }
     }
+    let mut detail_columns = vec![
+        ("统计月份", 15.),
+        ("客户", 28.),
+        ("订单编号", 45.),
+        ("智邦合同号", 23.),
+        ("返利金额（元）", 19.),
+        ("原因", 38.),
+    ];
+    detail_columns.extend(report.types.iter().map(|kind| (kind.name.as_str(), 19.)));
     let details = style.sheet(
         workbook,
         "返利明细",
         &format!("统计月份 {}  |  共 {entry_count} 笔", report.month),
-        &[
-            ("统计月份", 15.),
-            ("客户", 28.),
-            ("订单编号", 45.),
-            ("智邦合同号", 23.),
-            ("返利金额（元）", 19.),
-            ("原因", 38.),
-        ],
+        &detail_columns,
         entry_count,
     )?;
     let mut row = HEADER + 1;
@@ -597,6 +628,15 @@ fn write_rebates(workbook: &mut Workbook, style: &SheetStyle, report: &RebateRep
                 entry.amount_cents as f64 / 100.,
                 &style.money,
             )?;
+            for (index, kind) in report.types.iter().enumerate() {
+                let amount = entry.by_type.get(&kind.id).copied().unwrap_or_default();
+                details.write_number_with_format(
+                    row,
+                    6 + index as u16,
+                    amount as f64 / 100.,
+                    &style.money,
+                )?;
+            }
             row += 1;
         }
     }
