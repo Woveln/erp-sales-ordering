@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::GATEWAY_SESSION;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
     body::Body,
@@ -134,7 +135,7 @@ async fn document_invoice_type_is_chosen_per_order_and_ignores_product_tax_field
         ))
     });
     let product = catalog
-        .products(Some("fixture"), 1, &[1], "", catalog::CatalogRead::Cached)
+        .products(1, &[1], "", catalog::CatalogRead::Cached)
         .await
         .unwrap()
         .remove(0);
@@ -475,9 +476,18 @@ async fn order_actions_follow_current_state_transitions() {
 }
 
 #[tokio::test]
-async fn directory_search_includes_later_pages_and_isolates_sessions() {
+async fn directory_search_reads_shared_gateway_snapshot() {
     let catalog = catalog::test_catalog(|path, body| {
-        let token = body["session"].as_str().unwrap();
+        if path.ends_with("/login") {
+            assert_eq!(body["datas"][0]["val"], "txt:sync");
+            assert_eq!(body["datas"][1]["val"], "txt:sync-pass");
+            return Ok((
+                StatusCode::OK,
+                json!({"header":{"status":0,"session":"sync-token"}}),
+            ));
+        }
+        // 员工查询统一走 gateway：上游只看到同步账号会话。
+        assert_eq!(body["session"], "sync-token");
         let page = body["datas"]
             .as_array()
             .unwrap()
@@ -489,7 +499,7 @@ async fn directory_search_includes_later_pages_and_isolates_sessions() {
         let (columns, row) = if path.ends_with("/custom/list.asp") {
             (
                 vec!["customer_id", "customer_name"],
-                json!([page, format!("{token} customer {page}")]),
+                json!([page, format!("shared customer {page}")]),
             )
         } else {
             (
@@ -497,7 +507,7 @@ async fn directory_search_includes_later_pages_and_isolates_sessions() {
                 json!([
                     page,
                     format!("SKU-{page}"),
-                    format!("{token} product {page}"),
+                    format!("shared product {page}"),
                     "箱"
                 ]),
             )
@@ -510,6 +520,15 @@ async fn directory_search_includes_later_pages_and_isolates_sessions() {
             }}}),
         ))
     });
+    if let catalog::Catalog::Live(live) = &catalog {
+        live.directory()
+            .set_account(directory::SyncAccount {
+                url: String::new(),
+                username: "sync".into(),
+                password: "sync-pass".into(),
+            })
+            .await;
+    }
     let auth = Auth::new(String::new(), false);
     let mut cookies = Vec::new();
     for username in ["alice", "bob"] {
@@ -537,7 +556,7 @@ async fn directory_search_includes_later_pages_and_isolates_sessions() {
         },
         PathBuf::new(),
     );
-    for (cookie, expected) in cookies.iter().zip(["alice product 2", "bob product 2"]) {
+    for cookie in &cookies {
         let response = respond_with_cookie(
             &router,
             "/api/catalog?kind=products&search=SKU-2",
@@ -549,12 +568,12 @@ async fn directory_search_includes_later_pages_and_isolates_sessions() {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let result: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(result.as_array().unwrap().len(), 1);
-        assert_eq!(result[0]["label"], expected);
+        assert_eq!(result[0]["label"], "shared product 2");
     }
 }
 
 #[tokio::test]
-async fn zhibang_requests_use_the_matching_users_session() {
+async fn zhibang_reads_use_gateway_and_staff_session_only_for_contract() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
     let upstream = catalog::test_catalog(|path, data| {
@@ -571,35 +590,51 @@ async fn zhibang_requests_use_the_matching_users_session() {
                 json!({"header":{"status":0,"session":token}}),
             ));
         }
-        let name = match data["session"].as_str().unwrap() {
-            "token-a" => "Alice customer",
-            "token-b" if data["datas"][0]["val"] == "expired" => {
-                return Ok((StatusCode::UNAUTHORIZED, Value::Null));
-            }
-            "token-b" => "Bob customer",
-            other => panic!("Unexpected upstream token {other}"),
-        };
+        // 员工会话只允许经 ZBAPI-Token 头进入合同新增；
+        // 其余所有上游请求体统一携带 gateway 空会话。
+        let encoded = serde_json::to_string(&data).unwrap();
+        assert!(!encoded.contains("token-a"));
+        assert!(!encoded.contains("token-b"));
+        assert_eq!(data["session"], "");
+        if path.ends_with("/sale/contract/add") {
+            return Ok((StatusCode::OK, json!({"Code":200,"header":{"status":0}})));
+        }
+        if path.ends_with("/custom/add.asp?edit=1") {
+            return Ok((
+                StatusCode::OK,
+                json!({"header":{"status":0},"body":{"bill":{"value":1,"groups":[]}}}),
+            ));
+        }
         assert!(path.ends_with("/custom/list.asp"));
+        let search = data["datas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["id"] == "searchKey")
+            .map(|field| field["val"].as_str().unwrap().to_owned())
+            .unwrap_or_default();
+        if search == "expired" {
+            return Ok((StatusCode::UNAUTHORIZED, Value::Null));
+        }
         Ok((
             StatusCode::OK,
             json!({"header":{"status":0},"source":{"table":{
-                "cols":[{"id":"customer_id"},{"id":"customer_name"}],"rows":[[1,name]]
+                "cols":[{"id":"customer_id"},{"id":"customer_name"}],"rows":[[1,"Gateway customer"]]
             }}}),
         ))
     });
+    let catalog_for_contract = upstream.clone();
     let router = app(
         AppState {
             order_number_prefix: "SO-".into(),
-            db,
+            db: db.clone(),
             catalog: upstream,
             auth: Auth::new(auth::hash_password("local-test-password").unwrap(), false),
         },
         PathBuf::new(),
     );
-    for (username, password, expected) in [
-        ("alice", "alice-password", "Alice customer"),
-        ("bob", "bob-password", "Bob customer"),
-    ] {
+    let mut staff_cookies = Vec::new();
+    for (username, password) in [("alice", "alice-password"), ("bob", "bob-password")] {
         let login = respond(
             &router,
             "/api/auth/login",
@@ -615,31 +650,84 @@ async fn zhibang_requests_use_the_matching_users_session() {
             .unwrap()
             .to_string();
         let login_body = login.into_body().collect().await.unwrap().to_bytes();
+        // 登录响应不回传智邦会话；会话只保存在服务端供合同新增使用。
         assert!(!String::from_utf8_lossy(&login_body).contains("token-"));
-        let users = respond_with_cookie(&router, "/api/customers", None, Some(&cookie)).await;
+        staff_cookies.push(cookie);
+    }
+    // 客户登录不再触发任何智邦登录请求，也不依赖同步账号。
+    let customer_hash = auth::hash_password("customer-password").unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(username,role,customer_id,customer_name,password_hash,created_at,created_by)
+         VALUES('cust','customer',1,'Gateway customer',?,'2026-12-01','admin')",
+    )
+    .bind(&customer_hash)
+    .execute(&db)
+    .await
+    .unwrap();
+    let customer_login = respond(
+        &router,
+        "/api/auth/login",
+        Some(json!({"username":"cust","password":"customer-password"})),
+    )
+    .await;
+    assert_eq!(customer_login.status(), StatusCode::OK);
+    let customer_cookie = customer_login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let customer_body: Value = serde_json::from_slice(
+        &customer_login
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(customer_body["role"], "customer");
+    // 客户与员工读取同一份 gateway 档案。
+    for cookie in staff_cookies
+        .iter()
+        .chain(std::iter::once(&customer_cookie))
+    {
+        let users = respond_with_cookie(&router, "/api/customers", None, Some(cookie)).await;
+        assert_eq!(users.status(), StatusCode::OK);
         let body = users.into_body().collect().await.unwrap().to_bytes();
         let data: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(data[0]["name"], expected);
-        if username == "bob" {
-            assert_eq!(
-                respond_with_cookie(
-                    &router,
-                    "/api/customers?search=expired",
-                    None,
-                    Some(&cookie)
-                )
-                .await
-                .status(),
-                StatusCode::UNAUTHORIZED
-            );
-            assert_eq!(
-                respond_with_cookie(&router, "/api/auth/session", None, Some(&cookie))
-                    .await
-                    .status(),
-                StatusCode::UNAUTHORIZED
-            );
-        }
+        assert_eq!(data[0]["name"], "Gateway customer");
     }
+    // gateway 会话被上游拒绝时，用户照常收到 401 并被登出。
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/customers?search=expired",
+            None,
+            Some(&staff_cookies[1])
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        respond_with_cookie(&router, "/api/auth/session", None, Some(&staff_cookies[1]))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // 合同新增仍要求员工本人智邦会话（None 会话被拒绝）。
+    catalog_for_contract
+        .add_contract(Some("token-a"), json!({"session":"","datas":[]}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalog_for_contract
+            .add_contract(None, json!({"session":"","datas":[]}))
+            .await,
+        Err(Error(StatusCode::FORBIDDEN, _))
+    ));
 }
 
 async fn respond(app: &Router, uri: &str, payload: Option<Value>) -> Response {
@@ -652,7 +740,7 @@ async fn contract_lookup_checks_order_access_and_exact_match() {
     sqlx::migrate!().run(&db).await.unwrap();
     let upstream = catalog::test_catalog(|path, data| {
         assert!(path.ends_with("/contract/billlist.asp"));
-        assert_eq!(data["session"], "owner-token");
+        assert_eq!(data["session"], GATEWAY_SESSION);
         assert_eq!(data["datas"][0]["id"], "htbh");
         let number = data["datas"][0]["val"].as_str().unwrap();
         // Put the fuzzy result first and vary the column order.
@@ -751,9 +839,25 @@ async fn contract_lookup_checks_order_access_and_exact_match() {
         let body = reply.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
     }
+    // 回查改为 gateway 身份后不再要求员工智邦会话，管理员也能回查。
+    let admin_lookup = respond_with_cookie(
+        &router,
+        "/api/orders/found/contract-lookup",
+        None,
+        Some(&cookies[2]),
+    )
+    .await;
+    assert_eq!(admin_lookup.status(), StatusCode::OK);
+    let admin_body: Value = serde_json::from_slice(
+        &admin_lookup.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        admin_body,
+        json!({"status":"found","number":"FOUND","id":"42"})
+    );
     for (id, index, expected) in [
         ("found", 1, StatusCode::NOT_FOUND),
-        ("found", 2, StatusCode::FORBIDDEN),
         ("pending", 0, StatusCode::CONFLICT),
     ] {
         let uri = format!("/api/orders/{id}/contract-lookup");

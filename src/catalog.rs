@@ -19,6 +19,10 @@ const CONTRACT_ADD: &str = "/webapi/v3/sale/contract/add";
 const CONTRACT_DETAIL: &str = "/webapi/v3/sales/contract/detail";
 const CONTRACT_PAGE_SIZE: usize = 50;
 
+/// 经 zhibang-bridge 发出的档案读请求统一使用 gateway 身份：移动端接口约定
+/// 空字符串 session 表示由 Bridge 代入网关凭据，员工会话只用于合同新增。
+pub(super) const GATEWAY_SESSION: &str = "";
+
 #[derive(Clone, Default)]
 struct CustomerDetail {
     address: Option<String>,
@@ -92,14 +96,6 @@ impl Catalog {
         Err(unconfigured())
     }
 
-    pub(super) async fn customer_session(&self) -> Result<Option<String>> {
-        match self {
-            Self::Demo => Ok(None),
-            Self::Live(live) => live.directory().readonly_session(live).await.map(Some),
-            Self::Unconfigured => Err(unconfigured()),
-        }
-    }
-
     pub(super) fn contract_write_settings(&self) -> Option<&super::contract_write::Settings> {
         match self {
             Self::Live(live) if live.url() == live.contract_write_origin => {
@@ -140,12 +136,12 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) async fn contract_detail(&self, token: Option<&str>, id: &str) -> Result<Value> {
+    pub(super) async fn contract_detail(&self, id: &str) -> Result<Value> {
         let id = id
             .parse::<i64>()
             .map_err(|_| upstream("智邦合同内部 ID 无效"))?;
         let doc = self
-            .contract_document(token, CONTRACT_DETAIL, json!({"ord":id}))
+            .contract_document(Some(GATEWAY_SESSION), CONTRACT_DETAIL, json!({"ord":id}))
             .await?;
         Ok(doc["Data"].clone())
     }
@@ -275,7 +271,6 @@ impl Catalog {
 
     pub(super) async fn lookup_contract(
         &self,
-        token: Option<&str>,
         number: &str,
         customer: &str,
     ) -> Result<ContractLookup> {
@@ -283,7 +278,7 @@ impl Catalog {
             && let Some(columns) = &live.contract_columns
         {
             return live
-                .lookup_contract(require_token(token)?, number, customer, columns)
+                .lookup_contract(GATEWAY_SESSION, number, customer, columns)
                 .await;
         }
         Err(Error(
@@ -315,12 +310,7 @@ impl Catalog {
         }
     }
 
-    pub(super) async fn customers(
-        &self,
-        token: Option<&str>,
-        id: Option<i64>,
-        query: &str,
-    ) -> Result<Vec<Customer>> {
+    pub(super) async fn customers(&self, id: Option<i64>, query: &str) -> Result<Vec<Customer>> {
         match self {
             Self::Demo => Ok([
                 Customer {
@@ -355,7 +345,7 @@ impl Catalog {
             })
             .collect()),
             Self::Live(live) => {
-                live.cached_customers(require_token(token)?, id, query, CatalogRead::Cached)
+                live.cached_customers(GATEWAY_SESSION, id, query, CatalogRead::Cached)
                     .await
             }
             Self::Unconfigured => Err(unconfigured()),
@@ -364,14 +354,12 @@ impl Catalog {
 
     pub(super) async fn order_customer(
         &self,
-        token: Option<&str>,
         id: i64,
         read: CatalogRead,
     ) -> Result<Option<Customer>> {
         if let Self::Live(live) = self {
-            let token = require_token(token)?;
             let mut customer = live
-                .cached_customers(token, Some(id), "", read)
+                .cached_customers(GATEWAY_SESSION, Some(id), "", read)
                 .await?
                 .into_iter()
                 .next();
@@ -384,10 +372,10 @@ impl Catalog {
                     .query_cache()
                     .customer_details
                     .get(
-                        (token.to_owned(), id),
+                        (GATEWAY_SESSION.to_owned(), id),
                         live.directory.interval(),
                         matches!(read, CatalogRead::Fresh),
-                        live.customer_detail(token, id),
+                        live.customer_detail(GATEWAY_SESSION, id),
                     )
                     .await?;
                 if let Some(address) = detail.address {
@@ -399,16 +387,11 @@ impl Catalog {
             }
             return Ok(customer);
         }
-        Ok(self
-            .customers(token, Some(id), "")
-            .await?
-            .into_iter()
-            .next())
+        Ok(self.customers(Some(id), "").await?.into_iter().next())
     }
 
     pub(super) async fn products(
         &self,
-        token: Option<&str>,
         customer: i64,
         ids: &[i64],
         query: &str,
@@ -433,7 +416,6 @@ impl Catalog {
             })
             .collect()),
             Self::Live(live) => {
-                let token = require_token(token)?;
                 let mut key_ids = ids.to_vec();
                 key_ids.sort_unstable();
                 key_ids.dedup();
@@ -441,14 +423,14 @@ impl Catalog {
                     .products
                     .get(
                         (
-                            token.to_owned(),
+                            GATEWAY_SESSION.to_owned(),
                             customer,
                             key_ids.clone(),
                             query.to_owned(),
                         ),
                         live.directory.interval(),
                         matches!(read, CatalogRead::Fresh),
-                        live.products(token, customer, &key_ids, query),
+                        live.products(GATEWAY_SESSION, customer, &key_ids, query),
                     )
                     .await
             }

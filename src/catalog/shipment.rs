@@ -26,8 +26,6 @@ struct Columns {
 }
 
 pub(super) struct Configuration {
-    user: String,
-    password: String,
     columns: Columns,
     pub(super) interval: Duration,
 }
@@ -92,14 +90,7 @@ impl Configuration {
         };
         let columns: Columns = serde_json::from_str(&raw)
             .map_err(|_| Error::bad("ZHIBANG_SHIPMENT_FIELDS 缺少有效的列映射"))?;
-        let user = std::env::var("ZHIBANG_SHIPMENT_USER")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| Error::bad("请配置 ZHIBANG_SHIPMENT_USER"))?;
-        let password = std::env::var("ZHIBANG_SHIPMENT_PASSWORD")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| Error::bad("请配置 ZHIBANG_SHIPMENT_PASSWORD"))?;
+        // 发货查询经 zhibang-bridge 以 gateway 身份读取，不再配置独立账号。
         for mapping in [
             vec![&columns.id, &columns.number, &columns.actual_date],
             vec![
@@ -120,19 +111,18 @@ impl Configuration {
             }
         }
         Ok(Some(Self {
-            user,
-            password,
             columns,
             interval: Duration::from_secs(seconds),
         }))
     }
 
     pub(super) async fn read(&self, live: &LiveCatalog, contract: &str) -> Result<Vec<Shipment>> {
-        let session = live.login(&self.user, &self.password).await?;
+        // gateway 身份：Bridge 对空 session 代入网关凭据。
+        let session = "";
         let c = &self.columns;
         let docs = live
             .list_all(
-                &session,
+                session,
                 LIST,
                 &[("datatype", json!("contract")), ("ord", json!(contract))],
                 Some(100),
@@ -159,7 +149,7 @@ impl Configuration {
         for (id, number, shipped_date) in docs {
             let lines = live
                 .list_all(
-                    &session,
+                    session,
                     LINES,
                     &[("ord", json!(id.to_string()))],
                     Some(1000),

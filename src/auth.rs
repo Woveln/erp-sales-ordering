@@ -9,7 +9,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -143,14 +143,6 @@ impl Auth {
         self.secure
     }
 
-    pub(super) async fn catalog_sessions(&self) -> HashSet<String> {
-        let mut sessions = self.sessions.lock().await;
-        sessions.retain(|_, (expires, _)| *expires > Instant::now());
-        sessions
-            .values()
-            .filter_map(|(_, identity)| identity.token.clone())
-            .collect()
-    }
     pub(super) fn configure(
         demo: bool,
         admin_hash: Option<String>,
@@ -368,7 +360,8 @@ pub(super) async fn login(
         Auth::verify(Arc::from(hash.as_str()), input.password).await?;
         identity.username = account.username;
         identity.access.customer_id = account.customer_id;
-        identity.token = state.catalog.customer_session().await?;
+        // 客户登录不再依赖智邦同步账号；档案读取统一走 zhibang-bridge 的
+        // gateway 身份，员工会话只用于合同新增。
     } else {
         identity.token = Some(state.catalog.login(username, &input.password).await?);
     }

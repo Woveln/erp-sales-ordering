@@ -1,5 +1,5 @@
 use super::{
-    AppState, Auth, Catalog, Customer, Error, Identity, Result, catalog::LiveCatalog, search_text,
+    AppState, Catalog, Customer, Error, Identity, Result, catalog::LiveCatalog, search_text,
 };
 use axum::{
     Json,
@@ -7,11 +7,7 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, RwLock};
 
 pub(super) struct ProductChoice {
@@ -49,7 +45,6 @@ pub(super) struct Directory {
     interval: Duration,
     environment_credentials: Option<(String, String)>,
     admin: Mutex<AdminDirectory>,
-    entries: Mutex<HashMap<String, Arc<Entry>>>,
 }
 
 impl Default for Directory {
@@ -58,7 +53,6 @@ impl Default for Directory {
             interval: Duration::from_secs(300),
             environment_credentials: None,
             admin: Mutex::default(),
-            entries: Mutex::default(),
         }
     }
 }
@@ -131,7 +125,6 @@ impl Directory {
 
     pub(super) async fn clear_snapshots(&self) {
         self.admin.lock().await.entry = Arc::default();
-        self.entries.lock().await.clear();
     }
 
     pub(super) fn configure(seconds: Option<String>) -> Result<Self> {
@@ -156,32 +149,14 @@ impl Directory {
         Ok(directory)
     }
 
-    async fn load(
-        &self,
-        live: &LiveCatalog,
-        token: Option<&str>,
-        refresh: bool,
-    ) -> Result<Arc<Snapshot>> {
-        let (entry, credentials) = if let Some(token) = token {
-            (
-                self.entries
-                    .lock()
-                    .await
-                    .entry(token.to_owned())
-                    .or_default()
-                    .clone(),
-                None,
-            )
-        } else {
-            let url = live.url().unwrap_or_default();
+    async fn load(&self, live: &LiveCatalog, refresh: bool) -> Result<Arc<Snapshot>> {
+        let url = live.url().unwrap_or_default();
+        let (entry, user, password) = {
             let admin = self.admin.lock().await;
             let (user, password) = self
                 .admin_credentials(&admin, &url)
                 .ok_or_else(sync_account_missing)?;
-            (
-                admin.entry.clone(),
-                Some((url, user.clone(), password.clone())),
-            )
+            (admin.entry.clone(), user.clone(), password.clone())
         };
         if !refresh && let Some(snapshot) = entry.snapshot.read().await.as_ref() {
             return Ok(snapshot.clone());
@@ -190,17 +165,9 @@ impl Directory {
         if !refresh && let Some(snapshot) = entry.snapshot.read().await.as_ref() {
             return Ok(snapshot.clone());
         }
-        let result = match token {
-            Some(token) => live.download_directory(token).await,
-            None => match credentials {
-                Some((url, user, password)) => {
-                    match live.login_at(Some(&url), &user, &password).await {
-                        Ok(token) => live.download_directory(&token).await,
-                        Err(error) => Err(error),
-                    }
-                }
-                None => Err(sync_account_missing()),
-            },
+        let result = match live.login_at(Some(&url), &user, &password).await {
+            Ok(token) => live.download_directory(&token).await,
+            Err(error) => Err(error),
         };
         match result {
             Ok(snapshot) => {
@@ -211,23 +178,14 @@ impl Directory {
             Err(error) => {
                 if matches!(error.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                     *entry.snapshot.write().await = None;
-                    if token.is_none() {
-                        return Err(Error(
-                            StatusCode::BAD_GATEWAY,
-                            "智邦档案同步账号登录失败或无档案查询权限".into(),
-                        ));
-                    }
+                    return Err(Error(
+                        StatusCode::BAD_GATEWAY,
+                        "智邦档案同步账号登录失败或无档案查询权限".into(),
+                    ));
                 }
                 Err(error)
             }
         }
-    }
-
-    async fn prune(&self, active: &HashSet<String>) {
-        self.entries
-            .lock()
-            .await
-            .retain(|token, _| active.contains(token));
     }
 }
 
@@ -238,32 +196,25 @@ fn sync_account_missing() -> Error {
     )
 }
 
-pub(super) fn start_refresh(catalog: Catalog, auth: Auth) {
+pub(super) fn start_refresh(catalog: Catalog) {
     let Catalog::Live(live) = catalog else {
         return;
     };
+    // 读请求统一 gateway 身份后，只需定期刷新同步账号的档案快照，
+    // 不再按员工会话维护各自的条目缓存。
     tokio::spawn(async move {
         let directory = live.directory();
         let mut interval = tokio::time::interval(directory.interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let active = auth.catalog_sessions().await;
-            directory.prune(&active).await;
             if directory
                 .account_view(&live.url().unwrap_or_default())
                 .await
                 .is_some()
-                && let Err(err) = directory.load(&live, None, true).await
+                && let Err(err) = directory.load(&live, true).await
             {
                 eprintln!("智邦档案定时同步失败: {}", err.1);
-            }
-            for token in active {
-                if let Err(err) = directory.load(&live, Some(&token), true).await
-                    && err.0 != StatusCode::UNAUTHORIZED
-                {
-                    eprintln!("智邦档案会话刷新失败: {}", err.1);
-                }
             }
         }
     });
@@ -332,16 +283,12 @@ pub(super) async fn search(
     }
     let filter = search_text(query.search.as_deref())?.to_lowercase();
     let directory = match &state.catalog {
-        Catalog::Live(live) => {
-            live.directory()
-                .load(live, identity.token.as_deref(), false)
-                .await?
-        }
+        Catalog::Live(live) => live.directory().load(live, false).await?,
         Catalog::Demo => Arc::new(Snapshot {
-            customers: state.catalog.customers(None, None, "").await?,
+            customers: state.catalog.customers(None, "").await?,
             products: state
                 .catalog
-                .products(None, 1, &[], "", super::catalog::CatalogRead::Cached)
+                .products(1, &[], "", super::catalog::CatalogRead::Cached)
                 .await?
                 .into_iter()
                 .map(|product| ProductChoice {
