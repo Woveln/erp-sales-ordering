@@ -678,7 +678,7 @@ async fn contract_lookup_checks_order_access_and_exact_match() {
     });
     let snapshot = json!({
         "customer_name":"Order customer","zhibang_name":"Order customer","address":"",
-        "rebate_bps":0,"rebate_cents":1234,"total_cents":0,"lines":[]
+        "rebate_bps":0,"rebate_cents":1234,"total_cents":0,"freight_cents":1452,"lines":[]
     });
     for (id, number, state) in [
         ("found", "FOUND", "approved"),
@@ -784,6 +784,11 @@ async fn contract_lookup_checks_order_access_and_exact_match() {
         json!(12.34)
     );
     assert_eq!(preview["contract"]["!B__SysCusmf_0_11001_9002_0"], "无搭赠");
+    assert_eq!(
+        preview["contract"]["!B__SysCusmf_0_11001_9003_0"],
+        json!(14.52)
+    );
+    assert_eq!(preview["contract"].get("Extras"), None);
 }
 
 async fn respond_with_cookie(
@@ -2849,4 +2854,173 @@ async fn migration_archives_legacy_rule_tables_without_loss_and_is_idempotent() 
         .await
         .unwrap();
     assert_eq!(legacy_rows, 4);
+}
+
+#[tokio::test]
+async fn gift_lines_carry_freight_and_contract_total_excludes_it() {
+    let (router, cookie, db, _) = admin_app().await;
+    for (product_id, unit_cents) in [(1, 125), (2, 500), (3, 101)] {
+        sqlx::query(
+            "INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(1,?,?)",
+        )
+        .bind(product_id)
+        .bind(unit_cents)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({
+            "scope": "customer", "customer_id": 1, "product_id": 1, "no_auto_gift": false,
+            "enabled": true,
+            "tiers": [{
+                "buy_quantity": 10, "gift_product_id": 2, "gift_quantity": 1,
+                "label": "搭赠一箱", "repeat": false
+            }]
+        }),
+    )
+    .await;
+    let input = json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 1,
+        "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+        "items": [
+            {"product_id": 1, "quantity": 10},
+            {"product_id": 3, "quantity": 2}
+        ],
+        "manual_terms": {
+            "reason": "客户要求试吃",
+            "prices": [],
+            "gifts": [{"product_id": 3, "quantity": 1, "source_product_id": 1}]
+        }
+    });
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(quote["total_cents"], 114400);
+    // 125×10（正品）+101×2（正品）+500（自动搭赠 1 件）+101（手工搭赠 1 件）。
+    assert_eq!(quote["freight_cents"], 2053);
+    let lines = quote["lines"].as_array().unwrap();
+    let line = |product_id: i64, gift: bool| {
+        lines
+            .iter()
+            .find(|line| line["product_id"] == product_id && line["gift"] == gift)
+            .unwrap_or_else(|| panic!("missing line {product_id} gift={gift}"))
+    };
+    assert_eq!(line(1, false)["freight_cents"], 1250);
+    assert_eq!(line(3, false)["freight_cents"], 202);
+    assert_eq!(line(2, true)["freight_cents"], 500);
+    let manual = line(3, true);
+    assert_eq!(manual["freight_cents"], 101);
+    assert_eq!(manual["rule_source"], "manual");
+
+    let mut create = input;
+    create["expected"] = quote.clone();
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let id = created["order"]["id"].as_str().unwrap();
+    let (total_cents, snapshot): (i64, String) =
+        sqlx::query_as("SELECT total_cents, snapshot FROM orders WHERE id=?")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    // 合同金额只含商品应收，运费仅作为参考金额保存在快照里。
+    assert_eq!(total_cents, 114400);
+    let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(snapshot["freight_cents"], 2053);
+    assert_eq!(snapshot["total_cents"], 114400);
+    assert!(
+        snapshot["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line["gift"] == true && line["freight_cents"] == 500)
+    );
+    assert!(
+        snapshot["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line["rule_source"] == "manual" && line["freight_cents"] == 101)
+    );
+}
+
+#[tokio::test]
+async fn contract_preview_requires_freight_mapping_for_freight_orders() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let snapshot = json!({
+        "customer_name": "Order customer", "zhibang_name": "Order customer", "address": "",
+        "rebate_bps": 0, "rebate_cents": 0, "total_cents": 1000, "freight_cents": 1952,
+        "lines": []
+    });
+    sqlx::query(
+        "INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body,created_by)
+         VALUES('freight','SO-FREIGHT',1,'approved','2026-12-01',?,1000,'{}','owner')",
+    )
+    .bind(snapshot.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "owner".into(),
+            token: Some("owner-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let cookie = format!("sales_session={token}");
+    let build = |catalog: catalog::Catalog| {
+        app(
+            AppState {
+                db: db.clone(),
+                catalog,
+                auth: auth.clone(),
+                order_number_prefix: "SO-".into(),
+            },
+            PathBuf::new(),
+        )
+    };
+    let unmapped = build(catalog::test_catalog_without_freight(|_, _| {
+        Ok((StatusCode::OK, json!({})))
+    }));
+    let response = respond_with_cookie(
+        &unmapped,
+        "/api/orders/freight/contract-preview",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"], "智邦合同尚未映射运费自定义字段");
+
+    let mapped = build(catalog::test_catalog(|_, _| {
+        Ok((StatusCode::OK, json!({})))
+    }));
+    let preview = body_json(
+        respond_with_cookie(
+            &mapped,
+            "/api/orders/freight/contract-preview",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        preview["contract"]["!B__SysCusmf_0_11001_9003_0"],
+        json!(19.52)
+    );
+    assert_eq!(preview["contract"].get("Extras"), None);
 }

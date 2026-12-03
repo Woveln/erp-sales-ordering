@@ -393,6 +393,11 @@
 .detail-field.is-emphasis dd { color: var(--accent); font-weight: 700; }
 .detail-field.is-emphasis dt { color: var(--ink); }
 
+/* ---------- 开单页结算：合同金额与运费参考标签 ---------- */
+.amount-label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; }
+.summary dt { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; min-inline-size: 0; }
+.summary dd { flex: none; }
+
 /* ---------- 开单编号（系统按日生成，只读展示） ---------- */
 .order-number-field { min-inline-size: 0; }
 .order-number-value {

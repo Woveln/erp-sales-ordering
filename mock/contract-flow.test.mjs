@@ -217,7 +217,7 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
     assert.equal(contract.Extras, undefined)
     assert.equal(contract.contractList[0].InvoiceTypeName, input.header.invoice_type)
     assert(contract.contractList.every(line => line.TaxRate === 13 && line.IsTax === 1))
-    assert.equal(contract['!B__SysCusmf_0_11001_9003_0'], undefined)
+    assert.equal(contract[mockContractFields.freightAmount], undefined)
   }
 
   const { body: { header } } = await ok(mock, paths.login, { datas: [
@@ -555,7 +555,7 @@ test('gift and rebate matrix preserves calculated snapshots through contract mid
   }
 })
 
-test('customer-product freight is frozen at order creation and written as contract Extras', {
+test('customer-product freight is frozen at order creation and written to the contract freight field', {
   skip: !sales || !mock || !log,
 }, async () => {
   const session = async (username, password) => {
@@ -587,26 +587,30 @@ test('customer-product freight is frozen at order creation and written as contra
     assert.deepEqual((await api('/admin/freight?customer_id=1&product_id=3')).rates,
       [{ customer_id: 1, product_id: 3, unit_cents: 101 }])
     const quote = await api('/quote', input)
-    assert.equal(quote.freight_cents, 1452)
+    // 125×10（正品）+101×2（正品）+500（自动搭赠 1 件）。
+    assert.equal(quote.freight_cents, 1952)
     assert.equal(quote.total_cents, originalQuote.total_cents)
     assert.equal(quote.rebate_cents, originalQuote.rebate_cents)
     assert(quote.lines.some(line => line.gift && line.product_id === 2))
-    assert(quote.lines.filter(line => line.gift).every(line => line.freight_cents === 0))
+    assert.equal(quote.lines.find(line => line.gift).freight_cents, 500)
     const other = await api('/quote', { ...input, customer_id: 2 })
     assert.equal(other.freight_cents, 0)
 
     const { order } = await api('/orders', { ...input, expected: quote })
-    assert.equal(order.total_cents, quote.total_cents + 1452)
+    // 合同金额只含商品应收，运费不进入订单总额。
+    assert.equal(order.total_cents, quote.total_cents)
     assert.equal((await writeRate(1, 999)).status, 200)
     const { order: linked } = await api(`/orders/${order.id}/actions`, 'approve')
     const preview = await api(`/orders/${order.id}/contract-preview`)
-    assert.equal(preview.contract.Extras, 14.52)
+    assert.equal(preview.contract.Extras, undefined)
+    assert.equal(preview.contract[mockContractFields.freightAmount], 19.52)
     const auth = (await ok(mock, paths.login, { datas: [
       { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
       { id: 'serialnum', val: 'txt:freight' },
     ] })).body.header.session
     const detail = (await ok(mock, paths.contractDetail, { ord: Number(linked.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
-    assert.equal(detail.Extras, 14.52)
+    assert.equal(detail.Extras, undefined)
+    assert.equal(detail[mockContractFields.freightAmount], 19.52)
     assert.equal(Math.round(detail.Money1 * 100), quote.total_cents)
   } finally {
     for (const product of [1, 2, 3]) assert.equal((await removeRate(product)).status, 204)

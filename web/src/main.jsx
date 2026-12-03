@@ -540,10 +540,14 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         <div className="card-title"><h2>订单结算</h2></div>
         <dl><div><dt>计价商品</dt><dd>{totalQuantity}</dd></div>
           <div><dt>搭赠商品</dt><dd>{quoteReady ? quote.lines.filter(l => l.gift).reduce((sum, l) => sum + l.quantity, 0) : '—'}</dd></div></dl>
-        <div className="amount" role="status"><span>合同总额</span><strong>{quoteReady ? yuan(quote.total_cents + (quote.freight_cents ?? 0)) : '—'}</strong></div>
+        <div className="amount" role="status"><span className="amount-label">合同金额
+          <InfoTip label="合同金额口径说明">合同金额为商品应收金额，已扣除整单优惠与手工调整，不含运费参考。</InfoTip>
+        </span><strong>{quoteReady ? yuan(quote.total_cents) : '—'}</strong></div>
         {quoteReady && <dl><div><dt>商品总额</dt><dd>{yuan(quote.total_cents + quote.discount_cents)}</dd></div>
           <div><dt>整单优惠</dt><dd>{yuan(quote.discount_cents)}</dd></div>
-          <div><dt>运费</dt><dd>{yuan(quote.freight_cents ?? 0)}</dd></div>
+          <div><dt>运费参考
+            <InfoTip label="运费参考说明">仅作参考：按客户商品运费规则计算，写入智邦合同「运费参考」自定义字段，不计入合同金额，也不写入运杂费。</InfoTip>
+          </dt><dd>{yuan(quote.freight_cents ?? 0)}</dd></div>
           {!customerId && <div><dt>预计返利合计</dt><dd>{yuan(quote.rebate_cents ?? 0)}</dd></div>}
           {rebateTypes.filter(kind => quote.rebate_by_type?.[kind.id] != null).map(kind =>
             <div key={kind.id}><dt>{kind.name}</dt><dd>{yuan(quote.rebate_by_type[kind.id])}</dd></div>)}</dl>}
@@ -682,7 +686,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
   const resource = useResource('/orders?' + q, refreshKey)
   const rows = resource.value
   const blocked = approvalBlock(identity)
-  const totalCents = (rows ?? []).reduce((sum, row) => sum + row.order.total_cents, 0)
+  const totalCents = (rows ?? []).reduce((sum, row) => sum + row.snapshot.total_cents, 0)
   const moreActive = [month, contractStatus, hasGifts, customer, operator].filter(Boolean).length
   const hasFilters = Boolean(dateRange.from || dateRange.to || month || state || search.trim() ||
     contractStatus || hasGifts || operator.trim() || customer)
@@ -836,7 +840,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
           <tbody>{rows.map(({ order, snapshot, can_review, can_delete }) => <tr key={order.id}>
             <td><button className="text-button order-number-button" title={order.number}
               aria-label={'查看订单 ' + order.number} onClick={() => onOpen(order.id)}>{shortNumber(order.number)}</button></td>
-            <td>{snapshot.customer_name}</td><td>{date(order.created_at)}</td><td className="numeric">{yuan(order.total_cents)}</td>
+            <td>{snapshot.customer_name}</td><td>{date(order.created_at)}</td><td className="numeric">{yuan(snapshot.total_cents)}</td>
             <td>{snapshot.lines.some(line => line.gift) ? '有' : '—'}</td>
             <td><Badge state={order.state} /></td>
             {staff && <td>{order.zhibang_number ?? (order.contract_submitted
@@ -1095,10 +1099,12 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
             <div className="detail-field is-amount"><dt>商品原额</dt><dd>{yuan(snapshot.total_cents + snapshot.discount_cents)}</dd></div>
             {snapshot.discount_cents > 0 && <div className="detail-field is-amount"><dt>整单优惠</dt><dd>{yuan(snapshot.discount_cents)}</dd></div>}
             <div className="detail-field is-amount"><dt>商品应收</dt><dd>{yuan(snapshot.total_cents)}</dd></div>
-            {(snapshot.freight_cents ?? 0) > 0 && <div className="detail-field is-amount"><dt>运费</dt><dd>{yuan(snapshot.freight_cents)}</dd></div>}
-            <div className="detail-field is-amount is-emphasis"><dt>合同总额
-              <InfoTip label="金额口径说明">合同总额为应收商品金额加运费，已扣除整单优惠与手工调整。</InfoTip></dt>
-              <dd>{yuan(order.total_cents)}</dd></div>
+            {(snapshot.freight_cents ?? 0) > 0 && <div className="detail-field is-amount"><dt>运费参考
+              <InfoTip label="运费参考说明">仅作参考：按客户商品运费规则计算，写入智邦合同「运费参考」自定义字段，不计入合同金额，也不写入运杂费。</InfoTip>
+            </dt><dd>{yuan(snapshot.freight_cents)}</dd></div>}
+            <div className="detail-field is-amount is-emphasis"><dt>合同金额
+              <InfoTip label="金额口径说明">合同金额为应收商品金额，已扣除整单优惠与手工调整；运费参考单独展示，不计入合同金额。</InfoTip></dt>
+              <dd>{yuan(snapshot.total_cents)}</dd></div>
             {snapshot.rebate_cents != null && ['pending', 'approved'].includes(order.state) &&
               <div className="detail-field is-amount"><dt>{order.state === 'approved' ? '订单确认返利' : '预计返利'}</dt><dd>{yuan(snapshot.rebate_cents)}</dd></div>}
             {['pending', 'approved'].includes(order.state) &&
@@ -1141,7 +1147,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
           <td>{line.quantity} {line.unit}</td>
           <td className="numeric">{yuan(line.price_cents)}</td><td className="numeric">{yuan(line.discount_cents)}</td>
           <td className="numeric">{yuan(line.price_cents * line.quantity - line.discount_cents)}</td>
-          {(snapshot.freight_cents ?? 0) > 0 && <td className="numeric">{line.gift ? '—' : yuan(line.freight_cents ?? 0)}</td>}
+          {(snapshot.freight_cents ?? 0) > 0 && <td className="numeric">{yuan(line.freight_cents ?? 0)}</td>}
           <td>{line.note || '—'}</td><td>{line.points || 0}</td>
           {identity.staff && <td>{line.policy ?? '—'}</td>}</tr>)}</tbody></table></div>
       {order.remark && <p className="inline-alert">备注 · {order.remark}</p>}

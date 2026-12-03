@@ -36,6 +36,8 @@ struct ContractColumns {
 struct ContractPolicyFields {
     rebate_amount: String,
     gift_summary: String,
+    #[serde(default)]
+    freight_amount: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -207,21 +209,42 @@ impl Catalog {
         contract: &mut Value,
         rebate_cents: i64,
         gift_summary: &str,
+        freight_cents: i64,
     ) {
         if let Self::Live(live) = self
             && let Some(fields) = &live.contract_policy_fields
         {
             contract[&fields.rebate_amount] = json!(rebate_cents as f64 / 100.);
             contract[&fields.gift_summary] = json!(gift_summary);
+            if freight_cents > 0
+                && let Some(freight_amount) = &fields.freight_amount
+            {
+                contract[freight_amount] = json!(freight_cents as f64 / 100.);
+            }
         }
     }
 
-    pub(super) fn contract_policy_keys(&self) -> Option<(&str, &str)> {
+    pub(super) fn contract_policy_keys(&self) -> Option<(&str, &str, Option<&str>)> {
         let Self::Live(live) = self else {
             return None;
         };
         let fields = live.contract_policy_fields.as_ref()?;
-        Some((&fields.rebate_amount, &fields.gift_summary))
+        Some((
+            &fields.rebate_amount,
+            &fields.gift_summary,
+            fields.freight_amount.as_deref(),
+        ))
+    }
+
+    pub(super) fn require_contract_freight_mapping(&self, freight_cents: i64) -> Result<()> {
+        if freight_cents == 0
+            || self
+                .contract_policy_keys()
+                .is_some_and(|(_, _, freight)| freight.is_some())
+        {
+            return Ok(());
+        }
+        Err(Error::bad("智邦合同尚未映射运费自定义字段"))
     }
 
     pub(super) fn can_lookup_contracts(&self) -> bool {
@@ -479,6 +502,16 @@ type TestTransport = fn(&str, Value) -> Result<(StatusCode, Value)>;
 
 #[cfg(test)]
 pub(super) fn test_catalog(transport: TestTransport) -> Catalog {
+    test_catalog_policy(transport, Some("!B__SysCusmf_0_11001_9003_0"))
+}
+
+#[cfg(test)]
+pub(super) fn test_catalog_without_freight(transport: TestTransport) -> Catalog {
+    test_catalog_policy(transport, None)
+}
+
+#[cfg(test)]
+fn test_catalog_policy(transport: TestTransport, freight_amount: Option<&str>) -> Catalog {
     Catalog::Live(Arc::new(LiveCatalog {
         base: RwLock::new(String::new()),
         launch_catalog_fields: None,
@@ -502,6 +535,7 @@ pub(super) fn test_catalog(transport: TestTransport) -> Catalog {
         contract_policy_fields: Some(ContractPolicyFields {
             rebate_amount: "!B__SysCusmf_0_11001_9001_0".into(),
             gift_summary: "!B__SysCusmf_0_11001_9002_0".into(),
+            freight_amount: freight_amount.map(str::to_owned),
         }),
         contract_write: None,
         contract_write_origin: None,
@@ -567,7 +601,9 @@ impl LiveCatalog {
         let contract_policy_fields = settings("ZHIBANG_CONTRACT_POLICY_FIELDS")
             .map(|value| {
                 let fields: ContractPolicyFields = serde_json::from_str(&value).map_err(|_| {
-                    Error::bad("智邦合同政策映射需要 rebate_amount 和 gift_summary")
+                    Error::bad(
+                        "智邦合同政策映射需要 rebate_amount、gift_summary 和可选的 freight_amount",
+                    )
                 })?;
                 let valid = |field: &str| {
                     field.strip_prefix("!B__SysCusmf_").is_some_and(|suffix| {
@@ -576,11 +612,16 @@ impl LiveCatalog {
                             && suffix.bytes().all(|c| c.is_ascii_digit() || c == b'_')
                     })
                 };
-                if fields.rebate_amount == fields.gift_summary
-                    || !valid(&fields.rebate_amount)
-                    || !valid(&fields.gift_summary)
-                {
-                    return Err(Error::bad("合同政策映射须填写两个不同的智邦自定义字段键"));
+                let mut names = vec![fields.rebate_amount.as_str(), fields.gift_summary.as_str()];
+                if let Some(freight) = fields.freight_amount.as_deref() {
+                    names.push(freight);
+                }
+                if names.iter().any(|name| !valid(name)) {
+                    return Err(Error::bad("合同政策映射须填写合法的智邦自定义字段键"));
+                }
+                names.sort_unstable();
+                if names.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return Err(Error::bad("合同政策映射须填写互不相同的智邦自定义字段键"));
                 }
                 Ok(fields)
             })

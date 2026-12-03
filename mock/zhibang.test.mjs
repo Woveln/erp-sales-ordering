@@ -27,6 +27,7 @@ test('mock logs requests without credentials and models catalog, contracts and d
     PaymentStatus: 1, PaybackMode: 1, InvoiceStatus: 2, InvoiceMode: 0,
     [mockContractFields.rebateAmount]: 18.4,
     [mockContractFields.giftSummary]: '搭赠 1 行，数量及政策见赠品明细',
+    [mockContractFields.freightAmount]: 19.52,
     contractList: [{ ...row, Num: 10, Price: 92 }, { ...row, Num: 2, Price: 0, Intro: '搭赠' }] }
   const headers = { 'zbapi-token': session }
   assert.equal(post(paths.contractAdd, contract).body.Code, 400)

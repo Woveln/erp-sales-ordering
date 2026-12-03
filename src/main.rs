@@ -300,8 +300,9 @@ impl Snapshot {
             .unwrap_or_else(|| (self.total_cents * self.rebate_bps + 5000) / 10_000)
     }
 
+    /// 智邦合同金额只含商品应收，运费通过「运费参考」自定义字段单独传递。
     fn contract_total_cents(&self) -> i64 {
-        self.total_cents + self.freight_cents
+        self.total_cents
     }
 
     fn for_viewer(mut self, identity: &Identity) -> Self {
@@ -684,6 +685,12 @@ async fn calculate(
             line.storage_location.clone_from(&item.storage_location);
             line.outbound_method.clone_from(&item.outbound_method);
             line.note = format!("搭赠｜{}", rule.label);
+            line.freight_cents = freight_rates
+                .get(&rule.gift_product_id)
+                .copied()
+                .unwrap_or(0)
+                * quantity;
+            freight_cents += line.freight_cents;
             lines.push(line);
         }
     }
@@ -693,6 +700,9 @@ async fn calculate(
             line.policy = Some("手工搭赠".into());
             line.source_product_id = gift.source_product_id;
             line.rule_source = Some("manual".into());
+            line.freight_cents =
+                freight_rates.get(&gift.product_id).copied().unwrap_or(0) * gift.quantity;
+            freight_cents += line.freight_cents;
             lines.push(line);
         }
     }
@@ -1615,16 +1625,18 @@ fn contract_payload(
             item
         }).collect::<Vec<_>>()
     });
-    if snapshot.freight_cents > 0 {
-        contract["Extras"] = json!(snapshot.freight_cents as f64 / 100.0);
-    }
     if let Some(method) = snapshot.delivery_method {
         contract["DeliveryWay"] = json!(match method {
             DeliveryMethod::Delivery => "送货",
             DeliveryMethod::Pickup => "自提",
         });
     }
-    catalog.fill_contract_policy_fields(&mut contract, rebate_cents, &gift_summary);
+    catalog.fill_contract_policy_fields(
+        &mut contract,
+        rebate_cents,
+        &gift_summary,
+        snapshot.freight_cents,
+    );
     if let Some(settings) = catalog.contract_write_settings() {
         settings.fill_header_fields(&mut contract, &snapshot.header);
     }
@@ -1652,10 +1664,15 @@ async fn contract_preview(
                 .fetch_one(&mut *conn)
                 .await?;
         contract = serde_json::from_str(&stored)?;
-    } else if let Some(settings) = state.catalog.contract_write_settings() {
-        settings.validate_order_mappings(&snapshot)?;
-        let date = contract_write::contract_date(&snapshot, &order)?;
-        settings.fill(&mut contract, date, &snapshot.header);
+    } else {
+        state
+            .catalog
+            .require_contract_freight_mapping(snapshot.freight_cents)?;
+        if let Some(settings) = state.catalog.contract_write_settings() {
+            settings.validate_order_mappings(&snapshot)?;
+            let date = contract_write::contract_date(&snapshot, &order)?;
+            settings.fill(&mut contract, date, &snapshot.header);
+        }
     }
     Ok(Json(json!({
         "contract": contract,

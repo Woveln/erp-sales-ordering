@@ -46,7 +46,7 @@ $env:ZHIBANG_CATALOG_FIELDS = '{"customer_id":"customer_id","customer_name":"cus
 $env:ZHIBANG_CATALOG_SYNC_USER = 'mock'
 $env:ZHIBANG_CATALOG_SYNC_PASSWORD = 'mock-password'
 $env:ZHIBANG_CONTRACT_LIST_FIELDS = '{"number":"htbh","customer":"CompanyName","id":"ord"}'
-$env:ZHIBANG_CONTRACT_POLICY_FIELDS = '{"rebate_amount":"!B__SysCusmf_0_11001_9001_0","gift_summary":"!B__SysCusmf_0_11001_9002_0"}'
+$env:ZHIBANG_CONTRACT_POLICY_FIELDS = '{"rebate_amount":"!B__SysCusmf_0_11001_9001_0","gift_summary":"!B__SysCusmf_0_11001_9002_0","freight_amount":"!B__SysCusmf_0_11001_9003_0"}'
 $env:ZHIBANG_CONTRACT_WRITE = '{"sort_name":"产品销售","status_name":"生效执行中","currency":"人民币","payment_status":0,"payback_mode":1,"invoice_status":3,"invoice_mode":0,"deferred_invoice_mode":1,"detail_total":"Money1","detail_price":"priceAfterTax","detail_unit":"Unit","detail_discount":"Concessions","header_fields":{"department":"DepartmentName","business_type":"!B__SysCusmf_0_11001_506_0","salesperson":"SalesPersonName","recipient":"DeliveryRecipient","recipient_phone":"DeliveryPhone"},"detail_fields":{"auxiliary_unit":"AssistUnitName","auxiliary_quantity":"AssistNum","warehouse":"WarehouseName","storage_location":"LocationName","outbound_method":"DeliveryMethod","points":"Points"},"contract_list_json_text":true}'
 # 需要维护规则时，启动管理员登录后在「系统设置 → 人员管理」把 mock 账号设为管理员，
 # 不再通过 SALES_POLICY_OPERATORS 或 SALES_ACCOUNT_ACCESS 环境变量授权。
@@ -55,7 +55,7 @@ cargo run
 
 在 [销售开单联调页](http://127.0.0.1:3081/) 用 `mock` / `mock-password` 登录，再选客户和商品，试算价格、折扣、搭赠及返利。具备合同权限的员工提交后会直接生成智邦模拟合同。`admin` 是本地管理员，无法使用智邦模拟档案。销售开单会用智邦协议登录，并请求客户和产品列表。模拟终端应显示 `login`、`custom/list.asp`、`product/billlist.asp`、合同新增和详情回读。选「禾川商贸（模拟）」和「荞麦窝窝头」10 箱应付 ¥920，换到另一客户同商品 10 箱应付 ¥980。
 
-示例中的部门、业务类型、收货人、电话及商品明细字段键是 Mock 返回字段，只能用于本机模拟。部署到真实智邦时，必须替换为该实例合同新增 Help 中确认的字段键。模拟用例覆盖整单优惠、延后开票、仓库库位、辅助数量、出库方式、原生合同备注和积分读回。客户商品运费的用例核对规则修改后的订单快照，以及智邦 `Extras` 和合同总额的回读。
+示例中的部门、业务类型、收货人、电话及商品明细字段键是 Mock 返回字段，只能用于本机模拟。部署到真实智邦时，必须替换为该实例合同新增 Help 中确认的字段键。模拟用例覆盖整单优惠、延后开票、仓库库位、辅助数量、出库方式、原生合同备注和积分读回。客户商品运费的用例核对规则修改后的订单快照，以及「运费参考」自定义字段（`!B__SysCusmf_0_11001_9003_0`）和合同金额（`Money1`，只含商品应收）的回读；运费不再写入 `Extras`。
 
 如需搭赠和返利演示，在销售开单首次启动、数据库完成迁移之后，从项目根目录的另一终端执行以下命令。仅用于上面专用的模拟数据库，需要 Node.js 22.13+：
 

@@ -16,6 +16,7 @@ export const paths = {
 export const mockContractFields = {
   rebateAmount: '!B__SysCusmf_0_11001_9001_0',
   giftSummary: '!B__SysCusmf_0_11001_9002_0',
+  freightAmount: '!B__SysCusmf_0_11001_9003_0',
   businessType: '!B__SysCusmf_0_11001_506_0',
 }
 
@@ -25,9 +26,9 @@ const customers = [
 ]
 
 const products = [
-  { id: 1, code: 'DEMO-001', name: '荞麦窝窝头', model: '原味', price: 98, stock: 120, auxiliary_unit: '袋' },
-  { id: 2, code: 'DEMO-002', name: '红糖馒头', model: '红糖', price: 86, stock: 80, auxiliary_unit: '袋' },
-  { id: 3, code: 'DEMO-003', name: '杂粮发糕', model: '杂粮', price: 112, stock: 45, auxiliary_unit: '块' },
+  { id: 1, code: 'DEMO-001', name: '荞麦窝窝头', model: '原味', price: 98, freight: 1.25, stock: 120, auxiliary_unit: '袋' },
+  { id: 2, code: 'DEMO-002', name: '红糖馒头', model: '红糖', price: 86, freight: 5, stock: 80, auxiliary_unit: '袋' },
+  { id: 3, code: 'DEMO-003', name: '杂粮发糕', model: '杂粮', price: 112, freight: 1.01, stock: 45, auxiliary_unit: '块' },
 ]
 
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -143,9 +144,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         const rows = products.filter(p =>
           (!ids.length || ids.includes(p.id)) && matches(search, p.code, p.name))
           .map(p => [p.id, p.code, p.name, p.model, '箱', id === 1 && p.id === 1 ? 92 : p.price,
-            p.id === 2 ? 2 : 1, p.id === 2 ? 2 : 1, p.stock, p.auxiliary_unit])
+            p.id === 2 ? 2 : 1, p.id === 2 ? 2 : 1, p.stock, p.auxiliary_unit, p.freight])
         return reply(200, table(['product_id', 'product_code', 'product_name', 'product_model', 'unit', 'price',
-          'minimum_quantity', 'quantity_multiple', 'stock', 'auxiliary_unit'], rows, filters))
+          'minimum_quantity', 'quantity_multiple', 'stock', 'auxiliary_unit', 'freight'], rows, filters))
       }
       if (path === paths.shipmentList) {
         const id = integer(filters.get('ord'))

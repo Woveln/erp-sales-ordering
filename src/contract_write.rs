@@ -381,15 +381,22 @@ impl Settings {
         saved: &Value,
         sent: &Value,
         total_cents: i64,
-        policy_keys: Option<(&str, &str)>,
+        policy_keys: Option<(&str, &str, Option<&str>)>,
     ) -> Result<()> {
-        let policy_matches = policy_keys.is_none_or(|(rebate, gifts)| {
+        let policy_matches = policy_keys.is_none_or(|(rebate, gifts, freight)| {
             catalog::hundredths(&saved[rebate])
                 .zip(catalog::hundredths(&sent[rebate]))
                 .is_some_and(|(actual, expected)| actual == expected)
                 && clean_text(&saved[gifts])
                     .zip(clean_text(&sent[gifts]))
                     .is_some_and(|(actual, expected)| actual == expected)
+                && freight.is_none_or(|field| {
+                    sent.get(field).is_none_or(|_| {
+                        catalog::hundredths(&saved[field])
+                            .zip(catalog::hundredths(&sent[field]))
+                            .is_some_and(|(actual, expected)| actual == expected)
+                    })
+                })
         });
         let delivery_and_invoice_match =
             ["DeliveryAddress", "DeliveryWay", "Remark", "InvoiceMode"]
@@ -414,11 +421,16 @@ impl Settings {
         let saved_total = catalog::hundredths(&saved[&self.detail_total]);
         let mut total_matches = saved_total == Some(total_cents);
         if let Some(expected_freight) = sent.get("Extras").and_then(catalog::hundredths) {
-            let saved_freight = saved.get("Extras").or_else(|| saved.get("extras"));
-            if saved_freight.and_then(catalog::hundredths) != Some(expected_freight) {
+            // 旧版本把运费写进原生 Extras 并计入合同金额，回查旧合同时按旧口径核对。
+            if saved
+                .get("Extras")
+                .or_else(|| saved.get("extras"))
+                .and_then(catalog::hundredths)
+                .is_some_and(|saved_freight| saved_freight != expected_freight)
+            {
                 return Err(Error::conflict("智邦合同运杂费与订单运费不一致，暂不关联"));
             }
-            total_matches |= saved_total == Some(total_cents - expected_freight);
+            total_matches |= saved_total == Some(total_cents + expected_freight);
         }
         if clean_text(&saved["Htid"]) != clean_text(&sent["HTId"])
             || saved
@@ -770,6 +782,7 @@ async fn submit_order(
     let payload = if let Some(saved) = &saved_payload {
         serde_json::from_str(saved)?
     } else {
+        catalog.require_contract_freight_mapping(snapshot.freight_cents)?;
         settings.validate_order_mappings(&snapshot)?;
         let (mut payload, _, _) = contract_payload(catalog, &order, &snapshot);
         let date = contract_date(&snapshot, &order)?;
@@ -945,35 +958,97 @@ mod tests {
     use super::Settings;
     use serde_json::json;
 
-    #[test]
-    fn verifies_native_contract_detail_with_separate_freight() {
-        let settings = Settings::configure(Some(
-            include_str!("../zhibang-contract-defaults.json").into(),
-        ))
-        .unwrap()
-        .unwrap();
-        let request = json!({
+    fn contract_request() -> serde_json::Value {
+        json!({
             "HTId": "TEST-CURL", "DeliveryAddress": "测试地址", "DeliveryWay": "送货",
-            "Remark": "测试备注", "SeleManName": "测试销售员", "InvoiceMode": 0, "Extras": 1.23,
+            "Remark": "测试备注", "SeleManName": "测试销售员", "InvoiceMode": 0,
             "contractList": [{
                 "ProductCode": "TEST-A", "productUnitName": "公斤", "ProductType": "测试型号",
                 "Num": 1, "Price": 12, "InvoiceTypeName": "不开票", "TaxRate": 0,
                 "Concessions": 0, "Points": 2
             }]
-        });
-        let mut detail = json!({
+        })
+    }
+
+    fn contract_detail(total: &str) -> serde_json::Value {
+        json!({
             "Htid": "TEST-CURL", "Intro4": "测试地址", "Intro5": "送货", "Intro2": "测试备注",
-            "CateName": "测试销售员", "InvoiceMode": "0", "Money1": "12.000000000000",
-            "Extras": "1.230000000000", "contractlist": [{
+            "CateName": "测试销售员", "InvoiceMode": "0", "Money1": total,
+            "contractlist": [{
                 "Order1": "TEST-A", "Unit": "公斤", "Type1": "测试型号",
                 "num1": "1.000000000000", "priceAfterTax": "12.000000000000",
                 "InvoiceType": "不开票", "taxRate": "0.000000000000",
                 "concessions": "0.000000000000", "Jf": "2.00000000"
             }]
-        });
-        assert!(settings.verify(&detail, &request, 1323, None).is_ok());
+        })
+    }
+
+    #[test]
+    fn verifies_native_contract_detail_without_freight_in_total() {
+        let settings = Settings::configure(Some(
+            include_str!("../zhibang-contract-defaults.json").into(),
+        ))
+        .unwrap()
+        .unwrap();
+        let request = contract_request();
+        let detail = contract_detail("12.000000000000");
+        assert!(settings.verify(&detail, &request, 1200, None).is_ok());
+        assert!(settings.verify(&detail, &request, 1300, None).is_err());
+    }
+
+    #[test]
+    fn verifies_legacy_contract_that_included_freight_in_extras() {
+        let settings = Settings::configure(Some(
+            include_str!("../zhibang-contract-defaults.json").into(),
+        ))
+        .unwrap()
+        .unwrap();
+        let mut request = contract_request();
+        request["Extras"] = json!(1.23);
+        let mut detail = contract_detail("13.230000000000");
+        detail["Extras"] = json!("1.230000000000");
+        // 旧提交快照把运费计入合同总额：按 sent 中的 Extras 还原期望总额与运杂费。
+        assert!(settings.verify(&detail, &request, 1200, None).is_ok());
         detail["Extras"] = json!("1.22");
-        assert!(settings.verify(&detail, &request, 1323, None).is_err());
+        assert!(settings.verify(&detail, &request, 1200, None).is_err());
+        // Money1 只含商品应收、Extras 另计时同样接受，兼容两种历史口径。
+        detail["Extras"] = json!("1.230000000000");
+        detail["Money1"] = json!("12.000000000000");
+        assert!(settings.verify(&detail, &request, 1200, None).is_ok());
+    }
+
+    #[test]
+    fn verifies_contract_freight_policy_field_numerically() {
+        let settings = Settings::configure(Some(
+            include_str!("../zhibang-contract-defaults.json").into(),
+        ))
+        .unwrap()
+        .unwrap();
+        let keys = (
+            "!B__SysCusmf_0_11001_9001_0",
+            "!B__SysCusmf_0_11001_9002_0",
+            Some("!B__SysCusmf_0_11001_9003_0"),
+        );
+        let freight = keys.2.unwrap();
+        let mut request = contract_request();
+        request[keys.0] = json!(12.34);
+        request[keys.1] = json!("搭赠 1 行，数量及政策见赠品明细");
+        request[freight] = json!(19.52);
+        let mut detail = contract_detail("12.000000000000");
+        detail[keys.0] = json!("12.340000000000");
+        detail[keys.1] = json!("搭赠 1 行，数量及政策见赠品明细");
+        detail[freight] = json!("19.520000000000");
+        assert!(settings.verify(&detail, &request, 1200, Some(keys)).is_ok());
+        detail[freight] = json!("19.510000000000");
+        assert!(
+            settings
+                .verify(&detail, &request, 1200, Some(keys))
+                .is_err()
+        );
+        // 旧提交快照没有运费字段时保持兼容，不因缺少 510 而判不一致。
+        request.as_object_mut().unwrap().remove(freight);
+        detail[freight] = json!("0.000000000000");
+        assert!(settings.verify(&detail, &request, 1200, Some(keys)).is_ok());
     }
 
     #[test]

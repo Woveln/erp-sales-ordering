@@ -59,7 +59,7 @@ export function FreightManagement({ api, useResource }) {
   return <div className="column">
     <section className="card rule-form">
       <div className="card-title"><h2>设置客户商品运费</h2>
-        <p className="muted">按销售数量乘以每单位运费，订单运费合计写入智邦合同的运杂费。</p></div>
+        <p className="muted">按销售数量（含搭赠商品）乘以每单位运费，合计写入智邦合同「运费参考」自定义字段，不写入运杂费，也不计入合同金额。</p></div>
       <form onSubmit={save}>
         <fieldset disabled={busy}>
           <div className="report-fields">
