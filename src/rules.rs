@@ -1,4 +1,4 @@
-use super::{Error, GiftRule, Identity, Result, local_time};
+use super::{Error, Identity, Result, local_time, rebate_gift_rules, rebate_gift_rules::Tier};
 use axum::{
     Json,
     extract::{Path, State},
@@ -6,7 +6,8 @@ use axum::{
 };
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, SqliteConnection, SqlitePool};
+use sqlx::SqlitePool;
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 pub(super) struct RuleInput {
@@ -34,7 +35,7 @@ fn enabled_by_default() -> bool {
     true
 }
 
-#[derive(FromRow, Serialize)]
+#[derive(Serialize)]
 pub(super) struct Rule {
     customer_id: i64,
     pub(super) product_id: i64,
@@ -52,47 +53,13 @@ pub(super) struct Rule {
     max_gift_uses: Option<i64>,
 }
 
-impl Rule {
-    pub(super) fn gift(&self, quantity: i64) -> Option<GiftRule> {
-        let buy_quantity = self
-            .buy_quantity
-            .filter(|threshold| quantity >= *threshold)?;
-        Some(GiftRule {
-            label: self.label.clone()?,
-            buy_product_id: self.product_id,
-            buy_quantity,
-            gift_product_id: self.gift_product_id?,
-            gift_quantity: self.gift_quantity?,
-            repeat: self.repeat_gift,
-            max_uses: self.max_gift_uses,
-        })
-    }
-}
-
-pub(super) async fn for_customer(
-    db: &mut SqliteConnection,
-    customer_id: i64,
-    day: NaiveDate,
-) -> Result<Vec<Rule>> {
-    let day = day.to_string();
-    Ok(sqlx::query_as(
-        "SELECT * FROM customer_product_rules WHERE customer_id=? AND enabled=1
-                       AND (starts_on IS NULL OR starts_on<=?) AND (ends_on IS NULL OR ends_on>=?)",
-    )
-    .bind(customer_id)
-    .bind(&day)
-    .bind(&day)
-    .fetch_all(db)
-    .await?)
-}
-
 pub(super) fn require_admin(user: Identity) -> Result<()> {
-    if user.admin || user.policy_operator {
+    if user.admin {
         Ok(())
     } else {
         Err(Error(
             StatusCode::FORBIDDEN,
-            "只有管理员或授权的政策维护人员可以修改和查看规则".into(),
+            "只有管理员可以修改和查看规则".into(),
         ))
     }
 }
@@ -101,13 +68,93 @@ pub(super) fn valid_id(id: i64) -> bool {
     (1..=9_007_199_254_740_991).contains(&id)
 }
 
+#[allow(clippy::type_complexity)]
 pub(super) async fn list(user: Identity, State(db): State<SqlitePool>) -> Result<Json<Vec<Rule>>> {
     require_admin(user)?;
-    Ok(Json(
-        sqlx::query_as("SELECT * FROM customer_product_rules ORDER BY customer_id,product_id")
-            .fetch_all(&db)
-            .await?,
-    ))
+    let rates: Vec<(i64, i64, i64, Option<i64>, bool, Option<String>, Option<String>, String)> =
+        sqlx::query_as(
+            "SELECT customer_id,product_id,rebate_bps,per_unit_cents,enabled,starts_on,ends_on,updated_at
+             FROM rebate_rules WHERE scope='customer_product' AND type_id=1 ORDER BY customer_id,product_id",
+        )
+        .fetch_all(&db)
+        .await?;
+    let gifts: Vec<(
+        i64,
+        i64,
+        bool,
+        String,
+        bool,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = sqlx::query_as(
+        "SELECT customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,updated_at
+             FROM gift_rules_v2 WHERE scope='customer' ORDER BY customer_id,product_id",
+    )
+    .fetch_all(&db)
+    .await?;
+    let mut merged = BTreeMap::new();
+    for (customer_id, product_id, rate, per_unit, enabled, starts_on, ends_on, updated_at) in rates
+    {
+        merged.insert(
+            (customer_id, product_id),
+            Rule {
+                customer_id,
+                product_id,
+                rebate_bps: rate,
+                rebate_per_unit_cents: per_unit,
+                gift_product_id: None,
+                buy_quantity: None,
+                gift_quantity: None,
+                label: None,
+                updated_at,
+                enabled,
+                starts_on,
+                ends_on,
+                repeat_gift: true,
+                max_gift_uses: None,
+            },
+        );
+    }
+    for (
+        customer_id,
+        product_id,
+        no_auto_gift,
+        tiers_json,
+        enabled,
+        starts_on,
+        ends_on,
+        updated_at,
+    ) in gifts
+    {
+        let tiers: Vec<Tier> = serde_json::from_str(&tiers_json)?;
+        let tier = if no_auto_gift { None } else { tiers.first() };
+        let rule = merged.entry((customer_id, product_id)).or_insert(Rule {
+            customer_id,
+            product_id,
+            rebate_bps: 0,
+            rebate_per_unit_cents: None,
+            gift_product_id: None,
+            buy_quantity: None,
+            gift_quantity: None,
+            label: None,
+            updated_at: updated_at.clone(),
+            enabled,
+            starts_on: starts_on.clone(),
+            ends_on: ends_on.clone(),
+            repeat_gift: true,
+            max_gift_uses: None,
+        });
+        if let Some(tier) = tier {
+            rule.gift_product_id = Some(tier.gift_product_id);
+            rule.buy_quantity = Some(tier.buy_quantity);
+            rule.gift_quantity = Some(tier.gift_quantity);
+            rule.label = Some(tier.label.clone());
+            rule.repeat_gift = tier.repeat;
+            rule.max_gift_uses = tier.max_uses;
+        }
+    }
+    Ok(Json(merged.into_values().collect()))
 }
 
 pub(super) async fn save(
@@ -116,7 +163,7 @@ pub(super) async fn save(
     Path((customer_id, product_id)): Path<(i64, i64)>,
     Json(input): Json<RuleInput>,
 ) -> Result<Json<Rule>> {
-    require_admin(user)?;
+    require_admin(user.clone())?;
     if !valid_id(customer_id) || !valid_id(product_id) || !(0..=10_000).contains(&input.rebate_bps)
     {
         return Err(Error::bad(
@@ -134,7 +181,7 @@ pub(super) async fn save(
     if matches!((input.starts_on, input.ends_on), (Some(start),Some(end)) if start>end) {
         return Err(Error::bad("生效日期不能晚于截止日期"));
     }
-    let (gift_id, buy, gift, label, repeat, max_uses) = match input.gift.as_ref() {
+    let gift = match input.gift.as_ref() {
         Some(rule)
             if valid_id(rule.product_id)
                 && (1..=100_000).contains(&rule.buy_quantity)
@@ -144,48 +191,47 @@ pub(super) async fn save(
                     .max_uses
                     .is_none_or(|cap| rule.repeat && (1..=100_000).contains(&cap)) =>
         {
-            (
-                Some(rule.product_id),
-                Some(rule.buy_quantity),
-                Some(rule.quantity),
-                Some(rule.label.trim()),
-                rule.repeat,
-                rule.max_uses,
-            )
+            Some(Tier {
+                buy_quantity: rule.buy_quantity,
+                gift_product_id: rule.product_id,
+                gift_quantity: rule.quantity,
+                label: rule.label.trim().to_owned(),
+                repeat: rule.repeat,
+                max_uses: rule.max_uses,
+            })
         }
         Some(_) => return Err(Error::bad("赠品 ID、买赠数量或规则名称无效")),
-        None => (None, None, None, None, true, None),
+        None => None,
     };
-    let row = sqlx::query_as(
-        "INSERT INTO customer_product_rules
-         (customer_id,product_id,rebate_bps,gift_product_id,buy_quantity,gift_quantity,label,updated_at,
-          rebate_per_unit_cents,enabled,starts_on,ends_on,repeat_gift,max_gift_uses)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-         ON CONFLICT(customer_id,product_id) DO UPDATE SET rebate_bps=excluded.rebate_bps,
-         gift_product_id=excluded.gift_product_id,buy_quantity=excluded.buy_quantity,
-         gift_quantity=excluded.gift_quantity,label=excluded.label,updated_at=excluded.updated_at,
-         rebate_per_unit_cents=excluded.rebate_per_unit_cents, enabled=excluded.enabled,
-         starts_on=excluded.starts_on,ends_on=excluded.ends_on,repeat_gift=excluded.repeat_gift,
-         max_gift_uses=excluded.max_gift_uses
-         RETURNING *",
+    rebate_gift_rules::save_customer_rule(
+        &mut *db.acquire().await?,
+        customer_id,
+        product_id,
+        input.rebate_bps,
+        input.rebate_per_unit_cents,
+        gift.clone(),
+        input.enabled,
+        input.starts_on,
+        input.ends_on,
+        &user.username,
     )
-    .bind(customer_id)
-    .bind(product_id)
-    .bind(input.rebate_bps)
-    .bind(gift_id)
-    .bind(buy)
-    .bind(gift)
-    .bind(label)
-    .bind(local_time().to_rfc3339())
-    .bind(input.rebate_per_unit_cents)
-    .bind(input.enabled)
-    .bind(input.starts_on.map(|day| day.to_string()))
-    .bind(input.ends_on.map(|day| day.to_string()))
-    .bind(repeat)
-    .bind(max_uses)
-    .fetch_one(&db)
     .await?;
-    Ok(Json(row))
+    Ok(Json(Rule {
+        customer_id,
+        product_id,
+        rebate_bps: input.rebate_bps,
+        rebate_per_unit_cents: input.rebate_per_unit_cents,
+        gift_product_id: gift.as_ref().map(|tier| tier.gift_product_id),
+        buy_quantity: gift.as_ref().map(|tier| tier.buy_quantity),
+        gift_quantity: gift.as_ref().map(|tier| tier.gift_quantity),
+        label: gift.as_ref().map(|tier| tier.label.clone()),
+        updated_at: local_time().to_rfc3339(),
+        enabled: input.enabled,
+        starts_on: input.starts_on.map(|day| day.to_string()),
+        ends_on: input.ends_on.map(|day| day.to_string()),
+        repeat_gift: gift.as_ref().is_none_or(|tier| tier.repeat),
+        max_gift_uses: gift.as_ref().and_then(|tier| tier.max_uses),
+    }))
 }
 
 pub(super) async fn remove(
@@ -194,10 +240,7 @@ pub(super) async fn remove(
     Path((customer_id, product_id)): Path<(i64, i64)>,
 ) -> Result<StatusCode> {
     require_admin(user)?;
-    sqlx::query("DELETE FROM customer_product_rules WHERE customer_id=? AND product_id=?")
-        .bind(customer_id)
-        .bind(product_id)
-        .execute(&db)
+    rebate_gift_rules::remove_customer_product(&mut *db.acquire().await?, customer_id, product_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1,0 +1,1255 @@
+use super::{AppState, Error, Identity, Result, local_time, rebate_types, rules};
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
+use std::collections::HashMap;
+
+pub(super) const SOURCE_CUSTOMER_PRODUCT: &str = "customer_product";
+pub(super) const SOURCE_CUSTOMER_ALL: &str = "customer_default";
+pub(super) const SOURCE_CATEGORY: &str = "category_default";
+pub(super) const SOURCE_GIFT_CUSTOMER: &str = "customer_product";
+pub(super) const SOURCE_GIFT_ALL: &str = "product_default";
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub(super) struct Tier {
+    pub(super) buy_quantity: i64,
+    pub(super) gift_product_id: i64,
+    pub(super) gift_quantity: i64,
+    pub(super) label: String,
+    #[serde(default)]
+    pub(super) repeat: bool,
+    #[serde(default)]
+    pub(super) max_uses: Option<i64>,
+}
+
+impl Tier {
+    fn validate(&mut self) -> Result<()> {
+        self.label = self.label.trim().to_owned();
+        if !rules::valid_id(self.gift_product_id)
+            || !(1..=100_000).contains(&self.buy_quantity)
+            || !(1..=100_000).contains(&self.gift_quantity)
+            || self
+                .max_uses
+                .is_some_and(|cap| !self.repeat || !(1..=100_000).contains(&cap))
+            || !(1..=120).contains(&self.label.chars().count())
+            || self.label.chars().any(char::is_control)
+        {
+            return Err(Error::bad("档位数量、赠品、名称或上限无效"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn checked_tiers(tiers: &mut [Tier]) -> Result<()> {
+    if tiers.len() > 25 {
+        return Err(Error::bad("同一商品最多 25 个搭赠档位"));
+    }
+    tiers.sort_by_key(|tier| tier.buy_quantity);
+    let mut last = None;
+    for tier in tiers.iter_mut() {
+        tier.validate()?;
+        if last == Some(tier.buy_quantity) {
+            return Err(Error::bad("买入门槛不能重复"));
+        }
+        last = Some(tier.buy_quantity);
+    }
+    Ok(())
+}
+
+fn parse_date(value: Option<String>, label: &str) -> Result<Option<NaiveDate>> {
+    let Some(value) = value else { return Ok(None) };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .filter(|day| day.format("%Y-%m-%d").to_string() == value)
+        .map(Some)
+        .ok_or_else(|| Error::bad(&format!("{label}须为 YYYY-MM-DD 格式的有效日期")))
+}
+
+fn checked_dates(starts_on: Option<NaiveDate>, ends_on: Option<NaiveDate>) -> Result<()> {
+    if matches!((starts_on, ends_on), (Some(start), Some(end)) if start > end) {
+        return Err(Error::bad("生效日期不能晚于截止日期"));
+    }
+    Ok(())
+}
+
+fn active(enabled: bool, starts_on: Option<&str>, ends_on: Option<&str>, day: &str) -> bool {
+    enabled && starts_on.is_none_or(|start| start <= day) && ends_on.is_none_or(|end| end >= day)
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+pub(super) struct RebateSave {
+    pub(super) scope: String,
+    pub(super) category: Option<String>,
+    pub(super) customer_id: Option<i64>,
+    pub(super) product_id: Option<i64>,
+    pub(super) type_id: i64,
+    pub(super) rate_bps: i64,
+    pub(super) per_unit_cents: Option<i64>,
+    pub(super) enabled: bool,
+    pub(super) starts_on: Option<NaiveDate>,
+    pub(super) ends_on: Option<NaiveDate>,
+}
+
+fn checked_rebate(input: &RebateSave) -> Result<()> {
+    let category = input.category.as_deref().map(str::trim).unwrap_or_default();
+    let coordinate_ok = match input.scope.as_str() {
+        "category" => {
+            !category.is_empty()
+                && category.chars().count() <= 120
+                && !category.chars().any(char::is_control)
+                && input.customer_id.is_none()
+                && input.product_id.is_none()
+        }
+        "customer_all" => {
+            input.customer_id.is_some_and(rules::valid_id) && input.product_id.is_none()
+        }
+        "customer_product" => {
+            input.customer_id.is_some_and(rules::valid_id)
+                && input.product_id.is_some_and(rules::valid_id)
+        }
+        _ => false,
+    };
+    if !coordinate_ok {
+        return Err(Error::bad("返利规则的适用范围与客户/商品/类别不匹配"));
+    }
+    if !(0..=10_000).contains(&input.rate_bps) {
+        return Err(Error::bad("返利比例应为 0% 至 100%"));
+    }
+    if let Some(amount) = input.per_unit_cents
+        && (input.rate_bps != 0 || !(0..=1_000_000).contains(&amount))
+    {
+        return Err(Error::bad(
+            "每单位返利应为 0 至 10000 元，并且不能同时设置比例",
+        ));
+    }
+    if input.scope != "customer_product"
+        && (input.type_id != rebate_types::NORMAL || input.per_unit_cents.is_some())
+    {
+        return Err(Error::bad(
+            "客户类别和客户全部商品只支持正常返利的成交额比例",
+        ));
+    }
+    checked_dates(input.starts_on, input.ends_on)
+}
+
+pub(super) async fn upsert_rebate(
+    conn: &mut SqliteConnection,
+    input: RebateSave,
+    actor: &str,
+    source: &str,
+) -> Result<i64> {
+    checked_rebate(&input)?;
+    let known: i64 = sqlx::query_scalar("SELECT count(*) FROM rebate_types WHERE id=?")
+        .bind(input.type_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if known == 0 {
+        return Err(Error::bad("返利种类不存在"));
+    }
+    let category = input.category.as_deref().map(str::trim);
+    let existing: Option<(i64, i64)> = match input.scope.as_str() {
+        "category" => {
+            sqlx::query_as(
+                "SELECT id,version FROM rebate_rules WHERE scope='category' AND category=? AND type_id=?",
+            )
+            .bind(category)
+            .bind(input.type_id)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        "customer_all" => {
+            sqlx::query_as(
+                "SELECT id,version FROM rebate_rules WHERE scope='customer_all' AND customer_id=? AND type_id=?",
+            )
+            .bind(input.customer_id)
+            .bind(input.type_id)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        _ => {
+            sqlx::query_as(
+                "SELECT id,version FROM rebate_rules WHERE scope='customer_product' AND customer_id=? AND product_id=? AND type_id=?",
+            )
+            .bind(input.customer_id)
+            .bind(input.product_id)
+            .bind(input.type_id)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+    };
+    let starts_on = input.starts_on.map(|day| day.to_string());
+    let ends_on = input.ends_on.map(|day| day.to_string());
+    let now = local_time().to_rfc3339();
+    let (id, version) = match existing {
+        Some((id, version)) => {
+            sqlx::query(
+                "UPDATE rebate_rules SET category=?,customer_id=?,product_id=?,rate_bps=?,per_unit_cents=?,
+                 enabled=?,starts_on=?,ends_on=?,version=?,source=?,updated_by=?,updated_at=? WHERE id=?",
+            )
+            .bind(category)
+            .bind(input.customer_id)
+            .bind(input.product_id)
+            .bind(input.rate_bps)
+            .bind(input.per_unit_cents)
+            .bind(input.enabled)
+            .bind(&starts_on)
+            .bind(&ends_on)
+            .bind(version + 1)
+            .bind(source)
+            .bind(actor)
+            .bind(&now)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+            (id, version + 1)
+        }
+        None => {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO rebate_rules(scope,category,customer_id,product_id,type_id,rate_bps,per_unit_cents,
+                 enabled,starts_on,ends_on,version,source,updated_by,updated_at)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,?) RETURNING id",
+            )
+            .bind(&input.scope)
+            .bind(category)
+            .bind(input.customer_id)
+            .bind(input.product_id)
+            .bind(input.type_id)
+            .bind(input.rate_bps)
+            .bind(input.per_unit_cents)
+            .bind(input.enabled)
+            .bind(&starts_on)
+            .bind(&ends_on)
+            .bind(source)
+            .bind(actor)
+            .bind(&now)
+            .fetch_one(&mut *conn)
+            .await?;
+            (id, 1)
+        }
+    };
+    audit(
+        conn,
+        "rebate",
+        id,
+        version,
+        "save",
+        &serde_json::json!({
+            "scope": input.scope,
+            "category": category,
+            "customer_id": input.customer_id,
+            "product_id": input.product_id,
+            "type_id": input.type_id,
+            "rate_bps": input.rate_bps,
+            "per_unit_cents": input.per_unit_cents,
+            "enabled": input.enabled,
+            "starts_on": starts_on,
+            "ends_on": ends_on,
+        })
+        .to_string(),
+        actor,
+    )
+    .await?;
+    Ok(id)
+}
+
+pub(super) struct GiftSave {
+    pub(super) scope: String,
+    pub(super) customer_id: Option<i64>,
+    pub(super) product_id: i64,
+    pub(super) no_auto_gift: bool,
+    pub(super) enabled: bool,
+    pub(super) starts_on: Option<NaiveDate>,
+    pub(super) ends_on: Option<NaiveDate>,
+    pub(super) tiers: Vec<Tier>,
+}
+
+fn checked_gift(input: &mut GiftSave) -> Result<()> {
+    match input.scope.as_str() {
+        "all" if input.customer_id.is_none() => {}
+        "customer" if input.customer_id.is_some_and(rules::valid_id) => {}
+        _ => return Err(Error::bad("搭赠规则的适用范围与客户不匹配")),
+    }
+    if !rules::valid_id(input.product_id) {
+        return Err(Error::bad("请输入有效的销售商品 ID"));
+    }
+    if input.no_auto_gift {
+        if !input.tiers.is_empty() {
+            return Err(Error::bad("选择不自动搭赠时不能设置档位"));
+        }
+    } else if input.tiers.is_empty() {
+        return Err(Error::bad("启用自动搭赠时需设置 1 至 25 个档位"));
+    }
+    checked_tiers(&mut input.tiers)?;
+    checked_dates(input.starts_on, input.ends_on)
+}
+
+pub(super) async fn upsert_gift(
+    conn: &mut SqliteConnection,
+    mut input: GiftSave,
+    actor: &str,
+    source: &str,
+) -> Result<i64> {
+    checked_gift(&mut input)?;
+    let existing: Option<(i64, i64)> = if input.scope == "all" {
+        sqlx::query_as("SELECT id,version FROM gift_rules_v2 WHERE scope='all' AND product_id=?")
+            .bind(input.product_id)
+            .fetch_optional(&mut *conn)
+            .await?
+    } else {
+        sqlx::query_as(
+            "SELECT id,version FROM gift_rules_v2 WHERE scope='customer' AND customer_id=? AND product_id=?",
+        )
+        .bind(input.customer_id)
+        .bind(input.product_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    };
+    let tiers_json = serde_json::to_string(&input.tiers)?;
+    let starts_on = input.starts_on.map(|day| day.to_string());
+    let ends_on = input.ends_on.map(|day| day.to_string());
+    let now = local_time().to_rfc3339();
+    let (id, version) = match existing {
+        Some((id, version)) => {
+            sqlx::query(
+                "UPDATE gift_rules_v2 SET no_auto_gift=?,tiers_json=?,enabled=?,starts_on=?,ends_on=?,
+                 version=?,source=?,updated_by=?,updated_at=? WHERE id=?",
+            )
+            .bind(input.no_auto_gift)
+            .bind(&tiers_json)
+            .bind(input.enabled)
+            .bind(&starts_on)
+            .bind(&ends_on)
+            .bind(version + 1)
+            .bind(source)
+            .bind(actor)
+            .bind(&now)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+            (id, version + 1)
+        }
+        None => {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,
+                 starts_on,ends_on,version,source,updated_by,updated_at)
+                 VALUES (?,?,?,?,?,?,?,?,1,?,?,?) RETURNING id",
+            )
+            .bind(&input.scope)
+            .bind(input.customer_id)
+            .bind(input.product_id)
+            .bind(input.no_auto_gift)
+            .bind(&tiers_json)
+            .bind(input.enabled)
+            .bind(&starts_on)
+            .bind(&ends_on)
+            .bind(source)
+            .bind(actor)
+            .bind(&now)
+            .fetch_one(&mut *conn)
+            .await?;
+            (id, 1)
+        }
+    };
+    audit(
+        conn,
+        "gift",
+        id,
+        version,
+        "save",
+        &serde_json::json!({
+            "scope": input.scope,
+            "customer_id": input.customer_id,
+            "product_id": input.product_id,
+            "no_auto_gift": input.no_auto_gift,
+            "enabled": input.enabled,
+            "starts_on": starts_on,
+            "ends_on": ends_on,
+            "tiers": input.tiers,
+        })
+        .to_string(),
+        actor,
+    )
+    .await?;
+    Ok(id)
+}
+
+async fn audit(
+    conn: &mut SqliteConnection,
+    kind: &str,
+    rule_id: i64,
+    version: i64,
+    action: &str,
+    payload: &str,
+    actor: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO rule_audit(kind,rule_id,version,action,payload,actor,created_at) VALUES (?,?,?,?,?,?,?)",
+    )
+    .bind(kind)
+    .bind(rule_id)
+    .bind(version)
+    .bind(action)
+    .bind(payload)
+    .bind(actor)
+    .bind(local_time().to_rfc3339())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn delete_rebate(conn: &mut SqliteConnection, id: i64, actor: &str) -> Result<()> {
+    let row: Option<(i64, String, i64)> =
+        sqlx::query_as("SELECT id,scope,version FROM rebate_rules WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((id, scope, version)) = row else {
+        return Err(Error::missing("返利规则不存在"));
+    };
+    sqlx::query("DELETE FROM rebate_rules WHERE id=?")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    audit(
+        conn,
+        "rebate",
+        id,
+        version,
+        "delete",
+        &serde_json::json!({"scope": scope}).to_string(),
+        actor,
+    )
+    .await
+}
+
+pub(super) async fn delete_gift(conn: &mut SqliteConnection, id: i64, actor: &str) -> Result<()> {
+    let row: Option<(i64, String, i64)> =
+        sqlx::query_as("SELECT id,scope,version FROM gift_rules_v2 WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((id, scope, version)) = row else {
+        return Err(Error::missing("搭赠规则不存在"));
+    };
+    sqlx::query("DELETE FROM gift_rules_v2 WHERE id=?")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    audit(
+        conn,
+        "gift",
+        id,
+        version,
+        "delete",
+        &serde_json::json!({"scope": scope}).to_string(),
+        actor,
+    )
+    .await
+}
+
+pub(super) async fn remove_customer_product(
+    conn: &mut SqliteConnection,
+    customer_id: i64,
+    product_id: i64,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM gift_rules_v2 WHERE scope='customer' AND customer_id=? AND product_id=?",
+    )
+    .bind(customer_id)
+    .bind(product_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM rebate_rules WHERE scope='customer_product' AND customer_id=? AND product_id=? AND type_id=1",
+    )
+    .bind(customer_id)
+    .bind(product_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(super) struct RebateHit {
+    pub(super) rate_bps: i64,
+    pub(super) per_unit_cents: Option<i64>,
+    pub(super) source: String,
+}
+
+#[derive(FromRow)]
+struct RebateRecord {
+    scope: String,
+    rate_bps: i64,
+    per_unit_cents: Option<i64>,
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+    product_id: Option<i64>,
+    type_id: i64,
+}
+
+pub(super) async fn resolve_rebates(
+    conn: &mut SqliteConnection,
+    customer_id: i64,
+    category: Option<&str>,
+    products: &[i64],
+    day: NaiveDate,
+) -> Result<HashMap<i64, HashMap<i64, RebateHit>>> {
+    let day = day.to_string();
+    let rows = sqlx::query_as::<_, RebateRecord>(
+        "SELECT scope,rate_bps,per_unit_cents,enabled,starts_on,ends_on,product_id,type_id
+         FROM rebate_rules
+         WHERE (scope='customer_product' AND customer_id=?)
+             OR (scope='customer_all' AND customer_id=? AND type_id=1)
+             OR (scope='category' AND category=? AND type_id=1)",
+    )
+    .bind(customer_id)
+    .bind(customer_id)
+    .bind(category)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut scoped: HashMap<i64, HashMap<i64, RebateHit>> = HashMap::new();
+    let mut customer_all = None;
+    let mut category_rule = None;
+    for row in &rows {
+        if !active(
+            row.enabled,
+            row.starts_on.as_deref(),
+            row.ends_on.as_deref(),
+            &day,
+        ) {
+            continue;
+        }
+        match row.scope.as_str() {
+            "customer_product" => {
+                if let Some(product_id) = row.product_id {
+                    scoped
+                        .entry(product_id)
+                        .or_default()
+                        .insert(row.type_id, rebate_hit(row, SOURCE_CUSTOMER_PRODUCT));
+                }
+            }
+            "customer_all" => customer_all = customer_all.or(Some(row)),
+            _ => category_rule = category_rule.or(Some(row)),
+        }
+    }
+    let fallback = customer_all.or(category_rule);
+    let mut result = HashMap::new();
+    for product_id in products {
+        let mut entries = scoped.remove(product_id).unwrap_or_default();
+        if !entries.contains_key(&rebate_types::NORMAL)
+            && let Some(row) = fallback
+        {
+            entries.insert(
+                rebate_types::NORMAL,
+                rebate_hit(
+                    row,
+                    if row.scope == "category" {
+                        SOURCE_CATEGORY
+                    } else {
+                        SOURCE_CUSTOMER_ALL
+                    },
+                ),
+            );
+        }
+        if !entries.is_empty() {
+            result.insert(*product_id, entries);
+        }
+    }
+    Ok(result)
+}
+
+fn rebate_hit(row: &RebateRecord, source: &str) -> RebateHit {
+    RebateHit {
+        rate_bps: row.rate_bps,
+        per_unit_cents: row.per_unit_cents,
+        source: source.into(),
+    }
+}
+
+pub(super) struct GiftHit {
+    pub(super) label: String,
+    pub(super) buy_quantity: i64,
+    pub(super) gift_product_id: i64,
+    pub(super) gift_quantity: i64,
+    pub(super) repeat: bool,
+    pub(super) max_uses: Option<i64>,
+    pub(super) source: String,
+}
+
+#[derive(FromRow)]
+struct GiftRecord {
+    scope: String,
+    product_id: i64,
+    no_auto_gift: bool,
+    tiers_json: String,
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+}
+
+pub(super) async fn resolve_gifts(
+    conn: &mut SqliteConnection,
+    customer_id: i64,
+    items: &[(i64, i64)],
+    day: NaiveDate,
+) -> Result<HashMap<i64, GiftHit>> {
+    let mut result = HashMap::new();
+    if items.is_empty() {
+        return Ok(result);
+    }
+    let day = day.to_string();
+    let mut ids = items.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut query = sqlx::QueryBuilder::new(
+        "SELECT scope,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on
+         FROM gift_rules_v2 WHERE product_id IN (",
+    );
+    let mut separated = query.separated(",");
+    for id in &ids {
+        separated.push_bind(*id);
+    }
+    separated.push_unseparated(") AND (scope='all' OR (scope='customer' AND customer_id=");
+    query.push_bind(customer_id);
+    query.push("))");
+    let rows = query
+        .build_query_as::<GiftRecord>()
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut customer: HashMap<i64, &GiftRecord> = HashMap::new();
+    let mut all: HashMap<i64, &GiftRecord> = HashMap::new();
+    for row in &rows {
+        if row.scope == "customer" {
+            customer.insert(row.product_id, row);
+        } else {
+            all.insert(row.product_id, row);
+        }
+    }
+    for (product_id, quantity) in items {
+        if let Some(row) = customer.get(product_id)
+            && active(
+                row.enabled,
+                row.starts_on.as_deref(),
+                row.ends_on.as_deref(),
+                &day,
+            )
+        {
+            if let Some(hit) = select_tier(row, *quantity) {
+                result.insert(*product_id, hit);
+            }
+            continue;
+        }
+        if let Some(row) = all.get(product_id)
+            && active(
+                row.enabled,
+                row.starts_on.as_deref(),
+                row.ends_on.as_deref(),
+                &day,
+            )
+            && let Some(hit) = select_tier(row, *quantity)
+        {
+            result.insert(*product_id, hit);
+        }
+    }
+    Ok(result)
+}
+
+fn select_tier(row: &GiftRecord, quantity: i64) -> Option<GiftHit> {
+    if row.no_auto_gift {
+        return None;
+    }
+    let tiers: Vec<Tier> = serde_json::from_str(&row.tiers_json).ok()?;
+    tiers
+        .iter()
+        .filter(|tier| tier.buy_quantity <= quantity)
+        .max_by_key(|tier| tier.buy_quantity)
+        .map(|tier| GiftHit {
+            label: tier.label.clone(),
+            buy_quantity: tier.buy_quantity,
+            gift_product_id: tier.gift_product_id,
+            gift_quantity: tier.gift_quantity,
+            repeat: tier.repeat,
+            max_uses: tier.max_uses,
+            source: if row.scope == "customer" {
+                SOURCE_GIFT_CUSTOMER.into()
+            } else {
+                SOURCE_GIFT_ALL.into()
+            },
+        })
+}
+
+#[derive(Serialize)]
+pub(super) struct RebateRuleRow {
+    id: i64,
+    scope: String,
+    category: Option<String>,
+    customer_id: Option<i64>,
+    product_id: Option<i64>,
+    type_id: i64,
+    type_name: Option<String>,
+    rate_bps: i64,
+    per_unit_cents: Option<i64>,
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+    version: i64,
+    source: String,
+    updated_by: Option<String>,
+    updated_at: String,
+    customer_name: Option<String>,
+    product_name: Option<String>,
+}
+
+#[derive(FromRow)]
+struct RebateRowRecord {
+    id: i64,
+    scope: String,
+    category: Option<String>,
+    customer_id: Option<i64>,
+    product_id: Option<i64>,
+    type_id: i64,
+    type_name: Option<String>,
+    rate_bps: i64,
+    per_unit_cents: Option<i64>,
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+    version: i64,
+    source: String,
+    updated_by: Option<String>,
+    updated_at: String,
+}
+
+impl From<RebateRowRecord> for RebateRuleRow {
+    fn from(row: RebateRowRecord) -> Self {
+        Self {
+            id: row.id,
+            scope: row.scope,
+            category: row.category,
+            customer_id: row.customer_id,
+            product_id: row.product_id,
+            type_id: row.type_id,
+            type_name: row.type_name,
+            rate_bps: row.rate_bps,
+            per_unit_cents: row.per_unit_cents,
+            enabled: row.enabled,
+            starts_on: row.starts_on,
+            ends_on: row.ends_on,
+            version: row.version,
+            source: row.source,
+            updated_by: row.updated_by,
+            updated_at: row.updated_at,
+            customer_name: None,
+            product_name: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct GiftTierRow {
+    buy_quantity: i64,
+    gift_product_id: i64,
+    gift_product_name: Option<String>,
+    gift_quantity: i64,
+    label: String,
+    repeat: bool,
+    max_uses: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub(super) struct GiftRuleRow {
+    id: i64,
+    scope: String,
+    customer_id: Option<i64>,
+    customer_name: Option<String>,
+    product_id: i64,
+    product_name: Option<String>,
+    no_auto_gift: bool,
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+    tiers: Vec<GiftTierRow>,
+    version: i64,
+    source: String,
+    updated_by: Option<String>,
+    updated_at: String,
+}
+
+#[derive(FromRow)]
+struct GiftRowRecord {
+    id: i64,
+    scope: String,
+    customer_id: Option<i64>,
+    product_id: i64,
+    no_auto_gift: bool,
+    tiers_json: String,
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+    version: i64,
+    source: String,
+    updated_by: Option<String>,
+    updated_at: String,
+}
+
+impl GiftRowRecord {
+    fn into_row(self) -> Result<GiftRuleRow> {
+        let tiers: Vec<Tier> = serde_json::from_str(&self.tiers_json)?;
+        Ok(GiftRuleRow {
+            id: self.id,
+            scope: self.scope,
+            customer_id: self.customer_id,
+            customer_name: None,
+            product_id: self.product_id,
+            product_name: None,
+            no_auto_gift: self.no_auto_gift,
+            enabled: self.enabled,
+            starts_on: self.starts_on,
+            ends_on: self.ends_on,
+            tiers: tiers
+                .into_iter()
+                .map(|tier| GiftTierRow {
+                    buy_quantity: tier.buy_quantity,
+                    gift_product_id: tier.gift_product_id,
+                    gift_product_name: None,
+                    gift_quantity: tier.gift_quantity,
+                    label: tier.label,
+                    repeat: tier.repeat,
+                    max_uses: tier.max_uses,
+                })
+                .collect(),
+            version: self.version,
+            source: self.source,
+            updated_by: self.updated_by,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+async fn rebate_row(conn: &mut SqliteConnection, id: i64) -> Result<RebateRuleRow> {
+    let row = sqlx::query_as::<_, RebateRowRecord>(
+        "SELECT r.id,r.scope,r.category,r.customer_id,r.product_id,r.type_id,t.name AS type_name,
+         r.rate_bps,r.per_unit_cents,r.enabled,r.starts_on,r.ends_on,r.version,r.source,r.updated_by,r.updated_at
+         FROM rebate_rules r LEFT JOIN rebate_types t ON t.id=r.type_id WHERE r.id=?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| Error::missing("返利规则不存在"))?;
+    Ok(row.into())
+}
+
+async fn gift_row(conn: &mut SqliteConnection, id: i64) -> Result<GiftRuleRow> {
+    sqlx::query_as::<_, GiftRowRecord>(
+        "SELECT id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,
+         version,source,updated_by,updated_at FROM gift_rules_v2 WHERE id=?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| Error::missing("搭赠规则不存在"))?
+    .into_row()
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct ListQuery {
+    scope: Option<String>,
+    search: Option<String>,
+    enabled: Option<bool>,
+}
+
+fn contains(value: &str, query: Option<&str>) -> bool {
+    query.is_none_or(|q| value.to_lowercase().contains(&q.trim().to_lowercase()))
+}
+
+/// 规则列表里的客户和商品名称取自智邦档案快照；取不到时保持为空，不影响规则本身。
+#[derive(Default)]
+struct Names {
+    customers: HashMap<i64, String>,
+    products: HashMap<i64, String>,
+}
+
+async fn resolve_names(
+    state: &AppState,
+    user: &Identity,
+    customer_ids: &[i64],
+    product_ids: &[i64],
+) -> Names {
+    let mut names = Names::default();
+    if customer_ids.is_empty() && product_ids.is_empty() {
+        return names;
+    }
+    let token = match user.token.clone() {
+        Some(token) => Some(token),
+        None => state.catalog.customer_session().await.ok().flatten(),
+    };
+    for id in customer_ids {
+        if let Ok(customers) = state
+            .catalog
+            .customers(token.as_deref(), Some(*id), "")
+            .await
+            && let Some(customer) = customers.into_iter().next()
+        {
+            names.customers.insert(*id, customer.name);
+        }
+    }
+    if product_ids.is_empty() {
+        return names;
+    }
+    // 智邦商品查询按客户取价，需要一个真实客户作为上下文；优先用规则里已解析到的客户，
+    // 其次用智邦档案里的第一个客户，最后才退回 0，保证列表能显示商品名称。
+    let mut candidates: Vec<i64> = customer_ids
+        .iter()
+        .copied()
+        .filter(|id| names.customers.contains_key(id))
+        .take(1)
+        .collect();
+    if candidates.is_empty()
+        && let Ok(customers) = state.catalog.customers(token.as_deref(), None, "").await
+    {
+        candidates.extend(customers.iter().take(2).map(|customer| customer.id));
+    }
+    candidates.push(0);
+    let mut missing = product_ids.to_vec();
+    for candidate in candidates {
+        if missing.is_empty() {
+            break;
+        }
+        if let Ok(products) = state
+            .catalog
+            .products(
+                token.as_deref(),
+                candidate,
+                &missing,
+                "",
+                super::catalog::CatalogRead::Cached,
+            )
+            .await
+        {
+            for product in products {
+                names.products.entry(product.id).or_insert(product.name);
+            }
+        }
+        missing.retain(|id| !names.products.contains_key(id));
+    }
+    names
+}
+
+fn apply_rebate_names(row: &mut RebateRuleRow, names: &Names) {
+    row.customer_name = row
+        .customer_id
+        .and_then(|id| names.customers.get(&id).cloned());
+    row.product_name = row
+        .product_id
+        .and_then(|id| names.products.get(&id).cloned());
+}
+
+fn apply_gift_names(row: &mut GiftRuleRow, names: &Names) {
+    row.customer_name = row
+        .customer_id
+        .and_then(|id| names.customers.get(&id).cloned());
+    row.product_name = names.products.get(&row.product_id).cloned();
+    for tier in &mut row.tiers {
+        tier.gift_product_name = names.products.get(&tier.gift_product_id).cloned();
+    }
+}
+
+pub(super) async fn list_rebates(
+    user: Identity,
+    State(state): State<AppState>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Vec<RebateRuleRow>>> {
+    rules::require_admin(user.clone())?;
+    let records = sqlx::query_as::<_, RebateRowRecord>(
+        "SELECT r.id,r.scope,r.category,r.customer_id,r.product_id,r.type_id,t.name AS type_name,
+         r.rate_bps,r.per_unit_cents,r.enabled,r.starts_on,r.ends_on,r.version,r.source,r.updated_by,r.updated_at
+         FROM rebate_rules r LEFT JOIN rebate_types t ON t.id=r.type_id
+         ORDER BY CASE r.scope WHEN 'category' THEN 0 WHEN 'customer_all' THEN 1 ELSE 2 END,
+         r.category,r.customer_id,r.product_id,r.type_id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let customer_ids = distinct_ids(records.iter().filter_map(|row| row.customer_id));
+    let product_ids = distinct_ids(records.iter().filter_map(|row| row.product_id));
+    let names = resolve_names(&state, &user, &customer_ids, &product_ids).await;
+    let rows = records
+        .into_iter()
+        .map(|record| {
+            let mut row = RebateRuleRow::from(record);
+            apply_rebate_names(&mut row, &names);
+            row
+        })
+        .filter(|row| {
+            q.scope.as_deref().is_none_or(|scope| row.scope == scope)
+                && q.enabled.is_none_or(|enabled| row.enabled == enabled)
+                && contains(
+                    &format!(
+                        "{} {} {} {} {} {} {}",
+                        row.category.as_deref().unwrap_or_default(),
+                        row.customer_id.unwrap_or_default(),
+                        row.customer_name.as_deref().unwrap_or_default(),
+                        row.product_id.unwrap_or_default(),
+                        row.product_name.as_deref().unwrap_or_default(),
+                        row.type_name.as_deref().unwrap_or_default(),
+                        row.scope
+                    ),
+                    q.search.as_deref(),
+                )
+        })
+        .collect();
+    Ok(Json(rows))
+}
+
+fn distinct_ids(ids: impl Iterator<Item = i64>) -> Vec<i64> {
+    let mut ids = ids.collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+pub(super) async fn list_gifts(
+    user: Identity,
+    State(state): State<AppState>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Vec<GiftRuleRow>>> {
+    rules::require_admin(user.clone())?;
+    let records = sqlx::query_as::<_, GiftRowRecord>(
+        "SELECT id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,
+         version,source,updated_by,updated_at FROM gift_rules_v2
+         ORDER BY CASE scope WHEN 'all' THEN 0 ELSE 1 END,customer_id,product_id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut rows = records
+        .into_iter()
+        .map(GiftRowRecord::into_row)
+        .collect::<Result<Vec<_>>>()?;
+    let customer_ids = distinct_ids(rows.iter().filter_map(|row| row.customer_id));
+    let product_ids = distinct_ids(rows.iter().flat_map(|row| {
+        std::iter::once(row.product_id).chain(row.tiers.iter().map(|tier| tier.gift_product_id))
+    }));
+    let names = resolve_names(&state, &user, &customer_ids, &product_ids).await;
+    for row in &mut rows {
+        apply_gift_names(row, &names);
+    }
+    rows.retain(|row| {
+        q.scope.as_deref().is_none_or(|scope| row.scope == scope)
+            && q.enabled.is_none_or(|enabled| row.enabled == enabled)
+            && contains(
+                &format!(
+                    "{} {} {} {} {}",
+                    row.customer_id.unwrap_or_default(),
+                    row.customer_name.as_deref().unwrap_or_default(),
+                    row.product_id,
+                    row.product_name.as_deref().unwrap_or_default(),
+                    row.tiers
+                        .iter()
+                        .map(|tier| format!(
+                            "{} {}",
+                            tier.label,
+                            tier.gift_product_name.as_deref().unwrap_or_default()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                q.search.as_deref(),
+            )
+    });
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub(super) struct RebateInput {
+    scope: String,
+    category: Option<String>,
+    customer_id: Option<i64>,
+    product_id: Option<i64>,
+    type_id: i64,
+    rate_bps: i64,
+    per_unit_cents: Option<i64>,
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+}
+
+pub(super) async fn save_rebate(
+    user: Identity,
+    State(state): State<AppState>,
+    Json(input): Json<RebateInput>,
+) -> Result<Json<RebateRuleRow>> {
+    rules::require_admin(user.clone())?;
+    let save = RebateSave {
+        scope: input.scope,
+        category: input.category,
+        customer_id: input.customer_id,
+        product_id: input.product_id,
+        type_id: input.type_id,
+        rate_bps: input.rate_bps,
+        per_unit_cents: input.per_unit_cents,
+        enabled: input.enabled,
+        starts_on: parse_date(input.starts_on, "生效日期")?,
+        ends_on: parse_date(input.ends_on, "截止日期")?,
+    };
+    let mut conn = state.db.acquire().await?;
+    let id = upsert_rebate(&mut conn, save, &user.username, "manual").await?;
+    let mut row = rebate_row(&mut conn, id).await?;
+    let customer_ids = row.customer_id.into_iter().collect::<Vec<_>>();
+    let product_ids = row.product_id.into_iter().collect::<Vec<_>>();
+    let names = resolve_names(&state, &user, &customer_ids, &product_ids).await;
+    apply_rebate_names(&mut row, &names);
+    Ok(Json(row))
+}
+
+#[derive(Deserialize)]
+pub(super) struct GiftInput {
+    scope: String,
+    customer_id: Option<i64>,
+    product_id: i64,
+    #[serde(default)]
+    no_auto_gift: bool,
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+    #[serde(default)]
+    tiers: Vec<Tier>,
+}
+
+pub(super) async fn save_gift(
+    user: Identity,
+    State(state): State<AppState>,
+    Json(input): Json<GiftInput>,
+) -> Result<Json<GiftRuleRow>> {
+    rules::require_admin(user.clone())?;
+    let save = GiftSave {
+        scope: input.scope,
+        customer_id: input.customer_id,
+        product_id: input.product_id,
+        no_auto_gift: input.no_auto_gift,
+        enabled: input.enabled,
+        starts_on: parse_date(input.starts_on, "生效日期")?,
+        ends_on: parse_date(input.ends_on, "截止日期")?,
+        tiers: input.tiers,
+    };
+    let mut conn = state.db.acquire().await?;
+    let id = upsert_gift(&mut conn, save, &user.username, "manual").await?;
+    let mut row = gift_row(&mut conn, id).await?;
+    let customer_ids = row.customer_id.into_iter().collect::<Vec<_>>();
+    let product_ids = distinct_ids(
+        std::iter::once(row.product_id).chain(row.tiers.iter().map(|tier| tier.gift_product_id)),
+    );
+    let names = resolve_names(&state, &user, &customer_ids, &product_ids).await;
+    apply_gift_names(&mut row, &names);
+    Ok(Json(row))
+}
+
+pub(super) async fn remove_rebate(
+    user: Identity,
+    State(db): State<SqlitePool>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode> {
+    rules::require_admin(user.clone())?;
+    delete_rebate(&mut *db.acquire().await?, id, &user.username).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn remove_gift(
+    user: Identity,
+    State(db): State<SqlitePool>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode> {
+    rules::require_admin(user.clone())?;
+    delete_gift(&mut *db.acquire().await?, id, &user.username).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+pub(super) async fn customer_product_rates(
+    conn: &mut SqliteConnection,
+    customer_id: i64,
+) -> Result<Vec<rebate_types::Policy>> {
+    let rows: Vec<(i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT customer_id,product_id,type_id,rate_bps,per_unit_cents FROM rebate_rules
+         WHERE scope='customer_product' AND customer_id=? ORDER BY product_id,type_id",
+    )
+    .bind(customer_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(customer_id, product_id, type_id, rate_bps, per_unit_cents)| rebate_types::Policy {
+                customer_id,
+                product_id,
+                rate: rebate_types::Rate {
+                    type_id,
+                    rate_bps,
+                    per_unit_cents,
+                },
+            },
+        )
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn save_customer_rule(
+    conn: &mut SqliteConnection,
+    customer_id: i64,
+    product_id: i64,
+    rebate_bps: i64,
+    rebate_per_unit_cents: Option<i64>,
+    gift: Option<Tier>,
+    enabled: bool,
+    starts_on: Option<NaiveDate>,
+    ends_on: Option<NaiveDate>,
+    actor: &str,
+) -> Result<()> {
+    upsert_rebate(
+        conn,
+        RebateSave {
+            scope: "customer_product".into(),
+            category: None,
+            customer_id: Some(customer_id),
+            product_id: Some(product_id),
+            type_id: rebate_types::NORMAL,
+            rate_bps: rebate_bps,
+            per_unit_cents: rebate_per_unit_cents,
+            enabled,
+            starts_on,
+            ends_on,
+        },
+        actor,
+        "legacy",
+    )
+    .await?;
+    upsert_gift(
+        conn,
+        GiftSave {
+            scope: "customer".into(),
+            customer_id: Some(customer_id),
+            product_id,
+            no_auto_gift: gift.is_none(),
+            enabled,
+            starts_on,
+            ends_on,
+            tiers: gift.into_iter().collect(),
+        },
+        actor,
+        "legacy",
+    )
+    .await?;
+    Ok(())
+}

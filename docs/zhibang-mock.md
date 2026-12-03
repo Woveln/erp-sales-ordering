@@ -48,7 +48,8 @@ $env:ZHIBANG_CATALOG_SYNC_PASSWORD = 'mock-password'
 $env:ZHIBANG_CONTRACT_LIST_FIELDS = '{"number":"htbh","customer":"CompanyName","id":"ord"}'
 $env:ZHIBANG_CONTRACT_POLICY_FIELDS = '{"rebate_amount":"!B__SysCusmf_0_11001_9001_0","gift_summary":"!B__SysCusmf_0_11001_9002_0"}'
 $env:ZHIBANG_CONTRACT_WRITE = '{"sort_name":"产品销售","status_name":"生效执行中","currency":"人民币","payment_status":0,"payback_mode":1,"invoice_status":3,"invoice_mode":0,"deferred_invoice_mode":1,"detail_total":"Money1","detail_price":"priceAfterTax","detail_unit":"Unit","detail_discount":"Concessions","header_fields":{"department":"DepartmentName","business_type":"!B__SysCusmf_0_11001_506_0","salesperson":"SalesPersonName","recipient":"DeliveryRecipient","recipient_phone":"DeliveryPhone"},"detail_fields":{"auxiliary_unit":"AssistUnitName","auxiliary_quantity":"AssistNum","warehouse":"WarehouseName","storage_location":"LocationName","outbound_method":"DeliveryMethod","points":"Points"},"contract_list_json_text":true}'
-$env:SALES_POLICY_OPERATORS = 'mock'
+# 需要维护规则时，启动管理员登录后在「系统设置 → 人员管理」把 mock 账号设为管理员，
+# 不再通过 SALES_POLICY_OPERATORS 或 SALES_ACCOUNT_ACCESS 环境变量授权。
 cargo run
 ```
 

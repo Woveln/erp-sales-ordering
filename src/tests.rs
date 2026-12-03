@@ -1,4 +1,5 @@
 use super::*;
+use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
     body::Body,
     http::{Request, header},
@@ -19,7 +20,7 @@ async fn typed_rebates_are_calculated_and_reported_independently() {
             username: "tester".into(),
             token: None,
             admin: true,
-            policy_operator: false,
+            review_finance: false,
             access: Default::default(),
         })
         .await;
@@ -166,7 +167,7 @@ async fn document_invoice_type_is_chosen_per_order_and_ignores_product_tax_field
         username: "fixture".into(),
         token: Some("fixture".into()),
         admin: false,
-        policy_operator: false,
+        review_finance: false,
         access: Default::default(),
     };
     let input = |invoice_type: Option<&str>| OrderInput {
@@ -294,7 +295,7 @@ async fn default_rules_apply_category_and_highest_gift_tier() {
             username: "admin".into(),
             token: None,
             admin: true,
-            policy_operator: false,
+            review_finance: false,
             access: Default::default(),
         })
         .await;
@@ -303,7 +304,7 @@ async fn default_rules_apply_category_and_highest_gift_tier() {
             username: "salesperson".into(),
             token: None,
             admin: false,
-            policy_operator: false,
+            review_finance: false,
             access: Default::default(),
         })
         .await;
@@ -417,7 +418,7 @@ async fn order_actions_follow_current_state_transitions() {
             username: "admin".into(),
             token: None,
             admin: true,
-            policy_operator: false,
+            review_finance: false,
             access: Default::default(),
         })
         .await;
@@ -516,7 +517,7 @@ async fn directory_search_includes_later_pages_and_isolates_sessions() {
                 username: username.into(),
                 token: Some(username.into()),
                 admin: false,
-                policy_operator: false,
+                review_finance: false,
                 access: Default::default(),
             })
             .await;
@@ -714,7 +715,7 @@ async fn contract_lookup_checks_order_access_and_exact_match() {
                 username: username.into(),
                 token: token.map(str::to_owned),
                 admin,
-                policy_operator: false,
+                review_finance: false,
                 access: Default::default(),
             })
             .await;
@@ -854,11 +855,21 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
         "SELECT count(*) FROM sqlite_master WHERE name IN ('customers','products','customer_prices')"
     ).fetch_one(&db).await.unwrap();
     assert_eq!(masters, 0);
+    for (username, role) in [("worker-a", "review_finance"), ("policy-worker", "admin")] {
+        sqlx::query(
+            "INSERT INTO accounts(username,role,created_at,created_by) VALUES(?,?,'2026-12-01T00:00:00.000Z','test')",
+        )
+        .bind(username)
+        .bind(role)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
     let auth = Auth::new(auth::hash_password("test-local-admin").unwrap(), true);
     let router = app(
         AppState {
             order_number_prefix: "SO-".into(),
-            db,
+            db: db.clone(),
             catalog: Catalog::Demo,
             auth: auth.clone(),
         },
@@ -898,12 +909,8 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
             username: "worker-a".into(),
             token: Some("test-token-a".into()),
             admin: false,
-            policy_operator: false,
-            access: auth::AccountAccess {
-                review_customers: vec![1],
-                finance: true,
-                ..Default::default()
-            },
+            review_finance: false,
+            access: Default::default(),
         })
         .await;
     let owner_cookie = format!("sales_session={owner_id}");
@@ -912,7 +919,7 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
             username: "worker-b".into(),
             token: Some("test-token-b".into()),
             admin: false,
-            policy_operator: false,
+            review_finance: false,
             access: Default::default(),
         })
         .await;
@@ -969,7 +976,7 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
             username: "policy-worker".into(),
             token: Some("policy-token".into()),
             admin: false,
-            policy_operator: true,
+            review_finance: false,
             access: Default::default(),
         })
         .await;
@@ -1147,13 +1154,20 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
     assert!(xml(&mut empty_file, "xl/worksheets/sheet1.xml").contains("A3:L3"));
     let month_end = "/api/month-end/export";
     assert_eq!(
-        respond_with_cookie(&router, month_end, None, Some(&operator_cookie))
+        respond_with_cookie(&router, month_end, None, Some(&other_cookie))
             .await
             .status(),
         StatusCode::FORBIDDEN
     );
-    let finance = respond_with_cookie(&router, month_end, None, Some(&admin_cookie)).await;
+    // 审核/财务与管理员都可以导出月末汇总。
+    let finance = respond_with_cookie(&router, month_end, None, Some(&owner_cookie)).await;
     assert_eq!(finance.status(), StatusCode::OK);
+    assert_eq!(
+        respond_with_cookie(&router, month_end, None, Some(&admin_cookie))
+            .await
+            .status(),
+        StatusCode::OK
+    );
     let bytes = finance
         .into_body()
         .collect()
@@ -1182,4 +1196,1657 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
+}
+
+async fn listed_order_numbers(app: &Router, uri: &str) -> Vec<String> {
+    let (status, rows) = request(app, uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{uri}");
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["order"]["number"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn order_and_gift_filters_use_closed_date_ranges() {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let snapshot = json!({
+        "customer_name":"日期客户","zhibang_name":"日期客户","address":"",
+        "rebate_bps":0,"rebate_cents":0,"total_cents":10000,
+        "lines":[
+            {"product_id":1,"code":"DEMO-001","name":"正品","unit":"箱",
+             "quantity":10,"price_cents":1000,"gift":false,
+             "policy":null,"source_product_id":null},
+            {"product_id":2,"code":"DEMO-002","name":"赠品","unit":"箱",
+             "quantity":2,"price_cents":0,"gift":true,
+             "policy":"买十赠二","source_product_id":1}
+        ]
+    })
+    .to_string();
+    for (id, number, created_at, state) in [
+        (
+            "dated-0315",
+            "SO-20260315",
+            "2026-03-15T00:00:00+08:00",
+            "pending",
+        ),
+        (
+            "dated-0331",
+            "SO-20260331",
+            "2026-03-31T23:59:59+08:00",
+            "approved",
+        ),
+        (
+            "dated-0401",
+            "SO-20260401",
+            "2026-04-01T00:00:00+08:00",
+            "pending",
+        ),
+        ("dated-0430", "SO-20260430", "2026-04-30", "approved"),
+        (
+            "dated-0501",
+            "SO-20260501",
+            "2026-05-01T12:30:00+08:00",
+            "pending",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body,created_by)
+             VALUES(?,?,1,?,?,?,10000,'{}','admin')",
+        )
+        .bind(id)
+        .bind(number)
+        .bind(state)
+        .bind(created_at)
+        .bind(&snapshot)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "admin".into(),
+            token: None,
+            admin: true,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let cookie = format!("sales_session={token}");
+    let router = app(
+        AppState {
+            db,
+            catalog: Catalog::Demo,
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let app = router.clone().layer(axum::middleware::from_fn({
+        let cookie = cookie.clone();
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            let cookie = cookie.clone();
+            async move {
+                request
+                    .headers_mut()
+                    .insert(header::COOKIE, cookie.parse().unwrap());
+                next.run(request).await
+            }
+        }
+    }));
+
+    // 只有开始日期：包含开始当天，截止日期不限。
+    assert_eq!(
+        listed_order_numbers(&app, "/api/orders?date_from=2026-04-01").await,
+        ["SO-20260501", "SO-20260430", "SO-20260401"]
+    );
+    // 只有截止日期：包含截止当天。
+    assert_eq!(
+        listed_order_numbers(&app, "/api/orders?date_to=2026-03-31").await,
+        ["SO-20260331", "SO-20260315"]
+    );
+    // 闭区间：开始和截止当天都包含。
+    assert_eq!(
+        listed_order_numbers(&app, "/api/orders?date_from=2026-03-15&date_to=2026-03-31").await,
+        ["SO-20260331", "SO-20260315"]
+    );
+    assert!(
+        listed_order_numbers(&app, "/api/orders?date_from=2026-03-16&date_to=2026-03-30")
+            .await
+            .is_empty()
+    );
+    // 单日区间。
+    assert_eq!(
+        listed_order_numbers(&app, "/api/orders?date_from=2026-04-30&date_to=2026-04-30").await,
+        ["SO-20260430"]
+    );
+    // 与月份、状态按 AND 组合。
+    assert_eq!(
+        listed_order_numbers(&app, "/api/orders?month=2026-04&state=approved").await,
+        ["SO-20260430"]
+    );
+    assert!(
+        listed_order_numbers(
+            &app,
+            "/api/orders?month=2026-04&state=approved&date_from=2026-04-01&date_to=2026-04-29"
+        )
+        .await
+        .is_empty()
+    );
+    assert!(
+        listed_order_numbers(&app, "/api/orders?month=2026-04&date_from=2026-05-01")
+            .await
+            .is_empty()
+    );
+    // 空串视为未设置，前端清空日期时不会报错。
+    assert_eq!(
+        listed_order_numbers(&app, "/api/orders?date_from=&date_to=")
+            .await
+            .len(),
+        5
+    );
+
+    // 非法日期与倒置区间返回 400，错误信息为中文。
+    for (uri, message) in [
+        (
+            "/api/orders?date_from=2026-02-30",
+            "开始日期格式为 YYYY-MM-DD",
+        ),
+        (
+            "/api/orders?date_to=2026/04/01",
+            "截止日期格式为 YYYY-MM-DD",
+        ),
+        (
+            "/api/orders?date_from=2026-04-10&date_to=2026-04-01",
+            "开始日期不能晚于截止日期",
+        ),
+    ] {
+        let (status, body) = request(&app, uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(body["error"], json!(message), "{uri}");
+    }
+    for uri in [
+        "/api/orders/export?date_from=2026-02-30",
+        "/api/gifts?date_to=2026-13-01",
+        "/api/gifts/export?date_from=2026-04-10&date_to=2026-04-01",
+        "/api/reports/gifts?date_from=2026-04-31",
+    ] {
+        assert_eq!(
+            respond(&app, uri, None).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{uri}"
+        );
+    }
+
+    // 订单导出与列表使用同一套过滤条件。
+    let mut ranged = workbook(
+        &app,
+        "/api/orders/export?date_from=2026-03-15&date_to=2026-03-31",
+    )
+    .await;
+    let sheet = xml(&mut ranged, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("<autoFilter ref=\"A3:J5\""), "{sheet}");
+    let mut all = workbook(&app, "/api/orders/export").await;
+    assert!(xml(&mut all, "xl/worksheets/sheet1.xml").contains("<autoFilter ref=\"A3:J8\""));
+
+    // 搭赠查询、报表别名与导出使用同一套日期过滤。
+    let (_, gifts) = request(
+        &app,
+        "/api/gifts?date_from=2026-03-15&date_to=2026-03-31",
+        None,
+    )
+    .await;
+    assert_eq!(gifts.as_array().unwrap().len(), 2);
+    let (_, aliased) = request(
+        &app,
+        "/api/reports/gifts?date_from=2026-03-15&date_to=2026-03-31",
+        None,
+    )
+    .await;
+    assert_eq!(aliased, gifts);
+    let (_, april_gifts) =
+        request(&app, "/api/gifts?month=2026-04&date_from=2026-04-02", None).await;
+    assert_eq!(april_gifts.as_array().unwrap().len(), 1);
+    assert_eq!(april_gifts[0]["number"], "SO-20260430");
+    let mut gift_file = workbook(
+        &app,
+        "/api/reports/gifts/export?date_from=2026-03-15&date_to=2026-03-31",
+    )
+    .await;
+    assert!(xml(&mut gift_file, "xl/worksheets/sheet1.xml").contains("<autoFilter ref=\"A3:L5\""));
+    let mut all_gifts = workbook(&app, "/api/gifts/export").await;
+    assert!(xml(&mut all_gifts, "xl/worksheets/sheet1.xml").contains("<autoFilter ref=\"A3:L8\""));
+}
+
+async fn insert_existing_order(
+    conn: &mut SqliteConnection,
+    id: &str,
+    number: &str,
+    created_at: &str,
+) {
+    sqlx::query(
+        "INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body)
+         VALUES(?,?,1,'pending',?,'{}',0,'{}')",
+    )
+    .bind(id)
+    .bind(number)
+    .bind(created_at)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn order_number_counter_is_daily_atomic_and_rolls_back() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut conn = db.acquire().await.unwrap();
+    let day_one_morning =
+        chrono::DateTime::parse_from_rfc3339("2026-12-03T09:30:00+08:00").unwrap();
+    let day_one_night = chrono::DateTime::parse_from_rfc3339("2026-12-03T23:59:59+08:00").unwrap();
+    let day_two = chrono::DateTime::parse_from_rfc3339("2026-12-04T00:00:00+08:00").unwrap();
+    let day_three = chrono::DateTime::parse_from_rfc3339("2026-12-05T10:00:00+08:00").unwrap();
+
+    // 同一自然日连续取号，跨日重新从 0001 开始。
+    assert_eq!(
+        next_order_number(&mut conn, "SO-", &day_one_morning)
+            .await
+            .unwrap(),
+        "SO-20261203-0001"
+    );
+    assert_eq!(
+        next_order_number(&mut conn, "SO-", &day_one_night)
+            .await
+            .unwrap(),
+        "SO-20261203-0002"
+    );
+    assert_eq!(
+        next_order_number(&mut conn, "SO-", &day_two).await.unwrap(),
+        "SO-20261204-0001"
+    );
+    // 前缀来自配置，日计数只按日期继承。
+    assert_eq!(
+        next_order_number(&mut conn, "BD-", &day_two).await.unwrap(),
+        "BD-20261204-0002"
+    );
+
+    // 事务回滚不消耗序号：回滚前的取号（0003）作废，回滚后仍从 0003 继续。
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    assert_eq!(
+        next_order_number(&mut tx, "SO-", &day_two).await.unwrap(),
+        "SO-20261204-0003"
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        next_order_number(&mut conn, "SO-", &day_two).await.unwrap(),
+        "SO-20261204-0003"
+    );
+
+    // 历史手工编号已占用时继续向后跳过。
+    insert_existing_order(
+        &mut conn,
+        "legacy-1",
+        "SO-20261204-0004",
+        "2026-12-04T08:00:00+08:00",
+    )
+    .await;
+    assert_eq!(
+        next_order_number(&mut conn, "SO-", &day_two).await.unwrap(),
+        "SO-20261204-0005"
+    );
+
+    // 超过 9999 自然扩展为 5 位。
+    sqlx::query("INSERT INTO order_number_counters(day,last_seq) VALUES('20261205',9999)")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_order_number(&mut conn, "SO-", &day_three)
+            .await
+            .unwrap(),
+        "SO-20261205-10000"
+    );
+}
+
+#[tokio::test]
+async fn created_orders_use_daily_system_numbers_and_ignore_client_value() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db,
+        catalog: Catalog::Demo,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let identity = Identity {
+        username: "tester".into(),
+        token: None,
+        admin: true,
+        review_finance: false,
+        access: Default::default(),
+    };
+    let input = |client_number: &str| OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: 1,
+        order_number: Some(client_number.to_owned()),
+        header: ContractHeader {
+            invoice_type: Some("模拟票据".into()),
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        },
+        items: vec![Item {
+            product_id: 1,
+            quantity: 1,
+            ..Default::default()
+        }],
+        remark: String::new(),
+        address: String::new(),
+        delivery_method: Some(DeliveryMethod::Pickup),
+        draft: None,
+        manual_terms: None,
+        expected: None,
+    };
+    let day = local_time().format("%Y%m%d").to_string();
+
+    let mut first = input("SO-CLIENT-0001");
+    let expected = calculate(&state, &identity, &first, catalog::CatalogRead::Fresh)
+        .await
+        .unwrap()
+        .for_viewer(&identity);
+    first.expected = Some(expected);
+    let first_body = serde_json::to_value(&first).unwrap();
+    let Json(first_order) = create_order(
+        identity.clone(),
+        state.clone(),
+        serde_json::from_value(first_body.clone()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_order["order"]["number"], format!("SO-{day}-0001"));
+
+    // 同一请求重试命中幂等结果，不消耗序号。
+    let Json(replayed) = create_order(
+        identity.clone(),
+        state.clone(),
+        serde_json::from_value(first_body).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replayed["order"]["number"], format!("SO-{day}-0001"));
+
+    // 第二个订单取 0002，客户端传入的编号被忽略。
+    let mut second = input("SO-CLIENT-0002");
+    let expected = calculate(&state, &identity, &second, catalog::CatalogRead::Fresh)
+        .await
+        .unwrap()
+        .for_viewer(&identity);
+    second.expected = Some(expected);
+    let Json(second_order) = create_order(identity.clone(), state.clone(), second)
+        .await
+        .unwrap();
+    assert_eq!(second_order["order"]["number"], format!("SO-{day}-0002"));
+
+    let counters: Vec<(String, i64)> =
+        sqlx::query_as("SELECT day,last_seq FROM order_number_counters")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(counters, [(day, 2)]);
+}
+
+fn password_matches(hash: &str, password: &str) -> bool {
+    PasswordHash::new(hash).ok().is_some_and(|hash| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &hash)
+            .is_ok()
+    })
+}
+
+async fn delete_with_cookie(app: &Router, uri: &str, cookie: &str) -> Response {
+    let request = Request::delete(uri)
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap()
+}
+
+fn cookie(response: &Response) -> String {
+    response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn personnel_accounts_require_admin_and_manage_roles() {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(auth::hash_password("admin-password").unwrap(), false);
+    let router = app(
+        AppState {
+            db: db.clone(),
+            catalog: Catalog::Demo,
+            auth: auth.clone(),
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let login = respond(
+        &router,
+        "/api/auth/login",
+        Some(json!({"username":"admin","password":"admin-password"})),
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let admin_cookie = cookie(&login);
+    let staff_token = auth
+        .issue(Identity {
+            username: "sales-1".into(),
+            token: Some("zhibang-sales-1".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let staff_cookie = format!("sales_session={staff_token}");
+    let finance_token = auth
+        .issue(Identity {
+            username: "finance-1".into(),
+            token: Some("zhibang-finance-1".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let finance_cookie = format!("sales_session={finance_token}");
+
+    // 只有管理员可以进入人员管理。
+    for (uri, payload) in [
+        ("/api/personnel/accounts", None),
+        (
+            "/api/personnel/accounts",
+            Some(json!({"role":"admin","username":"intruder"})),
+        ),
+    ] {
+        let response = respond_with_cookie(&router, uri, payload, Some(&staff_cookie)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+    }
+    let denied_delete = Request::delete("/api/personnel/accounts/finance-1")
+        .header(header::COOKIE, staff_cookie.as_str())
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(denied_delete)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let list = respond_with_cookie(
+        &router,
+        "/api/personnel/accounts",
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list: Value =
+        serde_json::from_slice(&list.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(list["accounts"][0]["username"], "admin");
+    assert_eq!(list["accounts"][0]["role"], "admin");
+    assert_eq!(list["accounts"][0]["builtin"], true);
+    assert_eq!(list["accounts"][0]["created_by"], Value::Null);
+
+    // 新增审核/财务与管理员账号，重复登录名返回 409。
+    for (username, role) in [("finance-1", "review_finance"), ("boss", "admin")] {
+        let created = respond_with_cookie(
+            &router,
+            "/api/personnel/accounts",
+            Some(json!({"role":role,"username":username})),
+            Some(&admin_cookie),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED, "{username}");
+        let created: Value =
+            serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(created["account"]["role"], role);
+        assert_eq!(created["account"]["created_by"], "admin");
+        assert_eq!(created["account"]["customer_id"], Value::Null);
+        assert!(
+            created["account"]["created_at"]
+                .as_str()
+                .unwrap()
+                .ends_with('Z')
+        );
+    }
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/personnel/accounts",
+            Some(json!({"role":"review_finance","username":"finance-1"})),
+            Some(&admin_cookie)
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let duplicate = respond_with_cookie(
+        &router,
+        "/api/personnel/accounts",
+        Some(json!({"role":"admin","username":"ADMIN"})),
+        Some(&admin_cookie),
+    )
+    .await;
+    assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+
+    // 客户账号绑定 customer_id，密码本地保存。
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/personnel/accounts",
+            Some(
+                json!({"role":"customer","username":"shop-1","customer_id":101,
+                "customer_name":"测试客户","password":"short"})
+            ),
+            Some(&admin_cookie)
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let customer = respond_with_cookie(
+        &router,
+        "/api/personnel/accounts",
+        Some(
+            json!({"role":"customer","username":"shop-1","customer_id":101,
+            "customer_name":"测试客户","password":"customer-pass"}),
+        ),
+        Some(&admin_cookie),
+    )
+    .await;
+    assert_eq!(customer.status(), StatusCode::CREATED);
+    let customer: Value =
+        serde_json::from_slice(&customer.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(customer["account"]["customer_id"], 101);
+    assert_eq!(customer["account"]["customer_name"], "测试客户");
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/personnel/accounts",
+            Some(
+                json!({"role":"customer","username":"shop-2","customer_id":101,
+                "customer_name":"重复客户","password":"customer-pass"})
+            ),
+            Some(&admin_cookie)
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+
+    // 列表按 管理员 → 审核/财务 → 客户 排序。
+    let list = respond_with_cookie(
+        &router,
+        "/api/personnel/accounts",
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+    let list: Value =
+        serde_json::from_slice(&list.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let names = list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|account| {
+            (
+                account["username"].as_str().unwrap().to_owned(),
+                account["role"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            ("admin".to_owned(), "admin".to_owned()),
+            ("boss".to_owned(), "admin".to_owned()),
+            ("finance-1".to_owned(), "review_finance".to_owned()),
+            ("shop-1".to_owned(), "customer".to_owned()),
+        ]
+    );
+
+    // 账号角色按请求实时生效：同一会话在账号建立后获得审核/财务权限。
+    let session =
+        respond_with_cookie(&router, "/api/auth/session", None, Some(&finance_cookie)).await;
+    let session: Value =
+        serde_json::from_slice(&session.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(session["role"], "review_finance");
+    assert_eq!(session["can_view_rebates"], true);
+    assert_eq!(session["can_manage_rules"], false);
+    assert_eq!(session["can_manage_personnel"], false);
+    let session =
+        respond_with_cookie(&router, "/api/auth/session", None, Some(&staff_cookie)).await;
+    let session: Value =
+        serde_json::from_slice(&session.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(session["role"], "staff");
+    assert_eq!(session["can_use_manual_terms"], true);
+
+    // 重置客户密码：旧密码失效，新密码可用；非客户账号不能重置。
+    let before = accounts::find(&db, "shop-1").await.unwrap().unwrap();
+    let before_hash = before.password_hash.unwrap();
+    assert!(password_matches(&before_hash, "customer-pass"));
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/personnel/accounts/shop-1/password",
+            Some(json!({"password":"customer-pass-2"})),
+            Some(&admin_cookie)
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    let after = accounts::find(&db, "shop-1").await.unwrap().unwrap();
+    let after_hash = after.password_hash.unwrap();
+    assert_ne!(after_hash, before_hash);
+    assert!(!password_matches(&after_hash, "customer-pass"));
+    assert!(password_matches(&after_hash, "customer-pass-2"));
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/personnel/accounts/finance-1/password",
+            Some(json!({"password":"customer-pass-2"})),
+            Some(&admin_cookie)
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/personnel/accounts/missing/password",
+            Some(json!({"password":"customer-pass-2"})),
+            Some(&admin_cookie)
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 不能删除内置管理员与自己。
+    assert_eq!(
+        delete_with_cookie(&router, "/api/personnel/accounts/admin", &admin_cookie)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let boss_token = auth
+        .issue(Identity {
+            username: "boss".into(),
+            token: None,
+            admin: true,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let boss_cookie = format!("sales_session={boss_token}");
+    let self_delete =
+        delete_with_cookie(&router, "/api/personnel/accounts/boss", &boss_cookie).await;
+    assert_eq!(self_delete.status(), StatusCode::BAD_REQUEST);
+    let self_delete: Value =
+        serde_json::from_slice(&self_delete.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(self_delete["error"], "不能删除当前登录账号");
+    assert_eq!(
+        delete_with_cookie(&router, "/api/personnel/accounts/missing", &admin_cookie)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 删除账号后其会话立即失效。
+    let shop_token = auth
+        .issue(Identity {
+            username: "shop-1".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: auth::AccountAccess {
+                customer_id: Some(101),
+            },
+        })
+        .await;
+    let shop_cookie = format!("sales_session={shop_token}");
+    assert_eq!(
+        respond_with_cookie(&router, "/api/orders", None, Some(&shop_cookie))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        delete_with_cookie(&router, "/api/personnel/accounts/shop-1", &admin_cookie)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        respond_with_cookie(&router, "/api/orders", None, Some(&shop_cookie))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        delete_with_cookie(&router, "/api/personnel/accounts/finance-1", &admin_cookie)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let list = respond_with_cookie(
+        &router,
+        "/api/personnel/accounts",
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+    let list: Value =
+        serde_json::from_slice(&list.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        !list["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|account| account["username"] == "finance-1")
+    );
+}
+
+#[tokio::test]
+async fn review_finance_sees_all_orders_without_management_rights() {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    sqlx::query("INSERT INTO accounts(username,role,created_at,created_by) VALUES('reviewer','review_finance','2026-12-01T00:00:00.000Z','test')")
+        .execute(&db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO orders(id,number,customer_id,state,created_at,created_by,snapshot,total_cents,request_body)
+         VALUES('order-x','SO-20261201-0001',2,'pending','2026-12-01T00:00:00+08:00','sales-1',?,9200,'{}')",
+    )
+    .bind(json!({
+        "customer_name":"测试客户","zhibang_name":"测试客户","address":"","rebate_bps":200,
+        "total_cents":9200,"lines":[]
+    }).to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    let auth = Auth::new(String::new(), false);
+    let reviewer = auth
+        .issue(Identity {
+            username: "reviewer".into(),
+            token: Some("zhibang-reviewer".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let reviewer_cookie = format!("sales_session={reviewer}");
+    let staff = auth
+        .issue(Identity {
+            username: "sales-1".into(),
+            token: Some("zhibang-sales-1".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let staff_cookie = format!("sales_session={staff}");
+    let shop = auth
+        .issue(Identity {
+            username: "shop-1".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: auth::AccountAccess {
+                customer_id: Some(1),
+            },
+        })
+        .await;
+    let shop_cookie = format!("sales_session={shop}");
+    let router = app(
+        AppState {
+            db: db.clone(),
+            catalog: Catalog::Demo,
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+
+    // 审核/财务可以看到别人创建的订单。
+    let all = respond_with_cookie(&router, "/api/orders", None, Some(&reviewer_cookie)).await;
+    assert_eq!(all.status(), StatusCode::OK);
+    let all: Value =
+        serde_json::from_slice(&all.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    assert_eq!(all[0]["order"]["created_by"], "sales-1");
+    assert_eq!(all[0]["can_review"], true);
+    assert_eq!(all[0]["can_edit"], false);
+    assert_eq!(
+        respond_with_cookie(&router, "/api/orders/order-x", None, Some(&shop_cookie))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let seen =
+        respond_with_cookie(&router, "/api/orders/order-x", None, Some(&reviewer_cookie)).await;
+    assert_eq!(seen.status(), StatusCode::OK);
+    let seen: Value =
+        serde_json::from_slice(&seen.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(seen["order"]["number"], "SO-20261201-0001");
+
+    // 可以审核任意订单，但不能维护规则或人员。
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/orders/order-x/actions",
+            Some(json!("approve")),
+            Some(&reviewer_cookie)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let state: String = sqlx::query_scalar("SELECT state FROM orders WHERE id='order-x'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(state, "approved");
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/admin/rules/1/1",
+            Some(json!({"rebate_bps":500,"gift":null})),
+            Some(&reviewer_cookie)
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/personnel/accounts",
+            None,
+            Some(&reviewer_cookie)
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        respond_with_cookie(&router, "/api/rebates", None, Some(&reviewer_cookie))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        respond_with_cookie(&router, "/api/rebates", None, Some(&staff_cookie))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 角色与手工条款权限。
+    let session =
+        respond_with_cookie(&router, "/api/auth/session", None, Some(&reviewer_cookie)).await;
+    let session: Value =
+        serde_json::from_slice(&session.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(session["role"], "review_finance");
+    assert_eq!(session["can_view_rebates"], true);
+    assert_eq!(session["can_manage_rules"], false);
+    assert_eq!(session["can_manage_personnel"], false);
+    assert_eq!(session["can_use_manual_terms"], true);
+    let session = respond_with_cookie(&router, "/api/auth/session", None, Some(&shop_cookie)).await;
+    let session: Value =
+        serde_json::from_slice(&session.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(session["role"], "customer");
+    assert_eq!(session["can_use_manual_terms"], false);
+    assert_eq!(session["can_view_rebates"], false);
+}
+
+#[tokio::test]
+async fn admin_members_migrate_into_accounts() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let current = sqlx::migrate!();
+    let old = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            current
+                .iter()
+                .filter(|migration| migration.version <= 16)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(&db).await.unwrap();
+    sqlx::query("INSERT INTO admin_members(username) VALUES('legacy-admin')")
+        .execute(&db)
+        .await
+        .unwrap();
+    current.run(&db).await.unwrap();
+    let migrated: (String, String, String) = sqlx::query_as(
+        "SELECT username,role,created_by FROM accounts WHERE username='legacy-admin'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        migrated,
+        ("legacy-admin".into(), "admin".into(), "migration".into())
+    );
+    let created_at: String =
+        sqlx::query_scalar("SELECT created_at FROM accounts WHERE username='legacy-admin'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(created_at.ends_with('Z'), "{created_at}");
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name='admin_members'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+async fn admin_app() -> (Router, String, SqlitePool, Auth) {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "tester".into(),
+            token: None,
+            admin: true,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let router = app(
+        AppState {
+            db: db.clone(),
+            catalog: Catalog::Demo,
+            auth: auth.clone(),
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::from("web/dist"),
+    );
+    (router, format!("sales_session={token}"), db, auth)
+}
+
+async fn body_json(response: Response) -> Value {
+    assert_eq!(response.status(), StatusCode::OK);
+    serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+async fn quote_for(router: &Router, cookie: &str, quantity: i64) -> Value {
+    body_json(
+        respond_with_cookie(
+            router,
+            "/api/quote",
+            Some(json!({
+                "request_id": Uuid::new_v4().to_string(),
+                "customer_id": 1,
+                "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+                "items": [{"product_id": 1, "quantity": quantity}]
+            })),
+            Some(cookie),
+        )
+        .await,
+    )
+    .await
+}
+
+async fn save_rule(router: &Router, cookie: &str, uri: &str, payload: Value) -> Value {
+    body_json(respond_with_cookie(router, uri, Some(payload), Some(cookie)).await).await
+}
+
+async fn assert_bad(router: &Router, cookie: &str, uri: &str, payload: Value, message: &str) {
+    let response = respond_with_cookie(router, uri, Some(payload), Some(cookie)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains(message),
+        "{}",
+        body["error"]
+    );
+}
+
+#[tokio::test]
+async fn rebate_layers_follow_precedence_and_typed_amounts() {
+    let (router, cookie, db, _) = admin_app().await;
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"category","category":"经销商","type_id":1,"rate_bps":200,"enabled":true}),
+    )
+    .await;
+    assert_eq!(quote_for(&router, &cookie, 10).await["rebate_cents"], 1840);
+
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_all","customer_id":1,"type_id":1,"rate_bps":500,"enabled":true}),
+    )
+    .await;
+    assert_eq!(quote_for(&router, &cookie, 10).await["rebate_cents"], 4600);
+
+    let scoped = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_product","customer_id":1,"product_id":1,"type_id":1,"rate_bps":300,"enabled":true}),
+    )
+    .await;
+    assert_eq!(scoped["version"], 1);
+    assert_eq!(scoped["source"], "manual");
+    assert_eq!(scoped["updated_by"], "tester");
+    assert_eq!(scoped["type_name"], "正常返利");
+    assert_eq!(scoped["customer_name"], "禾川商贸（演示）");
+    assert_eq!(scoped["product_name"], "荞麦窝窝头");
+    let scoped_id = scoped["id"].as_i64().unwrap();
+    assert_eq!(quote_for(&router, &cookie, 10).await["rebate_cents"], 2760);
+
+    // 列表返回客户和商品名称，搜索可以按名称命中。
+    let listed = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/rebate-rules?search=禾川",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["customer_name"] == "禾川商贸（演示）")
+    );
+    let listed = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/rebate-rules?search=荞麦",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["product_id"], 1);
+
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_product","customer_id":1,"product_id":1,"type_id":1,"rate_bps":0,"enabled":true}),
+    )
+    .await;
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["rebate_cents"], 0);
+    assert_eq!(quote["rebate_by_type"], json!({"1":0}));
+
+    let kind = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-types",
+        json!({"name":"陈列费"}),
+    )
+    .await;
+    let kind_id = kind["id"].as_i64().unwrap();
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_product","customer_id":1,"product_id":1,"type_id":kind_id,"rate_bps":250,"enabled":true}),
+    )
+    .await;
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["rebate_by_type"], json!({"1":0,"2":2300}));
+    assert_eq!(quote["rebate_cents"], 2300);
+
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_product","customer_id":1,"product_id":1,"type_id":1,"rate_bps":0,"per_unit_cents":125,"enabled":true}),
+    )
+    .await;
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["rebate_by_type"], json!({"1":1250,"2":2300}));
+    assert_eq!(quote["product_rebate_per_unit_cents"]["1"], 125);
+
+    // 删除客户指定商品层后回落到客户全部商品层。
+    sqlx::query("DELETE FROM rebate_rules WHERE scope='customer_product'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["rebate_cents"], 4600);
+    assert_eq!(quote["lines"][0]["rule_source"], "customer_default");
+
+    // 未来生效的客户全部商品规则不参与计算，回落到客户类别层。
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_all","customer_id":1,"type_id":1,"rate_bps":500,"enabled":true,"starts_on":"2999-01-01"}),
+    )
+    .await;
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["rebate_cents"], 1840);
+    assert_eq!(quote["lines"][0]["rule_source"], "category_default");
+
+    // 类别规则截止日期早于今天后没有任何返利。
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"category","category":"经销商","type_id":1,"rate_bps":200,"enabled":true,"ends_on":"2000-01-01"}),
+    )
+    .await;
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["rebate_cents"], 0);
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 1);
+
+    // 删除不存在的规则返回 404。
+    assert_eq!(
+        delete_with_cookie(
+            &router,
+            &format!("/api/admin/rebate-rules/{scoped_id}"),
+            &cookie
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn gift_rules_respect_blocking_tiers_and_limits() {
+    let (router, cookie, _, auth) = admin_app().await;
+    let all = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"all","product_id":1,"enabled":true,"tiers":[
+            {"buy_quantity":5,"gift_product_id":1,"gift_quantity":1,"label":"同品一档"},
+            {"buy_quantity":10,"gift_product_id":2,"gift_quantity":3,"label":"异品二档","repeat":true,"max_uses":2}
+        ]}),
+    )
+    .await;
+    assert_eq!(all["tiers"].as_array().unwrap().len(), 2);
+    assert_eq!(all["version"], 1);
+    assert_eq!(all["product_name"], "荞麦窝窝头");
+    assert_eq!(all["tiers"][0]["gift_product_name"], "荞麦窝窝头");
+    assert_eq!(all["tiers"][1]["gift_product_name"], "红糖馒头");
+    let all_id = all["id"].as_i64().unwrap();
+    let listed = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/gift-rules?search=红糖",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], all_id);
+
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(quote["lines"][1]["product_id"], 2);
+    assert_eq!(quote["lines"][1]["quantity"], 3);
+    assert_eq!(quote["lines"][1]["rule_source"], "product_default");
+    let quote = quote_for(&router, &cookie, 5).await;
+    assert_eq!(quote["lines"][1]["product_id"], 1);
+    assert_eq!(quote["lines"][1]["quantity"], 1);
+
+    // 客户搭赠整组阻断通用档：既使不自动搭赠也不回落。
+    let blocked = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"customer","customer_id":1,"product_id":1,"no_auto_gift":true,"tiers":[]}),
+    )
+    .await;
+    assert_eq!(blocked["customer_name"], "禾川商贸（演示）");
+    assert_eq!(blocked["product_name"], "荞麦窝窝头");
+    let listed = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/gift-rules?search=禾川",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["customer_id"], 1);
+    assert_eq!(
+        quote_for(&router, &cookie, 10).await["lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 客户搭赠有效但未达门槛，同样不回落通用档。
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"customer","customer_id":1,"product_id":1,"tiers":[
+            {"buy_quantity":20,"gift_product_id":1,"gift_quantity":2,"label":"客户门槛"}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        quote_for(&router, &cookie, 10).await["lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let quote = quote_for(&router, &cookie, 20).await;
+    assert_eq!(quote["lines"][1]["quantity"], 2);
+    assert_eq!(quote["lines"][1]["policy"], "客户门槛");
+
+    // 每满门槛赠送加单订单次数上限。
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"customer","customer_id":1,"product_id":1,"tiers":[
+            {"buy_quantity":20,"gift_product_id":2,"gift_quantity":4,"label":"循环档","repeat":true,"max_uses":3}
+        ]}),
+    )
+    .await;
+    let quote = quote_for(&router, &cookie, 100).await;
+    assert_eq!(quote["lines"][1]["quantity"], 12);
+
+    // 停用客户规则后回落到通用档。
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"customer","customer_id":1,"product_id":1,"enabled":false,"no_auto_gift":true,"tiers":[]}),
+    )
+    .await;
+    assert_eq!(
+        quote_for(&router, &cookie, 10).await["lines"][1]["quantity"],
+        3
+    );
+
+    assert_eq!(
+        delete_with_cookie(&router, &format!("/api/admin/gift-rules/{all_id}"), &cookie)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        quote_for(&router, &cookie, 10).await["lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 非管理员不能访问新规则接口。
+    let staff = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let staff = format!("sales_session={staff}");
+    for uri in ["/api/admin/rebate-rules", "/api/admin/gift-rules"] {
+        let response = respond_with_cookie(&router, uri, None, Some(&staff)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn rule_api_validates_input_versions_and_audits() {
+    let (router, cookie, db, _) = admin_app().await;
+    let first = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_all","customer_id":1,"type_id":1,"rate_bps":100,"enabled":true}),
+    )
+    .await;
+    assert_eq!(first["version"], 1);
+    let id = first["id"].as_i64().unwrap();
+    let second = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_all","customer_id":1,"type_id":1,"rate_bps":150,"enabled":true}),
+    )
+    .await;
+    assert_eq!(second["id"], id);
+    assert_eq!(second["version"], 2);
+    assert_eq!(second["rate_bps"], 150);
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rebate_rules WHERE scope='customer_all'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1);
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM rule_audit WHERE kind='rebate'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(audits, 2);
+
+    for (payload, message) in [
+        (
+            json!({"scope":"category","category":"经销商","customer_id":1,"type_id":1,"rate_bps":100}),
+            "不匹配",
+        ),
+        (
+            json!({"scope":"customer_all","customer_id":1,"type_id":1,"rate_bps":10001}),
+            "0% 至 100%",
+        ),
+        (
+            json!({"scope":"customer_product","customer_id":1,"product_id":1,"type_id":99,"rate_bps":100}),
+            "种类不存在",
+        ),
+        (
+            json!({"scope":"customer_product","customer_id":1,"product_id":1,"type_id":1,"rate_bps":100,"starts_on":"2026-02-30"}),
+            "YYYY-MM-DD",
+        ),
+        (
+            json!({"scope":"customer_product","customer_id":1,"product_id":1,"type_id":1,"rate_bps":100,"starts_on":"2026-05-01","ends_on":"2026-01-01"}),
+            "不能晚于",
+        ),
+        (
+            json!({"scope":"customer_product","customer_id":1,"product_id":1,"type_id":1,"rate_bps":100,"per_unit_cents":50}),
+            "不能同时设置比例",
+        ),
+    ] {
+        assert_bad(
+            &router,
+            &cookie,
+            "/api/admin/rebate-rules",
+            payload,
+            message,
+        )
+        .await;
+    }
+    assert_bad(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"all","product_id":1,"no_auto_gift":true,"tiers":[
+            {"buy_quantity":5,"gift_product_id":1,"gift_quantity":1,"label":"档"}
+        ]}),
+        "不能设置档位",
+    )
+    .await;
+    assert_bad(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"all","product_id":1,"tiers":[
+            {"buy_quantity":5,"gift_product_id":1,"gift_quantity":1,"label":"档"},
+            {"buy_quantity":5,"gift_product_id":2,"gift_quantity":1,"label":"档"}
+        ]}),
+        "门槛不能重复",
+    )
+    .await;
+    assert_bad(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"customer","product_id":1,"tiers":[
+            {"buy_quantity":5,"gift_product_id":1,"gift_quantity":1,"label":"档"}
+        ]}),
+        "客户不匹配",
+    )
+    .await;
+
+    // 重名返利种类返回 400 并带出已有实体。
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-types",
+        json!({"name":"重复种类"}),
+    )
+    .await;
+    let response = respond_with_cookie(
+        &router,
+        "/api/admin/rebate-types",
+        Some(json!({"name":"重复种类"})),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["name"], "重复种类");
+}
+
+#[tokio::test]
+async fn migration_archives_legacy_rule_tables_without_loss_and_is_idempotent() {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    for name in [
+        "0001_initial.sql",
+        "0002_order_owner.sql",
+        "0003_customer_product_rules.sql",
+        "0004_default_rules.sql",
+        "0005_policy_terms.sql",
+        "0006_contract_submission.sql",
+        "0007_order_resubmission.sql",
+        "0008_order_access_and_events.sql",
+        "0009_fulfillment.sql",
+        "0010_order_drafts.sql",
+        "0011_system_settings.sql",
+        "0012_admin_members.sql",
+        "0013_deleted_orders.sql",
+        "0014_rebate_types.sql",
+        "0015_customer_product_freight.sql",
+        "0016_order_number_seq.sql",
+        "0017_accounts.sql",
+    ] {
+        let sql =
+            std::fs::read_to_string(format!("{}/migrations/{name}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap();
+        sqlx::raw_sql(&sql).execute(&db).await.unwrap();
+    }
+    sqlx::raw_sql(
+        "INSERT INTO customer_category_rebates(category,rate_bps,enabled,starts_on,ends_on,updated_at)
+           VALUES('经销商',250,1,NULL,NULL,'2026-01-01T00:00:00Z');
+         INSERT INTO rebate_rates(customer_id,rate_bps) VALUES(101,300);
+         INSERT INTO customer_product_rules(customer_id,product_id,rebate_bps,gift_product_id,buy_quantity,
+             gift_quantity,label,updated_at,rebate_per_unit_cents,enabled,starts_on,ends_on,repeat_gift,max_gift_uses)
+           VALUES(101,2528,400,NULL,NULL,NULL,NULL,'2026-01-01T00:00:00Z',NULL,1,NULL,NULL,1,NULL),
+                 (101,2529,450,2530,10,2,'组合赠品','2026-01-01T00:00:00Z',NULL,1,NULL,NULL,1,3);
+         INSERT INTO rebate_types(id,name) VALUES(2,'陈列费');
+         INSERT INTO customer_product_rebates(customer_id,product_id,type_id,rate_bps,per_unit_cents)
+           VALUES(101,2528,1,500,NULL),(101,2528,2,0,120);
+         INSERT INTO product_gift_defaults(product_id,enabled,starts_on,ends_on,tiers_json,updated_at)
+           VALUES(3000,1,NULL,NULL,'[{\"buy_quantity\":5,\"gift_product_id\":3001,\"gift_quantity\":1,\"label\":\"默认档\",\"repeat\":false,\"max_uses\":null}]','2026-01-01T00:00:00Z');
+         INSERT INTO gift_rules(label,buy_product_id,buy_quantity,gift_product_id,gift_quantity)
+           VALUES('阻断行',3000,5,3001,1),('并入一档',4000,5,4001,1),
+                 ('同门槛旧行',4000,5,4002,2),('并入二档',4000,10,4001,3);",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let migration = std::fs::read_to_string(format!(
+        "{}/migrations/0018_rebate_gift_ia.sql",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    sqlx::raw_sql(&migration).execute(&db).await.unwrap();
+    let archived: i64 = sqlx::query_scalar("SELECT count(*) FROM legacy_rule_records")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(archived, 13);
+
+    let category: i64 = sqlx::query_scalar(
+        "SELECT rate_bps FROM rebate_rules WHERE scope='category' AND category='经销商'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(category, 250);
+    let customer_all: i64 = sqlx::query_scalar(
+        "SELECT rate_bps FROM rebate_rules WHERE scope='customer_all' AND customer_id=101",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(customer_all, 300);
+    let covered: Option<i64> = sqlx::query_scalar(
+        "SELECT rate_bps FROM rebate_rules WHERE scope='customer_product' AND customer_id=101 AND product_id=2528 AND type_id=1",
+    )
+    .fetch_optional(&db)
+    .await
+    .unwrap();
+    assert_eq!(covered, Some(500));
+    let typed: Option<i64> = sqlx::query_scalar(
+        "SELECT per_unit_cents FROM rebate_rules WHERE scope='customer_product' AND customer_id=101 AND product_id=2528 AND type_id=2",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(typed, Some(120));
+    let combo: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rebate_rules WHERE scope='customer_product' AND customer_id=101 AND product_id=2529 AND type_id=1 AND rate_bps=450",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(combo, 1);
+
+    let blocked: i64 = sqlx::query_scalar(
+        "SELECT no_auto_gift FROM gift_rules_v2 WHERE scope='customer' AND customer_id=101 AND product_id=2528",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(blocked, 1);
+    let tiers: String = sqlx::query_scalar(
+        "SELECT tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=101 AND product_id=2529",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let tiers: Vec<crate::rebate_gift_rules::Tier> = serde_json::from_str(&tiers).unwrap();
+    assert_eq!(tiers.len(), 1);
+    assert_eq!(tiers[0].gift_product_id, 2530);
+    assert!(tiers[0].repeat);
+    assert_eq!(tiers[0].max_uses, Some(3));
+    let product_tiers: String = sqlx::query_scalar(
+        "SELECT tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=3000",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let product_tiers: Vec<crate::rebate_gift_rules::Tier> =
+        serde_json::from_str(&product_tiers).unwrap();
+    assert_eq!(product_tiers.len(), 1);
+    assert_eq!(product_tiers[0].label, "默认档");
+    let grouped: String = sqlx::query_scalar(
+        "SELECT tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=4000",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let grouped: Vec<crate::rebate_gift_rules::Tier> = serde_json::from_str(&grouped).unwrap();
+    assert_eq!(grouped.len(), 2);
+    let five = grouped.iter().find(|tier| tier.buy_quantity == 5).unwrap();
+    assert_eq!(five.gift_product_id, 4001);
+    assert_eq!(five.gift_quantity, 1);
+
+    let note: String = sqlx::query_scalar(
+        "SELECT note FROM legacy_rule_records WHERE source_table='gift_rules' AND source_key='1'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(note, "迁移前已被商品搭赠记录阻断");
+    let duplicate_note: String = sqlx::query_scalar(
+        "SELECT note FROM legacy_rule_records WHERE source_table='gift_rules' AND source_key='3'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(duplicate_note, "同门槛重复档位未采用");
+    let covered_note: String = sqlx::query_scalar(
+        "SELECT note FROM legacy_rule_records WHERE source_table='customer_product_rules' AND source_key='101-2528'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(covered_note.contains("覆盖"));
+
+    // 旧表数据保留，重复执行迁移不新增规则或留档。
+    sqlx::raw_sql(&migration).execute(&db).await.unwrap();
+    let archived_again: i64 = sqlx::query_scalar("SELECT count(*) FROM legacy_rule_records")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(archived_again, archived);
+    for table in ["rebate_rules", "gift_rules_v2"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(count > 0);
+    }
+    let legacy_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM gift_rules")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(legacy_rows, 4);
 }

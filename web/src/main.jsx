@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
+import './ui.css'
+import { Chip, DateRange, Field, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { ReportTable } from './report-table.jsx'
-import { RuleManagement } from './rule-management.jsx'
 import { FreightManagement } from './freight-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
 import { Fulfillment } from './fulfillment.jsx'
 import { ZhibangSettings } from './zhibang-settings.jsx'
+import { PersonnelPage } from './personnel.jsx'
+import { GiftRulesPage, RebateRulesPage } from './rebate-gift-rules.jsx'
 
 const navigation = [
   ['new', '开销售单', 'plus'],
@@ -14,11 +17,14 @@ const navigation = [
   ['orders', '订单管理', 'orders'],
   ['gifts', '搭赠查询', 'gift'],
   ['rebates', '月度返利', 'chart'],
-  ['rules', '返利与搭赠规则', 'rules'],
+  ['rebate-rules', '返利规则', 'rules'],
+  ['gift-rules', '搭赠规则', 'gift'],
   ['freight', '客户商品运费', 'rules'],
+  ['personnel', '人员管理', 'user'],
   ['settings', '系统设置', 'settings'],
 ]
 const status = { pending: '待审核', approved: '已审核', returned: '已退回', cancelled: '已取消' }
+const contractLabels = { pending: '待关联', uncertain: '写入结果待确认', linked: '已关联' }
 const deliveryMethods = { delivery: '送货', pickup: '自提' }
 const invoiceTypes = ['不开票', '增值税普通发票', '增值税专用发票']
 const invoiceTaxRates = [[13, '13%'], [9, '9%'], [6, '6%'], [3, '3%（简易计税）'],
@@ -115,6 +121,7 @@ function Icon({ name }) {
     close: 'm6 6 12 12M18 6 6 18',
     boxes: 'm12 3 8 4.5v9L12 21l-8-4.5v-9L12 3ZM4 7.5l8 4.5 8-4.5M12 12v9M8 5.2l8 4.6',
     settings: 'M12 8.2a3.8 3.8 0 1 0 0 7.6 3.8 3.8 0 0 0 0-7.6Zm0-5 1 .2.7 2.2 2 .8 2-1.1.8.7-.5 2.2 1.4 1.6-1.4 1.6.5 2.2-.8.7-2-1.1-2 .8-.7 2.2-1 .2-1-.2-.7-2.2-2-.8-2 1.1-.8-.7.5-2.2-1.4-1.6 1.4-1.6-.5-2.2.8-.7 2 1.1 2-.8.7-2.2Z',
+    refresh: 'M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4',
   }
   return <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.55"
     strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>
@@ -183,8 +190,9 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   }))
   const [customInvoiceType, setCustomInvoiceType] = useState(() =>
     !!priorHeader.invoice_type && !invoiceTypes.includes(priorHeader.invoice_type))
-  const [orderNumber, setOrderNumber] = useState(() => draft?.order_number ?? returned?.order.number ??
-    'SO-' + todayDate().replaceAll('-', '') + '-' + newId().replaceAll('-', '').slice(0, 8))
+  // 开单编号由后端按日生成（如 SO-20261203-0001），前端不再预生成或编辑；已有编号只读展示。
+  const carriedNumber = returned?.order.number ?? draft?.order_number ?? ''
+  const copiedNumber = repeated?.order.number ?? ''
   const previousTerms = draft?.manual_terms ?? returned?.snapshot.manual_terms
   const [manual, setManual] = useState(() => editTerms(previousTerms))
   const [quote, setQuote] = useState(null)
@@ -225,7 +233,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     invoice_type: header.invoice_type.trim() || null,
   })
   const input = () => ({
-    request_id: requestId, order_number: orderNumber.trim(), customer_id: Number(currentCustomer.id),
+    request_id: requestId, customer_id: Number(currentCustomer.id),
     header: headerInput(), address: delivery ? address : '',
     delivery_method: deliveryMethod || undefined,
     items: items.map(i => ({ product_id: i.product_id, quantity: Number(i.quantity),
@@ -338,7 +346,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     setDraftSaved('')
     try {
       const saved = await api('/order-drafts/' + draftRef.id, { revision: draftRef.revision, draft: {
-        order_number: orderNumber.trim(), header: headerInput(),
+        header: headerInput(),
         customer_id: customer ? Number(customer.id) : null, customer_name: customer?.label ?? '',
         address: delivery ? address : '', delivery_method: deliveryMethod || null, remark,
           items: items.map(item => ({ product_id: item.product_id, quantity: Number(item.quantity),
@@ -359,8 +367,16 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       <section className="card">
         <div className="card-title"><h2>开单信息</h2></div>
         <div className="form-grid">
-          <label>开单编号<input maxLength={50} required value={orderNumber} disabled={busy}
-            onChange={event => change(() => setOrderNumber(event.target.value))} /></label>
+          <div className="field order-number-field">
+            <span>开单编号</span>
+            <p className={'order-number-value' + (carriedNumber || copiedNumber ? '' : ' is-placeholder')}>
+              {carriedNumber || copiedNumber || '提交后由系统自动生成（如 SO-20261203-0001）'}
+            </p>
+            <span className="field-hint">{carriedNumber
+              ? (returned ? '原单编号，重新提交后保持不变' : '草稿中的历史编号，提交后由系统重新生成')
+              : copiedNumber ? '复制自该订单，提交后由系统生成新编号'
+                : '系统按提交日期与当日流水号生成，无需手工填写'}</span>
+          </div>
           <label><span>开单日期<span className="required-mark" aria-label="必填">*</span></span>
             <input type="date" required value={header.date} disabled={busy}
             onChange={event => change(() => setHeader({ ...header, date: event.target.value }))} /></label>
@@ -636,6 +652,7 @@ function approvalBlock(identity) {
 
 function OrderList({ onOpen, refreshKey, identity }) {
   const { staff } = identity
+  const [dateRange, setDateRange] = useState({ from: '', to: '' })
   const [month, setMonth] = useState('')
   const [state, setState] = useState('')
   const [search, setSearch] = useState('')
@@ -643,11 +660,18 @@ function OrderList({ onOpen, refreshKey, identity }) {
   const [hasGifts, setHasGifts] = useState('')
   const [operator, setOperator] = useState('')
   const [customer, setCustomer] = useState('')
+  const [customerName, setCustomerName] = useState('')
+  const [moreOpen, setMoreOpen] = useState(false)
   const [exportError, setExportError] = useState('')
   const [exporting, setExporting] = useState(false)
   const [reviewing, setReviewing] = useState({})
   const [reviewResult, setReviewResult] = useState(null)
+  const dateInvalid = Boolean(dateRange.from && dateRange.to && dateRange.from > dateRange.to)
   const q = new URLSearchParams()
+  if (!dateInvalid) {
+    if (dateRange.from) q.set('date_from', dateRange.from)
+    if (dateRange.to) q.set('date_to', dateRange.to)
+  }
   if (month) q.set('month', month)
   if (state) q.set('state', state)
   if (search.trim()) q.set('search', search.trim())
@@ -658,6 +682,47 @@ function OrderList({ onOpen, refreshKey, identity }) {
   const resource = useResource('/orders?' + q, refreshKey)
   const rows = resource.value
   const blocked = approvalBlock(identity)
+  const totalCents = (rows ?? []).reduce((sum, row) => sum + row.order.total_cents, 0)
+  const moreActive = [month, contractStatus, hasGifts, customer, operator].filter(Boolean).length
+  const hasFilters = Boolean(dateRange.from || dateRange.to || month || state || search.trim() ||
+    contractStatus || hasGifts || operator.trim() || customer)
+  const dateLabel = !dateRange.from || !dateRange.to
+    ? (dateRange.from ? dateRange.from + ' 起' : '截至 ' + dateRange.to)
+    : (dateRange.from === dateRange.to ? dateRange.from : dateRange.from + ' 至 ' + dateRange.to)
+  const chips = []
+  if (dateRange.from || dateRange.to) chips.push({ key: 'date', label: '日期 ' + dateLabel,
+    clear: () => setDateRange({ from: '', to: '' }) })
+  if (month) chips.push({ key: 'month', label: '月份 ' + month, clear: () => setMonth('') })
+  if (state) chips.push({ key: 'state', label: '状态 ' + status[state], clear: () => setState('') })
+  if (search.trim()) chips.push({ key: 'search', label: '搜索 ' + search.trim(), clear: () => setSearch('') })
+  if (contractStatus) chips.push({ key: 'contract', label: '智邦合同 ' + contractLabels[contractStatus],
+    clear: () => setContractStatus('') })
+  if (hasGifts) chips.push({ key: 'gift', label: hasGifts === 'true' ? '有搭赠' : '无搭赠',
+    clear: () => setHasGifts('') })
+  if (customer) chips.push({ key: 'customer', label: '客户 ' + (customerName || customer),
+    clear: () => { setCustomer(''); setCustomerName('') } })
+  if (operator.trim()) chips.push({ key: 'operator', label: '操作员 ' + operator.trim(),
+    clear: () => setOperator('') })
+  function resetAll() {
+    setDateRange({ from: '', to: '' })
+    setMonth('')
+    setState('')
+    setSearch('')
+    setContractStatus('')
+    setHasGifts('')
+    setOperator('')
+    setCustomer('')
+    setCustomerName('')
+    setExportError('')
+    setReviewResult(null)
+  }
+  async function exportOrders() {
+    setExportError('')
+    setExporting(true)
+    try { await downloadExcel('/orders/export?' + q, 'sales-orders.xlsx') }
+    catch (err) { setExportError(err.message) }
+    finally { setExporting(false) }
+  }
   async function act(order, deleting = false) {
     if (deleting && !window.confirm('删除这张待审核订单？')) return
     setReviewing(current => ({ ...current, [order.id]: true }))
@@ -678,30 +743,69 @@ function OrderList({ onOpen, refreshKey, identity }) {
       setReviewing(current => ({ ...current, [order.id]: false }))
     }
   }
-  return <section className="card">
-    <div className="filters order-filters">
-      <label>月份<input type="month" value={month} onChange={e => setMonth(e.target.value)} /></label>
-      <label>状态<select value={state} onChange={e => setState(e.target.value)}><option value="">全部</option>
-        {Object.entries(status).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select></label>
-      <label>搜索<input value={search} onChange={e => setSearch(e.target.value)} placeholder={staff ? '客户名称、订单号或合同号' : '订单号'} /></label>
-      {staff && <label>智邦合同<select value={contractStatus} onChange={e => setContractStatus(e.target.value)}>
-        <option value="">全部</option><option value="pending">待关联</option>
-        <option value="uncertain">写入结果待确认</option><option value="linked">已关联</option>
-      </select></label>}
-      <label>搭赠<select value={hasGifts} onChange={e => setHasGifts(e.target.value)}>
-        <option value="">全部</option><option value="true">有搭赠</option><option value="false">无搭赠</option>
-      </select></label>
-      {staff && <CatalogSelect useResource={useResource} kind="customers" label="客户" value={customer}
-        onChange={selected => setCustomer(selected?.id ?? '')} />}
-      {staff && <label>实际操作员<input value={operator} maxLength={200} onChange={e => setOperator(e.target.value)}
-        placeholder="输入完整登录名" /></label>}
-      {staff && <button className="button secondary" disabled={exporting} onClick={async () => {
-        setExportError(''); setExporting(true)
-        try { await downloadExcel('/orders/export?' + q, 'sales-orders.xlsx') }
-        catch (err) { setExportError(err.message) }
-        finally { setExporting(false) }
-      }}>导出 Excel</button>}
-    </div>
+  return <section className="card filter-card">
+    <search className="filter-panel" aria-label="订单筛选">
+      <div className="order-filter-grid">
+        <DateRange idPrefix="orders-date" className="filter-span-2" from={dateRange.from} to={dateRange.to}
+          onChange={setDateRange} />
+        <Field label="订单状态" htmlFor="orders-state">
+          <select id="orders-state" value={state} onChange={e => setState(e.target.value)}>
+            <option value="">全部状态</option>
+            {Object.entries(status).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+          </select>
+        </Field>
+        <SearchField id="orders-search" label="搜索" value={search} onChange={setSearch}
+          placeholder={staff ? '客户名称、订单号或合同号' : '订单号'}
+          tip={staff ? '支持按客户名称、订单号或智邦合同号模糊匹配。' : '支持按订单号模糊匹配。'} />
+      </div>
+      <div className="filter-toolbar">
+        <Tooltip content={moreOpen ? '收起低频筛选条件' : '展开合同状态、搭赠、客户、实际操作员与订单月份'} align="start">
+          <button type="button" className="button secondary more-toggle" aria-expanded={moreOpen}
+            aria-controls="orders-more-filters" onClick={() => setMoreOpen(open => !open)}>
+            <Icon name="menu" />更多筛选
+            {moreActive > 0 && <span className="count-pill" aria-label={moreActive + ' 个更多筛选已启用'}>{moreActive}</span>}
+          </button>
+        </Tooltip>
+        <div className="filter-actions">
+          <button type="button" className="button secondary" onClick={resetAll} disabled={!hasFilters}>重置全部</button>
+          {staff && <Tooltip content="按当前筛选条件导出 Excel；设置日期区间时包含起止当天" align="end">
+            <button type="button" className="button primary" disabled={exporting} onClick={exportOrders}>
+              {exporting ? '正在导出…' : '导出 Excel'}
+            </button>
+          </Tooltip>}
+        </div>
+      </div>
+      <div id="orders-more-filters" className="order-filter-grid filter-more-panel" hidden={!moreOpen}>
+        <Field label="订单月份" htmlFor="orders-month" tip="与日期区间同时设置时需同时满足，用于按月补查。">
+          <input id="orders-month" type="month" value={month} onChange={e => setMonth(e.target.value)} />
+        </Field>
+        {staff && <Field label="智邦合同" htmlFor="orders-contract"
+          tip="待关联：已审核但尚未取得智邦合同号；写入结果待确认：提交后回查暂未确认；已关联：合同号已回写。">
+          <select id="orders-contract" value={contractStatus} onChange={e => setContractStatus(e.target.value)}>
+            <option value="">全部</option>
+            <option value="pending">待关联</option>
+            <option value="uncertain">写入结果待确认</option>
+            <option value="linked">已关联</option>
+          </select>
+        </Field>}
+        <Field label="搭赠" htmlFor="orders-gift" tip="按订单中是否包含赠品行筛选。">
+          <select id="orders-gift" value={hasGifts} onChange={e => setHasGifts(e.target.value)}>
+            <option value="">全部</option><option value="true">有搭赠</option><option value="false">无搭赠</option>
+          </select>
+        </Field>
+        {staff && <CatalogSelect useResource={useResource} kind="customers" label="客户" value={customer}
+          onChange={selected => { setCustomer(selected?.id ?? ''); setCustomerName(selected?.label ?? '') }} />}
+        {staff && <Field label="实际操作员" htmlFor="orders-operator" tip="按完整登录名精确匹配，用于内部对账。">
+          <input id="orders-operator" value={operator} maxLength={200} onChange={e => setOperator(e.target.value)}
+            placeholder="输入完整登录名" />
+        </Field>}
+      </div>
+      {chips.length > 0 && <div className="chip-row" aria-label="已选筛选条件">
+        {chips.map(chip => <Chip key={chip.key} onRemove={chip.clear}
+          removeLabel={'移除筛选：' + chip.label}>{chip.label}</Chip>)}
+        <button type="button" className="text-button" onClick={resetAll}>重置全部</button>
+      </div>}
+    </search>
     {exportError && <p className="inline-alert error" role="alert">{exportError}</p>}
     {reviewResult && <p className={'inline-alert ' + (reviewResult.error ? 'error' : 'success')}
       role={reviewResult.error ? 'alert' : 'status'}>
@@ -709,18 +813,37 @@ function OrderList({ onOpen, refreshKey, identity }) {
     </p>}
     {blocked && rows?.some(row => row.can_review && row.order.state === 'pending') &&
       <p className="inline-alert">{blocked}</p>}
-    {resource.error ? <p className="inline-alert error" role="alert">{resource.error}</p> :
-      !rows?.length ? <Empty text={rows ? '暂无符合条件的记录' : '正在加载…'} /> :
-      <div className="table-scroll" role="region" aria-label="订单查询结果" tabIndex={0}>
-        <table><thead><tr><th scope="col">订单号</th><th scope="col">客户</th><th scope="col">日期</th>
+    {rows?.length > 0 && <div className="result-bar">
+      <span>共 <strong>{rows.length}</strong> 笔订单</span>
+      <span className="result-divider" aria-hidden="true">·</span>
+      <span className="result-amount">合计金额 <strong>{yuan(totalCents)}</strong>
+        <InfoTip label="合计金额口径">按当前筛选结果统计的订单金额合计，不受分页与显示条数影响。</InfoTip>
+      </span>
+    </div>}
+    {resource.error ? <div className="empty" role="alert">
+      <p>{resource.error}</p>
+      <Tooltip content="重新加载订单列表" align="center">
+        <button type="button" className="button secondary" aria-label="重新加载订单列表" onClick={resource.refresh}>
+          <Icon name="refresh" />重试
+        </button>
+      </Tooltip>
+    </div> :
+      !rows?.length ? <Empty text={rows ? '暂无符合条件的记录，可调整日期区间或清空筛选条件' : '正在加载…'} /> :
+      <div className="table-scroll orders-scroll" role="region" aria-label="订单查询结果" tabIndex={0}>
+        <table className="orders-table"><thead><tr><th scope="col">订单号</th><th scope="col">客户</th><th scope="col">日期</th>
           <th scope="col" className="numeric">金额</th><th scope="col">搭赠</th><th scope="col">状态</th>{staff && <th scope="col">智邦合同</th>}
           <th scope="col">操作</th></tr></thead>
           <tbody>{rows.map(({ order, snapshot, can_review, can_delete }) => <tr key={order.id}>
-            <td><button className="text-button" title={order.number} onClick={() => onOpen(order.id)}>{shortNumber(order.number)}</button></td>
+            <td><button className="text-button order-number-button" title={order.number}
+              aria-label={'查看订单 ' + order.number} onClick={() => onOpen(order.id)}>{shortNumber(order.number)}</button></td>
             <td>{snapshot.customer_name}</td><td>{date(order.created_at)}</td><td className="numeric">{yuan(order.total_cents)}</td>
             <td>{snapshot.lines.some(line => line.gift) ? '有' : '—'}</td>
             <td><Badge state={order.state} /></td>
-            {staff && <td>{order.zhibang_number ?? (order.contract_submitted ? '写入结果待确认' : (order.state === 'approved' ? '待关联' : '—'))}</td>}
+            {staff && <td>{order.zhibang_number ?? (order.contract_submitted
+              ? <Tooltip content="已提交智邦合同，回查结果暂未确认，可在订单详情中重新回查。" align="end">
+                <span className="contract-flag" tabIndex={0}>写入结果待确认</span>
+              </Tooltip>
+              : (order.state === 'approved' ? <span className="contract-flag muted-flag">待关联</span> : '—'))}</td>}
             <td><div className="order-row-actions">
               {staff && can_review && order.state === 'pending' &&
                 <button className="button primary" disabled={reviewing[order.id] || Boolean(blocked)}
@@ -742,8 +865,12 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
   const [sort, setSort] = useState(initialSort)
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState('')
+  const dateInvalid = Boolean(filters.date_from && filters.date_to && filters.date_from > filters.date_to)
   const query = new URLSearchParams()
-  for (const [key, value] of Object.entries(filters)) if (value.trim()) query.set(key, value.trim())
+  for (const [key, value] of Object.entries(filters)) {
+    if (dateInvalid && (key === 'date_from' || key === 'date_to')) continue
+    if (value.trim()) query.set(key, value.trim())
+  }
   query.set('sort', sort.key)
   query.set('direction', sort.direction)
   const queryString = query.toString()
@@ -751,8 +878,10 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
   const rows = (isRebate ? resource.value?.customers : resource.value) ?? []
   const rebateTypes = isRebate ? resource.value?.types ?? [] : []
   const change = (key, value) => { setFilters(f => ({ ...f, [key]: value })); setExportError('') }
-  const textFilter = (key, label, placeholder) => <label>{label}<input value={filters[key] ?? ''} maxLength={100}
-    placeholder={placeholder} onChange={e => change(key, e.target.value)} /></label>
+  const fieldId = key => page + '-' + key
+  const textFilter = (key, label, placeholder, tip) => <Field key={key} label={label} htmlFor={fieldId(key)} tip={tip}>
+    <input id={fieldId(key)} value={filters[key] ?? ''} maxLength={100} placeholder={placeholder}
+      onChange={e => change(key, e.target.value)} /></Field>
   function sortBy(key) {
     setSort(s => ({ key, direction: s.key === key && s.direction === 'asc' ? 'desc' : 'asc' }))
   }
@@ -786,32 +915,44 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
   const total = isRebate ? rows.reduce((sum, row) => sum + row.total_cents, 0) : 0
   return <section className="card report">
     <div className="report-toolbar">
-      <div className="report-fields">
-        <label>{isRebate ? '统计月份' : '下单月份'}<input type="month" value={filters.month ?? ''}
-          onChange={e => change('month', e.target.value || (isRebate ? todayMonth() : ''))} /></label>
+      <search className="report-fields" aria-label={isRebate ? '月度返利筛选' : '搭赠查询筛选'}>
+        {!isRebate && <DateRange idPrefix="gifts-date" from={filters.date_from ?? ''} to={filters.date_to ?? ''}
+          onChange={({ from, to }) => { setFilters(f => ({ ...f, date_from: from, date_to: to })); setExportError('') }} />}
+        <Field label={isRebate ? '统计月份' : '下单月份'} htmlFor={fieldId('month')}
+          tip={isRebate ? '按自然月汇总返利；切换月份后其他筛选条件仍同时生效。' : '与日期区间同时设置时需同时满足。'}>
+          <input id={fieldId('month')} type="month" value={filters.month ?? ''}
+            onChange={e => change('month', e.target.value || (isRebate ? todayMonth() : ''))} />
+        </Field>
         {textFilter('customer', '客户', '输入客户名称')}
         {textFilter('order', '订单／合同', '输入订单号或智邦合同号')}
         {!isRebate && <>
           {textFilter('product', '赠品', '输入名称或编码')}
           {textFilter('source', '关联正品', '输入名称或编码')}
           {textFilter('policy', '搭赠政策', '输入政策名称')}
-          <label>搭赠来源<select value={filters.gift_origin ?? ''} onChange={event => change('gift_origin', event.target.value)}>
-            <option value="">全部</option><option value="automatic">自动</option><option value="manual">手工</option>
-          </select></label>
-          <label>订单状态<select value={filters.state ?? ''} onChange={e => change('state', e.target.value)}>
-            <option value="">全部状态</option>{Object.entries(status).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-          </select></label>
+          <Field label="搭赠来源" htmlFor={fieldId('gift_origin')} tip="自动：按搭赠政策自动带出；手工：开单时人工添加。">
+            <select id={fieldId('gift_origin')} value={filters.gift_origin ?? ''}
+              onChange={event => change('gift_origin', event.target.value)}>
+              <option value="">全部</option><option value="automatic">自动</option><option value="manual">手工</option>
+            </select>
+          </Field>
+          <Field label="订单状态" htmlFor={fieldId('state')}>
+            <select id={fieldId('state')} value={filters.state ?? ''} onChange={e => change('state', e.target.value)}>
+              <option value="">全部状态</option>{Object.entries(status).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </select>
+          </Field>
         </>}
-      </div>
+      </search>
       <div className="report-action-bar">
         <span className="muted">{isRebate && resource.value ? <>筛选结果净返利 <strong>{yuan(total)}</strong></> : null}</span>
         <button className="button secondary" onClick={() => { setFilters(defaults); setSort(initialSort); setExportError('') }}>重置筛选</button>
-        {isRebate && canExportMonthEnd && <button className="button secondary"
-          onClick={() => exportReport(true)} disabled={exporting}
-          title="导出所选月份的全公司返利与审核搭赠，其他筛选条件仅用于当前报表">导出全公司月末汇总</button>}
-        <button className="button primary" onClick={() => exportReport()} disabled={!resource.value || exporting}>
-          {exporting ? '正在导出…' : '导出 Excel'}
-        </button>
+        {isRebate && canExportMonthEnd && <Tooltip content="按所选月份导出全公司月末汇总，其他筛选条件仅用于当前报表" align="end">
+          <button className="button secondary" onClick={() => exportReport(true)} disabled={exporting}>导出全公司月末汇总</button>
+        </Tooltip>}
+        <Tooltip content={isRebate ? '按月导出当前筛选结果' : '按当前筛选条件导出，日期区间包含起止当天'} align="end">
+          <button className="button primary" onClick={() => exportReport()} disabled={!resource.value || exporting}>
+            {exporting ? '正在导出…' : '导出 Excel'}
+          </button>
+        </Tooltip>
       </div>
     </div>
     {(exportError || resource.error) && <p className="inline-alert error" role="alert">{exportError || resource.error}</p>}
@@ -832,7 +973,7 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
   </section>
 }
 
-function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity }) {
+function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = false, onClose }) {
   const rebateTypes = useResource(identity.staff ? '/rebate-types' : null).value ?? []
   const { value, error, refresh } = useResource('/orders/' + id)
   const [errorAction, setError] = useState('')
@@ -865,7 +1006,26 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity }) {
     }
     finally { setBusy(false) }
   }
-  if (!value) return <section className="card"><Empty text={error || '正在加载订单…'} /></section>
+  const closeControl = <button type="button" className="icon-button order-dialog-close"
+    aria-label="关闭订单详情" title="关闭订单详情（Esc）" onClick={onClose}>
+    <Icon name="close" />
+  </button>
+  const dialogHeader = meta => dialog ? <header className="order-dialog-head">
+    <div className="order-dialog-heading"><h1 id="order-dialog-title">订单详情</h1>{meta}</div>
+    {closeControl}
+  </header> : null
+  if (!value) {
+    if (!dialog) return <section className="card"><Empty text={error || '正在加载订单…'} /></section>
+    return <>
+      {dialogHeader(null)}
+      <div className="order-dialog-body order-dialog-status">
+        {error ? <>
+          <p className="inline-alert error" role="alert">{error}</p>
+          <button type="button" className="button secondary" onClick={refresh}><Icon name="refresh" />重新加载</button>
+        </> : <Empty text="正在加载订单…" />}
+      </div>
+    </>
+  }
   const { order, snapshot, can_edit, can_review, can_manage_contract, can_delete } = value
   async function removeOrder() {
     if (!window.confirm('删除这张待审核订单？')) return
@@ -880,36 +1040,93 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity }) {
       refresh()
     } finally { setBusy(false) }
   }
-  return <div className="column">
-    <section className="card">
-      <div className="card-title spread"><div><h2>{snapshot.customer_name}</h2><small className="break-word">{order.number}</small></div>
+  const actions = <div className="detail-actions">
+    <button className="button secondary" onClick={dialog ? onClose : onBack}>返回列表</button>
+    {order.state === 'pending' && can_review && <>
+      <button className="button primary" disabled={busy || Boolean(approvalBlock(identity))}
+        onClick={() => perform('actions', 'approve', identity.contract_submission_required ? '订单已审核，智邦合同已提交并核对。' : '订单已审核。')}>
+        {approvalLabel(order, identity)}
+      </button>
+      {!order.contract_submitted && <button className="button secondary" disabled={busy} onClick={() => perform('actions', 'return', '订单已退回。')}>退回</button>}
+      {approvalBlock(identity) && <p className="inline-alert">{approvalBlock(identity)}</p>}
+    </>}
+    {order.state === 'returned' && can_edit && onEditReturned && <button className="button primary" disabled={busy}
+      onClick={() => onEditReturned(value)}>修改后重新提交</button>}
+    {onRepeat && <button className="button secondary" disabled={busy} onClick={() => onRepeat(value)}>{identity.staff ? '复制开单' : '再次订购'}</button>}
+    {can_delete && <button type="button" className="text-button danger-text" disabled={busy} onClick={removeOrder}>删除订单</button>}
+    {order.state === 'returned' && (can_edit || can_review) && <button className="button secondary" disabled={busy}
+      onClick={() => { if (window.confirm('取消这张订单？')) perform('actions', 'cancel', '订单已取消。') }}>取消订单</button>}
+  </div>
+  const noticeLine = (errorAction || notice) && <p className={'inline-alert ' + (errorAction ? 'error' : 'success')} role={errorAction ? 'alert' : 'status'}>{errorAction || notice}</p>
+  // 摘要区分组展示：空组不渲染，智邦合同状态归一为 number / uncertain / pending。
+  const hasDeliveryInfo = Boolean(snapshot.header.recipient || snapshot.header.recipient_phone
+    || snapshot.delivery_method || snapshot.address)
+  const contractMeta = order.zhibang_number
+    ?? (order.contract_submitted ? 'uncertain' : (order.state === 'approved' ? 'pending' : ''))
+  const summaryHead = dialog
+    ? <div className="order-dialog-subhead">
+        <h2>{snapshot.customer_name}</h2>
+        <small className="muted">共 {snapshot.lines.length} 行商品</small>
+        {snapshot.manual_terms && <span className="badge pending">手工调整</span>}
+      </div>
+    : <div className="card-title spread"><div><h2>{snapshot.customer_name}</h2><small className="break-word">{order.number}</small></div>
         <Badge state={order.state} /></div>
-      <div className="details-meta"><span>开单日期 {snapshot.header.date || date(order.created_at)}</span>
-        <span>商品原额 {yuan(snapshot.total_cents + snapshot.discount_cents)}</span>
-        {snapshot.discount_cents > 0 && <span>整单优惠 {yuan(snapshot.discount_cents)}</span>}
-        <span>商品应收 {yuan(snapshot.total_cents)}</span>
-        {(snapshot.freight_cents ?? 0) > 0 && <span>运费 {yuan(snapshot.freight_cents)}</span>}
-        <span>合同总额 {yuan(order.total_cents)}</span>
-        {snapshot.header.department && <span>所属部门 {snapshot.header.department}</span>}
-        {snapshot.header.salesperson && <span>销售人员 {snapshot.header.salesperson}</span>}
-        {snapshot.header.business_type && <span>业务类型 {snapshot.header.business_type}</span>}
-        {snapshot.header.recipient && <span>收货人 {snapshot.header.recipient}</span>}
-        {snapshot.header.recipient_phone && <span>收货电话 {snapshot.header.recipient_phone}</span>}
-        <span>开票计划 {snapshot.header.invoice_plan === 'deferred' ? '延后开票' : '开票'}</span>
-        {snapshot.header.invoice_type && <span>本单票据 {snapshot.header.invoice_type}
-          {snapshot.header.invoice_tax_rate != null && ` · ${snapshot.header.invoice_tax_rate}%`}</span>}
-        <span>币种 人民币（CNY）</span>
-        {identity.staff && <span>{order.source === 'customer' ? '客户自助' : '业务开单'}
-          {order.created_by && <> · {order.created_by}</>}</span>}
-        {snapshot.rebate_cents != null && ['pending', 'approved'].includes(order.state) &&
-          <span>{order.state === 'approved' ? '订单确认返利' : '预计返利'} {yuan(snapshot.rebate_cents)}</span>}
-        {['pending', 'approved'].includes(order.state) &&
-          rebateTypes.filter(kind => snapshot.rebate_by_type?.[kind.id] != null).map(kind =>
-            <span key={kind.id}>{kind.name} {yuan(snapshot.rebate_by_type[kind.id])}</span>)}
-        {snapshot.address && <span>收货地址 {snapshot.address}</span>}
-        {snapshot.delivery_method && <span>交付方式 {deliveryMethods[snapshot.delivery_method]}</span>}
-        {identity.staff && <span>智邦合同 {order.zhibang_number ?? (order.contract_submitted ? '写入结果待确认' : (order.state === 'approved' ? '待关联' : '—'))}</span>}
-        {order.zhibang_id && <span>智邦内部 ID {order.zhibang_id} · 已核对</span>}</div>
+  const summarySection = <section className={dialog ? 'order-dialog-section' : 'card'}>
+    {summaryHead}
+      <div className="detail-groups">
+        <section className="detail-group">
+          <h3 className="detail-group-title">单据信息</h3>
+          <dl className="detail-fields">
+            <div className="detail-field"><dt>开单日期</dt><dd>{snapshot.header.date || date(order.created_at)}</dd></div>
+            <div className="detail-field"><dt>开票计划</dt><dd>{snapshot.header.invoice_plan === 'deferred' ? '延后开票' : '开票'}</dd></div>
+            {snapshot.header.invoice_type && <div className="detail-field"><dt>本单票据</dt>
+              <dd>{snapshot.header.invoice_type}{snapshot.header.invoice_tax_rate != null && ` · ${snapshot.header.invoice_tax_rate}%`}</dd></div>}
+            <div className="detail-field"><dt>币种</dt><dd>人民币（CNY）</dd></div>
+            {snapshot.header.department && <div className="detail-field"><dt>所属部门</dt><dd>{snapshot.header.department}</dd></div>}
+            {snapshot.header.salesperson && <div className="detail-field"><dt>销售人员</dt><dd>{snapshot.header.salesperson}</dd></div>}
+            {snapshot.header.business_type && <div className="detail-field"><dt>业务类型</dt><dd>{snapshot.header.business_type}</dd></div>}
+            {identity.staff && <div className="detail-field"><dt>开单人</dt>
+              <dd>{order.source === 'customer' ? '客户自助' : '业务开单'}{order.created_by && ` · ${order.created_by}`}</dd></div>}
+          </dl>
+        </section>
+        <section className="detail-group">
+          <h3 className="detail-group-title">金额与返利</h3>
+          <dl className="detail-fields">
+            <div className="detail-field is-amount"><dt>商品原额</dt><dd>{yuan(snapshot.total_cents + snapshot.discount_cents)}</dd></div>
+            {snapshot.discount_cents > 0 && <div className="detail-field is-amount"><dt>整单优惠</dt><dd>{yuan(snapshot.discount_cents)}</dd></div>}
+            <div className="detail-field is-amount"><dt>商品应收</dt><dd>{yuan(snapshot.total_cents)}</dd></div>
+            {(snapshot.freight_cents ?? 0) > 0 && <div className="detail-field is-amount"><dt>运费</dt><dd>{yuan(snapshot.freight_cents)}</dd></div>}
+            <div className="detail-field is-amount is-emphasis"><dt>合同总额
+              <InfoTip label="金额口径说明">合同总额为应收商品金额加运费，已扣除整单优惠与手工调整。</InfoTip></dt>
+              <dd>{yuan(order.total_cents)}</dd></div>
+            {snapshot.rebate_cents != null && ['pending', 'approved'].includes(order.state) &&
+              <div className="detail-field is-amount"><dt>{order.state === 'approved' ? '订单确认返利' : '预计返利'}</dt><dd>{yuan(snapshot.rebate_cents)}</dd></div>}
+            {['pending', 'approved'].includes(order.state) &&
+              rebateTypes.filter(kind => snapshot.rebate_by_type?.[kind.id] != null).map(kind =>
+                <div className="detail-field is-amount" key={kind.id}><dt>{kind.name}</dt><dd>{yuan(snapshot.rebate_by_type[kind.id])}</dd></div>)}
+          </dl>
+        </section>
+        {hasDeliveryInfo && <section className="detail-group">
+          <h3 className="detail-group-title">交付信息</h3>
+          <dl className="detail-fields">
+            {snapshot.header.recipient && <div className="detail-field"><dt>收货人</dt><dd>{snapshot.header.recipient}</dd></div>}
+            {snapshot.header.recipient_phone && <div className="detail-field"><dt>收货电话</dt><dd>{snapshot.header.recipient_phone}</dd></div>}
+            {snapshot.delivery_method && <div className="detail-field"><dt>交付方式</dt><dd>{deliveryMethods[snapshot.delivery_method]}</dd></div>}
+            {snapshot.address && <div className="detail-field is-wide"><dt>收货地址</dt><dd>{snapshot.address}</dd></div>}
+          </dl>
+        </section>}
+        {identity.staff && contractMeta && <section className="detail-group">
+          <h3 className="detail-group-title">智邦合同信息</h3>
+          <dl className="detail-fields">
+            <div className="detail-field"><dt>智邦合同</dt>
+              <dd>{contractMeta === 'uncertain'
+                ? <Tooltip content="已提交智邦合同，回查暂未确认；可在下方“回查智邦合同”重新核对。" align="start">
+                  <span className="contract-flag" tabIndex={0}>写入结果待确认</span></Tooltip>
+                : contractMeta === 'pending' ? '待关联' : contractMeta}</dd></div>
+            {order.zhibang_id && <div className="detail-field"><dt>智邦内部 ID</dt><dd>{order.zhibang_id} · 已核对</dd></div>}
+          </dl>
+        </section>}
+      </div>
       <div className="table-scroll" role="region" aria-label="订单商品明细" tabIndex={0}>
         <table><thead><tr><th scope="col">商品</th><th scope="col">型号</th><th scope="col">类型</th>
           <th scope="col">数量</th>
@@ -935,27 +1152,12 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity }) {
         </li>)}</ul>
       </details>}
       {identity.staff && snapshot.manual_terms && <p className="inline-alert">手工调价／搭赠审批原因 · {snapshot.manual_terms.reason}</p>}
-      <div className="detail-actions">
-        <button className="button secondary" onClick={onBack}>返回列表</button>
-        {order.state === 'pending' && can_review && <>
-          <button className="button primary" disabled={busy || Boolean(approvalBlock(identity))}
-            onClick={() => perform('actions', 'approve', identity.contract_submission_required ? '订单已审核，智邦合同已提交并核对。' : '订单已审核。')}>
-            {approvalLabel(order, identity)}
-          </button>
-          {!order.contract_submitted && <button className="button secondary" disabled={busy} onClick={() => perform('actions', 'return', '订单已退回。')}>退回</button>}
-          {approvalBlock(identity) && <p className="inline-alert">{approvalBlock(identity)}</p>}
-        </>}
-        {order.state === 'returned' && can_edit && onEditReturned && <button className="button primary" disabled={busy}
-          onClick={() => onEditReturned(value)}>修改后重新提交</button>}
-        {onRepeat && <button className="button secondary" disabled={busy} onClick={() => onRepeat(value)}>{identity.staff ? '复制开单' : '再次订购'}</button>}
-        {can_delete && <button className="text-button danger-text" disabled={busy} onClick={removeOrder}>删除订单</button>}
-        {order.state === 'returned' && (can_edit || can_review) && <button className="button secondary" disabled={busy}
-          onClick={() => { if (window.confirm('取消这张订单？')) perform('actions', 'cancel', '订单已取消。') }}>取消订单</button>}
-      </div>
-      {(errorAction || notice) && <p className={'inline-alert ' + (errorAction ? 'error' : 'success')} role={errorAction ? 'alert' : 'status'}>{errorAction || notice}</p>}
+      {!dialog && actions}
+      {!dialog && noticeLine}
     </section>
-    {order.state === 'approved' && identity.staff && <section className="card">
-      <div className="card-title"><h2>智邦合同</h2></div>
+  const contractSection = order.state === 'approved' && identity.staff ? <section className={dialog ? 'order-dialog-section' : 'card'}>
+    <div className="card-title spread"><h2>智邦合同</h2>
+      <InfoTip label="合同字段预览说明">字段预览展示将要提交到智邦的合同报文，可先核对客户、商品明细与返利口径再提交。</InfoTip></div>
       {can_manage_contract && !order.zhibang_number && approvalBlock(identity) &&
         <p className="inline-alert">{approvalBlock(identity)}</p>}
       <div className="detail-actions"><button className="button secondary" disabled={busy}
@@ -986,10 +1188,84 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity }) {
         <pre>{JSON.stringify(preview.contract, null, 2)}</pre>
         <small>{preview.pending_verification.join('；')}</small>
       </div>}
-    </section>}
-    {order.state === 'approved' && <Fulfillment useResource={useResource} orderId={id}
-      refreshKey={fulfillmentRefresh} staff={identity.staff} />}
+    </section> : null
+  const fulfillmentSection = order.state === 'approved' ? <Fulfillment useResource={useResource} orderId={id}
+    refreshKey={fulfillmentRefresh} staff={identity.staff} /> : null
+  if (dialog) return <>
+    {dialogHeader(<><span className="order-dialog-number">{order.number}</span><Badge state={order.state} /></>)}
+    <div className="order-dialog-body">
+      {summarySection}
+      {contractSection}
+      {fulfillmentSection}
+    </div>
+    <footer className="order-dialog-foot">
+      {noticeLine}
+      {actions}
+    </footer>
+  </>
+  return <div className="column">
+    {summarySection}
+    {contractSection}
+    {fulfillmentSection}
   </div>
+}
+
+function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat }) {
+  const ref = useRef(null)
+  const closeRef = useRef(onClose)
+  const finished = useRef(false)
+  closeRef.current = onClose
+  useEffect(() => {
+    const node = ref.current
+    if (!node) return
+    if (!node.open) node.showModal()
+    const handleClose = () => {
+      if (finished.current) return
+      finished.current = true
+      closeRef.current?.()
+    }
+    node.addEventListener('close', handleClose)
+    // closedby="any" 让点击遮罩关闭弹窗；Safari 等尚未实现的浏览器补齐同样行为。
+    let downOutside = false
+    const outside = event => {
+      const rect = node.getBoundingClientRect()
+      return event.clientX < rect.left || event.clientX > rect.right
+        || event.clientY < rect.top || event.clientY > rect.bottom
+    }
+    const handlePointerDown = event => { downOutside = outside(event) }
+    const handlePointerUp = event => {
+      if (!downOutside || !outside(event)) return
+      downOutside = false
+      node.close()
+    }
+    const handlePointerCancel = () => { downOutside = false }
+    const supportsClosedBy = 'closedBy' in HTMLDialogElement.prototype
+    if (!supportsClosedBy) {
+      node.addEventListener('pointerdown', handlePointerDown)
+      node.addEventListener('pointerup', handlePointerUp)
+      node.addEventListener('pointercancel', handlePointerCancel)
+    }
+    return () => {
+      node.removeEventListener('close', handleClose)
+      node.removeEventListener('pointerdown', handlePointerDown)
+      node.removeEventListener('pointerup', handlePointerUp)
+      node.removeEventListener('pointercancel', handlePointerCancel)
+      if (node.open) node.close()
+    }
+  }, [])
+  function requestClose() {
+    const node = ref.current
+    if (node?.open) node.close()
+    else if (!finished.current) {
+      finished.current = true
+      closeRef.current?.()
+    }
+  }
+  return <dialog className="order-dialog" ref={ref} aria-labelledby="order-dialog-title" closedby="any">
+    <OrderDetail id={id} identity={identity} dialog onClose={requestClose} onBack={requestClose}
+      onEditReturned={onEditReturned && (order => { requestClose(); onEditReturned(order) })}
+      onRepeat={onRepeat && (order => { requestClose(); onRepeat(order) })} />
+  </dialog>
 }
 
 function SignIn({ onLogin, notice }) {
@@ -1070,7 +1346,6 @@ function Workspace({ identity, signOut, notice }) {
   const [repeated, setRepeated] = useState(null)
   const [draft, setDraft] = useState(null)
   const canDraft = identity.staff && identity.can_open_order
-  const [backPage, setBackPage] = useState('orders')
   const [reportRefresh, setReportRefresh] = useState(0)
   const [menuOpen, setMenuOpen] = useState(false)
   const drawer = useRef(null)
@@ -1081,15 +1356,21 @@ function Workspace({ identity, signOut, notice }) {
     setMenuOpen(false)
   }, [])
   const go = next => { setPage(next); setOrderId(null); setReturned(null); setRepeated(null); setDraft(null) }
-  const open = id => { setBackPage(page === 'new' ? 'orders' : page); setOrderId(id) }
-  const labels = identity.staff ? {} : { new: '商品订购', orders: '我的订单' }
+  const open = id => setOrderId(id)
+  // 客户角色才使用“商品订购 / 我的订单”文案；审核 / 财务按员工视角使用默认导航文案。
+  const isCustomer = identity.role ? identity.role === 'customer' : !identity.staff
+  const labels = isCustomer ? { new: '商品订购', orders: '我的订单' } : {}
+  const workspaceLabel = { admin: '管理工作台', review_finance: '审核工作台', staff: '销售工作台', customer: '客户订货' }[
+    identity.role] ?? (identity.staff ? '销售工作台' : '客户订货')
   const title = draft ? '继续编辑草稿' : repeated ? (identity.staff ? '复制开单' : '再次订购') :
-    returned ? '修改退回订单' : orderId ? '订单详情' : labels[page] ?? navigation.find(([key]) => key === page)[1]
+    returned ? '修改退回订单' : labels[page] ?? navigation.find(([key]) => key === page)[1]
   const previousTitle = useRef(title)
   const entries = navigation.filter(([key]) => (key !== 'new' || identity.can_open_order)
     && (key !== 'drafts' || canDraft)
-    && (!['rules', 'freight'].includes(key) || identity.can_manage_rules) && (key !== 'gifts' || identity.staff)
+    && (!['rebate-rules', 'gift-rules', 'freight'].includes(key) || identity.can_manage_rules)
+    && (key !== 'gifts' || identity.staff)
     && (key !== 'rebates' || identity.can_view_rebates)
+    && (key !== 'personnel' || identity.can_manage_personnel)
     && (key !== 'settings' || identity.can_manage_settings))
   useEffect(() => {
     if (previousTitle.current === title) return
@@ -1132,7 +1413,7 @@ function Workspace({ identity, signOut, notice }) {
       <header className="top">
         <button type="button" className="icon-button nav-toggle menu-toggle" aria-label="打开导航"
           aria-controls="workspace-menu" aria-expanded={menuOpen} onClick={openMenu}><Icon name="menu" /></button>
-        <strong className="workspace-label">{identity.staff ? '销售工作台' : '客户订货'}</strong>
+        <strong className="workspace-label">{workspaceLabel}</strong>
         <div className="session-controls"><span className="session-icon"><Icon name="user" /></span>
           <span className="session-name" title={identity.username}>{identity.username}</span>
           <button className="button secondary" onClick={signOut}>退出登录</button></div>
@@ -1140,21 +1421,19 @@ function Workspace({ identity, signOut, notice }) {
       <main className="content">
         {notice && <p className="inline-alert error" role="alert">{notice}</p>}
         <div className="page-header"><h1 ref={heading} id="page-title" tabIndex={-1}>{title}</h1>
-          {identity.can_open_order && page !== 'new' && !orderId && <button className="button primary" onClick={() => go('new')}><Icon name="plus" />{labels.new ?? '开销售单'}</button>}
+          {identity.can_open_order && page !== 'new' && <button className="button primary" onClick={() => go('new')}><Icon name="plus" />{labels.new ?? '开销售单'}</button>}
         </div>
-        {orderId && !returned && !repeated && <OrderDetail key={orderId} id={orderId} identity={identity}
-          onEditReturned={identity.can_open_order ? setReturned : undefined}
-          onRepeat={identity.can_open_order ? setRepeated : undefined} onBack={() => {
-          go(backPage)
-          setReportRefresh(value => value + 1)
-        }} />}
+        {orderId && !returned && !repeated && <OrderDialog key={orderId} id={orderId} identity={identity}
+          onEditReturned={identity.can_open_order ? order => { setOrderId(null); setReturned(order) } : undefined}
+          onRepeat={identity.can_open_order ? order => { setOrderId(null); setRepeated(order) } : undefined}
+          onClose={() => { setOrderId(null); setReportRefresh(value => value + 1) }} />}
         {returned && <OrderEditor key={returned.order.return_revision} returned={returned} customerId={identity.customer_id}
           canManual={identity.can_use_manual_terms} canSubmitContract={identity.can_submit_contract} username={identity.username}
           onCancel={() => setReturned(null)} onSaved={() => setReturned(null)} />}
         {repeated && <OrderEditor repeated={repeated} customerId={identity.customer_id} canDraft={canDraft}
           canManual={identity.can_use_manual_terms} canSubmitContract={identity.can_submit_contract} username={identity.username}
           onCancel={() => setRepeated(null)} onSaved={saved => {
-            setRepeated(null); setPage('orders'); setBackPage('orders'); setOrderId(saved.order.id)
+            setRepeated(null); setPage('orders'); setOrderId(saved.order.id)
           }} />}
         {page === 'new' && !orderId && <OrderEditor customerId={identity.customer_id} canDraft={canDraft}
           canManual={identity.can_use_manual_terms} canSubmitContract={identity.can_submit_contract} username={identity.username}
@@ -1163,18 +1442,21 @@ function Workspace({ identity, signOut, notice }) {
         {draft && <OrderEditor key={draft.id} draftEntry={draft} canDraft canManual={identity.can_use_manual_terms}
           canSubmitContract={identity.can_submit_contract} username={identity.username}
           onCancel={() => setDraft(null)} onSaved={saved => {
-            setDraft(null); setPage('orders'); setBackPage('orders'); setOrderId(saved.order.id)
+            setDraft(null); setPage('orders'); setOrderId(saved.order.id)
           }} />}
-        {page === 'orders' && <div hidden={Boolean(orderId)}><OrderList onOpen={open} refreshKey={reportRefresh} identity={identity} /></div>}
-        {page === 'rules' && identity.can_manage_rules && <RuleManagement
-          useResource={useResource} api={api} sessionFetch={sessionFetch} />}
+        {page === 'orders' && <OrderList onOpen={open} refreshKey={reportRefresh} identity={identity} />}
+        {page === 'rebate-rules' && identity.can_manage_rules && <RebateRulesPage
+          useResource={useResource} api={api} sessionFetch={sessionFetch} identity={identity} />}
+        {page === 'gift-rules' && identity.can_manage_rules && <GiftRulesPage
+          useResource={useResource} api={api} sessionFetch={sessionFetch} identity={identity} />}
         {page === 'freight' && identity.can_manage_rules && <FreightManagement
           useResource={useResource} api={api} />}
+        {page === 'personnel' && identity.can_manage_personnel && <PersonnelPage
+          api={api} useResource={useResource} identity={identity} />}
         {page === 'settings' && identity.can_manage_settings && <ZhibangSettings
           useResource={useResource} api={api} />}
-        {(page === 'rebates' || page === 'gifts') && <div hidden={Boolean(orderId)}>
-          <ReportPage key={page} page={page} onOpen={open} refreshKey={reportRefresh} canExportMonthEnd={identity.can_view_rebates} />
-        </div>}
+        {(page === 'rebates' || page === 'gifts') && <ReportPage key={page} page={page} onOpen={open}
+          refreshKey={reportRefresh} canExportMonthEnd={identity.can_view_rebates} />}
       </main>
     </div>
   </div>

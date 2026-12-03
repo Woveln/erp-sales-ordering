@@ -1,8 +1,9 @@
-use super::{Error, Identity, Line, Result, rules};
+use super::{Error, Identity, Line, Result, rebate_gift_rules, rules};
 use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
@@ -66,20 +67,29 @@ pub(super) async fn add(
     user: Identity,
     State(db): State<SqlitePool>,
     Json(input): Json<NewType>,
-) -> Result<Json<RebateType>> {
+) -> Result<Response> {
     rules::require_admin(user)?;
     let name = input.name.trim();
     if !(1..=40).contains(&name.chars().count()) || name.chars().any(char::is_control) {
         return Err(Error::bad("返利种类名称须为 1 至 40 个字符"));
     }
-    let item = sqlx::query_as(
+    let item = sqlx::query_as::<_, RebateType>(
         "INSERT INTO rebate_types(name) VALUES(?) ON CONFLICT(name) DO NOTHING RETURNING id,name",
     )
     .bind(name)
     .fetch_optional(&db)
-    .await?
-    .ok_or_else(|| Error::conflict("返利种类已存在"))?;
-    Ok(Json(item))
+    .await?;
+    match item {
+        Some(item) => Ok(Json(item).into_response()),
+        None => {
+            let existing =
+                sqlx::query_as::<_, RebateType>("SELECT id,name FROM rebate_types WHERE name=?")
+                    .bind(name)
+                    .fetch_one(&db)
+                    .await?;
+            Ok((StatusCode::BAD_REQUEST, Json(existing)).into_response())
+        }
+    }
 }
 
 pub(super) async fn type_id(conn: &mut SqliteConnection, name: &str) -> Result<i64> {
@@ -107,27 +117,33 @@ pub(super) async fn put_rate(
             "请选择客户和商品，并填写 0 至 100% 的返利比例或 0 至 10000 元的单位定额",
         ));
     }
-    let changed = sqlx::query("INSERT INTO customer_product_rebates(customer_id,product_id,type_id,rate_bps,per_unit_cents)
-        SELECT ?,?,id,?,? FROM rebate_types WHERE id=?
-        ON CONFLICT(customer_id,product_id,type_id) DO UPDATE SET rate_bps=excluded.rate_bps,per_unit_cents=excluded.per_unit_cents")
-        .bind(customer_id).bind(product_id).bind(rate_bps).bind(per_unit_cents).bind(type_id)
-        .execute(conn).await?.rows_affected();
-    if changed == 0 {
-        return Err(Error::bad("返利种类不存在"));
-    }
+    rebate_gift_rules::upsert_rebate(
+        conn,
+        rebate_gift_rules::RebateSave {
+            scope: "customer_product".into(),
+            category: None,
+            customer_id: Some(customer_id),
+            product_id: Some(product_id),
+            type_id,
+            rate_bps,
+            per_unit_cents,
+            enabled: true,
+            starts_on: None,
+            ends_on: None,
+        },
+        "legacy",
+        "legacy",
+    )
+    .await?;
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn for_customer(
     conn: &mut SqliteConnection,
     customer_id: i64,
 ) -> Result<Vec<Policy>> {
-    Ok(sqlx::query_as(
-        "SELECT * FROM customer_product_rebates WHERE customer_id=? ORDER BY product_id,type_id",
-    )
-    .bind(customer_id)
-    .fetch_all(conn)
-    .await?)
+    rebate_gift_rules::customer_product_rates(conn, customer_id).await
 }
 
 pub(super) async fn policies(
@@ -135,12 +151,26 @@ pub(super) async fn policies(
     State(db): State<SqlitePool>,
 ) -> Result<Json<Vec<Policy>>> {
     rules::require_admin(user)?;
+    let rows: Vec<(i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT customer_id,product_id,type_id,rate_bps,per_unit_cents FROM rebate_rules
+         WHERE scope='customer_product' ORDER BY customer_id,product_id,type_id",
+    )
+    .fetch_all(&db)
+    .await?;
     Ok(Json(
-        sqlx::query_as(
-            "SELECT * FROM customer_product_rebates ORDER BY customer_id,product_id,type_id",
-        )
-        .fetch_all(&db)
-        .await?,
+        rows.into_iter()
+            .map(
+                |(customer_id, product_id, type_id, rate_bps, per_unit_cents)| Policy {
+                    customer_id,
+                    product_id,
+                    rate: Rate {
+                        type_id,
+                        rate_bps,
+                        per_unit_cents,
+                    },
+                },
+            )
+            .collect(),
     ))
 }
 
@@ -176,7 +206,7 @@ pub(super) async fn remove(
 ) -> Result<StatusCode> {
     rules::require_admin(user)?;
     sqlx::query(
-        "DELETE FROM customer_product_rebates WHERE customer_id=? AND product_id=? AND type_id=?",
+        "DELETE FROM rebate_rules WHERE scope='customer_product' AND customer_id=? AND product_id=? AND type_id=?",
     )
     .bind(customer_id)
     .bind(product_id)

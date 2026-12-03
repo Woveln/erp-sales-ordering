@@ -175,7 +175,7 @@ env:
 
 `SALES_CATALOG=zhibang` 和 `ZHIBANG_CATALOG_FIELDS` 是生产连接的基础配置。`ZHIBANG_URL` 可以留空，管理员首次登录后在网页“系统设置 → 智邦连接”中保存地址。合同写入还需要按该实例设置 `ZHIBANG_CONTRACT_LIST_FIELDS`、`ZHIBANG_CONTRACT_POLICY_FIELDS` 和 `ZHIBANG_CONTRACT_WRITE`。未设置合同写入配置时，员工不能通过本系统新增智邦合同。
 
-添加 `SALES_ACCOUNT_ACCESS` 和 `SALES_POLICY_OPERATORS` 时，应按[生产部署指南](deployment.md)中的字段定义填写。JSON 值用 YAML 单引号括起，若值本身含有单引号，需要按 YAML 语法将其写成两个连续单引号。智邦只读账号属于服务端连接账号。普通员工仍使用本人智邦账号登录应用。不要把员工个人密码放进 WinSW 配置。
+账号角色和客户绑定不再通过环境变量配置：管理员登录后在「系统设置 → 人员管理」添加账号并选择管理员、审核财务或客户订货角色，角色写入数据库 `accounts` 表，修改立即生效。未登记的员工使用本人智邦账号登录后按员工权限运行。智邦只读账号属于服务端连接账号，普通员工仍使用本人智邦账号登录应用。不要把员工个人密码放进 WinSW 配置。
 
 修改服务 YAML 后，通过 WinSW 重启服务即可读取新的环境变量。每次修改后检查 YAML 结构，并再次验证客户、商品、单位和价格映射。
 
@@ -275,8 +275,8 @@ if ($LASTEXITCODE -ne 0) { throw 'SQLite 备份失败' }
 | 查看服务状态 | WinSW `status` 命令或 Windows“服务”管理器 |
 | 查看启动错误 | `C:\ProgramData\YdSales\logs` 和事件查看器“应用程序”日志 |
 | 修改智邦根地址或档案映射 | 修改受限访问的 WinSW YAML，执行服务重启，再做档案与报价验证 |
-| 修改员工审核和财务授权 | 更新 `SALES_ACCOUNT_ACCESS` 配置并重启服务 |
-| 修改规则 | 使用应用中的“返利与搭赠规则”页面，由获授权人员操作 |
+| 修改员工角色、审核财务授权或客户账号 | 管理员在「系统设置 → 人员管理」修改，立即生效，无需重启服务 |
+| 修改规则 | 使用应用中的“返利与搭赠规则”页面，由管理员操作 |
 | 备份业务数据 | 使用 SQLite Online Backup，并核实备份结果 |
 | 变更 HTTPS 域名、证书或入口认证 | 由企业网关或 IIS 管理员处理 |
 

@@ -17,6 +17,8 @@ use std::{cmp::Ordering, collections::BTreeMap};
 #[derive(Deserialize, Default)]
 pub(super) struct ReportQuery {
     month: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
     customer_id: Option<i64>,
     customer: Option<String>,
     order: Option<String>,
@@ -73,6 +75,8 @@ async fn gift_rows(
         db,
         Filters {
             month: q.month.clone(),
+            date_from: q.date_from.clone(),
+            date_to: q.date_to.clone(),
             customer_id: q.customer_id,
             state: q.state.clone(),
             search: q.search.clone(),

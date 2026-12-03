@@ -1,4 +1,4 @@
-use super::{AppState, Error, Result};
+use super::{AppState, Error, Result, accounts};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json,
@@ -24,18 +24,13 @@ pub(super) struct Identity {
     pub(super) username: String,
     pub(super) token: Option<String>,
     pub(super) admin: bool,
-    pub(super) policy_operator: bool,
+    pub(super) review_finance: bool,
     pub(super) access: AccountAccess,
 }
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Default)]
 pub(super) struct AccountAccess {
-    pub(super) review_customers: Vec<i64>,
-    pub(super) finance: bool,
-    pub(super) manual_order: bool,
     pub(super) customer_id: Option<i64>,
-    pub(super) password_hash: Option<String>,
 }
 
 impl Identity {
@@ -63,19 +58,35 @@ impl Identity {
     }
 
     pub(super) fn require_finance(&self) -> Result<()> {
-        permitted(self.admin || self.access.finance)
+        if self.admin || self.review_finance {
+            Ok(())
+        } else {
+            Err(Error(StatusCode::FORBIDDEN, "需要审核或财务权限".into()))
+        }
     }
 
     pub(super) fn can_use_manual_terms(&self) -> bool {
-        self.admin || self.customer().is_none() && self.access.manual_order
+        self.customer().is_none()
     }
 
-    pub(super) fn can_review(&self, customer: i64) -> bool {
-        self.admin || self.access.review_customers.contains(&customer)
+    pub(super) fn can_review(&self, _customer: i64) -> bool {
+        self.admin || self.review_finance
     }
 
     pub(super) fn all_orders(&self) -> bool {
-        self.admin || self.access.finance
+        self.admin || self.review_finance
+    }
+
+    fn role(&self) -> &'static str {
+        if self.admin {
+            "admin"
+        } else if self.review_finance {
+            "review_finance"
+        } else if self.customer().is_some() {
+            "customer"
+        } else {
+            "staff"
+        }
     }
 
     fn public(&self, catalog: &super::Catalog) -> serde_json::Value {
@@ -83,10 +94,13 @@ impl Identity {
         let contract_submission_required = !matches!(catalog, super::Catalog::Demo);
         let contract_write_configured = catalog.contract_write_settings().is_some();
         let local_admin = self.admin && self.token.is_none();
-        json!({"username":self.username,"provider":if local_admin {"local"} else if staff {"zhibang"} else {"customer"},
-            "customer_id":self.customer(), "can_view_rebates":self.admin || self.access.finance, "staff":staff,
+        json!({"username":self.username,
+            "role":self.role(),
+            "provider":if local_admin {"local"} else if staff {"zhibang"} else {"customer"},
+            "customer_id":self.customer(), "can_view_rebates":self.admin || self.review_finance, "staff":staff,
             "can_open_order":matches!(catalog, super::Catalog::Demo) || !local_admin,
-            "can_manage_rules":self.admin || self.policy_operator,
+            "can_manage_rules":self.admin,
+            "can_manage_personnel":self.admin,
             "can_manage_settings": self.admin && matches!(catalog, super::Catalog::Live(_)),
             "contract_submission_required":contract_submission_required,
             "contract_write_configured":contract_write_configured,
@@ -95,9 +109,11 @@ impl Identity {
             "can_submit_contract":staff && self.token.is_some() && contract_write_configured})
     }
 
-    async fn with_admin_membership(mut self, db: &sqlx::SqlitePool) -> Result<Self> {
+    async fn with_account_roles(mut self, db: &sqlx::SqlitePool) -> Result<Self> {
         if self.token.is_some() && self.customer().is_none() {
-            self.admin = super::zhibang_settings::is_admin_member(db, &self.username).await?;
+            let (admin, review_finance) = accounts::roles(db, &self.username).await?;
+            self.admin = admin;
+            self.review_finance = review_finance;
         }
         Ok(self)
     }
@@ -118,8 +134,6 @@ pub(super) fn permitted(allowed: bool) -> Result<()> {
 pub(super) struct Auth {
     hash: Arc<str>,
     secure: bool,
-    policy_operators: Arc<HashSet<String>>,
-    access: Arc<HashMap<String, AccountAccess>>,
     sessions: Arc<Mutex<HashMap<Uuid, (Instant, Identity)>>>,
     attempts: Arc<Mutex<Vec<Instant>>>,
 }
@@ -165,66 +179,16 @@ impl Auth {
             (false, Err(_)) => !demo,
             _ => return Err(Error::bad("SALES_COOKIE_SECURE 须为 0 或 1")),
         };
-        let mut auth = Self::new(hash, secure);
-        auth.policy_operators = Arc::new(
-            std::env::var("SALES_POLICY_OPERATORS")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .collect(),
-        );
-        if let Ok(value) = std::env::var("SALES_ACCOUNT_ACCESS") {
-            auth.access = Arc::new(
-                serde_json::from_str(&value)
-                    .map_err(|_| Error::bad("SALES_ACCOUNT_ACCESS 格式无效"))?,
-            );
-            for (name, access) in auth.access.iter() {
-                let customer = access.customer_id.is_some();
-                if name.is_empty()
-                    || name.len() > 200
-                    || name.trim() != name
-                    || name.eq_ignore_ascii_case("admin")
-                    || access
-                        .review_customers
-                        .iter()
-                        .any(|id| !super::rules::valid_id(*id))
-                    || access
-                        .customer_id
-                        .is_some_and(|id| !super::rules::valid_id(id))
-                    || customer != access.password_hash.is_some()
-                    || customer
-                        && (access.finance
-                            || access.manual_order
-                            || !access.review_customers.is_empty())
-                    || access.password_hash.as_deref().is_some_and(|hash| {
-                        PasswordHash::new(hash)
-                            .map_or(true, |parsed| parsed.algorithm.as_str() != "argon2id")
-                    })
-                {
-                    return Err(Error::bad("SALES_ACCOUNT_ACCESS 含有无效的账号授权"));
-                }
-            }
-        }
-        Ok(auth)
+        Ok(Self::new(hash, secure))
     }
 
     pub(super) fn new(hash: String, secure: bool) -> Self {
         Self {
             hash: hash.into(),
             secure,
-            policy_operators: Default::default(),
-            access: Default::default(),
             sessions: Default::default(),
             attempts: Default::default(),
         }
-    }
-
-    pub(super) fn is_customer_account(&self, username: &str) -> bool {
-        self.access.iter().any(|(name, access)| {
-            name.eq_ignore_ascii_case(username) && access.customer_id.is_some()
-        })
     }
 
     pub(super) async fn issue(&self, identity: Identity) -> Uuid {
@@ -233,6 +197,12 @@ impl Auth {
         let id = Uuid::new_v4();
         sessions.insert(id, (Instant::now() + LIFETIME, identity));
         id
+    }
+
+    /// 账号被删除或密码被重置后立即失效其登录会话。
+    pub(super) async fn revoke_username(&self, username: &str) {
+        let mut sessions = self.sessions.lock().await;
+        sessions.retain(|_, (_, identity)| !identity.username.eq_ignore_ascii_case(username));
     }
 
     async fn limit(&self) -> Result<()> {
@@ -294,7 +264,7 @@ pub(super) const MIN_ADMIN_PASSWORD_CHARS: usize = 8;
 pub(super) fn hash_password(password: &str) -> Result<String> {
     if password.chars().count() < MIN_ADMIN_PASSWORD_CHARS || password.len() > 512 {
         return Err(Error::bad(&format!(
-            "管理员密码须至少 {MIN_ADMIN_PASSWORD_CHARS} 个字符且不超过 512 字节"
+            "密码须至少 {MIN_ADMIN_PASSWORD_CHARS} 个字符且不超过 512 字节"
         )));
     }
     let salt =
@@ -302,7 +272,7 @@ pub(super) fn hash_password(password: &str) -> Result<String> {
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
-        .map_err(|_| Error::bad("生成管理员密码哈希失败"))
+        .map_err(|_| Error::bad("生成密码哈希失败"))
 }
 
 fn cookie_id(headers: &HeaderMap) -> Option<Uuid> {
@@ -346,7 +316,7 @@ impl FromRequestParts<AppState> for Identity {
         {
             let user = user.clone();
             drop(sessions);
-            return user.with_admin_membership(&state.db).await;
+            return user.with_account_roles(&state.db).await;
         }
         sessions.remove(&id);
         Err(unauthorized("登录已过期，请重新登录"))
@@ -374,32 +344,37 @@ pub(super) async fn login(
         return Err(Error::bad("请输入有效的账号和密码"));
     }
     state.auth.limit().await?;
-    let admin = username.eq_ignore_ascii_case("admin");
-    let mut access = state.auth.access.get(username).cloned().unwrap_or_default();
-    let customer = access.customer_id.is_some();
-    let token = if admin {
-        Auth::verify(state.auth.hash.clone(), input.password).await?;
-        None
-    } else if let Some(hash) = access.password_hash.take() {
-        Auth::verify(Arc::from(hash.as_str()), input.password).await?;
-        state.catalog.customer_session().await?
-    } else {
-        Some(state.catalog.login(username, &input.password).await?)
-    };
-    let identity = Identity {
+    let admin = username.eq_ignore_ascii_case(accounts::BUILTIN_ADMIN);
+    let mut identity = Identity {
         username: if admin {
-            "admin".into()
+            accounts::BUILTIN_ADMIN.into()
         } else {
             username.into()
         },
-        token,
-        admin,
-        policy_operator: !admin && !customer && state.auth.policy_operators.contains(username),
-        access,
+        token: None,
+        admin: false,
+        review_finance: false,
+        access: Default::default(),
     };
+    if admin {
+        Auth::verify(state.auth.hash.clone(), input.password).await?;
+        identity.admin = true;
+    } else if let Some(account) = accounts::find(&state.db, username).await?
+        && account.role == accounts::Role::Customer
+    {
+        let hash = account
+            .password_hash
+            .ok_or_else(|| Error::bad("该账号尚未设置登录密码"))?;
+        Auth::verify(Arc::from(hash.as_str()), input.password).await?;
+        identity.username = account.username;
+        identity.access.customer_id = account.customer_id;
+        identity.token = state.catalog.customer_session().await?;
+    } else {
+        identity.token = Some(state.catalog.login(username, &input.password).await?);
+    }
     let public = identity
         .clone()
-        .with_admin_membership(&state.db)
+        .with_account_roles(&state.db)
         .await?
         .public(&state.catalog);
     state.auth.remove(&headers).await;

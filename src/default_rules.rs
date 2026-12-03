@@ -1,4 +1,5 @@
-use super::{Error, GiftRule, Identity, Result, local_time, rules};
+pub(super) use super::rebate_gift_rules::Tier;
+use super::{Error, Identity, Result, rebate_gift_rules, rules};
 use axum::{
     Json,
     extract::{Path, State},
@@ -6,7 +7,6 @@ use axum::{
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
-use std::collections::{HashMap, HashSet};
 
 #[derive(Serialize, Deserialize, Eq, PartialEq)]
 pub(super) struct Window {
@@ -21,12 +21,6 @@ impl Window {
             return Err(Error::bad("生效日期不能晚于截止日期"));
         }
         Ok(())
-    }
-
-    fn active(&self, day: NaiveDate) -> bool {
-        self.enabled
-            && self.starts_on.is_none_or(|start| day >= start)
-            && self.ends_on.is_none_or(|end| day <= end)
     }
 }
 
@@ -55,40 +49,11 @@ struct StoredWindow {
     ends_on: Option<String>,
 }
 
-impl StoredWindow {
-    fn active(&self, day: NaiveDate) -> Result<bool> {
-        let parse = |value: Option<&str>| {
-            value
-                .map(|text| {
-                    NaiveDate::parse_from_str(text, "%Y-%m-%d")
-                        .map_err(|_| Error::bad("默认规则日期格式无效"))
-                })
-                .transpose()
-        };
-        Ok(Window {
-            enabled: self.enabled,
-            starts_on: parse(self.starts_on.as_deref())?,
-            ends_on: parse(self.ends_on.as_deref())?,
-        }
-        .active(day))
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 pub(super) struct ProductInput {
     #[serde(flatten)]
     pub(super) window: Window,
     pub(super) tiers: Vec<Tier>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct Tier {
-    pub(super) buy_quantity: i64,
-    pub(super) gift_product_id: i64,
-    pub(super) gift_quantity: i64,
-    pub(super) label: String,
-    pub(super) repeat: bool,
-    pub(super) max_uses: Option<i64>,
 }
 
 #[derive(FromRow)]
@@ -110,8 +75,25 @@ pub(super) struct ProductDefaults {
 }
 
 impl ProductDefaults {
-    pub(super) fn select_gift(&self, day: NaiveDate, quantity: i64) -> Result<Option<GiftRule>> {
-        if !self.window.active(day)? {
+    #[cfg(test)]
+    pub(super) fn select_gift(
+        &self,
+        day: NaiveDate,
+        quantity: i64,
+    ) -> Result<Option<super::rebate_gift_rules::GiftHit>> {
+        let day = day.to_string();
+        if !self.window.enabled
+            || self
+                .window
+                .starts_on
+                .as_deref()
+                .is_some_and(|start| day.as_str() < start)
+            || self
+                .window
+                .ends_on
+                .as_deref()
+                .is_some_and(|end| day.as_str() > end)
+        {
             return Ok(None);
         }
         Ok(self
@@ -119,14 +101,14 @@ impl ProductDefaults {
             .iter()
             .filter(|tier| tier.buy_quantity <= quantity)
             .max_by_key(|tier| tier.buy_quantity)
-            .map(|tier| GiftRule {
+            .map(|tier| super::rebate_gift_rules::GiftHit {
                 label: tier.label.clone(),
-                buy_product_id: self.product_id,
                 buy_quantity: tier.buy_quantity,
                 gift_product_id: tier.gift_product_id,
                 gift_quantity: tier.gift_quantity,
                 repeat: tier.repeat,
                 max_uses: tier.max_uses,
+                source: rebate_gift_rules::SOURCE_GIFT_ALL.into(),
             }))
     }
 }
@@ -143,29 +125,18 @@ impl TryFrom<StoredProduct> for ProductDefaults {
     }
 }
 
-pub(super) async fn category_rate(
-    db: &mut SqliteConnection,
-    key: Option<&str>,
-    day: NaiveDate,
-) -> Result<Option<i64>> {
-    let Some(key) = key else { return Ok(None) };
-    let row =
-        sqlx::query_as::<_, Category>("SELECT * FROM customer_category_rebates WHERE category=?")
-            .bind(key)
-            .fetch_optional(db)
-            .await?;
-    match row {
-        Some(category) if category.window.active(day)? => Ok(Some(category.rate_bps)),
-        _ => Ok(None),
-    }
-}
-
+#[cfg(test)]
 pub(super) async fn products(
     db: &mut SqliteConnection,
     ids: Vec<i64>,
-) -> Result<HashMap<i64, ProductDefaults>> {
-    let mut query =
-        sqlx::QueryBuilder::new("SELECT * FROM product_gift_defaults WHERE product_id IN (");
+) -> Result<std::collections::HashMap<i64, ProductDefaults>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut query = sqlx::QueryBuilder::new(
+        "SELECT product_id,enabled,starts_on,ends_on,tiers_json,updated_at FROM gift_rules_v2
+         WHERE scope='all' AND product_id IN (",
+    );
     let mut separated = query.separated(",");
     for id in ids {
         separated.push_bind(id);
@@ -188,12 +159,16 @@ pub(super) async fn save_category(
     State(db): State<SqlitePool>,
     Json(input): Json<CategoryInput>,
 ) -> Result<axum::http::StatusCode> {
-    rules::require_admin(user)?;
-    upsert_category(&mut *db.acquire().await?, input).await?;
+    rules::require_admin(user.clone())?;
+    upsert_category(&mut *db.acquire().await?, &user.username, input).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn upsert_category(db: &mut SqliteConnection, input: CategoryInput) -> Result<()> {
+pub(super) async fn upsert_category(
+    db: &mut SqliteConnection,
+    actor: &str,
+    input: CategoryInput,
+) -> Result<()> {
     let key = input.category.trim();
     if key.is_empty()
         || key.chars().count() > 120
@@ -203,18 +178,23 @@ pub(super) async fn upsert_category(db: &mut SqliteConnection, input: CategoryIn
         return Err(Error::bad("请输入有效的客户类别标识和返利比例"));
     }
     input.window.validate()?;
-    sqlx::query(
-        "INSERT INTO customer_category_rebates VALUES (?,?,?,?,?,?)
-         ON CONFLICT(category) DO UPDATE SET rate_bps=excluded.rate_bps,enabled=excluded.enabled,
-         starts_on=excluded.starts_on,ends_on=excluded.ends_on,updated_at=excluded.updated_at",
+    rebate_gift_rules::upsert_rebate(
+        db,
+        rebate_gift_rules::RebateSave {
+            scope: "category".into(),
+            category: Some(key.to_owned()),
+            customer_id: None,
+            product_id: None,
+            type_id: super::rebate_types::NORMAL,
+            rate_bps: input.rate_bps,
+            per_unit_cents: None,
+            enabled: input.window.enabled,
+            starts_on: input.window.starts_on,
+            ends_on: input.window.ends_on,
+        },
+        actor,
+        "legacy",
     )
-    .bind(key)
-    .bind(input.rate_bps)
-    .bind(input.window.enabled)
-    .bind(input.window.starts_on.map(|d| d.to_string()))
-    .bind(input.window.ends_on.map(|d| d.to_string()))
-    .bind(local_time().to_rfc3339())
-    .execute(db)
     .await?;
     Ok(())
 }
@@ -225,54 +205,37 @@ pub(super) async fn save_product(
     Path(id): Path<i64>,
     Json(input): Json<ProductInput>,
 ) -> Result<axum::http::StatusCode> {
-    rules::require_admin(user)?;
-    upsert_product(&mut *db.acquire().await?, id, input).await?;
+    rules::require_admin(user.clone())?;
+    upsert_product(&mut *db.acquire().await?, &user.username, id, input).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn upsert_product(
     db: &mut SqliteConnection,
+    actor: &str,
     id: i64,
-    mut input: ProductInput,
+    input: ProductInput,
 ) -> Result<()> {
-    if !rules::valid_id(id)
-        || input.tiers.len() > 25
-        || (input.window.enabled && input.tiers.is_empty())
-    {
-        return Err(Error::bad("请输入有效商品 ID；启用时需设置 1 至 25 个档位"));
+    if !rules::valid_id(id) {
+        return Err(Error::bad("请输入有效商品 ID"));
     }
     input.window.validate()?;
-    let mut quantities = HashSet::new();
-    for tier in &mut input.tiers {
-        tier.label = tier.label.trim().to_owned();
-        if !rules::valid_id(tier.gift_product_id)
-            || !(1..=100_000).contains(&tier.buy_quantity)
-            || !(1..=100_000).contains(&tier.gift_quantity)
-            || tier
-                .max_uses
-                .is_some_and(|cap| !(1..=100_000).contains(&cap))
-            || (!tier.repeat && tier.max_uses.is_some())
-            || !(1..=120).contains(&tier.label.chars().count())
-            || !quantities.insert(tier.buy_quantity)
-        {
-            return Err(Error::bad(
-                "档位数量、赠品、名称或上限无效，买入门槛不能重复",
-            ));
-        }
-    }
-    input.tiers.sort_by_key(|tier| tier.buy_quantity);
-    sqlx::query(
-        "INSERT INTO product_gift_defaults VALUES (?,?,?,?,?,?)
-        ON CONFLICT(product_id) DO UPDATE SET enabled=excluded.enabled,starts_on=excluded.starts_on,
-        ends_on=excluded.ends_on,tiers_json=excluded.tiers_json,updated_at=excluded.updated_at",
+    let enabled = input.window.enabled;
+    rebate_gift_rules::upsert_gift(
+        db,
+        rebate_gift_rules::GiftSave {
+            scope: "all".into(),
+            customer_id: None,
+            product_id: id,
+            no_auto_gift: false,
+            enabled,
+            starts_on: input.window.starts_on,
+            ends_on: input.window.ends_on,
+            tiers: input.tiers,
+        },
+        actor,
+        "legacy",
     )
-    .bind(id)
-    .bind(input.window.enabled)
-    .bind(input.window.starts_on.map(|d| d.to_string()))
-    .bind(input.window.ends_on.map(|d| d.to_string()))
-    .bind(serde_json::to_string(&input.tiers)?)
-    .bind(local_time().to_rfc3339())
-    .execute(db)
     .await?;
     Ok(())
 }
@@ -282,14 +245,19 @@ pub(super) async fn remove_product(
     State(db): State<SqlitePool>,
     Path(id): Path<i64>,
 ) -> Result<axum::http::StatusCode> {
-    rules::require_admin(user)?;
+    rules::require_admin(user.clone())?;
     if !rules::valid_id(id) {
         return Err(Error::bad("请输入有效商品 ID"));
     }
-    sqlx::query("DELETE FROM product_gift_defaults WHERE product_id=?")
-        .bind(id)
-        .execute(&db)
-        .await?;
+    if let Some(row) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT id,version FROM gift_rules_v2 WHERE scope='all' AND product_id=?",
+    )
+    .bind(id)
+    .fetch_optional(&db)
+    .await?
+    {
+        rebate_gift_rules::delete_gift(&mut *db.acquire().await?, row.0, &user.username).await?;
+    }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -298,12 +266,15 @@ pub(super) async fn list(
     State(db): State<SqlitePool>,
 ) -> Result<Json<serde_json::Value>> {
     rules::require_admin(user)?;
-    let categories =
-        sqlx::query_as::<_, Category>("SELECT * FROM customer_category_rebates ORDER BY category")
-            .fetch_all(&db)
-            .await?;
+    let categories = sqlx::query_as::<_, Category>(
+        "SELECT category,rate_bps,enabled,starts_on,ends_on,updated_at FROM rebate_rules
+         WHERE scope='category' AND type_id=1 ORDER BY category",
+    )
+    .fetch_all(&db)
+    .await?;
     let products = sqlx::query_as::<_, StoredProduct>(
-        "SELECT * FROM product_gift_defaults ORDER BY product_id",
+        "SELECT product_id,enabled,starts_on,ends_on,tiers_json,updated_at FROM gift_rules_v2
+         WHERE scope='all' ORDER BY product_id",
     )
     .fetch_all(&db)
     .await?

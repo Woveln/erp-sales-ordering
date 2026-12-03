@@ -75,61 +75,8 @@ export function ZhibangSettings({ useResource, api }) {
       </p>}
       {connection && <SyncAccount key={connection.url} api={api} connection={connection} />}
     </section>
-    <AdminMembers useResource={useResource} api={api} />
     <AdvancedSettings useResource={useResource} api={api} />
   </div>
-}
-
-function AdminMembers({ useResource, api }) {
-  const path = '/admin/members'
-  const resource = useResource(path)
-  const [username, setUsername] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [message, setMessage] = useState('')
-
-  async function change(member, remove) {
-    if (remove && !window.confirm(`移除 ${member} 的管理员权限？`)) return
-    setBusy(true)
-    setError('')
-    setMessage('')
-    try {
-      await api(path, { username: member }, remove ? 'DELETE' : 'POST')
-      if (!remove) setUsername('')
-      setMessage(remove ? '管理员权限已移除。' : '已添加管理员。成员可刷新页面查看设置入口。')
-      resource.refresh()
-    } catch (err) { setError(err.message) }
-    finally { setBusy(false) }
-  }
-
-  return <section className="card rule-form">
-    <div className="card-title"><h2>管理员成员</h2>
-      <p className="muted">成员用自己的智邦账号登录，可管理全部订单、规则、报表和系统设置。</p></div>
-    <form onSubmit={event => { event.preventDefault(); change(username.trim(), false) }}>
-      <fieldset disabled={busy || !resource.value}>
-        <div className="settings-fields settings-pair">
-          <label>智邦登录账号<input required maxLength={200} value={username}
-            onChange={event => setUsername(event.target.value)} /></label>
-        </div>
-        <div className="rule-actions">
-          <button className="button primary" type="submit" disabled={!username.trim()}>添加管理员</button>
-        </div>
-      </fieldset>
-    </form>
-    {(resource.error || error) && <p className="inline-alert error" role="alert">{resource.error || error}</p>}
-    {message && <p className="inline-alert success" role="status">{message}</p>}
-    <div className="table-scroll"><table>
-      <thead><tr><th>账号</th><th>操作</th></tr></thead>
-      <tbody>
-        <tr><td>admin</td><td>内置管理员</td></tr>
-        {resource.value?.map(member => <tr key={member}>
-          <td>{member}</td>
-          <td><button type="button" className="text-button danger-text" disabled={busy}
-            onClick={() => change(member, true)}>移除</button></td>
-        </tr>)}
-      </tbody>
-    </table></div>
-  </section>
 }
 
 const syncPath = '/admin/zhibang-settings/sync-account'

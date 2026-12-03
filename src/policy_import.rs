@@ -1,7 +1,7 @@
 use crate::{
     Error, Identity, Result,
     default_rules::{self, CategoryInput, ProductInput, Tier, Window},
-    rebate_types, rules,
+    rebate_gift_rules, rebate_types, rules,
 };
 use axum::{
     Json,
@@ -44,6 +44,33 @@ const REBATE: [&str; 5] = [
     "method",
     "value",
 ];
+const REBATE_RULES: [&str; 10] = [
+    "适用范围",
+    "客户类别",
+    "客户ID",
+    "销售商品ID",
+    "返利种类",
+    "返利方式",
+    "返利值",
+    "启用规则",
+    "生效日",
+    "截止日",
+];
+const GIFT_RULES: [&str; 13] = [
+    "适用范围",
+    "客户ID",
+    "销售商品ID",
+    "自动搭赠安排",
+    "买入门槛",
+    "赠品商品ID",
+    "每档赠送数量",
+    "规则名称",
+    "赠送方式",
+    "单订单最多触发次数",
+    "启用规则",
+    "生效日",
+    "截止日",
+];
 
 #[derive(Deserialize)]
 pub(super) struct ImportInput {
@@ -61,19 +88,24 @@ pub(super) async fn import(
     Path(kind): Path<String>,
     Json(input): Json<ImportInput>,
 ) -> Result<Json<ImportResult>> {
-    rules::require_admin(identity)?;
+    rules::require_admin(identity.clone())?;
+    let actor = identity.username.clone();
     let columns: &[&str] = match kind.as_str() {
         "category" => &CATEGORY,
         "product" => &PRODUCT,
         "rebate" => &REBATE,
+        "rebate-rules" => &REBATE_RULES,
+        "gift-rules" => &GIFT_RULES,
         _ => return Err(Error::missing("未知的政策导入类型")),
     };
     let rows = parse(&input.csv, columns)?;
     let mut transaction = db.begin().await?;
     let count = match kind.as_str() {
-        "category" => import_categories(&mut transaction, rows).await?,
-        "product" => import_products(&mut transaction, rows).await?,
-        _ => import_rebates(&mut transaction, rows).await?,
+        "category" => import_categories(&mut transaction, rows, &actor).await?,
+        "product" => import_products(&mut transaction, rows, &actor).await?,
+        "rebate" => import_rebates(&mut transaction, rows, &actor).await?,
+        "rebate-rules" => import_rebate_rules(&mut transaction, rows, &actor).await?,
+        _ => import_gift_rules(&mut transaction, rows, &actor).await?,
     };
     transaction.commit().await?;
     Ok(Json(ImportResult { count }))
@@ -99,6 +131,14 @@ impl CsvRow {
             .ok()
             .filter(|id| rules::valid_id(*id))
             .ok_or_else(|| self.error(&format!("{label}必须是有效的智邦 ID")))
+    }
+
+    fn optional_id(&self, index: usize, label: &str) -> Result<Option<i64>> {
+        if self.text(index).is_empty() {
+            Ok(None)
+        } else {
+            self.id(index, label).map(Some)
+        }
     }
 
     fn quantity(&self, index: usize, label: &str) -> Result<i64> {
@@ -233,7 +273,11 @@ fn decimal_hundredths(value: &str) -> Option<i64> {
     whole.checked_add(fraction_value)
 }
 
-async fn import_categories(conn: &mut SqliteConnection, rows: Vec<CsvRow>) -> Result<usize> {
+async fn import_categories(
+    conn: &mut SqliteConnection,
+    rows: Vec<CsvRow>,
+    actor: &str,
+) -> Result<usize> {
     let mut keys = HashSet::new();
     for row in rows {
         let category = row.text(0).to_owned();
@@ -245,14 +289,18 @@ async fn import_categories(conn: &mut SqliteConnection, rows: Vec<CsvRow>) -> Re
             rate_bps: row.amount(1, "返利比例（%）", 10_000)?,
             window: row.window(2)?,
         };
-        default_rules::upsert_category(conn, input)
+        default_rules::upsert_category(conn, actor, input)
             .await
             .map_err(|e| row_error(row.line, e))?;
     }
     Ok(keys.len())
 }
 
-async fn import_products(conn: &mut SqliteConnection, rows: Vec<CsvRow>) -> Result<usize> {
+async fn import_products(
+    conn: &mut SqliteConnection,
+    rows: Vec<CsvRow>,
+    actor: &str,
+) -> Result<usize> {
     let mut products = BTreeMap::new();
     for row in rows {
         let id = row.id(0, "销售商品 ID")?;
@@ -303,14 +351,18 @@ async fn import_products(conn: &mut SqliteConnection, rows: Vec<CsvRow>) -> Resu
     }
     let count = products.len();
     for (id, (line, product)) in products {
-        default_rules::upsert_product(conn, id, product)
+        default_rules::upsert_product(conn, actor, id, product)
             .await
             .map_err(|e| row_error(line, e))?;
     }
     Ok(count)
 }
 
-async fn import_rebates(conn: &mut SqliteConnection, rows: Vec<CsvRow>) -> Result<usize> {
+async fn import_rebates(
+    conn: &mut SqliteConnection,
+    rows: Vec<CsvRow>,
+    _actor: &str,
+) -> Result<usize> {
     let mut keys = HashSet::new();
     for row in rows {
         let customer_id = row.id(0, "客户 ID")?;
@@ -340,6 +392,185 @@ async fn import_rebates(conn: &mut SqliteConnection, rows: Vec<CsvRow>) -> Resul
     Ok(keys.len())
 }
 
+async fn import_rebate_rules(
+    conn: &mut SqliteConnection,
+    rows: Vec<CsvRow>,
+    actor: &str,
+) -> Result<usize> {
+    let mut keys = HashSet::new();
+    let mut count = 0;
+    for row in rows {
+        let scope = match row.text(0) {
+            "客户类别" => "category",
+            "客户全部商品" => "customer_all",
+            "客户指定商品" => "customer_product",
+            _ => {
+                return Err(
+                    row.error("适用范围请填写「客户类别」「客户全部商品」或「客户指定商品」")
+                );
+            }
+        };
+        let category = match row.text(1) {
+            "" => None,
+            value => Some(value.to_owned()),
+        };
+        let customer_id = row.optional_id(2, "客户 ID")?;
+        let product_id = row.optional_id(3, "销售商品 ID")?;
+        let type_id = rebate_types::type_id(conn, row.text(4))
+            .await
+            .map_err(|e| row_error(row.line, e))?;
+        let (rate_bps, per_unit_cents) = match row.text(5) {
+            "成交额比例" => (row.amount(6, "返利比例（%）", 10_000)?, None),
+            "销售单位定额" => (0, Some(row.amount(6, "每销售单位返利（元）", 1_000_000)?)),
+            _ => return Err(row.error("返利方式请填写「成交额比例」或「销售单位定额」")),
+        };
+        let enabled = row.boolean(7, "启用规则", true)?;
+        let starts_on = row.date(8, "生效日")?;
+        let ends_on = row.date(9, "截止日")?;
+        let key = (
+            scope.to_owned(),
+            category.clone(),
+            customer_id,
+            product_id,
+            type_id,
+        );
+        if !keys.insert(key) {
+            return Err(row.error("同一返利规则的适用范围与客户/商品/类别重复"));
+        }
+        rebate_gift_rules::upsert_rebate(
+            conn,
+            rebate_gift_rules::RebateSave {
+                scope: scope.to_owned(),
+                category,
+                customer_id,
+                product_id,
+                type_id,
+                rate_bps,
+                per_unit_cents,
+                enabled,
+                starts_on,
+                ends_on,
+            },
+            actor,
+            "import",
+        )
+        .await
+        .map_err(|e| row_error(row.line, e))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+struct GiftGroup {
+    line: u64,
+    enabled: bool,
+    starts_on: Option<NaiveDate>,
+    ends_on: Option<NaiveDate>,
+    no_auto_gift: bool,
+    tiers: Vec<Tier>,
+    thresholds: HashSet<i64>,
+}
+
+async fn import_gift_rules(
+    conn: &mut SqliteConnection,
+    rows: Vec<CsvRow>,
+    actor: &str,
+) -> Result<usize> {
+    let mut groups: BTreeMap<(String, Option<i64>, i64), GiftGroup> = BTreeMap::new();
+    for row in rows {
+        let scope = match row.text(0) {
+            "所有客户" => "all",
+            "指定客户" => "customer",
+            _ => return Err(row.error("适用范围请填写「所有客户」或「指定客户」")),
+        };
+        let customer_id = row.optional_id(1, "客户 ID")?;
+        let product_id = row.id(2, "销售商品 ID")?;
+        let no_auto_gift = match row.text(3) {
+            "按本页档位赠送" => false,
+            "不自动搭赠" => true,
+            _ => {
+                return Err(row.error("自动搭赠安排请填写「按本页档位赠送」或「不自动搭赠」"));
+            }
+        };
+        let enabled = row.boolean(10, "启用规则", true)?;
+        let starts_on = row.date(11, "生效日")?;
+        let ends_on = row.date(12, "截止日")?;
+        if matches!((starts_on, ends_on), (Some(start), Some(end)) if start > end) {
+            return Err(row.error("生效日期不能晚于截止日期"));
+        }
+        let key = (scope.to_owned(), customer_id, product_id);
+        let group = groups.entry(key).or_insert(GiftGroup {
+            line: row.line,
+            enabled,
+            starts_on,
+            ends_on,
+            no_auto_gift,
+            tiers: Vec::new(),
+            thresholds: HashSet::new(),
+        });
+        if group.enabled != enabled
+            || group.starts_on != starts_on
+            || group.ends_on != ends_on
+            || group.no_auto_gift != no_auto_gift
+        {
+            return Err(row.error("同一搭赠规则的启用状态、生效区间与安排必须一致"));
+        }
+        if no_auto_gift {
+            continue;
+        }
+        let label = row.text(7);
+        if !(1..=120).contains(&label.chars().count()) || label.chars().any(char::is_control) {
+            return Err(row.error("规则名称必须为 1 至 120 个字符"));
+        }
+        let repeat = match row.text(8) {
+            "每满门槛赠一次" => true,
+            "达标只赠一次" => false,
+            _ => return Err(row.error("赠送方式请填写「每满门槛赠一次」或「达标只赠一次」")),
+        };
+        let max_uses = if row.text(9).is_empty() {
+            None
+        } else {
+            Some(row.quantity(9, "单订单最多触发次数")?)
+        };
+        if !repeat && max_uses.is_some() {
+            return Err(row.error("只有循环赠送可以填写单订单最多触发次数"));
+        }
+        let buy_quantity = row.quantity(4, "买入门槛")?;
+        if group.tiers.len() >= 25 || !group.thresholds.insert(buy_quantity) {
+            return Err(row.error("同一商品最多 25 档，并且买入门槛不能重复"));
+        }
+        group.tiers.push(Tier {
+            buy_quantity,
+            gift_product_id: row.id(5, "赠品商品 ID")?,
+            gift_quantity: row.quantity(6, "每档赠送数量")?,
+            label: label.to_owned(),
+            repeat,
+            max_uses,
+        });
+    }
+    let count = groups.len();
+    for ((scope, customer_id, product_id), group) in groups {
+        rebate_gift_rules::upsert_gift(
+            conn,
+            rebate_gift_rules::GiftSave {
+                scope,
+                customer_id,
+                product_id,
+                no_auto_gift: group.no_auto_gift,
+                enabled: group.enabled,
+                starts_on: group.starts_on,
+                ends_on: group.ends_on,
+                tiers: group.tiers,
+            },
+            actor,
+            "import",
+        )
+        .await
+        .map_err(|e| row_error(group.line, e))?;
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,8 +588,8 @@ mod tests {
                 Identity {
                     username: "policy-operator".into(),
                     token: None,
-                    admin: false,
-                    policy_operator: true,
+                    admin: true,
+                    review_finance: false,
                     access: Default::default(),
                 },
                 State(db.clone()),
@@ -373,10 +604,12 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(categories.count, 1);
-        let rate: i64 = sqlx::query_scalar("SELECT rate_bps FROM customer_category_rebates")
-            .fetch_one(&db)
-            .await
-            .unwrap();
+        let rate: i64 = sqlx::query_scalar(
+            "SELECT rate_bps FROM rebate_rules WHERE scope='category' AND category='渠道A'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert_eq!(rate, 250);
 
         let gifts = submit(
@@ -415,5 +648,167 @@ mod tests {
         assert_eq!(policies.len(), 2);
         assert_eq!(policies[0].rate.rate_bps, 235);
         assert_eq!(policies[1].rate.per_unit_cents, Some(120));
+    }
+
+    #[tokio::test]
+    async fn imports_chinese_rebate_and_gift_templates() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        sqlx::query("INSERT INTO rebate_types(name) VALUES('陈列费')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let submit = |kind: &str, columns: &[&str], records: &str| {
+            import(
+                Identity {
+                    username: "admin".into(),
+                    token: None,
+                    admin: true,
+                    review_finance: false,
+                    access: Default::default(),
+                },
+                State(db.clone()),
+                Path(kind.to_owned()),
+                Json(ImportInput {
+                    csv: format!("\u{feff}{}\r\n{records}", columns.join(",")),
+                }),
+            )
+        };
+        let rebate_csv = [
+            [
+                "客户类别",
+                "经销商",
+                "",
+                "",
+                "正常返利",
+                "成交额比例",
+                "2.50",
+                "是",
+                "2026-01-01",
+                "2026-12-31",
+            ],
+            [
+                "客户全部商品",
+                "",
+                "101",
+                "",
+                "正常返利",
+                "成交额比例",
+                "3.00",
+                "是",
+                "",
+                "",
+            ],
+            [
+                "客户指定商品",
+                "",
+                "101",
+                "2528",
+                "陈列费",
+                "销售单位定额",
+                "1.20",
+                "是",
+                "",
+                "",
+            ],
+        ]
+        .iter()
+        .map(|row| row.join(","))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+        let rebates = submit("rebate-rules", &REBATE_RULES, &rebate_csv)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(rebates.count, 3);
+        let category: i64 = sqlx::query_scalar(
+            "SELECT rate_bps FROM rebate_rules WHERE scope='category' AND category='经销商'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(category, 250);
+        let per_unit: Option<i64> = sqlx::query_scalar(
+            "SELECT per_unit_cents FROM rebate_rules WHERE scope='customer_product' AND product_id=2528",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(per_unit, Some(120));
+
+        let gift_csv = [
+            [
+                "指定客户",
+                "101",
+                "2528",
+                "按本页档位赠送",
+                "5",
+                "2529",
+                "1",
+                "买五赠一",
+                "每满门槛赠一次",
+                "2",
+                "是",
+                "",
+                "",
+            ],
+            [
+                "指定客户",
+                "101",
+                "2528",
+                "按本页档位赠送",
+                "10",
+                "2529",
+                "3",
+                "买十赠三",
+                "达标只赠一次",
+                "",
+                "是",
+                "",
+                "",
+            ],
+            [
+                "所有客户",
+                "",
+                "2528",
+                "不自动搭赠",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "是",
+                "",
+                "",
+            ],
+        ]
+        .iter()
+        .map(|row| row.join(","))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+        let gifts = submit("gift-rules", &GIFT_RULES, &gift_csv)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(gifts.count, 2);
+        let tiers: String = sqlx::query_scalar(
+            "SELECT tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=101 AND product_id=2528",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let tiers: Vec<Tier> = serde_json::from_str(&tiers).unwrap();
+        assert_eq!(tiers.len(), 2);
+        assert_eq!(tiers[0].buy_quantity, 5);
+        assert!(tiers[0].repeat);
+        assert_eq!(tiers[0].max_uses, Some(2));
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT no_auto_gift FROM gift_rules_v2 WHERE scope='all' AND product_id=2528",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(blocked);
     }
 }

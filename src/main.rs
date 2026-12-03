@@ -1,3 +1,4 @@
+mod accounts;
 mod audit;
 mod auth;
 mod catalog;
@@ -11,6 +12,7 @@ mod fulfillment;
 mod launch;
 mod manual_terms;
 mod policy_import;
+mod rebate_gift_rules;
 mod rebate_types;
 use auth::{Auth, Identity};
 mod reports;
@@ -359,13 +361,7 @@ fn validate(input: &OrderInput) -> Result<()> {
     if input.remark.chars().count() > 200 {
         return Err(Error::bad("备注不可超过 200 字"));
     }
-    if input.order_number.as_ref().is_some_and(|number| {
-        number.trim().is_empty()
-            || number.trim().chars().count() > 50
-            || number.chars().any(char::is_control)
-    }) {
-        return Err(Error::bad("开单编号须为 1 至 50 个字符且不可包含控制字符"));
-    }
+    // 订单编号由系统按日生成，客户端传入的 order_number 仅为旧请求体兼容而保留。
     let header = &input.header;
     for (value, limit, label) in [
         (&header.department, 100, "所属部门"),
@@ -529,17 +525,6 @@ impl FromRef<AppState> for SqlitePool {
     }
 }
 
-#[derive(Clone, FromRow)]
-struct GiftRule {
-    label: String,
-    buy_product_id: i64,
-    buy_quantity: i64,
-    gift_product_id: i64,
-    gift_quantity: i64,
-    repeat: bool,
-    max_uses: Option<i64>,
-}
-
 async fn calculate(
     state: &AppState,
     identity: &Identity,
@@ -575,65 +560,47 @@ async fn calculate(
         header.business_type = "正常".into();
     }
     let mut policy_read = state.db.begin().await?;
-    let rebate_policies = rebate_types::for_customer(&mut policy_read, customer.id).await?;
     let day = local_time().date_naive();
-    let legacy_rebate =
-        sqlx::query_scalar::<_, i64>("SELECT rate_bps FROM rebate_rates WHERE customer_id=?")
-            .bind(customer.id)
-            .fetch_optional(&mut *policy_read)
-            .await?;
-    let category_rate =
-        default_rules::category_rate(&mut policy_read, customer.category.as_deref(), day).await?;
-    let (rebate_bps, rebate_source) = match (legacy_rebate, category_rate) {
-        (Some(rate), _) => (rate, Some("customer_default")),
-        (None, Some(rate)) => (rate, Some("category_default")),
-        _ => (0, None),
-    };
-    let rules = sqlx::query_as::<_, GiftRule>(
-        "SELECT label,buy_product_id,buy_quantity,gift_product_id,gift_quantity,1 AS repeat,NULL AS max_uses
-          FROM gift_rules ORDER BY buy_quantity DESC,id",
-    )
-    .fetch_all(&mut *policy_read)
-    .await?;
-    let scoped = rules::for_customer(&mut policy_read, customer.id, day)
-        .await?
-        .into_iter()
-        .map(|rule| (rule.product_id, rule))
-        .collect::<std::collections::HashMap<_, _>>();
-    let product_defaults = default_rules::products(
+    let products = input
+        .items
+        .iter()
+        .map(|item| item.product_id)
+        .collect::<Vec<_>>();
+    let rebates = rebate_gift_rules::resolve_rebates(
         &mut policy_read,
-        input.items.iter().map(|item| item.product_id).collect(),
+        customer.id,
+        customer.category.as_deref(),
+        &products,
+        day,
+    )
+    .await?;
+    let gifts = rebate_gift_rules::resolve_gifts(
+        &mut policy_read,
+        customer.id,
+        &input
+            .items
+            .iter()
+            .map(|item| (item.product_id, item.quantity))
+            .collect::<Vec<_>>(),
+        day,
     )
     .await?;
     let freight_rates = freight::for_customer(&mut policy_read, customer.id).await?;
     policy_read.commit().await?;
+    let rebate_bps = rebates
+        .values()
+        .filter_map(|entries| entries.get(&rebate_types::NORMAL))
+        .find(|hit| hit.source != rebate_gift_rules::SOURCE_CUSTOMER_PRODUCT)
+        .map_or(0, |hit| hit.rate_bps);
     let mut ids = input
         .items
         .iter()
         .map(|item| item.product_id)
         .collect::<Vec<_>>();
-    let mut effective_rules = Vec::new();
     for item in &input.items {
-        let (rule, source) = match (
-            scoped.get(&item.product_id),
-            product_defaults.get(&item.product_id),
-        ) {
-            (Some(rule), _) => (rule.gift(item.quantity), "customer_product"),
-            (None, Some(plan)) => (plan.select_gift(day, item.quantity)?, "product_default"),
-            (None, None) => (
-                rules
-                    .iter()
-                    .find(|r| {
-                        r.buy_product_id == item.product_id && r.buy_quantity <= item.quantity
-                    })
-                    .cloned(),
-                "legacy_product_default",
-            ),
-        };
-        if let Some(rule) = &rule {
+        if let Some(rule) = gifts.get(&item.product_id) {
             ids.push(rule.gift_product_id);
         }
-        effective_rules.push((rule, source));
     }
     if let Some(terms) = &input.manual_terms {
         ids.extend(terms.gifts.iter().map(|gift| gift.product_id));
@@ -655,7 +622,7 @@ async fn calculate(
     let mut product_rebate_bps = std::collections::BTreeMap::new();
     let mut product_rebate_per_unit_cents = std::collections::BTreeMap::new();
     let mut lines = Vec::new();
-    for (item, (rule, gift_source)) in input.items.iter().zip(effective_rules) {
+    for item in &input.items {
         let p = &products[&item.product_id];
         if p.price_cents == 0 {
             return Err(Error::bad("销售商品缺少有效成交价，零价商品只能作为搭赠"));
@@ -686,21 +653,20 @@ async fn calculate(
             freight_rates.get(&item.product_id).copied().unwrap_or(0) * item.quantity;
         freight_cents += sale.freight_cents;
         let amount = sale.price_cents * item.quantity;
-        let scoped_rule = scoped.get(&item.product_id);
+        let normal = rebates
+            .get(&item.product_id)
+            .and_then(|entries| entries.get(&rebate_types::NORMAL));
         total += amount;
-        if let Some(per_unit) = scoped_rule.and_then(|rule| rule.rebate_per_unit_cents) {
-            product_rebate_per_unit_cents.insert(item.product_id, per_unit);
-        } else {
-            let rate = scoped_rule.map_or(rebate_bps, |rule| rule.rebate_bps);
-            product_rebate_bps.insert(item.product_id, rate);
+        if let Some(hit) = normal {
+            if let Some(per_unit) = hit.per_unit_cents {
+                product_rebate_per_unit_cents.insert(item.product_id, per_unit);
+            } else {
+                product_rebate_bps.insert(item.product_id, hit.rate_bps);
+            }
+            sale.rule_source = Some(hit.source.clone());
         }
-        sale.rule_source = if scoped.contains_key(&item.product_id) {
-            Some("customer_product".into())
-        } else {
-            rebate_source.map(str::to_owned)
-        };
         lines.push(sale);
-        if let Some(rule) = rule {
+        if let Some(rule) = gifts.get(&item.product_id) {
             let uses = if rule.repeat {
                 (item.quantity / rule.buy_quantity).min(rule.max_uses.unwrap_or(i64::MAX))
             } else {
@@ -713,7 +679,7 @@ async fn calculate(
             let mut line = Line::new(&products[&rule.gift_product_id], quantity, true);
             line.policy = Some(rule.label.clone());
             line.source_product_id = Some(item.product_id);
-            line.rule_source = Some(gift_source.into());
+            line.rule_source = Some(rule.source.clone());
             line.warehouse.clone_from(&item.warehouse);
             line.storage_location.clone_from(&item.storage_location);
             line.outbound_method.clone_from(&item.outbound_method);
@@ -749,6 +715,22 @@ async fn calculate(
         return Err(Error::bad("整单优惠不可超过商品金额"));
     }
     allocate_discount(&mut lines, discount_cents, total);
+    let mut rebate_policies = Vec::new();
+    for (product_id, entries) in &rebates {
+        for (type_id, hit) in entries {
+            if *type_id != rebate_types::NORMAL {
+                rebate_policies.push(rebate_types::Policy {
+                    customer_id: customer.id,
+                    product_id: *product_id,
+                    rate: rebate_types::Rate {
+                        type_id: *type_id,
+                        rate_bps: hit.rate_bps,
+                        per_unit_cents: hit.per_unit_cents,
+                    },
+                });
+            }
+        }
+    }
     let rebate_by_type = rebate_types::calculate(
         &lines,
         &rebate_policies,
@@ -875,7 +857,7 @@ async fn quote(
 
 const ORDER_SCOPE: &str =
     "o.deleted_at IS NULL AND (? OR (CASE WHEN ? IS NOT NULL THEN o.customer_id=?
-    ELSE o.created_by=? OR o.customer_id IN (SELECT value FROM json_each(?)) END))";
+    ELSE o.created_by=? END))";
 
 async fn read_order(conn: &mut SqliteConnection, id: &str, identity: &Identity) -> Result<Order> {
     sqlx::query_as::<_, Order>(&format!("{ORDER_FIELDS} WHERE o.id=? AND {ORDER_SCOPE}"))
@@ -884,7 +866,6 @@ async fn read_order(conn: &mut SqliteConnection, id: &str, identity: &Identity) 
         .bind(identity.customer())
         .bind(identity.customer())
         .bind(identity.owner())
-        .bind(serde_json::to_string(&identity.access.review_customers)?)
         .fetch_optional(conn)
         .await?
         .ok_or_else(|| Error::missing("订单不存在"))
@@ -987,14 +968,7 @@ async fn create_order(
         drafts::remove(&mut tx, &identity, reference).await?;
     }
     let now = local_time();
-    let number = order_number(&state, &input, &now);
-    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM orders WHERE number=?)")
-        .bind(&number)
-        .fetch_one(&mut *tx)
-        .await?
-    {
-        return Err(Error::conflict("开单编号已存在，请修改编号后重试"));
-    }
+    let number = next_order_number(&mut tx, &state.order_number_prefix, &now).await?;
     sqlx::query("INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,remark,request_body,created_by,source)
                  VALUES(?,?,?,'pending',?,?,?,?,?,?,?)")
         .bind(&id).bind(number).bind(input.customer_id).bind(now.to_rfc3339())
@@ -1007,25 +981,36 @@ async fn create_order(
     Ok(Json(visible_order(order, &identity)?))
 }
 
-fn order_number(
-    state: &AppState,
-    input: &OrderInput,
+/// 在订单事务内按 Asia/Shanghai 自然日取下一个订单编号。
+///
+/// 计数表用 UPSERT ... RETURNING 原子递增；递增与订单写入同属一个事务，
+/// 事务回滚不会消耗序号。历史手工编号已占用时继续向后取号，最多尝试 1000 次。
+async fn next_order_number(
+    db: &mut SqliteConnection,
+    prefix: &str,
     now: &chrono::DateTime<FixedOffset>,
-) -> String {
-    input
-        .order_number
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            format!(
-                "{}{}-{}",
-                state.order_number_prefix,
-                now.format("%Y%m%d"),
-                input.request_id.simple()
-            )
-        })
+) -> Result<String> {
+    let day = now.format("%Y%m%d").to_string();
+    for _ in 0..1000 {
+        let seq: i64 = sqlx::query_scalar(
+            "INSERT INTO order_number_counters(day,last_seq) VALUES(?,1)
+             ON CONFLICT(day) DO UPDATE SET last_seq=last_seq+1
+             RETURNING last_seq",
+        )
+        .bind(&day)
+        .fetch_one(&mut *db)
+        .await?;
+        let number = format!("{prefix}{day}-{seq:04}");
+        let taken =
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM orders WHERE number=?)")
+                .bind(&number)
+                .fetch_one(&mut *db)
+                .await?;
+        if !taken {
+            return Ok(number);
+        }
+    }
+    Err(Error::conflict("今日订单编号已全部占用，请次日再试"))
 }
 
 async fn create_contract_order(
@@ -1085,14 +1070,7 @@ async fn create_and_submit(
         return contract_write::submit(identity, State(state), Path(id)).await;
     }
     let now = local_time();
-    let number = order_number(&state, &input, &now);
-    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM orders WHERE number=?)")
-        .bind(&number)
-        .fetch_one(&mut *tx)
-        .await?
-    {
-        return Err(Error::conflict("开单编号已存在，请修改编号后重试"));
-    }
+    let number = next_order_number(&mut tx, &state.order_number_prefix, &now).await?;
     if let Some(reference) = &input.draft {
         drafts::remove(&mut tx, &identity, reference).await?;
     }
@@ -1225,6 +1203,8 @@ async fn resubmit_order(
 #[derive(Deserialize, Default)]
 struct Filters {
     month: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
     customer_id: Option<i64>,
     state: Option<String>,
     search: Option<String>,
@@ -1253,6 +1233,31 @@ fn checked_month(value: Option<String>) -> Result<String> {
     Ok(month)
 }
 
+fn checked_date(value: Option<&str>, label: &str) -> Result<Option<String>> {
+    let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let date = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .ok()
+        .filter(|date| date.format("%Y-%m-%d").to_string() == text)
+        .ok_or_else(|| Error::bad(&format!("{label}格式为 YYYY-MM-DD")))?;
+    Ok(Some(date.format("%Y-%m-%d").to_string()))
+}
+
+fn checked_date_range(
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
+    let from = checked_date(from, "开始日期")?;
+    let to = checked_date(to, "截止日期")?;
+    if let (Some(from), Some(to)) = (&from, &to)
+        && from > to
+    {
+        return Err(Error::bad("开始日期不能晚于截止日期"));
+    }
+    Ok((from, to))
+}
+
 async fn filtered_orders(
     db: &mut SqliteConnection,
     q: Filters,
@@ -1260,6 +1265,7 @@ async fn filtered_orders(
     identity: Option<&Identity>,
 ) -> Result<Vec<Order>> {
     let month = q.month.map(|m| checked_month(Some(m))).transpose()?;
+    let (date_from, date_to) = checked_date_range(q.date_from.as_deref(), q.date_to.as_deref())?;
     let contract_status = q.contract_status.map(|status| match status {
         ContractStatus::Linked => "linked",
         ContractStatus::Pending => "pending",
@@ -1268,6 +1274,8 @@ async fn filtered_orders(
     let gift_filter = q.has_gifts;
     let sql = format!(
         "{ORDER_FIELDS} WHERE (? IS NULL OR substr(o.created_at,1,7)=?)
+        AND (? IS NULL OR substr(o.created_at,1,10)>=?)
+        AND (? IS NULL OR substr(o.created_at,1,10)<=?)
         AND (? IS NULL OR o.customer_id=?) AND (? IS NULL OR o.state=?)
         AND (? IS NULL OR instr(o.number,?)>0 OR (? AND instr(COALESCE(e.zhibang_number,''),?)>0)
              OR instr(json_extract(o.snapshot,'$.customer_name'),?)>0)
@@ -1290,6 +1298,10 @@ async fn filtered_orders(
     Ok(sqlx::query_as::<_, Order>(&sql)
         .bind(&month)
         .bind(&month)
+        .bind(&date_from)
+        .bind(&date_from)
+        .bind(&date_to)
+        .bind(&date_to)
         .bind(q.customer_id)
         .bind(q.customer_id)
         .bind(&q.state)
@@ -1303,9 +1315,6 @@ async fn filtered_orders(
         .bind(identity.and_then(Identity::customer))
         .bind(identity.and_then(Identity::customer))
         .bind(identity.and_then(Identity::owner).or(owner))
-        .bind(serde_json::to_string(identity.map_or(&[][..], |user| {
-            user.access.review_customers.as_slice()
-        }))?)
         .bind(operator)
         .bind(operator)
         .bind(&q.approved_month)
@@ -1708,6 +1717,18 @@ fn app(state: AppState, web: PathBuf) -> Router {
             post(zhibang_settings::test_sync_account),
         )
         .route(
+            "/api/personnel/accounts",
+            get(accounts::list_accounts).post(accounts::create_account),
+        )
+        .route(
+            "/api/personnel/accounts/{username}",
+            axum::routing::delete(accounts::delete_account),
+        )
+        .route(
+            "/api/personnel/accounts/{username}/password",
+            post(accounts::reset_password),
+        )
+        .route(
             "/api/admin/members",
             get(zhibang_settings::admin_members)
                 .post(zhibang_settings::add_admin_member)
@@ -1738,6 +1759,22 @@ fn app(state: AppState, web: PathBuf) -> Router {
         .route(
             "/api/admin/rebate-types",
             get(rebate_types::list).post(rebate_types::add),
+        )
+        .route(
+            "/api/admin/rebate-rules",
+            get(rebate_gift_rules::list_rebates).post(rebate_gift_rules::save_rebate),
+        )
+        .route(
+            "/api/admin/rebate-rules/{id}",
+            axum::routing::delete(rebate_gift_rules::remove_rebate),
+        )
+        .route(
+            "/api/admin/gift-rules",
+            get(rebate_gift_rules::list_gifts).post(rebate_gift_rules::save_gift),
+        )
+        .route(
+            "/api/admin/gift-rules/{id}",
+            axum::routing::delete(rebate_gift_rules::remove_gift),
         )
         .route("/api/admin/rebate-policies", get(rebate_types::policies))
         .route(
@@ -1780,6 +1817,8 @@ fn app(state: AppState, web: PathBuf) -> Router {
         .route("/api/orders/{id}/contract-link", post(link_contract))
         .route("/api/gifts", get(reports::gifts))
         .route("/api/gifts/export", get(reports::export_gifts))
+        .route("/api/reports/gifts", get(reports::gifts))
+        .route("/api/reports/gifts/export", get(reports::export_gifts))
         .route("/api/rebates", get(reports::rebates))
         .route("/api/rebates/export", get(reports::export_rebates))
         .route("/api/month-end/export", get(reports::export_month_end))

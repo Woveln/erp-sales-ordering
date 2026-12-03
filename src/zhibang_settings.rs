@@ -1,5 +1,5 @@
 use super::{
-    AppState, Catalog, Error, Identity, Result, auth,
+    AppState, Catalog, Error, Identity, Result, accounts, auth,
     catalog::{ConnectionTest, LiveCatalog},
     credential_store,
     directory::{Directory, SyncAccount},
@@ -90,25 +90,13 @@ pub(super) async fn persist(db: &SqlitePool, key: &str, value: &str) -> Result<(
     Ok(())
 }
 
-pub(super) async fn is_admin_member(db: &SqlitePool, username: &str) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_members WHERE username=?)")
-            .bind(username)
-            .fetch_one(db)
-            .await?,
-    )
-}
-
+/// 兼容旧设置页：管理员名单读写 accounts 表中 role=admin 的账号。
 pub(super) async fn admin_members(
     identity: Identity,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<String>>> {
     require_admin(&identity)?;
-    Ok(Json(
-        sqlx::query_scalar("SELECT username FROM admin_members ORDER BY username")
-            .fetch_all(&state.db)
-            .await?,
-    ))
+    Ok(Json(accounts::admin_members(&state.db).await?))
 }
 
 pub(super) async fn add_admin_member(
@@ -118,20 +106,22 @@ pub(super) async fn add_admin_member(
 ) -> Result<StatusCode> {
     require_admin(&identity)?;
     let username = input.username.trim();
-    if username.is_empty()
-        || username.len() > 200
-        || username.chars().any(char::is_control)
-        || username.eq_ignore_ascii_case("admin")
-        || state.auth.is_customer_account(username)
-    {
-        return Err(Error::bad(
-            "请输入有效的智邦员工账号。内置管理员和客户账号不能添加。",
-        ));
+    if let Some(account) = accounts::find(&state.db, username).await? {
+        if account.role == accounts::Role::Admin {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        return Err(Error::conflict("该登录名已存在，请先在人员管理中调整角色"));
     }
-    sqlx::query("INSERT OR IGNORE INTO admin_members(username) VALUES(?)")
-        .bind(username)
-        .execute(&state.db)
-        .await?;
+    accounts::insert(
+        &state.db,
+        username,
+        accounts::Role::Admin,
+        None,
+        None,
+        None,
+        &identity.username,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -141,10 +131,13 @@ pub(super) async fn remove_admin_member(
     Json(input): Json<AdminMemberInput>,
 ) -> Result<StatusCode> {
     require_admin(&identity)?;
-    sqlx::query("DELETE FROM admin_members WHERE username=?")
-        .bind(input.username.trim())
-        .execute(&state.db)
-        .await?;
+    let username = input.username.trim();
+    if let Some(account) = accounts::find(&state.db, username).await?
+        && account.role == accounts::Role::Admin
+    {
+        accounts::delete(&state.db, username).await?;
+        state.auth.revoke_username(username).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
