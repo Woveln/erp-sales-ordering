@@ -881,23 +881,13 @@ struct Names {
     products: HashMap<i64, String>,
 }
 
-async fn resolve_names(
-    state: &AppState,
-    user: &Identity,
-    customer_ids: &[i64],
-    product_ids: &[i64],
-) -> Names {
-    let token = if state.catalog.gateway_reads() {
-        None
-    } else {
-        user.token.as_deref()
-    };
+async fn resolve_names(state: &AppState, customer_ids: &[i64], product_ids: &[i64]) -> Names {
     let mut names = Names::default();
     if customer_ids.is_empty() && product_ids.is_empty() {
         return names;
     }
     for id in customer_ids {
-        if let Ok(customers) = state.catalog.customers(token, Some(*id), "").await
+        if let Ok(customers) = state.catalog.customers(Some(*id), "").await
             && let Some(customer) = customers.into_iter().next()
         {
             names.customers.insert(*id, customer.name);
@@ -915,7 +905,7 @@ async fn resolve_names(
         .take(1)
         .collect();
     if candidates.is_empty()
-        && let Ok(customers) = state.catalog.customers(token, None, "").await
+        && let Ok(customers) = state.catalog.customers(None, "").await
     {
         candidates.extend(customers.iter().take(2).map(|customer| customer.id));
     }
@@ -927,13 +917,7 @@ async fn resolve_names(
         }
         if let Ok(products) = state
             .catalog
-            .products(
-                token,
-                candidate,
-                &missing,
-                "",
-                super::catalog::CatalogRead::Cached,
-            )
+            .products(candidate, &missing, "", super::catalog::CatalogRead::Cached)
             .await
         {
             for product in products {
@@ -981,7 +965,7 @@ pub(super) async fn list_rebates(
     .await?;
     let customer_ids = distinct_ids(records.iter().filter_map(|row| row.customer_id));
     let product_ids = distinct_ids(records.iter().filter_map(|row| row.product_id));
-    let names = resolve_names(&state, &user, &customer_ids, &product_ids).await;
+    let names = resolve_names(&state, &customer_ids, &product_ids).await;
     let rows = records
         .into_iter()
         .map(|record| {
@@ -1038,7 +1022,7 @@ pub(super) async fn list_gifts(
     let product_ids = distinct_ids(rows.iter().flat_map(|row| {
         std::iter::once(row.product_id).chain(row.tiers.iter().map(|tier| tier.gift_product_id))
     }));
-    let names = resolve_names(&state, &user, &customer_ids, &product_ids).await;
+    let names = resolve_names(&state, &customer_ids, &product_ids).await;
     for row in &mut rows {
         apply_gift_names(row, &names);
     }
@@ -1106,7 +1090,7 @@ pub(super) async fn save_rebate(
     let mut row = rebate_row(&mut conn, id).await?;
     let customer_ids = row.customer_id.into_iter().collect::<Vec<_>>();
     let product_ids = row.product_id.into_iter().collect::<Vec<_>>();
-    let names = resolve_names(&state, &user, &customer_ids, &product_ids).await;
+    let names = resolve_names(&state, &customer_ids, &product_ids).await;
     apply_rebate_names(&mut row, &names);
     Ok(Json(row))
 }
@@ -1149,7 +1133,7 @@ pub(super) async fn save_gift(
     let product_ids = distinct_ids(
         std::iter::once(row.product_id).chain(row.tiers.iter().map(|tier| tier.gift_product_id)),
     );
-    let names = resolve_names(&state, &user, &customer_ids, &product_ids).await;
+    let names = resolve_names(&state, &customer_ids, &product_ids).await;
     apply_gift_names(&mut row, &names);
     Ok(Json(row))
 }

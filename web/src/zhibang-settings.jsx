@@ -47,7 +47,7 @@ export function ZhibangSettings({ useResource, api }) {
     <section className="card rule-form">
       <div className="card-title">
         <h2>智邦连接</h2>
-        <p className="muted">设置智邦服务地址和管理员读取客户、商品档案使用的账号。</p>
+        <p className="muted">设置 zhibang-bridge 的服务地址；客户、商品、价格和合同请求都经它转发到智邦。</p>
       </div>
       {resource.error && <p className="inline-alert error" role="alert">{resource.error}</p>}
       <form onSubmit={save}>
@@ -70,83 +70,17 @@ export function ZhibangSettings({ useResource, api }) {
       {error && <p className="inline-alert error" role="alert">{error}</p>}
       {testResult && <p className={'inline-alert ' + (testResult.reachable ? 'success' : 'error')} role="status">
         {testResult.reachable
-          ? `连接可达，登录接口返回 HTTP ${testResult.http_status}。`
-          : `连接未通过测试，登录接口返回 HTTP ${testResult.http_status}。`}
+          ? `连接可达，智邦服务返回 HTTP ${testResult.http_status}。`
+          : `连接未通过测试，智邦服务返回 HTTP ${testResult.http_status}。`}
       </p>}
-      {connection && <SyncAccount key={connection.url} api={api} connection={connection} />}
     </section>
     <AdvancedSettings useResource={useResource} api={api} />
   </div>
 }
 
-const syncPath = '/admin/zhibang-settings/sync-account'
-
-function SyncAccount({ api, connection }) {
-  const [account, setAccount] = useState(connection.sync_account)
-  const [username, setUsername] = useState(connection.sync_account?.username ?? '')
-  const [password, setPassword] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState('')
-  const [error, setError] = useState('')
-
-  async function run(save) {
-    setBusy(true)
-    setMessage('')
-    setError('')
-    try {
-      if (save) {
-        const saved = await api(syncPath, { username, password }, 'PUT')
-        setAccount(saved)
-        setUsername(saved.username)
-        setPassword('')
-        setMessage('账号已保存，管理员现在可以读取客户和商品档案。')
-      } else {
-        await api(syncPath + '/test', {})
-        setMessage('已验证该账号能读取客户和商品档案。')
-      }
-    } catch (err) { setError(err.message) }
-    finally { setBusy(false) }
-  }
-
-  return <section className="settings-subsection">
-    <div className="card-title">
-      <h3>只读档案同步账号</h3>
-      <p className="muted">{!connection.url
-        ? '请先保存智邦服务地址。'
-        : '填写智邦的专用只读账号。保存时会验证客户和商品档案的读取权限。'}</p>
-    </div>
-    <form onSubmit={event => { event.preventDefault(); run(true) }}>
-      <fieldset disabled={busy || !connection.url}>
-        <div className="settings-fields settings-pair">
-          <label>智邦账号
-            <input required maxLength="160" autoComplete="off" value={username}
-              onChange={event => setUsername(event.target.value)} />
-          </label>
-          <label>智邦密码
-            <input type="password" required maxLength="512" autoComplete="new-password" value={password}
-              placeholder={account ? '输入密码以更新账号' : ''}
-              onChange={event => setPassword(event.target.value)} />
-          </label>
-        </div>
-        <div className="rule-actions">
-          <button className="button primary" type="submit">保存同步账号</button>
-          <button className="button secondary" type="button" disabled={!account}
-            onClick={() => run(false)}>测试已保存账号</button>
-        </div>
-      </fieldset>
-    </form>
-    {error && <p className="inline-alert error" role="alert">{error}</p>}
-    {message && <p className="inline-alert success" role="status">{message}</p>}
-    {account && <p className="muted settings-source">
-      当前账号 {account.username} · {account.source === 'database' ? '网页设置' : '服务器启动配置'}
-    </p>}
-  </section>
-}
-
 const advancedPath = '/admin/zhibang-settings/advanced'
 const advancedFields = [
   ['ZHIBANG_CATALOG_FIELDS', '客户及商品字段映射', 'json', true],
-  ['ZHIBANG_CATALOG_SYNC_SECONDS', '档案同步及查询缓存时间（秒）', 'seconds'],
   ['ZHIBANG_CONTRACT_LIST_FIELDS', '合同回查字段映射', 'json'],
   ['ZHIBANG_CONTRACT_POLICY_FIELDS', '合同返利、搭赠与运费字段映射', 'json'],
   ['ZHIBANG_CONTRACT_WRITE', '合同写入参数及详情字段映射', 'json'],

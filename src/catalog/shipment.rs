@@ -1,5 +1,4 @@
 use super::{GATEWAY_SESSION, LiveCatalog, Table, integer, scaled_decimal, string, upstream};
-use crate::zhibang_settings;
 use crate::{
     Error, Result,
     fulfillment::{FulfillmentLine, Shipment},
@@ -27,8 +26,6 @@ struct Columns {
 }
 
 pub(super) struct Configuration {
-    user: String,
-    password: String,
     columns: Columns,
     pub(super) interval: Duration,
 }
@@ -93,22 +90,6 @@ impl Configuration {
         };
         let columns: Columns = serde_json::from_str(&raw)
             .map_err(|_| Error::bad("ZHIBANG_SHIPMENT_FIELDS 缺少有效的列映射"))?;
-        // Bridge 模式发货查询走 gateway 身份；直连模式沿用独立发货账号。
-        let (user, password) = if zhibang_settings::via_bridge() {
-            (String::new(), String::new())
-        } else {
-            let user = std::env::var("ZHIBANG_SHIPMENT_USER")
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| Error::bad("请配置 ZHIBANG_SHIPMENT_USER"))?;
-            let password = std::env::var("ZHIBANG_SHIPMENT_PASSWORD")
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| Error::bad("请配置 ZHIBANG_SHIPMENT_PASSWORD"))?;
-            (user, password)
-        };
         for mapping in [
             vec![&columns.id, &columns.number, &columns.actual_date],
             vec![
@@ -129,21 +110,14 @@ impl Configuration {
             }
         }
         Ok(Some(Self {
-            user,
-            password,
             columns,
             interval: Duration::from_secs(seconds),
         }))
     }
 
     pub(super) async fn read(&self, live: &LiveCatalog, contract: &str) -> Result<Vec<Shipment>> {
-        // Bridge 模式用 gateway 身份（Bridge 对空 session 代入网关凭据）；
-        // 直连模式沿用独立发货账号登录。
-        let session = if live.gateway_reads {
-            GATEWAY_SESSION
-        } else {
-            &live.login(&self.user, &self.password).await?
-        };
+        // 发货查询同样以 gateway 身份发出：zhibang-bridge 对空 session 代入网关凭据。
+        let session = GATEWAY_SESSION;
         let c = &self.columns;
         let docs = live
             .list_all(

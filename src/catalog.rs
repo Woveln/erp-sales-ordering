@@ -19,8 +19,8 @@ const CONTRACT_ADD: &str = "/webapi/v3/sale/contract/add";
 const CONTRACT_DETAIL: &str = "/webapi/v3/sales/contract/detail";
 const CONTRACT_PAGE_SIZE: usize = 50;
 
-/// 显式 ZHIBANG_VIA_BRIDGE=1 时，档案读请求统一以 gateway 身份发出：移动端
-// 接口约定的空字符串 session 表示由 Bridge 代入网关凭据；员工会话只用于合同新增。
+/// 档案读请求统一以 gateway 身份发出：移动端接口约定的空字符串 session 表示
+/// 由 zhibang-bridge 代入网关凭据；员工会话只用于合同新增及其回查。
 pub(super) const GATEWAY_SESSION: &str = "";
 
 #[derive(Clone, Default)]
@@ -96,26 +96,6 @@ impl Catalog {
         Err(unconfigured())
     }
 
-    /// 客户登录所需的智邦只读会话；仅直连模式使用（Bridge 模式读走 gateway）。
-    pub(super) async fn customer_session(&self) -> Result<Option<String>> {
-        match self {
-            Self::Demo => Ok(None),
-            Self::Live(live) => live.directory().readonly_session(live).await.map(Some),
-            Self::Unconfigured => Err(unconfigured()),
-        }
-    }
-
-    /// 当前是否处于 Bridge 网关读模式（显式 ZHIBANG_VIA_BRIDGE=1）。
-    pub(super) fn gateway_reads(&self) -> bool {
-        matches!(self, Self::Live(live) if live.gateway_reads)
-    }
-
-    /// 是否启用 Bridge 取价镜像（仅供配置自检与测试使用）。
-    #[cfg(test)]
-    pub(super) fn price_lookup(&self) -> bool {
-        matches!(self, Self::Live(live) if live.price_lookup)
-    }
-
     pub(super) fn contract_write_settings(&self) -> Option<&super::contract_write::Settings> {
         match self {
             Self::Live(live) if live.url() == live.contract_write_origin => {
@@ -175,15 +155,12 @@ impl Catalog {
         let Self::Live(live) = self else {
             return Err(unconfigured());
         };
-        // 员工会话仅用于合同新增（caller 身份）；合同详情走 gateway 身份，
-        // 不携带 ZBAPI-Token 头。
-        let gateway_reads = live.gateway_reads;
+        // 员工会话仅用于合同新增（caller 身份）及其回查；没有员工会话时
+        // （客户门户、本地管理员）回查与详情退回 gateway 身份。
         let token = if path == CONTRACT_ADD {
             Some(require_token(token)?)
-        } else if gateway_reads {
-            Some(GATEWAY_SESSION)
         } else {
-            token
+            Some(token.unwrap_or(GATEWAY_SESSION))
         };
         let base = live.url();
         if path == CONTRACT_ADD && base != live.contract_write_origin {
@@ -305,11 +282,7 @@ impl Catalog {
         if let Self::Live(live) = self
             && let Some(columns) = &live.contract_columns
         {
-            let token = if live.gateway_reads {
-                GATEWAY_SESSION
-            } else {
-                require_token(token)?
-            };
+            let token = token.unwrap_or(GATEWAY_SESSION);
             return live.lookup_contract(token, number, customer, columns).await;
         }
         Err(Error(
@@ -341,12 +314,7 @@ impl Catalog {
         }
     }
 
-    pub(super) async fn customers(
-        &self,
-        token: Option<&str>,
-        id: Option<i64>,
-        query: &str,
-    ) -> Result<Vec<Customer>> {
+    pub(super) async fn customers(&self, id: Option<i64>, query: &str) -> Result<Vec<Customer>> {
         match self {
             Self::Demo => Ok([
                 Customer {
@@ -381,12 +349,7 @@ impl Catalog {
             })
             .collect()),
             Self::Live(live) => {
-                let token = if live.gateway_reads {
-                    GATEWAY_SESSION
-                } else {
-                    require_token(token)?
-                };
-                live.cached_customers(token, id, query, CatalogRead::Cached)
+                live.cached_customers(GATEWAY_SESSION, id, query, CatalogRead::Cached)
                     .await
             }
             Self::Unconfigured => Err(unconfigured()),
@@ -395,16 +358,11 @@ impl Catalog {
 
     pub(super) async fn order_customer(
         &self,
-        token: Option<&str>,
         id: i64,
         read: CatalogRead,
     ) -> Result<Option<Customer>> {
         if let Self::Live(live) = self {
-            let token = if live.gateway_reads {
-                GATEWAY_SESSION
-            } else {
-                require_token(token)?
-            };
+            let token = GATEWAY_SESSION;
             let mut customer = live
                 .cached_customers(token, Some(id), "", read)
                 .await?
@@ -434,16 +392,11 @@ impl Catalog {
             }
             return Ok(customer);
         }
-        Ok(self
-            .customers(token, Some(id), "")
-            .await?
-            .into_iter()
-            .next())
+        Ok(self.customers(Some(id), "").await?.into_iter().next())
     }
 
     pub(super) async fn products(
         &self,
-        token: Option<&str>,
         customer: i64,
         ids: &[i64],
         query: &str,
@@ -468,11 +421,7 @@ impl Catalog {
             })
             .collect()),
             Self::Live(live) => {
-                let token = if live.gateway_reads {
-                    GATEWAY_SESSION
-                } else {
-                    require_token(token)?
-                };
+                let token = GATEWAY_SESSION;
                 let mut key_ids = ids.to_vec();
                 key_ids.sort_unstable();
                 key_ids.dedup();
@@ -579,10 +528,6 @@ pub(super) struct LiveCatalog {
     directory: super::directory::Directory,
     shipment: Option<shipment::Configuration>,
     bridge_token: Option<String>,
-    /// 读请求是否统一以 gateway 身份（空会话）发出；仅显式 ZHIBANG_VIA_BRIDGE=1 时启用。
-    gateway_reads: bool,
-    /// 是否启用 GET /v1/price-schemes/lookup 取价；未启用时始终回退档案价。
-    price_lookup: bool,
     #[cfg(test)]
     transport: Option<TestTransport>,
 }
@@ -648,32 +593,6 @@ pub(super) fn test_catalog_without_policy(transport: TestTransport) -> Catalog {
 }
 
 #[cfg(test)]
-pub(super) fn test_catalog_bridge(transport: TestTransport) -> Catalog {
-    test_catalog_with_bridge_flags(transport, true)
-}
-
-#[cfg(test)]
-pub(super) fn test_catalog_direct(transport: TestTransport) -> Catalog {
-    test_catalog_with_bridge_flags(transport, false)
-}
-
-#[cfg(test)]
-fn test_catalog_with_bridge_flags(transport: TestTransport, bridge: bool) -> Catalog {
-    let catalog = test_catalog_policy_fields(transport, None);
-    let Catalog::Live(live) = catalog else {
-        unreachable!()
-    };
-    let Ok(live) = Arc::try_unwrap(live) else {
-        unreachable!()
-    };
-    Catalog::Live(Arc::new(LiveCatalog {
-        gateway_reads: bridge,
-        price_lookup: bridge,
-        ..live
-    }))
-}
-
-#[cfg(test)]
 fn test_catalog_policy(
     transport: TestTransport,
     freight_amount: Option<&str>,
@@ -724,8 +643,6 @@ fn test_catalog_policy_fields(
         directory: super::directory::Directory::default(),
         shipment: None,
         bridge_token: None,
-        gateway_reads: false,
-        price_lookup: false,
         transport: Some(transport),
     }))
 }
@@ -741,9 +658,12 @@ impl LiveCatalog {
             .unwrap_or_default()
             .trim_end_matches('/')
             .to_owned();
-        if !base.is_empty() {
-            Self::validate_url(&base)?;
+        if base.is_empty() {
+            return Err(Error::bad(
+                "智邦地址未配置：请把 ZHIBANG_URL 设为 zhibang-bridge 的服务地址",
+            ));
         }
+        Self::validate_url(&base)?;
         let fields: HashMap<String, String> =
             serde_json::from_str(&required("ZHIBANG_CATALOG_FIELDS")?)
                 .map_err(|_| Error::bad("智邦档案字段配置不是 JSON 对象"))?;
@@ -815,13 +735,8 @@ impl LiveCatalog {
                 Ok(fields)
             })
             .transpose()?;
-        let mut contract_write =
+        let contract_write =
             super::contract_write::Settings::configure(settings("ZHIBANG_CONTRACT_WRITE"))?;
-        if super::zhibang_settings::is_bridge_base(Some(base.as_str()))
-            && let Some(settings) = &mut contract_write
-        {
-            settings.apply_origin_invoice_defaults()?;
-        }
         if contract_write.is_some() && contract_columns.is_none() {
             return Err(Error::bad("启用智邦合同写入前须配置合同回查列"));
         }
@@ -845,16 +760,12 @@ impl LiveCatalog {
             contract_write_origin,
             connection_settings: Default::default(),
             query_cache: Default::default(),
-            directory: super::directory::Directory::configure(settings(
-                "ZHIBANG_CATALOG_SYNC_SECONDS",
-            ))?,
+            directory: super::directory::Directory::default(),
             shipment: shipment::Configuration::configure(
                 settings("ZHIBANG_SHIPMENT_FIELDS"),
                 settings("ZHIBANG_SHIPMENT_SYNC_SECONDS"),
             )?,
             bridge_token,
-            gateway_reads: super::zhibang_settings::via_bridge(),
-            price_lookup: super::zhibang_settings::via_bridge(),
             #[cfg(test)]
             transport: None,
         })
@@ -1127,9 +1038,6 @@ impl LiveCatalog {
         product_id: i64,
         unit_id: i64,
     ) -> Result<Option<i64>> {
-        if !self.price_lookup {
-            return Ok(None);
-        }
         // 三个参数都是数字，无需 URL 编码；unit_id=0 表示不限单位。
         let query = format!("customer_id={customer_id}&product_id={product_id}&unit_id={unit_id}");
         let value = self.get_at("/v1/price-schemes/lookup", &query).await?;
@@ -1296,18 +1204,6 @@ impl LiveCatalog {
             }
             None => Err(upstream("智邦登录响应格式无效")),
         }
-    }
-
-    pub(super) async fn check_directory_permission(&self, token: &str) -> Result<()> {
-        self.list(token, CUSTOMERS, &[], 1).await?;
-        self.list(
-            token,
-            PRODUCTS,
-            &[("company", json!("")), ("ords", json!(""))],
-            1,
-        )
-        .await?;
-        Ok(())
     }
 
     async fn list(

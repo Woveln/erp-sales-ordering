@@ -3,7 +3,6 @@ mod audit;
 mod auth;
 mod catalog;
 mod contract_write;
-mod credential_store;
 mod default_rules;
 mod directory;
 mod drafts;
@@ -554,7 +553,7 @@ async fn calculate(
     manual_terms::validate_order(identity, input)?;
     let customer = state
         .catalog
-        .order_customer(identity.token.as_deref(), input.customer_id, read)
+        .order_customer(input.customer_id, read)
         .await?
         .ok_or_else(|| Error::bad("智邦没有该客户或当前账号不可查看"))?;
     let address = match input.delivery_method {
@@ -627,7 +626,7 @@ async fn calculate(
     ids.dedup();
     let products = state
         .catalog
-        .products(identity.token.as_deref(), customer.id, &ids, "", read)
+        .products(customer.id, &ids, "", read)
         .await?
         .into_iter()
         .map(|p| (p.id, p))
@@ -814,15 +813,12 @@ async fn customers(
     let mut result = if let Some(id) = id.filter(|_| detailed) {
         state
             .catalog
-            .order_customer(identity.token.as_deref(), id, catalog::CatalogRead::Cached)
+            .order_customer(id, catalog::CatalogRead::Cached)
             .await?
             .into_iter()
             .collect()
     } else {
-        state
-            .catalog
-            .customers(identity.token.as_deref(), id, query)
-            .await?
+        state.catalog.customers(id, query).await?
     };
     if identity.customer().is_some() {
         for customer in &mut result {
@@ -846,18 +842,12 @@ async fn products(
         .filter(|i| *i > 0)
         .ok_or_else(|| Error::bad("请先选择客户"))?;
     identity.check_customer(id)?;
-    if state
-        .catalog
-        .customers(identity.token.as_deref(), Some(id), "")
-        .await?
-        .is_empty()
-    {
+    if state.catalog.customers(Some(id), "").await?.is_empty() {
         return Err(Error::missing("智邦没有该客户或当前账号不可查看"));
     }
     let rows = state
         .catalog
         .products(
-            identity.token.as_deref(),
             id,
             q.product_id.as_slice(),
             search_text(q.search.as_deref())?,
@@ -1748,14 +1738,6 @@ fn app(state: AppState, web: PathBuf) -> Router {
             post(zhibang_settings::test),
         )
         .route(
-            "/api/admin/zhibang-settings/sync-account",
-            axum::routing::put(zhibang_settings::save_sync_account),
-        )
-        .route(
-            "/api/admin/zhibang-settings/sync-account/test",
-            post(zhibang_settings::test_sync_account),
-        )
-        .route(
             "/api/personnel/accounts",
             get(accounts::list_accounts).post(accounts::create_account),
         )
@@ -1990,7 +1972,6 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     zhibang_settings::load(&state)
         .await
         .map_err(|error| error.1)?;
-    directory::start_refresh(state.catalog.clone());
     fulfillment::start_shipment_refresh(state.clone());
     axum::serve(listener, app(state, web)).await?;
     Ok(())

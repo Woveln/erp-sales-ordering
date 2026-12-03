@@ -1,42 +1,17 @@
 use super::{
     AppState, Catalog, Error, Identity, Result, accounts, auth,
     catalog::{ConnectionTest, LiveCatalog},
-    credential_store,
-    directory::{Directory, SyncAccount},
     local_time,
 };
-use axum::http::StatusCode;
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::BTreeMap;
 
 const SETTING_KEY: &str = "zhibang_url";
-pub(super) const ORIGIN_ERP: &str = "http://erp.example.invalid:8080";
-
-/// 原点 ERP 直连地址，或经 ZHIBANG_VIA_BRIDGE=1 显式声明的 Bridge 兼容地址。
-/// 两者都沿用原点实例的合同回查列与合同写入默认配置，且合同写入配置绑定该
-/// 地址本身（contract_write_origin），连接地址切换后仍须重新确认才能提交合同。
-pub(super) fn is_bridge_base(url: Option<&str>) -> bool {
-    let Some(url) = url.map(str::trim).map(|url| url.trim_end_matches('/')) else {
-        return false;
-    };
-    if url == ORIGIN_ERP {
-        return true;
-    }
-    std::env::var("ZHIBANG_VIA_BRIDGE").is_ok_and(|value| value.trim() == "1") && !url.is_empty()
-}
-///
-/// 读取路径的网关身份与取价镜像仅在显式声明 ZHIBANG_VIA_BRIDGE=1 时启用：
-/// 原点直连不受影响，档案读取仍按调用者会话发出。
-pub(super) fn via_bridge() -> bool {
-    std::env::var("ZHIBANG_VIA_BRIDGE").is_ok_and(|value| value.trim() == "1")
-}
-const SYNC_ACCOUNT_KEY: &str = "zhibang_directory_account";
 const ADVANCED_KEY: &str = "zhibang_advanced";
 const ADVANCED_FIELDS: &[&str] = &[
     "ZHIBANG_CATALOG_FIELDS",
-    "ZHIBANG_CATALOG_SYNC_SECONDS",
     "ZHIBANG_CONTRACT_LIST_FIELDS",
     "ZHIBANG_CONTRACT_POLICY_FIELDS",
     "ZHIBANG_CONTRACT_WRITE",
@@ -58,19 +33,6 @@ pub(super) struct SettingsView {
     available: bool,
     url: Option<String>,
     source: Option<&'static str>,
-    sync_account: Option<SyncAccountView>,
-}
-
-#[derive(Serialize)]
-pub(super) struct SyncAccountView {
-    username: String,
-    source: &'static str,
-}
-
-#[derive(Deserialize)]
-pub(super) struct SyncAccountInput {
-    username: String,
-    password: String,
 }
 
 #[derive(Deserialize)]
@@ -187,8 +149,10 @@ fn startup_value(name: &str, launch_fields: Option<&str>, url: Option<&str>) -> 
             .or_else(|| std::env::var(name).ok())
             .or_else(|| Some(include_str!("../catalog-fields.json").to_owned()));
     }
+    // 部署形态固定为「开单服务 → zhibang-bridge → 智邦」：只要已配置智邦地址，
+    // 就沿用原点实例的合同回查列与合同写入默认值。
     std::env::var(name).ok().or_else(|| {
-        if !is_bridge_base(url) {
+        if url.is_none_or(|url| url.trim().is_empty()) {
             return None;
         }
         match name {
@@ -283,21 +247,12 @@ pub(super) async fn get(
     let stored = stored(&state.db, SETTING_KEY).await?;
     let env_url = state.catalog.zhibang_url();
     let available = stored.is_some() || env_url.is_some();
-    let sync_account = if let Catalog::Live(live) = &state.catalog {
-        live.directory()
-            .account_view(env_url.as_deref().unwrap_or_default())
-            .await
-            .map(|(username, source)| SyncAccountView { username, source })
-    } else {
-        None
-    };
     Ok(Json(SettingsView {
         available,
         url: stored.clone().or(env_url.clone()),
         source: stored
             .map(|_| "database")
             .or_else(|| env_url.map(|_| "environment")),
-        sync_account,
     }))
 }
 
@@ -319,65 +274,6 @@ pub(super) async fn save(
     get(identity, State(state.clone())).await
 }
 
-pub(super) async fn save_sync_account(
-    identity: Identity,
-    State(state): State<AppState>,
-    Json(input): Json<SyncAccountInput>,
-) -> Result<Json<SyncAccountView>> {
-    require_admin(&identity)?;
-    let live = live(&state)?;
-    let username = input.username.trim().to_owned();
-    if username.is_empty()
-        || username.chars().count() > 160
-        || input.password.is_empty()
-        || input.password.chars().count() > 512
-    {
-        return Err(Error::bad("请填写智邦只读档案同步账号和密码"));
-    }
-    let _settings = live.connection_settings.lock().await;
-    let url = live.url().ok_or_else(|| Error::bad("请先保存智邦地址"))?;
-    let session = Directory::login(live, &url, &username, &input.password).await?;
-    check_sync_permission(live, &session).await?;
-    let account = SyncAccount {
-        url,
-        username: username.clone(),
-        password: input.password,
-    };
-    let sealed = credential_store::seal(&state.db, serde_json::to_vec(&account)?)?;
-    persist(&state.db, SYNC_ACCOUNT_KEY, &sealed).await?;
-    live.directory().set_account(account).await;
-    Ok(Json(SyncAccountView {
-        username,
-        source: "database",
-    }))
-}
-
-pub(super) async fn test_sync_account(
-    identity: Identity,
-    State(state): State<AppState>,
-) -> Result<StatusCode> {
-    require_admin(&identity)?;
-    let live = live(&state)?;
-    let _settings = live.connection_settings.lock().await;
-    let session = live.directory().readonly_session(live).await?;
-    check_sync_permission(live, &session).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn check_sync_permission(live: &LiveCatalog, session: &str) -> Result<()> {
-    live.check_directory_permission(session)
-        .await
-        .map_err(|error| {
-            if matches!(error.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                return Error(
-                    StatusCode::BAD_GATEWAY,
-                    "该智邦账号无法读取客户或商品档案".into(),
-                );
-            }
-            error
-        })
-}
-
 pub(super) async fn test(
     identity: Identity,
     State(state): State<AppState>,
@@ -395,22 +291,11 @@ pub(super) async fn test(
 }
 
 pub(super) async fn load(state: &AppState) -> Result<()> {
-    let Catalog::Live(live) = &state.catalog else {
-        return Ok(());
-    };
     sqlx::query("DELETE FROM system_settings WHERE key='zhibang_invoice_terms'")
         .execute(&state.db)
         .await?;
     if let Some(url) = stored(&state.db, SETTING_KEY).await? {
         state.catalog.set_zhibang_url(&url).await?;
-    }
-    if let Some(sealed) = stored(&state.db, SYNC_ACCOUNT_KEY).await? {
-        match credential_store::open(&state.db, &sealed)
-            .and_then(|data| serde_json::from_slice(&data).map_err(Into::into))
-        {
-            Ok(account) => live.directory().set_account(account).await,
-            Err(_) => eprintln!("无法读取已保存的智邦同步凭据，请核对密钥或重新保存账号"),
-        }
     }
     Ok(())
 }
@@ -419,14 +304,16 @@ pub(super) async fn load(state: &AppState) -> Result<()> {
 mod tests {
     use super::*;
 
+    const ORIGIN: &str = "http://erp.example.invalid:8080";
+
     #[tokio::test]
     async fn origin_contract_defaults_are_available_and_bound_to_the_origin() {
         let mut overrides = Overrides::new();
         let catalog = Catalog::configure(
             &|name| match name {
                 "SALES_CATALOG" => Some("zhibang".into()),
-                "ZHIBANG_URL" => Some(ORIGIN_ERP.into()),
-                _ => configured_with_fields(&overrides, name, None, Some(ORIGIN_ERP)),
+                "ZHIBANG_URL" => Some(ORIGIN.into()),
+                _ => configured_with_fields(&overrides, name, None, Some(ORIGIN)),
             },
             None,
         )
@@ -441,34 +328,48 @@ mod tests {
 
         overrides.insert("ZHIBANG_CONTRACT_WRITE".into(), None);
         assert!(
-            configured_with_fields(&overrides, "ZHIBANG_CONTRACT_WRITE", None, Some(ORIGIN_ERP))
+            configured_with_fields(&overrides, "ZHIBANG_CONTRACT_WRITE", None, Some(ORIGIN))
                 .is_none()
         );
     }
 
     #[tokio::test]
-    async fn origin_direct_configure_disables_gateway_reads_and_price_lookup() {
-        // 走真实 configure 路径锁定：原点直连（未声明 ZHIBANG_VIA_BRIDGE）不启用
-        // 网关读取与取价镜像；该行为不受测试环境 env 影响（未设即 false）。
-        let catalog = Catalog::configure(
+    async fn missing_zhibang_url_refuses_to_start() {
+        let error = Catalog::configure(
             &|name| match name {
                 "SALES_CATALOG" => Some("zhibang".into()),
-                "ZHIBANG_URL" => Some(ORIGIN_ERP.into()),
-                _ => configured_with_fields(&Overrides::new(), name, None, Some(ORIGIN_ERP)),
+                _ => configured_with_fields(&Overrides::new(), name, None, None),
             },
             None,
         )
-        .unwrap();
-        assert!(!catalog.gateway_reads());
-        assert!(!catalog.price_lookup());
+        .err()
+        .expect("未配置智邦地址时应拒绝启动");
+        assert!(error.1.contains("ZHIBANG_URL"), "{}", error.1);
     }
 
     #[test]
-    fn bridge_base_accepts_origin_and_declared_bridge() {
-        assert!(is_bridge_base(Some(ORIGIN_ERP)));
-        assert!(is_bridge_base(Some("http://erp.example.invalid:8080/")));
-        assert!(!is_bridge_base(Some("http://127.0.0.1:8099")));
-        assert!(!is_bridge_base(None));
-        assert!(!is_bridge_base(Some("  ")));
+    fn contract_defaults_require_a_configured_url() {
+        assert!(
+            configured_with_fields(&Overrides::new(), "ZHIBANG_CONTRACT_WRITE", None, None)
+                .is_none()
+        );
+        assert!(
+            configured_with_fields(
+                &Overrides::new(),
+                "ZHIBANG_CONTRACT_WRITE",
+                None,
+                Some("  ")
+            )
+            .is_none()
+        );
+        assert!(
+            configured_with_fields(
+                &Overrides::new(),
+                "ZHIBANG_CONTRACT_WRITE",
+                None,
+                Some(ORIGIN)
+            )
+            .is_some()
+        );
     }
 }

@@ -22,202 +22,70 @@ pub(super) struct Snapshot {
     pub products: Vec<ProductChoice>,
 }
 
+struct Cached {
+    at: std::time::Instant,
+    snapshot: Arc<Snapshot>,
+}
+
 #[derive(Default)]
 struct Entry {
-    snapshot: RwLock<Option<Arc<Snapshot>>>,
+    cached: RwLock<Option<Cached>>,
     refresh: Mutex<()>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-pub(super) struct SyncAccount {
-    pub(super) url: String,
-    pub(super) username: String,
-    pub(super) password: String,
-}
-
-#[derive(Default)]
-struct AdminDirectory {
-    account: Option<SyncAccount>,
-    entry: Arc<Entry>,
-}
-
+/// 智邦档案快照缓存：档案读请求固定以 gateway 身份（空会话）发起，快照只是
+/// 检索下拉用的本地缓存，过期后按需重建。
 pub(super) struct Directory {
-    interval: Duration,
-    environment_credentials: Option<(String, String)>,
-    admin: Mutex<AdminDirectory>,
+    ttl: Duration,
+    entry: Arc<Entry>,
 }
 
 impl Default for Directory {
     fn default() -> Self {
         Self {
-            interval: Duration::from_secs(300),
-            environment_credentials: None,
-            admin: Mutex::default(),
+            ttl: Duration::from_secs(300),
+            entry: Arc::default(),
         }
     }
 }
 
 impl Directory {
     pub(super) fn interval(&self) -> Duration {
-        self.interval
-    }
-
-    pub(super) async fn readonly_session(&self, live: &LiveCatalog) -> Result<String> {
-        let url = live.url().unwrap_or_default();
-        let (username, password) = {
-            let admin = self.admin.lock().await;
-            self.admin_credentials(&admin, &url)
-                .map(|(user, password)| (user.clone(), password.clone()))
-                .ok_or_else(sync_account_missing)?
-        };
-        Self::login(live, &url, &username, &password).await
-    }
-
-    pub(super) async fn login(
-        live: &LiveCatalog,
-        url: &str,
-        username: &str,
-        password: &str,
-    ) -> Result<String> {
-        live.login_at(Some(url), username, password)
-            .await
-            .map_err(|error| {
-                if matches!(error.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                    return Error(StatusCode::BAD_GATEWAY, "智邦只读档案账号登录失败".into());
-                }
-                error
-            })
-    }
-
-    fn admin_credentials<'a>(
-        &'a self,
-        admin: &'a AdminDirectory,
-        url: &str,
-    ) -> Option<(&'a String, &'a String)> {
-        admin
-            .account
-            .as_ref()
-            .filter(|account| account.url == url)
-            .map(|account| (&account.username, &account.password))
-            .or_else(|| {
-                self.environment_credentials
-                    .as_ref()
-                    .map(|(user, password)| (user, password))
-            })
-    }
-
-    pub(super) async fn account_view(&self, url: &str) -> Option<(String, &'static str)> {
-        let admin = self.admin.lock().await;
-        if let Some(account) = admin.account.as_ref().filter(|account| account.url == url) {
-            return Some((account.username.clone(), "database"));
-        }
-        self.environment_credentials
-            .as_ref()
-            .map(|(username, _)| (username.clone(), "environment"))
-    }
-
-    pub(super) async fn set_account(&self, account: SyncAccount) {
-        *self.admin.lock().await = AdminDirectory {
-            account: Some(account),
-            entry: Arc::default(),
-        };
+        self.ttl
     }
 
     pub(super) async fn clear_snapshots(&self) {
-        self.admin.lock().await.entry = Arc::default();
+        *self.entry.cached.write().await = None;
     }
 
-    pub(super) fn configure(seconds: Option<String>) -> Result<Self> {
-        let mut directory = Self::default();
-        if let Some(value) = seconds {
-            let seconds = value
-                .parse::<u64>()
-                .ok()
-                .filter(|seconds| (1..=86_400).contains(seconds))
-                .ok_or_else(|| Error::bad("智邦档案同步间隔应为 1 至 86400 秒"))?;
-            directory.interval = Duration::from_secs(seconds);
+    async fn load(&self, live: &LiveCatalog) -> Result<Arc<Snapshot>> {
+        if let Some(snapshot) = self.cached().await {
+            return Ok(snapshot);
         }
-        let user = std::env::var("ZHIBANG_CATALOG_SYNC_USER").ok();
-        let password = std::env::var("ZHIBANG_CATALOG_SYNC_PASSWORD").ok();
-        match (user, password) {
-            (None, None) => (),
-            (Some(user), Some(password)) if !user.trim().is_empty() && !password.is_empty() => {
-                directory.environment_credentials = Some((user, password));
-            }
-            _ => return Err(Error::bad("智邦档案同步账号和密码需要一起配置")),
+        let _guard = self.entry.refresh.lock().await;
+        if let Some(snapshot) = self.cached().await {
+            return Ok(snapshot);
         }
-        Ok(directory)
+        let snapshot = Arc::new(
+            live.download_directory(super::catalog::GATEWAY_SESSION)
+                .await?,
+        );
+        *self.entry.cached.write().await = Some(Cached {
+            at: std::time::Instant::now(),
+            snapshot: snapshot.clone(),
+        });
+        Ok(snapshot)
     }
 
-    async fn load(&self, live: &LiveCatalog, refresh: bool) -> Result<Arc<Snapshot>> {
-        let url = live.url().unwrap_or_default();
-        let (entry, user, password) = {
-            let admin = self.admin.lock().await;
-            let (user, password) = self
-                .admin_credentials(&admin, &url)
-                .ok_or_else(sync_account_missing)?;
-            (admin.entry.clone(), user.clone(), password.clone())
-        };
-        if !refresh && let Some(snapshot) = entry.snapshot.read().await.as_ref() {
-            return Ok(snapshot.clone());
-        }
-        let _guard = entry.refresh.lock().await;
-        if !refresh && let Some(snapshot) = entry.snapshot.read().await.as_ref() {
-            return Ok(snapshot.clone());
-        }
-        let result = match live.login_at(Some(&url), &user, &password).await {
-            Ok(token) => live.download_directory(&token).await,
-            Err(error) => Err(error),
-        };
-        match result {
-            Ok(snapshot) => {
-                let snapshot = Arc::new(snapshot);
-                *entry.snapshot.write().await = Some(snapshot.clone());
-                Ok(snapshot)
-            }
-            Err(error) => {
-                if matches!(error.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                    *entry.snapshot.write().await = None;
-                    return Err(Error(
-                        StatusCode::BAD_GATEWAY,
-                        "智邦档案同步账号登录失败或无档案查询权限".into(),
-                    ));
-                }
-                Err(error)
-            }
-        }
+    async fn cached(&self) -> Option<Arc<Snapshot>> {
+        self.entry
+            .cached
+            .read()
+            .await
+            .as_ref()
+            .filter(|cached| cached.at.elapsed() < self.ttl)
+            .map(|cached| cached.snapshot.clone())
     }
-}
-
-fn sync_account_missing() -> Error {
-    Error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "请在「系统设置 → 智邦连接」配置只读档案同步账号".into(),
-    )
-}
-
-pub(super) fn start_refresh(catalog: Catalog) {
-    let Catalog::Live(live) = catalog else {
-        return;
-    };
-    // 读请求统一 gateway 身份后，只需定期刷新同步账号的档案快照，
-    // 不再按员工会话维护各自的条目缓存。
-    tokio::spawn(async move {
-        let directory = live.directory();
-        let mut interval = tokio::time::interval(directory.interval);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if directory
-                .account_view(&live.url().unwrap_or_default())
-                .await
-                .is_some()
-                && let Err(err) = directory.load(&live, true).await
-            {
-                eprintln!("智邦档案定时同步失败: {}", err.1);
-            }
-        }
-    });
 }
 
 #[derive(Deserialize)]
@@ -283,21 +151,12 @@ pub(super) async fn search(
     }
     let filter = search_text(query.search.as_deref())?.to_lowercase();
     let directory = match &state.catalog {
-        Catalog::Live(live) => live.directory().load(live, false).await?,
+        Catalog::Live(live) => live.directory().load(live).await?,
         Catalog::Demo => Arc::new(Snapshot {
-            customers: state
-                .catalog
-                .customers(identity.token.as_deref(), None, "")
-                .await?,
+            customers: state.catalog.customers(None, "").await?,
             products: state
                 .catalog
-                .products(
-                    identity.token.as_deref(),
-                    1,
-                    &[],
-                    "",
-                    super::catalog::CatalogRead::Cached,
-                )
+                .products(1, &[], "", super::catalog::CatalogRead::Cached)
                 .await?
                 .into_iter()
                 .map(|product| ProductChoice {
