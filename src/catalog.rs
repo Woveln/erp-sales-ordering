@@ -141,7 +141,7 @@ impl Catalog {
             .parse::<i64>()
             .map_err(|_| upstream("智邦合同内部 ID 无效"))?;
         let doc = self
-            .contract_document(Some(GATEWAY_SESSION), CONTRACT_DETAIL, json!({"ord":id}))
+            .contract_document(None, CONTRACT_DETAIL, json!({"ord":id}))
             .await?;
         Ok(doc["Data"].clone())
     }
@@ -155,16 +155,20 @@ impl Catalog {
         let Self::Live(live) = self else {
             return Err(unconfigured());
         };
-        let token = require_token(token)?;
+        // 员工会话仅用于合同新增（caller 身份）；合同详情走 gateway 身份，
+        // 不携带 ZBAPI-Token 头。
+        let token = if path == CONTRACT_ADD {
+            Some(require_token(token)?)
+        } else {
+            None
+        };
         let base = live.url();
         if path == CONTRACT_ADD && base != live.contract_write_origin {
             return Err(Error::conflict(
                 "智邦连接地址已变更，请重启开单服务后再提交合同",
             ));
         }
-        let (status, doc) = live
-            .post_at(base.as_deref(), path, data, Some(token))
-            .await?;
+        let (status, doc) = live.post_at(base.as_deref(), path, data, token).await?;
         match integer(&doc["Code"]) {
             Some(200) if status.is_success() => Ok(doc),
             Some(4001) if path == CONTRACT_ADD && status.is_success() => {
@@ -522,12 +526,36 @@ pub(super) struct LiveCatalog {
     directory: super::directory::Directory,
     shipment: Option<shipment::Configuration>,
     bridge_token: Option<String>,
+    /// 当前地址经 Bridge 兼容别名接入（原点直连或显式 ZHIBANG_VIA_BRIDGE=1）。
+    #[allow(dead_code)] // 保留判定结果供后续诊断；启用判定在 configure 内完成。
+    bridge_base: bool,
+    /// 是否启用 GET /v1/price-schemes/lookup 取价；未启用时始终回退档案价。
+    price_lookup: bool,
     #[cfg(test)]
     transport: Option<TestTransport>,
 }
 
 type CustomerQuery = (String, Option<i64>, String);
 type CustomerDetailQuery = (String, i64);
+/// Bridge 取价镜像（GET /v1/price-schemes/lookup）的响应结构；price_e4 为
+/// 万分之一元整数，换算整数分时按现有 hundredths 定长截断规则丢弃不足一分部分。
+#[derive(serde::Deserialize)]
+struct PriceSchemeLookup {
+    found: bool,
+    #[serde(default)]
+    effective_now: bool,
+    #[serde(default)]
+    price_e4: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+#[allow(dead_code)] // ok 信封标志：反序列化校验用，解析结果只取 lookup。
+struct PriceSchemeEnvelope {
+    ok: bool,
+    #[serde(default)]
+    lookup: Option<PriceSchemeLookup>,
+}
+
 type ProductQuery = (String, i64, Vec<i64>, String);
 
 #[derive(Default)]
@@ -562,6 +590,32 @@ pub(super) fn test_catalog_without_freight_mode(transport: TestTransport) -> Cat
 #[cfg(test)]
 pub(super) fn test_catalog_without_policy(transport: TestTransport) -> Catalog {
     test_catalog_policy_fields(transport, None)
+}
+
+#[cfg(test)]
+pub(super) fn test_catalog_bridge(transport: TestTransport) -> Catalog {
+    test_catalog_with_bridge_flags(transport, true)
+}
+
+#[cfg(test)]
+pub(super) fn test_catalog_direct(transport: TestTransport) -> Catalog {
+    test_catalog_with_bridge_flags(transport, false)
+}
+
+#[cfg(test)]
+fn test_catalog_with_bridge_flags(transport: TestTransport, bridge: bool) -> Catalog {
+    let catalog = test_catalog_policy_fields(transport, None);
+    let Catalog::Live(live) = catalog else {
+        unreachable!()
+    };
+    let Ok(live) = Arc::try_unwrap(live) else {
+        unreachable!()
+    };
+    Catalog::Live(Arc::new(LiveCatalog {
+        bridge_base: bridge,
+        price_lookup: bridge,
+        ..live
+    }))
 }
 
 #[cfg(test)]
@@ -614,6 +668,8 @@ fn test_catalog_policy_fields(
         directory: super::directory::Directory::default(),
         shipment: None,
         bridge_token: None,
+        bridge_base: false,
+        price_lookup: false,
         transport: Some(transport),
     }))
 }
@@ -723,6 +779,7 @@ impl LiveCatalog {
         {
             return Err(Error::bad("ZHIBANG_BRIDGE_TOKEN 须为可打印 ASCII 字符"));
         }
+        let bridge_base = super::zhibang_settings::is_bridge_base(Some(base.as_str()));
         Ok(Self {
             base: RwLock::new(base),
             launch_catalog_fields: None,
@@ -741,6 +798,8 @@ impl LiveCatalog {
                 settings("ZHIBANG_SHIPMENT_SYNC_SECONDS"),
             )?,
             bridge_token,
+            bridge_base,
+            price_lookup: bridge_base,
             #[cfg(test)]
             transport: None,
         })
@@ -900,6 +959,133 @@ impl LiveCatalog {
         }
         let value = parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))?;
         Ok((status, value))
+    }
+
+    /// Bridge 取价镜像的 GET 通道：无请求体，仅查询参数；鉴权与信封翻译同 send_at。
+    async fn get_at(&self, path: &str, query: &str) -> Result<Value> {
+        #[cfg(test)]
+        if let Some(transport) = self.transport {
+            // 复用 POST 传输桩：把查询串并进路径，body 用 Null 占位。
+            let (status, value) = transport(&format!("{path}?{query}"), Value::Null)?;
+            if value["ok"] == json!(false)
+                && let Some(code) = value["error"]["code"].as_str()
+            {
+                return Err(bridge_envelope_error(code, &value["error"]));
+            }
+            if !status.is_success() {
+                return Err(upstream("智邦返回 HTTP 错误"));
+            }
+            return Ok(value);
+        }
+        let base = self.url().filter(|base| !base.is_empty()).ok_or_else(|| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "请先在系统设置中配置智邦地址".into(),
+            )
+        })?;
+        let url = format!("{}{path}?{query}", base);
+        // 鉴权头仍只经 curl stdin 的 --config 通道传递。
+        let mut config = String::new();
+        if let Some(bridge_token) = self.bridge_token.as_deref() {
+            config.push_str(&format!(
+                "header = \"Authorization: Bearer {bridge_token}\"\n"
+            ));
+        }
+        let input = config;
+        let stdin_args = ["--config", "-"];
+        let (status, body) = tokio::task::spawn_blocking(move || {
+            let mut child = Command::new("curl")
+                .args([
+                    "-q",
+                    "--silent",
+                    "--noproxy",
+                    "*",
+                    "--proto",
+                    "=http,https",
+                    "--connect-timeout",
+                    "4",
+                    "--max-time",
+                    "12",
+                    "--max-filesize",
+                    "8388608",
+                    "--get",
+                    "--write-out",
+                    "
+%{http_code}",
+                ])
+                .args(stdin_args)
+                .arg(&url)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| upstream("智邦适配器需要可执行的 curl"))?;
+            let sent = child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(input.as_bytes());
+            let output = child
+                .wait_with_output()
+                .map_err(|_| upstream("无法读取智邦响应"))?;
+            if sent.is_err() || !output.status.success() {
+                return Err(upstream("无法连接智邦、查询超时或响应超限"));
+            }
+            let separator = output
+                .stdout
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .ok_or_else(|| upstream("智邦响应缺少 HTTP 状态"))?;
+            let status = StatusCode::from_bytes(&output.stdout[separator + 1..])
+                .map_err(|_| upstream("智邦响应状态无效"))?;
+            let mut body = output.stdout;
+            body.truncate(separator);
+            Ok::<_, Error>((status, body))
+        })
+        .await
+        .map_err(|_| upstream("智邦档案读取失败"))??;
+        // Bridge 自身错误使用 ok 信封；鉴权失败译为配置错误而非会话失效，一律不自动重试。
+        let parsed = serde_json::from_slice::<Value>(&body);
+        if let Ok(value) = &parsed
+            && value["ok"] == json!(false)
+            && let Some(code) = value["error"]["code"].as_str()
+        {
+            return Err(bridge_envelope_error(code, &value["error"]));
+        }
+        if !status.is_success() {
+            return Err(upstream("智邦返回 HTTP 错误"));
+        }
+        parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))
+    }
+
+    /// 取价镜像查询：命中且价格当前有效时返回 Some(整数分)；未命中或方案过期返回
+    /// None（调用方回退档案价）；接口或传输失败返回 Err（不静默回退）。
+    async fn lookup_price(
+        &self,
+        customer_id: i64,
+        product_id: i64,
+        unit_id: i64,
+    ) -> Result<Option<i64>> {
+        if !self.price_lookup {
+            return Ok(None);
+        }
+        // 三个参数都是数字，无需 URL 编码；unit_id=0 表示不限单位。
+        let query = format!("customer_id={customer_id}&product_id={product_id}&unit_id={unit_id}");
+        let value = self.get_at("/v1/price-schemes/lookup", &query).await?;
+        let envelope: PriceSchemeEnvelope =
+            serde_json::from_value(value).map_err(|_| upstream("智邦 Bridge 取价响应格式无效"))?;
+        let lookup = envelope
+            .lookup
+            .filter(|lookup| lookup.found && lookup.effective_now);
+        let price_e4 = lookup.and_then(|lookup| lookup.price_e4);
+        let Some(price_e4) = price_e4 else {
+            return Ok(None);
+        };
+        if price_e4 < 0 || price_e4 / 100 > 100_000_000 {
+            return Err(upstream("智邦 Bridge 取价数值超出可用范围"));
+        }
+        // 万分之一元 → 整数分：整数除法即现有 hundredths 定长截断语义。
+        Ok(Some(price_e4 / 100))
     }
 
     pub(super) fn validate_url(value: &str) -> Result<String> {
@@ -1427,14 +1613,23 @@ impl LiveCatalog {
                 {
                     continue;
                 }
-                let price = if self.fields.contains_key("unit_prices") {
-                    self.unit_value(&table, row, "unit_prices")?
-                } else {
-                    self.field(&table, row, "price")?.clone()
-                };
-                let price_cents = hundredths(&price)
-                    .filter(|n| (0..=100_000_000).contains(n))
-                    .ok_or_else(|| upstream("智邦商品价格缺失或精度不符"))?;
+                // Bridge 取价镜像优先；未命中、方案过期或未接入 Bridge 时回退档案价。
+                let unit_id = integer(self.field(&table, row, "unit")?)
+                    .filter(|i| *i > 0)
+                    .unwrap_or(0);
+                let price_cents =
+                    if let Some(lookup_cents) = self.lookup_price(customer, id, unit_id).await? {
+                        lookup_cents
+                    } else {
+                        let price = if self.fields.contains_key("unit_prices") {
+                            self.unit_value(&table, row, "unit_prices")?
+                        } else {
+                            self.field(&table, row, "price")?.clone()
+                        };
+                        hundredths(&price)
+                            .filter(|n| (0..=100_000_000).contains(n))
+                            .ok_or_else(|| upstream("智邦商品价格缺失或精度不符"))?
+                    };
                 products.push(Product {
                     id,
                     price_cents,

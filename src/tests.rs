@@ -287,6 +287,162 @@ async fn upgrading_and_restoring_an_existing_database_preserves_orders() {
     assert_eq!(recovered, order);
 }
 
+fn lookup_product_table(price_column: &str, row: serde_json::Value) -> Value {
+    let cols: Vec<Value> = [
+        price_column,
+        "product_id",
+        "product_code",
+        "product_name",
+        "unit",
+        "unit_id",
+    ]
+    .into_iter()
+    .map(|id| json!({"id": id}))
+    .collect();
+    json!({"header":{"status":0},"body":{"source":{"table":{
+        "cols": cols,
+        "rows": [row],
+        "page": {"recordcount": 1},
+    }}}})
+}
+
+#[tokio::test]
+async fn bridge_lookup_price_wins_over_catalog_price_when_effective() {
+    let catalog = catalog::test_catalog_bridge(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            assert!(path.contains("customer_id=7"));
+            assert!(path.contains("product_id=1"));
+            // 单位列是文本单位名，解析不出数字时按 Bridge 语义传 0（不限单位）。
+            return Ok((
+                StatusCode::OK,
+                json!({"ok": true, "lookup": {
+                    "found": true,
+                    "effective_now": true,
+                    "price_e4": 9999,
+                }}),
+            ));
+        }
+        assert!(path.ends_with("/product/billlist.asp"));
+        Ok((
+            StatusCode::OK,
+            lookup_product_table(
+                "unit_prices",
+                json!(["12.5", 1, "SKU-1", "测试商品", "箱", 5]),
+            ),
+        ))
+    });
+    let product = catalog
+        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .await
+        .unwrap()
+        .remove(0);
+    // 9999 e4 = 0.9999 元，整数分按定长截断规则取 99 分；档案价 12.5 不生效，
+    // 价格来自 lookup 即证明查询走了取价镜像且仅此一次。
+    assert_eq!(product.price_cents, 99);
+}
+
+#[tokio::test]
+async fn bridge_lookup_miss_falls_back_to_catalog_price() {
+    let catalog = catalog::test_catalog_bridge(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((
+                StatusCode::OK,
+                json!({"ok": true, "lookup": {
+                    "found": false,
+                    "effective_now": false,
+                    "price_e4": serde_json::Value::Null,
+                }}),
+            ));
+        }
+        assert!(path.ends_with("/product/billlist.asp"));
+        Ok((
+            StatusCode::OK,
+            lookup_product_table("price", json!([12, 1, "SKU-1", "测试商品", "箱", 5])),
+        ))
+    });
+    let product = catalog
+        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(product.price_cents, 1200);
+}
+
+#[tokio::test]
+async fn bridge_lookup_expired_scheme_falls_back_to_catalog_price() {
+    let catalog = catalog::test_catalog_bridge(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((
+                StatusCode::OK,
+                json!({"ok": true, "lookup": {
+                    "found": true,
+                    "effective_now": false,
+                    "price_e4": 100,
+                }}),
+            ));
+        }
+        assert!(path.ends_with("/product/billlist.asp"));
+        Ok((
+            StatusCode::OK,
+            lookup_product_table("price", json!([12, 1, "SKU-1", "测试商品", "箱", 5])),
+        ))
+    });
+    let product = catalog
+        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(product.price_cents, 1200);
+}
+
+#[tokio::test]
+async fn bridge_lookup_failure_surfaces_instead_of_falling_back() {
+    let catalog = catalog::test_catalog_bridge(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((
+                StatusCode::BAD_GATEWAY,
+                json!({"ok": false, "error": {
+                    "code": "upstream_error",
+                    "message": "mock 智邦不可用",
+                    "hint": "请检查智邦服务",
+                }}),
+            ));
+        }
+        assert!(path.ends_with("/product/billlist.asp"));
+        Ok((
+            StatusCode::OK,
+            lookup_product_table("price", json!([12, 1, "SKU-1", "测试商品", "箱", 5])),
+        ))
+    });
+    let error = catalog
+        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .await;
+    let Err(error) = error else {
+        panic!("取价失败应返回错误");
+    };
+    assert_eq!(error.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(error.1, "智邦返回 HTTP 错误");
+}
+
+#[tokio::test]
+async fn bridge_direct_connection_keeps_catalog_pricing_without_lookup() {
+    let catalog = catalog::test_catalog_direct(|path, _| {
+        assert!(!path.starts_with("/v1/price-schemes/lookup"));
+        assert!(path.ends_with("/product/billlist.asp"));
+        Ok((
+            StatusCode::OK,
+            lookup_product_table("price", json!([12, 1, "SKU-1", "测试商品", "箱", 5])),
+        ))
+    });
+    let product = catalog
+        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .await
+        .unwrap()
+        .remove(0);
+    // 档案价生效即证明直连部署没有发起 lookup 查询。
+    assert_eq!(product.price_cents, 1200);
+}
+
 #[tokio::test]
 async fn default_rules_apply_category_and_highest_gift_tier() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -848,10 +1004,9 @@ async fn contract_lookup_checks_order_access_and_exact_match() {
     )
     .await;
     assert_eq!(admin_lookup.status(), StatusCode::OK);
-    let admin_body: Value = serde_json::from_slice(
-        &admin_lookup.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let admin_body: Value =
+        serde_json::from_slice(&admin_lookup.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(
         admin_body,
         json!({"status":"found","number":"FOUND","id":"42"})
