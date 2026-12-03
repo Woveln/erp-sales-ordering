@@ -29,9 +29,38 @@ const importKinds = {
       '导入会更新相同客户、商品及返利种类的设置。',
     ],
   },
+  'rebate-rules': {
+    title: '返利规则',
+    columns: ['适用范围', '客户类别', '客户ID', '销售商品ID', '返利种类', '返利方式', '返利值',
+      '启用规则', '生效日', '截止日'],
+    instructions: [
+      '列顺序为适用范围、客户类别、客户ID、销售商品ID、返利种类、返利方式、返利值、启用规则、生效日、截止日；请勿改动模板的列名与顺序。',
+      '适用范围填「客户类别」「客户全部商品」或「客户指定商品」。填客户类别时只填客户类别，客户ID 与销售商品ID 留空；填客户全部商品时只填客户ID；填客户指定商品时客户ID 与销售商品ID 都必须填写。',
+      '返利种类填已在本页「返利种类设置」中配置的名称；客户类别与客户全部商品只能使用「正常返利」。',
+      '返利方式填「成交额比例」或「销售单位定额」。前者返利值填百分比（如 2.50 表示 2.5%，最多两位小数）；后者填每销售单位金额（元，如 1.20，最多两位小数），且仅适用于客户指定商品。',
+      '启用规则填「是」或「否」，留空视为启用；生效日与截止日使用 YYYY-MM-DD，可留空表示不限，截止日当天仍然有效。',
+      '同一适用范围与客户/商品/类别/返利种类重复出现时，整批导入会被拒绝；请先合并为一行后再导入。',
+    ],
+    notice: count => `已导入 ${count} 行返利规则。`,
+  },
+  'gift-rules': {
+    title: '搭赠规则',
+    columns: ['适用范围', '客户ID', '销售商品ID', '自动搭赠安排', '买入门槛', '赠品商品ID',
+      '每档赠送数量', '规则名称', '赠送方式', '单订单最多触发次数', '启用规则', '生效日', '截止日'],
+    instructions: [
+      '列顺序为适用范围、客户ID、销售商品ID、自动搭赠安排、买入门槛、赠品商品ID、每档赠送数量、规则名称、赠送方式、单订单最多触发次数、启用规则、生效日、截止日；请勿改动模板的列名与顺序。',
+      '适用范围填「所有客户」或「指定客户」。填指定客户时必须填写客户ID；填所有客户时客户ID 留空。销售商品ID 每行都必须填写，一个档位占一行。',
+      '自动搭赠安排填「按本页档位赠送」或「不自动搭赠」。选择不自动搭赠时，该商品只写一行，买入门槛、赠品商品ID、每档赠送数量等档位列留空。',
+      '赠送方式填「每满门槛赠一次」或「达标只赠一次」。只有「每满门槛赠一次」可以填写单订单最多触发次数（1 至 100000 的整数，留空表示不限制）。',
+      '买入门槛与每档赠送数量为 1 至 100000 的整数；规则名称 1 至 120 个字符。',
+      '同一销售商品最多 25 档，且买入门槛不能重复；同一适用范围、客户与商品的多行必须使用相同的启用规则、生效区间与自动搭赠安排。',
+      '启用规则填「是」或「否」，留空视为启用；生效日与截止日使用 YYYY-MM-DD，可留空表示不限；生效日不能晚于截止日。',
+    ],
+    notice: count => `已导入 ${count} 组搭赠规则（同一适用范围、客户与商品的多行归并为一组）。`,
+  },
 }
 
-export function PolicyImport({ kind, api, onImported }) {
+export function PolicyImport({ kind, api, onImported, showNotice = true }) {
   const config = importKinds[kind]
   const dialog = useRef(null)
   const form = useRef(null)
@@ -68,7 +97,7 @@ export function PolicyImport({ kind, api, onImported }) {
         throw new Error('请将文件另存为 CSV UTF-8（逗号分隔）后重试')
       }
       const { count } = await api('/admin/policy-import/' + kind, { csv })
-      setNotice(`已导入 ${count} 条${config.title}规则。`)
+      setNotice(config.notice ? config.notice(count) : `已导入 ${count} 条${config.title}规则。`)
       dialog.current.close()
       onImported()
     } catch (err) {
@@ -83,7 +112,7 @@ export function PolicyImport({ kind, api, onImported }) {
       setNotice('')
       dialog.current.showModal()
     }}>批量导入{config.title}</button>
-    {notice && <p className="inline-alert success" role="status">{notice}</p>}
+    {showNotice && notice && <p className="inline-alert success" role="status">{notice}</p>}
     <dialog ref={dialog} className="rule-dialog" aria-label={`批量导入${config.title}`}
       onCancel={event => { if (busy) event.preventDefault() }} onClose={() => {
         form.current.reset()

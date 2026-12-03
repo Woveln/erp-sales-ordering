@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
+import { PolicyImport } from './policy-import.jsx'
 import { Chip, DateRange, Field, InfoTip, ResultSummary, SearchField, Tooltip } from './ui.jsx'
 
 /* ------------------------------------------------------------------ *
@@ -1833,6 +1834,7 @@ export function RebateRulesPage({
 }) {
   const [tab, setTab] = useState(initialTab)
   const [notice, setNotice] = useState('')
+  const [reloadKey, setReloadKey] = useState(0)
   const typesResource = useResource('/admin/rebate-types')
   const categoriesResource = useResource('/catalog?kind=categories')
   const types = Array.isArray(typesResource.value) ? typesResource.value : []
@@ -1846,10 +1848,18 @@ export function RebateRulesPage({
   }
 
   return <div className="column rg-page">
-    <Tabs tabs={REBATE_TABS} value={tab} onChange={key => { setTab(key); setNotice('') }}
-      label="返利规则设置" idPrefix="rebate" />
+    <div className="rg-page-head">
+      <Tabs tabs={REBATE_TABS} value={tab} onChange={key => { setTab(key); setNotice('') }}
+        label="返利规则设置" idPrefix="rebate" />
+      <div className="rg-page-actions">
+        <PolicyImport kind="rebate-rules" api={api} showNotice={false} onImported={() => {
+          setReloadKey(value => value + 1)
+          setNotice('返利规则已批量导入，当前列表已刷新。')
+        }} />
+      </div>
+    </div>
     {notice && <p className="inline-alert success" role="status">{notice}</p>}
-    <div role="tabpanel" id={'rebate-panel-' + tab} aria-labelledby={'rebate-tab-' + tab}>
+    <div key={reloadKey} role="tabpanel" id={'rebate-panel-' + tab} aria-labelledby={'rebate-tab-' + tab}>
       {tab === 'category' && <CategoryRebatePanel useResource={useResource} api={api}
         sessionFetch={sessionFetch} categoryOptions={categoryOptions}
         categoryError={categoriesResource.error} setNotice={setNotice} />}
@@ -1866,6 +1876,7 @@ export function GiftRulesPage({
 }) {
   const [tab, setTab] = useState(initialTab)
   const [notice, setNotice] = useState('')
+  const [reloadKey, setReloadKey] = useState(0)
 
   if (identity && identity.can_manage_rules === false) {
     return <section className="card">
@@ -1875,10 +1886,18 @@ export function GiftRulesPage({
   }
 
   return <div className="column rg-page">
-    <Tabs tabs={GIFT_TABS} value={tab} onChange={key => { setTab(key); setNotice('') }}
-      label="搭赠规则设置" idPrefix="gift" />
+    <div className="rg-page-head">
+      <Tabs tabs={GIFT_TABS} value={tab} onChange={key => { setTab(key); setNotice('') }}
+        label="搭赠规则设置" idPrefix="gift" />
+      <div className="rg-page-actions">
+        <PolicyImport kind="gift-rules" api={api} showNotice={false} onImported={() => {
+          setReloadKey(value => value + 1)
+          setNotice('搭赠规则已批量导入，当前列表已刷新。')
+        }} />
+      </div>
+    </div>
     {notice && <p className="inline-alert success" role="status">{notice}</p>}
-    <div role="tabpanel" id={'gift-panel-' + tab} aria-labelledby={'gift-tab-' + tab}>
+    <div key={reloadKey} role="tabpanel" id={'gift-panel-' + tab} aria-labelledby={'gift-tab-' + tab}>
       {tab === 'all' && <GiftAllPanel useResource={useResource} api={api} sessionFetch={sessionFetch}
         setNotice={setNotice} onShowCustomer={() => { setTab('customer'); setNotice('') }} />}
       {tab === 'customer' && <GiftCustomerPanel useResource={useResource} api={api}

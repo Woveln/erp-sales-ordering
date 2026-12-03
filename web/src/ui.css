@@ -638,6 +638,26 @@
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 
+/* 页头：二级 tab 与页面级操作（批量导入）同一行，窄屏换行不挤压 */
+.rg-page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  min-inline-size: 0;
+}
+.rg-page-head .rg-tabs { flex: 1 1 auto; min-inline-size: 0; }
+.rg-page-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-inline-start: auto;
+}
+.rg-page-actions .button { white-space: nowrap; }
+
 /* 筛选区 */
 .rg-filter .filter-panel { padding-block-end: 1rem; }
 .rg-filter-grid {
@@ -874,5 +894,8 @@
   .rg-system { grid-template-columns: 1fr; }
   .rg-form-action .button { inline-size: 100%; }
   .rg-tier-brief { max-inline-size: 12rem; }
+  .rg-page-head { align-items: stretch; }
+  .rg-page-actions { inline-size: 100%; margin-inline-start: 0; }
+  .rg-page-actions .button { flex: 1 1 auto; justify-content: center; }
 }
 
