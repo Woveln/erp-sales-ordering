@@ -1,14 +1,67 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { request } from 'node:http'
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { paths, mockContractFields } from './zhibang.mjs'
 
-const sales = process.env.MOCK_TEST_SALES_URL
-const mock = process.env.MOCK_TEST_ZHIBANG_URL
-const log = process.env.MOCK_TEST_LOG
+const repo = fileURLToPath(new URL('..', import.meta.url))
+const stackScript = join(repo, 'mock/e2e-stack.mjs')
+
+// 三层端到端：开单服务 → 本地临时 zhibang-bridge → mock/zhibang.mjs。
+// 显式设置 MOCK_TEST_* 时直接使用；否则尝试自己拉起一套临时环境，拉不起来就明确跳过。
+let stackDir = null
+const env = {
+  sales: process.env.MOCK_TEST_SALES_URL,
+  mock: process.env.MOCK_TEST_ZHIBANG_URL,
+  log: process.env.MOCK_TEST_LOG,
+  bridge: process.env.MOCK_TEST_BRIDGE_URL,
+  mirror: process.env.MOCK_TEST_MIRROR_SALES_URL,
+}
+let stackSkip = ''
+if (!env.sales) {
+  const dataDir = mkdtempSync(join(tmpdir(), 'sales-e2e-'))
+  const started = spawnSync(process.execPath, [stackScript, 'start', '--data-dir', dataDir, '--drop-first-contract-response'], {
+    cwd: repo, encoding: 'utf8',
+  })
+  if (started.status === 0) {
+    const manifest = JSON.parse(started.stdout.trim().split('\n').at(-1))
+    stackDir = manifest.data_dir
+    Object.assign(env, {
+      sales: manifest.sales, mock: manifest.mock, log: manifest.log,
+      bridge: manifest.bridge, mirror: manifest.mirror,
+    })
+  } else {
+    stackSkip = (started.stderr || started.stdout || '未知错误').trim()
+    console.warn('\n[contract-flow] 跳过三层端到端测试：无法自动拉起临时环境。\n' + stackSkip +
+      '\n提示：先 cargo build，并确认 ../zhibang-bridge/target/debug/zhibang-bridge 存在' +
+      '（或设置 MOCK_TEST_BRIDGE_BIN 指向它）；也可以自行运行 mock/e2e-stack.mjs start 后设置 MOCK_TEST_* 环境变量。\n')
+  }
+}
+
+function stopStack() {
+  if (!stackDir) return
+  const dir = stackDir
+  stackDir = null
+  spawnSync(process.execPath, [stackScript, 'stop', dir], { cwd: repo, encoding: 'utf8' })
+}
+after(stopStack)
+process.on('exit', stopStack)
+
+const sales = env.sales
+const mock = env.mock
+const log = env.log
+// 三层链路的其余两层：临时 zhibang-bridge 与其后映射了整数单位键的取价镜像实例。
+const bridge = env.bridge
+const mirrorSales = env.mirror
+const skipCatalogRun = sales && mock && log
+  ? false : (stackSkip ? '临时三层环境未就绪：' + stackSkip : '未设置 MOCK_TEST_* 环境变量')
+const skipFullRun = sales && mock && log && bridge && mirrorSales
+  ? false : (stackSkip ? '临时三层环境未就绪：' + stackSkip : '未设置 MOCK_TEST_* 环境变量')
 
 function http(base, path, data, headers = {}, method = data === undefined ? 'GET' : 'POST') {
   const url = new URL(path, base)
@@ -42,7 +95,7 @@ async function ok(base, path, data, headers) {
 }
 
 test('staff drafts are private, revision-checked and consumed transactionally', {
-  skip: !sales || !mock || !log,
+  skip: skipCatalogRun,
 }, async () => {
   const login = async (username, password) => {
     const result = await ok(sales, '/api/auth/login', { username, password })
@@ -91,7 +144,7 @@ test('staff drafts are private, revision-checked and consumed transactionally', 
 })
 
 test('manual terms require authorization and preserve the order pricing audit', {
-  skip: !sales || !mock || !log,
+  skip: skipCatalogRun,
 }, async () => {
   const staffLogin = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
   const customerLogin = await ok(sales, '/api/auth/login', { username: 'customer', password: 'mock-sales-customer' })
@@ -124,7 +177,7 @@ test('manual terms require authorization and preserve the order pricing audit', 
 })
 
 test('sales service writes, reconciles, verifies and links contracts using HTTP', {
-  skip: !sales || !mock || !log,
+  skip: skipCatalogRun,
 }, async () => {
   await ok(sales, '/')
   const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
@@ -255,7 +308,8 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert.equal(fullQuote.rebate_cents, 1820)
   const fullOrder = await api('/sales-contracts', { ...fullForm, expected: fullQuote })
   assert.equal(fullOrder.order.state, 'approved')
-  assert.equal(fullOrder.order.zhibang_number, fullForm.order_number)
+  // 订单编号由系统按日生成，客户端传入的 order_number 只为旧请求体兼容保留。
+  assert.equal(fullOrder.order.zhibang_number, fullOrder.order.number)
   assert.ok(fullOrder.order.zhibang_id)
   const { contract: fullPayload } = await api('/orders/' + fullOrder.order.id + '/contract-preview')
   assert.equal(fullPayload['!B__SysCusmf_0_11001_505_0'], undefined)
@@ -330,7 +384,7 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
 })
 
 test('customer price, admin member access and normalized fulfillment through HTTP', {
-  skip: !sales || !mock || !log,
+  skip: skipCatalogRun,
 }, async () => {
   async function login(username, password) {
     const result = await ok(sales, '/api/auth/login', { username, password })
@@ -375,8 +429,8 @@ test('customer price, admin member access and normalized fulfillment through HTT
   const otherInput = { ...input, request_id: randomUUID(), customer_id: 2, order_number: 'MOCK-FULFILLMENT-9003' }
   const otherQuote = await get(other, '/quote', otherInput)
   const otherOrder = (await get(other, '/orders', { ...otherInput, expected: otherQuote })).order
-  assert.equal((await call(reviewer, '/orders/' + otherOrder.id + '/actions', 'approve')).status, 403)
-  assert.equal((await http(sales, '/api/orders/' + otherOrder.id, undefined, reviewer, 'DELETE')).status, 403)
+  assert.equal((await call(other, '/orders/' + otherOrder.id + '/actions', 'approve')).status, 403)
+  assert.equal((await http(sales, '/api/orders/' + otherOrder.id, undefined, customer, 'DELETE')).status, 404)
   assert.equal((await call(other, root)).status, 404)
   assert.equal((await call(other, root + '/fulfillment')).status, 404)
   assert.equal((await get(other, '/orders')).length, 1)
@@ -396,9 +450,10 @@ test('customer price, admin member access and normalized fulfillment through HTT
 
   const progress = root + '/fulfillment'
   assert.equal((await get(customer, progress)).production.status, 'pending')
-  const number = input.order_number
+  const number = (await get(customer, root)).order.number
   assert.equal((await get(customer, root)).order.zhibang_number, undefined)
-  const contract = '9001'
+  // mock 智邦按新增顺序分配合同内部 ID，必须取本单回写值；'9001' 只是取价方案的编号。
+  const contract = reviewed.order.zhibang_id
   const timestamp = shift => new Date(Date.now() + shift * 1000).toISOString()
   const line = (id, contract_id, product_name) => ({
     id, contract_id, product_name, product_code: 'DEMO-001', quantity_millis: 2500,
@@ -416,7 +471,7 @@ test('customer price, admin member access and normalized fulfillment through HTT
       plan('2', []),
     ] },
   }
-  assert.equal((await call(reviewer, progress, data)).status, 403)
+  assert.equal((await call(customer, progress, data)).status, 403)
   assert.equal((await call(admin, progress, { ...data, contract_number: 'OTHER' })).status, 409)
   const invalid = { ...data, update: { ...data.update, plans: [plan('bad', [line('a', contract, '商品'), line('a', contract, '重复行')])] } }
   assert.equal((await call(admin, progress, invalid)).status, 400)
@@ -459,13 +514,12 @@ test('customer price, admin member access and normalized fulfillment through HTT
   assert.equal(pulled.status, 204)
   const remoteShipment = (await get(admin, progress)).shipment
   assert.equal(remoteShipment.status, 'available')
-  assert.equal(remoteShipment.entries[0].number, 'MOCK-SHIP-9001')
+  assert.equal(remoteShipment.entries[0].number, 'MOCK-SHIP-' + contract)
   assert.deepEqual(remoteShipment.entries[0].lines.map(row => row.quantity_millis), [2500])
 
   const otherRoot = '/orders/' + otherOrder.id
-  assert.equal((await call(reviewer, '/admin/members', { username: 'mock' })).status, 403)
-  assert.equal((await call(admin, '/admin/members', { username: 'customer' })).status, 400)
-  assert.equal((await call(admin, '/admin/members', { username: 'ADMIN' })).status, 400)
+  assert.equal((await call(customer, '/admin/members', { username: 'mock' })).status, 403)
+  assert.equal((await call(admin, '/admin/members', { username: 'customer' })).status, 409)
   assert.equal((await call(admin, '/admin/members', { username: 'mock' })).status, 204)
   assert.deepEqual(await get(reviewer, '/admin/members'), ['mock'])
   const member = await get(reviewer, '/auth/session')
@@ -473,10 +527,19 @@ test('customer price, admin member access and normalized fulfillment through HTT
   assert.equal(member.can_manage_settings, true)
   assert.equal(member.can_submit_contract, true)
   await get(reviewer, otherRoot + '/actions', 'approve')
-  assert.equal((await http(sales, '/api/admin/members', { username: 'mock' }, admin, 'DELETE')).status, 204)
-  assert.equal((await call(reviewer, '/admin/members')).status, 403)
-  assert.equal((await get(reviewer, '/auth/session')).can_manage_settings, false)
-  assert.equal((await get(reviewer, otherRoot)).can_review, false)
+  // 人员管理：角色写在 accounts 表，审核/财务账号可审任意客户，内置管理员与当前登录账号不可删。
+  const created = await http(sales, '/api/personnel/accounts', { username: 'finance-1', role: 'review_finance' }, reviewer)
+  assert.equal(created.status, 201)
+  assert.equal(created.body.account.username, 'finance-1')
+  assert.equal(created.body.account.role, 'review_finance')
+  assert.equal((await call(customer, '/personnel/accounts')).status, 403)
+  assert.equal((await call(reviewer, '/personnel/accounts', { username: 'finance-1', role: 'review_finance' })).status, 409)
+  const personnel = await get(reviewer, '/personnel/accounts')
+  assert(personnel.accounts.some(row => row.username === 'finance-1' && row.role === 'review_finance'))
+  assert.equal((await http(sales, '/api/personnel/accounts/finance-1', undefined, reviewer, 'DELETE')).status, 204)
+  assert.equal((await http(sales, '/api/personnel/accounts/admin', undefined, reviewer, 'DELETE')).status, 400)
+  assert.equal((await http(sales, '/api/personnel/accounts/mock', undefined, reviewer, 'DELETE')).status, 400)
+  assert.equal((await get(reviewer, otherRoot)).can_review, true)
   const disposableInput = { ...input, order_number: 'MOCK-DELETE-' + randomUUID().slice(0, 8), request_id: randomUUID() }
   const disposableQuote = await get(customer, '/quote', disposableInput)
   const disposable = (await get(customer, '/orders', { ...disposableInput, expected: disposableQuote })).order
@@ -491,7 +554,7 @@ test('customer price, admin member access and normalized fulfillment through HTT
 })
 
 test('gift and rebate matrix preserves calculated snapshots through contract middleware', {
-  skip: !sales || !mock || !log,
+  skip: skipCatalogRun,
 }, async () => {
   const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
   const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
@@ -556,7 +619,7 @@ test('gift and rebate matrix preserves calculated snapshots through contract mid
 })
 
 test('customer-product freight is frozen at order creation and written to the contract freight field', {
-  skip: !sales || !mock || !log,
+  skip: skipCatalogRun,
 }, async () => {
   const session = async (username, password) => {
     const login = await ok(sales, '/api/auth/login', { username, password })
@@ -621,4 +684,36 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.equal((await http(sales, '/api' + giftRule, undefined, staff, 'DELETE')).status, 204)
   }
   assert.equal((await api('/quote', input)).freight_cents, 0)
+})
+
+// 三层链路：开单服务 → 临时 zhibang-bridge → mock/zhibang.mjs。
+// 镜像实例的商品档案映射了整数单位键，取价走 bridge 预置的价格镜像；
+// 主销售实例没有该映射，仍按商品档案价成交，用来证明镜像不是无条件生效。
+test('three-layer stack reads catalog through a temporary bridge and its price mirror', {
+  skip: skipFullRun,
+}, async () => {
+  const health = await ok(bridge, '/healthz')
+  assert.equal(health.body.ok, true)
+  assert.equal(health.body.service, 'zhibang-bridge')
+  assert.equal(health.body.price_schemes.count, 1)
+  const signIn = async base => {
+    const result = await ok(base, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+    return { Cookie: result.headers['set-cookie'][0].split(';')[0] }
+  }
+  const mirrored = { ...await signIn(mirrorSales) }
+  const hit = (await ok(mirrorSales, '/api/products?customer_id=1&product_id=1', undefined, mirrored)).body
+  // 预置镜像：客户 1 / 商品 1 / 单位 7 = 12345.67 元，优先于商品档案价 92 元。
+  assert.equal(hit[0].price_cents, 1234567)
+  // 镜像未配置客户 2 的维度，回退到商品档案价。
+  const miss = (await ok(mirrorSales, '/api/products?customer_id=2&product_id=1', undefined, mirrored)).body
+  assert.equal(miss[0].price_cents, 9800)
+  const quote = (await ok(mirrorSales, '/api/quote', {
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 1 }],
+  }, mirrored)).body
+  assert.equal(quote.lines[0].price_cents, 1234567)
+  assert.equal(quote.total_cents, 1234567)
+  const archive = (await ok(sales, '/api/products?customer_id=1&product_id=1', undefined, await signIn(sales))).body
+  assert.equal(archive[0].price_cents, 9200)
 })

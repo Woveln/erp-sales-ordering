@@ -27,9 +27,9 @@ const customers = [
 ]
 
 const products = [
-  { id: 1, code: 'DEMO-001', name: '荞麦窝窝头', model: '原味', price: 98, freight: 1.25, stock: 120, auxiliary_unit: '袋' },
-  { id: 2, code: 'DEMO-002', name: '红糖馒头', model: '红糖', price: 86, freight: 5, stock: 80, auxiliary_unit: '袋' },
-  { id: 3, code: 'DEMO-003', name: '杂粮发糕', model: '杂粮', price: 112, freight: 1.01, stock: 45, auxiliary_unit: '块' },
+  { id: 1, code: 'DEMO-001', name: '荞麦窝窝头', model: '原味', price: 98, freight: 1.25, stock: 120, auxiliary_unit: '袋', unit_id: 7 },
+  { id: 2, code: 'DEMO-002', name: '红糖馒头', model: '红糖', price: 86, freight: 5, stock: 80, auxiliary_unit: '袋', unit_id: 8 },
+  { id: 3, code: 'DEMO-003', name: '杂粮发糕', model: '杂粮', price: 112, freight: 1.01, stock: 45, auxiliary_unit: '块', unit_id: 9 },
 ]
 
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -144,25 +144,38 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         const ids = text(filters.get('ords')).split(',').filter(Boolean).map(integer)
         const rows = products.filter(p =>
           (!ids.length || ids.includes(p.id)) && matches(search, p.code, p.name))
-          .map(p => [p.id, p.code, p.name, p.model, '箱', id === 1 && p.id === 1 ? 92 : p.price,
-            p.id === 2 ? 2 : 1, p.id === 2 ? 2 : 1, p.stock, p.auxiliary_unit, p.freight])
+          .map(p => {
+            const price = id === 1 && p.id === 1 ? 92 : p.price
+            // 真实智邦商品列表同时返回整数单位键 unitjb、销售单位字典 units 和单位价字典 unitPrices。
+            // 这三列让 Bridge 取价镜像与销售单位字典映射可以在联调中真实命中。
+            const unitId = p.unit_id
+            return [p.id, p.code, p.name, p.model, '箱', price,
+              p.id === 2 ? 2 : 1, p.id === 2 ? 2 : 1, p.stock, p.auxiliary_unit, p.freight,
+              unitId, JSON.stringify({ [unitId]: '箱' }), JSON.stringify({ [unitId]: price })]
+          })
         return reply(200, table(['product_id', 'product_code', 'product_name', 'product_model', 'unit', 'price',
-          'minimum_quantity', 'quantity_multiple', 'stock', 'auxiliary_unit', 'freight'], rows, filters))
+          'minimum_quantity', 'quantity_multiple', 'stock', 'auxiliary_unit', 'freight',
+          'unitjb', 'units', 'unitPrices'], rows, filters))
       }
       if (path === paths.shipmentList) {
         const id = integer(filters.get('ord'))
         if (filters.get('datatype') !== 'contract' || !id) {
           return reply(200, { header: { status: 1, message: 'Expected a contract lookup' } })
         }
-        const rows = id === 9001 || id === 9003 ? [[id * 2, 'MOCK-SHIP-' + id, '2026-12-02 08:00:00']] : []
+        // 合同内部 ID 由 mock 按新增顺序分配，发货夹具跟随实际合同存在性，不再绑定 9001。
+        const exists = [...contracts.values()].some(contract => contract.id === id)
+        const rows = exists ? [[id * 2, 'MOCK-SHIP-' + id, '2026-12-02 08:00:00']] : []
         return reply(200, table(['shipment_id', 'shipment_number', 'actual_date'], rows, filters))
       }
       if (path === paths.shipmentLines) {
         const id = integer(filters.get('ord'))
-        const rows = id === 18002 ? [
-          [1, 9001, 'DEMO-001', '荞麦窝窝头', '箱', '2.500000'],
-          [2, 9002, 'DEMO-002', '其他合同商品', '箱', '1.000000'],
-        ] : [[3, 9002, 'DEMO-002', '错配样本', '箱', '1.000000']]
+        // 发货单 ID = 合同 ID × 2。禾川商贸（模拟）的合同返回归属行 + 一行错配样本，
+        // 其他客户的合同只返回错配样本，用于覆盖「发货行不属于该合同」的异常分支。
+        const contract = [...contracts.values()].find(item => item.id === Math.floor(id / 2))
+        const rows = contract?.customer?.includes('禾川') ? [
+          [1, contract.id, 'DEMO-001', '荞麦窝窝头', '箱', '2.500000'],
+          [2, contract.id + 1, 'DEMO-002', '其他合同商品', '箱', '1.000000'],
+        ] : [[3, (contract?.id ?? Math.floor(id / 2)) + 1, 'DEMO-002', '错配样本', '箱', '1.000000']]
         return reply(200, table(['line_id', 'contract_id', 'product_code', 'product_name', 'unit', 'quantity'], rows, filters))
       }
       const number = text(filters.get('htbh'))
@@ -200,8 +213,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           'contractList', 'SignDate', 'BeginDate', 'SortName', 'StatusName', 'Currency',
           'PaymentStatus', 'PaybackMode', 'CKAccModel', 'InvoiceStatus', 'InvoiceMode', 'AutoCreateType'].includes(key)
           && !key.startsWith('!B__SysCusmf_')))
-      const fixtureId = /^MOCK-FULFILLMENT-(9001|9003)$/.exec(number)
-      contracts.set(number, { id: fixtureId ? Number(fixtureId[1]) : nextId++, number, customer, title, items, policy, headerFields,
+      contracts.set(number, { id: nextId++, number, customer, title, items, policy, headerFields,
         remark: text(body.Remark),
         invoiceMode: body.InvoiceMode,
         deliveryAddress: text(body.DeliveryAddress), deliveryWay: text(body.DeliveryWay) })
