@@ -237,15 +237,30 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 
 `quantity_millis` 用千分之一销售单位表示，示例为 2.5 箱。只有明确归属当前合同的明细可显示给该订单。发货段用 `{"section":"shipment","shipments":[...]}`，每个发货单提供 `id`、`number`、`shipped_date` 和同结构的 `lines`。完整核实为空时提交空数组。读取不全时提交 `{"section":"failure","failed_section":"production","issue":"incomplete"}`。可用的错误分类为 `unavailable`、`incomplete`、`access_denied` 和 `format_changed`。
 
-使用智邦发货 OpenAPI 时，分别从已验证的列表和明细响应取得列 ID，并配置只读账号。以下值需替换为实际列 ID。
+使用智邦发货 OpenAPI 时，分别从已验证的列表和明细响应取得列 ID。发货读取统一以 zhibang-bridge 的网关身份发出，不再配置专用只读账号。以下值需替换为实际列 ID。
 
 ```ini
-ZHIBANG_SHIPMENT_USER=<智邦只读账号>
-ZHIBANG_SHIPMENT_PASSWORD=<只读账号密码>
 ZHIBANG_SHIPMENT_SYNC_SECONDS=900
 ZHIBANG_SHIPMENT_FIELDS='{"id":"<发货ID>","number":"<发货编号>","actual_date":"<实发日期>","line_id":"<明细ID>","line_contract_id":"<明细关联合同ID>","product_code":"<产品编号>","product_name":"<产品名称>","unit":"<销售单位>","quantity":"<实发数量>"}'
 ```
 
 后台每轮处理最多八份已核实关联的合同，每份查询超时 30 秒。管理员也可通过 `POST /api/orders/{order_id}/fulfillment/refresh-shipment` 手动刷新。返回缺少分页总数、实发日期或行归属时记录失败并保留快照。移除 `ZHIBANG_SHIPMENT_FIELDS` 并重启即可关闭自动读取。正式计划继续使用核实后的快照导入，等待能稳定提供正式计划、关联合同和行归属的数据源。
+
+## 通过 zhibang-bridge 接入
+
+zhibang-bridge 是部署在本地的转发服务：`ZB_BASE_URL` 指向智邦本体，并对开单侧暴露兼容别名 `/sysa/mobilephone/{path}` 与 `/webapi/v3/{path}`，响应为智邦原文。把 `ZHIBANG_URL` 改指 Bridge 地址即可完成切换，字段映射、合同写入配置与回查列保持不变。
+
+```ini
+ZHIBANG_URL=http://<bridge 主机>:<端口>
+# 可选：Bridge 设置了 ZB_ACCESS_TOKEN 时配置，未设置时留空
+ZHIBANG_BRIDGE_TOKEN=<Bridge 访问令牌>
+```
+
+接入 Bridge 后的行为：
+
+- 客户、商品、合同回查、合同详情与发货读取统一以 Bridge 网关身份发出；员工智邦会话仅在提交合同新增时以本人身份透传，保留审计归属。
+- 商品价格优先取 Bridge 取价镜像 `GET /v1/price-schemes/lookup`（镜像默认 30 分钟刷新，非实时价）；未命中或方案不在有效期时回退智邦档案价；取价接口失败按上游错误中止提交链路，不静默回退。
+- Bridge 自身的鉴权失败会提示核对 `ZHIBANG_BRIDGE_TOKEN`，不会清除本地登录会话；上游转发错误沿用现有提示，且开单侧不会自动重试写操作。
+- 回滚：把 `ZHIBANG_URL` 改回智邦本体地址并移除 `ZHIBANG_BRIDGE_TOKEN` 即可，无需其他配置变更。
 
 参考 [systemd 参数说明](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) 和 [Nginx 代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
