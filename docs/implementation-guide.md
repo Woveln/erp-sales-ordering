@@ -54,9 +54,9 @@
 ./scripts/test-all.ps1
 ```
 
-该脚本检查 Rust 格式、运行 Rust 与 Mock／HTTP 测试，并构建前后端。只有脚本完整通过，才进入页面联调。
+该脚本检查 Rust 格式、运行 Rust 测试、构建前后端，并拉起临时三层环境（销售开单 → zhibang-bridge → 模拟智邦）运行 Mock／HTTP 与端到端测试。Bridge 二进制缺失或环境拉起失败时脚本会明确提示并跳过端到端部分。只有脚本完整通过，才进入页面联调。
 
-### 启动销售开单和模拟智邦
+### 启动三层联调环境
 
 在项目根目录运行：
 
@@ -64,7 +64,7 @@
 ./mock/start-local.ps1
 ```
 
-脚本会显示开单页面地址、模拟智邦地址、进程编号和本次日志及数据库目录。默认开单页面为 `http://127.0.0.1:3081`，模拟智邦健康检查为 `http://127.0.0.1:3095/health`。登录开单和审核的本地模拟账号为 `mock`，密码为 `mock-password`。这些仅为本机模拟凭据。
+脚本会拉起销售开单、取价镜像、模拟智邦和本地 zhibang-bridge，并输出一行 JSON，包含 `sales`、`mirror`、`mock`、`bridge` 地址和本次日志及数据库目录 `data_dir`。开单页默认 `http://127.0.0.1:3081`，其余端口自动分配。登录开单和审核的本地模拟账号为 `mock`，密码为 `mock-password`。这些仅为本机模拟凭据。
 
 模拟验收步骤如下：
 
@@ -75,13 +75,10 @@
 5. 在订单详情检查保存的合同字段、全部商品明细和回查核对状态。
 6. 在模拟智邦日志中核对登录、档案查询、合同新增、合同列表查询和详情读取均已发生。
 
-模拟数据和合同存在本次模拟进程或独立数据库中，不会写入生产智邦。模拟合同随模拟进程重启而清空。停止进程时，先核实启动输出中的进程编号，再逐个停止对应进程：
+模拟数据和合同存在本次模拟进程或独立数据库中，不会写入生产智邦。模拟合同随模拟进程重启而清空。停止环境时，用脚本输出的 `data_dir` 执行：
 
 ```powershell
-$salesProcessId = [int](Read-Host '输入本次脚本输出的 sales_pid')
-Stop-Process -Id $salesProcessId
-$mockProcessId = [int](Read-Host '输入本次脚本输出的 mock_pid')
-Stop-Process -Id $mockProcessId
+node mock/e2e-stack.mjs stop <data_dir>
 ```
 
 启动脚本生成的运行目录只用于保存本机模拟的日志和数据库，不包含生产测试主档或生产合同。清理前先确认目录来自本次模拟运行且没有要保留的验收记录。
@@ -90,9 +87,9 @@ Stop-Process -Id $mockProcessId
 
 ## 生产接入配置
 
-生产系统以智邦为客户和商品档案来源。实施者应先完成只读登录、客户和商品搜索及价格验证，再开启合同写入。服务默认只监听服务器本机回环地址，需通过已设置 HTTPS 和认证的内网网关提供访问。
+生产系统以智邦为客户和商品档案来源，并通过 zhibang-bridge 读取。实施者应先完成 Bridge 连通性、客户和商品搜索及价格验证，再开启合同写入。服务默认只监听服务器本机回环地址，需通过已设置 HTTPS 和认证的内网网关提供访问。
 
-在项目根目录执行 `cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --insecure-http` 启动本机试运行。启动后由管理员在「系统设置 → 智邦连接」填写智邦地址和只读档案同步账号。使用 `cargo xtask build` 生成发布包；也可用 `cargo xtask run --release` 直接构建并运行发布版。无人值守运行参见[Windows 部署指南](deployment-windows.md)。
+在项目根目录执行 `cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --insecure-http` 启动本机试运行。启动前设置 `ZHIBANG_URL` 指向 zhibang-bridge，或在启动后由管理员在「系统设置 → 智邦连接」保存 Bridge 地址。使用 `cargo xtask build` 生成发布包；也可用 `cargo xtask run --release` 直接构建并运行发布版。无人值守运行参见[Windows 部署指南](deployment-windows.md)。
 
 ### 核心服务配置
 
@@ -103,15 +100,15 @@ Stop-Process -Id $mockProcessId
 | `SALES_PORT` | 服务监听端口 | 默认绑定本机回环地址，由 HTTPS 网关转发 |
 | `SALES_BIND` | 服务监听地址 | 默认 `127.0.0.1`。直接对内网 HTTP 开放时可设 `0.0.0.0`，并同时将 `SALES_COOKIE_SECURE` 设为 `0` |
 | `SALES_WEB_DIST` | 前端构建文件目录 | 指向部署版本的 `web/dist` |
-| `ZHIBANG_URL` | 可选的智邦实例根地址 | 可在网页“系统设置 → 智邦连接”保存。只配置获准访问的实例地址 |
+| `ZHIBANG_URL` | zhibang-bridge 服务地址 | 必须配置，或由管理员在网页“系统设置 → 智邦连接”保存；两者都没有时启动失败。只填写获准访问的 Bridge 地址 |
 | `SALES_ADMIN_PASSWORD_HASH` | 本地管理员密码哈希 | 生产必填。使用程序的密码哈希命令生成，不保存明文密码 |
 | `SALES_COOKIE_SECURE` | 登录会话 Cookie 安全设置 | 正式 HTTPS 环境设为 `1`。只有本机 HTTP 模拟联调使用 `0` |
 | `ZHIBANG_CATALOG_FIELDS` | 客户、商品档案列映射 | 按该实例的 Help 与真实响应核实，不能照搬模拟列名 |
-| `ZHIBANG_CATALOG_SYNC_USER`、`ZHIBANG_CATALOG_SYNC_PASSWORD` | 管理员档案查询所用只读账号 | 只在确有需要时配置专用只读账号，限制配置文件读取权限 |
+| `ZHIBANG_BRIDGE_TOKEN` | Bridge 网关身份令牌 | 可选；Bridge 启用 `ZB_ACCESS_TOKEN` 时必须与其一致。所有档案、合同回查和发货读取以该身份发出 |
 
 `ZHIBANG_CATALOG_FIELDS` 中的价格应以元返回。订单头的票据类型由开单人员按本单实际情况填写，合同明细通过 `InvoiceTypeName` 接收该值；系统不读取商品税率，也不根据票据类型计算税额。选品和试算复用短期查询缓存，正式提交和重新提交实时核对客户价。
 
-`ZHIBANG_URL` 可以不配置。生产服务启动为 `SALES_CATALOG=zhibang` 后，本地管理员可在“系统设置 → 智邦连接”保存服务根地址。地址保存到 SQLite 的 `system_settings`，服务重启后仍保留。设置页的“测试智邦链接”会向 `/webapi/v3/ov1/login` 发送空登录请求，只验证地址、网络和接口入口是否可达，不会保存或使用员工密码，也不会创建合同。连接测试返回 401 或 403 时，说明网络和接口已到达，但尚未进行账号认证。
+`ZHIBANG_URL` 必须配置，或已由管理员保存到 SQLite 的 `system_settings`；否则服务启动即报错。生产服务启动为 `SALES_CATALOG=zhibang` 后，本地管理员可在“系统设置 → 智邦连接”保存 Bridge 地址。地址保存后服务重启仍保留。设置页的“测试智邦链接”会向 `/webapi/v3/ov1/login` 发送空登录请求，只验证地址、网络和接口入口是否可达，不会保存或使用员工密码，也不会创建合同。连接测试返回 401 或 403 时，说明网络和接口已到达，但尚未进行账号认证。
 
 ### 账号与权限
 
@@ -166,7 +163,7 @@ Stop-Process -Id $mockProcessId
 
 | 用途 | 方法和路径 | 当前用途 |
 | --- | --- | --- |
-| 登录 | `POST /webapi/v3/ov1/login` | 员工智邦登录、专用只读账号登录。系统设置中的链接测试向该路径发送空登录请求，只检查入口可达性 |
+| 登录 | `POST /webapi/v3/ov1/login` | 员工智邦登录（仅用于提交合同）；档案读取经 Bridge 网关身份，不在开单侧登录。系统设置中的链接测试向该路径发送空登录请求，只检查入口可达性 |
 | 客户列表 | `POST /sysa/mobilephone/salesmanage/custom/list.asp` | 客户搜索、客户档案分页同步 |
 | 客户详情 | `POST /sysa/mobilephone/salesmanage/custom/add.asp?edit=1` | 读取所选客户的详细地址和客户编号 |
 | 商品列表和客户价 | `POST /sysa/mobilephone/salesmanage/product/billlist.asp` | 商品搜索、客户成交价和单位；智邦商品档案没有票税字段，开单员填写订单级票据类型 |

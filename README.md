@@ -32,13 +32,13 @@ CentOS 7 等 glibc 2.17 的旧系统不能运行 Node 18+ 的官方预编译包�
 cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --insecure-http
 ```
 
-命令会提示隐藏输入本地管理员密码。若原试用数据已经保存智邦地址和只读账号，启动后会读取原设置。首次接入可在「系统设置 → 智邦连接」配置。其他实例可通过 `--catalog-fields 路径` 提供字段映射。使用 `cargo xtask run --help` 查看全部参数。无人值守运行见 [Windows 部署指南](docs/deployment-windows.md) 和 [Linux 部署指南](docs/deployment.md)。
+命令会提示隐藏输入本地管理员密码。若原试用数据已经保存智邦地址，启动后会读取原设置；也可以在「系统设置 → 智邦连接」保存。`ZHIBANG_URL` 必须指向 zhibang-bridge 的服务地址，未配置且数据库中没有已保存地址时服务启动即报错，不会探测网络。其他实例可通过 `--catalog-fields 路径` 提供字段映射。使用 `cargo xtask run --help` 查看全部参数。无人值守运行见 [Windows 部署指南](docs/deployment-windows.md) 和 [Linux 部署指南](docs/deployment.md)。
 
 订单退回后，可在订单详情选择「修改后重新提交」。修改内容会自动更新试算；提交后沿用原单号，修改前的订单快照随本次提交记录保留。
 
 员工可暂存新订单，从「我的草稿」继续编辑。草稿只向保存它的账号显示，恢复后会自动更新试算；审核提交成功时同时移除该版本的草稿。
 
-在 Windows PowerShell 7.4+ 的项目根目录运行 `./mock/start-local.ps1`，可一起启动开单页和模拟智邦。默认地址为 `127.0.0.1:3081` 和 `127.0.0.1:3095`。开单和审核用 `mock / mock-password`，管理员用 `admin / mock-sales-admin`。客户自助用 `customer / mock-sales-customer` 或 `othercustomer / mock-sales-customer`。这些账号仅供本地模拟。
+在 Windows PowerShell 7.4+ 的项目根目录运行 `./mock/start-local.ps1`，可一起启动开单页、取价镜像、模拟智邦和本地 zhibang-bridge（三层链路）。开单页默认 `127.0.0.1:3081`，其余端口自动分配；脚本最后输出本次的 `sales`、`mirror`、`mock`、`bridge` 地址和 `data_dir`。开单和审核用 `mock / mock-password`，管理员用 `admin / mock-sales-admin`。客户自助用 `customer / mock-sales-customer` 或 `othercustomer / mock-sales-customer`。这些账号仅供本地模拟。
 
 ## 演示验收
 
@@ -66,7 +66,7 @@ cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --i
 
 ## 智邦档案
 
-智邦是客户和商品主数据的唯一来源。客户、销售商品、赠品和客户类别均可在表单内输入名称或编码搜索，支持方向键、Enter 和 Esc。服务按智邦会话维护档案快照，默认每 5 分钟分页拉取。开单时的客户和商品查询及试算也按会话在服务内存中缓存，商品价格按客户区分。缓存默认 5 分钟过期，下次查询时从智邦更新。正式提交和重新提交实时核对客户资料和价格。SQLite 保存交易快照和政策规则。
+智邦是客户和商品主数据的唯一来源。客户、销售商品、赠品和客户类别均可在表单内输入名称或编码搜索，支持方向键、Enter 和 Esc。服务通过 zhibang-bridge 以网关身份维护一份共享档案快照，快照和开单查询缓存均为 5 分钟，过期后下次查询时经 Bridge 更新。正式提交和重新提交实时核对客户资料和价格。SQLite 保存交易快照和政策规则。
 
 联调时设置下列服务端变量，并使用与演示分开的数据库。业务数据与凭据不写入代码：
 
@@ -77,24 +77,20 @@ cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --i
 | SALES_WEB_DIST | 前端文件目录，默认 web/dist |
 | SALES_PORT | 监听端口，默认 3000 |
 | SALES_BIND | 监听地址，默认 127.0.0.1；内网 HTTP 直连可设为 0.0.0.0 |
-| ZHIBANG_URL | 可选的智邦服务根地址。未配置时由本地管理员在“系统设置 → 智邦连接”保存，支持 HTTPS 或受控内网 HTTP；也可指向 zhibang-bridge 兼容别名（Bridge 通过 ZB_BASE_URL 指向智邦本体，见 Bridge 部署文档） |
+| ZHIBANG_URL | zhibang-bridge 服务地址，如 `http://127.0.0.1:3096`。生产必须配置，或由本地管理员在“系统设置 → 智邦连接”保存；两者都没有时启动失败。Bridge 自己通过 ZB_BASE_URL 指向智邦本体，本服务不直连智邦 |
 | SALES_ADMIN_PASSWORD_HASH | 本地 `admin` 的 Argon2id 哈希。生产必填 |
 | SALES_ORDER_NUMBER_PREFIX | 可选，本系统订单编号前缀，默认 `SO-`。订单编号由系统生成，形如 `SO-20261203-0001`：前缀 + 北京日期 + 短横线 + 4 位当日流水，按北京时间自然日从 0001 起递增；客户端请求体中的 `order_number` 不再生效 |
 | SALES_COOKIE_SECURE | 非 demo 默认开启。仅本机 HTTP 联调设置为 `0` |
-| ZHIBANG_CATALOG_FIELDS | JSON 对象，值为实例实际响应中 source.table.cols 的列 ID |
-| ZHIBANG_CATALOG_SYNC_SECONDS | 档案同步间隔及开单查询缓存有效期，默认 300 秒 |
-| ZHIBANG_CATALOG_SYNC_USER / ZHIBANG_CATALOG_SYNC_PASSWORD | 可选，专用只读账号，用于给本地管理员同步档案 |
+| ZHIBANG_CATALOG_FIELDS | JSON 对象，值为实例实际响应中 source.table.cols 的列 ID。需要 Bridge 取价镜像时须映射整数 `unit_id`（商品单位 ID），可选 `unit_names`、`unit_prices` 供展示 |
 | ZHIBANG_CONTRACT_LIST_FIELDS | 可选，启用合同回查，JSON 对象中的 number、customer、id 对应合同列表中的三个列 ID |
 | ZHIBANG_CONTRACT_POLICY_FIELDS | 可选，JSON 对象，四个键：`rebate_amount`（订单确认返利合计，原点 `!B__SysCusmf_0_11001_3972_0`）、`gift_summary`（搭赠摘要，原点 `!B__SysCusmf_0_11001_3973_0`）、`freight_amount`（运费参考，原点 `!B__SysCusmf_0_11001_510_0`）、`freight_mode`（运费承担方式，原点 `!B__SysCusmf_0_11001_3974_0`）。四键须互不相同；订单有运费但未配置 `freight_amount` 时提交会被拒绝。已配置本映射但缺少 `freight_mode`，且开单选择了运费承担方式时也会拒绝；整个映射未配置时，承担方式仅保存在本系统，不因此拒绝。不用于智邦旧界面的无计算字段 |
-| ZHIBANG_BRIDGE_TOKEN | 可选，Zhibang Bridge 的访问令牌。配置后所有经 Bridge 的请求统一带上 Authorization: Bearer 头（经 curl 标准输入传递，不进命令行与日志）；Bridge 未启用访问令牌时留空 |
-| ZHIBANG_VIA_BRIDGE | 设为 `1` 时启用 Bridge 模式：档案读取统一以 Bridge 网关身份发出、商品取价优先走 Bridge 取价镜像；ZHIBANG_URL 指向 Bridge 或非原点地址时必须设置，直连原点智邦时不要设置 |
+| ZHIBANG_BRIDGE_TOKEN | zhibang-bridge 的访问令牌，须与 Bridge 的 `ZB_ACCESS_TOKEN` 一致；Bridge 未启用访问令牌时留空。所有经 Bridge 的请求统一带上 Authorization: Bearer 头（经 curl 标准输入传递，不进命令行与日志） |
 | ZHIBANG_SHIPMENT_FIELDS | 可选，启用发货记录定时同步，JSON 对象为发货列表的列映射 |
 | ZHIBANG_SHIPMENT_SYNC_SECONDS | 可选，发货记录同步间隔，默认 900 秒 |
-| ZHIBANG_SHIPMENT_USER / ZHIBANG_SHIPMENT_PASSWORD | 直连智邦（未设 ZHIBANG_VIA_BRIDGE=1）时可选，发货查询使用的智邦账号；Bridge 模式下发货查询走网关身份，无需配置 |
 
 账号角色与客户绑定不再通过环境变量配置，统一在「系统设置 → 人员管理」写入本地 `accounts` 表；员工与审核财务账号仍需使用本人智邦账号认证，客户账号使用管理员设置的本地密码。
 
-档案映射支持地址、客户编号、类别、起订量和购买倍数。配置数量列后，后端在试算和提交时检查起订量及倍数。送货和自提保存在订单快照，并使用智邦合同的 `DeliveryWay` 字段。商品成交价以元返回；商品票税信息不从智邦商品档案读取。开单员在订单头填写本单票据类型，合同明细按所选类型提交。服务端通过 curl 的标准输入传递登录和会话数据。设置 ZHIBANG_VIA_BRIDGE=1 接入 zhibang-bridge 后，客户/商品/合同回查/发货等档案读取统一以 Bridge 的网关身份发出，员工智邦会话仅用于提交合同新增；Bridge 取价镜像可用时商品价格优先取自 “GET /v1/price-schemes/lookup”，未命中、方案不在有效期或返回单位不一致时回退档案价，取价接口故障时中止而不静默回退。未设置该变量时保持直连智邦行为，档案读取按调用者本人的智邦会话发出。
+档案映射支持地址、客户编号、类别、起订量和购买倍数。配置数量列后，后端在试算和提交时检查起订量及倍数。送货和自提保存在订单快照，并使用智邦合同的 `DeliveryWay` 字段。商品成交价以元返回；商品票税信息不从智邦商品档案读取。开单员在订单头填写本单票据类型，合同明细按所选类型提交。服务端通过 curl 的标准输入传递登录和会话数据。客户/商品档案、合同回查、合同详情和发货记录等读取统一以 Bridge 网关身份（空会话 + `ZHIBANG_BRIDGE_TOKEN`）发出，员工智邦会话只用于提交合同新增及其回读。Bridge 取价镜像可用时商品价格优先取自“GET /v1/price-schemes/lookup”，需要商品档案映射整数 `unit_id`；未命中、方案不在有效期或返回单位不一致时回退档案价，取价接口故障时中止而不静默回退。
 
 除客户账号外的员工可在订单中填写手工含税单价或赠品数量，并填写审批原因；管理员和审核财务可复核原客户价、成交价和理由。客户端显示成交金额及赠品。搭赠报表可区分自动和手工。
 
@@ -116,8 +112,8 @@ cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --i
 
 ## 智邦合同
 
-已审核订单可预览合同字段、回查合同和人工登记合同编号。启用回查前须在目标实例核对合同列表列 ID 和分页总数 `source.table.page.total`。业务员用自己的智邦会话按已登记合同号回查，未登记时使用本地订单号。当前结果须完整，且合同编号唯一、客户名称与订单快照一致，才显示合同内部 ID。回查是只读操作。
+已审核订单可预览合同字段、回查合同和人工登记合同编号。启用回查前须在目标实例核对合同列表列 ID 和分页总数 `source.table.page.total`。合同回查以 Bridge 网关身份发出，按已登记合同号；未登记时使用本地订单号。当前结果须完整，且合同编号唯一、客户名称与订单快照一致，才显示合同内部 ID。回查是只读操作。
 
 配置回查、必要的合同字段映射和 `ZHIBANG_CONTRACT_WRITE` 后，具备智邦合同权限的员工可在开单确认时直接创建合同。系统先查同号合同，写入后读回检查客户、总额、商品、数量、价格、单据票据类型和已映射业务字段。请求结果不明时再次操作只回查。预览及写入均包含零价赠品行。既有已审核订单仍可在详情补建合同。正式启用前的联调配置见 [部署指南](docs/deployment.md)。
 
-订单详情分别显示生产计划与发货记录，包含最近核实时间。已核实的整批记录可以由管理员导入，发货也可在验证生产列映射后由只读账号定时查询。正式计划自动采集的来源仍待核实。操作与数据契约见[部署指南](docs/deployment.md)和[智邦接口现场记录](docs/zhibang-production-plan-api.md)。
+订单详情分别显示生产计划与发货记录，包含最近核实时间。已核实的整批记录可以由管理员导入，发货也可在配置 `ZHIBANG_SHIPMENT_FIELDS` 后由网关身份定时查询。正式计划自动采集的来源仍待核实。操作与数据契约见[部署指南](docs/deployment.md)和[智邦接口现场记录](docs/zhibang-production-plan-api.md)。

@@ -82,7 +82,7 @@ Copy-Item '.\web\dist\*' $webRoot -Recurse -Force
 | `C:\ProgramData\YdSales\logs` | 修改和写入 | 完全控制 |
 | `C:\ProgramData\YdSales\backup` | 按备份工作需要授权 | 完全控制 |
 
-服务配置可能包含智邦只读账号或岗位密码哈希。不要让普通 Windows 用户读取配置目录。应用程序目录也不要授予服务账号写入权限。
+服务配置可能包含 Bridge 访问令牌或岗位密码哈希。不要让普通 Windows 用户读取配置目录。应用程序目录也不要授予服务账号写入权限。
 
 以下权限命令只适用于上面新建的专用部署目录。执行前确认服务账号已经创建，且路径确实是本项目的专用目录：
 
@@ -156,26 +156,24 @@ env:
     value: 'C:\Program Files\YdSales\app\web\dist'
   - name: SALES_COOKIE_SECURE
     value: '1'
-  # 智邦地址可留空，首次启动后在网页“系统设置 → 智邦连接”中填写
-  # - name: ZHIBANG_URL
-  #   value: 'https://智邦服务根地址:端口'
+  # 智邦地址指向本地 zhibang-bridge。未配置时服务启动失败；
+  # 也可以先由管理员在网页“系统设置 → 智邦连接”保存。
+  - name: ZHIBANG_URL
+    value: 'http://127.0.0.1:3096'
+  # 可选：Bridge 设置了 ZB_ACCESS_TOKEN 时填写，值须与其一致
+  - name: ZHIBANG_BRIDGE_TOKEN
+    value: '与 Bridge 的 ZB_ACCESS_TOKEN 相同'
   - name: SALES_ADMIN_PASSWORD_HASH
     value: '替换为程序生成的Argon2id哈希'
   - name: ZHIBANG_CATALOG_FIELDS
-    value: '{"customer_id":"现场客户ID列","customer_name":"现场客户名称列","product_id":"现场商品ID列","product_code":"现场商品编码列","product_name":"现场商品名称列","unit":"现场销售单位列","price":"现场客户含税单价列"}'
-
-  # 有专用只读同步账号时再添加这两个环境变量
-  # - name: ZHIBANG_CATALOG_SYNC_USER
-  #   value: '专用只读账号'
-  # - name: ZHIBANG_CATALOG_SYNC_PASSWORD
-  #   value: '专用只读账号密码'
+    value: '{"customer_id":"现场客户ID列","customer_name":"现场客户名称列","product_id":"现场商品ID列","product_code":"现场商品编码列","product_name":"现场商品名称列","unit":"现场销售单位列","price":"现场客户含税单价列","unit_id":"现场商品单位ID列"}'
 
   # 合同查询、返利搭赠字段和合同写入配置须经该实例验收后分别加入
 ```
 
-`SALES_CATALOG=zhibang` 和 `ZHIBANG_CATALOG_FIELDS` 是生产连接的基础配置。`ZHIBANG_URL` 可以留空，管理员首次登录后在网页“系统设置 → 智邦连接”中保存地址。合同写入还需要按该实例设置 `ZHIBANG_CONTRACT_LIST_FIELDS`、`ZHIBANG_CONTRACT_POLICY_FIELDS` 和 `ZHIBANG_CONTRACT_WRITE`。未设置合同写入配置时，员工不能通过本系统新增智邦合同。
+`SALES_CATALOG=zhibang`、`ZHIBANG_URL` 和 `ZHIBANG_CATALOG_FIELDS` 是生产连接的基础配置：`ZHIBANG_URL` 必须指向 zhibang-bridge 服务地址，也可先由管理员在网页保存；两者都没有时服务启动失败。所有档案、合同回查和发货读取以 Bridge 网关身份发出，`ZHIBANG_BRIDGE_TOKEN` 须与 Bridge 的 `ZB_ACCESS_TOKEN` 相同，未启用访问令牌时留空。需要 Bridge 取价镜像时，`ZHIBANG_CATALOG_FIELDS` 还必须映射整数 `unit_id`。合同写入还需要按该实例设置 `ZHIBANG_CONTRACT_LIST_FIELDS`、`ZHIBANG_CONTRACT_POLICY_FIELDS` 和 `ZHIBANG_CONTRACT_WRITE`。未设置合同写入配置时，员工不能通过本系统新增智邦合同。
 
-账号角色和客户绑定不再通过环境变量配置：管理员登录后在「系统设置 → 人员管理」添加账号并选择管理员、审核财务或客户订货角色，角色写入数据库 `accounts` 表，修改立即生效。未登记的员工使用本人智邦账号登录后按员工权限运行。智邦只读账号属于服务端连接账号，普通员工仍使用本人智邦账号登录应用。不要把员工个人密码放进 WinSW 配置。
+账号角色和客户绑定不再通过环境变量配置：管理员登录后在「系统设置 → 人员管理」添加账号并选择管理员、审核财务或客户订货角色，角色写入数据库 `accounts` 表，修改立即生效。未登记的员工使用本人智邦账号登录后按员工权限运行。后台档案读取使用 Bridge 网关身份，不在开单侧使用智邦连接账号；普通员工仍使用本人智邦账号登录应用，该会话只用于提交合同。不要把员工个人密码放进 WinSW 配置。
 
 修改服务 YAML 后，通过 WinSW 重启服务即可读取新的环境变量。每次修改后检查 YAML 结构，并再次验证客户、商品、单位和价格映射。
 
@@ -189,7 +187,7 @@ cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --i
 
 需要按发布模式试运行时，加 `--release`：xtask 会先构建前端，再编译并启动发布版。
 
-程序提示隐藏输入本地管理员密码。打开页面后以本地 `admin` 登录，在「系统设置 → 智邦连接」保存智邦服务根地址和只读档案同步账号。使用发布包时，在解压目录直接执行等效命令：
+程序提示隐藏输入本地管理员密码。打开页面后以本地 `admin` 登录，在「系统设置 → 智邦连接」保存 zhibang-bridge 的服务地址；如需取价镜像，确认商品档案映射了整数 `unit_id`。使用发布包时，在解压目录直接执行等效命令：
 
 ```text
 ./sales-ordering.exe --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --insecure-http
@@ -280,7 +278,7 @@ if ($LASTEXITCODE -ne 0) { throw 'SQLite 备份失败' }
 | 备份业务数据 | 使用 SQLite Online Backup，并核实备份结果 |
 | 变更 HTTPS 域名、证书或入口认证 | 由企业网关或 IIS 管理员处理 |
 
-员工个人智邦账号由员工登录时提供。后台同步使用的专用只读账号和连接 URL 会以进程环境变量形式传入应用，WinSW YAML 可能包含其密码。必须限制 YAML 读取权限，并遵守企业密码轮换制度。
+员工个人智邦账号由员工登录时提供，只用于提交合同及其回读。后台档案读取使用 Bridge 网关身份，WinSW YAML 中的 `ZHIBANG_BRIDGE_TOKEN` 与 Bridge 的 `ZB_ACCESS_TOKEN` 一致，可能属于敏感凭据；必须限制 YAML 读取权限，并遵守企业密码轮换制度。
 
 ## 12. 故障排查
 
@@ -288,7 +286,7 @@ if ($LASTEXITCODE -ne 0) { throw 'SQLite 备份失败' }
 | --- | --- |
 | 服务立即停止 | 查看 WinSW 日志和事件查看器。检查 WinSW YAML、安装目录权限、`SALES_CATALOG` 和必填环境变量 |
 | 页面无法打开 | 检查服务状态与 `127.0.0.1:3000/api/health`。再检查 HTTPS 代理、网关认证和证书 |
-| 提示智邦不可用 | 在部署主机检查 DNS、路由、目标端口、HTTPS 证书信任和 `curl.exe`。核对 `ZHIBANG_URL` 是服务根地址，不带接口路径或查询参数 |
+| 提示智邦不可用 | 在部署主机检查 DNS、路由、目标端口、HTTPS 证书信任和 `curl.exe`。核对 `ZHIBANG_URL` 是 zhibang-bridge 地址、Bridge 进程正常，且地址不带接口路径或查询参数 |
 | 客户或商品搜不到 | 核对智邦账号数据权限、列 ID 映射、分页响应及返回字段。不要用模拟环境的列名覆盖生产配置 |
 | 商品价格不正确 | 核对客户专价来源、价格单位、销售单位字典及实际商品样本。确认前不要提交订单 |
 | HTTPS 页面能开但登录失败 | 核对服务时间、智邦账号状态、验证码要求、访问地址和 `SALES_COOKIE_SECURE=1` |

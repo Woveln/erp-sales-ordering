@@ -49,15 +49,17 @@ SALES_CATALOG=zhibang
 SALES_PORT=3000
 SALES_DB_PATH=/var/lib/sales-ordering/sales.sqlite
 SALES_WEB_DIST=/opt/sales-ordering/web/dist
-ZHIBANG_URL=https://<智邦内网主机与端口>
+ZHIBANG_URL=http://<bridge 主机>:<端口>
+# 可选：Bridge 设置了 ZB_ACCESS_TOKEN 时填写，值须与其一致
+ZHIBANG_BRIDGE_TOKEN=<Bridge 访问令牌>
 SALES_ADMIN_PASSWORD_HASH='<上一步输出的 Argon2id 哈希串>'
 SALES_COOKIE_SECURE=1
-ZHIBANG_CATALOG_FIELDS='{"customer_id":"<客户ID列>","customer_name":"<客户名称列>","address":"<地址列>","product_id":"<商品ID列>","product_code":"<商品编号列>","product_name":"<商品名称列>","unit":"<销售单位列>","price":"<客户含税单价列>"}'
+ZHIBANG_CATALOG_FIELDS='{"customer_id":"<客户ID列>","customer_name":"<客户名称列>","address":"<地址列>","product_id":"<商品ID列>","product_code":"<商品编号列>","product_name":"<商品名称列>","unit":"<销售单位列>","price":"<客户含税单价列>","unit_id":"<商品单位ID列>"}'
 ```
 
-`address` 缺失时由开单员填写。要按客户编码检索，配置 `customer_code`，要在下拉选择客户类别，配置 `customer_category`，值都取实际客户列表列 ID。类别选项由返回的客户类别去重得到。`price` 需以元返回。订单头的票据类型由开单员按本单实际情况填写，并用于合同明细的 `InvoiceTypeName`；本系统不读取或计算商品税率。生产数据库保存交易快照、规则和返利明细。选品和试算使用当前智邦会话的短期查询缓存，正式提交和重新提交实时核对客户资料和价格。
+`address` 缺失时由开单员填写。要按客户编码检索，配置 `customer_code`，要在下拉选择客户类别，配置 `customer_category`，值都取实际客户列表列 ID。类别选项由返回的客户类别去重得到。`price` 需以元返回。订单头的票据类型由开单员按本单实际情况填写，并用于合同明细的 `InvoiceTypeName`；本系统不读取或计算商品税率。生产数据库保存交易快照、规则和返利明细。选品和试算使用共享的短期查询缓存，正式提交和重新提交实时核对客户资料和价格。
 
-表单档案快照默认每 300 秒分页刷新。管理员可在「系统设置 → 智邦高级设置」修改档案同步及查询缓存时间，也可设置 `ZHIBANG_CATALOG_SYNC_SECONDS`。开单查询缓存按智邦会话和查询条件隔离，商品查询再按客户区分。到期后按需查询智邦，查询失败会返回错误。新会话首次打开档案下拉时按需加载。为本地管理员的档案选择及客户自助查询配置专用只读账号 `ZHIBANG_CATALOG_SYNC_USER` 和 `ZHIBANG_CATALOG_SYNC_PASSWORD`。客户价与档案可见范围须在启用客户入口前核实。档案快照遇到短暂拉取故障时保留上一次完整快照，鉴权失效时清除对应快照。当前以登录名记录操作员，重命名账号时需核对存量订单归属。
+表单档案快照由所有账号共享一份，经 Bridge 网关身份分页拉取，缓存固定 300 秒；开单查询缓存同样 300 秒，商品查询再按客户区分。到期后按需查询智邦，查询失败会返回错误。新账号首次打开档案下拉时按需加载。客户价与档案可见范围须在启用客户入口前核实。档案快照遇到短暂拉取故障时保留上一次完整快照，鉴权失效时清除快照。当前以登录名记录操作员，重命名账号时需核对存量订单归属。
 
 ### 角色和客户账号
 
@@ -81,9 +83,9 @@ ZHIBANG_CONTRACT_LIST_FIELDS='{"number":"htid","customer":"khmc","id":"ord"}'
 
 本次读取的原点商品列表和商品详情没有返回票种或税率列，业务方也确认智邦商品没有票税信息。因此本系统移除商品级票种、税率读取与维护，订单头由开单员填写本单票据类型，并将该值传入智邦合同明细。`ZHIBANG_CATALOG_FIELDS` 不再配置商品票税列；旧的 `ZHIBANG_CATALOG_INVOICE_TERMS` 和本地已保存票税组合不再使用。客户专价应使用获授权的合成测试数据或测试账套核验。
 
-管理员可在「系统设置 → 智邦连接」保存专用只读档案同步账号。系统验证账号能读取客户和商品档案后即时生效。网页配置绑定到当前智邦地址，密码不会由页面或设置查询接口返回。可在「智邦高级设置」维护档案、合同和发货映射、同步间隔及订单编号前缀，这些设置保存后重启服务生效。
+管理员可在「系统设置 → 智邦连接」保存或测试 Bridge 地址。网页配置绑定到当前服务地址，不再保存任何智邦账号或密码。可在「智邦高级设置」维护档案、合同和发货映射、发货同步间隔及订单编号前缀，这些设置保存后重启服务生效。
 
-网页保存的档案同步凭据加密存入数据库。恢复备份时，需要同时恢复数据库旁的 `*.credentials.key`，并限制服务运行账号和管理员读取该文件。旧的档案同步环境变量仍可作为初始配置。登录权限、发货同步账号和服务基础配置由部署环境管理。
+本版本没有只读档案同步账号，也不再生成或读取 `*.credentials.key`；旧库中已保存的加密同步凭据不会被读取、迁移或报错。恢复备份时只需恢复数据库本身。登录权限、发货同步和服务基础配置由部署环境管理。
 
 ## 3. 注册服务
 
@@ -165,7 +167,7 @@ sudo sqlite3 /var/lib/sales-ordering/sales.sqlite \
 
 ## 6. 返利、搭赠与合同字段联调
 
-- 规则维护仅管理员可用。管理员需要搜索智邦档案时，客户和商品查询沿用本人智邦会话。需要在返利规则中按客户类别维护时，在 `ZHIBANG_CATALOG_FIELDS` 中配置 `customer_category`，值取现场客户列表列 ID。旧版本升级后，原客户类别返利、商品默认搭赠、客户商品规则和分种类返利数据由数据库迁移自动迁入统一规则表，并留档在 `legacy_rule_records`；迁移可重复执行，旧表只读保留。
+- 规则维护仅管理员可用。管理员需要搜索智邦档案时，客户和商品查询同样经 Bridge 网关身份发出，无需智邦会话。需要在返利规则中按客户类别维护时，在 `ZHIBANG_CATALOG_FIELDS` 中配置 `customer_category`，值取现场客户列表列 ID。旧版本升级后，原客户类别返利、商品默认搭赠、客户商品规则和分种类返利数据由数据库迁移自动迁入统一规则表，并留档在 `legacy_rule_records`；迁移可重复执行，旧表只读保留。
 - 原点生物生产实例于 2026-12-01 新增了三个非必填合同头字段（返利金额、搭赠说明、运费参考），又于 2026-12-03 新增「运费承担方式」下拉字段。既有「返利金额」继续沿用原配置。新增字段在一张未保存的新合同表单中可分别录入 `12.34` 元、搭赠说明和运费参考 `19.52` 元，录入后合同总额及优惠后总额仍为 `0.00`。
 
 | 合同头字段 | 智邦配置 | 合同新增 API 键 |
@@ -237,13 +239,10 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 
 `quantity_millis` 用千分之一销售单位表示，示例为 2.5 箱。只有明确归属当前合同的明细可显示给该订单。发货段用 `{"section":"shipment","shipments":[...]}`，每个发货单提供 `id`、`number`、`shipped_date` 和同结构的 `lines`。完整核实为空时提交空数组。读取不全时提交 `{"section":"failure","failed_section":"production","issue":"incomplete"}`。可用的错误分类为 `unavailable`、`incomplete`、`access_denied` 和 `format_changed`。
 
-使用智邦发货 OpenAPI 时，分别从已验证的列表和明细响应取得列 ID。以下值需替换为实际列 ID。直连智邦（未设 `ZHIBANG_VIA_BRIDGE=1`）时发货查询使用 `ZHIBANG_SHIPMENT_USER` / `ZHIBANG_SHIPMENT_PASSWORD` 指定的智邦账号；通过 zhibang-bridge 接入时发货读取统一走 Bridge 网关身份，无需这两个账号变量。
+使用智邦发货 OpenAPI 时，分别从已验证的列表和明细响应取得列 ID。以下值需替换为实际列 ID。发货读取统一走 zhibang-bridge 网关身份，不再需要智邦账号密码变量。
 
 ```ini
 ZHIBANG_SHIPMENT_SYNC_SECONDS=900
-# 直连智邦时配置；Bridge 模式下省略
-ZHIBANG_SHIPMENT_USER=<智邦账号>
-ZHIBANG_SHIPMENT_PASSWORD=<智邦密码>
 ZHIBANG_SHIPMENT_FIELDS='{"id":"<发货ID>","number":"<发货编号>","actual_date":"<实发日期>","line_id":"<明细ID>","line_contract_id":"<明细关联合同ID>","product_code":"<产品编号>","product_name":"<产品名称>","unit":"<销售单位>","quantity":"<实发数量>"}'
 ```
 
@@ -251,23 +250,21 @@ ZHIBANG_SHIPMENT_FIELDS='{"id":"<发货ID>","number":"<发货编号>","actual_da
 
 ## 通过 zhibang-bridge 接入
 
-zhibang-bridge 是部署在本地的转发服务：`ZB_BASE_URL` 指向智邦本体，并对开单侧暴露兼容别名 `/sysa/mobilephone/{path}` 与 `/webapi/v3/{path}`，响应为智邦原文。把 `ZHIBANG_URL` 改指 Bridge 地址即可完成切换，字段映射、合同写入配置与回查列保持不变。
+zhibang-bridge 是部署在本地的转发服务：`ZB_BASE_URL` 指向智邦本体，并对开单侧暴露兼容别名 `/sysa/mobilephone/{path}` 与 `/webapi/v3/{path}`，响应为智邦原文。本版本只支持经 Bridge 接入：`ZHIBANG_URL` 必须填写 Bridge 地址，字段映射、合同写入配置与回查列保持不变。
 
 ```ini
 ZHIBANG_URL=http://<bridge 主机>:<端口>
-# 必须显式声明 Bridge 模式：启用网关身份读取与取价镜像
-ZHIBANG_VIA_BRIDGE=1
-# 可选：Bridge 设置了 ZB_ACCESS_TOKEN 时配置，未设置时留空
+# 可选：Bridge 设置了 ZB_ACCESS_TOKEN 时填写，值须与其一致
 ZHIBANG_BRIDGE_TOKEN=<Bridge 访问令牌>
 ```
 
-`ZHIBANG_VIA_BRIDGE=1` 是 Bridge 模式的开关：设置后档案读取统一以 Bridge 网关身份发出、商品取价优先走取价镜像，且发货查询不再要求 `ZHIBANG_SHIPMENT_USER` / `ZHIBANG_SHIPMENT_PASSWORD`。指向非原点地址（例如 Bridge）而不设置该变量时，开单侧会按直连语义要求登录会话，读取将失败。
+`ZHIBANG_BRIDGE_TOKEN` 用于以 Bridge 网关身份发起读取，必须与 Bridge 的 `ZB_ACCESS_TOKEN` 相同；Bridge 未启用访问令牌时留空。未配置 `ZHIBANG_URL` 且数据库中没有已保存地址时，服务启动会直接报中文错误，不会探测网络。
 
 接入 Bridge 后的行为：
 
-- 客户、商品、合同回查、合同详情与发货读取统一以 Bridge 网关身份发出；员工智邦会话仅在提交合同新增时以本人身份透传，保留审计归属。
-- 商品价格优先取 Bridge 取价镜像 `GET /v1/price-schemes/lookup`（镜像默认 30 分钟刷新，非实时价）；未命中、方案不在有效期或返回单位与请求不一致时回退智邦档案价；取价接口失败按上游错误中止提交链路，不静默回退。
+- 客户、商品、合同回查、合同详情与发货读取统一以 Bridge 网关身份（空会话 + Bearer 令牌）发出；员工智邦会话仅在提交合同新增及其回读时以本人身份透传，保留审计归属。
+- 商品价格优先取 Bridge 取价镜像 `GET /v1/price-schemes/lookup`，需要在 `ZHIBANG_CATALOG_FIELDS` 中映射整数 `unit_id`（原点实例为 `unitjb`），可选映射 `unit_names`、`unit_prices` 供展示；未命中、方案不在有效期或返回单位与请求不一致时回退智邦档案价；取价接口失败按上游错误中止提交链路，不静默回退。镜像默认 30 分钟刷新，不是实时价。
 - Bridge 自身的鉴权失败会提示核对 `ZHIBANG_BRIDGE_TOKEN`，不会清除本地登录会话；上游转发错误沿用现有提示，且开单侧不会自动重试写操作。
-- 回滚：把 `ZHIBANG_URL` 改回智邦本体地址、移除 `ZHIBANG_VIA_BRIDGE` 与 `ZHIBANG_BRIDGE_TOKEN`，并按直连需求恢复 `ZHIBANG_SHIPMENT_USER` / `ZHIBANG_SHIPMENT_PASSWORD`，重启服务即可；字段映射与合同写入配置无需变更。
+- 回滚：本版本已移除直连智邦模式，无法通过修改环境变量退回直连。确需直连时回退到上一版本并恢复其配置；字段映射与合同写入配置在回退后仍然适用。
 
 参考 [systemd 参数说明](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) 和 [Nginx 代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
