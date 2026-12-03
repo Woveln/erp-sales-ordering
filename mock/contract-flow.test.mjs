@@ -572,6 +572,7 @@ test('customer-product freight is frozen at order creation and written to the co
   const input = {
     request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+    freight_mode: '公司承担客户代付',
     items: [{ product_id: 1, quantity: 10 }, { product_id: 3, quantity: 2 }],
   }
   const giftRule = '/admin/rules/1/1'
@@ -589,6 +590,7 @@ test('customer-product freight is frozen at order creation and written to the co
     const quote = await api('/quote', input)
     // 125×10（正品）+101×2（正品）+500（自动搭赠 1 件）。
     assert.equal(quote.freight_cents, 1952)
+    assert.equal(quote.freight_mode, '公司承担客户代付')
     assert.equal(quote.total_cents, originalQuote.total_cents)
     assert.equal(quote.rebate_cents, originalQuote.rebate_cents)
     assert(quote.lines.some(line => line.gift && line.product_id === 2))
@@ -604,6 +606,7 @@ test('customer-product freight is frozen at order creation and written to the co
     const preview = await api(`/orders/${order.id}/contract-preview`)
     assert.equal(preview.contract.Extras, undefined)
     assert.equal(preview.contract[mockContractFields.freightAmount], 19.52)
+    assert.equal(preview.contract[mockContractFields.freightMode], '公司承担客户代付')
     const auth = (await ok(mock, paths.login, { datas: [
       { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
       { id: 'serialnum', val: 'txt:freight' },
@@ -611,6 +614,7 @@ test('customer-product freight is frozen at order creation and written to the co
     const detail = (await ok(mock, paths.contractDetail, { ord: Number(linked.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
     assert.equal(detail.Extras, undefined)
     assert.equal(detail[mockContractFields.freightAmount], 19.52)
+    assert.equal(detail[mockContractFields.freightMode], '公司承担客户代付')
     assert.equal(Math.round(detail.Money1 * 100), quote.total_cents)
   } finally {
     for (const product of [1, 2, 3]) assert.equal((await removeRate(product)).status, 204)

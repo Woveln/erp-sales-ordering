@@ -167,6 +167,14 @@ struct Item {
     points: i64,
 }
 
+/// 智邦合同「运费承担方式」下拉字段的可选值，必须与智邦实例的选项文本一致。
+const FREIGHT_MODES: [&str; 4] = [
+    "公司承担公司自付",
+    "公司承担客户代付",
+    "客户承担公司代付",
+    "客户承担客户自付",
+];
+
 #[derive(Deserialize, Serialize)]
 struct OrderInput {
     request_id: Uuid,
@@ -182,6 +190,8 @@ struct OrderInput {
     address: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_method: Option<DeliveryMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    freight_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<drafts::Reference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +282,8 @@ struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_method: Option<DeliveryMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    freight_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     manual_terms: Option<manual_terms::Terms>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     customer_category: Option<String>,
@@ -361,6 +373,11 @@ fn validate(input: &OrderInput) -> Result<()> {
     }
     if input.remark.chars().count() > 200 {
         return Err(Error::bad("备注不可超过 200 字"));
+    }
+    if let Some(mode) = &input.freight_mode
+        && !FREIGHT_MODES.contains(&mode.as_str())
+    {
+        return Err(Error::bad("运费承担方式无效，请重新选择"));
     }
     // 订单编号由系统按日生成，客户端传入的 order_number 仅为旧请求体兼容而保留。
     let header = &input.header;
@@ -753,6 +770,7 @@ async fn calculate(
         customer_category: customer.category,
         address,
         delivery_method: input.delivery_method,
+        freight_mode: input.freight_mode.clone(),
         manual_terms: input.manual_terms.clone(),
         rebate_bps,
         header,
@@ -1636,6 +1654,7 @@ fn contract_payload(
         rebate_cents,
         &gift_summary,
         snapshot.freight_cents,
+        snapshot.freight_mode.as_deref(),
     );
     if let Some(settings) = catalog.contract_write_settings() {
         settings.fill_header_fields(&mut contract, &snapshot.header);
@@ -1668,6 +1687,9 @@ async fn contract_preview(
         state
             .catalog
             .require_contract_freight_mapping(snapshot.freight_cents)?;
+        state
+            .catalog
+            .require_contract_freight_mode_mapping(snapshot.freight_mode.as_deref())?;
         if let Some(settings) = state.catalog.contract_write_settings() {
             settings.validate_order_mappings(&snapshot)?;
             let date = contract_write::contract_date(&snapshot, &order)?;

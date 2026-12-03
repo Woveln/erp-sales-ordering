@@ -187,6 +187,7 @@ async fn document_invoice_type_is_chosen_per_order_and_ignores_product_tax_field
         remark: String::new(),
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
+        freight_mode: None,
         draft: None,
         manual_terms: None,
         expected: None,
@@ -1554,6 +1555,7 @@ async fn created_orders_use_daily_system_numbers_and_ignore_client_value() {
         remark: String::new(),
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
+        freight_mode: None,
         draft: None,
         manual_terms: None,
         expected: None,
@@ -2887,6 +2889,7 @@ async fn gift_lines_carry_freight_and_contract_total_excludes_it() {
         "request_id": Uuid::new_v4().to_string(),
         "customer_id": 1,
         "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+        "freight_mode": "公司承担客户代付",
         "items": [
             {"product_id": 1, "quantity": 10},
             {"product_id": 3, "quantity": 2}
@@ -2902,6 +2905,7 @@ async fn gift_lines_carry_freight_and_contract_total_excludes_it() {
     )
     .await;
     assert_eq!(quote["total_cents"], 114400);
+    assert_eq!(quote["freight_mode"], "公司承担客户代付");
     // 125×10（正品）+101×2（正品）+500（自动搭赠 1 件）+101（手工搭赠 1 件）。
     assert_eq!(quote["freight_cents"], 2053);
     let lines = quote["lines"].as_array().unwrap();
@@ -2934,6 +2938,7 @@ async fn gift_lines_carry_freight_and_contract_total_excludes_it() {
     assert_eq!(total_cents, 114400);
     let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
     assert_eq!(snapshot["freight_cents"], 2053);
+    assert_eq!(snapshot["freight_mode"], "公司承担客户代付");
     assert_eq!(snapshot["total_cents"], 114400);
     assert!(
         snapshot["lines"]
@@ -2958,6 +2963,7 @@ async fn contract_preview_requires_freight_mapping_for_freight_orders() {
     let snapshot = json!({
         "customer_name": "Order customer", "zhibang_name": "Order customer", "address": "",
         "rebate_bps": 0, "rebate_cents": 0, "total_cents": 1000, "freight_cents": 1952,
+        "freight_mode": "客户承担公司代付",
         "lines": []
     });
     sqlx::query(
@@ -3005,6 +3011,21 @@ async fn contract_preview_requires_freight_mapping_for_freight_orders() {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["error"], "智邦合同尚未映射运费自定义字段");
 
+    let unmapped_mode = build(catalog::test_catalog_without_freight_mode(|_, _| {
+        Ok((StatusCode::OK, json!({})))
+    }));
+    let response = respond_with_cookie(
+        &unmapped_mode,
+        "/api/orders/freight/contract-preview",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"], "智邦合同尚未映射运费承担方式自定义字段");
+
     let mapped = build(catalog::test_catalog(|_, _| {
         Ok((StatusCode::OK, json!({})))
     }));
@@ -3022,5 +3043,84 @@ async fn contract_preview_requires_freight_mapping_for_freight_orders() {
         preview["contract"]["!B__SysCusmf_0_11001_9003_0"],
         json!(19.52)
     );
+    assert_eq!(
+        preview["contract"]["!B__SysCusmf_0_11001_9004_0"],
+        json!("客户承担公司代付")
+    );
     assert_eq!(preview["contract"].get("Extras"), None);
+}
+
+#[tokio::test]
+async fn contract_preview_keeps_mode_local_without_policy_mapping() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let snapshot = json!({
+        "customer_name": "Order customer", "zhibang_name": "Order customer", "address": "",
+        "rebate_bps": 0, "rebate_cents": 0, "total_cents": 1000, "freight_cents": 0,
+        "freight_mode": "公司承担公司自付",
+        "lines": []
+    });
+    sqlx::query(
+        "INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body,created_by)
+         VALUES('mode-only','SO-MODE',1,'approved','2026-12-01',?,1000,'{}','owner')",
+    )
+    .bind(snapshot.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "owner".into(),
+            token: Some("owner-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let cookie = format!("sales_session={token}");
+    let router = app(
+        AppState {
+            db: db.clone(),
+            catalog: catalog::test_catalog_without_policy(|_, _| Ok((StatusCode::OK, json!({})))),
+            auth: auth.clone(),
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let preview = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/orders/mode-only/contract-preview",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(preview["contract"].get("!B__SysCusmf_0_11001_9001_0"), None);
+    assert_eq!(preview["contract"].get("!B__SysCusmf_0_11001_9004_0"), None);
+    assert_eq!(preview["contract"].get("Extras"), None);
+}
+
+#[tokio::test]
+async fn rejects_unknown_freight_mode() {
+    let (router, cookie, _, _) = admin_app().await;
+    let response = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 1,
+            "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+            "items": [{"product_id": 1, "quantity": 1}],
+            "freight_mode": "客户承担"
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"], "运费承担方式无效，请重新选择");
 }

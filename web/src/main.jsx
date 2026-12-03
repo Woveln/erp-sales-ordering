@@ -26,6 +26,7 @@ const navigation = [
 const status = { pending: '待审核', approved: '已审核', returned: '已退回', cancelled: '已取消' }
 const contractLabels = { pending: '待关联', uncertain: '写入结果待确认', linked: '已关联' }
 const deliveryMethods = { delivery: '送货', pickup: '自提' }
+const freightModes = ['公司承担公司自付', '公司承担客户代付', '客户承担公司代付', '客户承担客户自付']
 const invoiceTypes = ['不开票', '增值税普通发票', '增值税专用发票']
 const invoiceTaxRates = [[13, '13%'], [9, '9%'], [6, '6%'], [3, '3%（简易计税）'],
   [10, '10%'], [0, '0%（按本单适用口径）']]
@@ -171,6 +172,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   })
   const [addressEdit, setAddressEdit] = useState(draft?.address ?? copyFrom?.snapshot.address ?? null)
   const [deliveryMethod, setDeliveryMethod] = useState(draft?.delivery_method ?? copyFrom?.snapshot.delivery_method ?? 'delivery')
+  const [freightMode, setFreightMode] = useState(draft?.freight_mode ?? copyFrom?.snapshot.freight_mode ?? '')
   const [items, setItems] = useState(() => (draft?.items ?? copyFrom?.snapshot.lines ?? [])
     .filter(line => !line.gift).map(line => ({
       product_id: line.product_id, product: line, quantity: line.quantity, fromSnapshot: true,
@@ -236,6 +238,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     request_id: requestId, customer_id: Number(currentCustomer.id),
     header: headerInput(), address: delivery ? address : '',
     delivery_method: deliveryMethod || undefined,
+    freight_mode: freightMode || undefined,
     items: items.map(i => ({ product_id: i.product_id, quantity: Number(i.quantity),
       note: i.note?.trim() ?? '', points: Number(i.points || 0) })), remark,
     manual_terms: manualInput(),
@@ -348,7 +351,8 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       const saved = await api('/order-drafts/' + draftRef.id, { revision: draftRef.revision, draft: {
         header: headerInput(),
         customer_id: customer ? Number(customer.id) : null, customer_name: customer?.label ?? '',
-        address: delivery ? address : '', delivery_method: deliveryMethod || null, remark,
+        address: delivery ? address : '', delivery_method: deliveryMethod || null,
+        freight_mode: freightMode || null, remark,
           items: items.map(item => ({ product_id: item.product_id, quantity: Number(item.quantity),
           name: item.product.name, code: item.product.code, unit: item.product.unit,
           note: item.note ?? '', points: Number(item.points || 0) })),
@@ -403,6 +407,11 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
           <label>交付方式<select value={deliveryMethod} disabled={!currentCustomer || busy}
             onChange={e => change(() => setDeliveryMethod(e.target.value))}>
             {Object.entries(deliveryMethods).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select></label>
+          <label>运费承担方式<select value={freightMode} disabled={!currentCustomer || busy}
+            onChange={e => change(() => setFreightMode(e.target.value))}>
+            <option value="">未选择</option>
+            {freightModes.map(mode => <option key={mode} value={mode}>{mode}</option>)}
           </select></label>
           {delivery && <>
             <label>收货人<input maxLength={100} value={header.recipient} disabled={!currentCustomer || busy}
@@ -1102,6 +1111,8 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
             {(snapshot.freight_cents ?? 0) > 0 && <div className="detail-field is-amount"><dt>运费参考
               <InfoTip label="运费参考说明">仅作参考：按客户商品运费规则计算，写入智邦合同「运费参考」自定义字段，不计入合同金额，也不写入运杂费。</InfoTip>
             </dt><dd>{yuan(snapshot.freight_cents)}</dd></div>}
+            {snapshot.freight_mode && <div className="detail-field"><dt>运费承担方式</dt>
+              <dd>{snapshot.freight_mode}</dd></div>}
             <div className="detail-field is-amount is-emphasis"><dt>合同金额
               <InfoTip label="金额口径说明">合同金额为应收商品金额，已扣除整单优惠与手工调整；运费参考单独展示，不计入合同金额。</InfoTip></dt>
               <dd>{yuan(snapshot.total_cents)}</dd></div>

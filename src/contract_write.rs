@@ -381,9 +381,9 @@ impl Settings {
         saved: &Value,
         sent: &Value,
         total_cents: i64,
-        policy_keys: Option<(&str, &str, Option<&str>)>,
+        policy_keys: Option<(&str, &str, Option<&str>, Option<&str>)>,
     ) -> Result<()> {
-        let policy_matches = policy_keys.is_none_or(|(rebate, gifts, freight)| {
+        let policy_matches = policy_keys.is_none_or(|(rebate, gifts, freight, freight_mode)| {
             catalog::hundredths(&saved[rebate])
                 .zip(catalog::hundredths(&sent[rebate]))
                 .is_some_and(|(actual, expected)| actual == expected)
@@ -394,6 +394,13 @@ impl Settings {
                     sent.get(field).is_none_or(|_| {
                         catalog::hundredths(&saved[field])
                             .zip(catalog::hundredths(&sent[field]))
+                            .is_some_and(|(actual, expected)| actual == expected)
+                    })
+                })
+                && freight_mode.is_none_or(|field| {
+                    sent.get(field).is_none_or(|_| {
+                        clean_text(&saved[field])
+                            .zip(clean_text(&sent[field]))
                             .is_some_and(|(actual, expected)| actual == expected)
                     })
                 })
@@ -440,7 +447,7 @@ impl Settings {
             || !policy_matches
         {
             return Err(Error::conflict(
-                "智邦合同编号、客户、总额或返利搭赠字段与订单不一致，暂不关联",
+                "智邦合同编号、客户、总额、返利搭赠或运费承担方式与订单不一致，暂不关联",
             ));
         }
         let expected = line_signatures(
@@ -783,6 +790,7 @@ async fn submit_order(
         serde_json::from_str(saved)?
     } else {
         catalog.require_contract_freight_mapping(snapshot.freight_cents)?;
+        catalog.require_contract_freight_mode_mapping(snapshot.freight_mode.as_deref())?;
         settings.validate_order_mappings(&snapshot)?;
         let (mut payload, _, _) = contract_payload(catalog, &order, &snapshot);
         let date = contract_date(&snapshot, &order)?;
@@ -1028,16 +1036,20 @@ mod tests {
             "!B__SysCusmf_0_11001_9001_0",
             "!B__SysCusmf_0_11001_9002_0",
             Some("!B__SysCusmf_0_11001_9003_0"),
+            Some("!B__SysCusmf_0_11001_9004_0"),
         );
         let freight = keys.2.unwrap();
+        let freight_mode = keys.3.unwrap();
         let mut request = contract_request();
         request[keys.0] = json!(12.34);
         request[keys.1] = json!("搭赠 1 行，数量及政策见赠品明细");
         request[freight] = json!(19.52);
+        request[freight_mode] = json!("公司承担客户代付");
         let mut detail = contract_detail("12.000000000000");
         detail[keys.0] = json!("12.340000000000");
         detail[keys.1] = json!("搭赠 1 行，数量及政策见赠品明细");
         detail[freight] = json!("19.520000000000");
+        detail[freight_mode] = json!("公司承担客户代付");
         assert!(settings.verify(&detail, &request, 1200, Some(keys)).is_ok());
         detail[freight] = json!("19.510000000000");
         assert!(
@@ -1045,9 +1057,19 @@ mod tests {
                 .verify(&detail, &request, 1200, Some(keys))
                 .is_err()
         );
-        // 旧提交快照没有运费字段时保持兼容，不因缺少 510 而判不一致。
+        detail[freight] = json!("19.520000000000");
+        detail[freight_mode] = json!("客户承担公司代付");
+        assert!(
+            settings
+                .verify(&detail, &request, 1200, Some(keys))
+                .is_err()
+        );
+        detail[freight_mode] = json!("公司承担客户代付");
+        // 旧提交快照没有运费或承担方式字段时保持兼容，不因缺少而判不一致。
         request.as_object_mut().unwrap().remove(freight);
+        request.as_object_mut().unwrap().remove(freight_mode);
         detail[freight] = json!("0.000000000000");
+        detail[freight_mode] = json!("");
         assert!(settings.verify(&detail, &request, 1200, Some(keys)).is_ok());
     }
 

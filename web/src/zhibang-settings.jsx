@@ -148,7 +148,7 @@ const advancedFields = [
   ['ZHIBANG_CATALOG_FIELDS', '客户及商品字段映射', 'json', true],
   ['ZHIBANG_CATALOG_SYNC_SECONDS', '档案同步及查询缓存时间（秒）', 'seconds'],
   ['ZHIBANG_CONTRACT_LIST_FIELDS', '合同回查字段映射', 'json'],
-  ['ZHIBANG_CONTRACT_POLICY_FIELDS', '合同返利及搭赠字段映射', 'json'],
+  ['ZHIBANG_CONTRACT_POLICY_FIELDS', '合同返利、搭赠与运费字段映射', 'json'],
   ['ZHIBANG_CONTRACT_WRITE', '合同写入参数及详情字段映射', 'json'],
   ['ZHIBANG_SHIPMENT_FIELDS', '发货字段映射', 'json'],
   ['ZHIBANG_SHIPMENT_SYNC_SECONDS', '发货同步间隔（秒）', 'seconds'],

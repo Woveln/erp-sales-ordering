@@ -1,5 +1,6 @@
 use super::{
-    ContractHeader, DeliveryMethod, Error, Identity, Result, local_time, manual_terms, rules,
+    ContractHeader, DeliveryMethod, Error, FREIGHT_MODES, Identity, Result, local_time,
+    manual_terms, rules,
 };
 use axum::{
     Json,
@@ -50,6 +51,8 @@ struct Draft {
     customer_name: String,
     address: String,
     delivery_method: Option<DeliveryMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    freight_mode: Option<String>,
     remark: String,
     items: Vec<Item>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +71,13 @@ impl Draft {
             || self.customer_id.is_none() && !self.items.is_empty()
         {
             return Err(Error::bad("草稿客户或明细无效"));
+        }
+        if self
+            .freight_mode
+            .as_deref()
+            .is_some_and(|mode| !FREIGHT_MODES.contains(&mode))
+        {
+            return Err(Error::bad("运费承担方式无效，请重新选择"));
         }
         let mut seen = HashSet::new();
         if self.items.iter().any(|item| {

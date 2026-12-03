@@ -17,6 +17,7 @@ export const mockContractFields = {
   rebateAmount: '!B__SysCusmf_0_11001_9001_0',
   giftSummary: '!B__SysCusmf_0_11001_9002_0',
   freightAmount: '!B__SysCusmf_0_11001_9003_0',
+  freightMode: '!B__SysCusmf_0_11001_9004_0',
   businessType: '!B__SysCusmf_0_11001_506_0',
 }
 

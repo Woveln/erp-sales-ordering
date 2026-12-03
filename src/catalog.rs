@@ -38,6 +38,8 @@ struct ContractPolicyFields {
     gift_summary: String,
     #[serde(default)]
     freight_amount: Option<String>,
+    #[serde(default)]
+    freight_mode: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -210,6 +212,7 @@ impl Catalog {
         rebate_cents: i64,
         gift_summary: &str,
         freight_cents: i64,
+        freight_mode: Option<&str>,
     ) {
         if let Self::Live(live) = self
             && let Some(fields) = &live.contract_policy_fields
@@ -221,10 +224,13 @@ impl Catalog {
             {
                 contract[freight_amount] = json!(freight_cents as f64 / 100.);
             }
+            if let (Some(mode), Some(freight_mode)) = (freight_mode, &fields.freight_mode) {
+                contract[freight_mode] = json!(mode);
+            }
         }
     }
 
-    pub(super) fn contract_policy_keys(&self) -> Option<(&str, &str, Option<&str>)> {
+    pub(super) fn contract_policy_keys(&self) -> Option<(&str, &str, Option<&str>, Option<&str>)> {
         let Self::Live(live) = self else {
             return None;
         };
@@ -233,6 +239,7 @@ impl Catalog {
             &fields.rebate_amount,
             &fields.gift_summary,
             fields.freight_amount.as_deref(),
+            fields.freight_mode.as_deref(),
         ))
     }
 
@@ -240,11 +247,26 @@ impl Catalog {
         if freight_cents == 0
             || self
                 .contract_policy_keys()
-                .is_some_and(|(_, _, freight)| freight.is_some())
+                .is_some_and(|(_, _, freight, _)| freight.is_some())
         {
             return Ok(());
         }
         Err(Error::bad("智邦合同尚未映射运费自定义字段"))
+    }
+
+    pub(super) fn require_contract_freight_mode_mapping(
+        &self,
+        freight_mode: Option<&str>,
+    ) -> Result<()> {
+        if freight_mode.is_none() {
+            return Ok(());
+        }
+        // 整个策略字段映射未启用时，承担方式只随订单保存在本系统；管理员显式配置了
+        // 策略字段却漏掉 freight_mode 时仍拒绝，避免已启用的合同留痕被静默丢弃。
+        match self.contract_policy_keys() {
+            None | Some((_, _, _, Some(_))) => Ok(()),
+            Some(_) => Err(Error::bad("智邦合同尚未映射运费承担方式自定义字段")),
+        }
     }
 
     pub(super) fn can_lookup_contracts(&self) -> bool {
@@ -502,16 +524,50 @@ type TestTransport = fn(&str, Value) -> Result<(StatusCode, Value)>;
 
 #[cfg(test)]
 pub(super) fn test_catalog(transport: TestTransport) -> Catalog {
-    test_catalog_policy(transport, Some("!B__SysCusmf_0_11001_9003_0"))
+    test_catalog_policy(
+        transport,
+        Some("!B__SysCusmf_0_11001_9003_0"),
+        Some("!B__SysCusmf_0_11001_9004_0"),
+    )
 }
 
 #[cfg(test)]
 pub(super) fn test_catalog_without_freight(transport: TestTransport) -> Catalog {
-    test_catalog_policy(transport, None)
+    test_catalog_policy(transport, None, None)
 }
 
 #[cfg(test)]
-fn test_catalog_policy(transport: TestTransport, freight_amount: Option<&str>) -> Catalog {
+pub(super) fn test_catalog_without_freight_mode(transport: TestTransport) -> Catalog {
+    test_catalog_policy(transport, Some("!B__SysCusmf_0_11001_9003_0"), None)
+}
+
+#[cfg(test)]
+pub(super) fn test_catalog_without_policy(transport: TestTransport) -> Catalog {
+    test_catalog_policy_fields(transport, None)
+}
+
+#[cfg(test)]
+fn test_catalog_policy(
+    transport: TestTransport,
+    freight_amount: Option<&str>,
+    freight_mode: Option<&str>,
+) -> Catalog {
+    test_catalog_policy_fields(
+        transport,
+        Some(ContractPolicyFields {
+            rebate_amount: "!B__SysCusmf_0_11001_9001_0".into(),
+            gift_summary: "!B__SysCusmf_0_11001_9002_0".into(),
+            freight_amount: freight_amount.map(str::to_owned),
+            freight_mode: freight_mode.map(str::to_owned),
+        }),
+    )
+}
+
+#[cfg(test)]
+fn test_catalog_policy_fields(
+    transport: TestTransport,
+    contract_policy_fields: Option<ContractPolicyFields>,
+) -> Catalog {
     Catalog::Live(Arc::new(LiveCatalog {
         base: RwLock::new(String::new()),
         launch_catalog_fields: None,
@@ -532,11 +588,7 @@ fn test_catalog_policy(transport: TestTransport, freight_amount: Option<&str>) -
             customer: "CompanyName".into(),
             id: "ord".into(),
         }),
-        contract_policy_fields: Some(ContractPolicyFields {
-            rebate_amount: "!B__SysCusmf_0_11001_9001_0".into(),
-            gift_summary: "!B__SysCusmf_0_11001_9002_0".into(),
-            freight_amount: freight_amount.map(str::to_owned),
-        }),
+        contract_policy_fields,
         contract_write: None,
         contract_write_origin: None,
         connection_settings: Default::default(),
@@ -602,7 +654,7 @@ impl LiveCatalog {
             .map(|value| {
                 let fields: ContractPolicyFields = serde_json::from_str(&value).map_err(|_| {
                     Error::bad(
-                        "智邦合同政策映射需要 rebate_amount、gift_summary 和可选的 freight_amount",
+                        "智邦合同政策映射需要 rebate_amount、gift_summary 和可选的 freight_amount、freight_mode",
                     )
                 })?;
                 let valid = |field: &str| {
@@ -613,8 +665,14 @@ impl LiveCatalog {
                     })
                 };
                 let mut names = vec![fields.rebate_amount.as_str(), fields.gift_summary.as_str()];
-                if let Some(freight) = fields.freight_amount.as_deref() {
-                    names.push(freight);
+                for field in [
+                    fields.freight_amount.as_deref(),
+                    fields.freight_mode.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    names.push(field);
                 }
                 if names.iter().any(|name| !valid(name)) {
                     return Err(Error::bad("合同政策映射须填写合法的智邦自定义字段键"));

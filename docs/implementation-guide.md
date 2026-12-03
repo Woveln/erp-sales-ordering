@@ -148,8 +148,8 @@ Stop-Process -Id $mockProcessId
 合同写入只有在下列配置均已按目标实例验证后才会对相应员工显示：
 
 - `ZHIBANG_CONTRACT_LIST_FIELDS` 可按合同编号和客户读取合同列表，并能精确匹配唯一合同。
-- `ZHIBANG_CONTRACT_POLICY_FIELDS` 将本地计算的订单确认返利合计、搭赠摘要和运费参考映射到智邦合同头的三个自定义字段（`rebate_amount`、`gift_summary`、`freight_amount`）；它不映射智邦界面里无计算功能的“政策”“单件返利金额”旧字段。
-- `ZHIBANG_CONTRACT_WRITE` 中的合同分类、状态、收款、开票、优惠以及 `header_fields`、`detail_fields` 都要按目标实例核实。合同备注使用智邦原生 `Remark` 字段；订单确认返利、搭赠摘要和运费参考分别写入 `ZHIBANG_CONTRACT_POLICY_FIELDS` 映射的三个自定义字段（`rebate_amount`、`gift_summary`、`freight_amount`），不再写原生 `Extras`。物流公司由智邦物流单据维护。
+- `ZHIBANG_CONTRACT_POLICY_FIELDS` 将本地计算的订单确认返利合计、搭赠摘要、运费参考和运费承担方式映射到智邦合同头的四个自定义字段（`rebate_amount`、`gift_summary`、`freight_amount`、`freight_mode`）；它不映射智邦界面里无计算功能的“政策”“单件返利金额”旧字段。未配置本映射时，返利、搭赠、运费和承担方式只保留在本系统，其中承担方式仍随订单保存和显示。
+- `ZHIBANG_CONTRACT_WRITE` 中的合同分类、状态、收款、开票、优惠以及 `header_fields`、`detail_fields` 都要按目标实例核实。合同备注使用智邦原生 `Remark` 字段；订单确认返利、搭赠摘要、运费参考和运费承担方式分别写入 `ZHIBANG_CONTRACT_POLICY_FIELDS` 映射的四个自定义字段（`rebate_amount`、`gift_summary`、`freight_amount`、`freight_mode`），不再写原生 `Extras`。物流公司由智邦物流单据维护。
 - 员工使用具备相应权限的智邦会话。获授权员工确认新开单后可直接创建合同；既有已审核订单仍可在详情页提交。
 
 开单表单包含智邦销售开单实际需要的头字段、收货地址和交付方式、商品明细、仓库库位、出库方式、优惠、单据票据类型、票据计划、合同备注及积分；库存来自智邦档案并以只读方式显示。合同备注使用原生 `Remark` 字段。系统创建合同后会回查同编号合同，并核对客户、商品金额、商品、数量、成交价、单据票据类型、行优惠、备注、映射字段、订单级返利合计、搭赠摘要和运费参考。订单详情显示智邦合同号及已核对的内部 ID 后，才算完成合同关联。
