@@ -492,6 +492,41 @@ fn upstream(message: &str) -> Error {
     Error(StatusCode::BAD_GATEWAY, message.into())
 }
 
+/// 把 zhibang-bridge 的 ok 信封错误翻译为面向用户的中文错误；不区分重试语义，
+/// 因为 Bridge 对上游已自行重试，开单侧写操作更不允许叠加重试。
+fn bridge_envelope_error(code: &str, error: &Value) -> Error {
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect::<String>();
+    match code {
+        "upstream_error" => upstream("智邦返回 HTTP 错误"),
+        "unauthorized" => Error(
+            StatusCode::BAD_GATEWAY,
+            "Bridge 鉴权失败，请核对 ZHIBANG_BRIDGE_TOKEN".into(),
+        ),
+        "bad_request" => Error(
+            StatusCode::BAD_GATEWAY,
+            format!("智邦 Bridge 拒绝该请求：{message}"),
+        ),
+        "not_found" => Error(
+            StatusCode::BAD_GATEWAY,
+            format!("智邦 Bridge 未提供该接口：{message}"),
+        ),
+        "config_error" => Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("智邦 Bridge 配置错误：{message}"),
+        ),
+        _ => Error(
+            StatusCode::BAD_GATEWAY,
+            format!("智邦 Bridge 返回错误（{code}）：{message}"),
+        ),
+    }
+}
+
 pub(super) struct LiveCatalog {
     base: RwLock<String>,
     pub(super) launch_catalog_fields: Option<String>,
@@ -504,6 +539,7 @@ pub(super) struct LiveCatalog {
     query_cache: RwLock<Arc<CatalogQueryCache>>,
     directory: super::directory::Directory,
     shipment: Option<shipment::Configuration>,
+    bridge_token: Option<String>,
     #[cfg(test)]
     transport: Option<TestTransport>,
 }
@@ -595,6 +631,7 @@ fn test_catalog_policy_fields(
         query_cache: Default::default(),
         directory: super::directory::Directory::default(),
         shipment: None,
+        bridge_token: None,
         transport: Some(transport),
     }))
 }
@@ -686,7 +723,7 @@ impl LiveCatalog {
             .transpose()?;
         let mut contract_write =
             super::contract_write::Settings::configure(settings("ZHIBANG_CONTRACT_WRITE"))?;
-        if base == super::zhibang_settings::ORIGIN_ERP
+        if super::zhibang_settings::is_bridge_base(Some(base.as_str()))
             && let Some(settings) = &mut contract_write
         {
             settings.apply_origin_invoice_defaults()?;
@@ -695,6 +732,15 @@ impl LiveCatalog {
             return Err(Error::bad("启用智邦合同写入前须配置合同回查列"));
         }
         let contract_write_origin = (!base.is_empty()).then(|| base.clone());
+        let bridge_token = std::env::var("ZHIBANG_BRIDGE_TOKEN")
+            .ok()
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty());
+        if let Some(token) = &bridge_token
+            && !token.bytes().all(|byte| (33..=126).contains(&byte))
+        {
+            return Err(Error::bad("ZHIBANG_BRIDGE_TOKEN 须为可打印 ASCII 字符"));
+        }
         Ok(Self {
             base: RwLock::new(base),
             launch_catalog_fields: None,
@@ -712,6 +758,7 @@ impl LiveCatalog {
                 settings("ZHIBANG_SHIPMENT_FIELDS"),
                 settings("ZHIBANG_SHIPMENT_SYNC_SECONDS"),
             )?,
+            bridge_token,
             #[cfg(test)]
             transport: None,
         })
@@ -779,20 +826,26 @@ impl LiveCatalog {
             })?;
         let url = format!("{}{path}", base);
         let payload = serde_json::to_string(&data)?;
-        let (input, stdin_args) = match token {
-            Some(token) => {
-                if token.is_empty() || !token.bytes().all(|byte| (33..=126).contains(&byte)) {
-                    return Err(upstream("智邦会话格式无效"));
-                }
-                let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
-                let config = format!(
-                    "header = \"ZBAPI-Token: {}\"\ndata-binary = \"{}\"\n",
-                    escape(token),
-                    escape(&payload)
-                );
-                (config, ["--config", "-"])
+        let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+        let mut config = String::new();
+        if let Some(token) = token {
+            if token.is_empty() || !token.bytes().all(|byte| (33..=126).contains(&byte)) {
+                return Err(upstream("智邦会话格式无效"));
             }
-            None => (payload, ["--data-binary", "@-"]),
+            config.push_str(&format!("header = \"ZBAPI-Token: {}\"\n", escape(token)));
+        }
+        // Bridge 部署下统一注入 Bearer 令牌；凭据仍只经 curl stdin 的 --config 通道，
+        // 不进命令行参数或日志。
+        if let Some(bridge_token) = self.bridge_token.as_deref() {
+            config.push_str(&format!(
+                "header = \"Authorization: Bearer {bridge_token}\"\n"
+            ));
+        }
+        let (input, stdin_args) = if config.is_empty() {
+            (payload, ["--data-binary", "@-"])
+        } else {
+            config.push_str(&format!("data-binary = \"{}\"\n", escape(&payload)));
+            (config, ["--config", "-"])
         };
         let (status, body) = tokio::task::spawn_blocking(move || {
             // Pass credentials and session data through stdin; never expose them in arguments.
@@ -847,14 +900,23 @@ impl LiveCatalog {
         .await
         .map_err(|_| upstream("智邦档案读取失败"))??;
         *http_status = Some(status.as_u16());
+        // Bridge 自身错误使用 ok 信封（{ok:false,error:{code,message,hint}}）；兼容别名透传
+        // 智邦原文时不会出现该形态。信封错误按固定文案翻译为一次确定结果，一律不自动重试。
+        // 401 unauthorized 译为配置错误而非会话失效，避免触发本地会话登出。
+        let parsed = serde_json::from_slice::<Value>(&body);
+        if let Ok(value) = &parsed
+            && value["ok"] == json!(false)
+            && let Some(code) = value["error"]["code"].as_str()
+        {
+            return Err(bridge_envelope_error(code, &value["error"]));
+        }
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Ok((status, Value::Null));
         }
         if !status.is_success() {
             return Err(upstream("智邦返回 HTTP 错误"));
         }
-        let value =
-            serde_json::from_slice(&body).map_err(|_| upstream("智邦返回不是有效的 JSON"))?;
+        let value = parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))?;
         Ok((status, value))
     }
 

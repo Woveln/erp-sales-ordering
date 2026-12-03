@@ -13,6 +13,19 @@ use std::collections::BTreeMap;
 
 const SETTING_KEY: &str = "zhibang_url";
 pub(super) const ORIGIN_ERP: &str = "http://erp.example.invalid:8080";
+
+/// 原点 ERP 直连地址，或经 ZHIBANG_VIA_BRIDGE=1 显式声明的 Bridge 兼容地址。
+/// 两者都沿用原点实例的合同回查列与合同写入默认配置，且合同写入配置绑定该
+/// 地址本身（contract_write_origin），连接地址切换后仍须重新确认才能提交合同。
+pub(super) fn is_bridge_base(url: Option<&str>) -> bool {
+    let Some(url) = url.map(str::trim).map(|url| url.trim_end_matches('/')) else {
+        return false;
+    };
+    if url == ORIGIN_ERP {
+        return true;
+    }
+    std::env::var("ZHIBANG_VIA_BRIDGE").is_ok_and(|value| value.trim() == "1") && !url.is_empty()
+}
 const SYNC_ACCOUNT_KEY: &str = "zhibang_directory_account";
 const ADVANCED_KEY: &str = "zhibang_advanced";
 const ADVANCED_FIELDS: &[&str] = &[
@@ -169,7 +182,7 @@ fn startup_value(name: &str, launch_fields: Option<&str>, url: Option<&str>) -> 
             .or_else(|| Some(include_str!("../catalog-fields.json").to_owned()));
     }
     std::env::var(name).ok().or_else(|| {
-        if url.map(str::trim).map(|url| url.trim_end_matches('/')) != Some(ORIGIN_ERP) {
+        if !is_bridge_base(url) {
             return None;
         }
         match name {
@@ -425,5 +438,14 @@ mod tests {
             configured_with_fields(&overrides, "ZHIBANG_CONTRACT_WRITE", None, Some(ORIGIN_ERP))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn bridge_base_accepts_origin_and_declared_bridge() {
+        assert!(is_bridge_base(Some(ORIGIN_ERP)));
+        assert!(is_bridge_base(Some("http://erp.example.invalid:8080/")));
+        assert!(!is_bridge_base(Some("http://127.0.0.1:8099")));
+        assert!(!is_bridge_base(None));
+        assert!(!is_bridge_base(Some("  ")));
     }
 }
