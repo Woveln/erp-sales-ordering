@@ -1,5 +1,4 @@
 use super::*;
-use crate::catalog::GATEWAY_SESSION;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
     body::Body,
@@ -135,7 +134,7 @@ async fn document_invoice_type_is_chosen_per_order_and_ignores_product_tax_field
         ))
     });
     let product = catalog
-        .products(1, &[1], "", catalog::CatalogRead::Cached)
+        .products(Some("fixture"), 1, &[1], "", catalog::CatalogRead::Cached)
         .await
         .unwrap()
         .remove(0);
@@ -307,6 +306,21 @@ fn lookup_product_table(price_column: &str, row: serde_json::Value) -> Value {
 }
 
 #[tokio::test]
+async fn bridge_fixture_flags_match_mode() {
+    // fixture 自检：bridge 桩启用网关读取与取价镜像；直连桩两者皆关。
+    let bridge = catalog::test_catalog_bridge(|_path, _data| {
+        Ok((StatusCode::OK, json!({"header":{"status":0}})))
+    });
+    assert!(bridge.gateway_reads());
+    assert!(bridge.price_lookup());
+    let direct = catalog::test_catalog_direct(|_path, _data| {
+        Ok((StatusCode::OK, json!({"header":{"status":0}})))
+    });
+    assert!(!direct.gateway_reads());
+    assert!(!direct.price_lookup());
+}
+
+#[tokio::test]
 async fn bridge_lookup_price_wins_over_catalog_price_when_effective() {
     let catalog = catalog::test_catalog_bridge(|path, _| {
         if path.starts_with("/v1/price-schemes/lookup") {
@@ -332,7 +346,7 @@ async fn bridge_lookup_price_wins_over_catalog_price_when_effective() {
         ))
     });
     let product = catalog
-        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .products(None, 7, &[1], "", catalog::CatalogRead::Cached)
         .await
         .unwrap()
         .remove(0);
@@ -361,7 +375,7 @@ async fn bridge_lookup_miss_falls_back_to_catalog_price() {
         ))
     });
     let product = catalog
-        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .products(None, 7, &[1], "", catalog::CatalogRead::Cached)
         .await
         .unwrap()
         .remove(0);
@@ -388,7 +402,7 @@ async fn bridge_lookup_expired_scheme_falls_back_to_catalog_price() {
         ))
     });
     let product = catalog
-        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .products(None, 7, &[1], "", catalog::CatalogRead::Cached)
         .await
         .unwrap()
         .remove(0);
@@ -415,13 +429,70 @@ async fn bridge_lookup_failure_surfaces_instead_of_falling_back() {
         ))
     });
     let error = catalog
-        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .products(None, 7, &[1], "", catalog::CatalogRead::Cached)
         .await;
     let Err(error) = error else {
         panic!("取价失败应返回错误");
     };
     assert_eq!(error.0, StatusCode::BAD_GATEWAY);
     assert_eq!(error.1, "智邦返回 HTTP 错误");
+}
+
+#[tokio::test]
+async fn bridge_lookup_passes_configured_unit_id() {
+    let catalog = catalog::test_catalog_bridge(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            assert!(path.contains("unit_id=5"));
+            return Ok((
+                StatusCode::OK,
+                json!({"ok": true, "lookup": {
+                    "found": true,
+                    "effective_now": true,
+                    "unit_id": 5,
+                    "price_e4": 5000,
+                }}),
+            ));
+        }
+        Ok((
+            StatusCode::OK,
+            lookup_product_table("price", json!([12, 1, "SKU-1", "测试商品", "箱", 5])),
+        ))
+    });
+    let product = catalog
+        .products(None, 7, &[1], "", catalog::CatalogRead::Cached)
+        .await
+        .unwrap()
+        .remove(0);
+    // 请求携带配置的整数单位键（unitjb=5），命中价 0.5 元 = 50 分。
+    assert_eq!(product.price_cents, 50);
+}
+
+#[tokio::test]
+async fn bridge_lookup_unit_mismatch_falls_back_to_catalog_price() {
+    let catalog = catalog::test_catalog_bridge(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            // 返回的单位与请求不一致：按未命中处理，回退档案价。
+            return Ok((
+                StatusCode::OK,
+                json!({"ok": true, "lookup": {
+                    "found": true,
+                    "effective_now": true,
+                    "unit_id": 9,
+                    "price_e4": 5000,
+                }}),
+            ));
+        }
+        Ok((
+            StatusCode::OK,
+            lookup_product_table("price", json!([12, 1, "SKU-1", "测试商品", "箱", 5])),
+        ))
+    });
+    let product = catalog
+        .products(None, 7, &[1], "", catalog::CatalogRead::Cached)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(product.price_cents, 1200);
 }
 
 #[tokio::test]
@@ -435,7 +506,7 @@ async fn bridge_direct_connection_keeps_catalog_pricing_without_lookup() {
         ))
     });
     let product = catalog
-        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .products(Some("fixture"), 7, &[1], "", catalog::CatalogRead::Cached)
         .await
         .unwrap()
         .remove(0);
@@ -729,7 +800,7 @@ async fn directory_search_reads_shared_gateway_snapshot() {
 }
 
 #[tokio::test]
-async fn zhibang_reads_use_gateway_and_staff_session_only_for_contract() {
+async fn zhibang_reads_use_caller_sessions_and_staff_session_only_for_contract() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
     let upstream = catalog::test_catalog(|path, data| {
@@ -739,6 +810,7 @@ async fn zhibang_reads_use_gateway_and_staff_session_only_for_contract() {
             let token = match (username, password) {
                 ("txt:alice", "txt:alice-password") => "token-a",
                 ("txt:bob", "txt:bob-password") => "token-b",
+                ("txt:sync", "txt:sync-pass") => "sync-token",
                 _ => return Ok((StatusCode::OK, json!({"header":{"status":1}}))),
             };
             return Ok((
@@ -746,13 +818,9 @@ async fn zhibang_reads_use_gateway_and_staff_session_only_for_contract() {
                 json!({"header":{"status":0,"session":token}}),
             ));
         }
-        // 员工会话只允许经 ZBAPI-Token 头进入合同新增；
-        // 其余所有上游请求体统一携带 gateway 空会话。
-        let encoded = serde_json::to_string(&data).unwrap();
-        assert!(!encoded.contains("token-a"));
-        assert!(!encoded.contains("token-b"));
-        assert_eq!(data["session"], "");
         if path.ends_with("/sale/contract/add") {
+            // 合同新增的员工会话经 ZBAPI-Token 头进入，请求体 session 为空。
+            assert_eq!(data["session"], "");
             return Ok((StatusCode::OK, json!({"Code":200,"header":{"status":0}})));
         }
         if path.ends_with("/custom/add.asp?edit=1") {
@@ -769,17 +837,35 @@ async fn zhibang_reads_use_gateway_and_staff_session_only_for_contract() {
             .find(|field| field["id"] == "searchKey")
             .map(|field| field["val"].as_str().unwrap().to_owned())
             .unwrap_or_default();
-        if search == "expired" {
-            return Ok((StatusCode::UNAUTHORIZED, Value::Null));
+        // 直连模式：读取按调用者会话发出（员工本人或客户只读同步会话）。
+        match search.as_str() {
+            "alice" | "" => assert_eq!(data["session"], "token-a"),
+            "bob" => assert_eq!(data["session"], "token-b"),
+            "expired" => {
+                assert_eq!(data["session"], "token-b");
+                return Ok((StatusCode::UNAUTHORIZED, Value::Null));
+            }
+            "gateway" => assert_eq!(data["session"], "sync-token"),
+            other => panic!("Unexpected search: {other}"),
         }
         Ok((
             StatusCode::OK,
             json!({"header":{"status":0},"source":{"table":{
-                "cols":[{"id":"customer_id"},{"id":"customer_name"}],"rows":[[1,"Gateway customer"]]
+                "cols":[{"id":"customer_id"},{"id":"customer_name"}],"rows":[[1,"Direct customer"]]
             }}}),
         ))
     });
     let catalog_for_contract = upstream.clone();
+    let Catalog::Live(live) = &upstream else {
+        unreachable!()
+    };
+    live.directory()
+        .set_account(directory::SyncAccount {
+            url: String::new(),
+            username: "sync".into(),
+            password: "sync-pass".into(),
+        })
+        .await;
     let router = app(
         AppState {
             order_number_prefix: "SO-".into(),
@@ -810,11 +896,11 @@ async fn zhibang_reads_use_gateway_and_staff_session_only_for_contract() {
         assert!(!String::from_utf8_lossy(&login_body).contains("token-"));
         staff_cookies.push(cookie);
     }
-    // 客户登录不再触发任何智邦登录请求，也不依赖同步账号。
+    // 客户登录以同步账号签发只读会话，档案读取按调用者会话发出。
     let customer_hash = auth::hash_password("customer-password").unwrap();
     sqlx::query(
         "INSERT INTO accounts(username,role,customer_id,customer_name,password_hash,created_at,created_by)
-         VALUES('cust','customer',1,'Gateway customer',?,'2026-12-01','admin')",
+         VALUES('cust','customer',1,'Direct customer',?,'2026-12-01','admin')",
     )
     .bind(&customer_hash)
     .execute(&db)
@@ -844,18 +930,32 @@ async fn zhibang_reads_use_gateway_and_staff_session_only_for_contract() {
     )
     .unwrap();
     assert_eq!(customer_body["role"], "customer");
-    // 客户与员工读取同一份 gateway 档案。
-    for cookie in staff_cookies
-        .iter()
-        .chain(std::iter::once(&customer_cookie))
-    {
-        let users = respond_with_cookie(&router, "/api/customers", None, Some(cookie)).await;
-        assert_eq!(users.status(), StatusCode::OK);
-        let body = users.into_body().collect().await.unwrap().to_bytes();
-        let data: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(data[0]["name"], "Gateway customer");
-    }
-    // gateway 会话被上游拒绝时，用户照常收到 401 并被登出。
+    // 员工读取携带本人会话；客户读取携带同步账号只读会话。
+    let alice = respond_with_cookie(
+        &router,
+        "/api/customers?search=alice",
+        None,
+        Some(&staff_cookies[0]),
+    )
+    .await;
+    assert_eq!(alice.status(), StatusCode::OK);
+    let bob = respond_with_cookie(
+        &router,
+        "/api/customers?search=bob",
+        None,
+        Some(&staff_cookies[1]),
+    )
+    .await;
+    assert_eq!(bob.status(), StatusCode::OK);
+    let customer_read = respond_with_cookie(
+        &router,
+        "/api/customers?search=gateway",
+        None,
+        Some(&customer_cookie),
+    )
+    .await;
+    assert_eq!(customer_read.status(), StatusCode::OK);
+    // 上游拒绝员工会话时，用户照常收到 401 并被登出。
     assert_eq!(
         respond_with_cookie(
             &router,
@@ -896,7 +996,8 @@ async fn contract_lookup_checks_order_access_and_exact_match() {
     sqlx::migrate!().run(&db).await.unwrap();
     let upstream = catalog::test_catalog(|path, data| {
         assert!(path.ends_with("/contract/billlist.asp"));
-        assert_eq!(data["session"], GATEWAY_SESSION);
+        // 直连模式：合同回查按调用者会话发出。
+        assert_eq!(data["session"], "owner-token");
         assert_eq!(data["datas"][0]["id"], "htbh");
         let number = data["datas"][0]["val"].as_str().unwrap();
         // Put the fuzzy result first and vary the column order.
@@ -995,21 +1096,17 @@ async fn contract_lookup_checks_order_access_and_exact_match() {
         let body = reply.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
     }
-    // 回查改为 gateway 身份后不再要求员工智邦会话，管理员也能回查。
-    let admin_lookup = respond_with_cookie(
-        &router,
-        "/api/orders/found/contract-lookup",
-        None,
-        Some(&cookies[2]),
-    )
-    .await;
-    assert_eq!(admin_lookup.status(), StatusCode::OK);
-    let admin_body: Value =
-        serde_json::from_slice(&admin_lookup.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+    // 直连模式：回查要求调用者智邦会话；管理员（无会话）被拒绝。
     assert_eq!(
-        admin_body,
-        json!({"status":"found","number":"FOUND","id":"42"})
+        respond_with_cookie(
+            &router,
+            "/api/orders/found/contract-lookup",
+            None,
+            Some(&cookies[2]),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
     );
     for (id, index, expected) in [
         ("found", 1, StatusCode::NOT_FOUND),

@@ -26,6 +26,12 @@ pub(super) fn is_bridge_base(url: Option<&str>) -> bool {
     }
     std::env::var("ZHIBANG_VIA_BRIDGE").is_ok_and(|value| value.trim() == "1") && !url.is_empty()
 }
+///
+/// 读取路径的网关身份与取价镜像仅在显式声明 ZHIBANG_VIA_BRIDGE=1 时启用：
+/// 原点直连不受影响，档案读取仍按调用者会话发出。
+pub(super) fn via_bridge() -> bool {
+    std::env::var("ZHIBANG_VIA_BRIDGE").is_ok_and(|value| value.trim() == "1")
+}
 const SYNC_ACCOUNT_KEY: &str = "zhibang_directory_account";
 const ADVANCED_KEY: &str = "zhibang_advanced";
 const ADVANCED_FIELDS: &[&str] = &[
@@ -438,6 +444,23 @@ mod tests {
             configured_with_fields(&overrides, "ZHIBANG_CONTRACT_WRITE", None, Some(ORIGIN_ERP))
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn origin_direct_configure_disables_gateway_reads_and_price_lookup() {
+        // 走真实 configure 路径锁定：原点直连（未声明 ZHIBANG_VIA_BRIDGE）不启用
+        // 网关读取与取价镜像；该行为不受测试环境 env 影响（未设即 false）。
+        let catalog = Catalog::configure(
+            &|name| match name {
+                "SALES_CATALOG" => Some("zhibang".into()),
+                "ZHIBANG_URL" => Some(ORIGIN_ERP.into()),
+                _ => configured_with_fields(&Overrides::new(), name, None, Some(ORIGIN_ERP)),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!catalog.gateway_reads());
+        assert!(!catalog.price_lookup());
     }
 
     #[test]

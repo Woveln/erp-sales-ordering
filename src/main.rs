@@ -554,7 +554,7 @@ async fn calculate(
     manual_terms::validate_order(identity, input)?;
     let customer = state
         .catalog
-        .order_customer(input.customer_id, read)
+        .order_customer(identity.token.as_deref(), input.customer_id, read)
         .await?
         .ok_or_else(|| Error::bad("智邦没有该客户或当前账号不可查看"))?;
     let address = match input.delivery_method {
@@ -627,7 +627,7 @@ async fn calculate(
     ids.dedup();
     let products = state
         .catalog
-        .products(customer.id, &ids, "", read)
+        .products(identity.token.as_deref(), customer.id, &ids, "", read)
         .await?
         .into_iter()
         .map(|p| (p.id, p))
@@ -814,12 +814,15 @@ async fn customers(
     let mut result = if let Some(id) = id.filter(|_| detailed) {
         state
             .catalog
-            .order_customer(id, catalog::CatalogRead::Cached)
+            .order_customer(identity.token.as_deref(), id, catalog::CatalogRead::Cached)
             .await?
             .into_iter()
             .collect()
     } else {
-        state.catalog.customers(id, query).await?
+        state
+            .catalog
+            .customers(identity.token.as_deref(), id, query)
+            .await?
     };
     if identity.customer().is_some() {
         for customer in &mut result {
@@ -843,12 +846,18 @@ async fn products(
         .filter(|i| *i > 0)
         .ok_or_else(|| Error::bad("请先选择客户"))?;
     identity.check_customer(id)?;
-    if state.catalog.customers(Some(id), "").await?.is_empty() {
+    if state
+        .catalog
+        .customers(identity.token.as_deref(), Some(id), "")
+        .await?
+        .is_empty()
+    {
         return Err(Error::missing("智邦没有该客户或当前账号不可查看"));
     }
     let rows = state
         .catalog
         .products(
+            identity.token.as_deref(),
             id,
             q.product_id.as_slice(),
             search_text(q.search.as_deref())?,
@@ -1715,7 +1724,7 @@ async fn contract_lookup(
     let number = order.zhibang_number.as_deref().unwrap_or(&order.number);
     let result = state
         .catalog
-        .lookup_contract(number, &snapshot.zhibang_name)
+        .lookup_contract(identity.token.as_deref(), number, &snapshot.zhibang_name)
         .await?;
     Ok(Json(result))
 }

@@ -285,10 +285,19 @@ pub(super) async fn search(
     let directory = match &state.catalog {
         Catalog::Live(live) => live.directory().load(live, false).await?,
         Catalog::Demo => Arc::new(Snapshot {
-            customers: state.catalog.customers(None, "").await?,
+            customers: state
+                .catalog
+                .customers(identity.token.as_deref(), None, "")
+                .await?,
             products: state
                 .catalog
-                .products(1, &[], "", super::catalog::CatalogRead::Cached)
+                .products(
+                    identity.token.as_deref(),
+                    1,
+                    &[],
+                    "",
+                    super::catalog::CatalogRead::Cached,
+                )
                 .await?
                 .into_iter()
                 .map(|product| ProductChoice {

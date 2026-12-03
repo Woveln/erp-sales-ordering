@@ -360,8 +360,13 @@ pub(super) async fn login(
         Auth::verify(Arc::from(hash.as_str()), input.password).await?;
         identity.username = account.username;
         identity.access.customer_id = account.customer_id;
-        // 客户登录不再依赖智邦同步账号；档案读取统一走 zhibang-bridge 的
-        // gateway 身份，员工会话只用于合同新增。
+        // Bridge 模式读请求走 gateway 身份，客户登录无需智邦会话；
+        // 直连模式客户仍以同步账号签发的只读会话读取档案。
+        if super::zhibang_settings::via_bridge() {
+            identity.token = None;
+        } else {
+            identity.token = state.catalog.customer_session().await?;
+        }
     } else {
         identity.token = Some(state.catalog.login(username, &input.password).await?);
     }

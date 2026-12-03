@@ -87,12 +87,14 @@ cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --i
 | ZHIBANG_CONTRACT_LIST_FIELDS | 可选，启用合同回查，JSON 对象中的 number、customer、id 对应合同列表中的三个列 ID |
 | ZHIBANG_CONTRACT_POLICY_FIELDS | 可选，JSON 对象，四个键：`rebate_amount`（订单确认返利合计，原点 `!B__SysCusmf_0_11001_3972_0`）、`gift_summary`（搭赠摘要，原点 `!B__SysCusmf_0_11001_3973_0`）、`freight_amount`（运费参考，原点 `!B__SysCusmf_0_11001_510_0`）、`freight_mode`（运费承担方式，原点 `!B__SysCusmf_0_11001_3974_0`）。四键须互不相同；订单有运费但未配置 `freight_amount` 时提交会被拒绝。已配置本映射但缺少 `freight_mode`，且开单选择了运费承担方式时也会拒绝；整个映射未配置时，承担方式仅保存在本系统，不因此拒绝。不用于智邦旧界面的无计算字段 |
 | ZHIBANG_BRIDGE_TOKEN | 可选，Zhibang Bridge 的访问令牌。配置后所有经 Bridge 的请求统一带上 Authorization: Bearer 头（经 curl 标准输入传递，不进命令行与日志）；Bridge 未启用访问令牌时留空 |
+| ZHIBANG_VIA_BRIDGE | 设为 `1` 时启用 Bridge 模式：档案读取统一以 Bridge 网关身份发出、商品取价优先走 Bridge 取价镜像；ZHIBANG_URL 指向 Bridge 或非原点地址时必须设置，直连原点智邦时不要设置 |
 | ZHIBANG_SHIPMENT_FIELDS | 可选，启用发货记录定时同步，JSON 对象为发货列表的列映射 |
 | ZHIBANG_SHIPMENT_SYNC_SECONDS | 可选，发货记录同步间隔，默认 900 秒 |
+| ZHIBANG_SHIPMENT_USER / ZHIBANG_SHIPMENT_PASSWORD | 直连智邦（未设 ZHIBANG_VIA_BRIDGE=1）时可选，发货查询使用的智邦账号；Bridge 模式下发货查询走网关身份，无需配置 |
 
 账号角色与客户绑定不再通过环境变量配置，统一在「系统设置 → 人员管理」写入本地 `accounts` 表；员工与审核财务账号仍需使用本人智邦账号认证，客户账号使用管理员设置的本地密码。
 
-档案映射支持地址、客户编号、类别、起订量和购买倍数。配置数量列后，后端在试算和提交时检查起订量及倍数。送货和自提保存在订单快照，并使用智邦合同的 `DeliveryWay` 字段。商品成交价以元返回；商品票税信息不从智邦商品档案读取。开单员在订单头填写本单票据类型，合同明细按所选类型提交。服务端通过 curl 的标准输入传递登录和会话数据。接入 zhibang-bridge 后，客户/商品/合同回查/发货等档案读取统一以 Bridge 的网关身份发出，员工智邦会话仅用于提交合同新增；Bridge 取价镜像可用时商品价格优先取自 “GET /v1/price-schemes/lookup”，未命中或方案不在有效期时回退档案价。
+档案映射支持地址、客户编号、类别、起订量和购买倍数。配置数量列后，后端在试算和提交时检查起订量及倍数。送货和自提保存在订单快照，并使用智邦合同的 `DeliveryWay` 字段。商品成交价以元返回；商品票税信息不从智邦商品档案读取。开单员在订单头填写本单票据类型，合同明细按所选类型提交。服务端通过 curl 的标准输入传递登录和会话数据。设置 ZHIBANG_VIA_BRIDGE=1 接入 zhibang-bridge 后，客户/商品/合同回查/发货等档案读取统一以 Bridge 的网关身份发出，员工智邦会话仅用于提交合同新增；Bridge 取价镜像可用时商品价格优先取自 “GET /v1/price-schemes/lookup”，未命中、方案不在有效期或返回单位不一致时回退档案价，取价接口故障时中止而不静默回退。未设置该变量时保持直连智邦行为，档案读取按调用者本人的智邦会话发出。
 
 除客户账号外的员工可在订单中填写手工含税单价或赠品数量，并填写审批原因；管理员和审核财务可复核原客户价、成交价和理由。客户端显示成交金额及赠品。搭赠报表可区分自动和手工。
 

@@ -798,9 +798,11 @@ async fn submit_order(
         payload
     };
     let mut validation_error = None;
-    // 回查与详情读取走 zhibang-bridge 的 gateway 身份，员工会话仅用于 add_contract。
+    // 回查与详情读取在 Bridge 模式走 gateway 身份；直连模式沿用调用者会话。
+    // 员工会话仅用于 add_contract。
+    let lookup_token = if catalog.gateway_reads() { None } else { token };
     let mut lookup = catalog
-        .lookup_contract(&order.number, &snapshot.zhibang_name)
+        .lookup_contract(lookup_token, &order.number, &snapshot.zhibang_name)
         .await?;
     if matches!(lookup, catalog::ContractLookup::NotFound) && saved_payload.is_none() {
         let write_payload = settings.write_payload(payload.clone())?;
@@ -834,7 +836,7 @@ async fn submit_order(
             }
         }
         lookup = catalog
-            .lookup_contract(&order.number, &snapshot.zhibang_name)
+            .lookup_contract(lookup_token, &order.number, &snapshot.zhibang_name)
             .await?;
     }
     let catalog::ContractLookup::Found {
@@ -866,7 +868,7 @@ async fn submit_order(
         };
         return Err(Error::conflict(message));
     };
-    let detail = catalog.contract_detail(&remote_id).await?;
+    let detail = catalog.contract_detail(lookup_token, &remote_id).await?;
     let policy_keys = catalog.contract_policy_keys();
     let verified = settings.verify(
         &detail,
