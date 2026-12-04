@@ -93,6 +93,15 @@ struct Product {
     name: String,
     unit: String,
     price_cents: i64,
+    /// 价格来源："scheme"（客户专属价方案）或 "catalog"（档案价）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price_source: Option<&'static str>,
+    /// 命中的客户专属价方案信息（price_source=scheme 时有值）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheme: Option<catalog::SchemeQuote>,
+    /// 显示档案价的原因（方案未命中/已过期/单位不符），供开单页提示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -222,6 +231,21 @@ struct Line {
     rule_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog_price_cents: Option<i64>,
+    /// 价格来源与方案留档：快照可追溯每行价格来自方案价还是档案价。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    price_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    price_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheme_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refreshed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,6 +283,13 @@ impl Line {
             source_product_id: None,
             rule_source: None,
             catalog_price_cents: None,
+            price_source: product.price_source.map(str::to_owned),
+            price_note: product.price_note.clone(),
+            scheme_title: product.scheme.as_ref().and_then(|q| q.scheme_title.clone()),
+            effect_from: product.scheme.as_ref().and_then(|q| q.effect_from.clone()),
+            effect_to: product.scheme.as_ref().and_then(|q| q.effect_to.clone()),
+            unit_name: product.scheme.as_ref().and_then(|q| q.unit_name.clone()),
+            refreshed_at: product.scheme.as_ref().and_then(|q| q.refreshed_at.clone()),
             model: product.model.clone(),
             stock: product.stock.clone(),
             auxiliary_unit: product.auxiliary_unit.clone(),
@@ -659,6 +690,14 @@ async fn calculate(
         }) {
             sale.catalog_price_cents = Some(sale.price_cents);
             sale.price_cents = price.price_cents;
+            // 手工调价后成交价来自调价授权，不再代表客户专属价方案。
+            sale.price_source = Some("catalog".into());
+            sale.price_note = None;
+            sale.scheme_title = None;
+            sale.effect_from = None;
+            sale.effect_to = None;
+            sale.unit_name = None;
+            sale.refreshed_at = None;
         }
         sale.auxiliary_quantity.clone_from(&item.auxiliary_quantity);
         sale.warehouse.clone_from(&item.warehouse);

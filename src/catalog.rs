@@ -461,6 +461,9 @@ fn demo_product(id: i64, code: &str, name: &str, price_cents: i64) -> Product {
         name: name.into(),
         unit: "箱".into(),
         price_cents,
+        price_source: Some("catalog"),
+        scheme: None,
+        price_note: None,
         model: None,
         stock: None,
         auxiliary_unit: None,
@@ -534,6 +537,42 @@ pub(super) struct LiveCatalog {
 
 type CustomerQuery = (String, Option<i64>, String);
 type CustomerDetailQuery = (String, i64);
+/// 一客一价命中结果：价格之外保留方案信息供开单页展示来源。
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub(super) struct SchemeQuote {
+    pub(super) price_cents: i64,
+    pub(super) scheme_title: Option<String>,
+    pub(super) effect_from: Option<String>,
+    pub(super) effect_to: Option<String>,
+    pub(super) unit_name: Option<String>,
+    pub(super) refreshed_at: Option<String>,
+}
+
+/// 取价镜像未命中原因：仅在 Bridge 正常应答（ok:true）时产生，
+/// 用于开单页解释「为何显示档案价」；接口失败仍按上游错误中止。
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum PriceMiss {
+    NoScheme,
+    Expired,
+    UnitMismatch,
+}
+
+impl PriceMiss {
+    fn note(self) -> &'static str {
+        match self {
+            Self::NoScheme => "未命中客户专属价方案",
+            Self::Expired => "方案已过期",
+            Self::UnitMismatch => "方案单位与商品单位不一致",
+        }
+    }
+}
+
+/// 一次取价镜像查询的结果：命中方案价或带原因回退档案价。
+pub(super) enum PriceLookup {
+    Hit(SchemeQuote),
+    Miss(PriceMiss),
+}
+
 /// Bridge 取价镜像（GET /v1/price-schemes/lookup）的响应结构；price_e4 为
 /// 万分之一元整数，换算整数分时按现有 hundredths 定长截断规则丢弃不足一分部分。
 #[derive(serde::Deserialize)]
@@ -546,6 +585,19 @@ struct PriceSchemeLookup {
     /// 返回命中的单位；与请求单位不一致时按未命中回退档案价。
     #[serde(default)]
     unit_id: Option<i64>,
+    /// 方案名称与有效期，用于开单页展示「客户专属价」来源。
+    #[serde(default)]
+    scheme_title: Option<String>,
+    #[serde(default)]
+    effect_from: Option<String>,
+    #[serde(default)]
+    effect_to: Option<String>,
+    /// 方案里的单位名（如「盒」），与命中的 unit_id 同源。
+    #[serde(default)]
+    unit_name: Option<String>,
+    /// 取价镜像刷新时间，标识价格快照的新鲜度。
+    #[serde(default)]
+    refreshed_at: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -1034,33 +1086,47 @@ impl LiveCatalog {
         parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))
     }
 
-    /// 取价镜像查询：命中且价格当前有效时返回 Some(整数分)；未命中或方案过期返回
-    /// None（调用方回退档案价）；接口或传输失败返回 Err（不静默回退）。
+    /// 取价镜像查询：Bridge 正常应答（ok:true）时返回命中方案报价，或带原因的
+    /// 未命中（供前端解释为何显示档案价）；接口或传输失败返回 Err（不静默回退，
+    /// 保持既有失败即中止语义）。
     async fn lookup_price(
         &self,
         customer_id: i64,
         product_id: i64,
         unit_id: i64,
-    ) -> Result<Option<i64>> {
+    ) -> Result<PriceLookup> {
         // 三个参数都是数字，无需 URL 编码；unit_id=0 表示不限单位。
         let query = format!("customer_id={customer_id}&product_id={product_id}&unit_id={unit_id}");
         let value = self.get_at("/v1/price-schemes/lookup", &query).await?;
         let envelope: PriceSchemeEnvelope =
             serde_json::from_value(value).map_err(|_| upstream("智邦 Bridge 取价响应格式无效"))?;
-        let lookup = envelope.lookup.filter(|lookup| {
-            lookup.found
-                && lookup.effective_now
-                && lookup.unit_id.is_none_or(|returned| returned == unit_id)
-        });
-        let price_e4 = lookup.and_then(|lookup| lookup.price_e4);
-        let Some(price_e4) = price_e4 else {
-            return Ok(None);
+        let Some(lookup) = envelope.lookup else {
+            return Ok(PriceLookup::Miss(PriceMiss::NoScheme));
+        };
+        if !lookup.found {
+            return Ok(PriceLookup::Miss(PriceMiss::NoScheme));
+        }
+        if !lookup.effective_now {
+            return Ok(PriceLookup::Miss(PriceMiss::Expired));
+        }
+        if lookup.unit_id.is_some_and(|returned| returned != unit_id) {
+            return Ok(PriceLookup::Miss(PriceMiss::UnitMismatch));
+        }
+        let Some(price_e4) = lookup.price_e4 else {
+            return Ok(PriceLookup::Miss(PriceMiss::NoScheme));
         };
         if price_e4 < 0 || price_e4 / 100 > 100_000_000 {
             return Err(upstream("智邦 Bridge 取价数值超出可用范围"));
         }
         // 万分之一元 → 整数分：整数除法即现有 hundredths 定长截断语义。
-        Ok(Some(price_e4 / 100))
+        Ok(PriceLookup::Hit(SchemeQuote {
+            price_cents: price_e4 / 100,
+            scheme_title: lookup.scheme_title,
+            effect_from: lookup.effect_from,
+            effect_to: lookup.effect_to,
+            unit_name: lookup.unit_name,
+            refreshed_at: lookup.refreshed_at,
+        }))
     }
 
     pub(super) fn validate_url(value: &str) -> Result<String> {
@@ -1586,22 +1652,34 @@ impl LiveCatalog {
                     .flatten()
                     .and_then(integer)
                     .unwrap_or(0);
-                let price_cents =
-                    if let Some(lookup_cents) = self.lookup_price(customer, id, unit_id).await? {
-                        lookup_cents
-                    } else {
-                        let price = if self.fields.contains_key("unit_prices") {
-                            self.unit_value(&table, row, "unit_prices")?
-                        } else {
-                            self.field(&table, row, "price")?.clone()
-                        };
-                        hundredths(&price)
-                            .filter(|n| (0..=100_000_000).contains(n))
-                            .ok_or_else(|| upstream("智邦商品价格缺失或精度不符"))?
+                // 命中一客一价方案时记录来源与方案信息；正常应答但未命中时回退
+                // 档案价并保留原因（开单页解释为何显示档案价）。接口或传输失败
+                // 仍向上传播（不静默回退）。
+                let (price_cents, scheme, price_note) =
+                    match self.lookup_price(customer, id, unit_id).await? {
+                        PriceLookup::Hit(quote) => (quote.price_cents, Some(quote), None),
+                        PriceLookup::Miss(reason) => {
+                            let price = if self.fields.contains_key("unit_prices") {
+                                self.unit_value(&table, row, "unit_prices")?
+                            } else {
+                                self.field(&table, row, "price")?.clone()
+                            };
+                            let price_cents = hundredths(&price)
+                                .filter(|n| (0..=100_000_000).contains(n))
+                                .ok_or_else(|| upstream("智邦商品价格缺失或精度不符"))?;
+                            (price_cents, None, Some(reason.note().to_owned()))
+                        }
                     };
                 products.push(Product {
                     id,
                     price_cents,
+                    price_source: if scheme.is_some() {
+                        Some("scheme")
+                    } else {
+                        Some("catalog")
+                    },
+                    scheme,
+                    price_note,
                     code: self.text(&table, row, "product_code")?,
                     name: self.text(&table, row, "product_name")?,
                     unit: self.product_unit(&table, row)?,
