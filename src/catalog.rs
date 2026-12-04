@@ -556,6 +556,9 @@ pub(super) struct LiveCatalog {
     contract_write_origin: Option<String>,
     pub(super) connection_settings: tokio::sync::Mutex<()>,
     query_cache: RwLock<Arc<CatalogQueryCache>>,
+    /// 价格方案展平结果缓存（60 秒 TTL），避免关键字输入时反复抓取明细。
+    pub(super) scheme_rows_cache:
+        tokio::sync::RwLock<Option<crate::price_schemes::SchemeRowsCache>>,
     directory: super::directory::Directory,
     shipment: Option<shipment::Configuration>,
     bridge_token: Option<String>,
@@ -749,6 +752,7 @@ fn test_catalog_policy_fields(
         contract_write_origin: None,
         connection_settings: Default::default(),
         query_cache: Default::default(),
+        scheme_rows_cache: Default::default(),
         directory: super::directory::Directory::default(),
         shipment: None,
         bridge_token: None,
@@ -873,6 +877,7 @@ impl LiveCatalog {
             contract_write_origin,
             connection_settings: Default::default(),
             query_cache: Default::default(),
+            scheme_rows_cache: Default::default(),
             directory: super::directory::Directory::default(),
             shipment: shipment::Configuration::configure(
                 settings("ZHIBANG_SHIPMENT_FIELDS"),
@@ -907,7 +912,7 @@ impl LiveCatalog {
         let started = std::time::Instant::now();
         let mut http_status = None;
         let response = self
-            .send_at(base, path, data, token, &mut http_status)
+            .send_at(base, path, data, token, &mut http_status, false)
             .await;
         match &response {
             Ok((status, body)) => super::audit::zhibang(
@@ -922,6 +927,8 @@ impl LiveCatalog {
         response
     }
 
+    /// `raw_envelope` 为 true 时不预翻译 Bridge ok 信封，把状态码与原始响应
+    /// 交给调用方解析（如价格方案同步需要保留 Bridge 的失败原因）。
     async fn send_at(
         &self,
         base: Option<&str>,
@@ -929,6 +936,7 @@ impl LiveCatalog {
         data: Value,
         token: Option<&str>,
         http_status: &mut Option<u16>,
+        raw_envelope: bool,
     ) -> Result<(StatusCode, Value)> {
         #[cfg(test)]
         if let Some(transport) = self.transport {
@@ -1027,6 +1035,7 @@ impl LiveCatalog {
         if let Ok(value) = &parsed
             && value["ok"] == json!(false)
             && let Some(code) = value["error"]["code"].as_str()
+            && !raw_envelope
         {
             return Err(bridge_envelope_error(code, &value["error"]));
         }
@@ -1034,6 +1043,10 @@ impl LiveCatalog {
             return Ok((status, Value::Null));
         }
         if !status.is_success() {
+            if raw_envelope {
+                // 调用方自行解析信封，保留 Bridge 的原始失败原因。
+                return Ok((status, parsed.unwrap_or(Value::Null)));
+            }
             return Err(upstream("智邦返回 HTTP 错误"));
         }
         let value = parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))?;
@@ -1198,6 +1211,7 @@ impl LiveCatalog {
                 json!({}),
                 None,
                 &mut http_status,
+                true,
             )
             .await?;
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -1221,6 +1235,8 @@ impl LiveCatalog {
         }
         let summary: SchemeSyncSummary = serde_json::from_value(body["sync"].clone())
             .map_err(|_| upstream("智邦 Bridge 同步响应格式无效"))?;
+        // 同步成功后镜像已变化，失效展平缓存让下次查询重新抓取明细。
+        *self.scheme_rows_cache.write().await = None;
         Ok(summary)
     }
 

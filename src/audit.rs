@@ -53,6 +53,23 @@ pub(super) fn contract(number: &str, stage: &str, outcome: &str) {
     );
 }
 
+/// 价格方案手动同步审计：记录操作人、结果、解析/跳过条数与耗时。
+pub(super) fn scheme_sync(
+    username: &str,
+    outcome: &str,
+    parsed: Option<usize>,
+    skipped: Option<usize>,
+    elapsed_ms: u64,
+) {
+    emit(
+        "price_scheme.sync",
+        json!({
+            "username": username, "outcome": outcome,
+            "parsed": parsed, "skipped": skipped, "elapsed_ms": elapsed_ms,
+        }),
+    );
+}
+
 pub(super) fn zhibang(
     path: &str,
     http: Option<u16>,

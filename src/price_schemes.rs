@@ -6,11 +6,15 @@ use axum::{
 use chrono::{FixedOffset, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// 方案数量上限：超过视为配置异常，拒绝整表拉取，避免拖垮页面与 Bridge。
 const MAX_SCHEMES: usize = 300;
 /// 明细抓取的并发上限。
 const FETCH_CONCURRENCY: usize = 4;
+/// 展平结果缓存时长：关键字输入防抖会高频重新查询，缓存避免反复抓取全部明细。
+const SCHEME_CACHE_TTL: Duration = Duration::from_secs(60);
 /// 单条明细抓取的超时兜底：get_at 自身已有 12 秒 curl 上限，这里不再叠加。
 
 #[derive(Deserialize)]
@@ -22,8 +26,10 @@ pub(super) struct SchemeQuery {
 }
 
 /// 展平后的方案行：价格是十进制字符串原文，price_cents 解析失败时置空并带原因。
-#[derive(serde::Serialize)]
-struct SchemeRow {
+#[derive(Clone, serde::Serialize)]
+pub(super) struct SchemeRow {
+    /// 稳定行标识（方案：商品项下标：客户），供前端作为列表 key。
+    row_key: String,
     scheme_id: i64,
     scheme_title: String,
     order_index: i64,
@@ -59,6 +65,14 @@ struct SchemePage {
     page: usize,
     page_size: usize,
     rows: Vec<SchemeRow>,
+}
+
+/// 展平结果缓存：60 秒 TTL，手动同步成功后失效。
+#[derive(Clone)]
+pub(super) struct SchemeRowsCache {
+    pub(super) rows: Vec<SchemeRow>,
+    pub(super) refreshed_at: Option<String>,
+    fetched_at: Instant,
 }
 
 fn require_admin(identity: &Identity) -> Result<()> {
@@ -160,10 +174,11 @@ fn effective_now(effect_from: Option<&str>, effect_to: Option<&str>) -> bool {
     from.is_none_or(|from| now >= from) && to.is_none_or(|to| now <= to)
 }
 
-/// 行过滤：query 对客户名/编号、商品名/编码/型号不区分大小写包含匹配。
+/// 行过滤：query 对方案标题、客户名/编号、商品名/编码/型号不区分大小写包含匹配。
 fn row_matches(row: &SchemeRow, needle: &str) -> bool {
     let needle = needle.to_lowercase();
     [
+        row.scheme_title.as_str(),
         row.customer_name.as_str(),
         row.customer_code.as_deref().unwrap_or(""),
         row.product_name.as_str(),
@@ -179,9 +194,11 @@ fn scheme_string(scheme: &Value, key: &str) -> Option<String> {
 }
 
 /// 把列表项与明细 JSON 展平成行；明细缺失的字段回退列表项。
+/// `item_index` 是商品项在方案内的下标，参与构造稳定 row_key。
 fn flatten_row(
     scheme: &Value,
     item: &Value,
+    item_index: usize,
     mirror_refreshed_at: Option<&str>,
     scheme_refreshed_at: Option<&str>,
 ) -> Vec<SchemeRow> {
@@ -203,6 +220,12 @@ fn flatten_row(
     customers
         .iter()
         .map(|customer| SchemeRow {
+            row_key: format!(
+                "{}:{}:{}",
+                scheme["id"].as_i64().unwrap_or(0),
+                item_index,
+                customer["customer_id"].as_i64().unwrap_or(0)
+            ),
             scheme_id: scheme["id"].as_i64().unwrap_or(0),
             scheme_title: scheme_string(scheme, "title").unwrap_or_default(),
             order_index: scheme["order_index"].as_i64().unwrap_or(0),
@@ -252,7 +275,11 @@ struct MirrorList {
     schemes: Vec<Value>,
 }
 
-async fn fetch_rows(catalog: &super::catalog::LiveCatalog) -> Result<Vec<SchemeRow>> {
+/// 拉取镜像列表并并发抓取全部方案明细，展平成行。
+/// 任一明细失败整体报错，不返回残缺表；返回行与镜像级 refreshed_at。
+async fn fetch_rows(
+    catalog: &Arc<super::catalog::LiveCatalog>,
+) -> Result<(Vec<SchemeRow>, Option<String>)> {
     let list: MirrorList = serde_json::from_value(
         catalog
             .get_at("/v1/price-schemes", "")
@@ -267,19 +294,26 @@ async fn fetch_rows(catalog: &super::catalog::LiveCatalog) -> Result<Vec<SchemeR
             MAX_SCHEMES
         )));
     }
-    // 分批抓取明细，每批上限 FETCH_CONCURRENCY；任一明细失败整体报错，不返回残缺表。
+    // 分批并发抓取明细，每批上限 FETCH_CONCURRENCY；任一明细失败整体报错，不返回残缺表。
     let mut rows = Vec::new();
     for chunk in list.schemes.chunks(FETCH_CONCURRENCY) {
-        let mut fetched = Vec::with_capacity(chunk.len());
+        let mut tasks: tokio::task::JoinSet<Result<(Value, Value)>> = tokio::task::JoinSet::new();
         for scheme in chunk {
             let id = scheme["id"].as_i64().unwrap_or(0);
-            let detail = catalog
-                .get_at(&format!("/v1/price-schemes/{id}"), "")
-                .await
-                .map_err(|error| Error(error.0, format!("方案 {id} 读取失败：{}", error.1)))?;
-            fetched.push((scheme.clone(), detail["scheme"].clone()));
+            let scheme = scheme.clone();
+            let catalog = Arc::clone(catalog);
+            tasks.spawn(async move {
+                let detail = catalog
+                    .get_at(&format!("/v1/price-schemes/{id}"), "")
+                    .await
+                    .map_err(|error| Error(error.0, format!("方案 {id} 读取失败：{}", error.1)))?;
+                Ok((scheme, detail["scheme"].clone()))
+            });
         }
-        for (scheme, detail) in fetched {
+        while let Some(joined) = tasks.join_next().await {
+            let (scheme, detail) = joined.map_err(|error| {
+                super::catalog::upstream(&format!("方案明细任务失败：{error}"))
+            })??;
             let scheme = if detail.as_object().is_some() {
                 detail
             } else {
@@ -287,17 +321,18 @@ async fn fetch_rows(catalog: &super::catalog::LiveCatalog) -> Result<Vec<SchemeR
             };
             let items = scheme["items"].as_array().cloned().unwrap_or_default();
             let scheme_refreshed_at = scheme["fetched_at"].as_str().map(str::to_owned);
-            for item in &items {
+            for (item_index, item) in items.iter().enumerate() {
                 rows.extend(flatten_row(
                     &scheme,
                     item,
+                    item_index,
                     list.refreshed_at.as_deref(),
                     scheme_refreshed_at.as_deref(),
                 ));
             }
         }
     }
-    Ok(rows)
+    Ok((rows, list.refreshed_at))
 }
 
 pub(super) async fn list(
@@ -324,7 +359,28 @@ pub(super) async fn list(
         }))),
         Catalog::Unconfigured => Err(super::catalog::unconfigured()),
         Catalog::Live(catalog) => {
-            let rows = fetch_rows(catalog).await?;
+            // 60 秒展平缓存：关键字防抖会高频重新查询，命中时不再抓取全部明细。
+            let cached = {
+                let guard = catalog.scheme_rows_cache.read().await;
+                match guard.as_ref() {
+                    Some(cache) if cache.fetched_at.elapsed() < SCHEME_CACHE_TTL => {
+                        Some(cache.clone())
+                    }
+                    _ => None,
+                }
+            };
+            let (rows, refreshed_at) = match cached {
+                Some(cache) => (cache.rows, cache.refreshed_at),
+                None => {
+                    let (rows, refreshed_at) = fetch_rows(catalog).await?;
+                    *catalog.scheme_rows_cache.write().await = Some(SchemeRowsCache {
+                        rows: rows.clone(),
+                        refreshed_at: refreshed_at.clone(),
+                        fetched_at: Instant::now(),
+                    });
+                    (rows, refreshed_at)
+                }
+            };
             let total_all = rows.len();
             let filtered: Vec<SchemeRow> = rows
                 .into_iter()
@@ -341,7 +397,8 @@ pub(super) async fn list(
             Ok(Json(
                 serde_json::to_value(SchemePage {
                     demo: false,
-                    refreshed_at: rows.first().and_then(|row| row.refreshed_at.clone()),
+                    // 镜像级时间：空过滤页也显示，不随分页行缺失而变空。
+                    refreshed_at,
                     total,
                     page,
                     page_size,
@@ -368,13 +425,33 @@ pub(super) async fn refresh(
     State(state): State<AppState>,
 ) -> Result<Json<Value>> {
     require_admin(&identity)?;
+    let started = std::time::Instant::now();
     let summary: SchemeSyncSummary = match &state.catalog {
         Catalog::Demo => {
             return Err(Error::bad("演示模式不支持同步价格方案"));
         }
         Catalog::Unconfigured => return Err(super::catalog::unconfigured()),
-        Catalog::Live(catalog) => catalog.refresh_price_schemes().await?,
+        Catalog::Live(catalog) => match catalog.refresh_price_schemes().await {
+            Ok(summary) => summary,
+            Err(error) => {
+                super::audit::scheme_sync(
+                    &identity.username,
+                    "error",
+                    None,
+                    None,
+                    started.elapsed().as_millis() as u64,
+                );
+                return Err(error);
+            }
+        },
     };
+    super::audit::scheme_sync(
+        &identity.username,
+        "ok",
+        Some(summary.parsed),
+        Some(summary.skipped),
+        started.elapsed().as_millis() as u64,
+    );
     Ok(Json(json!({
         "sync": {
             "reason": summary.reason,
@@ -866,5 +943,104 @@ mod tests {
         assert_eq!(body["error"], "请配置智邦档案接口或启动演示模式");
         let (status, _) = post_json(&router, "/api/price-schemes/refresh", &admin).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    // R6-5/R6-7：query 命中方案标题（中文）；row_key 稳定且全表唯一。
+    #[tokio::test]
+    async fn scheme_title_matches_and_row_keys_are_stable() {
+        let (router, auth) = app_with(test_catalog(mirror_transport())).await;
+        let cookie = cookie_for(&auth, true, false).await;
+        // 标题命中：query=年度协议 只留方案 1 的 4 行。
+        let (_, body) = get_json(
+            &router,
+            "/api/price-schemes?query=%E5%B9%B4%E5%BA%A6%E5%8D%8F%E8%AE%AE",
+            &cookie,
+        )
+        .await;
+        assert_eq!(body["total"], 4, "{body}");
+        assert!(
+            body["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["scheme_title"] == "年度协议")
+        );
+        // 全表 row_key 唯一且形如 方案:商品项:客户。
+        let (_, body) = get_json(&router, "/api/price-schemes?page_size=200", &cookie).await;
+        let rows = body["rows"].as_array().unwrap();
+        let mut keys: Vec<&str> = rows
+            .iter()
+            .map(|row| row["row_key"].as_str().unwrap())
+            .collect();
+        keys.sort();
+        let distinct = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), distinct, "row_key 必须唯一");
+        assert!(
+            keys.iter().all(|key| key.split(':').count() == 3),
+            "{keys:?}"
+        );
+        assert!(keys.contains(&"1:0:1"));
+        assert!(keys.contains(&"2:1:2"));
+    }
+
+    // R6-4：60 秒缓存命中（第二次查询不再抓明细）；手动同步成功后缓存失效重抓。
+    #[tokio::test]
+    async fn cache_hits_until_refresh_invalidates() {
+        static BRIDGE_CALLS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        fn counting_transport(path: &str, _data: Value) -> crate::Result<(StatusCode, Value)> {
+            use std::sync::atomic::Ordering;
+            BRIDGE_CALLS.fetch_add(1, Ordering::SeqCst);
+            if path == "/v1/price-schemes/refresh" {
+                return Ok((
+                    StatusCode::OK,
+                    json!({"ok": true, "sync": {"reason": "manual", "scanned": 2, "parsed": 2,
+                             "skipped": 0, "failures": 0, "schemes": 2, "duration_ms": 10,
+                             "refreshed_at": "2026-12-04T06:00:00Z"}}),
+                ));
+            }
+            if let Some(id_part) = path.strip_prefix("/v1/price-schemes/") {
+                let id: i64 = id_part
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .parse()
+                    .map_err(|_| Error::bad("非法方案编号"))?;
+                Ok((StatusCode::OK, detail_of(id)))
+            } else {
+                Ok((StatusCode::OK, mirror_list()))
+            }
+        }
+        use std::sync::atomic::Ordering;
+        BRIDGE_CALLS.store(0, Ordering::SeqCst);
+        let (router, auth) = app_with(test_catalog(counting_transport)).await;
+        let admin = cookie_for(&auth, true, false).await;
+        let (_, body) = get_json(&router, "/api/price-schemes", &admin).await;
+        assert_eq!(body["total"], 8, "{body}");
+        assert_eq!(
+            BRIDGE_CALLS.load(Ordering::SeqCst),
+            3,
+            "首次：1 列表 + 2 明细"
+        );
+        // 缓存命中：不再产生新的 Bridge 调用。
+        let (_, body) = get_json(&router, "/api/price-schemes?query=p001", &admin).await;
+        assert_eq!(body["total"], 4, "{body}");
+        assert_eq!(BRIDGE_CALLS.load(Ordering::SeqCst), 3, "缓存命中不得重抓");
+        // 手动同步成功后缓存失效，下一次查询重新抓取。
+        let (status, _) = post_json(&router, "/api/price-schemes/refresh", &admin).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            BRIDGE_CALLS.load(Ordering::SeqCst),
+            4,
+            "同步本身占 1 次调用"
+        );
+        let (_, body) = get_json(&router, "/api/price-schemes", &admin).await;
+        assert_eq!(body["total"], 8, "{body}");
+        assert_eq!(
+            BRIDGE_CALLS.load(Ordering::SeqCst),
+            7,
+            "同步后重抓：1 列表 + 2 明细"
+        );
     }
 }
