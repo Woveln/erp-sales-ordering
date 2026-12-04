@@ -76,7 +76,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     if (typeof contractLines === 'string') {
       try { contractLines = JSON.parse(contractLines) } catch { contractLines = null }
     }
-    const items = Array.isArray(contractLines) ? contractLines : []
+    let items = Array.isArray(contractLines) ? contractLines : []
     let request
     if (path === paths.login) request = { username: compact(filters.get('user')).replace(/^txt:/, '') }
     if (path === paths.customers || path === paths.products || path === paths.contractList) {
@@ -206,6 +206,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         return reply(200, { Code: 300, Msg: 'Invalid mock contract fields or lines' })
       }
       if (contracts.has(number)) return reply(200, { Code: 300, Msg: 'Duplicate contract number' })
+      // 实测原点智邦 OpenAPI 对明细行自定义字段（sysIcusIInheritIdIidI*）与 IsGift
+      // 静默忽略：返回成功但合同详情里这些键全为空。mock 复刻同一行为。
+      items = items.map(line => Object.fromEntries(Object.entries(line)
+        .filter(([key]) => !key.startsWith('sysIcusIInheritIdIidI') && key !== 'IsGift')))
       const policy = Object.fromEntries(Object.keys(body)
         .filter(key => key.startsWith('!B__SysCusmf_')).map(key => [key, body[key]]))
       const headerFields = Object.fromEntries(Object.entries(body)
@@ -239,7 +243,15 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           ...(Points === undefined ? {} : { Jf: String(Points) }),
           taxRate: line.TaxRate, isTax: line.IsTax,
           IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',
-        })),
+        })).map(line => ({ ...line,
+          // 生产实测：明细自定义字段与 IsGift 未回写（OpenAPI 静默忽略），详情固定为空值。
+          '!B__SysCusmf_0_11001_4088_0': null,
+          '!B__SysCusmf_0_11001_4089_0': null,
+          '!B__SysCusmf_0_11001_4090_0': null,
+          '!B__SysCusmf_0_11001_4091_0': null,
+          '!B__SysCusmf_0_11001_4092_0': null,
+          '!B__SysCusmf_0_11001_4093_0': null,
+          '!B__SysCusmf_0_11001_4023_0': null, IsGift: '否' })),
       },
     })
   }

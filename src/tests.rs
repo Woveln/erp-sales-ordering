@@ -3295,7 +3295,10 @@ async fn contract_preview_reports_detail_status_and_write_notes() {
         .await,
     )
     .await;
-    assert_eq!(preview["contract_write_notes"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        preview["contract_write_notes"].as_array().map(Vec::len),
+        Some(1)
+    );
     let lines = preview["detail_status"].as_array().unwrap();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["business_type"], "正常");

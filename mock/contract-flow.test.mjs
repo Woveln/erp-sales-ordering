@@ -718,3 +718,63 @@ test('three-layer stack reads catalog through a temporary bridge and its price m
   const archive = (await ok(sales, '/api/products?customer_id=1&product_id=1', undefined, await signIn(sales))).body
   assert.equal(archive[0].price_cents, 9200)
 })
+
+
+// 三层链路补充用例：镜像取价命中客户专属价 → 开单 → 审核写合同 → 明细建议性字段回查告警。
+test('price scheme hit flows through ordering and advisory detail fields warn on reconciliation', {
+  skip: skipFullRun,
+}, async () => {
+  const signIn = async base => {
+    const result = await ok(base, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+    return { Cookie: result.headers['set-cookie'][0].split(';')[0] }
+  }
+  // 1) 取价命中：镜像实例商品与试算都携带客户专属价来源与方案信息。
+  const mirrorBrowser = await signIn(mirrorSales)
+  const hit = (await ok(mirrorSales, '/api/products?customer_id=1&product_id=1', undefined, mirrorBrowser)).body[0]
+  assert.equal(hit.price_cents, 1234567)
+  assert.equal(hit.price_source, 'scheme')
+  assert.equal(hit.scheme.scheme_title, '模拟方案')
+  assert.equal(hit.scheme.unit_name, '盒')
+  assert.ok(hit.scheme.refreshed_at)
+  const miss = (await ok(mirrorSales, '/api/products?customer_id=2&product_id=1', undefined, mirrorBrowser)).body[0]
+  assert.equal(miss.price_cents, 9800)
+  assert.equal(miss.price_source, 'catalog')
+  const mirrorQuote = (await ok(mirrorSales, '/api/quote', {
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 1 }],
+  }, mirrorBrowser)).body
+  assert.equal(mirrorQuote.lines[0].price_source, 'scheme')
+  assert.equal(mirrorQuote.lines[0].price_cents, 1234567)
+  assert.equal(mirrorQuote.lines[0].scheme_title, '模拟方案')
+
+  // 2) 主实例开单 → 审核 → 写合同（明细建议性字段随 payload 提交）。
+  const browser = await signIn(sales)
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const input = { request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 10 }],
+    remark: 'advisory 告警链路', delivery_method: 'delivery', address: '苏州模拟收货点' }
+  const quote = await api('/quote', input)
+  const { order } = await api('/orders', { ...input, expected: quote })
+  // 栈以 --drop-first-contract-response 启动时首个合同响应被断开；全量跑时
+  // 前面用例已消耗首个合同，这里直接关联成功。两种情况都兼容。
+  const firstApprove = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  const linked = firstApprove.status === 409
+    ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+    : firstApprove.body.order
+  assert.equal(linked.state, 'approved')
+  assert.ok(linked.zhibang_id)
+
+  // 3) 回查告警：mock 明细自定义字段被静默忽略，回查为空 → 订单留告警记录。
+  const preview = await api(`/orders/${order.id}/contract-preview`)
+  const notes = preview.contract_write_notes
+  assert.ok(Array.isArray(notes) && notes.length >= 1, JSON.stringify(notes))
+  assert(notes.some(note => note.includes('赠送标记（IsGift）')))
+  assert(notes.some(note => note.includes('合计运费（!B__SysCusmf_0_11001_4091_0）')))
+  // 每行本地口径与映射状态：payload 已提交建议性键 → 状态为「已写入」。
+  const statusLine = preview.detail_status[0]
+  assert.equal(statusLine.business_type, '正常')
+  const businessType = statusLine.fields.find(field => field.label === '业务类型')
+  assert.equal(businessType.status, '已写入')
+})

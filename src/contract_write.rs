@@ -1270,7 +1270,9 @@ mod tests {
             "freight_pay_mode": "!B__SysCusmf_0_11001_4088_0",
             "logistics_company": "!B__SysCusmf_0_11001_4023_0"
         });
-        Settings::configure(Some(config.to_string())).unwrap().unwrap()
+        Settings::configure(Some(config.to_string()))
+            .unwrap()
+            .unwrap()
     }
 
     fn snapshot_line(value: serde_json::Value) -> Line {
@@ -1328,15 +1330,9 @@ mod tests {
         let sent = json!({"contractList": [payload, gift_payload]});
         let saved_empty = json!({"contractlist": [{}, {}]});
         let conflicts = settings.advisory_conflicts(&saved_empty, &sent);
-        assert!(conflicts.contains(&(
-            "业务类型",
-            "!B__SysCusmf_0_11001_4102_0"
-        )));
+        assert!(conflicts.contains(&("业务类型", "!B__SysCusmf_0_11001_4102_0")));
         assert!(conflicts.contains(&("赠送标记", "IsGift")));
-        assert!(conflicts.contains(&(
-            "合计运费",
-            "!B__SysCusmf_0_11001_4091_0"
-        )));
+        assert!(conflicts.contains(&("合计运费", "!B__SysCusmf_0_11001_4091_0")));
         let saved_written = json!({"contractlist": [
             {"!B__SysCusmf_0_11001_4102_0": "正常", "IsGift": "否",
              "!B__SysCusmf_0_11001_4090_0": "2.50", "!B__SysCusmf_0_11001_4091_0": "5.00",
@@ -1346,15 +1342,18 @@ mod tests {
              "!B__SysCusmf_0_11001_4090_0": "3.00", "!B__SysCusmf_0_11001_4091_0": "9.00",
              "!B__SysCusmf_0_11001_4089_0": "买10送1"}
         ]});
-        assert!(settings.advisory_conflicts(&saved_written, &sent).is_empty());
+        assert!(
+            settings
+                .advisory_conflicts(&saved_written, &sent)
+                .is_empty()
+        );
     }
 
     #[test]
     fn contract_write_config_rejects_duplicate_detail_field_mappings() {
         let mut config: Value =
             serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
-        config["detail_fields"] =
-            json!({"points": "Points", "gift_flag": "Points"});
+        config["detail_fields"] = json!({"points": "Points", "gift_flag": "Points"});
         let error = Settings::configure(Some(config.to_string()))
             .err()
             .expect("重复映射应被拒绝");

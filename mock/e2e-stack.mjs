@@ -82,6 +82,13 @@ const CONTRACT_WRITE = {
     auxiliary_unit: 'AssistUnitName', auxiliary_quantity: 'AssistNum',
     warehouse: 'WarehouseName', storage_location: 'LocationName',
     outbound_method: 'DeliveryMethod', points: 'Points',
+    // 建议性（advisory）键：模拟原点实例真实键名，回查为空即触发回查告警。
+    business_type: '!B__SysCusmf_0_11001_4102_0', gift_flag: 'IsGift',
+    freight_unit: '!B__SysCusmf_0_11001_4090_0', freight_total: '!B__SysCusmf_0_11001_4091_0',
+    rebate_unit: '!B__SysCusmf_0_11001_4092_0', rebate_total: '!B__SysCusmf_0_11001_4093_0',
+    discount_policy: '!B__SysCusmf_0_11001_4089_0',
+    freight_pay_mode: '!B__SysCusmf_0_11001_4088_0',
+    logistics_company: '!B__SysCusmf_0_11001_4023_0',
   },
   contract_list_json_text: true,
 }
