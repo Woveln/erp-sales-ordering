@@ -769,7 +769,6 @@ async fn zhibang_reads_use_gateway_identity_and_staff_session_only_for_contract(
             let token = match (username, password) {
                 ("txt:alice", "txt:alice-password") => "token-a",
                 ("txt:bob", "txt:bob-password") => "token-b",
-                ("txt:sync", "txt:sync-pass") => "sync-token",
                 _ => return Ok((StatusCode::OK, json!({"header":{"status":1}}))),
             };
             return Ok((

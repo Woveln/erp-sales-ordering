@@ -10,6 +10,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+const EMBEDDED_DEFAULTS_INVALID: &str =
+    "内置合同默认配置无效：请检查 zhibang-contract-defaults.json 的必需字段与票种表";
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct HeaderFields {
@@ -157,8 +160,9 @@ impl Settings {
     pub(super) fn apply_origin_invoice_defaults(&mut self) -> Result<()> {
         let defaults = Self::configure(Some(
             include_str!("../zhibang-contract-defaults.json").to_owned(),
-        ))?
-        .expect("embedded contract settings are present");
+        ))
+        .map_err(|_| Error::bad(EMBEDDED_DEFAULTS_INVALID))?
+        .ok_or_else(|| Error::bad(EMBEDDED_DEFAULTS_INVALID))?;
         // 原点智邦只启用了明细和不开票。旧配置中保存的汇总模式与该实例不兼容。
         if self.invoice_mode == 1 {
             self.invoice_mode = defaults.invoice_mode;
@@ -168,7 +172,7 @@ impl Settings {
         }
         let canonical = defaults
             .invoice_options()
-            .expect("embedded invoice options are present");
+            .ok_or_else(|| Error::bad(EMBEDDED_DEFAULTS_INVALID))?;
         if let Some(options) = &mut self.invoice_options {
             for option in options {
                 if let Some(matched) =
