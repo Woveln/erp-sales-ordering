@@ -2,6 +2,7 @@
 /data/
 /dist/
 /web/node_modules/
+/web/.smoke/
 /web/dist/
 .env
 .env.*
