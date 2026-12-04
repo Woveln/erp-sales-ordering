@@ -92,6 +92,11 @@ struct Product {
     code: String,
     name: String,
     unit: String,
+    /// 当前生效销售单位 ID（来自智邦 unitjb；0 表示未配置）。
+    #[serde(skip_serializing_if = "is_zero_unit_id")]
+    unit_id: i64,
+    /// 可选销售单位与按单位档案价；未配置单位字典时为空。
+    units: Vec<catalog::ProductUnit>,
     price_cents: i64,
     /// 价格来源："scheme"（客户专属价方案）或 "catalog"（档案价）。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -167,6 +172,8 @@ impl Default for ContractHeader {
 struct Item {
     product_id: i64,
     quantity: i64,
+    /// 按单位开单：指定销售单位 ID；未传时沿用商品默认单位。
+    unit_id: Option<i64>,
     auxiliary_quantity: String,
     warehouse: String,
     storage_location: String,
@@ -220,6 +227,10 @@ struct Line {
     code: String,
     name: String,
     unit: String,
+    /// 按单位开单留档：行的销售单位 ID（旧快照缺省为 0，沿用 unit 文本；
+    /// unit_name 字段已被价格方案单位名占用）。
+    #[serde(default, skip_serializing_if = "is_zero_unit_id")]
+    unit_id: i64,
     quantity: i64,
     price_cents: i64,
     #[serde(default)]
@@ -269,12 +280,18 @@ struct Line {
 }
 
 impl Line {
-    fn new(product: &Product, quantity: i64, gift: bool) -> Self {
+    fn new(product: &Product, quantity: i64, gift: bool, unit_id: i64) -> Self {
+        let chosen = product
+            .units
+            .iter()
+            .find(|unit| unit.unit_id == unit_id)
+            .map(|unit| unit.name.clone());
         Self {
             product_id: product.id,
             code: product.code.clone(),
             name: product.name.clone(),
-            unit: product.unit.clone(),
+            unit: chosen.clone().unwrap_or_else(|| product.unit.clone()),
+            unit_id,
             quantity,
             price_cents: if gift { 0 } else { product.price_cents },
             discount_cents: 0,
@@ -562,6 +579,10 @@ struct AppState {
     order_number_prefix: String,
 }
 
+fn is_zero_unit_id(unit_id: &i64) -> bool {
+    *unit_id == 0
+}
+
 fn order_number_prefix(value: Option<String>) -> Result<String> {
     let prefix = value.unwrap_or_else(|| "SO-".into());
     let label = prefix.strip_suffix('-').unwrap_or("");
@@ -678,7 +699,56 @@ async fn calculate(
     let mut lines = Vec::new();
     for item in &input.items {
         let p = &products[&item.product_id];
-        if p.price_cents == 0 {
+        // 按单位开单：行价格取所选单位的档案价；指定单位价缺失或为零时明确报错。
+        let chosen_unit_id = item.unit_id.filter(|id| *id > 0).unwrap_or(p.unit_id);
+        let mut sale = if chosen_unit_id != p.unit_id {
+            let unit = p
+                .units
+                .iter()
+                .find(|unit| unit.unit_id == chosen_unit_id)
+                .ok_or_else(|| Error::bad("所选单位不在该商品的销售单位中"))?;
+            // 客户专属价方案按单位命中：优先取所选单位的方案价，
+            // 未命中再回退单位档案价。
+            let scheme_quote = state
+                .catalog
+                .unit_scheme_price(input.customer_id, p.id, chosen_unit_id)
+                .await?;
+            if let Some(quote) = scheme_quote {
+                let mut line = Line::new(p, item.quantity, false, chosen_unit_id);
+                line.price_cents = quote.price_cents;
+                line.price_source = Some("scheme".to_owned());
+                line.price_note = None;
+                line.scheme_title = quote.scheme_title.clone();
+                line.effect_from = quote.effect_from.clone();
+                line.effect_to = quote.effect_to.clone();
+                line.unit_name = quote.unit_name.clone();
+                line.refreshed_at = quote.refreshed_at.clone();
+                line
+            } else if unit.price_cents.is_none_or(|cents| cents <= 0) {
+                return Err(Error::bad("该单位暂无价格，请改选单位"));
+            } else {
+                let mut line = Line::new(p, item.quantity, false, chosen_unit_id);
+                // 档案单位价成交：该行并未按默认单位的方案价计价，
+                // 即使数值恰好相等也按档案价来源留档并清空方案元数据。
+                line.price_cents = unit.price_cents.unwrap_or(p.price_cents);
+                line.price_source = Some("catalog".to_owned());
+                line.price_note = None;
+                line.scheme_title = None;
+                line.effect_from = None;
+                line.effect_to = None;
+                line.unit_name = None;
+                line.refreshed_at = None;
+                line
+            }
+        } else {
+            if p.price_cents == 0 {
+                return Err(Error::bad(
+                    "该单位暂无价格，请改选单位；零价商品只能作为搭赠",
+                ));
+            }
+            Line::new(p, item.quantity, false, chosen_unit_id)
+        };
+        if sale.price_cents <= 0 {
             return Err(Error::bad("销售商品缺少有效成交价，零价商品只能作为搭赠"));
         }
         if item.quantity < p.minimum_quantity || item.quantity % p.quantity_multiple != 0 {
@@ -687,7 +757,6 @@ async fn calculate(
                 p.name, p.minimum_quantity, p.unit, p.quantity_multiple
             )));
         }
-        let mut sale = Line::new(p, item.quantity, false);
         if let Some(price) = input.manual_terms.as_ref().and_then(|terms| {
             terms
                 .prices
@@ -738,7 +807,9 @@ async fn calculate(
                 .checked_mul(rule.gift_quantity)
                 .filter(|n| *n <= 100_000)
                 .ok_or_else(|| Error::bad("搭赠数量超出上限"))?;
-            let mut line = Line::new(&products[&rule.gift_product_id], quantity, true);
+            // 赠品行跟随赠品商品自身的默认单位，不沿用来源商品的单位。
+            let gift_product = &products[&rule.gift_product_id];
+            let mut line = Line::new(gift_product, quantity, true, gift_product.unit_id);
             line.policy = Some(rule.label.clone());
             line.source_product_id = Some(item.product_id);
             line.rule_source = Some(rule.source.clone());
@@ -757,7 +828,7 @@ async fn calculate(
     }
     if let Some(terms) = &input.manual_terms {
         for gift in &terms.gifts {
-            let mut line = Line::new(&products[&gift.product_id], gift.quantity, true);
+            let mut line = Line::new(&products[&gift.product_id], gift.quantity, true, 0);
             line.policy = Some("手工搭赠".into());
             line.source_product_id = gift.source_product_id;
             line.rule_source = Some("manual".into());

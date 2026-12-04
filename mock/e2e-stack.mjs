@@ -38,8 +38,13 @@ const PRICE_SCHEMES = {
     customers: [{ customer_id: 1, customer_name: '禾川商贸（模拟）', customer_code: 'C001', contact: '张三' }],
     items: [{
       product_id: 1, product_name: '模拟商品1', product_code: 'P001', product_model: 'M1',
-      unit_id: 7, unit_name: '盒', units: [{ unit_id: 7, unit_name: '盒' }],
+      unit_id: 7, unit_name: '盒', units: [{ unit_id: 7, unit_name: '盒' }, { unit_id: 6, unit_name: '件' }],
       purchase_price: null, suggested_price: null, sale_price: null, price: '12345.67', remark: '',
+    }, {
+      // 单位 6（件）另有 150 元方案：让改选单位也能命中客户专属价，覆盖生产件价场景。
+      product_id: 1, product_name: '模拟商品1', product_code: 'P001', product_model: 'M1',
+      unit_id: 6, unit_name: '件', units: [{ unit_id: 7, unit_name: '盒' }, { unit_id: 6, unit_name: '件' }],
+      purchase_price: null, suggested_price: null, sale_price: null, price: '150', remark: '',
     }],
     fetched_at: '2026-12-03T22:00:00Z',
   }],

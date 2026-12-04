@@ -296,6 +296,33 @@ async fn upgrading_and_restoring_an_existing_database_preserves_orders() {
     assert_eq!(recovered, order);
 }
 
+/// 多单位桩：列含 unit_names/unit_prices（JSON 字典文本）与整数 unit_id。
+fn lookup_product_table_units(
+    price_column: &str,
+    _unit_names: &str,
+    _unit_prices: &str,
+    row: serde_json::Value,
+) -> Value {
+    let cols: Vec<Value> = [
+        price_column,
+        "product_id",
+        "product_code",
+        "product_name",
+        "unit",
+        "unit_id",
+        "unit_names",
+        "unit_prices",
+    ]
+    .into_iter()
+    .map(|id| json!({"id": id}))
+    .collect();
+    json!({"header":{"status":0},"body":{"source":{"table":{
+        "cols": cols,
+        "rows": [row],
+        "page": {"recordcount": 1},
+    }}}})
+}
+
 fn lookup_product_table(price_column: &str, row: serde_json::Value) -> Value {
     let cols: Vec<Value> = [
         price_column,
@@ -501,6 +528,455 @@ async fn bridge_lookup_unit_mismatch_falls_back_to_catalog_price() {
         .unwrap()
         .remove(0);
     assert_eq!(product.price_cents, 1200);
+}
+
+/// 多单位行桩：默认单位 7（箱），alternate unit 6（件）；字面量保持闭包非捕获以适配函数指针。
+fn unit_row(price: &str, unit_prices: &str) -> Value {
+    lookup_product_table_units(
+        "price",
+        r#"{"6":"件","7":"箱"}"#,
+        unit_prices,
+        json!([
+            price,
+            1,
+            "SKU-1",
+            "测试商品",
+            "箱",
+            7,
+            r#"{"6":"件","7":"箱"}"#,
+            unit_prices
+        ]),
+    )
+}
+
+fn customer_list_row() -> Value {
+    json!({"header":{"status":0},"body":{"source":{"table":{
+        "cols": [
+            json!({"id": "customer_id"}),
+            json!({"id": "customer_name"}),
+        ],
+        "rows": [json!([7, "单位客户"])],
+        "page": {"recordcount": 1},
+    }}}})
+}
+
+fn miss_lookup_response() -> Value {
+    json!({"ok": true, "lookup": {
+        "found": false, "effective_now": false,
+        "price_e4": serde_json::Value::Null,
+    }})
+}
+
+#[tokio::test]
+async fn products_expose_units_and_unit_prices_for_ordering() {
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        Ok((StatusCode::OK, unit_row("12", r#"{"6":"10","7":"120"}"#)))
+    });
+    let product = catalog
+        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .await
+        .unwrap()
+        .remove(0);
+    // unitjb=7 为默认单位；units 来自 unit_names+unitPrices 字典并按 ID 排序。
+    assert_eq!(product.unit_id, 7);
+    let units: Vec<(i64, &str, Option<i64>)> = product
+        .units
+        .iter()
+        .map(|unit| (unit.unit_id, unit.name.as_str(), unit.price_cents))
+        .collect();
+    assert_eq!(units, vec![(6, "件", Some(1000)), (7, "箱", Some(12000))]);
+    // 默认单位未命中方案 → 单位字典价 "120"（百分）= 12000 分；无改选提示。
+    assert_eq!(product.price_cents, 12000);
+    assert_eq!(product.price_source, Some("catalog"));
+    let note = product.price_note.as_deref().unwrap();
+    assert!(note.contains("未命中客户专属价方案"), "{note}");
+    assert!(!note.contains("可改选其它销售单位"));
+}
+
+#[tokio::test]
+async fn default_unit_zero_price_with_priced_alternative_hints_unit_switch() {
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        // 默认单位 7 缺价（不在 unitPrices 字典），单位 6 有价。
+        Ok((StatusCode::OK, unit_row("0", r#"{"6":"1"}"#)))
+    });
+    let product = catalog
+        .products(7, &[1], "", catalog::CatalogRead::Cached)
+        .await
+        .unwrap()
+        .remove(0);
+    // 默认单位价 0 → price_cents=0 且提示改选其它销售单位（不写死单位名）。
+    assert_eq!(product.price_cents, 0);
+    let note = product.price_note.as_deref().unwrap();
+    assert!(note.contains("可改选其它销售单位"), "{note}");
+    assert!(!note.contains("件"));
+}
+
+#[tokio::test]
+async fn unit_scheme_price_wins_for_selected_unit() {
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((
+                StatusCode::OK,
+                json!({"ok": true, "lookup": {"found": true, "effective_now": true,
+                    "price_e4": 1500000, "unit_id": 6, "scheme_title": "件价方案",
+                    "effect_from": null, "effect_to": null, "unit_name": "件",
+                    "refreshed_at": "2026-12-03T22:00:00Z"}}),
+            ));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, unit_row("92", r#"{"6":"9.2","7":"92"}"#)))
+    });
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db,
+        catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let identity = Identity {
+        username: "fixture".into(),
+        token: Some("fixture".into()),
+        admin: false,
+        review_finance: false,
+        access: Default::default(),
+    };
+    let input = OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: 7,
+        order_number: None,
+        header: ContractHeader {
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        },
+        items: vec![Item {
+            product_id: 1,
+            quantity: 3,
+            unit_id: Some(6),
+            ..Default::default()
+        }],
+        remark: String::new(),
+        address: String::new(),
+        delivery_method: Some(DeliveryMethod::Pickup),
+        freight_mode: None,
+        manual_terms: None,
+        draft: None,
+        expected: None,
+    };
+    let snapshot = match calculate(&state, &identity, &input, catalog::CatalogRead::Cached).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => panic!("{}", error.1),
+    };
+    let line = &snapshot.lines[0];
+    // 所选单位 6 命中客户专属价方案（ 150 元），优先于单位档案价 9.2 元。
+    assert_eq!(line.price_cents, 15000);
+    assert_eq!(line.price_source.as_deref(), Some("scheme"));
+    assert_eq!(line.scheme_title.as_deref(), Some("件价方案"));
+    assert_eq!(line.unit, "件");
+    assert_eq!(line.unit_id, 6);
+}
+
+#[tokio::test]
+async fn unit_pricing_branches_honor_selected_units() {
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, unit_row("12", r#"{"6":"1","7":"12"}"#)))
+    });
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db,
+        catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let identity = Identity {
+        username: "fixture".into(),
+        token: Some("fixture".into()),
+        admin: false,
+        review_finance: false,
+        access: Default::default(),
+    };
+    let input = |unit_id: Option<i64>| OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: 7,
+        order_number: None,
+        header: ContractHeader {
+            invoice_type: Some("自定义单据票种".into()),
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        },
+        items: vec![Item {
+            product_id: 1,
+            quantity: 3,
+            unit_id,
+            ..Default::default()
+        }],
+        remark: String::new(),
+        address: String::new(),
+        delivery_method: Some(DeliveryMethod::Pickup),
+        freight_mode: None,
+        draft: None,
+        manual_terms: None,
+        expected: None,
+    };
+
+    // 分支一：指定单位 6（件，档案价 1 元）→ 行价 100 分、单位名 件、unit_id 留档。
+    let snapshot = match calculate(
+        &state,
+        &identity,
+        &input(Some(6)),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => panic!("priced unit must quote: {}", error.1),
+    };
+    let line = &snapshot.lines[0];
+    assert_eq!(line.price_cents, 100);
+    assert_eq!(line.unit, "件");
+    assert_eq!(line.unit_id, 6);
+    assert_eq!(line.price_source.as_deref(), Some("catalog"));
+    assert_eq!(snapshot.total_cents, 300);
+
+    // 分支二：指定单位价缺失或为零 → 明确报错提示改选单位。
+    let no_price_catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, unit_row("0", r#"{"6":"0","7":"12"}"#)))
+    });
+    let state = AppState {
+        catalog: no_price_catalog,
+        ..state
+    };
+    let error = match calculate(
+        &state,
+        &identity,
+        &input(Some(6)),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    {
+        Ok(_) => panic!("zero-priced unit must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(
+        error.1.contains("该单位暂无价格，请改选单位"),
+        "{}",
+        error.1
+    );
+
+    // 分支三：未在销售单位字典中的单位 → 拒绝。
+    let error = match calculate(
+        &state,
+        &identity,
+        &input(Some(5)),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    {
+        Ok(_) => panic!("unknown unit must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error.1.contains("所选单位不在该商品的销售单位中"),
+        "{}",
+        error.1
+    );
+}
+
+#[tokio::test]
+async fn equal_unit_price_still_records_catalog_source() {
+    // 默认单位 7 命中方案价 1200 分；改选单位 6 的档案价 1200 分与默认价相等：
+    // 行并未按默认单位的方案价计价，来源必须按档案价留档。
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((
+                StatusCode::OK,
+                json!({"ok": true, "lookup": {"found": true, "effective_now": true,
+                "price_e4": 120000, "unit_id": 7, "scheme_title": "默认方案",
+                "effect_from": null, "effect_to": null, "unit_name": "箱",
+                "refreshed_at": "2026-12-03T22:00:00Z"}}),
+            ));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, unit_row("12", r#"{"6":"12","7":"12"}"#)))
+    });
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db,
+        catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let identity = Identity {
+        username: "fixture".into(),
+        token: Some("fixture".into()),
+        admin: false,
+        review_finance: false,
+        access: Default::default(),
+    };
+    let input = OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: 7,
+        order_number: None,
+        header: ContractHeader {
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        },
+        items: vec![Item {
+            product_id: 1,
+            quantity: 1,
+            unit_id: Some(6),
+            ..Default::default()
+        }],
+        remark: String::new(),
+        address: String::new(),
+        delivery_method: Some(DeliveryMethod::Pickup),
+        freight_mode: None,
+        manual_terms: None,
+        draft: None,
+        expected: None,
+    };
+    let snapshot = match calculate(&state, &identity, &input, catalog::CatalogRead::Cached).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => panic!("{}", error.1),
+    };
+    let line = &snapshot.lines[0];
+    assert_eq!(line.price_cents, 1200);
+    assert_eq!(line.unit_id, 6);
+    assert_eq!(line.price_source.as_deref(), Some("catalog"));
+    assert_eq!(line.price_note, None);
+    assert_eq!(line.scheme_title, None);
+    assert_eq!(line.unit_name, None);
+}
+
+#[tokio::test]
+async fn auto_gift_line_uses_gift_product_default_unit() {
+    // 来源商品默认单位 7（箱），赠品商品默认单位 8（盒）：
+    // 自动搭赠行必须跟随赠品商品自身的默认单位。
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        // 来源商品默认单位 7（箱），赠品商品默认单位 8（盒）。
+        let unit_names_source = r#"{"7":"箱"}"#;
+        let unit_prices_source = r#"{"7":"12"}"#;
+        let unit_names_gift = r#"{"8":"盒"}"#;
+        let unit_prices_gift = r#"{"8":"5"}"#;
+        let table = json!({"header":{"status":0},"body":{"source":{"table":{
+            "cols": [
+                json!({"id": "price"}),
+                json!({"id": "product_id"}),
+                json!({"id": "product_code"}),
+                json!({"id": "product_name"}),
+                json!({"id": "unit"}),
+                json!({"id": "unit_id"}),
+                json!({"id": "unit_names"}),
+                json!({"id": "unit_prices"}),
+            ],
+            "rows": [
+                json!(["12", 1, "SKU-1", "来源商品", "箱", 7, unit_names_source, unit_prices_source]),
+                json!(["5", 2, "SKU-2", "赠品商品", "盒", 8, unit_names_gift, unit_prices_gift]),
+            ],
+            "page": {"recordcount": 2},
+        }}}});
+        Ok((StatusCode::OK, table))
+    });
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+         VALUES ('all', NULL, 1, 0, ?, 1, 1, 'manual', 'fixture', '2026-12-04T00:00:00+08:00')",
+    )
+    .bind(r#"[{"buy_quantity":10,"gift_product_id":2,"gift_quantity":1,"label":"买十赠一"}]"#)
+    .execute(&db)
+    .await
+    .unwrap();
+    let state = AppState {
+        db,
+        catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let identity = Identity {
+        username: "fixture".into(),
+        token: Some("fixture".into()),
+        admin: false,
+        review_finance: false,
+        access: Default::default(),
+    };
+    let input = OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: 7,
+        order_number: None,
+        header: ContractHeader {
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        },
+        items: vec![Item {
+            product_id: 1,
+            quantity: 10,
+            ..Default::default()
+        }],
+        remark: String::new(),
+        address: String::new(),
+        delivery_method: Some(DeliveryMethod::Pickup),
+        freight_mode: None,
+        manual_terms: None,
+        draft: None,
+        expected: None,
+    };
+    let snapshot = match calculate(&state, &identity, &input, catalog::CatalogRead::Cached).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => panic!("{}", error.1),
+    };
+    assert_eq!(snapshot.lines.len(), 2);
+    let gift = &snapshot.lines[1];
+    assert!(gift.gift);
+    assert_eq!(gift.product_id, 2);
+    // 赠品行跟随赠品商品的默认单位（8 盒），而不是来源商品的 7 箱。
+    assert_eq!(gift.unit_id, 8);
+    assert_eq!(gift.unit, "盒");
+    assert_eq!(snapshot.lines[0].unit_id, 7);
+}
+
+#[tokio::test]
+async fn legacy_line_without_unit_fields_still_deserializes() {
+    let line: super::Line = serde_json::from_value(json!({
+        "product_id": 1, "code": "DEMO-001", "name": "正品", "unit": "箱",
+        "quantity": 10, "price_cents": 1000, "gift": false,
+        "policy": null, "source_product_id": null,
+    }))
+    .unwrap();
+    assert_eq!(line.unit_id, 0);
+    assert_eq!(line.unit, "箱");
+    assert_eq!(line.price_cents, 1000);
 }
 
 #[tokio::test]

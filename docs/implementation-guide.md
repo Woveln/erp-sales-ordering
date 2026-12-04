@@ -108,6 +108,8 @@ node mock/e2e-stack.mjs stop <data_dir>
 
 `ZHIBANG_CATALOG_FIELDS` 中的价格应以元返回。订单头的票据类型由开单人员按本单实际情况填写，合同明细通过 `InvoiceTypeName` 接收该值；系统不读取商品税率，也不根据票据类型计算税额。选品和试算复用短期查询缓存，正式提交和重新提交实时核对客户价。
 
+按单位开单需要在 `ZHIBANG_CATALOG_FIELDS` 同时映射 `unit_id`（整数单位键，原点实例 `unitjb`）、`unit_names`（销售单位字典，原点实例 `units`）与 `unit_prices`（单位价格字典，原点实例 `unitPrices`）。字典为 JSON 字符串，键是整数单位 ID，值分别是单位名与该单位的含税单价（元）。缺列时商品按档案默认单位开单，行为与旧版一致；映射后开单页出现单位下拉，价格与快照按所选单位留档。
+
 `ZHIBANG_URL` 必须配置，或已由管理员保存到 SQLite 的 `system_settings`；否则服务启动即报错。生产服务启动为 `SALES_CATALOG=zhibang` 后，本地管理员可在“系统设置 → 智邦连接”保存 Bridge 地址。地址保存后服务重启仍保留。设置页的“测试智邦链接”会向 `/webapi/v3/ov1/login` 发送空登录请求，只验证地址、网络和接口入口是否可达，不会保存或使用员工密码，也不会创建合同。连接测试返回 401 或 403 时，说明网络和接口已到达，但尚未进行账号认证。
 
 ### 账号与权限
