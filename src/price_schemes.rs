@@ -277,6 +277,7 @@ struct MirrorList {
 
 /// 拉取镜像列表并并发抓取全部方案明细，展平成行。
 /// 任一明细失败整体报错，不返回残缺表；返回行与镜像级 refreshed_at。
+/// 明细完成顺序不定，行序按镜像列表顺序与明细内顺序输出，保证翻页期间重复抓取不跳变。
 async fn fetch_rows(
     catalog: &Arc<super::catalog::LiveCatalog>,
 ) -> Result<(Vec<SchemeRow>, Option<String>)> {
@@ -295,10 +296,13 @@ async fn fetch_rows(
         )));
     }
     // 分批并发抓取明细，每批上限 FETCH_CONCURRENCY；任一明细失败整体报错，不返回残缺表。
-    let mut rows = Vec::new();
-    for chunk in list.schemes.chunks(FETCH_CONCURRENCY) {
-        let mut tasks: tokio::task::JoinSet<Result<(Value, Value)>> = tokio::task::JoinSet::new();
-        for scheme in chunk {
+    // 明细完成顺序不定，先按镜像列表下标归组收集，最后按列表顺序拼接，保证行序稳定。
+    let mut groups: Vec<(usize, Vec<SchemeRow>)> = Vec::new();
+    for (chunk_index, chunk) in list.schemes.chunks(FETCH_CONCURRENCY).enumerate() {
+        let mut tasks: tokio::task::JoinSet<Result<(usize, Value, Value)>> =
+            tokio::task::JoinSet::new();
+        for (offset, scheme) in chunk.iter().enumerate() {
+            let list_index = chunk_index * FETCH_CONCURRENCY + offset;
             let id = scheme["id"].as_i64().unwrap_or(0);
             let scheme = scheme.clone();
             let catalog = Arc::clone(catalog);
@@ -307,11 +311,11 @@ async fn fetch_rows(
                     .get_at(&format!("/v1/price-schemes/{id}"), "")
                     .await
                     .map_err(|error| Error(error.0, format!("方案 {id} 读取失败：{}", error.1)))?;
-                Ok((scheme, detail["scheme"].clone()))
+                Ok((list_index, scheme, detail["scheme"].clone()))
             });
         }
         while let Some(joined) = tasks.join_next().await {
-            let (scheme, detail) = joined.map_err(|error| {
+            let (list_index, scheme, detail) = joined.map_err(|error| {
                 super::catalog::upstream(&format!("方案明细任务失败：{error}"))
             })??;
             let scheme = if detail.as_object().is_some() {
@@ -321,8 +325,9 @@ async fn fetch_rows(
             };
             let items = scheme["items"].as_array().cloned().unwrap_or_default();
             let scheme_refreshed_at = scheme["fetched_at"].as_str().map(str::to_owned);
+            let mut group = Vec::new();
             for (item_index, item) in items.iter().enumerate() {
-                rows.extend(flatten_row(
+                group.extend(flatten_row(
                     &scheme,
                     item,
                     item_index,
@@ -330,7 +335,13 @@ async fn fetch_rows(
                     scheme_refreshed_at.as_deref(),
                 ));
             }
+            groups.push((list_index, group));
         }
+    }
+    groups.sort_by_key(|(list_index, _)| *list_index);
+    let mut rows = Vec::new();
+    for (_, group) in groups {
+        rows.extend(group);
     }
     Ok((rows, list.refreshed_at))
 }
@@ -1042,5 +1053,78 @@ mod tests {
             7,
             "同步后重抓：1 列表 + 2 明细"
         );
+    }
+
+    // R6-9：明细完成顺序颠倒时，行序仍按镜像列表顺序与明细内顺序输出，且两次抓取一致。
+    #[tokio::test]
+    async fn fetch_rows_order_is_stable_across_fetches() {
+        // 列表顺序：方案 1（1 个客户 2 个商品项）→ 方案 2（2 个客户各 1 个商品项）。
+        fn reordered_list() -> Value {
+            json!({"refreshed_at": "2026-12-04T06:00:00Z", "schemes": [
+                {"id": 1, "title": "方案甲", "customers": [{"customer_id": 1, "customer_name": "甲客户"}], "items_count": 2},
+                {"id": 2, "title": "方案乙", "customers": [{"customer_id": 1, "customer_name": "甲客户"}, {"customer_id": 2, "customer_name": "乙客户"}], "items_count": 1},
+            ]})
+        }
+        fn scheme_detail(id: i64, item_price: &str, customer_ids: &[i64]) -> Value {
+            let items: Vec<Value> = customer_ids
+                .iter()
+                .map(|customer_id| {
+                    json!({"product_id": 10 * id + customer_id, "product_name": "商品", "product_code": "P",
+                             "unit_id": 7, "unit_name": "箱", "price": item_price})
+                })
+                .collect();
+            json!({"id": id, "title": if id == 1 { "方案甲" } else { "方案乙" }, "fetched_at": "2026-12-04T06:00:00Z",
+                     "customers": [{"customer_id": 1, "customer_name": "甲客户"}, {"customer_id": 2, "customer_name": "乙客户"}],
+                     "items": items})
+        }
+        // 方案 2 的明细先返回（模拟完成顺序颠倒）；测试桩路径会把查询串并进来。
+        fn shuffled_transport(path: &str, _data: Value) -> crate::Result<(StatusCode, Value)> {
+            if path.starts_with("/v1/price-schemes/refresh") {
+                return Ok((
+                    StatusCode::OK,
+                    json!({"ok": true, "sync": {"reason": "manual", "scanned": 2, "parsed": 2,
+                             "skipped": 0, "failures": 0, "schemes": 2, "duration_ms": 5,
+                             "refreshed_at": "2026-12-04T06:00:05Z"}}),
+                ));
+            }
+            let rest = path.strip_prefix("/v1/price-schemes/");
+            if rest == Some("2") || rest == Some("2?") {
+                Ok((
+                    StatusCode::OK,
+                    json!({"ok": true, "scheme": scheme_detail(2, "200", &[1, 2])}),
+                ))
+            } else if rest == Some("1") || rest == Some("1?") {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                Ok((
+                    StatusCode::OK,
+                    json!({"ok": true, "scheme": scheme_detail(1, "100", &[1])}),
+                ))
+            } else {
+                Ok((StatusCode::OK, reordered_list()))
+            }
+        }
+        let (router, auth) = app_with(test_catalog(shuffled_transport)).await;
+        let cookie = cookie_for(&auth, true, false).await;
+        let key = |body: &Value| -> Vec<String> {
+            body["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["row_key"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let (_, first) = get_json(&router, "/api/price-schemes?page_size=200", &cookie).await;
+        let first_keys = key(&first);
+        // 行序 = 镜像列表顺序（方案 1 → 方案 2）×（商品项 × 客户）。
+        assert_eq!(
+            first_keys,
+            vec!["1:0:1", "1:0:2", "2:0:1", "2:0:2", "2:1:1", "2:1:2"],
+            "{first_keys:?}"
+        );
+        // 缓存过期场景不便等待 60 秒：绕过缓存直接比对第二次真实抓取（刷新缓存 TTL 用同步失效代替）。
+        let (status, _) = post_json(&router, "/api/price-schemes/refresh", &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, second) = get_json(&router, "/api/price-schemes?page_size=200", &cookie).await;
+        assert_eq!(key(&second), first_keys, "两次抓取的行序必须一致");
     }
 }
