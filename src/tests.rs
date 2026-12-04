@@ -619,6 +619,73 @@ async fn default_unit_zero_price_with_priced_alternative_hints_unit_switch() {
 }
 
 #[tokio::test]
+async fn unit_scheme_price_wins_for_selected_unit() {
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((
+                StatusCode::OK,
+                json!({"ok": true, "lookup": {"found": true, "effective_now": true,
+                    "price_e4": 1500000, "unit_id": 6, "scheme_title": "件价方案",
+                    "effect_from": null, "effect_to": null, "unit_name": "件",
+                    "refreshed_at": "2026-12-03T22:00:00Z"}}),
+            ));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, unit_row("92", r#"{"6":"9.2","7":"92"}"#)))
+    });
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db,
+        catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let identity = Identity {
+        username: "fixture".into(),
+        token: Some("fixture".into()),
+        admin: false,
+        review_finance: false,
+        access: Default::default(),
+    };
+    let input = OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: 7,
+        order_number: None,
+        header: ContractHeader {
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        },
+        items: vec![Item {
+            product_id: 1,
+            quantity: 3,
+            unit_id: Some(6),
+            ..Default::default()
+        }],
+        remark: String::new(),
+        address: String::new(),
+        delivery_method: Some(DeliveryMethod::Pickup),
+        freight_mode: None,
+        manual_terms: None,
+        draft: None,
+        expected: None,
+    };
+    let snapshot = match calculate(&state, &identity, &input, catalog::CatalogRead::Cached).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => panic!("{}", error.1),
+    };
+    let line = &snapshot.lines[0];
+    // 所选单位 6 命中客户专属价方案（ 150 元），优先于单位档案价 9.2 元。
+    assert_eq!(line.price_cents, 15000);
+    assert_eq!(line.price_source.as_deref(), Some("scheme"));
+    assert_eq!(line.scheme_title.as_deref(), Some("件价方案"));
+    assert_eq!(line.unit, "件");
+    assert_eq!(line.unit_id, 6);
+}
+
+#[tokio::test]
 async fn unit_pricing_branches_honor_selected_units() {
     let catalog = catalog::test_catalog_unit_fields(|path, _| {
         if path.starts_with("/v1/price-schemes/lookup") {

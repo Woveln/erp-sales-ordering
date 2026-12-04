@@ -96,6 +96,23 @@ impl Catalog {
         Err(unconfigured())
     }
 
+    /// 按指定销售单位查询客户专属价方案；未命中返回 None（供改选单位时
+    /// 优先走方案价，再回退单位档案价）。Demo 档案没有取价镜像，恒为未命中。
+    pub(super) async fn unit_scheme_price(
+        &self,
+        customer_id: i64,
+        product_id: i64,
+        unit_id: i64,
+    ) -> Result<Option<SchemeQuote>> {
+        let Self::Live(live) = self else {
+            return Ok(None);
+        };
+        match live.lookup_price(customer_id, product_id, unit_id).await? {
+            PriceLookup::Hit(quote) => Ok(Some(quote)),
+            PriceLookup::Miss(_) => Ok(None),
+        }
+    }
+
     pub(super) fn contract_write_settings(&self) -> Option<&super::contract_write::Settings> {
         match self {
             Self::Live(live) if live.url() == live.contract_write_origin => {

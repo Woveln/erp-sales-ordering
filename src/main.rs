@@ -707,15 +707,31 @@ async fn calculate(
                 .iter()
                 .find(|unit| unit.unit_id == chosen_unit_id)
                 .ok_or_else(|| Error::bad("所选单位不在该商品的销售单位中"))?;
-            if unit.price_cents.is_none_or(|cents| cents <= 0) {
+            // 客户专属价方案按单位命中：优先取所选单位的方案价，
+            // 未命中再回退单位档案价。
+            let scheme_quote = state
+                .catalog
+                .unit_scheme_price(input.customer_id, p.id, chosen_unit_id)
+                .await?;
+            if let Some(quote) = scheme_quote {
+                let mut line = Line::new(p, item.quantity, false, chosen_unit_id);
+                line.price_cents = quote.price_cents;
+                line.price_source = Some("scheme".to_owned());
+                line.price_note = None;
+                line.scheme_title = quote.scheme_title.clone();
+                line.effect_from = quote.effect_from.clone();
+                line.effect_to = quote.effect_to.clone();
+                line.unit_name = quote.unit_name.clone();
+                line.refreshed_at = quote.refreshed_at.clone();
+                line
+            } else if unit.price_cents.is_none_or(|cents| cents <= 0) {
                 return Err(Error::bad("该单位暂无价格，请改选单位"));
-            }
-            if unit.price_cents != Some(p.price_cents) {
+            } else if unit.price_cents != Some(p.price_cents) {
                 let mut line = Line::new(p, item.quantity, false, chosen_unit_id);
                 // 档案单位价成交：该行并未按默认单位的方案价计价，
                 // 来源改为档案价并清空方案元数据。
                 line.price_cents = unit.price_cents.unwrap_or(p.price_cents);
-                line.price_source = Some("catalog".into());
+                line.price_source = Some("catalog".to_owned());
                 line.price_note = None;
                 line.scheme_title = None;
                 line.effect_from = None;

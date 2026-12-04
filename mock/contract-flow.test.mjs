@@ -839,17 +839,18 @@ test('unit switch reprices lines by the chosen sales unit and persists unit on s
   const units = product.units.map(unit => [unit.unit_id, unit.name, unit.price_cents])
   assert.deepEqual(units, [[6, '件', 920], [7, '箱', 9200]])
 
-  // 按件开单：试算行价 920 分，快照行留档 unit_id=6 与单位名 件。
+  // 按件开单：价格方案按单位配置（件 = 150 元），试算行价 15000 分并标注方案来源。
   const input = { request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
     items: [{ product_id: 1, quantity: 3, unit_id: 6 }],
     remark: '多单位开单', delivery_method: 'delivery', address: '苏州模拟收货点' }
   const quote = await api('/quote', input)
   const line = quote.lines.find(item => !item.gift)
-  assert.equal(line.price_cents, 920)
+  assert.equal(line.price_cents, 15000)
+  assert.equal(line.price_source, 'scheme')
   assert.equal(line.unit, '件')
   assert.equal(line.unit_id, 6)
-  assert.equal(quote.total_cents, 2760)
+  assert.equal(quote.total_cents, 45000)
 
   const { order } = await api('/orders', { ...input, expected: quote })
   const detail = await api('/orders/' + order.id)
