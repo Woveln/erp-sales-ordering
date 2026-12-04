@@ -929,14 +929,16 @@ test('price scheme page lists mirrored rows, filters and gates refresh', {
   assert.equal(denied.body.error, '当前账号无权执行此操作')
 
   // 4) 管理员触发同步：模拟实例没有价格方案入口，Bridge 返回 502 信封，
-  //    sales 端按既有翻译风格返回「智邦返回 HTTP 错误」，不泄露令牌。
+  //    sales 端原样透出 Bridge 原因并给出中文提示，不泄露令牌。
   const adminIn = await ok(mirrorSales, '/api/auth/login',
     { username: 'admin', password: 'mock-sales-admin' })
   const admin = { Cookie: adminIn.headers['set-cookie'][0].split(';')[0] }
   const refresh = await http(mirrorSales, '/api/price-schemes/refresh', {}, admin)
   assert.equal(refresh.status, 502)
-  assert.ok(String(refresh.body.error).includes('智邦返回 HTTP 错误'),
-    '错误文案应沿用 Bridge 翻译风格：' + JSON.stringify(refresh.body))
+  assert.ok(String(refresh.body.error).includes('价格方案同步失败'),
+    '错误文案应包含「价格方案同步失败」：' + JSON.stringify(refresh.body))
+  assert.ok(String(refresh.body.error).includes('保留旧镜像'),
+    '错误文案应说明旧镜像仍可查询：' + JSON.stringify(refresh.body))
   assert.ok(!String(refresh.body.error).toLowerCase().includes('bearer'), '不得泄露令牌')
 
   // 5) 同步失败保留旧镜像：列表仍可查询。
