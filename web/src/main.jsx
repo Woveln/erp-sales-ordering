@@ -179,6 +179,25 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       unit_id: line.unit_id ?? null,
       note: line.note ?? '', points: line.points ?? 0,
     })))
+  const restoredKey = items.map(item => item.product_id).join(',')
+  // 草稿恢复/复制开单时快照行不含销售单位字典，按商品重新拉取详情补全，
+  // 单条失败保留原条目，不阻断整体恢复。
+  useEffect(() => {
+    if (!customerId && !customer?.id) return
+    let cancelled = false
+    const customerIdValue = customerId || customer.id
+    items.forEach((item, index) => {
+      if (item.product.units?.length) return
+      const query = new URLSearchParams({ customer_id: String(customerIdValue), product_id: String(item.product_id) })
+      api('/products?' + query).then(([product]) => {
+        if (cancelled || !product) return
+        setItems(previous => previous.map((current, position) => position === index && !current.product.units?.length
+          ? { ...current, product } : current))
+      }).catch(() => { /* 保留原条目 */ })
+    })
+    return () => { cancelled = true }
+    // eslint 不启用；items 初次恢复后 product.units 缺失时才请求，setItems 内部再判一次避免覆盖用户后续编辑。
+  }, [customerId, customer?.id, restoredKey])
   const [remark, setRemark] = useState(draft?.remark ?? copyFrom?.order.remark ?? '')
   const priorHeader = draft?.header ?? copyFrom?.snapshot.header ?? {}
   const [header, setHeader] = useState(() => ({
