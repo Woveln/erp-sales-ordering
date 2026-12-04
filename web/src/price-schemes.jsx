@@ -1,6 +1,16 @@
 import { useState } from 'react'
+import { SearchField } from './ui.jsx'
 
 const schemePath = '/price-schemes'
+
+// 组装查询串：剔除 null/undefined 筛选项，避免把 "undefined" 当关键字发给后端。
+export function buildSchemeQuery(filters, page) {
+  const clean = {}
+  for (const [key, value] of Object.entries(filters ?? {})) {
+    if (value !== undefined && value !== null && value !== '') clean[key] = value
+  }
+  return new URLSearchParams({ ...clean, page, page_size: 50 }).toString()
+}
 const yuan = cents => ((cents ?? 0) / 100).toFixed(2)
 
 export function PriceSchemes({ identity, useResource, api }) {
@@ -10,8 +20,7 @@ export function PriceSchemes({ identity, useResource, api }) {
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
-  const params = new URLSearchParams({ ...filters, page, page_size: 50 })
-  const { value: data, error: listError } = useResource(`${schemePath}?${params}`, refresh)
+  const { value: data, error: listError } = useResource(`${schemePath}?${buildSchemeQuery(filters, page)}`, refresh)
   const isAdmin = identity.role === 'admin'
 
   function filter(next) {
@@ -36,7 +45,7 @@ export function PriceSchemes({ identity, useResource, api }) {
   const emptyText = listError || (data?.demo
     ? '演示模式没有接入智邦，没有可显示的价格方案。'
     : data
-      ? '没有符合条件的价格方案。镜像不是实时价，默认每 30 分钟自动刷新。'
+      ? '没有符合条件的价格方案。镜像不是实时价，默认每 30 分钟自动刷新，页面数据最多滞后 60 秒。'
       : '正在读取价格方案…')
 
   return <div className="column">
@@ -71,7 +80,7 @@ export function PriceSchemes({ identity, useResource, api }) {
           <th scope="col">更新时间</th>
         </tr></thead>
         <tbody>{!data?.rows?.length && <tr><td colSpan={9} className="report-empty">{emptyText}</td></tr>}
-          {data?.rows?.map(row => <tr key={`${row.scheme_id}/${row.customer_id}/${row.product_id}/${row.unit_id}`}>
+          {data?.rows?.map(row => <tr key={row.row_key}>
             <td>{row.customer_name}{row.customer_code && <small className="muted"> · {row.customer_code}</small>}</td>
             <td>{row.product_name}<small className="muted"> · {row.product_code}{row.product_model ? ` · ${row.product_model}` : ''}</small></td>
             <td>{row.unit_name ?? row.unit_id}</td>
