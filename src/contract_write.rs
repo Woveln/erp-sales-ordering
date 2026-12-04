@@ -152,6 +152,38 @@ impl Settings {
         self.invoice_options.as_deref()
     }
 
+    /// 兼容升级前保存的高级设置：把与原点实例不兼容的汇总票据模式归一为明细模式，
+    /// 并按内置票种表规范化票种文本。
+    pub(super) fn apply_origin_invoice_defaults(&mut self) -> Result<()> {
+        let defaults = Self::configure(Some(
+            include_str!("../zhibang-contract-defaults.json").to_owned(),
+        ))?
+        .expect("embedded contract settings are present");
+        // 原点智邦只启用了明细和不开票。旧配置中保存的汇总模式与该实例不兼容。
+        if self.invoice_mode == 1 {
+            self.invoice_mode = defaults.invoice_mode;
+        }
+        if self.deferred_invoice_mode == Some(1) {
+            self.deferred_invoice_mode = Some(defaults.invoice_mode);
+        }
+        let canonical = defaults
+            .invoice_options()
+            .expect("embedded invoice options are present");
+        if let Some(options) = &mut self.invoice_options {
+            for option in options {
+                if let Some(matched) =
+                    match_invoice_option(canonical, &option.api_name, option.rate)
+                        .or_else(|| match_invoice_option(canonical, &option.name, option.rate))
+                {
+                    option.api_name.clone_from(&matched.api_name);
+                }
+            }
+        } else {
+            self.invoice_options = Some(canonical.to_vec());
+        }
+        Ok(())
+    }
+
     pub(super) fn invoice_name<'a>(&'a self, header: &'a ContractHeader) -> Option<&'a str> {
         let name = header.invoice_type.as_deref()?.trim();
         let Some(options) = self.invoice_options() else {
@@ -1085,6 +1117,71 @@ mod tests {
         );
         header.invoice_tax_rate = Some(6);
         assert_eq!(settings.invoice_name(&header), None);
+    }
+
+    #[test]
+    fn origin_replaces_legacy_summary_mode_and_display_text_in_saved_settings() {
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        legacy["invoice_mode"] = json!(1);
+        legacy["deferred_invoice_mode"] = json!(1);
+        legacy["invoice_options"][0]["api_name"] = json!("增值税专用发票（13%）13.00%");
+        let mut settings = Settings::configure(Some(legacy.to_string()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.invoice_mode, 1);
+        settings.apply_origin_invoice_defaults().unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let mut header = super::ContractHeader {
+            invoice_type: Some("增值税专用发票(13％) 13.00%".into()),
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        };
+        let mut payload = json!({});
+        settings.fill(&mut payload, date, &header);
+        assert_eq!(payload["InvoiceMode"], 2);
+        assert_eq!(
+            settings.invoice_name(&header),
+            Some("增值税专用发票（13%）")
+        );
+        header.invoice_plan = crate::InvoicePlan::Deferred;
+        settings.fill(&mut payload, date, &header);
+        assert_eq!(payload["InvoiceMode"], 2);
+        header.invoice_tax_rate = Some(9);
+        assert_eq!(settings.invoice_name(&header), None);
+        header.invoice_type = Some("收款收据0.00%".into());
+        header.invoice_tax_rate = Some(0);
+        assert_eq!(settings.invoice_name(&header), Some("收款收据"));
+        assert_eq!(settings.invoice_mode, 2);
+
+        legacy.as_object_mut().unwrap().remove("invoice_options");
+        let mut settings = Settings::configure(Some(legacy.to_string()))
+            .unwrap()
+            .unwrap();
+        settings.apply_origin_invoice_defaults().unwrap();
+        assert_eq!(settings.invoice_name(&header), Some("收款收据"));
+    }
+
+    #[test]
+    fn embedded_contract_defaults_are_canonical_without_saved_advanced_settings() {
+        assert!(Settings::configure(None).unwrap().is_none());
+        let mut settings = Settings::configure(Some(
+            include_str!("../zhibang-contract-defaults.json").to_owned(),
+        ))
+        .unwrap()
+        .unwrap();
+        let canonical = settings.invoice_options().unwrap().to_vec();
+        settings.apply_origin_invoice_defaults().unwrap();
+        assert_eq!(settings.invoice_mode, 2);
+        assert_eq!(settings.deferred_invoice_mode, None);
+        let options = settings.invoice_options().unwrap();
+        assert_eq!(options.len(), canonical.len());
+        for (option, expected) in options.iter().zip(canonical.iter()) {
+            assert_eq!(option.name, expected.name);
+            assert_eq!(option.label, expected.label);
+            assert_eq!(option.api_name, expected.api_name);
+            assert_eq!(option.rate, expected.rate);
+        }
     }
 
     #[test]

@@ -735,8 +735,12 @@ impl LiveCatalog {
                 Ok(fields)
             })
             .transpose()?;
-        let contract_write =
+        let mut contract_write =
             super::contract_write::Settings::configure(settings("ZHIBANG_CONTRACT_WRITE"))?;
+        // 部署恒为经 Bridge 接入的原点实例：已保存的高级设置按内置默认值做一次升级兼容归一。
+        if let Some(write) = &mut contract_write {
+            write.apply_origin_invoice_defaults()?;
+        }
         if contract_write.is_some() && contract_columns.is_none() {
             return Err(Error::bad("启用智邦合同写入前须配置合同回查列"));
         }

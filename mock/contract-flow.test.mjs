@@ -323,7 +323,8 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert.equal(fullDetail.SalesPersonName, 'mock')
   assert.equal(fullDetail.DeliveryRecipient, '张三')
   assert.equal(fullDetail.DeliveryPhone, '13800000000')
-  assert.equal(fullDetail.InvoiceMode, '1')
+  // 模拟环境保存的是旧配置 deferred_invoice_mode=1（汇总）；启动归一后按明细模式提交。
+  assert.equal(fullDetail.InvoiceMode, '2')
   assert.equal(fullDetail.contractlist[0].InvoiceType, '单据专用票据')
   assert.equal(fullDetail.contractlist[0].taxRate, 13)
   assert.equal(fullDetail.contractlist[0].isTax, 1)
