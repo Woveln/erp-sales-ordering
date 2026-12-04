@@ -679,10 +679,10 @@ async fn bridge_products_lookup_error_fails_whole_list() {
 
 #[tokio::test]
 async fn bridge_connection_test_reports_reachable_bridge() {
-    // Bridge 可达且令牌有效：GET /healthz 返回 200。
+    // Bridge 可达且令牌有效：受鉴权的 GET /v1/session 返回 200。
     let catalog = catalog::test_catalog(|path, _| {
-        assert_eq!(path, "/healthz");
-        Ok((StatusCode::OK, json!({"ok": true})))
+        assert_eq!(path, "/v1/session");
+        Ok((StatusCode::OK, json!({"ok": true, "session": {}})))
     });
     let result = catalog
         .test_zhibang_url("http://127.0.0.1:8787")
@@ -691,14 +691,14 @@ async fn bridge_connection_test_reports_reachable_bridge() {
     assert!(result.reachable);
     assert!(result.token_valid);
     assert_eq!(result.http_status, 200);
-    assert_eq!(result.endpoint, "/healthz");
+    assert_eq!(result.endpoint, "/v1/session");
 }
 
 #[tokio::test]
 async fn bridge_connection_test_flags_invalid_token() {
-    // Bridge 可达但令牌无效：401/403 仍算可达，token_valid 为假供前端提示核对令牌。
+    // Bridge 可达但令牌无效：/v1/session 的 401/403 仍算可达，token_valid 为假。
     let unauthorized = catalog::test_catalog(|path, _| {
-        assert_eq!(path, "/healthz");
+        assert_eq!(path, "/v1/session");
         Ok((StatusCode::UNAUTHORIZED, Value::Null))
     });
     let result = unauthorized
@@ -708,9 +708,10 @@ async fn bridge_connection_test_flags_invalid_token() {
     assert!(result.reachable);
     assert!(!result.token_valid);
     assert_eq!(result.http_status, 401);
+    assert_eq!(result.endpoint, "/v1/session");
 
     let forbidden = catalog::test_catalog(|path, _| {
-        assert_eq!(path, "/healthz");
+        assert_eq!(path, "/v1/session");
         Ok((StatusCode::FORBIDDEN, Value::Null))
     });
     let result = forbidden
@@ -720,12 +721,14 @@ async fn bridge_connection_test_flags_invalid_token() {
     assert!(result.reachable);
     assert!(!result.token_valid);
     assert_eq!(result.http_status, 403);
+    assert_eq!(result.endpoint, "/v1/session");
 }
 
 #[tokio::test]
 async fn bridge_connection_test_surfaces_unreachable_bridge() {
     // 传输层失败（curl 非零退出 / 超时 / 响应超限）直接报错，不伪装成可达。
-    let catalog = catalog::test_catalog(|_, _| {
+    let catalog = catalog::test_catalog(|path, _| {
+        assert_eq!(path, "/v1/session");
         Err(crate::catalog::upstream(
             "无法连接智邦、连接测试超时或响应超限",
         ))
@@ -738,7 +741,10 @@ async fn bridge_connection_test_surfaces_unreachable_bridge() {
     assert_eq!(error.1, "无法连接智邦、连接测试超时或响应超限");
 
     // 非预期状态（如 502）返回不可达结果，前端仍能显示状态码。
-    let catalog = catalog::test_catalog(|_, _| Ok((StatusCode::BAD_GATEWAY, Value::Null)));
+    let catalog = catalog::test_catalog(|path, _| {
+        assert_eq!(path, "/v1/session");
+        Ok((StatusCode::BAD_GATEWAY, Value::Null))
+    });
     let result = catalog
         .test_zhibang_url("http://127.0.0.1:8787")
         .await
@@ -746,6 +752,49 @@ async fn bridge_connection_test_surfaces_unreachable_bridge() {
     assert!(!result.reachable);
     assert!(!result.token_valid);
     assert_eq!(result.http_status, 502);
+    assert_eq!(result.endpoint, "/v1/session");
+}
+
+#[tokio::test]
+async fn bridge_connection_test_flags_legacy_bridge_without_session_endpoint() {
+    // 404：Bridge 版本过旧或地址不对，提示升级到含 /v1/session 的版本。
+    let catalog = catalog::test_catalog(|path, _| {
+        assert_eq!(path, "/v1/session");
+        Ok((StatusCode::NOT_FOUND, Value::Null))
+    });
+    let result = catalog
+        .test_zhibang_url("http://127.0.0.1:8787")
+        .await
+        .unwrap();
+    assert!(!result.reachable);
+    assert!(!result.token_valid);
+    assert_eq!(result.http_status, 404);
+    assert_eq!(result.endpoint, "/v1/session");
+}
+
+#[test]
+fn probe_request_args_keeps_token_out_of_argv() {
+    let (args, config) = catalog::probe_request_args(Some("secret-token-abc"));
+    assert!(!args.iter().any(|arg| arg.contains("secret-token-abc")));
+    assert!(args.contains(&"--config".to_owned()));
+    assert!(args.contains(&"-".to_owned()));
+    assert_eq!(
+        config,
+        "header = \"Authorization: Bearer secret-token-abc\"\n"
+    );
+    // 转义与 ZBAPI-Token 一致：引号/反斜杠不会把 config 语法写坏。
+    let (_, config) = catalog::probe_request_args(Some("to\"ken\\1"));
+    assert_eq!(
+        config,
+        "header = \"Authorization: Bearer to\\\"ken\\\\1\"\n"
+    );
+}
+
+#[test]
+fn probe_request_args_omits_authorization_without_token() {
+    let (args, config) = catalog::probe_request_args(None);
+    assert!(config.is_empty());
+    assert!(!args.iter().any(|arg| arg.contains("Authorization")));
 }
 
 /// 多单位行桩：默认单位 7（箱），alternate unit 6（件）；字面量保持闭包非捕获以适配函数指针。

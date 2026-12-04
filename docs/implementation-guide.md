@@ -110,7 +110,7 @@ node mock/e2e-stack.mjs stop <data_dir>
 
 按单位开单需要在 `ZHIBANG_CATALOG_FIELDS` 同时映射 `unit_id`（整数单位键，原点实例 `unitjb`）、`unit_names`（销售单位字典，原点实例 `units`）与 `unit_prices`（单位价格字典，原点实例 `unitPrices`）。字典为 JSON 字符串，键是整数单位 ID，值分别是单位名与该单位的含税单价（元）。缺列时商品按档案默认单位开单，行为与旧版一致；映射后开单页出现单位下拉，价格与快照按所选单位留档。
 
-`ZHIBANG_URL` 必须配置，或已由管理员保存到 SQLite 的 `system_settings`；否则服务启动即报错。生产服务启动为 `SALES_CATALOG=zhibang` 后，本地管理员可在“系统设置 → 智邦连接”保存 Bridge 地址。地址保存后服务重启仍保留。设置页的“测试连接”会向 `{ZHIBANG_URL}/healthz` 发送 GET 请求；配置了 `ZHIBANG_BRIDGE_TOKEN` 时带 `Authorization: Bearer`（令牌经 curl 配置文件从标准输入传入，不出现在命令行参数、错误消息或日志）。返回 200 表示 Bridge 可达且令牌有效；401 或 403 表示 Bridge 可达但令牌无效，页面提示核对 `ZHIBANG_BRIDGE_TOKEN`；连接失败或其它状态表示地址或 Bridge 不可用。测试只做健康检查，不登录取数，也不会创建合同。
+`ZHIBANG_URL` 必须配置，或已由管理员保存到 SQLite 的 `system_settings`；否则服务启动即报错。生产服务启动为 `SALES_CATALOG=zhibang` 后，本地管理员可在“系统设置 → 智邦连接”保存 Bridge 地址。地址保存后服务重启仍保留。设置页的“测试连接”会向受鉴权的只读端点 `{ZHIBANG_URL}/v1/session` 发送 GET 请求；配置了 `ZHIBANG_BRIDGE_TOKEN` 时带 `Authorization: Bearer`（令牌经 curl 配置文件从标准输入传入，不出现在命令行参数、错误消息或日志）。返回 200 表示 Bridge 可达且令牌有效；401 或 403 表示 Bridge 可达但令牌无效或缺失，页面提示核对 `ZHIBANG_BRIDGE_TOKEN`；返回 404 表示 Bridge 版本过旧或地址不对，需使用包含 `/v1/session` 的 Bridge 版本；连接失败或其它状态表示地址或 Bridge 不可用。Bridge 的 `/healthz` 是免鉴权路径，任何令牌都返回 200，无法校验令牌，因此不能用于连接测试。测试只做只读检查，不登录取数，也不会创建合同。
 
 ### 账号与权限
 
@@ -167,7 +167,7 @@ node mock/e2e-stack.mjs stop <data_dir>
 
 | 用途 | 方法和路径 | 当前用途 |
 | --- | --- | --- |
-| 登录 | `POST /webapi/v3/ov1/login` | 员工智邦登录（仅用于提交合同）；档案读取经 Bridge 网关身份，不在开单侧登录。系统设置的连接测试改走 Bridge `GET /healthz`，不再向该路径发登录请求 |
+| 登录 | `POST /webapi/v3/ov1/login` | 员工智邦登录（仅用于提交合同）；档案读取经 Bridge 网关身份，不在开单侧登录。系统设置的连接测试改走 Bridge 受鉴权只读端点 `GET /v1/session`，不再向该路径发登录请求 |
 | 客户列表 | `POST /sysa/mobilephone/salesmanage/custom/list.asp` | 客户搜索、客户档案分页同步 |
 | 客户详情 | `POST /sysa/mobilephone/salesmanage/custom/add.asp?edit=1` | 读取所选客户的详细地址和客户编号 |
 | 商品列表和客户价 | `POST /sysa/mobilephone/salesmanage/product/billlist.asp` | 商品搜索、客户成交价和单位；智邦商品档案没有票税字段，开单员填写订单级票据类型 |

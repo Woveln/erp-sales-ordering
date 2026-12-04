@@ -24,8 +24,8 @@ function bridgeRequiredError(reason) {
   return new Error(
     '\n[contract-flow] MOCK_TEST_REQUIRE_BRIDGE=1：三层端到端测试必须真正运行，临时环境未就绪即失败（不再跳过）。\n' +
     reason.trim() + '\n' +
-    '排查提示：先在仓库根目录 cargo build 构建开单服务，并确认 zhibang-bridge 二进制存在：' + bridgeBin + '\n' +
-    '（该二进制默认取自 ../zhibang-bridge 仓库；也可用 MOCK_TEST_BRIDGE_BIN 指向已有构建产物）；' +
+    '排查提示：先在 ../zhibang-bridge 仓库执行 cargo build --locked 构建 Bridge（默认期望二进制：' + bridgeBin + '，' +
+    '也可用 MOCK_TEST_BRIDGE_BIN 指向已有构建产物）；再在开单仓库根目录 cargo build 构建开单服务；' +
     '也可以先运行 `node mock/e2e-stack.mjs start`，再用 MOCK_TEST_* 环境变量复用该环境。'
   )
 }
@@ -57,8 +57,8 @@ if (!env.sales) {
     stackSkip = (started.stderr || started.stdout || '未知错误').trim()
     if (requireBridge) throw bridgeRequiredError(stackSkip)
     console.warn('\n[contract-flow] 跳过三层端到端测试：无法自动拉起临时环境。\n' + stackSkip +
-      '\n提示：先 cargo build，并确认 ../zhibang-bridge/target/debug/zhibang-bridge 存在' +
-      '（或设置 MOCK_TEST_BRIDGE_BIN 指向它）；也可以自行运行 mock/e2e-stack.mjs start 后设置 MOCK_TEST_* 环境变量。\n')
+      '\n提示：先在 ../zhibang-bridge 执行 cargo build --locked 构建 Bridge（或设置 MOCK_TEST_BRIDGE_BIN 指向已有二进制），' +
+      '再在开单仓库根目录 cargo build；也可以自行运行 mock/e2e-stack.mjs start 后设置 MOCK_TEST_* 环境变量。\n')
   }
 }
 

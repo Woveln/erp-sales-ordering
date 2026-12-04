@@ -51,13 +51,14 @@ test('ZhibangSettings 渲染设置页', () => {
 })
 
 test('ZhibangSettings 连接测试按 Bridge 三态提示', () => {
-  // 200：Bridge 可达且令牌有效。
-  assert.match(ui.zhibangTestText({ reachable: true, token_valid: true, http_status: 200 }), /连接可达，Bridge 服务返回 HTTP 200/)
-  // 401/403：Bridge 可达但令牌无效，提示核对 ZHIBANG_BRIDGE_TOKEN。
-  assert.match(ui.zhibangTestText({ reachable: true, token_valid: false, http_status: 401 }), /Bridge 令牌无效，请核对 ZHIBANG_BRIDGE_TOKEN/)
-  assert.match(ui.zhibangTestText({ reachable: true, token_valid: false, http_status: 403 }), /Bridge 令牌无效，请核对 ZHIBANG_BRIDGE_TOKEN/)
-  // 其它状态：不可达。
-  assert.match(ui.zhibangTestText({ reachable: false, token_valid: false, http_status: 502 }), /连接未通过测试，Bridge 服务返回 HTTP 502/)
+  // 200：受鉴权的 GET /v1/session 返回 200，Bridge 可达且令牌有效。
+  assert.match(ui.zhibangTestText({ reachable: true, token_valid: true, http_status: 200 }), /连接可达，Bridge 令牌有效（HTTP 200）/)
+  // 401/403：Bridge 可达但令牌无效或缺失，提示核对 ZHIBANG_BRIDGE_TOKEN。
+  assert.match(ui.zhibangTestText({ reachable: true, token_valid: false, http_status: 401 }), /Bridge 令牌无效或缺失，请核对 ZHIBANG_BRIDGE_TOKEN/)
+  assert.match(ui.zhibangTestText({ reachable: true, token_valid: false, http_status: 403 }), /Bridge 令牌无效或缺失，请核对 ZHIBANG_BRIDGE_TOKEN/)
+  // 其它状态（含 404）：连接失败或 Bridge 版本过旧，提示确认 /v1/session 端点。
+  assert.match(ui.zhibangTestText({ reachable: false, token_valid: false, http_status: 502 }), /连接失败或 Bridge 版本过旧（HTTP 502）；请确认 Bridge 已包含 \/v1\/session 端点/)
+  assert.match(ui.zhibangTestText({ reachable: false, token_valid: false, http_status: 404 }), /连接失败或 Bridge 版本过旧（HTTP 404）；请确认 Bridge 已包含 \/v1\/session 端点/)
   // 兼容旧后端：没有 token_valid 字段时按令牌有效处理。
   assert.match(ui.zhibangTestText({ reachable: true, http_status: 200 }), /连接可达/)
 })

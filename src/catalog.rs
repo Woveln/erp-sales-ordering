@@ -20,6 +20,8 @@ const CONTRACT_DETAIL: &str = "/webapi/v3/sales/contract/detail";
 const CONTRACT_PAGE_SIZE: usize = 50;
 /// 商品列表取价镜像查询的并发上限：每商品一次 lookup，按批并发避免放大 Bridge 压力。
 const PRICE_LOOKUP_CONCURRENCY: usize = 4;
+/// 连接测试打受鉴权的只读端点：既能证明接口连通，也能真正校验 Bridge 令牌。
+const PROBE_PATH: &str = "/v1/session";
 
 /// 档案读请求统一以 gateway 身份发出：移动端接口约定的空字符串 session 表示
 /// 由 zhibang-bridge 代入网关凭据；员工会话只用于合同新增及其回查。
@@ -64,6 +66,48 @@ pub(super) struct ConnectionTest {
     pub(super) token_valid: bool,
     pub(super) http_status: u16,
     pub(super) endpoint: String,
+}
+
+/// curl `--config` 值转义：与注入 ZBAPI-Token 的写法保持一致，避免令牌含引号
+/// 或反斜杠时把 config 语法写坏。
+fn escape_curl_config_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// 连接测试的 curl 参数与 stdin config 文本（`--config -`）。令牌只拼进 stdin
+/// config，绝不进入 argv；返回两部分便于单测直接断言。
+pub(super) fn probe_request_args(token: Option<&str>) -> (Vec<String>, String) {
+    let args: Vec<String> = [
+        "-q",
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "*",
+        "--proto",
+        "=http,https",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "12",
+        "--max-filesize",
+        "8388608",
+        "--get",
+        "--write-out",
+        "\n%{http_code}",
+        "--config",
+        "-",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    let mut config = String::new();
+    if let Some(token) = token {
+        config.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            escape_curl_config_value(token)
+        ));
+    }
+    (args, config)
 }
 
 #[derive(Clone)]
@@ -957,25 +1001,31 @@ impl LiveCatalog {
             })?;
         let url = format!("{}{path}", base);
         let payload = serde_json::to_string(&data)?;
-        let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
         let mut config = String::new();
         if let Some(token) = token {
             if token.is_empty() || !token.bytes().all(|byte| (33..=126).contains(&byte)) {
                 return Err(upstream("智邦会话格式无效"));
             }
-            config.push_str(&format!("header = \"ZBAPI-Token: {}\"\n", escape(token)));
+            config.push_str(&format!(
+                "header = \"ZBAPI-Token: {}\"\n",
+                escape_curl_config_value(token)
+            ));
         }
         // Bridge 部署下统一注入 Bearer 令牌；凭据仍只经 curl stdin 的 --config 通道，
         // 不进命令行参数或日志。
         if let Some(bridge_token) = self.bridge_token.as_deref() {
             config.push_str(&format!(
-                "header = \"Authorization: Bearer {bridge_token}\"\n"
+                "header = \"Authorization: Bearer {}\"\n",
+                escape_curl_config_value(bridge_token)
             ));
         }
         let (input, stdin_args) = if config.is_empty() {
             (payload, ["--data-binary", "@-"])
         } else {
-            config.push_str(&format!("data-binary = \"{}\"\n", escape(&payload)));
+            config.push_str(&format!(
+                "data-binary = \"{}\"\n",
+                escape_curl_config_value(&payload)
+            ));
             (config, ["--config", "-"])
         };
         let (status, body) = tokio::task::spawn_blocking(move || {
@@ -1086,7 +1136,8 @@ impl LiveCatalog {
         let mut config = String::new();
         if let Some(bridge_token) = self.bridge_token.as_deref() {
             config.push_str(&format!(
-                "header = \"Authorization: Bearer {bridge_token}\"\n"
+                "header = \"Authorization: Bearer {}\"\n",
+                escape_curl_config_value(bridge_token)
             ));
         }
         let input = config;
@@ -1286,52 +1337,30 @@ impl LiveCatalog {
         *self.query_cache.write().expect("catalog cache lock") = Arc::default();
     }
 
-    /// 连接测试走 Bridge 语义：GET {base}/healthz。200 表示可达且令牌有效；
-    /// 401/403 表示可达但 Bridge 令牌无效；其余状态视为不可达。令牌只经
-    /// curl stdin 的 --config 通道传递，不进入 argv、错误消息或日志。
+    /// 连接测试打 Bridge 的**受鉴权**只读端点 `GET {base}/v1/session`。Bridge 的
+    /// `/healthz` 是免鉴权白名单，任何令牌都返回 200，无法校验令牌，因此不能用作
+    /// 连接测试。这里 200 表示接口连通且令牌有效；401/403 表示可达但令牌无效；
+    /// 404 表示 Bridge 版本过旧或地址不对；其它状态一律按不可达处理。超时和连接
+    /// 失败由传输层直接报错。令牌只经 curl stdin 的 --config 通道传递，不进入
+    /// argv、错误消息或日志。
     async fn probe_url(&self, value: &str) -> Result<ConnectionTest> {
+        let base = Self::validate_url(value)?;
+        let (status, _) = self.probe_get(&base).await?;
+        Ok(Self::connection_test(status))
+    }
+
+    /// 连接测试的原始 GET 通道：返回 curl/传输桩给出的状态与响应体，三态解释统一
+    /// 交给 `connection_test`，测试不再复制一份映射逻辑。
+    async fn probe_get(&self, base: &str) -> Result<(StatusCode, Value)> {
         #[cfg(test)]
         if let Some(transport) = self.transport {
-            let (status, _) = transport("/healthz", Value::Null)?;
-            return Ok(ConnectionTest {
-                reachable: status.is_success()
-                    || status.is_redirection()
-                    || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
-                token_valid: status == StatusCode::OK,
-                http_status: status.as_u16(),
-                endpoint: "/healthz".into(),
-            });
+            return transport(PROBE_PATH, Value::Null);
         }
-        let url = format!("{}/healthz", Self::validate_url(value)?);
-        // 鉴权头仍只经 curl stdin 的 --config 通道传递。
-        let mut config = String::new();
-        if let Some(bridge_token) = self.bridge_token.as_deref() {
-            config.push_str(&format!(
-                "header = \"Authorization: Bearer {bridge_token}\"\n"
-            ));
-        }
-        let stdin_args = ["--config", "-"];
-        let status = tokio::task::spawn_blocking(move || {
+        let url = format!("{base}{PROBE_PATH}");
+        let (args, config) = probe_request_args(self.bridge_token.as_deref());
+        tokio::task::spawn_blocking(move || {
             let mut child = Command::new("curl")
-                .args([
-                    "-q",
-                    "--silent",
-                    "--show-error",
-                    "--noproxy",
-                    "*",
-                    "--proto",
-                    "=http,https",
-                    "--connect-timeout",
-                    "4",
-                    "--max-time",
-                    "12",
-                    "--max-filesize",
-                    "8388608",
-                    "--get",
-                    "--write-out",
-                    "\n%{http_code}",
-                ])
-                .args(stdin_args)
+                .args(&args)
                 .arg(&url)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1354,22 +1383,32 @@ impl LiveCatalog {
                 .iter()
                 .rposition(|byte| *byte == b'\n')
                 .ok_or_else(|| upstream("智邦连接测试未返回 HTTP 状态"))?;
-            let code = std::str::from_utf8(&output.stdout[separator + 1..])
-                .ok()
-                .and_then(|text| text.trim().parse::<u16>().ok())
-                .ok_or_else(|| upstream("智邦连接测试未返回 HTTP 状态"))?;
-            Ok::<_, Error>(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY))
+            let status = StatusCode::from_bytes(&output.stdout[separator + 1..])
+                .map_err(|_| upstream("智邦连接测试未返回 HTTP 状态"))?;
+            let mut body = output.stdout;
+            body.truncate(separator);
+            Ok::<_, Error>((
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+            ))
         })
         .await
-        .map_err(|_| upstream("智邦连接测试失败"))??;
-        Ok(ConnectionTest {
-            reachable: status.is_success()
-                || status.is_redirection()
-                || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
-            token_valid: status == StatusCode::OK,
+        .map_err(|_| upstream("智邦连接测试失败"))?
+    }
+
+    /// 连接测试三态映射：200 令牌有效；401/403 可达但令牌无效；其余不可达。
+    fn connection_test(status: StatusCode) -> ConnectionTest {
+        let (reachable, token_valid) = match status {
+            StatusCode::OK => (true, true),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => (true, false),
+            _ => (false, false),
+        };
+        ConnectionTest {
+            reachable,
+            token_valid,
             http_status: status.as_u16(),
-            endpoint: "/healthz".into(),
-        })
+            endpoint: PROBE_PATH.into(),
+        }
     }
 
     pub(super) async fn login(&self, username: &str, password: &str) -> Result<String> {
