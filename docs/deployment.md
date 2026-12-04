@@ -268,5 +268,16 @@ ZHIBANG_BRIDGE_TOKEN=<Bridge 访问令牌>
 - 客户价格方案页读取 Bridge 镜像列表与方案明细（`GET /v1/price-schemes` 与 `GET /v1/price-schemes/{id}`），单次最多展示 300 个方案，超出时返回中文错误；明细按 4 路并发抓取，展平结果在服务端缓存 60 秒，页面数据最多滞后 60 秒；管理员可在页面手动触发 Bridge 同步，成功后缓存立即失效。镜像默认 30 分钟刷新，不是实时价；同步失败保留旧镜像，页面仍可查询。手动同步会记录操作人、结果与耗时的审计日志。
 - Bridge 自身的鉴权失败会提示核对 `ZHIBANG_BRIDGE_TOKEN`，不会清除本地登录会话；上游转发错误沿用现有提示，且开单侧不会自动重试写操作。
 - 回滚：本版本已移除直连智邦模式，无法通过修改环境变量退回直连。确需直连时回退到上一版本并恢复其配置；字段映射与合同写入配置在回退后仍然适用。
+- 测试连接：「系统设置 → 智邦连接」的“测试连接”请求 `GET {ZHIBANG_URL}/healthz`；配置了 `ZHIBANG_BRIDGE_TOKEN` 时由 curl 的 stdin `--config` 通道附加 `Authorization: Bearer`，令牌不进入命令行参数、错误消息或日志。返回 200 表示 Bridge 可达且令牌有效；401/403 表示可达但令牌无效，页面提示「Bridge 令牌无效，请核对 ZHIBANG_BRIDGE_TOKEN」；连接失败、超时或其它状态按不可达处理。
 
 参考 [systemd 参数说明](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) 和 [Nginx 代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
+
+## 本地强制检查（当前无 CI runner）
+
+当前 Forgejo 实例已启用 Actions 功能但没有任何 runner（`has_actions=true`、`runners=[]`），推送不会自动触发检查。提交或合并前请在仓库根目录运行：
+
+```bash
+scripts/ci.sh
+```
+
+脚本依次执行 `cargo fmt --check`、`cargo clippy --all-targets`（warning 数超过 4 条既有基线即失败）、`cargo test`、前端构建（`cd web && node build.mjs`）、前端查询串与 SSR 冒烟、`mock/zhibang.test.mjs`、`cargo build` 和 `MOCK_TEST_REQUIRE_BRIDGE=1` 的三层 e2e；每步打印步骤名与结果，任一步失败立即非零退出并打印失败步骤。三层 e2e 需要 `../zhibang-bridge/target/debug/zhibang-bridge` 已构建（或用 `MOCK_TEST_BRIDGE_BIN` 指定），缺失时强制模式会失败并给出构建路径与排查提示。将来接入 CI runner 时直接调用该脚本即可，不需要再维护第二套检查步骤。

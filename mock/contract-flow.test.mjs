@@ -14,6 +14,22 @@ const stackScript = join(repo, 'mock/e2e-stack.mjs')
 
 // 三层端到端：开单服务 → 本地临时 zhibang-bridge → mock/zhibang.mjs。
 // 显式设置 MOCK_TEST_* 时直接使用；否则尝试自己拉起一套临时环境，拉不起来就明确跳过。
+// 设置 MOCK_TEST_REQUIRE_BRIDGE=1 时改为强制模式：环境起不来直接失败并打印排查提示（不跳过），
+// 供 scripts/ci.sh 在本地强制跑通三层 e2e 使用。
+const requireBridge = process.env.MOCK_TEST_REQUIRE_BRIDGE === '1'
+const bridgeBin = process.env.MOCK_TEST_BRIDGE_BIN ||
+  join(repo, '..', 'zhibang-bridge', 'target', 'debug', process.platform === 'win32' ? 'zhibang-bridge.exe' : 'zhibang-bridge')
+
+function bridgeRequiredError(reason) {
+  return new Error(
+    '\n[contract-flow] MOCK_TEST_REQUIRE_BRIDGE=1：三层端到端测试必须真正运行，临时环境未就绪即失败（不再跳过）。\n' +
+    reason.trim() + '\n' +
+    '排查提示：先在仓库根目录 cargo build 构建开单服务，并确认 zhibang-bridge 二进制存在：' + bridgeBin + '\n' +
+    '（该二进制默认取自 ../zhibang-bridge 仓库；也可用 MOCK_TEST_BRIDGE_BIN 指向已有构建产物）；' +
+    '也可以先运行 `node mock/e2e-stack.mjs start`，再用 MOCK_TEST_* 环境变量复用该环境。'
+  )
+}
+
 let stackDir = null
 const env = {
   sales: process.env.MOCK_TEST_SALES_URL,
@@ -39,6 +55,7 @@ if (!env.sales) {
     })
   } else {
     stackSkip = (started.stderr || started.stdout || '未知错误').trim()
+    if (requireBridge) throw bridgeRequiredError(stackSkip)
     console.warn('\n[contract-flow] 跳过三层端到端测试：无法自动拉起临时环境。\n' + stackSkip +
       '\n提示：先 cargo build，并确认 ../zhibang-bridge/target/debug/zhibang-bridge 存在' +
       '（或设置 MOCK_TEST_BRIDGE_BIN 指向它）；也可以自行运行 mock/e2e-stack.mjs start 后设置 MOCK_TEST_* 环境变量。\n')
@@ -66,6 +83,8 @@ const skipCatalogRun = sales && mock && log
   ? false : (stackSkip ? '临时三层环境未就绪：' + stackSkip : '未设置 MOCK_TEST_* 环境变量')
 const skipFullRun = sales && mock && log && bridge && mirrorSales && headerTypeSales
   ? false : (stackSkip ? '临时三层环境未就绪：' + stackSkip : '未设置 MOCK_TEST_* 环境变量')
+// 强制模式不允许任何一层缺失：缺环境变量同样直接失败，而不是悄悄跳过。
+if (requireBridge && skipFullRun) throw bridgeRequiredError(skipFullRun)
 
 function http(base, path, data, headers = {}, method = data === undefined ? 'GET' : 'POST') {
   const url = new URL(path, base)

@@ -530,6 +530,224 @@ async fn bridge_lookup_unit_mismatch_falls_back_to_catalog_price() {
     assert_eq!(product.price_cents, 1200);
 }
 
+/// 多商品桩：一页返回多行，列与 lookup_product_table 相同，recordcount 与行数一致。
+fn products_table(rows: &[serde_json::Value]) -> Value {
+    let cols: Vec<Value> = [
+        "price",
+        "product_id",
+        "product_code",
+        "product_name",
+        "unit",
+        "unit_id",
+    ]
+    .into_iter()
+    .map(|id| json!({"id": id}))
+    .collect();
+    json!({"header":{"status":0},"body":{"source":{"table":{
+        "cols": cols,
+        "rows": rows,
+        "page": {"recordcount": rows.len()},
+    }}}})
+}
+
+#[tokio::test]
+async fn bridge_products_lookups_run_concurrently_and_keep_row_order() {
+    // 档案行顺序为 5、3、1、4、2（共 5 行，跨两个取价批次）；
+    // 每行按 product_id 返回不同方案价，验证并发收集后仍按行序回填、
+    // 价格与各自商品一一对应。
+    let catalog = catalog::test_catalog(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            let id = [5, 3, 1, 4, 2]
+                .into_iter()
+                .find(|id| path.contains(&format!("product_id={id}")))
+                .unwrap();
+            return Ok((
+                StatusCode::OK,
+                json!({"ok": true, "lookup": {
+                    "found": true,
+                    "effective_now": true,
+                    "price_e4": id * 1000,
+                }}),
+            ));
+        }
+        assert!(path.ends_with("/product/billlist.asp"));
+        Ok((
+            StatusCode::OK,
+            products_table(&[
+                json!([12, 5, "SKU-5", "商品5", "箱", 5]),
+                json!([12, 3, "SKU-3", "商品3", "箱", 5]),
+                json!([12, 1, "SKU-1", "商品1", "箱", 5]),
+                json!([12, 4, "SKU-4", "商品4", "箱", 5]),
+                json!([12, 2, "SKU-2", "商品2", "箱", 5]),
+            ]),
+        ))
+    });
+    let products = catalog
+        .products(7, &[1, 2, 3, 4, 5], "", catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    let ids: Vec<i64> = products.iter().map(|product| product.id).collect();
+    assert_eq!(ids, vec![5, 3, 1, 4, 2]);
+    // price_e4 = 商品 ID × 1000 → 整数分 = 商品 ID × 10。
+    let prices: Vec<i64> = products.iter().map(|product| product.price_cents).collect();
+    assert_eq!(prices, vec![50, 30, 10, 40, 20]);
+    assert!(
+        products
+            .iter()
+            .all(|product| product.price_source == Some("scheme"))
+    );
+}
+
+#[tokio::test]
+async fn bridge_products_partial_hit_falls_back_per_row() {
+    // 商品 1 命中方案价、商品 2 未命中：并发取价后逐行决定来源，互不影响。
+    let catalog = catalog::test_catalog(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            if path.contains("product_id=1") {
+                return Ok((
+                    StatusCode::OK,
+                    json!({"ok": true, "lookup": {
+                        "found": true,
+                        "effective_now": true,
+                        "price_e4": 5000,
+                    }}),
+                ));
+            }
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        Ok((
+            StatusCode::OK,
+            products_table(&[
+                json!([12, 1, "SKU-1", "商品1", "箱", 5]),
+                json!([20, 2, "SKU-2", "商品2", "箱", 5]),
+            ]),
+        ))
+    });
+    let products = catalog
+        .products(7, &[1, 2], "", catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    assert_eq!(products.len(), 2);
+    assert_eq!(products[0].id, 1);
+    assert_eq!(products[0].price_cents, 50);
+    assert_eq!(products[0].price_source, Some("scheme"));
+    assert_eq!(products[0].price_note, None);
+    assert_eq!(products[1].id, 2);
+    assert_eq!(products[1].price_cents, 2000);
+    assert_eq!(products[1].price_source, Some("catalog"));
+    assert!(
+        products[1]
+            .price_note
+            .as_deref()
+            .is_some_and(|note| note.contains("未命中客户专属价方案"))
+    );
+}
+
+#[tokio::test]
+async fn bridge_products_lookup_error_fails_whole_list() {
+    // 任一商品取价失败即整体报错：不把失败行降级成无价或档案价。
+    let catalog = catalog::test_catalog(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            if path.contains("product_id=2") {
+                return Ok((
+                    StatusCode::BAD_GATEWAY,
+                    json!({"ok": false, "error": {
+                        "code": "upstream_error",
+                        "message": "mock 智邦不可用",
+                    }}),
+                ));
+            }
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        Ok((
+            StatusCode::OK,
+            products_table(&[
+                json!([12, 1, "SKU-1", "商品1", "箱", 5]),
+                json!([20, 2, "SKU-2", "商品2", "箱", 5]),
+            ]),
+        ))
+    });
+    let result = catalog
+        .products(7, &[1, 2], "", catalog::CatalogRead::Cached)
+        .await;
+    let Err(error) = result else {
+        panic!("部分商品取价失败应整体报错");
+    };
+    assert_eq!(error.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(error.1, "智邦返回 HTTP 错误");
+}
+
+#[tokio::test]
+async fn bridge_connection_test_reports_reachable_bridge() {
+    // Bridge 可达且令牌有效：GET /healthz 返回 200。
+    let catalog = catalog::test_catalog(|path, _| {
+        assert_eq!(path, "/healthz");
+        Ok((StatusCode::OK, json!({"ok": true})))
+    });
+    let result = catalog
+        .test_zhibang_url("http://127.0.0.1:8787")
+        .await
+        .unwrap();
+    assert!(result.reachable);
+    assert!(result.token_valid);
+    assert_eq!(result.http_status, 200);
+    assert_eq!(result.endpoint, "/healthz");
+}
+
+#[tokio::test]
+async fn bridge_connection_test_flags_invalid_token() {
+    // Bridge 可达但令牌无效：401/403 仍算可达，token_valid 为假供前端提示核对令牌。
+    let unauthorized = catalog::test_catalog(|path, _| {
+        assert_eq!(path, "/healthz");
+        Ok((StatusCode::UNAUTHORIZED, Value::Null))
+    });
+    let result = unauthorized
+        .test_zhibang_url("http://127.0.0.1:8787")
+        .await
+        .unwrap();
+    assert!(result.reachable);
+    assert!(!result.token_valid);
+    assert_eq!(result.http_status, 401);
+
+    let forbidden = catalog::test_catalog(|path, _| {
+        assert_eq!(path, "/healthz");
+        Ok((StatusCode::FORBIDDEN, Value::Null))
+    });
+    let result = forbidden
+        .test_zhibang_url("http://127.0.0.1:8787")
+        .await
+        .unwrap();
+    assert!(result.reachable);
+    assert!(!result.token_valid);
+    assert_eq!(result.http_status, 403);
+}
+
+#[tokio::test]
+async fn bridge_connection_test_surfaces_unreachable_bridge() {
+    // 传输层失败（curl 非零退出 / 超时 / 响应超限）直接报错，不伪装成可达。
+    let catalog = catalog::test_catalog(|_, _| {
+        Err(crate::catalog::upstream(
+            "无法连接智邦、连接测试超时或响应超限",
+        ))
+    });
+    let result = catalog.test_zhibang_url("http://127.0.0.1:8787").await;
+    let Err(error) = result else {
+        panic!("Bridge 不可达应报错");
+    };
+    assert_eq!(error.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(error.1, "无法连接智邦、连接测试超时或响应超限");
+
+    // 非预期状态（如 502）返回不可达结果，前端仍能显示状态码。
+    let catalog = catalog::test_catalog(|_, _| Ok((StatusCode::BAD_GATEWAY, Value::Null)));
+    let result = catalog
+        .test_zhibang_url("http://127.0.0.1:8787")
+        .await
+        .unwrap();
+    assert!(!result.reachable);
+    assert!(!result.token_valid);
+    assert_eq!(result.http_status, 502);
+}
+
 /// 多单位行桩：默认单位 7（箱），alternate unit 6（件）；字面量保持闭包非捕获以适配函数指针。
 fn unit_row(price: &str, unit_prices: &str) -> Value {
     lookup_product_table_units(

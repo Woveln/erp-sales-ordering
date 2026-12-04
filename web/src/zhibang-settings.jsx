@@ -1,5 +1,15 @@
 import { useEffect, useState } from 'react'
 
+// 连接测试三态文案：Bridge 可达且令牌有效 / 可达但令牌无效 / 不可达。
+// 旧后端没有 token_valid 字段时按令牌有效处理，避免误报。
+export function connectionTestText(testResult) {
+  if (testResult.reachable && testResult.token_valid === false) {
+    return `Bridge 令牌无效，请核对 ZHIBANG_BRIDGE_TOKEN（Bridge 返回 HTTP ${testResult.http_status}）。`
+  }
+  if (testResult.reachable) return `连接可达，Bridge 服务返回 HTTP ${testResult.http_status}。`
+  return `连接未通过测试，Bridge 服务返回 HTTP ${testResult.http_status}。`
+}
+
 export function ZhibangSettings({ useResource, api }) {
   const resource = useResource('/admin/zhibang-settings')
   const [url, setUrl] = useState('')
@@ -68,10 +78,8 @@ export function ZhibangSettings({ useResource, api }) {
       </form>
       {message && <p className="inline-alert success" role="status">{message}</p>}
       {error && <p className="inline-alert error" role="alert">{error}</p>}
-      {testResult && <p className={'inline-alert ' + (testResult.reachable ? 'success' : 'error')} role="status">
-        {testResult.reachable
-          ? `连接可达，智邦服务返回 HTTP ${testResult.http_status}。`
-          : `连接未通过测试，智邦服务返回 HTTP ${testResult.http_status}。`}
+      {testResult && <p className={'inline-alert ' + (testResult.reachable && testResult.token_valid !== false ? 'success' : 'error')} role="status">
+        {connectionTestText(testResult)}
       </p>}
     </section>
     <AdvancedSettings useResource={useResource} api={api} />

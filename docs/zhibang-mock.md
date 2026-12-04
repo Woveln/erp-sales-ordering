@@ -16,7 +16,7 @@
 
 用禾川商贸选择荞麦窝窝头 10 箱，试算为 ¥920.00，赠 2 箱，订单返利 ¥18.40。合同权限已启用的模拟员工可直接点「开单并生成智邦合同」，确认订单和合同号、内部 ID 及已核对状态。
 
-要运行带断线的写入测试，启动时加 `-DropFirstContractResponse`。端到端测试默认自行拉起临时三层环境：在项目根目录直接运行 `node --test mock/zhibang.test.mjs mock/contract-flow.test.mjs` 即可。需要复用已有环境时，把脚本输出的开单、镜像、模拟、Bridge 地址和模拟日志路径分别设到 `MOCK_TEST_SALES_URL`、`MOCK_TEST_MIRROR_SALES_URL`、`MOCK_TEST_ZHIBANG_URL`、`MOCK_TEST_BRIDGE_URL`、`MOCK_TEST_LOG`。Bridge 二进制默认取 `../zhibang-bridge/target/debug/zhibang-bridge`，可用 `MOCK_TEST_BRIDGE_BIN` 覆盖；二进制缺失时测试会明确跳过并打印原因，不会静默通过。
+要运行带断线的写入测试，启动时加 `-DropFirstContractResponse`。端到端测试默认自行拉起临时三层环境：在项目根目录直接运行 `node --test mock/zhibang.test.mjs mock/contract-flow.test.mjs` 即可。需要复用已有环境时，把脚本输出的开单、镜像、模拟、Bridge 地址和模拟日志路径分别设到 `MOCK_TEST_SALES_URL`、`MOCK_TEST_MIRROR_SALES_URL`、`MOCK_TEST_ZHIBANG_URL`、`MOCK_TEST_BRIDGE_URL`、`MOCK_TEST_LOG`。Bridge 二进制默认取 `../zhibang-bridge/target/debug/zhibang-bridge`，可用 `MOCK_TEST_BRIDGE_BIN` 覆盖；二进制缺失时测试会明确跳过并打印原因，不会静默通过。设置 `MOCK_TEST_REQUIRE_BRIDGE=1` 后改为强制模式：环境拉不起来（Bridge 二进制缺失、端口占用、启动失败等）会直接报测试失败并打印构建路径与排查提示，不再跳过；`scripts/ci.sh` 最后一步就是用该模式强制跑通三层 e2e。
 
 ## 启动模拟智邦
 

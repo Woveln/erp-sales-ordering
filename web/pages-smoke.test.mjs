@@ -47,4 +47,17 @@ test('PolicyImport 渲染导入面板', () => {
 
 test('ZhibangSettings 渲染设置页', () => {
   assert.match(ui.renderZhibangSettings(), /智邦/)
+  assert.match(ui.renderZhibangSettings(), /测试连接/)
+})
+
+test('ZhibangSettings 连接测试按 Bridge 三态提示', () => {
+  // 200：Bridge 可达且令牌有效。
+  assert.match(ui.zhibangTestText({ reachable: true, token_valid: true, http_status: 200 }), /连接可达，Bridge 服务返回 HTTP 200/)
+  // 401/403：Bridge 可达但令牌无效，提示核对 ZHIBANG_BRIDGE_TOKEN。
+  assert.match(ui.zhibangTestText({ reachable: true, token_valid: false, http_status: 401 }), /Bridge 令牌无效，请核对 ZHIBANG_BRIDGE_TOKEN/)
+  assert.match(ui.zhibangTestText({ reachable: true, token_valid: false, http_status: 403 }), /Bridge 令牌无效，请核对 ZHIBANG_BRIDGE_TOKEN/)
+  // 其它状态：不可达。
+  assert.match(ui.zhibangTestText({ reachable: false, token_valid: false, http_status: 502 }), /连接未通过测试，Bridge 服务返回 HTTP 502/)
+  // 兼容旧后端：没有 token_valid 字段时按令牌有效处理。
+  assert.match(ui.zhibangTestText({ reachable: true, http_status: 200 }), /连接可达/)
 })
