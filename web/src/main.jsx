@@ -176,6 +176,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [items, setItems] = useState(() => (draft?.items ?? copyFrom?.snapshot.lines ?? [])
     .filter(line => !line.gift).map(line => ({
       product_id: line.product_id, product: line, quantity: line.quantity, fromSnapshot: true,
+      unit_id: line.unit_id ?? null,
       note: line.note ?? '', points: line.points ?? 0,
     })))
   const [remark, setRemark] = useState(draft?.remark ?? copyFrom?.order.remark ?? '')
@@ -239,7 +240,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     header: headerInput(), address: delivery ? address : '',
     delivery_method: deliveryMethod || undefined,
     freight_mode: freightMode || undefined,
-    items: items.map(i => ({ product_id: i.product_id, quantity: Number(i.quantity),
+    items: items.map(i => ({ product_id: i.product_id, quantity: Number(i.quantity), unit_id: i.unit_id ?? null,
       note: i.note?.trim() ?? '', points: Number(i.points || 0) })), remark,
     manual_terms: manualInput(),
   })
@@ -304,7 +305,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       const [product] = await api('/products?' + query)
       if (!product) throw new Error('智邦未返回该客户可用的商品价格')
       const quantity = Math.ceil(product.minimum_quantity / product.quantity_multiple) * product.quantity_multiple
-      change(() => setItems(previous => [...previous, { product_id: product.id, product, quantity,
+      change(() => setItems(previous => [...previous, { product_id: product.id, product, quantity, unit_id: product.unit_id || null,
         note: '', points: 0 }]))
     } catch (err) { setError(err.message) }
     finally { setBusy(false) }
@@ -353,7 +354,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         customer_id: customer ? Number(customer.id) : null, customer_name: customer?.label ?? '',
         address: delivery ? address : '', delivery_method: deliveryMethod || null,
         freight_mode: freightMode || null, remark,
-          items: items.map(item => ({ product_id: item.product_id, quantity: Number(item.quantity),
+          items: items.map(item => ({ product_id: item.product_id, quantity: Number(item.quantity), unit_id: item.unit_id ?? null,
           name: item.product.name, code: item.product.code, unit: item.product.unit,
           note: item.note ?? '', points: Number(item.points || 0) })),
         manual_terms: manualInput(),
@@ -459,7 +460,12 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
                 ? `有效期 ${scheme.effect_from} ~ ${scheme.effect_to}` : null].filter(Boolean).join(' · ')
               return <tr key={item.product_id}>
               <td><strong>{item.product.name}</strong><small>{item.product.code}</small></td>
-              <td>{item.product.model || '—'}</td><td>{item.product.unit}</td>
+              <td>{item.product.model || '—'}</td><td>{(item.product.units?.length ?? 0) > 1
+        ? <select aria-label={item.product.name + '单位'} disabled={busy} value={String(item.unit_id ?? '')}
+            onChange={e => updateLine(item.product_id, { unit_id: e.target.value ? Number(e.target.value) : null })}>
+        {item.product.units.map(unit => <option key={unit.unit_id} value={String(unit.unit_id)}>{unit.name}</option>)}
+      </select>
+    : item.product.unit}</td>
               <td><div className="quantity"><input aria-label={item.product.name + '数量'} type="number" min="1" max="100000" required
                 disabled={busy} value={item.quantity} onChange={e => updateLine(item.product_id, { quantity: e.target.value })} />
                 {(item.product.minimum_quantity > 1 || item.product.quantity_multiple > 1) &&

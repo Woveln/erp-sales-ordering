@@ -151,9 +151,12 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
             // 真实智邦商品列表同时返回整数单位键 unitjb、销售单位字典 units 和单位价字典 unitPrices。
             // 这三列让 Bridge 取价镜像与销售单位字典映射可以在联调中真实命中。
             const unitId = p.unit_id
+            // 商品 1 提供箱/件两个销售单位，价格分别为橣档价与按件价，供单位下拉与单位计价用例使用。
+            const unitNames = p.id === 1 ? { [unitId]: '箱', 6: '件' } : { [unitId]: '箱' }
+            const unitPriceMap = p.id === 1 ? { [unitId]: price, 6: 9.2 } : { [unitId]: price }
             return [p.id, p.code, p.name, p.model, '箱', price,
               p.id === 2 ? 2 : 1, p.id === 2 ? 2 : 1, p.stock, p.auxiliary_unit, p.freight,
-              unitId, JSON.stringify({ [unitId]: '箱' }), JSON.stringify({ [unitId]: price })]
+              unitId, JSON.stringify(unitNames), JSON.stringify(unitPriceMap)]
           })
         return reply(200, table(['product_id', 'product_code', 'product_name', 'product_model', 'unit', 'price',
           'minimum_quantity', 'quantity_multiple', 'stock', 'auxiliary_unit', 'freight',

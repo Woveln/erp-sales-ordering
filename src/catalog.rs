@@ -460,6 +460,8 @@ fn demo_product(id: i64, code: &str, name: &str, price_cents: i64) -> Product {
         code: code.into(),
         name: name.into(),
         unit: "箱".into(),
+        unit_id: 0,
+        units: Vec::new(),
         price_cents,
         price_source: Some("catalog"),
         scheme: None,
@@ -481,6 +483,15 @@ fn unconfigured() -> Error {
 
 fn upstream(message: &str) -> Error {
     Error(StatusCode::BAD_GATEWAY, message.into())
+}
+
+/// 未命中方案时的档案价说明；默认单位无价但存在其它单位价时提示改选单位（不写死单位名）。
+fn scheme_note(reason: &PriceMiss, other_unit_hint: bool) -> String {
+    if other_unit_hint {
+        format!("{}；可改选其它销售单位", reason.note())
+    } else {
+        reason.note().to_owned()
+    }
 }
 
 /// 把 zhibang-bridge 的 ok 信封错误翻译为面向用户的中文错误；不区分重试语义，
@@ -537,6 +548,14 @@ pub(super) struct LiveCatalog {
 
 type CustomerQuery = (String, Option<i64>, String);
 type CustomerDetailQuery = (String, i64);
+/// 商品可选销售单位及其档案单位价（price_cents 为 None 表示该单位无价）。
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub(super) struct ProductUnit {
+    pub(super) unit_id: i64,
+    pub(super) name: String,
+    pub(super) price_cents: Option<i64>,
+}
+
 /// 一客一价命中结果：价格之外保留方案信息供开单页展示来源。
 #[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub(super) struct SchemeQuote {
@@ -621,6 +640,11 @@ struct CatalogQueryCache {
 type TestTransport = fn(&str, Value) -> Result<(StatusCode, Value)>;
 
 #[cfg(test)]
+pub(super) fn test_catalog_unit_fields(transport: TestTransport) -> Catalog {
+    test_catalog_policy_fields(transport, None, &["unit_names", "unit_prices"])
+}
+
+#[cfg(test)]
 pub(super) fn test_catalog(transport: TestTransport) -> Catalog {
     test_catalog_policy(
         transport,
@@ -641,7 +665,7 @@ pub(super) fn test_catalog_without_freight_mode(transport: TestTransport) -> Cat
 
 #[cfg(test)]
 pub(super) fn test_catalog_without_policy(transport: TestTransport) -> Catalog {
-    test_catalog_policy_fields(transport, None)
+    test_catalog_policy_fields(transport, None, &[])
 }
 
 #[cfg(test)]
@@ -658,6 +682,7 @@ fn test_catalog_policy(
             freight_amount: freight_amount.map(str::to_owned),
             freight_mode: freight_mode.map(str::to_owned),
         }),
+        &[],
     )
 }
 
@@ -665,6 +690,7 @@ fn test_catalog_policy(
 fn test_catalog_policy_fields(
     transport: TestTransport,
     contract_policy_fields: Option<ContractPolicyFields>,
+    extra_product_fields: &[&str],
 ) -> Catalog {
     Catalog::Live(Arc::new(LiveCatalog {
         base: RwLock::new(String::new()),
@@ -680,6 +706,7 @@ fn test_catalog_policy_fields(
             "unit_id",
         ]
         .into_iter()
+        .chain(extra_product_fields.iter().copied())
         .map(|k| (k.into(), k.into()))
         .collect(),
         contract_columns: Some(ContractColumns {
@@ -1652,6 +1679,15 @@ impl LiveCatalog {
                     .flatten()
                     .and_then(integer)
                     .unwrap_or(0);
+                // 销售单位字典：units 提供单位名、unitPrices 提供按单位档案价；
+                // 两者与 unit_id 同源配置，缺失时视为单单位商品（units 为空）。
+                let units = self.product_units(&table, row)?;
+                if unit_id > 0
+                    && !units.is_empty()
+                    && !units.iter().any(|unit| unit.unit_id == unit_id)
+                {
+                    return Err(upstream("智邦商品默认单位不在销售单位字典中"));
+                }
                 // 命中一客一价方案时记录来源与方案信息；正常应答但未命中时回退
                 // 档案价并保留原因（开单页解释为何显示档案价）。接口或传输失败
                 // 仍向上传播（不静默回退）。
@@ -1660,18 +1696,32 @@ impl LiveCatalog {
                         PriceLookup::Hit(quote) => (quote.price_cents, Some(quote), None),
                         PriceLookup::Miss(reason) => {
                             let price = if self.fields.contains_key("unit_prices") {
-                                self.unit_value(&table, row, "unit_prices")?
+                                match self.unit_value(&table, row, "unit_prices") {
+                                    Ok(value) => value,
+                                    Err(_) => {
+                                        // 单位价字典缺当前单位键时按零价处理，
+                                        // 由开单校验拒绝零价并提示改选单位。
+                                        serde_json::Value::String("0".into())
+                                    }
+                                }
                             } else {
                                 self.field(&table, row, "price")?.clone()
                             };
                             let price_cents = hundredths(&price)
                                 .filter(|n| (0..=100_000_000).contains(n))
-                                .ok_or_else(|| upstream("智邦商品价格缺失或精度不符"))?;
-                            (price_cents, None, Some(reason.note().to_owned()))
+                                .unwrap_or(0);
+                            let hint = price_cents == 0
+                                && units.iter().any(|unit| {
+                                    unit.unit_id != unit_id
+                                        && unit.price_cents.is_some_and(|cents| cents > 0)
+                                });
+                            (price_cents, None, Some(scheme_note(&reason, hint)))
                         }
                     };
                 products.push(Product {
                     id,
+                    unit_id,
+                    units,
                     price_cents,
                     price_source: if scheme.is_some() {
                         Some("scheme")
@@ -1709,6 +1759,65 @@ impl LiveCatalog {
         string(&self.unit_value(table, row, "unit_names")?)
             .filter(|unit| !unit.trim().is_empty())
             .ok_or_else(|| upstream("智邦销售单位名称为空"))
+    }
+
+    /// 解析商品销售单位字典：units/{单位ID:名称} + unitPrices/{单位ID:单价}，
+    /// 两者以键取并集；名称或价格缺失的单位保留为无价单位。
+    fn product_units(&self, table: &Table, row: &[Value]) -> Result<Vec<ProductUnit>> {
+        if !self.fields.contains_key("unit_names") {
+            return Ok(Vec::new());
+        }
+        let names = self.unit_dictionary(table, row, "unit_names")?;
+        let prices = if self.fields.contains_key("unit_prices") {
+            self.unit_dictionary(table, row, "unit_prices")?
+        } else {
+            serde_json::Map::new()
+        };
+        let mut ids: Vec<i64> = names
+            .keys()
+            .chain(prices.keys())
+            .filter_map(|key| key.parse::<i64>().ok())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut units = Vec::new();
+        for id in ids {
+            let name = names
+                .get(&id.to_string())
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| upstream("智邦销售单位名称为空"))?;
+            let price_cents = prices
+                .get(&id.to_string())
+                .and_then(hundredths)
+                .filter(|n| (0..=100_000_000).contains(n));
+            units.push(ProductUnit {
+                unit_id: id,
+                name: name.to_owned(),
+                price_cents,
+            });
+        }
+        Ok(units)
+    }
+
+    /// 读取单位字典列并解析为 JSON 对象；列缺失或键不存在时返回空对象。
+    fn unit_dictionary(
+        &self,
+        table: &Table,
+        row: &[Value],
+        key: &str,
+    ) -> Result<serde_json::Map<String, Value>> {
+        let raw = match self.field(table, row, key) {
+            Ok(value) => value,
+            Err(_) => return Ok(serde_json::Map::new()),
+        };
+        let values: Value = if let Some(text) = raw.as_str() {
+            serde_json::from_str(text).map_err(|_| upstream("智邦销售单位字典格式无效"))?
+        } else {
+            raw.clone()
+        };
+        Ok(values.as_object().cloned().unwrap_or_default())
     }
 
     fn unit_value(&self, table: &Table, row: &[Value], key: &str) -> Result<Value> {

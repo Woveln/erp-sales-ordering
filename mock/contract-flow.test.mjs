@@ -821,3 +821,44 @@ test('header business_type advisory warns on reconciliation without blocking lin
   assert(notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')))
   assert.equal(linked.state, 'approved')
 })
+
+
+test('unit switch reprices lines by the chosen sales unit and persists unit on snapshot lines', {
+  skip: skipFullRun,
+}, async () => {
+  const signIn = await ok(mirrorSales, '/api/auth/login',
+    { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: signIn.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(mirrorSales, '/api' + path, data, browser).then(result => result.body)
+
+  // 镜像实例映射了单位键与销售单位字典：箱（默认，方案价 12345.67 元）与件（9.2 元）。
+  const products = await api('/products?customer_id=1')
+  const product = products.find(item => item.id === 1)
+  assert.ok(product, JSON.stringify(products))
+  assert.equal(product.unit_id, 7)
+  const units = product.units.map(unit => [unit.unit_id, unit.name, unit.price_cents])
+  assert.deepEqual(units, [[6, '件', 920], [7, '箱', 9200]])
+
+  // 按件开单：试算行价 920 分，快照行留档 unit_id=6 与单位名 件。
+  const input = { request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 3, unit_id: 6 }],
+    remark: '多单位开单', delivery_method: 'delivery', address: '苏州模拟收货点' }
+  const quote = await api('/quote', input)
+  const line = quote.lines.find(item => !item.gift)
+  assert.equal(line.price_cents, 920)
+  assert.equal(line.unit, '件')
+  assert.equal(line.unit_id, 6)
+  assert.equal(quote.total_cents, 2760)
+
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const detail = await api('/orders/' + order.id)
+  const savedLine = detail.snapshot.lines.find(item => !item.gift)
+  assert.equal(savedLine.unit_id, 6)
+  assert.equal(savedLine.unit, '件')
+
+  // 选错单位（价格缺失）在试算阶段就报错，不产生订单。
+  const badQuote = await http(mirrorSales, '/api/quote', { ...input, request_id: randomUUID(),
+    items: [{ product_id: 2, quantity: 1, unit_id: 999 }] }, browser)
+  assert.equal(badQuote.status, 400)
+})
