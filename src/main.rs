@@ -726,10 +726,10 @@ async fn calculate(
                 line
             } else if unit.price_cents.is_none_or(|cents| cents <= 0) {
                 return Err(Error::bad("该单位暂无价格，请改选单位"));
-            } else if unit.price_cents != Some(p.price_cents) {
+            } else {
                 let mut line = Line::new(p, item.quantity, false, chosen_unit_id);
                 // 档案单位价成交：该行并未按默认单位的方案价计价，
-                // 来源改为档案价并清空方案元数据。
+                // 即使数值恰好相等也按档案价来源留档并清空方案元数据。
                 line.price_cents = unit.price_cents.unwrap_or(p.price_cents);
                 line.price_source = Some("catalog".to_owned());
                 line.price_note = None;
@@ -739,8 +739,6 @@ async fn calculate(
                 line.unit_name = None;
                 line.refreshed_at = None;
                 line
-            } else {
-                Line::new(p, item.quantity, false, chosen_unit_id)
             }
         } else {
             if p.price_cents == 0 {
@@ -756,7 +754,7 @@ async fn calculate(
         if item.quantity < p.minimum_quantity || item.quantity % p.quantity_multiple != 0 {
             return Err(Error::bad(&format!(
                 "{}起订 {} {}，订购数量须为 {} 的倍数",
-                p.name, p.minimum_quantity, sale.unit, p.quantity_multiple
+                p.name, p.minimum_quantity, p.unit, p.quantity_multiple
             )));
         }
         if let Some(price) = input.manual_terms.as_ref().and_then(|terms| {
@@ -809,7 +807,9 @@ async fn calculate(
                 .checked_mul(rule.gift_quantity)
                 .filter(|n| *n <= 100_000)
                 .ok_or_else(|| Error::bad("搭赠数量超出上限"))?;
-            let mut line = Line::new(&products[&rule.gift_product_id], quantity, true, p.unit_id);
+            // 赠品行跟随赠品商品自身的默认单位，不沿用来源商品的单位。
+            let gift_product = &products[&rule.gift_product_id];
+            let mut line = Line::new(gift_product, quantity, true, gift_product.unit_id);
             line.policy = Some(rule.label.clone());
             line.source_product_id = Some(item.product_id);
             line.rule_source = Some(rule.source.clone());
