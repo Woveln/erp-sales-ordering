@@ -444,10 +444,19 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
               <th scope="col" className="numeric">建议总价</th><th scope="col">备注</th><th scope="col">积分</th>
               <th scope="col" aria-label="操作" /></tr></thead>
             <tbody>{items.map(item => {
+              const quoteLine = quoteReady
+                ? quote.lines.find(line => !line.gift && line.product_id === item.product_id)
+                : null
               const price = quoteReady
-                ? quote.lines.find(line => !line.gift && line.product_id === item.product_id)?.price_cents
+                ? quoteLine?.price_cents
                 : quoteStatus === 'waiting' || quoteStatus === 'loading' || item.fromSnapshot
                   ? null : item.product.price_cents
+              // 价格来源徽标：客户专属价显示方案名与有效期，档案价显示回退原因。
+              const scheme = quoteLine?.price_source === 'scheme' ? quoteLine
+                : !quoteReady && !item.fromSnapshot && item.product.price_source === 'scheme' ? item.product : null
+              const priceNote = quoteLine?.price_note ?? (!quoteReady && !item.fromSnapshot ? item.product.price_note : null)
+              const schemeTitle = [scheme?.scheme_title, scheme?.effect_from && scheme?.effect_to
+                ? `有效期 ${scheme.effect_from} ~ ${scheme.effect_to}` : null].filter(Boolean).join(' · ')
               return <tr key={item.product_id}>
               <td><strong>{item.product.name}</strong><small>{item.product.code}</small></td>
               <td>{item.product.model || '—'}</td><td>{item.product.unit}</td>
@@ -457,7 +466,10 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
                   <small>{item.product.minimum_quantity} 起订 · {item.product.quantity_multiple} 的倍数</small>}
                 </div>
               </td>
-              <td className="numeric">{price == null ? '计算中…' : yuan(price)}</td>
+              <td className="numeric">{price == null ? '计算中…' : <>{yuan(price)}
+                {scheme && <span className="badge approved" title={schemeTitle}>客户专属价</span>}
+                {!scheme && priceNote && <span className="badge builtin">{priceNote}</span>}
+              </>}</td>
               <td className="numeric">{price == null ? '—' : yuan(price * Number(item.quantity || 0))}</td>
               <td><input aria-label={item.product.name + '明细备注'} maxLength={200} value={item.note ?? ''} disabled={busy}
                 onChange={event => updateLine(item.product_id, { note: event.target.value })} /></td>
@@ -562,6 +574,10 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
             <div key={kind.id}><dt>{kind.name}</dt><dd>{yuan(quote.rebate_by_type[kind.id])}</dd></div>)}</dl>}
         {quoteReady && quote.lines.filter(l => l.gift).map((line, idx) => <div key={idx} className="gift-note">
           <Icon name="gift" /><div>{line.name} × {line.quantity} {line.unit}<small>{line.policy}</small></div>
+        </div>)}
+        {quoteReady && quote.lines.filter(l => !l.gift && l.price_note).map((line, idx) => <div key={'note-' + idx}
+          className="gift-note" role="status"><Icon name="refresh" />
+          <div>{line.name}<small>{line.price_note}，已回退档案价</small></div>
         </div>)}
         <p className="muted" role="status">{quoteStatus === 'waiting' || quoteStatus === 'loading' ? '正在根据当前开单内容更新价格与搭赠…' :
           quoteReady && !invoiceReady ? '价格与搭赠已实时更新，选择票据类型及税率后即可提交。' :
