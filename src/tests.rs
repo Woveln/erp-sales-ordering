@@ -328,6 +328,11 @@ async fn bridge_lookup_price_wins_over_catalog_price_when_effective() {
                     "found": true,
                     "effective_now": true,
                     "price_e4": 9999,
+                    "scheme_title": "年度专属价",
+                    "effect_from": "2026-01-01",
+                    "effect_to": "2026-12-31",
+                    "unit_name": "箱",
+                    "refreshed_at": "2026-12-03T22:00:00Z",
                 }}),
             ));
         }
@@ -348,6 +353,14 @@ async fn bridge_lookup_price_wins_over_catalog_price_when_effective() {
     // 9999 e4 = 0.9999 元，整数分按定长截断规则取 99 分；档案价 12.5 不生效，
     // 价格来自 lookup 即证明查询走了取价镜像且仅此一次。
     assert_eq!(product.price_cents, 99);
+    assert_eq!(product.price_source, Some("scheme"));
+    let scheme = product.scheme.as_ref().unwrap();
+    assert_eq!(scheme.price_cents, 99);
+    assert_eq!(scheme.scheme_title.as_deref(), Some("年度专属价"));
+    assert_eq!(scheme.effect_from.as_deref(), Some("2026-01-01"));
+    assert_eq!(scheme.effect_to.as_deref(), Some("2026-12-31"));
+    assert_eq!(scheme.unit_name.as_deref(), Some("箱"));
+    assert_eq!(scheme.refreshed_at.as_deref(), Some("2026-12-03T22:00:00Z"));
 }
 
 #[tokio::test]
@@ -1108,6 +1121,121 @@ async fn workbook(app: &Router, uri: &str) -> ZipArchive<Cursor<Vec<u8>>> {
     );
     let content = reply.into_body().collect().await.unwrap().to_bytes();
     ZipArchive::new(Cursor::new(content.to_vec())).unwrap()
+}
+
+#[tokio::test]
+async fn customer_catalog_hides_scheme_details_but_keeps_price_source() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let customer = auth
+        .issue(Identity {
+            username: "shop-1".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: auth::AccountAccess {
+                customer_id: Some(1),
+            },
+        })
+        .await;
+    let customer_cookie = format!("sales_session={customer}");
+    let staff = auth
+        .issue(Identity {
+            username: "sales-1".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let staff_cookie = format!("sales_session={staff}");
+    let router = app(
+        AppState {
+            db,
+            catalog: Catalog::Demo,
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let input = json!({
+        "request_id": Uuid::new_v4(),
+        "customer_id": 1,
+        "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+        "items": [{"product_id": 1, "quantity": 10}]
+    });
+
+    // 客户身份：/api/products 不含 scheme；/api/quote 行不含方案名称与有效期窗口；
+    // 但 price_source 保留，客户仍能区分客户专属价与档案价。
+    let products = respond_with_cookie(
+        &router,
+        "/api/products?customer_id=1",
+        None,
+        Some(&customer_cookie),
+    )
+    .await
+    .into_body()
+    .collect()
+    .await
+    .unwrap()
+    .to_bytes();
+    let products: Value = serde_json::from_slice(&products).unwrap();
+    let product = &products[0];
+    assert_eq!(product["price_source"], "catalog");
+    assert!(product.get("scheme").is_none());
+    for key in ["scheme_title", "effect_from", "effect_to", "refreshed_at"] {
+        assert!(product.get(key).is_none(), "products 含 {key}");
+    }
+    let quote = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(input.clone()),
+        Some(&customer_cookie),
+    )
+    .await;
+    assert_eq!(quote.status(), StatusCode::OK);
+    let quote: Value =
+        serde_json::from_slice(&quote.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let line = &quote["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| !line["gift"].as_bool().unwrap_or(false))
+        .unwrap()
+        .clone();
+    assert_eq!(line["price_source"], "catalog");
+    for key in ["scheme_title", "effect_from", "effect_to", "refreshed_at"] {
+        assert!(line.get(key).is_none(), "quote 行含 {key}");
+    }
+
+    // 员工身份：价格来源字段仍然完整返回。
+    let products = respond_with_cookie(
+        &router,
+        "/api/products?customer_id=1",
+        None,
+        Some(&staff_cookie),
+    )
+    .await
+    .into_body()
+    .collect()
+    .await
+    .unwrap()
+    .to_bytes();
+    let products: Value = serde_json::from_slice(&products).unwrap();
+    assert_eq!(products[0]["price_source"], "catalog");
+    let quote = respond_with_cookie(&router, "/api/quote", Some(input), Some(&staff_cookie)).await;
+    assert_eq!(quote.status(), StatusCode::OK);
+    let quote: Value =
+        serde_json::from_slice(&quote.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let line = &quote["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| !line["gift"].as_bool().unwrap_or(false))
+        .unwrap()
+        .clone();
+    assert_eq!(line["price_source"], "catalog");
 }
 
 fn xml(workbook: &mut ZipArchive<Cursor<Vec<u8>>>, part: &str) -> String {

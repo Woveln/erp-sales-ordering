@@ -342,6 +342,12 @@
 .order-dialog-section .detail-actions { padding: 0; align-items: center; }
 .order-dialog-section .table-scroll { margin-block-start: 0.5rem; }
 
+/* ---------- 合同预览明细字段状态表（复用表格与徽标变量） ---------- */
+.detail-status { min-inline-size: 52rem; }
+.detail-status th { white-space: nowrap; }
+.detail-status td { vertical-align: middle; white-space: nowrap; }
+.detail-status .badge { margin: 0.125rem 0.25rem 0.125rem 0; }
+
 /* ---------- 状态徽标 ---------- */
 .badge { box-shadow: inset 0 0 0 1px rgb(24 39 45 / 7%); }
 .badge.approved { background: #e3f3e8; color: #14603f; }

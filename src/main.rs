@@ -360,6 +360,12 @@ impl Snapshot {
                 line.policy = None;
                 line.rule_source = None;
                 line.catalog_price_cents = None;
+                // 方案内部信息（名称与有效期窗口）只属员工视图；
+                // 客户保留 price_source/price_note/unit_name 用于徽标展示。
+                line.scheme_title = None;
+                line.effect_from = None;
+                line.effect_to = None;
+                line.refreshed_at = None;
             }
         }
         self
@@ -893,9 +899,17 @@ async fn products(
             catalog::CatalogRead::Cached,
         )
         .await?;
+    // 客户身份不返回方案内部信息，保留价格来源与原因供徽标展示。
+    let customer = identity.customer();
     Ok(Json(
         rows.into_iter()
-            .filter(|p| identity.customer().is_none() || p.price_cents > 0)
+            .map(|mut p| {
+                if customer.is_some() {
+                    p.scheme = None;
+                }
+                p
+            })
+            .filter(|p| customer.is_none() || p.price_cents > 0)
             .collect(),
     ))
 }
