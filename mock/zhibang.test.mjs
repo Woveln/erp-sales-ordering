@@ -49,7 +49,7 @@ test('mock logs requests without credentials and models catalog, contracts and d
   }
   assert.deepEqual(detail.body.Data.contractlist.map(line => line.num1), [10, 2])
   assert.equal(detail.body.Data.contractlist[1].Intro, '搭赠')
-  assert.equal(detail.body.Data.contractlist[0]['!B__SysCusmf_0_11001_4090_0'], null)
+  assert.equal(detail.body.Data.contractlist[0].sysIcusIInheritIdIidI4090, '')
   assert.equal(detail.body.Data.contractlist[1].IsGift, '否')
   // 明细自定义字段与 IsGift 被 OpenAPI 静默忽略：上传值不回显。
   assert.equal(logs.find(log => log.path === paths.contractAdd && log.code === 200).request.items[1].quantity, 2)

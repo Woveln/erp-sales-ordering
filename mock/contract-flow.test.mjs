@@ -771,7 +771,8 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   const notes = preview.contract_write_notes
   assert.ok(Array.isArray(notes) && notes.length >= 1, JSON.stringify(notes))
   assert(notes.some(note => note.includes('赠送标记（IsGift）')))
-  assert(notes.some(note => note.includes('合计运费（!B__SysCusmf_0_11001_4091_0）')))
+  assert(notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')))
+  assert(notes.some(note => note.includes('合计运费（sysIcusIInheritIdIidI4091）')))
   // 每行本地口径与映射状态：payload 已提交建议性键 → 状态为「已写入」。
   const statusLine = preview.detail_status[0]
   assert.equal(statusLine.business_type, '正常')

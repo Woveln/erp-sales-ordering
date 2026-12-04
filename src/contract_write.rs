@@ -1260,15 +1260,15 @@ mod tests {
             serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
         config["detail_fields"] = json!({
             "points": "Points",
-            "business_type": "!B__SysCusmf_0_11001_4102_0",
+            "business_type": "sysIcusIInheritIdIidI4102",
             "gift_flag": "IsGift",
-            "freight_unit": "!B__SysCusmf_0_11001_4090_0",
-            "freight_total": "!B__SysCusmf_0_11001_4091_0",
-            "rebate_unit": "!B__SysCusmf_0_11001_4092_0",
-            "rebate_total": "!B__SysCusmf_0_11001_4093_0",
-            "discount_policy": "!B__SysCusmf_0_11001_4089_0",
-            "freight_pay_mode": "!B__SysCusmf_0_11001_4088_0",
-            "logistics_company": "!B__SysCusmf_0_11001_4023_0"
+            "freight_unit": "sysIcusIInheritIdIidI4090",
+            "freight_total": "sysIcusIInheritIdIidI4091",
+            "rebate_unit": "sysIcusIInheritIdIidI4092",
+            "rebate_total": "sysIcusIInheritIdIidI4093",
+            "discount_policy": "sysIcusIInheritIdIidI4089",
+            "freight_pay_mode": "sysIcusIInheritIdIidI4088",
+            "logistics_company": "sysIcusIInheritIdIidI4023"
         });
         Settings::configure(Some(config.to_string()))
             .unwrap()
@@ -1298,14 +1298,14 @@ mod tests {
         };
         let mut payload = json!({});
         settings.fill_detail_fields(&mut payload, &sale_line, &context);
-        assert_eq!(payload["!B__SysCusmf_0_11001_4102_0"], "正常");
+        assert_eq!(payload["sysIcusIInheritIdIidI4102"], "正常");
         assert_eq!(payload["IsGift"], "否");
-        assert_eq!(payload["!B__SysCusmf_0_11001_4090_0"], "2.50");
-        assert_eq!(payload["!B__SysCusmf_0_11001_4091_0"], "5.00");
-        assert_eq!(payload["!B__SysCusmf_0_11001_4092_0"], "1.20");
-        assert_eq!(payload["!B__SysCusmf_0_11001_4093_0"], "2.40");
-        assert_eq!(payload["!B__SysCusmf_0_11001_4088_0"], "客户承担客户自付");
-        assert!(payload.get("!B__SysCusmf_0_11001_4023_0").is_none());
+        assert_eq!(payload["sysIcusIInheritIdIidI4090"], "2.50");
+        assert_eq!(payload["sysIcusIInheritIdIidI4091"], "5.00");
+        assert_eq!(payload["sysIcusIInheritIdIidI4092"], "1.20");
+        assert_eq!(payload["sysIcusIInheritIdIidI4093"], "2.40");
+        assert_eq!(payload["sysIcusIInheritIdIidI4088"], "客户承担客户自付");
+        assert!(payload.get("sysIcusIInheritIdIidI4023").is_none());
 
         let gift_line = snapshot_line(json!({
             "product_id": 2, "code": "TEST-B", "name": "搭赠商品", "unit": "箱",
@@ -1319,28 +1319,28 @@ mod tests {
         };
         let mut gift_payload = json!({});
         settings.fill_detail_fields(&mut gift_payload, &gift_line, &gift_context);
-        assert_eq!(gift_payload["!B__SysCusmf_0_11001_4102_0"], "赠送");
+        assert_eq!(gift_payload["sysIcusIInheritIdIidI4102"], "赠送");
         assert_eq!(gift_payload["IsGift"], "是");
-        assert_eq!(gift_payload["!B__SysCusmf_0_11001_4090_0"], "3.00");
-        assert_eq!(gift_payload["!B__SysCusmf_0_11001_4091_0"], "9.00");
-        assert_eq!(gift_payload["!B__SysCusmf_0_11001_4089_0"], "买10送1");
-        assert!(gift_payload.get("!B__SysCusmf_0_11001_4092_0").is_none());
-        assert!(gift_payload.get("!B__SysCusmf_0_11001_4088_0").is_none());
+        assert_eq!(gift_payload["sysIcusIInheritIdIidI4090"], "3.00");
+        assert_eq!(gift_payload["sysIcusIInheritIdIidI4091"], "9.00");
+        assert_eq!(gift_payload["sysIcusIInheritIdIidI4089"], "买10送1");
+        assert!(gift_payload.get("sysIcusIInheritIdIidI4092").is_none());
+        assert!(gift_payload.get("sysIcusIInheritIdIidI4088").is_none());
 
         let sent = json!({"contractList": [payload, gift_payload]});
         let saved_empty = json!({"contractlist": [{}, {}]});
         let conflicts = settings.advisory_conflicts(&saved_empty, &sent);
-        assert!(conflicts.contains(&("业务类型", "!B__SysCusmf_0_11001_4102_0")));
+        assert!(conflicts.contains(&("业务类型", "sysIcusIInheritIdIidI4102")));
         assert!(conflicts.contains(&("赠送标记", "IsGift")));
-        assert!(conflicts.contains(&("合计运费", "!B__SysCusmf_0_11001_4091_0")));
+        assert!(conflicts.contains(&("合计运费", "sysIcusIInheritIdIidI4091")));
         let saved_written = json!({"contractlist": [
-            {"!B__SysCusmf_0_11001_4102_0": "正常", "IsGift": "否",
-             "!B__SysCusmf_0_11001_4090_0": "2.50", "!B__SysCusmf_0_11001_4091_0": "5.00",
-             "!B__SysCusmf_0_11001_4092_0": "1.20", "!B__SysCusmf_0_11001_4093_0": "2.40",
-             "!B__SysCusmf_0_11001_4088_0": "客户承担客户自付"},
-            {"!B__SysCusmf_0_11001_4102_0": "赠送", "IsGift": "是",
-             "!B__SysCusmf_0_11001_4090_0": "3.00", "!B__SysCusmf_0_11001_4091_0": "9.00",
-             "!B__SysCusmf_0_11001_4089_0": "买10送1"}
+            {"sysIcusIInheritIdIidI4102": "正常", "IsGift": "否",
+             "sysIcusIInheritIdIidI4090": "2.50", "sysIcusIInheritIdIidI4091": "5.00",
+             "sysIcusIInheritIdIidI4092": "1.20", "sysIcusIInheritIdIidI4093": "2.40",
+             "sysIcusIInheritIdIidI4088": "客户承担客户自付"},
+            {"sysIcusIInheritIdIidI4102": "赠送", "IsGift": "是",
+             "sysIcusIInheritIdIidI4090": "3.00", "sysIcusIInheritIdIidI4091": "9.00",
+             "sysIcusIInheritIdIidI4089": "买10送1"}
         ]});
         assert!(
             settings
@@ -1360,8 +1360,8 @@ mod tests {
         assert!(error.1.contains("同时映射到 积分 与 赠送标记"));
 
         config["detail_fields"] = json!({
-            "business_type": "!B__SysCusmf_0_11001_4102_0",
-            "freight_pay_mode": "!B__SysCusmf_0_11001_4102_0"
+            "business_type": "sysIcusIInheritIdIidI4102",
+            "freight_pay_mode": "sysIcusIInheritIdIidI4102"
         });
         let error = Settings::configure(Some(config.to_string()))
             .err()

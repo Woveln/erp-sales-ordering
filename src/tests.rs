@@ -3260,7 +3260,7 @@ async fn contract_preview_reports_detail_status_and_write_notes() {
     .unwrap();
     sqlx::query(
         "INSERT INTO contract_write_notes(order_id,kind,detail,created_at)
-         VALUES('detail','detail_field','智邦未回写明细字段：业务类型（!B__SysCusmf_0_11001_4102_0）','2026-12-01T00:00:00+08:00')",
+         VALUES('detail','detail_field','智邦未回写明细字段：业务类型（sysIcusIInheritIdIidI4102）','2026-12-01T00:00:00+08:00')",
     )
     .execute(&db)
     .await

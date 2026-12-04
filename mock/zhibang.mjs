@@ -244,14 +244,17 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           taxRate: line.TaxRate, isTax: line.IsTax,
           IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',
         })).map(line => ({ ...line,
-          // 生产实测：明细自定义字段与 IsGift 未回写（OpenAPI 静默忽略），详情固定为空值。
-          '!B__SysCusmf_0_11001_4088_0': null,
-          '!B__SysCusmf_0_11001_4089_0': null,
-          '!B__SysCusmf_0_11001_4090_0': null,
-          '!B__SysCusmf_0_11001_4091_0': null,
-          '!B__SysCusmf_0_11001_4092_0': null,
-          '!B__SysCusmf_0_11001_4093_0': null,
-          '!B__SysCusmf_0_11001_4023_0': null, IsGift: '否' })),
+          // 生产实测：明细自定义字段键为 sysIcusIInheritIdIidI<id>，contract/add 静默忽略后
+          // 详情固定返回空字符串；IsGift 为内置键，固定「否」。
+          sysIcusIInheritIdIidI4088: '',
+          sysIcusIInheritIdIidI4089: '',
+          sysIcusIInheritIdIidI4090: '',
+          sysIcusIInheritIdIidI4091: '',
+          sysIcusIInheritIdIidI4092: '',
+          sysIcusIInheritIdIidI4093: '',
+          sysIcusIInheritIdIidI4023: '',
+          sysIcusIInheritIdIidI4102: '',
+          sysIcusIInheritIdIidI4103: '', IsGift: '否' })),
       },
     })
   }

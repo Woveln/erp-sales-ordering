@@ -2,22 +2,32 @@
 
 本文记录原点销售开单对智邦合同**明细级自定义字段**的适配结论：字段清单、实测限制、配置方法与本系统的兜底策略。字段键以原点生物生产实例（`http://erp.example.invalid:8080`）实测为准；其他实例请以该实例在线 OpenAPI 帮助页（`http://<智邦主机>:<端口>/sysn/view/OpenApi/help.ashx`）实时生成的字段表为准，不要照抄本文键名。
 
-## 明细自定义字段清单
+## 键名形态区分（重要）
 
-智邦明细自定义字段的键名格式为 `sysIcusIInheritIdIidI<id>`（上传）与 `!B__SysCusmf_0_11001_<id>_0`（详情返回/配置映射），另有内置 `IsGift` 键。
+智邦合同自定义字段在**合同头**与**合同明细**两处的键名形态不同，配置映射前必须先区分：
+
+| 位置 | 键名形态 | 原点实例示例 | 出现位置 |
+| --- | --- | --- | --- |
+| 合同头 | `!B__SysCusmf_0_11001_<id>_0` | `…510_0`（运费参考）、`…3972_0`（订单确认返利金额）、`…3973_0`（搭赠说明）、`…3974_0`（运费承担方式）、`…506_0`（业务类型） | `contract/add` 报文顶层与 `contract/detail` 的 `Data` 顶层 |
+| 合同明细 | `sysIcusIInheritIdIidI<id>` | `sysIcusIInheritIdIidI4102`（业务类型）、`sysIcusIInheritIdIidI4091`（合计运费）等 | `contract/add` 报文明细行与 `contract/detail` 的 `Data.contractlist[i]` |
+| 合同明细（内置） | `IsGift` | 是否赠品，取值「是」/「否」 | 明细行内置键，不是自定义字段，详情只读返回 |
+
+**查法**：对已有合同执行 `POST /webapi/v3/sales/contract/detail`（报文 `{"ord": <合同ID>}`），看 `Data` 顶层与 `Data.contractlist[0]` 各自出现哪些键——合同头自定义键只出现在顶层，明细自定义键只出现在明细行里。不要把合同头的 `!B__SysCusmf_…` 键配置到明细映射上：生产实例不存在该形态的明细键，配置后写入不被接受、回查永远不一致。
+
+## 明细自定义字段清单
 
 | 本系统逻辑键 | 逻辑含义 | 原点实例键 | 智邦控件 | 可选值 |
 | --- | --- | --- | --- | --- |
-| `business_type` | 业务类型 | `!B__SysCusmf_0_11001_4102_0` | 下拉 | 正常、赠送、样品、促销、客情关系、补损、市场活动、展会样品 |
+| `business_type` | 业务类型 | `sysIcusIInheritIdIidI4102` | 下拉 | 正常、赠送、样品、促销、客情关系、补损、市场活动、展会样品 |
 | `gift_flag` | 赠品标记 | `IsGift`（内置） | 内置 | 是、否 |
-| `discount_policy` | 优惠政策 | `!B__SysCusmf_0_11001_4089_0` | 下拉 | 无、10送1、10送2、15送1、20送1 |
-| `freight_unit` | 单件运费 | `!B__SysCusmf_0_11001_4090_0` | 数值 | — |
-| `freight_total` | 合计运费 | `!B__SysCusmf_0_11001_4091_0` | 公式（数量×单件运费） | — |
-| `rebate_unit` | 单件返利 | `!B__SysCusmf_0_11001_4092_0` | 数值 | — |
-| `rebate_total` | 合计返利 | `!B__SysCusmf_0_11001_4093_0` | 公式 | — |
-| `freight_pay_mode` | 运费支付方式 | `!B__SysCusmf_0_11001_4088_0` | 下拉 | 公司承担公司自付、公司承担客户代付、客户承担公司代付、客户承担客户自付（与合同头 `freight_mode`（键 `…3974_0`）一致） |
-| `logistics_company` | 物流公司 | `!B__SysCusmf_0_11001_4023_0` | 文本 | 本地快照暂无数据源，映射保留但暂不写值 |
-| （无映射） | 业务类型第二处 | `!B__SysCusmf_0_11001_4103_0` | 下拉 | 详情返回但网格不显示，仅核对参考 |
+| `discount_policy` | 优惠政策 | `sysIcusIInheritIdIidI4089` | 下拉 | 无、10送1、10送2、15送1、20送1 |
+| `freight_unit` | 单件运费 | `sysIcusIInheritIdIidI4090` | 数值 | — |
+| `freight_total` | 合计运费 | `sysIcusIInheritIdIidI4091` | 公式（数量×单件运费） | — |
+| `rebate_unit` | 单件返利 | `sysIcusIInheritIdIidI4092` | 数值 | — |
+| `rebate_total` | 合计返利 | `sysIcusIInheritIdIidI4093` | 公式 | — |
+| `freight_pay_mode` | 运费支付方式 | `sysIcusIInheritIdIidI4088` | 下拉 | 公司承担公司自付、公司承担客户代付、客户承担公司代付、客户承担客户自付（与合同头 `freight_mode`（键 `…3974_0`）一致） |
+| `logistics_company` | 物流公司 | `sysIcusIInheritIdIidI4023` | 文本 | 本地快照暂无数据源，映射保留但暂不写值 |
+| （无映射） | 业务类型第二处 | `sysIcusIInheritIdIidI4103` | 下拉 | 详情返回但网格不显示，仅核对参考 |
 
 ## 实测结论：明细级写入被 OpenAPI 静默忽略
 
@@ -28,7 +38,7 @@
 3. 旧版 mobile 合同新增接口同样写不进明细自定义字段。
 4. `approve`/`edit` 类接口只能审批或编辑既有字段，不能补写明细自定义字段。
 5. Web 表单复刻（模拟浏览器提交）不被采纳。
-6. 合同详情对 `4088–4103` 与 `IsGift` 的返回为固定空值/「否」，即使该行是零价赠品行。
+6. 合同详情对 `4088–4103` 与 `IsGift` 的返回为固定空字符串/「否」，即使该行是零价赠品行。
 
 结论：**当前实例明细级自定义字段实际不可写**，配置映射后写入动作本身不报错，但回查永远为空。本系统据此设计了「建议性（advisory）映射 + 回查告警」机制，不阻断开单链路。
 
@@ -45,15 +55,15 @@
     "storage_location": "LocationName",
     "outbound_method": "DeliveryMethod",
     "points": "Points",
-    "business_type": "!B__SysCusmf_0_11001_4102_0",
+    "business_type": "sysIcusIInheritIdIidI4102",
     "gift_flag": "IsGift",
-    "discount_policy": "!B__SysCusmf_0_11001_4089_0",
-    "freight_unit": "!B__SysCusmf_0_11001_4090_0",
-    "freight_total": "!B__SysCusmf_0_11001_4091_0",
-    "rebate_unit": "!B__SysCusmf_0_11001_4092_0",
-    "rebate_total": "!B__SysCusmf_0_11001_4093_0",
-    "freight_pay_mode": "!B__SysCusmf_0_11001_4088_0",
-    "logistics_company": "!B__SysCusmf_0_11001_4023_0"
+    "discount_policy": "sysIcusIInheritIdIidI4089",
+    "freight_unit": "sysIcusIInheritIdIidI4090",
+    "freight_total": "sysIcusIInheritIdIidI4091",
+    "rebate_unit": "sysIcusIInheritIdIidI4092",
+    "rebate_total": "sysIcusIInheritIdIidI4093",
+    "freight_pay_mode": "sysIcusIInheritIdIidI4088",
+    "logistics_company": "sysIcusIInheritIdIidI4023"
   }
 }
 ```
@@ -67,27 +77,26 @@
 注意：
 
 - 建议性键与严格键**不得使用同一个智邦键**，同一智邦键也不得映射到两个逻辑键；保存配置时重复会被明确拒绝（错误信息指明冲突的两个逻辑键）。
+- 明细映射的值必须是 `sysIcusIInheritIdIidI<id>` 形态（`gift_flag` 用内置 `IsGift`）；合同头形态的 `!B__SysCusmf_…` 键属于 `header_fields` 与 `ZHIBANG_CONTRACT_POLICY_FIELDS`，不要混用。
 - 内置默认配置（`zhibang-contract-defaults.json`）的建议性映射**留空**：原点实例明细级写不进去，默认不产生无意义的写入与告警。
-- `freight_pay_mode` 写入的是订单快照的运费承担方式文本，必须与智邦实例下拉文本完全一致才能在界面上显示；不一致时智邦通常静默丢弃（见上）。
 
 ## 写入语义与回查告警
 
-- 严格键（辅助单位、辅助数量、仓库、库位、出库方式、积分）语义不变：关联前严格核对，回查不一致**拒绝关联**。
-- 建议性键（上表九个逻辑键）写入合同报文；关联前核对到「报文有值、回查为空」时**不拒绝关联**，改为在 `contract_write_notes` 表记录告警（`kind=detail_field`），订单详情与合同预览显示「智邦未回写明细字段：<名称>（<键>）」。
-- 合同预览接口（`contract-preview`）同时返回 `detail_status`：每行本地口径（业务类型、数量、单价、金额、运费、返利）与每个已映射明细字段的智邦回写状态（已写入 / 未写入 / 未映射）。
+- 建议性键随合同报文明细行提交，但**不参与关联前的严格核对**（严格键语义不变：回查不一致仍拒绝关联）。
+- 提交回查后，建议性键回查值与写入值不一致（含详情固定空值）时，订单记录告警（`contract_write_notes` 表，`kind=detail_field`），并在订单详情与合同预览显示「智邦未回写明细字段：<名称>（<键>）」；合同仍正常关联。
+- 合同预览每行展示「本地口径」（业务类型、数量、单价、金额、运费、返利）与每个已映射明细字段的智邦回写状态（已写入/未写入/未映射）。
 
 ## 限制与兜底
 
-明细级字段当前写不进，可写兜底为合同头 + 备注 + 明细 Intro：
+明细级当前写不进去，生产可用的兜底口径全部在合同头与明细内置列：
 
-| 想表达的信息 | 实际落点 | 说明 |
+| 兜底位置 | 内容 | 键 |
 | --- | --- | --- |
-| 业务类型（正常/赠送） | 明细 `Intro` 前缀 + 合同头 `gift_summary`（键 `…3973_0`） | 赠品行 Intro 写「搭赠｜<政策>」（前缀可用 `gift_intro_prefix` 配置），搭赠摘要写「搭赠 N 行，数量及政策见赠品明细」 |
-| 返利合计 | 合同头 `rebate_amount`（键 `…3972_0`） | 订单确认返利，元 |
-| 搭赠摘要 | 合同头 `gift_summary`（键 `…3973_0`） | — |
-| 运费参考 | 合同头 `freight_amount`（键 `…510_0`） | 不计入合同金额，不写原生 `Extras` |
-| 运费承担方式 | 合同头 `freight_mode`（键 `…3974_0`） | 信息留痕，不改变金额口径 |
-| 订单备注 | 智邦原生 `Remark` | — |
-| 搭赠政策（行级） | 明细 `Intro` | 唯一可落地的行级文本通道 |
+| 明细 `Intro` | 搭赠行前缀（`gift_intro_prefix` 默认「搭赠」）+ 政策文本 | 内置 |
+| 合同头 | 订单确认返利金额 | `!B__SysCusmf_0_11001_3972_0` |
+| 合同头 | 搭赠说明 | `!B__SysCusmf_0_11001_3973_0` |
+| 合同头 | 运费参考 | `!B__SysCusmf_0_11001_510_0` |
+| 合同头 | 运费承担方式 | `!B__SysCusmf_0_11001_3974_0` |
+| 合同头 | 备注（整单备注） | 原生 `Remark` |
 
-本系统合同金额、返利、运费口径不受影响：金额一律整数分，快照为准；智邦合同金额只含商品应收。
+待智邦 OpenAPI 支持明细自定义字段写入后，只需按实际键名配置 `detail_fields` 建议性键即可生效，本系统代码无需改动；届时回查不再为空，告警自然消失。
