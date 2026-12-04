@@ -51,6 +51,12 @@ test('mock logs requests without credentials and models catalog, contracts and d
   assert.equal(detail.body.Data.contractlist[1].Intro, '搭赠')
   assert.equal(detail.body.Data.contractlist[0].sysIcusIInheritIdIidI4090, '')
   assert.equal(detail.body.Data.contractlist[1].IsGift, '否')
+  // 实测：合同头 506_0（业务类型）写入同样被静默忽略——add 成功但详情不回写。
+  const withHeaderType = { ...contract, HTId: 'MOCK-02', [mockContractFields.businessType]: '正常' }
+  assert.equal(post(paths.contractAdd, withHeaderType, headers).body.Code, 200)
+  const headerTypeDetail = post(paths.contractDetail,
+    { ord: list(paths.contractList, { htbh: 'MOCK-02' }).body.body.source.table.rows[0][0] }, headers)
+  assert.equal(headerTypeDetail.body.Data[mockContractFields.businessType], undefined)
   // 明细自定义字段与 IsGift 被 OpenAPI 静默忽略：上传值不回显。
   assert.equal(logs.find(log => log.path === paths.contractAdd && log.code === 200).request.items[1].quantity, 2)
   const logOutput = JSON.stringify(logs)

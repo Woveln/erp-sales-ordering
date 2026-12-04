@@ -74,7 +74,7 @@ const CONTRACT_WRITE = {
   })),
   detail_unit: 'Unit', detail_discount: 'Concessions',
   header_fields: {
-    department: 'DepartmentName', business_type: '!B__SysCusmf_0_11001_506_0',
+    department: 'DepartmentName',
     salesperson: 'SalesPersonName', recipient: 'DeliveryRecipient',
     recipient_phone: 'DeliveryPhone',
   },

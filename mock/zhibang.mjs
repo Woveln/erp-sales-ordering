@@ -18,6 +18,8 @@ export const mockContractFields = {
   giftSummary: '!B__SysCusmf_0_11001_9002_0',
   freightAmount: '!B__SysCusmf_0_11001_9003_0',
   freightMode: '!B__SysCusmf_0_11001_9004_0',
+  // 生产实例 OpenAPI 对合同头 506_0（业务类型）静默忽略：写入返回 200 但详情不回写，
+  // mock 同样不保存不回显，常量仅保留供告警路径断言使用。
   businessType: '!B__SysCusmf_0_11001_506_0',
 }
 
@@ -210,8 +212,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       // 静默忽略：返回成功但合同详情里这些键全为空。mock 复刻同一行为。
       items = items.map(line => Object.fromEntries(Object.entries(line)
         .filter(([key]) => !key.startsWith('sysIcusIInheritIdIidI') && key !== 'IsGift')))
+      // 实测合同头 506_0（业务类型）写入同样被静默忽略：详情不回写，mock 直接丢弃。
       const policy = Object.fromEntries(Object.keys(body)
-        .filter(key => key.startsWith('!B__SysCusmf_')).map(key => [key, body[key]]))
+        .filter(key => key.startsWith('!B__SysCusmf_') && key !== mockContractFields.businessType)
+        .map(key => [key, body[key]]))
       const headerFields = Object.fromEntries(Object.entries(body)
         .filter(([key]) => !['HTId', 'Title', 'CompanyName', 'DeliveryAddress', 'DeliveryWay', 'Remark',
           'contractList', 'SignDate', 'BeginDate', 'SortName', 'StatusName', 'Currency',

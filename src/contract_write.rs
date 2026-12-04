@@ -293,14 +293,23 @@ impl Settings {
         &self,
         saved: &Value,
         sent: &Value,
-    ) -> Vec<(&'static str, &str)> {
+    ) -> Vec<(&'static str, &'static str, &str)> {
+        let mut conflicts = Vec::new();
+        // 合同头业务类型：实测原点实例不回写，缺失或不一致只告警，不阻断关联。
+        if let Some(field) = self.header_fields.business_type.as_deref()
+            && let Some(expected) = sent.get(field)
+            && !is_absent_value(expected)
+            && contract_detail_value(saved, field)
+                .is_none_or(|actual| !equivalent_value(actual, expected))
+        {
+            conflicts.push(("header_field", "业务类型", field));
+        }
         let Some(sent_rows) = sent.get("contractList").and_then(Value::as_array) else {
-            return Vec::new();
+            return conflicts;
         };
         let Some(saved_rows) = saved.get("contractlist").and_then(Value::as_array) else {
-            return Vec::new();
+            return conflicts;
         };
-        let mut conflicts = Vec::new();
         for (label, field) in self.mapped_detail_labels() {
             let mismatched = sent_rows.len() != saved_rows.len()
                 || sent_rows
@@ -316,7 +325,7 @@ impl Settings {
                         }
                     });
             if mismatched {
-                conflicts.push((label, field));
+                conflicts.push(("detail_field", label, field));
             }
         }
         conflicts
@@ -531,6 +540,7 @@ impl Settings {
         if self.invoice_name(header).is_none() {
             return Err(Error::bad("本单票据类型和税率不在智邦配置中，请重新选择"));
         }
+        // 业务类型为建议性键：未映射不再拒绝写入（映射后仅做回查告警）。
         for (value, field, label) in [
             (
                 &header.department,
@@ -541,11 +551,6 @@ impl Settings {
                 &header.salesperson,
                 self.header_fields.salesperson.as_ref(),
                 "销售人员",
-            ),
-            (
-                &header.business_type,
-                self.header_fields.business_type.as_ref(),
-                "业务类型",
             ),
             (
                 &header.recipient,
@@ -750,7 +755,6 @@ impl Settings {
         let mapped_header_fields = [
             self.header_fields.department.as_deref(),
             self.header_fields.salesperson.as_deref(),
-            self.header_fields.business_type.as_deref(),
             self.header_fields.recipient.as_deref(),
             self.header_fields.recipient_phone.as_deref(),
         ];
@@ -1194,12 +1198,18 @@ async fn submit_order(
     .bind(snapshot.confirmed_rebate())
     .execute(&mut *tx)
     .await?;
-    for (label, field) in &advisory {
+    for (kind, label, field) in &advisory {
+        let detail = if *kind == "header_field" {
+            format!("智邦未回写合同头字段：{label}（{field}）")
+        } else {
+            format!("智邦未回写明细字段：{label}（{field}）")
+        };
         sqlx::query(
-            "INSERT INTO contract_write_notes(order_id,kind,detail,created_at) VALUES(?,'detail_field',?,?)",
+            "INSERT INTO contract_write_notes(order_id,kind,detail,created_at) VALUES(?,?,?,?)",
         )
         .bind(&id)
-        .bind(format!("智邦未回写明细字段：{label}（{field}）"))
+        .bind(kind)
+        .bind(detail)
         .bind(now.to_rfc3339())
         .execute(&mut *tx)
         .await?;
@@ -1330,9 +1340,9 @@ mod tests {
         let sent = json!({"contractList": [payload, gift_payload]});
         let saved_empty = json!({"contractlist": [{}, {}]});
         let conflicts = settings.advisory_conflicts(&saved_empty, &sent);
-        assert!(conflicts.contains(&("业务类型", "sysIcusIInheritIdIidI4102")));
-        assert!(conflicts.contains(&("赠送标记", "IsGift")));
-        assert!(conflicts.contains(&("合计运费", "sysIcusIInheritIdIidI4091")));
+        assert!(conflicts.contains(&("detail_field", "业务类型", "sysIcusIInheritIdIidI4102")));
+        assert!(conflicts.contains(&("detail_field", "赠送标记", "IsGift")));
+        assert!(conflicts.contains(&("detail_field", "合计运费", "sysIcusIInheritIdIidI4091")));
         let saved_written = json!({"contractlist": [
             {"sysIcusIInheritIdIidI4102": "正常", "IsGift": "否",
              "sysIcusIInheritIdIidI4090": "2.50", "sysIcusIInheritIdIidI4091": "5.00",
@@ -1345,6 +1355,34 @@ mod tests {
         assert!(
             settings
                 .advisory_conflicts(&saved_written, &sent)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn advisory_header_business_type_warns_but_never_rejects() {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["header_fields"]["business_type"] = json!("!B__SysCusmf_0_11001_506_0");
+        let settings = Settings::configure(Some(config.to_string()))
+            .unwrap()
+            .unwrap();
+        let mut request = contract_request();
+        request["!B__SysCusmf_0_11001_506_0"] = json!("正常");
+        let detail = contract_detail("12.000000000000");
+        // 回查缺失该键：不再严格拒绝，仅产出建议性告警。
+        assert!(settings.verify(&detail, &request, 1200, None).is_ok());
+        assert_eq!(
+            settings.advisory_conflicts(&detail, &request),
+            vec![("header_field", "业务类型", "!B__SysCusmf_0_11001_506_0")]
+        );
+        // 回查一致时不告警；sent 未携带该键时也不告警。
+        let mut written = detail.clone();
+        written["!B__SysCusmf_0_11001_506_0"] = json!("正常");
+        assert!(settings.advisory_conflicts(&written, &request).is_empty());
+        assert!(
+            settings
+                .advisory_conflicts(&detail, &contract_request())
                 .is_empty()
         );
     }
@@ -1561,6 +1599,8 @@ mod tests {
         settings.apply_origin_invoice_defaults().unwrap();
         assert_eq!(settings.invoice_mode, 2);
         assert_eq!(settings.deferred_invoice_mode, None);
+        // 实测 506_0 不回写：内置默认不再映射合同头业务类型。
+        assert_eq!(settings.header_fields.business_type, None);
         let options = settings.invoice_options().unwrap();
         assert_eq!(options.len(), canonical.len());
         for (option, expected) in options.iter().zip(canonical.iter()) {

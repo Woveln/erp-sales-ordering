@@ -318,7 +318,8 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert.equal(fullDetail.Money1, 910)
   assert.equal(fullDetail.Extras, undefined)
   assert.equal(fullDetail.Intro2, '整单备注')
-  assert.equal(fullDetail[mockContractFields.businessType], '促销')
+  // 实测 506_0 不回写且默认配置已不再发送：详情顶层不应出现该键。
+  assert.equal(fullDetail[mockContractFields.businessType], undefined)
   assert.equal(fullDetail.DepartmentName, '销售一部')
   assert.equal(fullDetail.SalesPersonName, 'mock')
   assert.equal(fullDetail.DeliveryRecipient, '张三')
@@ -773,6 +774,8 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   assert(notes.some(note => note.includes('赠送标记（IsGift）')))
   assert(notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')))
   assert(notes.some(note => note.includes('合计运费（sysIcusIInheritIdIidI4091）')))
+  // 默认配置不再映射合同头业务类型：不应产生合同头告警，关联照常成功。
+  assert(!notes.some(note => note.includes('未回写合同头字段')))
   // 每行本地口径与映射状态：payload 已提交建议性键 → 状态为「已写入」。
   const statusLine = preview.detail_status[0]
   assert.equal(statusLine.business_type, '正常')
