@@ -491,14 +491,14 @@ fn demo_product(id: i64, code: &str, name: &str, price_cents: i64) -> Product {
     }
 }
 
-fn unconfigured() -> Error {
+pub(super) fn unconfigured() -> Error {
     Error(
         StatusCode::SERVICE_UNAVAILABLE,
         "请配置智邦档案接口或启动演示模式".into(),
     )
 }
 
-fn upstream(message: &str) -> Error {
+pub(super) fn upstream(message: &str) -> Error {
     Error(StatusCode::BAD_GATEWAY, message.into())
 }
 
@@ -571,6 +571,19 @@ pub(super) struct ProductUnit {
     pub(super) unit_id: i64,
     pub(super) name: String,
     pub(super) price_cents: Option<i64>,
+}
+
+/// Bridge 手动刷新价格方案镜像的结果摘要（POST /v1/price-schemes/refresh）。
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct SchemeSyncSummary {
+    pub(super) reason: String,
+    pub(super) scanned: usize,
+    pub(super) parsed: usize,
+    pub(super) skipped: usize,
+    pub(super) failures: usize,
+    pub(super) schemes: usize,
+    pub(super) duration_ms: u64,
+    pub(super) refreshed_at: Option<String>,
 }
 
 /// 一客一价命中结果：价格之外保留方案信息供开单页展示来源。
@@ -654,7 +667,7 @@ struct CatalogQueryCache {
 }
 
 #[cfg(test)]
-type TestTransport = fn(&str, Value) -> Result<(StatusCode, Value)>;
+pub(super) type TestTransport = fn(&str, Value) -> Result<(StatusCode, Value)>;
 
 #[cfg(test)]
 pub(super) fn test_catalog_unit_fields(transport: TestTransport) -> Catalog {
@@ -1028,7 +1041,7 @@ impl LiveCatalog {
     }
 
     /// Bridge 取价镜像的 GET 通道：无请求体，仅查询参数；鉴权与信封翻译同 send_at。
-    async fn get_at(&self, path: &str, query: &str) -> Result<Value> {
+    pub(super) async fn get_at(&self, path: &str, query: &str) -> Result<Value> {
         #[cfg(test)]
         if let Some(transport) = self.transport {
             // 复用 POST 传输桩：把查询串并进路径，body 用 Null 占位。
@@ -1171,6 +1184,44 @@ impl LiveCatalog {
             unit_name: lookup.unit_name,
             refreshed_at: lookup.refreshed_at,
         }))
+    }
+
+    /// 手动刷新价格方案镜像：代理 Bridge `POST /v1/price-schemes/refresh`。
+    /// Bridge 失败保留旧镜像；`upstream_error` 保留 Bridge 的原始原因（多为智邦
+    /// Web 账号权限或网络问题），并补充排查提示；401 属于 Bridge 令牌配置错误。
+    pub(super) async fn refresh_price_schemes(&self) -> Result<SchemeSyncSummary> {
+        let mut http_status = None;
+        let (status, body) = self
+            .send_at(
+                None,
+                "/v1/price-schemes/refresh",
+                json!({}),
+                None,
+                &mut http_status,
+            )
+            .await?;
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(Error(
+                StatusCode::BAD_GATEWAY,
+                "Bridge 鉴权失败，请核对 ZHIBANG_BRIDGE_TOKEN".into(),
+            ));
+        }
+        if !status.is_success() {
+            let reason = body["error"]["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("Bridge 未返回原因");
+            return Err(Error(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "价格方案同步失败：{reason}。请检查智邦 Web 账号权限与网络，同步期间旧镜像仍可查询"
+                ),
+            ));
+        }
+        let summary: SchemeSyncSummary = serde_json::from_value(body["sync"].clone())
+            .map_err(|_| upstream("智邦 Bridge 同步响应格式无效"))?;
+        Ok(summary)
     }
 
     pub(super) fn validate_url(value: &str) -> Result<String> {

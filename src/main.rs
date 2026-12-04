@@ -11,6 +11,7 @@ mod fulfillment;
 mod launch;
 mod manual_terms;
 mod policy_import;
+mod price_schemes;
 mod rebate_gift_rules;
 mod rebate_types;
 use auth::{Auth, Identity};
@@ -1952,6 +1953,8 @@ fn app(state: AppState, web: PathBuf) -> Router {
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/session", get(auth::current))
         .route("/api/auth/logout", post(auth::logout))
+        .route("/api/price-schemes", get(price_schemes::list))
+        .route("/api/price-schemes/refresh", post(price_schemes::refresh))
         .route("/api/admin/rules", get(rules::list))
         .route(
             "/api/admin/zhibang-settings",
