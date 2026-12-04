@@ -863,3 +863,30 @@ test('unit switch reprices lines by the chosen sales unit and persists unit on s
     items: [{ product_id: 2, quantity: 1, unit_id: 999 }] }, browser)
   assert.equal(badQuote.status, 400)
 })
+
+test('orders without an explicit unit keep the default unit and its scheme price', {
+  skip: skipFullRun,
+}, async () => {
+  const signIn = await ok(mirrorSales, '/api/auth/login',
+    { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: signIn.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(mirrorSales, '/api' + path, data, browser).then(result => result.body)
+
+  // 未传 unit_id 时沿用默认单位（箱）：方案价 12345.67 元照常生效。
+  const input = { request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 2 }],
+    remark: '默认单位下单', delivery_method: 'delivery', address: '苏州模拟收货点' }
+  const quote = await api('/quote', input)
+  const line = quote.lines.find(item => !item.gift)
+  assert.equal(line.price_cents, 1234567)
+  assert.equal(line.price_source, 'scheme')
+  assert.equal(line.unit, '箱')
+  assert.equal(line.unit_id, 7)
+
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const detail = await api('/orders/' + order.id)
+  const savedLine = detail.snapshot.lines.find(item => !item.gift)
+  assert.equal(savedLine.unit_id, 7)
+  assert.equal(savedLine.unit, '箱')
+})
