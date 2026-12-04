@@ -890,3 +890,56 @@ test('orders without an explicit unit keep the default unit and its scheme price
   assert.equal(savedLine.unit_id, 7)
   assert.equal(savedLine.unit, '箱')
 })
+
+test('price scheme page lists mirrored rows, filters and gates refresh', {
+  skip: skipFullRun,
+}, async () => {
+  // 员工登录映射镜像实例：方案 9001「模拟方案」（客户 1 禾川商贸，商品 1 两个单位）。
+  const staffIn = await ok(mirrorSales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const staff = { Cookie: staffIn.headers['set-cookie'][0].split(';')[0] }
+  const staffApi = (path, data) => ok(mirrorSales, '/api' + path, data, staff).then(result => result.body)
+
+  // 1) 列表展平：2 行（两单位），价格解析为分，镜像时间与方案标题齐全。
+  const page = await staffApi('/price-schemes')
+  assert.equal(page.total, 2)
+  assert.equal(page.demo, undefined)
+  assert.ok(page.refreshed_at, '镜像更新时间应存在')
+  const box = page.rows.find(row => row.unit_id === 7)
+  const piece = page.rows.find(row => row.unit_id === 6)
+  assert.ok(box && piece, '两个单位各一行')
+  assert.equal(box.price_cents, 1234567)
+  assert.equal(piece.price_cents, 15000)
+  assert.equal(box.scheme_title, '模拟方案')
+  assert.equal(box.customer_name, '禾川商贸（模拟）')
+  assert.equal(box.product_code, 'P001')
+
+  // 2) 关键字过滤：query=P001 仍命中 2 行；only_active 过滤无期限方案也生效。
+  const filtered = await staffApi('/price-schemes?query=P001')
+  assert.equal(filtered.total, 2)
+  assert.equal(filtered.total_all, 2)
+  const active = await staffApi('/price-schemes?only_active=true')
+  assert.equal(active.total, 2)
+
+  // 3) 客户门户账号不可见（403）。
+  const customerIn = await ok(mirrorSales, '/api/auth/login',
+    { username: 'customer', password: 'mock-sales-customer' })
+  const customer = { Cookie: customerIn.headers['set-cookie'][0].split(';')[0] }
+  const denied = await http(mirrorSales, '/api/price-schemes', undefined, customer)
+  assert.equal(denied.status, 403)
+  assert.equal(denied.body.error, '当前账号无权执行此操作')
+
+  // 4) 管理员触发同步：模拟实例没有价格方案入口，Bridge 返回 502 信封，
+  //    sales 端按既有翻译风格返回「智邦返回 HTTP 错误」，不泄露令牌。
+  const adminIn = await ok(mirrorSales, '/api/auth/login',
+    { username: 'admin', password: 'mock-sales-admin' })
+  const admin = { Cookie: adminIn.headers['set-cookie'][0].split(';')[0] }
+  const refresh = await http(mirrorSales, '/api/price-schemes/refresh', {}, admin)
+  assert.equal(refresh.status, 502)
+  assert.ok(String(refresh.body.error).includes('智邦返回 HTTP 错误'),
+    '错误文案应沿用 Bridge 翻译风格：' + JSON.stringify(refresh.body))
+  assert.ok(!String(refresh.body.error).toLowerCase().includes('bearer'), '不得泄露令牌')
+
+  // 5) 同步失败保留旧镜像：列表仍可查询。
+  const after = await staffApi('/price-schemes')
+  assert.equal(after.total, 2)
+})
