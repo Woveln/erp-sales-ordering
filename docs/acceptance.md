@@ -49,3 +49,39 @@
 
 现场验收原始记录保存在受控资料中，未随本仓库迁移。请在获授权的测试账套按本文件的通用用例重新核验；本说明不构成当前版本的生产验收证据。
 
+## 第四至第七轮交付与验收（#6 / #8 / #10 / #11）
+
+本节记录 2026-12 在 `feat/ops-hardening` 分支完成的第四至第七轮交付与可重复的验收方式；一期验收记录见上文，两者互不替代。
+
+### 交付清单
+
+- **#6 智邦取价镜像与客户价格方案页**：商品价格优先取 Bridge 取价镜像 `GET /v1/price-schemes/lookup`；未命中、方案过期或返回单位与请求不一致时回退智邦档案价并标注来源。新增客户价格方案页，读取 Bridge 镜像列表与方案明细，明细按 4 路并发抓取，展平结果在服务端缓存 60 秒，管理员可手动触发同步。
+- **#8 按单位开单**：`ZHIBANG_CATALOG_FIELDS` 映射整数 `unit_id` 后，商品带出销售单位字典与单位价格字典；开单页可改选单位并按该单位取价试算，订单快照留档 `unit_id` 与所选单位名。
+- **#10 三层端到端联调**：`mock/e2e-stack.mjs` 一键拉起销售开单 → 临时 zhibang-bridge → 模拟智邦三层环境（含整数单位键的取价镜像实例）；`mock/contract-flow.test.mjs` 覆盖开单、审核、合同写入与断线回查、镜像取价、按单位开单、头业务类型等场景。
+- **#11 连接测试改 Bridge 语义、商品取价并发、可强制三层 e2e 与文档收口**：连接测试改为 `GET {地址}/v1/session` 三态（200 令牌有效 / 401、403 令牌无效或缺失 / 其它不可达，含 404 视为 Bridge 版本过旧或地址不对），Bridge 需包含该受鉴权端点，旧版 `/healthz` 免鉴权无法校验令牌；商品列表逐商品取价改为并发上限 4，返回顺序与智邦商品档案行序一致（不按请求输入顺序重排）；`MOCK_TEST_REQUIRE_BRIDGE=1` 强制三层 e2e 失败而非跳过；新增 `scripts/ci.sh` 统一本地检查；`README.md`、`docs/`、`AGENTS.md` 中与当前实现不一致的表述全部修正。
+
+### 验收方式
+
+在仓库根目录运行 `scripts/ci.sh`，一次跑完下列检查，任一步失败立即非零退出并打印失败步骤：
+
+- `cargo fmt --check`：格式检查通过。
+- `cargo clippy --all-targets`：只允许 4 条既有 warning（`src/catalog.rs` needless_borrow、`src/policy_import.rs:625`/`:645` explicit_auto_deref、`src/tests.rs:216` err_expect），新增即失败。
+- `cargo test`：78 项通过。本轮新增 9 项：连接测试 200、401/403、404 版本过旧、传输失败四类结果各 1 项，`probe_request_args` 的令牌不进 argv / 无令牌不带 Authorization 2 项；商品并发取价的档案行序稳定、部分命中逐行回退、部分上游错误整体失败各 1 项。
+- `cd web && node build.mjs`：前端构建通过。
+- `node --test web/query.test.mjs web/pages-smoke.test.mjs`：11 项通过，含页面 SSR 冒烟与连接测试三态文案断言。
+- `node --test mock/zhibang.test.mjs`：1 项通过。
+- `cargo build` 后 `MOCK_TEST_REQUIRE_BRIDGE=1 node --test mock/contract-flow.test.mjs`：三层 e2e 12 项通过、0 跳过；Bridge 二进制缺失或环境起不来时直接失败并打印构建路径与排查提示，不再静默跳过。
+
+注意：`scripts/ci.sh` 的 clippy 检查统计的是 warning 明细行数，超过 4 条即失败；将来接入 CI runner 时直接调用该脚本即可。
+
+### 已知限制
+
+- 智邦 OpenAPI 不能写合同明细自定义字段；赠品行的 `IsGift` 由智邦回读结果决定，零价商品行与 `Intro` 搭赠备注可正确写入，但 `IsGift` 仍可能返回「否」。因此搭赠不做强校验，只在合同核对结果中给出 advisory 告警。
+- 价格方案镜像默认 30 分钟刷新一次，不是实时价；页面展示可能滞后于智邦最新方案。
+- 价格方案页缓存 60 秒，且为进程内单实例缓存；多实例部署时各实例各自缓存，最多滞后 60 秒。
+- 直连智邦模式已移除：`ZHIBANG_URL` 必须是 zhibang-bridge 服务地址，不能通过修改环境变量退回直连。
+
+### 生产只读验收（2026-12-04）
+
+现场验收原始记录保存在受控资料中，未随本仓库迁移。请在获授权的测试账套按本文件的通用用例重新核验；本说明不构成当前版本的生产验收证据。
+

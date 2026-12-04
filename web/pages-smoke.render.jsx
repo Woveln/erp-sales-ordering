@@ -3,7 +3,7 @@ import { renderToString } from 'react-dom/server'
 import { PriceSchemes, buildSchemeQuery } from './src/price-schemes.jsx'
 import { PersonnelPage } from './src/personnel.jsx'
 import { PolicyImport } from './src/policy-import.jsx'
-import { ZhibangSettings } from './src/zhibang-settings.jsx'
+import { ZhibangSettings, connectionTestText } from './src/zhibang-settings.jsx'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
 const api = async () => ({})
@@ -53,4 +53,9 @@ export function renderPolicyImport() {
 
 export function renderZhibangSettings() {
   return renderToString(<ZhibangSettings api={api} useResource={okResource({ environment: {}, overrides: {} })} />)
+}
+
+// 连接测试结果文案在 SSR 中不会出现（初始为 null），单独导出供冒烟断言三种结果。
+export function zhibangTestText(testResult) {
+  return connectionTestText(testResult)
 }

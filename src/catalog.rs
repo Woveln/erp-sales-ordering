@@ -18,6 +18,10 @@ const CONTRACTS: &str = "/sysa/mobilephone/salesmanage/contract/billlist.asp";
 const CONTRACT_ADD: &str = "/webapi/v3/sale/contract/add";
 const CONTRACT_DETAIL: &str = "/webapi/v3/sales/contract/detail";
 const CONTRACT_PAGE_SIZE: usize = 50;
+/// 商品列表取价镜像查询的并发上限：每商品一次 lookup，按批并发避免放大 Bridge 压力。
+const PRICE_LOOKUP_CONCURRENCY: usize = 4;
+/// 连接测试打受鉴权的只读端点：既能证明接口连通，也能真正校验 Bridge 令牌。
+const PROBE_PATH: &str = "/v1/session";
 
 /// 档案读请求统一以 gateway 身份发出：移动端接口约定的空字符串 session 表示
 /// 由 zhibang-bridge 代入网关凭据；员工会话只用于合同新增及其回查。
@@ -59,8 +63,51 @@ pub(super) enum ContractLookup {
 #[derive(serde::Serialize)]
 pub(super) struct ConnectionTest {
     pub(super) reachable: bool,
+    pub(super) token_valid: bool,
     pub(super) http_status: u16,
     pub(super) endpoint: String,
+}
+
+/// curl `--config` 值转义：与注入 ZBAPI-Token 的写法保持一致，避免令牌含引号
+/// 或反斜杠时把 config 语法写坏。
+fn escape_curl_config_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// 连接测试的 curl 参数与 stdin config 文本（`--config -`）。令牌只拼进 stdin
+/// config，绝不进入 argv；返回两部分便于单测直接断言。
+pub(super) fn probe_request_args(token: Option<&str>) -> (Vec<String>, String) {
+    let args: Vec<String> = [
+        "-q",
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "*",
+        "--proto",
+        "=http,https",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "12",
+        "--max-filesize",
+        "8388608",
+        "--get",
+        "--write-out",
+        "\n%{http_code}",
+        "--config",
+        "-",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    let mut config = String::new();
+    if let Some(token) = token {
+        config.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            escape_curl_config_value(token)
+        ));
+    }
+    (args, config)
 }
 
 #[derive(Clone)]
@@ -453,7 +500,7 @@ impl Catalog {
                         ),
                         live.directory.interval(),
                         matches!(read, CatalogRead::Fresh),
-                        live.products(token, customer, &key_ids, query),
+                        Arc::clone(live).products(token, customer, &key_ids, query),
                     )
                     .await
             }
@@ -954,25 +1001,31 @@ impl LiveCatalog {
             })?;
         let url = format!("{}{path}", base);
         let payload = serde_json::to_string(&data)?;
-        let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
         let mut config = String::new();
         if let Some(token) = token {
             if token.is_empty() || !token.bytes().all(|byte| (33..=126).contains(&byte)) {
                 return Err(upstream("智邦会话格式无效"));
             }
-            config.push_str(&format!("header = \"ZBAPI-Token: {}\"\n", escape(token)));
+            config.push_str(&format!(
+                "header = \"ZBAPI-Token: {}\"\n",
+                escape_curl_config_value(token)
+            ));
         }
         // Bridge 部署下统一注入 Bearer 令牌；凭据仍只经 curl stdin 的 --config 通道，
         // 不进命令行参数或日志。
         if let Some(bridge_token) = self.bridge_token.as_deref() {
             config.push_str(&format!(
-                "header = \"Authorization: Bearer {bridge_token}\"\n"
+                "header = \"Authorization: Bearer {}\"\n",
+                escape_curl_config_value(bridge_token)
             ));
         }
         let (input, stdin_args) = if config.is_empty() {
             (payload, ["--data-binary", "@-"])
         } else {
-            config.push_str(&format!("data-binary = \"{}\"\n", escape(&payload)));
+            config.push_str(&format!(
+                "data-binary = \"{}\"\n",
+                escape_curl_config_value(&payload)
+            ));
             (config, ["--config", "-"])
         };
         let (status, body) = tokio::task::spawn_blocking(move || {
@@ -1083,7 +1136,8 @@ impl LiveCatalog {
         let mut config = String::new();
         if let Some(bridge_token) = self.bridge_token.as_deref() {
             config.push_str(&format!(
-                "header = \"Authorization: Bearer {bridge_token}\"\n"
+                "header = \"Authorization: Bearer {}\"\n",
+                escape_curl_config_value(bridge_token)
             ));
         }
         let input = config;
@@ -1283,46 +1337,45 @@ impl LiveCatalog {
         *self.query_cache.write().expect("catalog cache lock") = Arc::default();
     }
 
+    /// 连接测试打 Bridge 的**受鉴权**只读端点 `GET {base}/v1/session`。Bridge 的
+    /// `/healthz` 是免鉴权白名单，任何令牌都返回 200，无法校验令牌，因此不能用作
+    /// 连接测试。这里 200 表示接口连通且令牌有效；401/403 表示可达但令牌无效；
+    /// 404 表示 Bridge 版本过旧或地址不对；其它状态一律按不可达处理。超时和连接
+    /// 失败由传输层直接报错。令牌只经 curl stdin 的 --config 通道传递，不进入
+    /// argv、错误消息或日志。
     async fn probe_url(&self, value: &str) -> Result<ConnectionTest> {
-        let url = format!("{}/webapi/v3/ov1/login", Self::validate_url(value)?);
-        let status = tokio::task::spawn_blocking(move || {
-            let output = Command::new("curl")
-                .args([
-                    "-q",
-                    "--silent",
-                    "--show-error",
-                    "--noproxy",
-                    "*",
-                    "--proto",
-                    "=http,https",
-                    "--connect-timeout",
-                    "4",
-                    "--max-time",
-                    "12",
-                    "--header",
-                    "Content-Type: application/json",
-                    "--data-binary",
-                    "@-",
-                    "--write-out",
-                    "\n%{http_code}",
-                    &url,
-                ])
+        let base = Self::validate_url(value)?;
+        let (status, _) = self.probe_get(&base).await?;
+        Ok(Self::connection_test(status))
+    }
+
+    /// 连接测试的原始 GET 通道：返回 curl/传输桩给出的状态与响应体，三态解释统一
+    /// 交给 `connection_test`，测试不再复制一份映射逻辑。
+    async fn probe_get(&self, base: &str) -> Result<(StatusCode, Value)> {
+        #[cfg(test)]
+        if let Some(transport) = self.transport {
+            return transport(PROBE_PATH, Value::Null);
+        }
+        let url = format!("{base}{PROBE_PATH}");
+        let (args, config) = probe_request_args(self.bridge_token.as_deref());
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new("curl")
+                .args(&args)
+                .arg(&url)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|_| upstream("智邦适配器需要可执行的 curl"))?;
-            let mut child = output;
-            child
+            let sent = child
                 .stdin
                 .take()
                 .expect("piped stdin")
-                .write_all(br#"{"datas":[]}"#)
-                .map_err(|_| upstream("无法发送智邦连接测试"))?;
+                .write_all(config.as_bytes());
             let output = child
                 .wait_with_output()
                 .map_err(|_| upstream("无法读取智邦连接测试结果"))?;
-            if !output.status.success() {
+            if sent.is_err() || !output.status.success() {
                 return Err(upstream("无法连接智邦、连接测试超时或响应超限"));
             }
             let separator = output
@@ -1330,21 +1383,32 @@ impl LiveCatalog {
                 .iter()
                 .rposition(|byte| *byte == b'\n')
                 .ok_or_else(|| upstream("智邦连接测试未返回 HTTP 状态"))?;
-            let code = std::str::from_utf8(&output.stdout[separator + 1..])
-                .ok()
-                .and_then(|text| text.trim().parse::<u16>().ok())
-                .ok_or_else(|| upstream("智邦连接测试未返回 HTTP 状态"))?;
-            Ok(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY))
+            let status = StatusCode::from_bytes(&output.stdout[separator + 1..])
+                .map_err(|_| upstream("智邦连接测试未返回 HTTP 状态"))?;
+            let mut body = output.stdout;
+            body.truncate(separator);
+            Ok::<_, Error>((
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+            ))
         })
         .await
-        .map_err(|_| upstream("智邦连接测试失败"))??;
-        Ok(ConnectionTest {
-            reachable: status.is_success()
-                || status.is_redirection()
-                || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        .map_err(|_| upstream("智邦连接测试失败"))?
+    }
+
+    /// 连接测试三态映射：200 令牌有效；401/403 可达但令牌无效；其余不可达。
+    fn connection_test(status: StatusCode) -> ConnectionTest {
+        let (reachable, token_valid) = match status {
+            StatusCode::OK => (true, true),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => (true, false),
+            _ => (false, false),
+        };
+        ConnectionTest {
+            reachable,
+            token_valid,
             http_status: status.as_u16(),
-            endpoint: "/webapi/v3/ov1/login".into(),
-        })
+            endpoint: PROBE_PATH.into(),
+        }
     }
 
     pub(super) async fn login(&self, username: &str, password: &str) -> Result<String> {
@@ -1719,14 +1783,28 @@ impl LiveCatalog {
         })
     }
 
+    /// 商品列表：先按批拉取档案行并解析单位，再并发查询 Bridge 取价镜像
+    /// （每批上限 PRICE_LOOKUP_CONCURRENCY），最后按行下标回填组装。
+    /// 取价完成顺序不定，但输出顺序与商品行顺序一致；任一取价失败整体报错，
+    /// 与串行实现语义相同——上游错误不吞成无价，未命中仍回退档案价。
     async fn products(
-        &self,
+        self: Arc<Self>,
         token: &str,
         customer: i64,
         ids: &[i64],
         query: &str,
     ) -> Result<Vec<Product>> {
-        let mut products = Vec::new();
+        /// 行元数据：记录档案表与行下标，取价只需商品 ID 与整数单位键。
+        struct ProductRow {
+            table: usize,
+            row: usize,
+            id: i64,
+            unit_id: i64,
+            units: Vec<ProductUnit>,
+        }
+        // 档案表按批拉取后保留在本地，组装阶段仍按原逻辑从同一行取字段。
+        let mut tables: Vec<Table> = Vec::new();
+        let mut rows: Vec<ProductRow> = Vec::new();
         let chunks = if ids.is_empty() {
             vec![&[][..]]
         } else {
@@ -1744,13 +1822,12 @@ impl LiveCatalog {
                 ("searchKey", json!(query)),
             ];
             let table = self.list(token, PRODUCTS, &filters, 50).await?;
-            for row in &table.rows {
+            let table_index = tables.len();
+            for (row_index, row) in table.rows.iter().enumerate() {
                 let id = integer(self.field(&table, row, "product_id")?)
                     .filter(|i| *i > 0)
                     .ok_or_else(|| upstream("智邦商品 ID 格式无效"))?;
-                if (!chunk.is_empty() && !chunk.contains(&id))
-                    || products.iter().any(|p: &Product| p.id == id)
-                {
+                if (!chunk.is_empty() && !chunk.contains(&id)) || rows.iter().any(|p| p.id == id) {
                     continue;
                 }
                 // Bridge 取价镜像优先；未命中、方案过期或未接入 Bridge 时回退档案价。
@@ -1772,63 +1849,96 @@ impl LiveCatalog {
                 {
                     return Err(upstream("智邦商品默认单位不在销售单位字典中"));
                 }
-                // 命中一客一价方案时记录来源与方案信息；正常应答但未命中时回退
-                // 档案价并保留原因（开单页解释为何显示档案价）。接口或传输失败
-                // 仍向上传播（不静默回退）。
-                let (price_cents, scheme, price_note) =
-                    match self.lookup_price(customer, id, unit_id).await? {
-                        PriceLookup::Hit(quote) => (quote.price_cents, Some(quote), None),
-                        PriceLookup::Miss(reason) => {
-                            let price = if self.fields.contains_key("unit_prices") {
-                                match self.unit_value(&table, row, "unit_prices") {
-                                    Ok(value) => value,
-                                    Err(_) => {
-                                        // 单位价字典缺当前单位键时按零价处理，
-                                        // 由开单校验拒绝零价并提示改选单位。
-                                        serde_json::Value::String("0".into())
-                                    }
-                                }
-                            } else {
-                                self.field(&table, row, "price")?.clone()
-                            };
-                            let price_cents = hundredths(&price)
-                                .filter(|n| (0..=100_000_000).contains(n))
-                                .unwrap_or(0);
-                            let hint = price_cents == 0
-                                && units.iter().any(|unit| {
-                                    unit.unit_id != unit_id
-                                        && unit.price_cents.is_some_and(|cents| cents > 0)
-                                });
-                            (price_cents, None, Some(scheme_note(&reason, hint)))
-                        }
-                    };
-                products.push(Product {
+                rows.push(ProductRow {
+                    table: table_index,
+                    row: row_index,
                     id,
                     unit_id,
                     units,
-                    price_cents,
-                    price_source: if scheme.is_some() {
-                        Some("scheme")
-                    } else {
-                        Some("catalog")
-                    },
-                    scheme,
-                    price_note,
-                    code: self.text(&table, row, "product_code")?,
-                    name: self.text(&table, row, "product_name")?,
-                    unit: self.product_unit(&table, row)?,
-                    model: self
-                        .fields
-                        .get("product_model")
-                        .and_then(|col| table.read(row, col))
-                        .and_then(string)
-                        .filter(|value| !value.trim().is_empty()),
-                    stock: self.optional_text(&table, row, "product_stock"),
-                    auxiliary_unit: self.optional_text(&table, row, "product_auxiliary_unit"),
-                    minimum_quantity: self.quantity_term(&table, row, "minimum_quantity")?,
-                    quantity_multiple: self.quantity_term(&table, row, "quantity_multiple")?,
                 });
             }
+            tables.push(table);
+        }
+        // 并发取价：每批上限 PRICE_LOOKUP_CONCURRENCY，结果按行下标回填。
+        // 取价任务只持有商品 ID 与单位键，不借用档案表。
+        let mut lookups: Vec<Option<Result<PriceLookup>>> = (0..rows.len()).map(|_| None).collect();
+        for (chunk_index, chunk) in rows.chunks(PRICE_LOOKUP_CONCURRENCY).enumerate() {
+            let mut tasks: tokio::task::JoinSet<(usize, Result<PriceLookup>)> =
+                tokio::task::JoinSet::new();
+            for (offset, item) in chunk.iter().enumerate() {
+                let index = chunk_index * PRICE_LOOKUP_CONCURRENCY + offset;
+                let catalog = Arc::clone(&self);
+                let (id, unit_id) = (item.id, item.unit_id);
+                tasks.spawn(
+                    async move { (index, catalog.lookup_price(customer, id, unit_id).await) },
+                );
+            }
+            while let Some(joined) = tasks.join_next().await {
+                let (index, lookup) =
+                    joined.map_err(|error| upstream(&format!("商品取价任务失败：{error}")))?;
+                lookups[index] = Some(lookup);
+            }
+        }
+        // 按行序组装：命中方案价记录来源与方案信息；正常应答但未命中时回退
+        // 档案价并保留原因（开单页解释为何显示档案价）。接口或传输失败仍向上
+        // 传播（不静默回退）。
+        let mut products = Vec::with_capacity(rows.len());
+        for (index, item) in rows.into_iter().enumerate() {
+            let table = &tables[item.table];
+            let row = &table.rows[item.row];
+            let lookup = lookups[index].take().expect("取价结果已按行回填");
+            let (price_cents, scheme, price_note) = match lookup? {
+                PriceLookup::Hit(quote) => (quote.price_cents, Some(quote), None),
+                PriceLookup::Miss(reason) => {
+                    let price = if self.fields.contains_key("unit_prices") {
+                        match self.unit_value(table, row, "unit_prices") {
+                            Ok(value) => value,
+                            Err(_) => {
+                                // 单位价字典缺当前单位键时按零价处理，
+                                // 由开单校验拒绝零价并提示改选单位。
+                                serde_json::Value::String("0".into())
+                            }
+                        }
+                    } else {
+                        self.field(table, row, "price")?.clone()
+                    };
+                    let price_cents = hundredths(&price)
+                        .filter(|n| (0..=100_000_000).contains(n))
+                        .unwrap_or(0);
+                    let hint = price_cents == 0
+                        && item.units.iter().any(|unit| {
+                            unit.unit_id != item.unit_id
+                                && unit.price_cents.is_some_and(|cents| cents > 0)
+                        });
+                    (price_cents, None, Some(scheme_note(&reason, hint)))
+                }
+            };
+            products.push(Product {
+                id: item.id,
+                unit_id: item.unit_id,
+                units: item.units,
+                price_cents,
+                price_source: if scheme.is_some() {
+                    Some("scheme")
+                } else {
+                    Some("catalog")
+                },
+                scheme,
+                price_note,
+                code: self.text(table, row, "product_code")?,
+                name: self.text(table, row, "product_name")?,
+                unit: self.product_unit(table, row)?,
+                model: self
+                    .fields
+                    .get("product_model")
+                    .and_then(|col| table.read(row, col))
+                    .and_then(string)
+                    .filter(|value| !value.trim().is_empty()),
+                stock: self.optional_text(table, row, "product_stock"),
+                auxiliary_unit: self.optional_text(table, row, "product_auxiliary_unit"),
+                minimum_quantity: self.quantity_term(table, row, "minimum_quantity")?,
+                quantity_multiple: self.quantity_term(table, row, "quantity_multiple")?,
+            });
         }
         Ok(products)
     }

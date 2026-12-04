@@ -14,13 +14,15 @@
 - `cargo xtask build`：构建前后端，产物 ZIP 输出到 `dist/`。
 - `cargo fmt --check`：格式检查。
 - `cargo test`：全部 Rust 测试。
-- `cargo clippy --all-targets`：静态检查；当前基线有 6 条既有 warning，不要新增。
+- `cargo clippy --all-targets`：静态检查；当前基线有 4 条既有 warning（`src/catalog.rs` needless_borrow、`src/policy_import.rs:625`/`:645` explicit_auto_deref、`src/tests.rs:216` err_expect），不要新增。
 - `cd web && node build.mjs`：只构建前端，验证 JSX 编译。
 - `node --test mock/zhibang.test.mjs`：智邦模拟服务单元测试。
 - `cd web && node --test query.test.mjs pages-smoke.test.mjs`：前端查询串与页面 SSR 渲染冒烟（页面缺 import 会在这里失败，而不是上线白屏）。
+- `MOCK_TEST_REQUIRE_BRIDGE=1 node --test mock/contract-flow.test.mjs`：强制三层端到端；bridge 二进制缺失或环境起不来时直接失败，不再跳过。
+- `scripts/ci.sh`：本地强制检查，依次跑格式、clippy（warning 数不得超过 4 条既有基线）、Rust 测试、前端构建与 SSR 冒烟、mock 单测、强制三层 e2e；任一步失败立即非零退出并打印失败步骤。
 - Windows 本地联调：`./mock/start-local.ps1`，同时启动开单页和模拟智邦。
 
-提交前至少运行 `cargo fmt --check`、`cargo test` 和前端构建；改动涉及模拟接口时再跑对应 Node 测试，改动页面组件时再跑 `node --test web/pages-smoke.test.mjs`。
+提交前在仓库根目录运行 `scripts/ci.sh`。该脚本覆盖 `cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`、前端构建、前端 SSR 冒烟、mock 单测和 `MOCK_TEST_REQUIRE_BRIDGE=1` 的三层 e2e；不能运行全量脚本时，至少跑 `cargo fmt --check`、`cargo test` 和前端构建，改动涉及模拟接口或页面组件时再补对应 Node 测试。
 
 ## 代码地图
 

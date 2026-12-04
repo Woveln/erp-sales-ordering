@@ -59,7 +59,7 @@ ZHIBANG_CATALOG_FIELDS='{"customer_id":"<客户ID列>","customer_name":"<客户�
 
 `address` 缺失时由开单员填写。要按客户编码检索，配置 `customer_code`，要在下拉选择客户类别，配置 `customer_category`，值都取实际客户列表列 ID。类别选项由返回的客户类别去重得到。`price` 需以元返回。订单头的票据类型由开单员按本单实际情况填写，并用于合同明细的 `InvoiceTypeName`；本系统不读取或计算商品税率。生产数据库保存交易快照、规则和返利明细。选品和试算使用共享的短期查询缓存，正式提交和重新提交实时核对客户资料和价格。
 
-表单档案快照由所有账号共享一份，经 Bridge 网关身份分页拉取，缓存固定 300 秒；开单查询缓存同样 300 秒，商品查询再按客户区分。到期后按需查询智邦，查询失败会返回错误。新账号首次打开档案下拉时按需加载。客户价与档案可见范围须在启用客户入口前核实。档案快照遇到短暂拉取故障时保留上一次完整快照，鉴权失效时清除快照。当前以登录名记录操作员，重命名账号时需核对存量订单归属。
+表单档案快照由所有账号共享一份，经 Bridge 网关身份分页拉取，缓存固定 300 秒；开单查询缓存同样 300 秒，商品查询再按客户区分。到期后按需查询智邦，查询失败会返回错误。新账号首次打开档案下拉时按需加载。客户价与档案可见范围须在启用客户入口前核实。档案快照遇到短暂拉取故障时保留上一次完整快照，鉴权失效时清除快照。当前以登录名记录操作员，重命名账号时需核对存量订单归属。商品列表返回顺序与智邦商品档案行序一致，不按请求输入顺序重排。
 
 ### 角色和客户账号
 
@@ -263,10 +263,22 @@ ZHIBANG_BRIDGE_TOKEN=<Bridge 访问令牌>
 接入 Bridge 后的行为：
 
 - 客户、商品、合同回查、合同详情与发货读取统一以 Bridge 网关身份（空会话 + Bearer 令牌）发出；员工智邦会话仅在提交合同新增及其回读时以本人身份透传，保留审计归属。
+- **网关必须使用独立的智邦账号**：智邦 OpenAPI/移动端会话按账号单会话，同一账号同时供 Bridge 网关与员工开单会互相踢下线。症状是网关读接口被 Bridge 转发回 `{"header":{"status":1,"message":"您的账号已在其它移动设备上登录，请您重新登录。"}}`，开单侧显示「智邦档案查询失败（状态 1）」；员工在开单页登录智邦后，Bridge 的网关会话立即失效，反之 Bridge 刷新会话也会踢掉员工。因此 Bridge 的 `ZB_WEB_USER`/`ZB_API_USER` 必须是专供网关的账号，不要与员工账号相同。
 - 商品价格优先取 Bridge 取价镜像 `GET /v1/price-schemes/lookup`，需要在 `ZHIBANG_CATALOG_FIELDS` 中映射整数 `unit_id`（原点实例为 `unitjb`），可选映射 `unit_names`、`unit_prices` 供展示；未命中、方案不在有效期或返回单位与请求不一致时回退智邦档案价；取价接口失败按上游错误中止提交链路，不静默回退。镜像默认 30 分钟刷新，不是实时价。
 - 按单位开单：`ZHIBANG_CATALOG_FIELDS` 映射 `unit_id` 后，商品会带出销售单位字典（`unit_names`，原点实例 `units`）与单位价格字典（`unit_prices`，原点实例 `unitPrices`）。开单页每个多单位商品出现单位下拉，改选单位后试算按该单位的价格重算，快照行留档 `unit_id` 与所选单位名；所选单位不在销售单位字典、或该单位无价格时，试算直接报中文错误，不产生订单。起订量与购买倍数仍按商品默认单位口径校验；客户商品运费为商品级单价，无单位维度，改选单位不改变运费口径。默认单位的客户专属价仅在该单位成交时生效；改选其它单位时先按该单位查客户专属价方案，命中且生效中按方案价成交并标注来源，未命中或方案过期才按该单位档案价成交并标注来源，该单位无价格时试算直接报错。
 - 客户价格方案页读取 Bridge 镜像列表与方案明细（`GET /v1/price-schemes` 与 `GET /v1/price-schemes/{id}`），单次最多展示 300 个方案，超出时返回中文错误；明细按 4 路并发抓取，展平结果在服务端缓存 60 秒，页面数据最多滞后 60 秒；管理员可在页面手动触发 Bridge 同步，成功后缓存立即失效。镜像默认 30 分钟刷新，不是实时价；同步失败保留旧镜像，页面仍可查询。手动同步会记录操作人、结果与耗时的审计日志。
 - Bridge 自身的鉴权失败会提示核对 `ZHIBANG_BRIDGE_TOKEN`，不会清除本地登录会话；上游转发错误沿用现有提示，且开单侧不会自动重试写操作。
 - 回滚：本版本已移除直连智邦模式，无法通过修改环境变量退回直连。确需直连时回退到上一版本并恢复其配置；字段映射与合同写入配置在回退后仍然适用。
+- 测试连接：「系统设置 → 智邦连接」的“测试连接”请求受鉴权的只读端点 `GET {ZHIBANG_URL}/v1/session`；配置了 `ZHIBANG_BRIDGE_TOKEN` 时由 curl 的 stdin `--config` 通道附加 `Authorization: Bearer`，令牌不进入命令行参数、错误消息或日志。返回 200 表示 Bridge 可达且令牌有效；401/403 表示可达但令牌无效或缺失，页面提示「Bridge 令牌无效或缺失，请核对 ZHIBANG_BRIDGE_TOKEN」；404 表示 Bridge 版本过旧或地址不对，需使用包含 `/v1/session` 的 Bridge 版本（当前 `../zhibang-bridge` 已包含）；连接失败、超时或其它状态按不可达处理。旧版 Bridge 的 `/healthz` 是免鉴权路径，任何令牌都返回 200，无法校验令牌，不能用作连接测试。
 
 参考 [systemd 参数说明](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) 和 [Nginx 代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
+
+## 本地强制检查（当前无 CI runner）
+
+当前 Forgejo 实例已启用 Actions 功能但没有任何 runner（`has_actions=true`、`runners=[]`），推送不会自动触发检查。提交或合并前请在仓库根目录运行：
+
+```bash
+scripts/ci.sh
+```
+
+脚本依次执行 `cargo fmt --check`、`cargo clippy --all-targets`（warning 数超过 4 条既有基线即失败）、`cargo test`、前端构建（`cd web && node build.mjs`）、前端查询串与 SSR 冒烟、`mock/zhibang.test.mjs`、`cargo build` 和 `MOCK_TEST_REQUIRE_BRIDGE=1` 的三层 e2e；每步打印步骤名与结果，任一步失败立即非零退出并打印失败步骤。三层 e2e 需要 `../zhibang-bridge/target/debug/zhibang-bridge` 已构建（或用 `MOCK_TEST_BRIDGE_BIN` 指定），缺失时强制模式会失败并给出构建路径与排查提示。将来接入 CI runner 时直接调用该脚本即可，不需要再维护第二套检查步骤。
