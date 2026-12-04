@@ -186,7 +186,7 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 连接原点智邦 `http://erp.example.invalid:8080` 时，程序内置合同回查和写入配置。合同默认使用产品销售、生效执行中、人民币、自动生成汇总收款计划、明细开票和出库自动开票。原点只支持明细开票和不开票，已有的汇总开票配置会按明细开票提交。原点票据下拉显示票据名称和税率，合同明细传智邦发票类型接口的名称，税率使用独立字段。智邦还会校验销售商品和赠品各自的「可开票据类型」。收到产品不支持的错误时，请在智邦核对报错行的商品档案。选延后开票时改用手动开票计划。其他智邦实例需设置 `ZHIBANG_CONTRACT_LIST_FIELDS` 和 `ZHIBANG_CONTRACT_WRITE`。管理员可在高级设置覆盖内置值或清除合同写入配置，保存后重启服务。除合同分类、状态、币种、收款和开票参数外，`ZHIBANG_CONTRACT_WRITE` 还可配置：
 
 - `header_fields`：部门、销售人员、业务类型、收货人和收货电话对应的合同头字段键。
-- `detail_fields`：辅助单位、辅助数量、仓库、库位、出库方式和积分对应的合同明细字段键。
+- `detail_fields`：辅助单位、辅助数量、仓库、库位、出库方式和积分对应的合同明细字段键；另支持九个建议性（advisory）键 `business_type`、`gift_flag`、`freight_unit`、`freight_total`、`rebate_unit`、`rebate_total`、`discount_policy`、`freight_pay_mode`、`logistics_company`，建议性键写入报文但不参与关联前的严格核对——智邦未回写时订单详情与合同预览会显示「智邦未回写明细字段：<名称>（<键>）」告警，不拒绝关联。详见[智邦合同明细字段适配](zhibang-contract-detail-fields.md)。
 - `detail_discount`：合同详情返回的明细优惠字段；有整单优惠时必须配置，以便写入并读回核对。
 - `deferred_invoice_status`：延后开票时使用的开票计划。`deferred_invoice_mode` 可单独覆盖延后时的开票类型。
 - `detail_total`、`detail_price`、可选 `detail_unit`、`contract_list_json_text`：详情响应字段及明细传输格式。旧配置中的 `detail_tax_rate` 被忽略，不再用于写入或回读。
