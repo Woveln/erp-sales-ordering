@@ -1218,6 +1218,24 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
       }[lookup.status]}</p>}
       {preview && <div className="preview">
         <p>订单确认返利 {yuan(preview.local_policy_summary.order_rebate_cents)} · {preview.local_policy_summary.gift_summary}</p>
+        {preview.contract_write_notes?.length > 0 && <div className="inline-alert">
+          {preview.contract_write_notes.map((note, index) => <p key={index}>{note}</p>)}
+        </div>}
+        {Array.isArray(preview.detail_status) && preview.detail_status.length > 0 && <table className="detail-status">
+          <thead><tr><th>商品</th><th>业务类型</th><th>数量</th><th>单价</th><th>金额</th><th>运费</th><th>返利</th><th>智邦明细字段</th></tr></thead>
+          <tbody>{preview.detail_status.map((line, index) => <tr key={index}>
+            <td>{line.product}{line.gift ? <span className="badge pending">搭赠</span> : null}</td>
+            <td>{line.business_type}</td>
+            <td className="numeric">{line.quantity}</td>
+            <td className="numeric">{yuan(line.price_cents)}</td>
+            <td className="numeric">{yuan(line.amount_cents)}</td>
+            <td className="numeric">{yuan(line.freight_cents)}</td>
+            <td className="numeric">{line.rebate_cents == null ? '—' : yuan(line.rebate_cents)}</td>
+            <td>{line.fields.map((field, fieldIndex) => <span key={fieldIndex}
+              className={`badge ${field.status === '已写入' ? 'approved' : field.status === '未写入' ? 'pending' : 'cancelled'}`}
+              title={field.field}>{field.label} {field.status}</span>)}</td>
+          </tr>)}</tbody>
+        </table>}
         <pre>{JSON.stringify(preview.contract, null, 2)}</pre>
         <small>{preview.pending_verification.join('；')}</small>
       </div>}

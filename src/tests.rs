@@ -3232,6 +3232,81 @@ async fn gift_lines_carry_freight_and_contract_total_excludes_it() {
 }
 
 #[tokio::test]
+async fn contract_preview_reports_detail_status_and_write_notes() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let snapshot = json!({
+        "customer_name": "订单客户", "zhibang_name": "订单客户", "address": "",
+        "rebate_bps": 0, "rebate_cents": 0, "total_cents": 2400, "freight_cents": 500,
+        "freight_mode": "客户承担客户自付",
+        "lines": [
+            {"product_id": 1, "code": "SKU-1", "name": "测试商品", "unit": "箱",
+             "quantity": 2, "price_cents": 1200, "gift": false,
+             "policy": Value::Null, "source_product_id": Value::Null,
+             "freight_cents": 500},
+            {"product_id": 2, "code": "SKU-2", "name": "搭赠商品", "unit": "箱",
+             "quantity": 1, "price_cents": 0, "gift": true,
+             "policy": "买10送1", "source_product_id": 1,
+             "freight_cents": 0}
+        ]
+    });
+    sqlx::query(
+        "INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body,created_by)
+         VALUES('detail','SO-DETAIL',1,'approved','2026-12-01',?,2400,'{}','owner')",
+    )
+    .bind(snapshot.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO contract_write_notes(order_id,kind,detail,created_at)
+         VALUES('detail','detail_field','智邦未回写明细字段：业务类型（!B__SysCusmf_0_11001_4102_0）','2026-12-01T00:00:00+08:00')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "owner".into(),
+            token: Some("owner-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let cookie = format!("sales_session={token}");
+    let app = app(
+        AppState {
+            db,
+            catalog: catalog::test_catalog(|_, _| Ok((StatusCode::OK, json!({})))),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let preview = body_json(
+        respond_with_cookie(
+            &app,
+            "/api/orders/detail/contract-preview",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(preview["contract_write_notes"].as_array().map(Vec::len), Some(1));
+    let lines = preview["detail_status"].as_array().unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["business_type"], "正常");
+    assert_eq!(lines[1]["business_type"], "赠送");
+    assert_eq!(lines[1]["gift"], true);
+    // 智邦合同报文未配置任何明细字段：每行都是未映射。
+    let fields = lines[0]["fields"].as_array().unwrap();
+    assert!(fields.iter().all(|f| f["status"] == "未映射"));
+}
+
+#[tokio::test]
 async fn contract_preview_requires_freight_mapping_for_freight_orders() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();

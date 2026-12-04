@@ -1644,6 +1644,7 @@ fn contract_payload(
     } else {
         format!("{} 销售合同", order.number)
     };
+    let contract_settings = catalog.contract_write_settings();
     let mut contract = json!({
         "HTId":order.number,"Title":title,"CompanyName":snapshot.zhibang_name,
         "DeliveryAddress":snapshot.address,"Remark":order.remark.trim(),
@@ -1651,7 +1652,14 @@ fn contract_payload(
             let intro = if !line.note.trim().is_empty() {
                 line.note.trim().to_owned()
             } else if line.gift {
-                line.policy.as_deref().map(|p|format!("搭赠｜{p}")).unwrap_or_else(|| "搭赠".into())
+                let prefix = contract_settings
+                    .as_ref()
+                    .map(|settings| settings.gift_intro_prefix())
+                    .unwrap_or("搭赠");
+                line.policy
+                    .as_deref()
+                    .map(|p| format!("{prefix}｜{p}"))
+                    .unwrap_or_else(|| prefix.to_owned())
             } else {
                 String::new()
             };
@@ -1666,8 +1674,12 @@ fn contract_payload(
                 item["TaxRate"] = json!(rate);
                 item["IsTax"] = json!(1);
             }
-            if let Some(settings) = catalog.contract_write_settings() {
-                settings.fill_detail_fields(&mut item, line);
+            let context = contract_write::DetailContext {
+                freight_mode: snapshot.freight_mode.as_deref(),
+                line_rebate_cents: line_rebate_cents(snapshot, line),
+            };
+            if let Some(settings) = contract_settings {
+                settings.fill_detail_fields(&mut item, line, &context);
             }
             item
         }).collect::<Vec<_>>()
@@ -1689,6 +1701,83 @@ fn contract_payload(
         settings.fill_header_fields(&mut contract, &snapshot.header);
     }
     (contract, gift_count, gift_summary)
+}
+
+/// 行级返利（分）：按快照返利口径计算；搭赠行不计返利。
+/// 优先单件返利（数量 x 单件），其次比例返利（(行应收-行优惠) x 比例）。
+fn line_rebate_cents(snapshot: &Snapshot, line: &Line) -> Option<i64> {
+    if line.gift {
+        return None;
+    }
+    let per_unit = snapshot
+        .product_rebate_per_unit_cents
+        .get(&line.product_id)
+        .and_then(|value| if *value != 0 { Some(*value) } else { None });
+    if let Some(per_unit) = per_unit {
+        return Some(per_unit * line.quantity);
+    }
+    let bps = snapshot
+        .product_rebate_bps
+        .get(&line.product_id)
+        .copied()
+        .unwrap_or(0);
+    Some((line.price_cents * line.quantity - line.discount_cents) * bps / 10_000)
+}
+
+/// 合同预览的「本地口径 + 智邦回写状态」：每行业务类型/数量/单价/金额/运费/返利，
+/// 以及每个已映射明细字段在本次报文中的写入状态（已写入/未写入/未映射）。
+fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Value) -> Value {
+    let settings = catalog.contract_write_settings();
+    let mapped = settings.map(|settings| settings.mapped_detail_labels());
+    let sent_rows = contract
+        .get("contractList")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let lines = snapshot
+        .lines
+        .iter()
+        .zip(sent_rows.iter())
+        .map(|(line, sent)| {
+            let fields = mapped
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|(label, field)| {
+                    let status = if sent.get(field).is_some() {
+                        "已写入"
+                    } else if contract_write::is_absent_sent_value(sent, field) {
+                        "未写入"
+                    } else {
+                        "未映射"
+                    };
+                    json!({"label": label, "field": field, "status": status})
+                })
+                .collect::<Vec<_>>();
+            let rebate = line_rebate_cents(snapshot, line);
+            json!({
+                "product": line.name,
+                "code": line.code,
+                "business_type": if line.gift {
+                    settings
+                        .map(|settings| settings.gift_business_type_value().to_owned())
+                        .unwrap_or_else(|| "赠送".into())
+                } else {
+                    settings
+                        .map(|settings| settings.normal_business_type_value().to_owned())
+                        .unwrap_or_else(|| "正常".into())
+                },
+                "quantity": line.quantity,
+                "price_cents": line.price_cents,
+                "amount_cents": line.price_cents * line.quantity,
+                "freight_cents": line.freight_cents,
+                "rebate_cents": rebate,
+                "gift": line.gift,
+                "fields": fields,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!(lines)
 }
 
 async fn contract_preview(
@@ -1725,6 +1814,15 @@ async fn contract_preview(
             settings.fill(&mut contract, date, &snapshot.header);
         }
     }
+    let notes: Vec<String> = sqlx::query_scalar(
+        "SELECT detail FROM contract_write_notes WHERE order_id=? ORDER BY created_at, rowid",
+    )
+    .bind(&id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let detail_status = contract_detail_status(&state.catalog, &snapshot, &contract);
     Ok(Json(json!({
         "contract": contract,
         "local_policy_summary": {
@@ -1732,6 +1830,8 @@ async fn contract_preview(
             "gift_line_count": gift_count,
             "gift_summary": gift_summary,
         },
+        "detail_status": detail_status,
+        "contract_write_notes": notes,
         "pending_verification":["合同分类、状态、日期、收款与开票计划参数","票据类型及 Discount 的值域","零价搭赠对打印、发货与开票的影响"]
     })))
 }

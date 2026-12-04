@@ -23,6 +23,14 @@ struct HeaderFields {
     recipient_phone: Option<String>,
 }
 
+/// 行级建议性字段的数据来源：由 contract_payload 按快照组装。
+pub(super) struct DetailContext<'a> {
+    /// 整单运费承担方式（freight_pay_mode）。
+    pub freight_mode: Option<&'a str>,
+    /// 行级返利（分）：按快照返利口径计算；搭赠行为 None。
+    pub line_rebate_cents: Option<i64>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct DetailFields {
@@ -32,6 +40,33 @@ struct DetailFields {
     storage_location: Option<String>,
     outbound_method: Option<String>,
     points: Option<String>,
+    // 建议性（advisory）键：写入但不参与严格核对；回查不一致只产生告警，不拒绝关联。
+    business_type: Option<String>,
+    gift_flag: Option<String>,
+    freight_unit: Option<String>,
+    freight_total: Option<String>,
+    rebate_unit: Option<String>,
+    rebate_total: Option<String>,
+    discount_policy: Option<String>,
+    freight_pay_mode: Option<String>,
+    logistics_company: Option<String>,
+}
+
+impl DetailFields {
+    /// 建议性明细键列表：写入合同报文但不参与严格核对。
+    fn advisory_keys(&self) -> [Option<&str>; 9] {
+        [
+            self.business_type.as_deref(),
+            self.gift_flag.as_deref(),
+            self.freight_unit.as_deref(),
+            self.freight_total.as_deref(),
+            self.rebate_unit.as_deref(),
+            self.rebate_total.as_deref(),
+            self.discount_policy.as_deref(),
+            self.freight_pay_mode.as_deref(),
+            self.logistics_company.as_deref(),
+        ]
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -75,6 +110,14 @@ pub(super) struct Settings {
     _legacy_carrier_field: Option<String>,
     #[serde(default)]
     contract_list_json_text: bool,
+    // 赠送行 Intro 前缀（R4-C）：默认「搭赠」，配置为空串时回退默认值。
+    #[serde(default)]
+    gift_intro_prefix: Option<String>,
+    // 赠送行/正常行的业务类型写入值（R4-B）：默认「赠送」/「正常」。
+    #[serde(default)]
+    gift_business_type_value: Option<String>,
+    #[serde(default)]
+    normal_business_type_value: Option<String>,
 }
 
 impl Settings {
@@ -145,10 +188,138 @@ impl Settings {
             .into_iter()
             .flatten()
             .any(|field| !valid_field_key(field))
+            || settings
+                .detail_fields
+                .advisory_keys()
+                .into_iter()
+                .flatten()
+                .any(|field| !valid_field_key(field))
         {
             return Err(Error::bad("合同写入配置包含无效的计划、类别或字段"));
         }
+        settings.check_duplicate_field_mappings()?;
         Ok(Some(settings))
+    }
+
+    /// 同一个智邦键不得映射到两个逻辑键；建议性键也不得与严格键重复。
+    fn check_duplicate_field_mappings(&self) -> Result<()> {
+        let mut seen = std::collections::BTreeMap::<String, &'static str>::new();
+        let mut duplicate = |field: Option<&str>, label: &'static str| {
+            let Some(field) = field else {
+                return Ok(());
+            };
+            let trimmed = field.trim();
+            if let Some(previous) = seen.get(trimmed) {
+                return Err(Error::bad(&format!(
+                    "智邦明细字段 {trimmed} 同时映射到 {previous} 与 {label}，请修正 ZHIBANG_CONTRACT_WRITE 后重试"
+                )));
+            }
+            seen.insert(trimmed.to_owned(), label);
+            Ok(())
+        };
+        for (field, label) in [
+            (self.detail_fields.auxiliary_unit.as_deref(), "辅助单位"),
+            (self.detail_fields.auxiliary_quantity.as_deref(), "辅助数量"),
+            (self.detail_fields.warehouse.as_deref(), "仓库"),
+            (self.detail_fields.storage_location.as_deref(), "库位"),
+            (self.detail_fields.outbound_method.as_deref(), "出库方式"),
+            (self.detail_fields.points.as_deref(), "积分"),
+            (self.detail_fields.business_type.as_deref(), "业务类型"),
+            (self.detail_fields.gift_flag.as_deref(), "赠送标记"),
+            (self.detail_fields.freight_unit.as_deref(), "单件运费"),
+            (self.detail_fields.freight_total.as_deref(), "合计运费"),
+            (self.detail_fields.rebate_unit.as_deref(), "单件返利"),
+            (self.detail_fields.rebate_total.as_deref(), "合计返利"),
+            (self.detail_fields.discount_policy.as_deref(), "优惠政策"),
+            (
+                self.detail_fields.freight_pay_mode.as_deref(),
+                "运费支付方式",
+            ),
+            (self.detail_fields.logistics_company.as_deref(), "物流公司"),
+        ] {
+            duplicate(field, label)?;
+        }
+        Ok(())
+    }
+
+    /// 赠送行 Intro 前缀：未配置或配置为空时回退默认「搭赠」。
+    pub(super) fn gift_intro_prefix(&self) -> &str {
+        let prefix = self.gift_intro_prefix.as_deref().unwrap_or("搭赠").trim();
+        if prefix.is_empty() { "搭赠" } else { prefix }
+    }
+
+    /// 赠送行/正常行写入业务类型明细字段的值。
+    pub(super) fn gift_business_type_value(&self) -> &str {
+        let value = self
+            .gift_business_type_value
+            .as_deref()
+            .unwrap_or("赠送")
+            .trim();
+        if value.is_empty() { "赠送" } else { value }
+    }
+
+    pub(super) fn normal_business_type_value(&self) -> &str {
+        let value = self
+            .normal_business_type_value
+            .as_deref()
+            .unwrap_or("正常")
+            .trim();
+        if value.is_empty() { "正常" } else { value }
+    }
+
+    /// 智邦明细字段标签（含建议性键），用于告警与预览。
+    pub(super) fn mapped_detail_labels(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("业务类型", self.detail_fields.business_type.as_deref()),
+            ("赠送标记", self.detail_fields.gift_flag.as_deref()),
+            ("单件运费", self.detail_fields.freight_unit.as_deref()),
+            ("合计运费", self.detail_fields.freight_total.as_deref()),
+            ("单件返利", self.detail_fields.rebate_unit.as_deref()),
+            ("合计返利", self.detail_fields.rebate_total.as_deref()),
+            ("优惠政策", self.detail_fields.discount_policy.as_deref()),
+            (
+                "运费支付方式",
+                self.detail_fields.freight_pay_mode.as_deref(),
+            ),
+            ("物流公司", self.detail_fields.logistics_company.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(label, field)| field.map(|field| (label, field)))
+        .collect()
+    }
+
+    /// 建议性明细字段回查核对：与严格键不同，不一致只返回告警（标签+键），不拒绝关联。
+    pub(super) fn advisory_conflicts(
+        &self,
+        saved: &Value,
+        sent: &Value,
+    ) -> Vec<(&'static str, &str)> {
+        let Some(sent_rows) = sent.get("contractList").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let Some(saved_rows) = saved.get("contractlist").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut conflicts = Vec::new();
+        for (label, field) in self.mapped_detail_labels() {
+            let mismatched = sent_rows.len() != saved_rows.len()
+                || sent_rows
+                    .iter()
+                    .zip(saved_rows.iter())
+                    .any(|(sent, saved)| {
+                        let Some(expected) = sent.get(field) else {
+                            return false;
+                        };
+                        match contract_detail_value(saved, field) {
+                            Some(actual) => !equivalent_value(actual, expected),
+                            None => !is_absent_value(expected),
+                        }
+                    });
+            if mismatched {
+                conflicts.push((label, field));
+            }
+        }
+        conflicts
     }
 
     pub(super) fn invoice_options(&self) -> Option<&[InvoiceOption]> {
@@ -262,14 +433,19 @@ impl Settings {
         }
     }
 
-    pub(super) fn fill_detail_fields(&self, payload: &mut Value, line: &Line) {
+    /// 把行级建议性字段写入合同报文；与严格键不同，缺少数据时静默跳过。
+    pub(super) fn fill_detail_fields(
+        &self,
+        payload: &mut Value,
+        line: &Line,
+        context: &DetailContext<'_>,
+    ) {
         if let (Some(field), Some(value)) = (
             self.detail_fields.auxiliary_unit.as_ref(),
             line.auxiliary_unit.as_deref(),
-        ) {
-            if !value.trim().is_empty() {
-                payload[field] = json!(value.trim());
-            }
+        ) && !value.trim().is_empty()
+        {
+            payload[field] = json!(value.trim());
         }
         if let Some(field) = &self.detail_fields.auxiliary_quantity
             && !line.auxiliary_quantity.is_empty()
@@ -299,6 +475,54 @@ impl Settings {
         if let Some(field) = &self.detail_fields.points {
             payload[field] = json!(line.points);
         }
+        // 以下均为建议性（advisory）键：写入但不参与严格核对。
+        if let Some(field) = &self.detail_fields.business_type {
+            payload[field] = json!(if line.gift {
+                self.gift_business_type_value()
+            } else {
+                self.normal_business_type_value()
+            });
+        }
+        if let Some(field) = &self.detail_fields.gift_flag {
+            payload[field] = json!(if line.gift { "是" } else { "否" });
+        }
+        if let Some(field) = &self.detail_fields.freight_unit
+            && line.quantity > 0
+        {
+            payload[field] = json!(format_args!(
+                "{:.2}",
+                line.freight_cents as f64 / line.quantity as f64 / 100.0
+            ));
+        }
+        if let Some(field) = &self.detail_fields.freight_total {
+            payload[field] = json!(format_args!("{:.2}", line.freight_cents as f64 / 100.0));
+        }
+        if let Some(field) = &self.detail_fields.rebate_unit
+            && context.line_rebate_cents.is_some()
+            && line.quantity > 0
+        {
+            let rebate = context.line_rebate_cents.unwrap_or_default();
+            payload[field] = json!(format_args!(
+                "{:.2}",
+                rebate as f64 / line.quantity as f64 / 100.0
+            ));
+        }
+        if let Some(field) = &self.detail_fields.rebate_total
+            && let Some(rebate) = context.line_rebate_cents
+        {
+            payload[field] = json!(format_args!("{:.2}", rebate as f64 / 100.0));
+        }
+        if let Some(field) = &self.detail_fields.discount_policy
+            && let Some(policy) = line.policy.as_deref().filter(|p| !p.trim().is_empty())
+        {
+            payload[field] = json!(policy.trim());
+        }
+        if let Some(field) = &self.detail_fields.freight_pay_mode
+            && let Some(mode) = context.freight_mode.filter(|mode| !mode.trim().is_empty())
+        {
+            payload[field] = json!(mode.trim());
+        }
+        // logistics_company：本地快照无物流公司数据源，映射保留但暂不写入值。
     }
 
     pub(super) fn validate_order_mappings(&self, snapshot: &Snapshot) -> Result<()> {
@@ -550,8 +774,8 @@ impl Settings {
         ];
         let sent_lines = sent["contractList"].as_array();
         let saved_lines = saved["contractlist"].as_array();
-        if let (Some(sent_lines), Some(saved_lines)) = (sent_lines, saved_lines) {
-            if sent_lines.len() != saved_lines.len()
+        if let (Some(sent_lines), Some(saved_lines)) = (sent_lines, saved_lines)
+            && (sent_lines.len() != saved_lines.len()
                 || mapped_detail_fields.into_iter().flatten().any(|field| {
                     let sent_values = sent_lines
                         .iter()
@@ -566,12 +790,11 @@ impl Settings {
                         })
                         .collect::<Vec<_>>();
                     !equivalent_values(&sent_values, &saved_values)
-                })
-            {
-                return Err(Error::conflict(
-                    "智邦合同辅助明细与开单内容不一致，暂不关联",
-                ));
-            }
+                }))
+        {
+            return Err(Error::conflict(
+                "智邦合同辅助明细与开单内容不一致，暂不关联",
+            ));
         }
         Ok(())
     }
@@ -659,6 +882,27 @@ fn contract_detail_value<'a>(saved: &'a Value, field: &str) -> Option<&'a Value>
         _ => field,
     };
     saved.get(native).or_else(|| saved.get(field))
+}
+
+/// 判定本次合同报文某行某字段是否处于「已映射但未写入值」状态：
+/// 已映射的键在报文中存在但值为空（空串/null/false/0）。
+pub(super) fn is_absent_sent_value(sent_line: &Value, field: &str) -> bool {
+    match sent_line.get(field) {
+        Some(value) => is_absent_value(value),
+        None => true,
+    }
+}
+
+/// 判定合同报文中期望写入的值是否等于「未写入」（空值）：
+/// 空串、null、false 或数值 0，视为智邦未回写该明细字段。
+fn is_absent_value(expected: &Value) -> bool {
+    match expected {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Bool(flag) => !flag,
+        Value::Number(number) => number.as_f64() == Some(0.0),
+        _ => false,
+    }
 }
 
 fn equivalent_value(actual: &Value, expected: &Value) -> bool {
@@ -891,6 +1135,8 @@ async fn submit_order(
         },
     );
     verified?;
+    // 建议性明细字段回查不一致：只记录告警，不拒绝关联。
+    let advisory = settings.advisory_conflicts(&detail, &payload);
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let current = read_order(&mut tx, &id, &identity).await?;
     check_submission_state(&current, revision)?;
@@ -948,6 +1194,16 @@ async fn submit_order(
     .bind(snapshot.confirmed_rebate())
     .execute(&mut *tx)
     .await?;
+    for (label, field) in &advisory {
+        sqlx::query(
+            "INSERT INTO contract_write_notes(order_id,kind,detail,created_at) VALUES(?,'detail_field',?,?)",
+        )
+        .bind(&id)
+        .bind(format!("智邦未回写明细字段：{label}（{field}）"))
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+    }
     let response = visible_order(read_order(&mut tx, &id, &identity).await?, &identity)?;
     tx.commit().await?;
     Ok(Json(response))
@@ -971,7 +1227,7 @@ pub(super) fn contract_date(
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{Line, Settings, Value};
     use serde_json::json;
 
     fn contract_request() -> serde_json::Value {
@@ -997,6 +1253,134 @@ mod tests {
                 "concessions": "0.000000000000", "Jf": "2.00000000"
             }]
         })
+    }
+
+    fn advisory_settings() -> Settings {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"] = json!({
+            "points": "Points",
+            "business_type": "!B__SysCusmf_0_11001_4102_0",
+            "gift_flag": "IsGift",
+            "freight_unit": "!B__SysCusmf_0_11001_4090_0",
+            "freight_total": "!B__SysCusmf_0_11001_4091_0",
+            "rebate_unit": "!B__SysCusmf_0_11001_4092_0",
+            "rebate_total": "!B__SysCusmf_0_11001_4093_0",
+            "discount_policy": "!B__SysCusmf_0_11001_4089_0",
+            "freight_pay_mode": "!B__SysCusmf_0_11001_4088_0",
+            "logistics_company": "!B__SysCusmf_0_11001_4023_0"
+        });
+        Settings::configure(Some(config.to_string())).unwrap().unwrap()
+    }
+
+    fn snapshot_line(value: serde_json::Value) -> Line {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn advisory_detail_fields_fill_lines_and_warn_when_not_written_back() {
+        let settings = advisory_settings();
+        assert_eq!(settings.gift_intro_prefix(), "搭赠");
+        assert_eq!(settings.gift_business_type_value(), "赠送");
+        assert_eq!(settings.normal_business_type_value(), "正常");
+
+        let sale_line = snapshot_line(json!({
+            "product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "公斤",
+            "quantity": 2, "price_cents": 1200, "gift": false,
+            "policy": Value::Null, "source_product_id": Value::Null,
+            "freight_cents": 500, "points": 3
+        }));
+        let context = super::DetailContext {
+            freight_mode: Some("客户承担客户自付"),
+            line_rebate_cents: Some(240),
+        };
+        let mut payload = json!({});
+        settings.fill_detail_fields(&mut payload, &sale_line, &context);
+        assert_eq!(payload["!B__SysCusmf_0_11001_4102_0"], "正常");
+        assert_eq!(payload["IsGift"], "否");
+        assert_eq!(payload["!B__SysCusmf_0_11001_4090_0"], "2.50");
+        assert_eq!(payload["!B__SysCusmf_0_11001_4091_0"], "5.00");
+        assert_eq!(payload["!B__SysCusmf_0_11001_4092_0"], "1.20");
+        assert_eq!(payload["!B__SysCusmf_0_11001_4093_0"], "2.40");
+        assert_eq!(payload["!B__SysCusmf_0_11001_4088_0"], "客户承担客户自付");
+        assert!(payload.get("!B__SysCusmf_0_11001_4023_0").is_none());
+
+        let gift_line = snapshot_line(json!({
+            "product_id": 2, "code": "TEST-B", "name": "搭赠商品", "unit": "箱",
+            "quantity": 3, "price_cents": 0, "gift": true,
+            "policy": "买10送1", "source_product_id": 1,
+            "freight_cents": 900
+        }));
+        let gift_context = super::DetailContext {
+            freight_mode: None,
+            line_rebate_cents: None,
+        };
+        let mut gift_payload = json!({});
+        settings.fill_detail_fields(&mut gift_payload, &gift_line, &gift_context);
+        assert_eq!(gift_payload["!B__SysCusmf_0_11001_4102_0"], "赠送");
+        assert_eq!(gift_payload["IsGift"], "是");
+        assert_eq!(gift_payload["!B__SysCusmf_0_11001_4090_0"], "3.00");
+        assert_eq!(gift_payload["!B__SysCusmf_0_11001_4091_0"], "9.00");
+        assert_eq!(gift_payload["!B__SysCusmf_0_11001_4089_0"], "买10送1");
+        assert!(gift_payload.get("!B__SysCusmf_0_11001_4092_0").is_none());
+        assert!(gift_payload.get("!B__SysCusmf_0_11001_4088_0").is_none());
+
+        let sent = json!({"contractList": [payload, gift_payload]});
+        let saved_empty = json!({"contractlist": [{}, {}]});
+        let conflicts = settings.advisory_conflicts(&saved_empty, &sent);
+        assert!(conflicts.contains(&(
+            "业务类型",
+            "!B__SysCusmf_0_11001_4102_0"
+        )));
+        assert!(conflicts.contains(&("赠送标记", "IsGift")));
+        assert!(conflicts.contains(&(
+            "合计运费",
+            "!B__SysCusmf_0_11001_4091_0"
+        )));
+        let saved_written = json!({"contractlist": [
+            {"!B__SysCusmf_0_11001_4102_0": "正常", "IsGift": "否",
+             "!B__SysCusmf_0_11001_4090_0": "2.50", "!B__SysCusmf_0_11001_4091_0": "5.00",
+             "!B__SysCusmf_0_11001_4092_0": "1.20", "!B__SysCusmf_0_11001_4093_0": "2.40",
+             "!B__SysCusmf_0_11001_4088_0": "客户承担客户自付"},
+            {"!B__SysCusmf_0_11001_4102_0": "赠送", "IsGift": "是",
+             "!B__SysCusmf_0_11001_4090_0": "3.00", "!B__SysCusmf_0_11001_4091_0": "9.00",
+             "!B__SysCusmf_0_11001_4089_0": "买10送1"}
+        ]});
+        assert!(settings.advisory_conflicts(&saved_written, &sent).is_empty());
+    }
+
+    #[test]
+    fn contract_write_config_rejects_duplicate_detail_field_mappings() {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"] =
+            json!({"points": "Points", "gift_flag": "Points"});
+        let error = Settings::configure(Some(config.to_string()))
+            .err()
+            .expect("重复映射应被拒绝");
+        assert!(error.1.contains("同时映射到 积分 与 赠送标记"));
+
+        config["detail_fields"] = json!({
+            "business_type": "!B__SysCusmf_0_11001_4102_0",
+            "freight_pay_mode": "!B__SysCusmf_0_11001_4102_0"
+        });
+        let error = Settings::configure(Some(config.to_string()))
+            .err()
+            .expect("同一智邦键映射两个逻辑键应被拒绝");
+        assert!(error.1.contains("同时映射到 业务类型 与 运费支付方式"));
+    }
+
+    #[test]
+    fn legacy_snapshot_lines_without_price_source_still_deserialize() {
+        let line: Line = serde_json::from_value(json!({
+            "product_id": 1, "code": "TEST-A", "name": "旧快照商品", "unit": "箱",
+            "quantity": 1, "price_cents": 100, "gift": false,
+            "policy": Value::Null, "source_product_id": Value::Null
+        }))
+        .unwrap();
+        assert_eq!(line.price_source, None);
+        assert_eq!(line.price_note, None);
+        assert_eq!(line.scheme_title, None);
     }
 
     #[test]
