@@ -8,6 +8,7 @@ import { FreightManagement } from './freight-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
 import { Fulfillment } from './fulfillment.jsx'
 import { ZhibangSettings } from './zhibang-settings.jsx'
+import { PriceSchemes } from './price-schemes.jsx'
 import { PersonnelPage } from './personnel.jsx'
 import { GiftRulesPage, RebateRulesPage } from './rebate-gift-rules.jsx'
 
@@ -15,6 +16,7 @@ const navigation = [
   ['new', '开销售单', 'plus'],
   ['drafts', '我的草稿', 'draft'],
   ['orders', '订单管理', 'orders'],
+  ['price-schemes', '客户价格方案', 'chart'],
   ['gifts', '搭赠查询', 'gift'],
   ['rebates', '月度返利', 'chart'],
   ['rebate-rules', '返利规则', 'rules'],
@@ -1445,6 +1447,7 @@ function Workspace({ identity, signOut, notice }) {
     && (key !== 'drafts' || canDraft)
     && (!['rebate-rules', 'gift-rules', 'freight'].includes(key) || identity.can_manage_rules)
     && (key !== 'gifts' || identity.staff)
+    && (key !== 'price-schemes' || identity.staff)
     && (key !== 'rebates' || identity.can_view_rebates)
     && (key !== 'personnel' || identity.can_manage_personnel)
     && (key !== 'settings' || identity.can_manage_settings))
@@ -1527,6 +1530,8 @@ function Workspace({ identity, signOut, notice }) {
           useResource={useResource} api={api} sessionFetch={sessionFetch} identity={identity} />}
         {page === 'freight' && identity.can_manage_rules && <FreightManagement
           useResource={useResource} api={api} />}
+        {page === 'price-schemes' && identity.staff && <PriceSchemes
+          identity={identity} useResource={useResource} api={api} />}
         {page === 'personnel' && identity.can_manage_personnel && <PersonnelPage
           api={api} useResource={useResource} identity={identity} />}
         {page === 'settings' && identity.can_manage_settings && <ZhibangSettings
