@@ -194,7 +194,7 @@ function startSales(bin, options) {
     ZHIBANG_CATALOG_FIELDS: JSON.stringify(options.catalogFields),
     ZHIBANG_CONTRACT_LIST_FIELDS: JSON.stringify(CONTRACT_LIST_FIELDS),
     ZHIBANG_CONTRACT_POLICY_FIELDS: JSON.stringify(CONTRACT_POLICY_FIELDS),
-    ZHIBANG_CONTRACT_WRITE: JSON.stringify(CONTRACT_WRITE),
+    ZHIBANG_CONTRACT_WRITE: JSON.stringify(options.contractWrite ?? CONTRACT_WRITE),
     ZHIBANG_SHIPMENT_FIELDS: JSON.stringify(SHIPMENT_FIELDS),
     ZHIBANG_SHIPMENT_SYNC_SECONDS: '3600',
   }
@@ -259,6 +259,20 @@ async function start(options) {
     })
     started.sales = startSales(salesBin, salesOptions('sales', salesDb, CATALOG_FIELDS))
     started.mirror = startSales(salesBin, salesOptions('mirror', mirrorDb, MIRROR_CATALOG_FIELDS))
+    // 头业务类型实例：显式映射 506_0（生产实测不回写）用于验证建议性告警不阻断关联。
+    const headerTypeDb = join(runDir, 'header-type.sqlite')
+    const headerTypeWrite = {
+      ...CONTRACT_WRITE,
+      header_fields: {
+        ...CONTRACT_WRITE.header_fields,
+        business_type: '!B__SysCusmf_0_11001_506_0',
+      },
+    }
+    started.headerType = startSales(salesBin, {
+      db: headerTypeDb, catalogFields: CATALOG_FIELDS, adminHash, bridgeBase,
+      log: log('header-type'), errorLog: errorLog('header-type'), salesPort: 0,
+      contractWrite: headerTypeWrite,
+    })
     const salesBase = await waitFor('sales', async () => {
       const parsed = salesUrl(log('sales'), 'sales')
       if (!parsed) return null
@@ -271,12 +285,20 @@ async function start(options) {
       await healthy(parsed.url, '/api/health')
       return parsed.url
     })
+    const headerTypeBase = await waitFor('header-type', async () => {
+      const parsed = salesUrl(log('header-type'), 'header-type')
+      if (!parsed) return null
+      await healthy(parsed.url, '/api/health')
+      return parsed.url
+    })
 
     seed(salesDb, adminHash, customerHash)
     seed(mirrorDb, adminHash, customerHash)
+    seed(headerTypeDb, adminHash, customerHash)
 
     const manifest = {
       data_dir: runDir, sales: salesBase, mirror: mirrorBase,
+      header_type_sales: headerTypeBase,
       mock: mockBase, bridge: bridgeBase,
       log: log('mock'), bridge_log: log('bridge'),
       sales_log: log('sales'), mirror_log: log('mirror'),

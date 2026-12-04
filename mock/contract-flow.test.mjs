@@ -21,6 +21,7 @@ const env = {
   log: process.env.MOCK_TEST_LOG,
   bridge: process.env.MOCK_TEST_BRIDGE_URL,
   mirror: process.env.MOCK_TEST_MIRROR_SALES_URL,
+  headerTypeSales: process.env.MOCK_TEST_HEADER_TYPE_SALES_URL,
 }
 let stackSkip = ''
 if (!env.sales) {
@@ -34,6 +35,7 @@ if (!env.sales) {
     Object.assign(env, {
       sales: manifest.sales, mock: manifest.mock, log: manifest.log,
       bridge: manifest.bridge, mirror: manifest.mirror,
+      headerTypeSales: manifest.header_type_sales,
     })
   } else {
     stackSkip = (started.stderr || started.stdout || '未知错误').trim()
@@ -58,9 +60,11 @@ const log = env.log
 // 三层链路的其余两层：临时 zhibang-bridge 与其后映射了整数单位键的取价镜像实例。
 const bridge = env.bridge
 const mirrorSales = env.mirror
+// 头业务类型实例：ZHIBANG_CONTRACT_WRITE.header_fields 显式映射 506_0 的独立 sales 实例。
+const headerTypeSales = env.headerTypeSales
 const skipCatalogRun = sales && mock && log
   ? false : (stackSkip ? '临时三层环境未就绪：' + stackSkip : '未设置 MOCK_TEST_* 环境变量')
-const skipFullRun = sales && mock && log && bridge && mirrorSales
+const skipFullRun = sales && mock && log && bridge && mirrorSales && headerTypeSales
   ? false : (stackSkip ? '临时三层环境未就绪：' + stackSkip : '未设置 MOCK_TEST_* 环境变量')
 
 function http(base, path, data, headers = {}, method = data === undefined ? 'GET' : 'POST') {
@@ -781,4 +785,39 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   assert.equal(statusLine.business_type, '正常')
   const businessType = statusLine.fields.find(field => field.label === '业务类型')
   assert.equal(businessType.status, '已写入')
+})
+
+
+// 三层链路补充用例：header_fields.business_type=506_0 时（生产实测不回写）
+// mock 静默忽略该头字段 → 回查告警落库 kind=header_field，且订单仍成功关联。
+test('header business_type advisory warns on reconciliation without blocking linking', {
+  skip: skipFullRun,
+}, async () => {
+  const signIn = await ok(headerTypeSales, '/api/auth/login',
+    { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: signIn.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(headerTypeSales, '/api' + path, data, browser).then(result => result.body)
+  const input = { request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 2 }],
+    remark: '头业务类型建议性告警', delivery_method: 'delivery', address: '苏州模拟收货点' }
+  const quote = await api('/quote', input)
+  const { order } = await api('/orders', { ...input, expected: quote })
+  // 首个 add 响应被栈断开时，approve 返回 409 并提示回查；再次操作即成功关联。
+  const firstApprove = await http(headerTypeSales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  const linked = firstApprove.status === 409
+    ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+    : firstApprove.body.order
+  assert.equal(linked.state, 'approved')
+  assert.ok(linked.zhibang_id)
+
+  // 告警落库：kind=header_field、文案含「未回写合同头字段：业务类型」。
+  const preview = await api(`/orders/${order.id}/contract-preview`)
+  const notes = preview.contract_write_notes
+  assert.ok(Array.isArray(notes), JSON.stringify(notes))
+  assert(notes.some(note => note.includes('智邦未回写合同头字段：业务类型（!B__SysCusmf_0_11001_506_0）')),
+    JSON.stringify(notes))
+  // 明细建议性告警依旧存在；不存在拒绝关联的错误状态。
+  assert(notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')))
+  assert.equal(linked.state, 'approved')
 })
