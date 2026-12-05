@@ -58,7 +58,7 @@ impl Directory {
         *self.entry.cached.write().await = None;
     }
 
-    async fn load(&self, live: &LiveCatalog) -> Result<Arc<Snapshot>> {
+    pub(super) async fn load(&self, live: &LiveCatalog) -> Result<Arc<Snapshot>> {
         if let Some(snapshot) = self.cached().await {
             return Ok(snapshot);
         }
