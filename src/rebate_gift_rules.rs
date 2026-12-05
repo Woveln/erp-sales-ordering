@@ -113,10 +113,13 @@ fn checked_rebate(input: &RebateSave) -> Result<()> {
                 && input.product_id.is_none()
         }
         "customer_all" => {
-            input.customer_id.is_some_and(rules::valid_id) && input.product_id.is_none()
+            category.is_empty()
+                && input.customer_id.is_some_and(rules::valid_id)
+                && input.product_id.is_none()
         }
         "customer_product" => {
-            input.customer_id.is_some_and(rules::valid_id)
+            category.is_empty()
+                && input.customer_id.is_some_and(rules::valid_id)
                 && input.product_id.is_some_and(rules::valid_id)
         }
         _ => false,

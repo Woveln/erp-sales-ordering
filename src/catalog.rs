@@ -507,6 +507,31 @@ impl Catalog {
             Self::Unconfigured => Err(unconfigured()),
         }
     }
+
+    /// 检索下拉与批量导入共用的档案快照；Bridge 部署下固定以 gateway 身份读取。
+    pub(super) async fn directory_snapshot(
+        &self,
+        _token: Option<&str>,
+    ) -> Result<Arc<super::directory::Snapshot>> {
+        match self {
+            Self::Live(live) => live.directory().load(live).await,
+            Self::Demo => Ok(Arc::new(super::directory::Snapshot {
+                customers: self.customers(None, "").await?,
+                products: self
+                    .products(1, &[], "", CatalogRead::Cached)
+                    .await?
+                    .into_iter()
+                    .map(|product| super::directory::ProductChoice {
+                        id: product.id,
+                        code: product.code,
+                        name: product.name,
+                        unit: product.unit,
+                    })
+                    .collect(),
+            })),
+            Self::Unconfigured => Err(unconfigured()),
+        }
+    }
 }
 
 fn require_token(token: Option<&str>) -> Result<&str> {
