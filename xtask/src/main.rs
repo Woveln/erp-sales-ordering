@@ -166,6 +166,30 @@ fn release_binary(root: &Path) -> Result<PathBuf> {
     executable.ok_or_else(|| "Cargo 未返回发布程序的路径".into())
 }
 
+/// 前端产物名带内容哈希（main.<hash>.js/css），打包时按目录枚举，
+/// 不能写死 main.js/main.css，否则发布包会缺静态资源。
+fn web_assets(root: &Path) -> Result<Vec<String>> {
+    let dist = root.join("web/dist");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&dist)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file_name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "前端产物文件名不是合法 UTF-8")?;
+        files.push(format!("web/dist/{file_name}"));
+    }
+    if !files.iter().any(|path| path.ends_with("/index.html")) {
+        return Err("前端产物缺少 index.html，请先构建前端".into());
+    }
+    files.sort();
+    files.push("catalog-fields.json".into());
+    Ok(files)
+}
+
 fn build(root: &Path, output: &Path) -> Result<()> {
     frontend(root)?;
     let executable = release_binary(root)?;
@@ -183,14 +207,9 @@ fn build(root: &Path, output: &Path) -> Result<()> {
             options.unix_permissions(0o755),
         )?;
         io::copy(&mut File::open(executable)?, &mut zip)?;
-        for path in [
-            "web/dist/index.html",
-            "web/dist/main.js",
-            "web/dist/main.css",
-            "catalog-fields.json",
-        ] {
+        for path in web_assets(root)? {
             zip.start_file(format!("{name}/{path}"), options)?;
-            io::copy(&mut File::open(root.join(path))?, &mut zip)?;
+            io::copy(&mut File::open(root.join(&path))?, &mut zip)?;
         }
         zip.start_file(format!("{name}/README.md"), options)?;
         zip.write_all(include_bytes!("package-readme.md"))?;

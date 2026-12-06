@@ -23,8 +23,9 @@ mod zhibang_settings;
 
 use axum::{
     Json, Router,
-    extract::{FromRef, Path, Query, State},
-    http::StatusCode,
+    extract::{FromRef, Path, Query, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -1944,6 +1945,43 @@ async fn contract_lookup(
     Ok(Json(result))
 }
 
+/// 静态资源缓存策略：入口 HTML 每次回源校验，带内容哈希的产物可长期缓存。
+/// 只处理非 /api 请求，接口响应不在本中间件的职责内。
+async fn static_cache_control(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_owned();
+    let mut response = next.run(request).await;
+    if path.starts_with("/api/") {
+        return response;
+    }
+    let cache_control = if response.status().is_success() && hashed_asset(&path) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache, must-revalidate"
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
+    response
+}
+
+/// 文件名形如 `main.<16 进制哈希>.js/css` 时视为内容哈希产物。
+fn hashed_asset(path: &str) -> bool {
+    let Some(file) = path.rsplit('/').next() else {
+        return false;
+    };
+    let Some((stem, extension)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if extension != "js" && extension != "css" {
+        return false;
+    }
+    let Some((_, hash)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    hash.len() >= 8 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn app(state: AppState, web: PathBuf) -> Router {
     Router::new()
         .route(
@@ -2075,6 +2113,7 @@ fn app(state: AppState, web: PathBuf) -> Router {
             auth::private_api,
         ))
         .fallback_service(ServeDir::new(web))
+        .layer(axum::middleware::from_fn(static_cache_control))
         .with_state(state)
 }
 

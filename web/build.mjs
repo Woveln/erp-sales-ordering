@@ -1,5 +1,10 @@
 import { build } from 'esbuild'
-import { copyFile, mkdir } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+
+// 产物名带内容哈希：入口 HTML 始终 no-cache，哈希资源可以长期缓存。
+// 否则客户浏览器会按启发式缓存复用旧 main.js（见 Issue #1）。
+const HASH_LENGTH = 12
 
 await mkdir('dist', { recursive: true })
 await build({
@@ -9,4 +14,28 @@ await build({
   minify: true,
   outfile: 'dist/main.js',
 })
-await copyFile('index.html', 'dist/index.html')
+
+// esbuild 会把 src/main.jsx 引入的 CSS 输出到 outfile 同目录的 main.css。
+async function fingerprint(stem, extension) {
+  const source = 'dist/' + stem + '.' + extension
+  const content = await readFile(source)
+  const hash = createHash('sha256').update(content).digest('hex').slice(0, HASH_LENGTH)
+  const target = stem + '.' + hash + '.' + extension
+  await rename(source, 'dist/' + target)
+  return target
+}
+
+const script = await fingerprint('main', 'js')
+const stylesheet = await fingerprint('main', 'css')
+
+// 只改写入口引用，保证 index.html 与本次哈希产物一一对应。
+const html = (await readFile('index.html', 'utf8'))
+  .replace('/main.js', '/' + script)
+  .replace('/main.css', '/' + stylesheet)
+await writeFile('dist/index.html', html)
+
+// 清理旧名产物（main.js/main.css）与上一版哈希产物，避免 dist 无限增长。
+for (const file of await readdir('dist')) {
+  if (file === 'index.html' || file === script || file === stylesheet) continue
+  if (/^main(\.[0-9a-f]+)?\.(js|css)$/.test(file)) await rm('dist/' + file, { force: true })
+}

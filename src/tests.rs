@@ -4348,3 +4348,53 @@ async fn rejects_unknown_freight_mode() {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["error"], "运费承担方式无效，请重新选择");
 }
+
+#[tokio::test]
+async fn static_assets_use_hash_based_cache_headers() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let web = std::env::temp_dir().join(format!("sales-static-{}", std::process::id()));
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(
+        web.join("index.html"),
+        b"<!doctype html><script src=\"/main.0123456789ab.js\"></script>",
+    )
+    .unwrap();
+    std::fs::write(web.join("main.0123456789ab.js"), b"console.log(1)").unwrap();
+    std::fs::write(web.join("main.js"), b"console.log(2)").unwrap();
+    let router = app(
+        AppState {
+            db: db.clone(),
+            catalog: Catalog::Demo,
+            auth: Auth::new(String::new(), false),
+            order_number_prefix: "SO-".into(),
+        },
+        web.clone(),
+    );
+
+    // 入口 HTML 每次回源校验，避免客户浏览器长期跑旧 bundle。
+    let index = respond(&router, "/", None).await;
+    assert_eq!(index.status(), StatusCode::OK);
+    assert_eq!(
+        index.headers()[header::CACHE_CONTROL],
+        "no-cache, must-revalidate"
+    );
+
+    let hashed = respond(&router, "/main.0123456789ab.js", None).await;
+    assert_eq!(hashed.status(), StatusCode::OK);
+    assert_eq!(
+        hashed.headers()[header::CACHE_CONTROL],
+        "public, max-age=31536000, immutable"
+    );
+
+    // 未带内容哈希的旧产物不能被长期缓存。
+    let legacy = respond(&router, "/main.js", None).await;
+    assert_eq!(legacy.status(), StatusCode::OK);
+    assert_eq!(
+        legacy.headers()[header::CACHE_CONTROL],
+        "no-cache, must-revalidate"
+    );
+
+    db.close().await;
+    std::fs::remove_dir_all(&web).unwrap();
+}
