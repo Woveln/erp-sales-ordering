@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
-import { contractDetailFields, giftUnitHint, giftUnitOf, manualPriceDecision } from './order-lines.js'
+import { contractDetailFields, giftSwitchPlan, giftUnitHint, giftUnitOf, manualPriceDecision,
+  shouldRequestQuote, unitPriceOf } from './order-lines.js'
 
 // 添加商品改成弹窗（Issue #14 方案 A）：搜索 → 选商品 → 单位 → 数量 → 成交单价 → 赠品标记，
 // 右侧只读预览「这一行将写入智邦合同」的明细字段。预览值一律取 /api/quote 的试算结果，
@@ -12,16 +13,6 @@ const parsePriceCents = text => {
   const value = Number(String(text).trim())
   if (!Number.isFinite(value) || value <= 0) return null
   return Math.round(value * 100)
-}
-
-const unitPriceOf = (product, unitId) => {
-  const units = product?.units ?? []
-  // 商品没有单位字典（或未选单位）时只能按默认单位档案价取值，不能当成「换了单位」判空。
-  if (unitId == null || unitId === '' || Number(unitId) === 0) return product?.price_cents ?? null
-  const found = units.find(unit => Number(unit.unit_id) === Number(unitId))
-  if (found) return found.price_cents ?? null
-  const isDefault = Number(product?.unit_id) === Number(unitId) || !units.length
-  return isDefault ? (product?.price_cents ?? null) : null
 }
 
 export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useResource, customerId, exclude = [],
@@ -37,6 +28,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   // 这一行的试算默认价（方案命中即方案价），手改单价的判定基准；不再拿档案价当基准。
   const [baselineCents, setBaselineCents] = useState(null)
   const [gift, setGift] = useState(false)
+  // 勾搭赠前用户选过的单位，切回正常销售时原样恢复，不能把用户的单位选择一起丢掉。
+  const [unitBeforeGift, setUnitBeforeGift] = useState('')
   const [reason, setReason] = useState(defaultReason)
   const [preview, setPreview] = useState({ status: 'idle' })
   const [error, setError] = useState('')
@@ -52,7 +45,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   useEffect(() => {
     if (open) return
     setChoice(null); setProduct(null); setUnitId(''); setQuantity(''); setPrice('')
-    setGift(false); setTouched(false); setBaselineCents(null); setReason(defaultReason)
+    setGift(false); setUnitBeforeGift(''); setTouched(false); setBaselineCents(null); setReason(defaultReason)
     setPreview({ status: 'idle' }); setError('')
   }, [open])
 
@@ -77,6 +70,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
       setQuantity(String(Math.max(multiple, Math.ceil(minimum / multiple) * multiple)))
       setTouched(false)
       setBaselineCents(null)
+      setUnitBeforeGift('')
       setPrice(cents == null ? '' : (cents / 100).toFixed(2))
     }).catch(err => { if (active) setError(err.message) })
     return () => { active = false }
@@ -89,6 +83,20 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     setTouched(false)
     setBaselineCents(null)
     setPrice(cents == null ? '' : (cents / 100).toFixed(2))
+  }
+
+  // 赠送标记切换：切到搭赠按商品默认单位成交并清空单价；切回正常销售必须把单价、手改判定、
+  // 试算基准和预览一起重置，再按恢复后的单位重新报一次正常价（B4：否则会留下 0.00 与「赠送/是」）。
+  function selectGift(next) {
+    const plan = giftSwitchPlan({ next, product, unitId, unitBeforeGift })
+    if (next) setUnitBeforeGift(unitId)
+    setGift(next)
+    setUnitId(plan.unitId)
+    setPrice(plan.priceText)
+    setTouched(plan.touched)
+    setBaselineCents(plan.baselineCents)
+    setPreview({ status: 'idle' })
+    setError('')
   }
 
   const giftUnit = giftUnitOf(product)
@@ -104,7 +112,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   // 只有判定为手改时才把 price_cents 传进去；否则请求这一行的默认价，顺便记下判定基准。
   useEffect(() => {
     if (!open || !product || !Number.isInteger(quantityValue) || quantityValue < 1) return
-    if (!gift && canManual && priceCents == null) return
+    if (!shouldRequestQuote({ gift, touched, priceCents })) return
     if (needsTerms && !reason.trim()) {
       setPreview({ status: 'blocked', message: gift
         ? '搭赠需要填写审批原因，填好后这里显示将写入合同的明细。'
@@ -124,11 +132,12 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
         setPreview({ status: 'ready', line })
         const quoted = line?.price_cents
         // 没传价的那次试算价就是「默认价」，留着判定手改；手改时的返回价是用户价，不能当基准。
-        if (sentPrice == null && Number.isInteger(quoted)) {
+        // 搭赠试算返回的是 0，既不能当基准也不能写回单价框。
+        if (!gift && sentPrice == null && Number.isInteger(quoted) && quoted > 0) {
           setBaselineCents(current => current === quoted ? current : quoted)
         }
         // 未手改单价时，单价框显示后端试算价（方案价可能不同于档案价），避免框里与预览不一致。
-        if (!touched && Number.isInteger(quoted)) {
+        if (!gift && !touched && Number.isInteger(quoted) && quoted > 0) {
           const text = (quoted / 100).toFixed(2)
           setPrice(current => current === text ? current : text)
         }
@@ -196,18 +205,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
               : '当前账号无手工调价权限，按客户价成交'}</small>
         </label>
         <label>赠送标记<select value={gift ? 'yes' : 'no'} disabled={disabled || !product || !canManual}
-          onChange={event => {
-            const next = event.target.value === 'yes'
-            setGift(next)
-            setTouched(false)
-            setBaselineCents(null)
-            // 切到搭赠立刻把单位显示切回商品默认单位，避免「选着箱、按默认单位成交」的错觉。
-            if (next) {
-              const base = giftUnitOf(product)
-              setUnitId(base.unitId === '' ? '' : String(base.unitId))
-              setPrice(base.priceCents == null ? '' : (base.priceCents / 100).toFixed(2))
-            }
-          }}>
+          onChange={event => selectGift(event.target.value === 'yes')}>
           <option value="no">否（正常销售）</option><option value="yes">是（搭赠）</option>
         </select>
           <small>搭赠行只计数量与运费，不计成交额与返利</small>
