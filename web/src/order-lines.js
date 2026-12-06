@@ -37,11 +37,26 @@ export function collectLineErrors(lineErrors, items) {
  * 后端会把首个行级 message 同时放在顶层（旧前端兼容），这种重复不再显示；
  * 只有与所有行级提示都不同原因的顶层文案才当作订单级原因保留。
  */
-export function topLevelErrorText(message, lineErrors) {
+export function topLevelErrorText(message, lineErrors, items = null) {
   const summary = typeof message === 'string' ? message.trim() : ''
-  const lineMessages = (Array.isArray(lineErrors) ? lineErrors : [])
-    .map(entry => (typeof entry?.message === 'string' ? entry.message.trim() : ''))
+  const entries = Array.isArray(lineErrors) ? lineErrors : []
+  // 与任一行级提示相同原因的顶层文案不再重复；items 传入时只排除「已落到行」的提示。
+  // items 必须是数组：早期误把数量传进来会抛 TypeError，整块结算区提示一起消失。
+  const shown = Array.isArray(items) ? collectLineErrors(entries, items).byProduct : entries
+  const lineMessages = [...shown.values()].map(entry => entry.message)
   return summary && !lineMessages.includes(summary) ? summary : ''
+}
+
+/**
+ * 试算/提交失败时结算区要显示的原因。
+ * 没有行级错误（例如整单优惠超过订单金额）时必须显示后端顶层文案，不能因为
+ * `line_errors` 缺失就整块留白。此前这里引用了一个不存在的变量，试算失败会直接抛
+ * ReferenceError，结算区连原因都没有。
+ */
+export function quoteErrorText(err) {
+  const errors = Array.isArray(err?.lineErrors) ? err.lineErrors : []
+  const message = typeof err?.message === 'string' ? err.message : ''
+  return topLevelErrorText(message, errors)
 }
 
 /**
@@ -78,4 +93,141 @@ export function priceSourceClass(quoteLine) {
   if (quoteLine?.price_source === 'scheme') return 'price-scheme'
   if (quoteLine?.price_source === 'catalog') return 'price-catalog'
   return ''
+}
+
+/**
+ * 合同明细预览（Issue #14 后端契约）：`Line.contract_detail`。
+ * 该字段缺失、`configured === false`、或单个键为 null，都表示「这一列没有映射」，
+ * 界面必须显示「未配置」——合同里 0 与「没填」是两回事，不能把缺省渲染成 0.00。
+ */
+export const CONTRACT_DETAIL_FIELDS = [
+  ['business_type', '业务类型'],
+  ['gift_flag', '赠送标记'],
+  ['rebate_unit_cents', '单件返利'],
+  ['rebate_total_cents', '合计返利'],
+  ['freight_unit_cents', '单件运费'],
+  ['freight_total_cents', '合计运费'],
+  ['freight_pay_mode', '运费支付方式'],
+  ['logistics_company', '物流公司'],
+]
+
+/** 与 main.jsx 的 yuan() 同一口径，供纯函数与弹窗复用。 */
+export function moneyText(cents) {
+  return '¥' + (cents / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
+
+export function contractDetailOf(line) {
+  const detail = line?.contract_detail
+  return detail && typeof detail === 'object' ? detail : null
+}
+
+export function contractDetailValue(detail, key) {
+  if (!detail || detail.configured === false) return '未配置'
+  const value = detail[key]
+  if (value == null) return '未配置'
+  if (typeof value === 'number') return Number.isFinite(value) ? moneyText(value) : '未配置'
+  const text = String(value).trim()
+  return text || '未配置'
+}
+
+/** 展开区与弹窗共用的一行字段表；搭赠行返利按「不计返利」表达。 */
+export function contractDetailFields(detail, { gift = false } = {}) {
+  return CONTRACT_DETAIL_FIELDS.map(([key, label]) => {
+    const value = gift && (key === 'rebate_unit_cents' || key === 'rebate_total_cents')
+      ? '不计返利'
+      : contractDetailValue(detail, key)
+    return { key, label, value, missing: value === '未配置' }
+  })
+}
+
+/** 主表窄列：这一行将写入合同的合计返利与合计运费；未配置时为 null，界面显示「—」。 */
+export function lineContractTotals(detail) {
+  const configured = !!detail && detail.configured !== false
+  return {
+    rebateCents: configured && typeof detail.rebate_total_cents === 'number' ? detail.rebate_total_cents : null,
+    freightCents: configured && typeof detail.freight_total_cents === 'number' ? detail.freight_total_cents : null,
+  }
+}
+
+/**
+ * 手改单价的判定基准（PR #15 阻断 2）：基准价必须是「这一行的试算默认价」——
+ * 命中客户专属价方案时就是方案价，未命中才是所选单位的档案价。
+ * 早先拿档案价当基准，客户有方案价时把价格改回档案价会被判成「没改」，
+ * 手工调价被静默丢掉，用户看到的成交价与填入的价不一致。
+ * 基准价还没回来（首次试算未完成）时保守按手改处理，宁可多发一次调价，也不吞掉用户输入。
+ */
+export function manualPriceDecision({ canManual = false, touched = false, priceCents = null, baselineCents = null } = {}) {
+  const baselineKnown = baselineCents != null
+  if (!canManual || !touched || priceCents == null) return { changed: false, cents: null, baselineKnown }
+  if (!baselineKnown) return { changed: true, cents: priceCents, baselineKnown: false }
+  const changed = priceCents !== baselineCents
+  return { changed, cents: changed ? priceCents : null, baselineKnown: true }
+}
+
+/**
+ * 搭赠行的单位口径（PR #15 阻断 3）：手工搭赠契约里没有 `unit_id`，
+ * 赠品一律按商品默认单位计价、计运费。弹窗据此把单位锁成默认单位并写明原因，
+ * 不能让用户选了「箱」却在合同与运费上按默认单位静默成交。
+ */
+export function giftUnitOf(product) {
+  const units = product?.units ?? []
+  const defaultId = product?.unit_id ?? units[0]?.unit_id ?? ''
+  const found = units.find(unit => Number(unit.unit_id) === Number(defaultId))
+  return {
+    unitId: defaultId === '' ? '' : defaultId,
+    unitName: found?.name ?? product?.unit ?? '',
+    priceCents: found?.price_cents ?? product?.price_cents ?? null,
+  }
+}
+
+/** 搭赠时单位下拉的说明文案；与 giftUnitOf 同一口径，供界面与冒烟共用。 */
+export function giftUnitHint(product) {
+  const unit = giftUnitOf(product)
+  return unit.unitName
+    ? '搭赠按商品默认单位「' + unit.unitName + '」计价与计运费，不能改选单位'
+    : '搭赠按商品默认单位计价与计运费，不能改选单位'
+}
+
+/** 商品在指定销售单位下的档案价（分）。没有单位字典时退回商品默认单位档案价。 */
+export function unitPriceOf(product, unitId) {
+  const units = product?.units ?? []
+  // 商品没有单位字典（或未选单位）时只能按默认单位档案价取值，不能当成「换了单位」判空。
+  if (unitId == null || unitId === '' || Number(unitId) === 0) return product?.price_cents ?? null
+  const found = units.find(unit => Number(unit.unit_id) === Number(unitId))
+  if (found) return found.price_cents ?? null
+  const isDefault = Number(product?.unit_id) === Number(unitId) || !units.length
+  return isDefault ? (product?.price_cents ?? null) : null
+}
+
+/**
+ * 弹窗要不要发起这次试算（PR #15 B4）：只有「用户手改过单价、且改成了非法值」才停下等输入；
+ * 没碰过单价时价格框是空的也要继续报价，否则拿不到默认价，
+ * 从搭赠切回正常销售后就再也恢复不出成交价。
+ */
+export function shouldRequestQuote({ gift = false, touched = false, priceCents = null } = {}) {
+  if (gift) return true
+  if (touched) return priceCents != null
+  return true
+}
+
+/**
+ * 赠送标记切换后的价格状态（PR #15 B4）：切到搭赠按商品默认单位、单价清空；
+ * 切回正常销售要恢复用户原先选的单位、单价回到该单位档案价，并清空手改判定与试算基准，
+ * 让接下来那次正常试算重新按方案价/档案价报价。预览与错误由调用方一并重置。
+ */
+export function giftSwitchPlan({ next = false, product = null, unitId = '', unitBeforeGift = '' } = {}) {
+  const base = giftUnitOf(product)
+  if (next) {
+    const giftUnitId = base.unitId === '' ? '' : String(base.unitId)
+    return { unitId: giftUnitId, priceText: '', touched: false, baselineCents: null }
+  }
+  const restored = unitBeforeGift === '' || unitBeforeGift == null ? base.unitId : unitBeforeGift
+  const restoredId = restored === '' || restored == null ? '' : String(restored)
+  const cents = unitPriceOf(product, restoredId)
+  return {
+    unitId: restoredId,
+    priceText: cents == null ? '' : (cents / 100).toFixed(2),
+    touched: false,
+    baselineCents: null,
+  }
 }

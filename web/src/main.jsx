@@ -3,7 +3,10 @@ import { createRoot } from 'react-dom/client'
 import './style.css'
 import './ui.css'
 import { Chip, DateRange, Field, InfoTip, SearchField, Tooltip } from './ui.jsx'
-import { collectLineErrors, linePriceState, priceSourceClass, priceSourceHint, topLevelErrorText } from './order-lines.js'
+import { collectLineErrors, contractDetailFields, contractDetailOf, lineContractTotals, linePriceState,
+  priceSourceClass, priceSourceHint, quoteErrorText } from './order-lines.js'
+import { AddLineDialog } from './order-line-dialog.jsx'
+import { OrderLinesTable } from './order-lines-table.jsx'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
@@ -228,6 +231,9 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [quoteStatus, setQuoteStatus] = useState('idle')
   // 最近一次试算/提交失败带回来的行级错误；能落到行的提示就地显示，不进顶部。
   const [lineErrors, setLineErrors] = useState([])
+  // 添加入口改成弹窗；展开态按行记在本地，试算重算后不塌陷（Issue #14）。
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [expandedLines, setExpandedLines] = useState({})
   const [draftRef, setDraftRef] = useState(() => draftEntry
     ? { id: draftEntry.id, revision: draftEntry.revision }
     : { id: newId(), revision: null })
@@ -280,16 +286,16 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     invoice_type: header.invoice_type,
   })
   const quoteReady = !!quote && quoteStatus === 'ready' && quoteResultKey === quoteKey
-  const { byProduct: lineErrorsByProduct } = collectLineErrors(lineErrors, items)
+  const { byProduct: lineErrorsByProduct, unplaced: unplacedLineErrors } = collectLineErrors(lineErrors, items)
 
   // 行级错误就地展示：能落到行的错误不进顶部；定位不到行的才回退到顶层文案。
   // 全部归位时保留不同原因的订单级 error，但不再重复首条行级提示（后端会把它同时放在顶层）。
   function applyLineErrors(err) {
     const errors = Array.isArray(err?.lineErrors) ? err.lineErrors : []
     setLineErrors(errors)
-    const { unplaced } = collectLineErrors(errors, items)
-    if (unplaced.length) setError(unplaced.map(entry => entry.message).join('；'))
-    else setError(topLevelErrorText(err?.message, errors))
+    // 定位不到行的提示显示在明细区上方；只有与行级提示不同原因的订单级文案才进结算区。
+    // 没有 line_errors 的整单失败（如整单优惠超额）必须显示后端顶层原因，不能留白。
+    setError(quoteErrorText(err))
   }
 
   useEffect(() => {
@@ -336,19 +342,66 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     setDraftSaved('')
     setRequestId(newId())
   }
-  async function addProduct(choice) {
-    if (!choice || !currentCustomer || items.some(item => String(item.product_id) === choice.id)) return
-    setBusy(true)
-    setError('')
-    try {
-      const query = new URLSearchParams({ customer_id: currentCustomer.id, product_id: choice.id })
-      const [product] = await api('/products?' + query)
-      if (!product) throw new Error('智邦未返回该客户可用的商品价格')
-      const quantity = Math.ceil(product.minimum_quantity / product.quantity_multiple) * product.quantity_multiple
-      change(() => setItems(previous => [...previous, { product_id: product.id, product, quantity, unit_id: product.unit_id || null,
-        note: '', points: 0 }]))
-    } catch (err) { setError(err.message) }
-    finally { setBusy(false) }
+  const lineInput = item => ({ product_id: item.product_id, quantity: Number(item.quantity),
+    unit_id: item.unit_id ?? null, note: item.note?.trim() ?? '', points: Number(item.points || 0) })
+  // 弹窗预览：把「当前明细 + 待加入的一行」按同一套入参试算，右侧只读展示后端返回的合同明细字段。
+  async function previewLine({ product: picked, quantity, unit_id, gift, price_cents, reason }) {
+    if (!currentCustomer) throw new Error('请先选择订货客户')
+    const id = Number(picked.id)
+    const base = manualInput() ?? { prices: [], gifts: [], reason: manual.reason }
+    const prices = base.prices.filter(entry => entry.product_id !== id)
+    const gifts = base.gifts.filter(entry => entry.product_id !== id)
+    const manualTerms = {
+      reason: reason || base.reason || '',
+      prices: gift ? prices : [...prices, ...(price_cents == null ? [] : [{ product_id: id, price_cents }])],
+      gifts: gift ? [...gifts, { product_id: id, quantity, source_product_id: null }] : gifts,
+    }
+    const nextItems = gift ? items : [...items.filter(item => Number(item.product_id) !== id),
+      { product_id: id, product: picked, quantity, unit_id, note: '', points: 0 }]
+    // 搭赠行不占 items：试算入参只带正常行，搭赠走 manual_terms.gifts，和提交时一致。
+    const result = await api('/quote', {
+      ...input(), request_id: newId(), items: nextItems.map(lineInput),
+      manual_terms: manualTerms.prices.length || manualTerms.gifts.length ? manualTerms : undefined,
+    })
+    return result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift) ?? null
+  }
+  function addLineFromDialog({ product: picked, quantity, unit_id, gift, price_cents, baseline_cents: baselineCents, reason }) {
+    const id = Number(picked.id)
+    // 手改价按弹窗给的「该行试算默认价」基准判定（方案命中即方案价），不再拿所选单位档案价当基准：
+    // 客户有方案价时把价格改回档案价，早先会被判成没改，调价被静默丢掉。
+    const manualCents = price_cents != null && price_cents !== baselineCents ? price_cents : null
+    change(() => {
+      if (gift) {
+        setManual(previous => ({ ...previous, reason: reason || previous.reason,
+          gifts: [...previous.gifts.filter(entry => Number(entry.product_id) !== id),
+            { product_id: id, quantity, source_product_id: null }] }))
+        return
+      }
+      setItems(previous => [...previous.filter(item => Number(item.product_id) !== id),
+        { product_id: id, product: picked, quantity, unit_id, note: '', points: 0 }])
+      // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就清掉旧的调价记录，避免沿用上一行的手改价。
+      if (manualCents != null) {
+        setManual(previous => ({ ...previous, reason: reason || previous.reason,
+          prices: { ...previous.prices, [id]: (manualCents / 100).toFixed(2) } }))
+      } else {
+        setManual(previous => {
+          if (previous.prices[id] == null && !(reason && !previous.reason)) return previous
+          const { [id]: dropped, ...prices } = previous.prices
+          return { ...previous, prices, reason: reason || previous.reason }
+        })
+      }
+    })
+  }
+  function toggleLineDetail(key) {
+    setExpandedLines(previous => ({ ...previous, [key]: !previous[key] }))
+  }
+  function removeLine(item) {
+    change(() => {
+      setItems(previous => previous.filter(entry => entry !== item))
+      const { [item.product_id]: removed, ...prices } = manual.prices
+      setManual({ ...manual, prices,
+        gifts: manual.gifts.map(gift => gift.source_product_id === item.product_id ? { ...gift, source_product_id: null } : gift) })
+    })
   }
   async function submitOrder() {
     setBusy(true)
@@ -472,67 +525,17 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       <section className="card">
         <div className="card-title spread"><h2 id="product-lines">商品明细<span className="required-mark" aria-label="必填">*</span></h2>
           <span className="item-count">{items.length} 种商品</span></div>
-        <div className="picker">
-          <CatalogSelect useResource={useResource} kind="products" label="添加商品" disabled={!currentCustomer || busy}
-            exclude={items.map(item => String(item.product_id))} onChange={addProduct} />
+        <div className="picker line-picker">
+          <button type="button" className="button secondary add-line-button" disabled={!currentCustomer || busy}
+            onClick={() => setPickerOpen(true)}><Icon name="plus" />添加商品</button>
+          <p className="muted">选择商品后填单位、数量与单价，右侧只读预览将写入智邦合同的明细字段。</p>
         </div>
-        {items.length === 0 ? <Empty text={currentCustomer ? '选择商品开始开单' : '先选择订货客户'} /> :
-          <div className="table-scroll order-lines-scroll" role="region" aria-labelledby="product-lines" tabIndex={0}><table className="order-lines">
-            <thead><tr><th scope="col">商品<span className="required-mark" aria-label="必填">*</span></th>
-              <th scope="col">型号</th><th scope="col">单位</th>
-              <th scope="col">数量<span className="required-mark" aria-label="必填">*</span></th>
-              <th scope="col" className="numeric">成交单价</th>
-              <th scope="col" className="numeric">建议总价</th><th scope="col">备注</th><th scope="col">积分</th>
-              <th scope="col" aria-label="操作" /></tr></thead>
-            <tbody>{items.map(item => {
-              const quoteLine = quoteReady
-                ? quote.lines.find(line => !line.gift && line.product_id === item.product_id)
-                : null
-              // 成交价只认本次试算结果；失败或在途时显示「—」，不回退商品默认单位价。
-              const priceState = linePriceState({ quoteReady, quoteStatus, quoteLine })
-              // 价格来源只靠颜色区分，原因收进悬浮提示，不再占行位。
-              const sourceHint = quoteReady ? priceSourceHint(quoteLine) : ''
-              const sourceClass = priceState.cents == null ? '' : priceSourceClass(quoteLine)
-              const lineError = lineErrorsByProduct.get(item.product_id) ?? null
-              return <Fragment key={item.product_id}>
-              <tr>
-              <td><strong>{item.product.name}</strong><small>{item.product.code}</small></td>
-              <td>{item.product.model || '—'}</td><td>{(item.product.units?.length ?? 0) > 1
-        ? <select aria-label={item.product.name + '单位'} disabled={busy} value={String(item.unit_id ?? '')}
-            onChange={e => updateLine(item.product_id, { unit_id: e.target.value ? Number(e.target.value) : null })}>
-        {item.product.units.map(unit => <option key={unit.unit_id} value={String(unit.unit_id)}>{unit.name}</option>)}
-      </select>
-    : item.product.unit}</td>
-              <td><div className="quantity"><input aria-label={item.product.name + '数量'} type="number" min="1" max="100000" required
-                disabled={busy} value={item.quantity} onChange={e => updateLine(item.product_id, { quantity: e.target.value })} />
-                {(item.product.minimum_quantity > 1 || item.product.quantity_multiple > 1) &&
-                  <small>{item.product.minimum_quantity} 起订 · {item.product.quantity_multiple} 的倍数</small>}
-                </div>
-              </td>
-              <td className="numeric">{lineError
-                ? <span className="price-unavailable" title={lineError.message}>—</span>
-                : priceState.cents == null
-                  ? <span className="muted">{priceState.pending ? '计算中…' : '—'}</span>
-                  : <span className={'line-price ' + sourceClass} title={sourceHint || undefined}>{yuan(priceState.cents)}</span>}</td>
-              <td className="numeric">{priceState.cents == null ? '—' : yuan(priceState.cents * Number(item.quantity || 0))}</td>
-              <td><input aria-label={item.product.name + '明细备注'} maxLength={200} value={item.note ?? ''} disabled={busy}
-                onChange={event => updateLine(item.product_id, { note: event.target.value })} /></td>
-              <td><input aria-label={item.product.name + '积分'} type="number" min="0" step="1" value={item.points ?? 0} disabled={busy}
-                onChange={event => updateLine(item.product_id, { points: event.target.value })} /></td>
-              <td><button className="icon-button" disabled={busy} aria-label={'移除' + item.product.name}
-                onClick={() => change(() => {
-                  setItems(items.filter(i => i !== item))
-                  const { [item.product_id]: removed, ...prices } = manual.prices
-                  setManual({ ...manual, prices, gifts: manual.gifts.map(gift => gift.source_product_id === item.product_id
-                    ? { ...gift, source_product_id: null } : gift) })
-                })}><Icon name="close" /></button></td>
-            </tr>
-            {lineError && <tr className="line-problem-row">
-              <td colSpan={9}><small className="line-problem" role="alert">{lineError.message}</small></td>
-            </tr>}
-            </Fragment>
-            })}</tbody>
-          </table></div>}
+        {unplacedLineErrors.length > 0 && <p className="error inline-line-error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
+        {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
+          <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
+            lineErrorsByProduct={lineErrorsByProduct} expandedLines={expandedLines}
+            onToggleDetail={toggleLineDetail} onChangeLine={updateLine}
+            onRemove={removeLine} />}
       </section>
       <section className="card">
         <div className="card-title"><h2>金额与票据</h2></div>
@@ -620,9 +623,6 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
           {!customerId && <div><dt>预计返利合计</dt><dd>{yuan(quote.rebate_cents ?? 0)}</dd></div>}
           {rebateTypes.filter(kind => quote.rebate_by_type?.[kind.id] != null).map(kind =>
             <div key={kind.id}><dt>{kind.name}</dt><dd>{yuan(quote.rebate_by_type[kind.id])}</dd></div>)}</dl>}
-        {quoteReady && quote.lines.filter(l => l.gift).map((line, idx) => <div key={idx} className="gift-note">
-          <Icon name="gift" /><div>{line.name} × {line.quantity} {line.unit}<small>{line.policy}</small></div>
-        </div>)}
         <p className="muted" role="status">{quoteStatus === 'waiting' || quoteStatus === 'loading' ? '正在根据当前开单内容更新价格与搭赠…' :
           lineErrorsByProduct.size
             ? '商品明细中有 ' + lineErrorsByProduct.size + ' 行需要处理，请查看对应行下方的提示。'
@@ -639,6 +639,10 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
           {draftEntry ? '返回草稿列表' : '返回订单详情'}</button>}
       </section>
     </aside>
+    <AddLineDialog open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
+      previewLine={previewLine} api={api} useResource={useResource} customerId={currentCustomer?.id}
+      exclude={items.map(item => String(item.product_id))} canManual={canManual}
+      defaultReason={manual.reason} disabled={busy || !currentCustomer} />
   </div>
 }
 
@@ -1428,11 +1432,14 @@ function App() {
   return <Workspace key={identity.username} identity={identity} signOut={signOut} notice={notice} />
 }
 
-function WorkspaceNav({ entries, page, labels, onNavigate }) {
+function WorkspaceNav({ entries, page, labels, collapsed = false, onNavigate }) {
   return <nav className="workspace-nav" aria-label="主导航">
-    {entries.map(([key, label, icon]) =>
-      <button type="button" aria-current={key === page ? 'page' : undefined}
-        key={key} onClick={() => onNavigate(key)}><Icon name={icon} />{labels[key] ?? label}</button>)}
+    {entries.map(([key, label, icon]) => {
+      const text = labels[key] ?? label
+      return <button type="button" aria-current={key === page ? 'page' : undefined}
+        key={key} title={collapsed ? text : undefined} aria-label={collapsed ? text : undefined}
+        onClick={() => onNavigate(key)}><Icon name={icon} /><span className="nav-label">{text}</span></button>
+    })}
   </nav>
 }
 
@@ -1445,6 +1452,16 @@ function Workspace({ identity, signOut, notice }) {
   const canDraft = identity.staff && identity.can_open_order
   const [reportRefresh, setReportRefresh] = useState(0)
   const [menuOpen, setMenuOpen] = useState(false)
+  // 桌面端侧边栏可收成图标栏，把宽度让给明细表；状态记在 localStorage，刷新和换页保持。
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    if (typeof window === 'undefined') return false
+    try { return window.localStorage.getItem('workspace:sidebar-collapsed') === '1' } catch { return false }
+  })
+  const toggleSidebar = () => setSidebarCollapsed(previous => {
+    const next = !previous
+    try { window.localStorage.setItem('workspace:sidebar-collapsed', next ? '1' : '0') } catch { /* 隐私模式下不记忆 */ }
+    return next
+  })
   const drawer = useRef(null)
   const closeMenuButton = useRef(null)
   const heading = useRef(null)
@@ -1487,11 +1504,11 @@ function Workspace({ identity, signOut, notice }) {
     setMenuOpen(true)
   }
 
-  return <div className="workspace">
+  return <div className={'workspace' + (sidebarCollapsed ? ' is-sidebar-collapsed' : '')}>
     <a className="skip-link" href="#page-title">跳到主要内容</a>
-    <aside className="sidebar">
+    <aside className="sidebar" id="workspace-nav-panel">
       <Brand />
-      <WorkspaceNav entries={entries} page={page} labels={labels} onNavigate={go} />
+      <WorkspaceNav entries={entries} page={page} labels={labels} collapsed={sidebarCollapsed} onNavigate={go} />
     </aside>
     <dialog id="workspace-menu" className="mobile-menu" aria-label="工作台导航" ref={drawer}
       onCancel={() => setMenuOpen(false)}
@@ -1511,6 +1528,10 @@ function Workspace({ identity, signOut, notice }) {
       <header className="top">
         <button type="button" className="icon-button nav-toggle menu-toggle" aria-label="打开导航"
           aria-controls="workspace-menu" aria-expanded={menuOpen} onClick={openMenu}><Icon name="menu" /></button>
+        <button type="button" className="icon-button nav-toggle sidebar-toggle"
+          aria-controls="workspace-nav-panel" aria-expanded={!sidebarCollapsed}
+          aria-label={sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'}
+          title={sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'} onClick={toggleSidebar}><Icon name="menu" /></button>
         <strong className="workspace-label">{workspaceLabel}</strong>
         <div className="session-controls"><span className="session-icon"><Icon name="user" /></span>
           <span className="session-name" title={identity.username}>{identity.username}</span>
