@@ -1,0 +1,215 @@
+import { useEffect, useRef, useState } from 'react'
+import { CatalogSelect } from './catalog-select.jsx'
+import { contractDetailFields, moneyText } from './order-lines.js'
+
+// 添加商品改成弹窗（Issue #14 方案 A）：搜索 → 选商品 → 单位 → 数量 → 成交单价 → 赠品标记，
+// 右侧只读预览「这一行将写入智邦合同」的明细字段。预览值一律取 /api/quote 的试算结果，
+// 前端不自己乘除、不自己算返利与运费。
+const PREVIEW_KEYS = ['business_type', 'gift_flag', 'rebate_unit_cents', 'rebate_total_cents',
+  'freight_unit_cents', 'freight_total_cents']
+
+const parsePriceCents = text => {
+  const value = Number(String(text).trim())
+  if (!Number.isFinite(value) || value <= 0) return null
+  return Math.round(value * 100)
+}
+
+const unitPriceOf = (product, unitId) => {
+  const units = product?.units ?? []
+  // 商品没有单位字典（或未选单位）时只能按默认单位档案价取值，不能当成「换了单位」判空。
+  if (unitId == null || unitId === '' || Number(unitId) === 0) return product?.price_cents ?? null
+  const found = units.find(unit => Number(unit.unit_id) === Number(unitId))
+  if (found) return found.price_cents ?? null
+  const isDefault = Number(product?.unit_id) === Number(unitId) || !units.length
+  return isDefault ? (product?.price_cents ?? null) : null
+}
+
+export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useResource, customerId, exclude = [],
+  canManual = false, defaultReason = '', disabled = false }) {
+  const ref = useRef(null)
+  const [choice, setChoice] = useState(null)
+  const [product, setProduct] = useState(null)
+  const [unitId, setUnitId] = useState('')
+  const [quantity, setQuantity] = useState('')
+  const [price, setPrice] = useState('')
+  // 单价是否被用户改过：没改时按试算价同步显示，改过才算手工调价。
+  const [touched, setTouched] = useState(false)
+  const [gift, setGift] = useState(false)
+  const [reason, setReason] = useState(defaultReason)
+  const [preview, setPreview] = useState({ status: 'idle' })
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    const node = ref.current
+    if (!node) return
+    if (open && !node.open) node.showModal()
+    else if (!open && node.open) node.close()
+  }, [open])
+
+  // 每次打开都从干净的一行开始，避免继承上一行选过的商品与单价。
+  useEffect(() => {
+    if (open) return
+    setChoice(null); setProduct(null); setUnitId(''); setQuantity(''); setPrice('')
+    setGift(false); setTouched(false); setReason(defaultReason); setPreview({ status: 'idle' }); setError('')
+  }, [open])
+
+  useEffect(() => {
+    let active = true
+    setProduct(null)
+    setPreview({ status: 'idle' })
+    setError('')
+    if (!open || !choice || !customerId) return
+    const query = new URLSearchParams({ customer_id: String(customerId), product_id: String(choice.id) })
+    api('/products?' + query).then(([found]) => {
+      if (!active) return
+      if (!found) throw new Error('智邦未返回该客户可用的商品价格')
+      const units = found.units ?? []
+      const selectedUnit = units.find(unit => Number(unit.unit_id) === Number(found.unit_id)) ?? units[0]
+      const nextUnitId = selectedUnit?.unit_id ?? found.unit_id ?? ''
+      const cents = selectedUnit?.price_cents ?? found.price_cents ?? null
+      const multiple = Number(found.quantity_multiple) || 1
+      const minimum = Number(found.minimum_quantity) || 1
+      setProduct(found)
+      setUnitId(nextUnitId === '' ? '' : String(nextUnitId))
+      setQuantity(String(Math.max(multiple, Math.ceil(minimum / multiple) * multiple)))
+      setTouched(false)
+      setPrice(cents == null ? '' : (cents / 100).toFixed(2))
+    }).catch(err => { if (active) setError(err.message) })
+    return () => { active = false }
+  }, [open, choice, customerId])
+
+  function selectUnit(nextUnitId) {
+    setUnitId(nextUnitId)
+    // 改单位即换成该单位的档案价；没有档案价的单位留空，交给试算给出「请改选单位」。
+    const cents = unitPriceOf(product, nextUnitId)
+    setTouched(false)
+    setPrice(cents == null ? '' : (cents / 100).toFixed(2))
+  }
+
+  const priceCents = parsePriceCents(price)
+  const unitCents = unitPriceOf(product, unitId)
+  const priceChanged = canManual && touched && priceCents != null && unitCents != null && priceCents !== unitCents
+  const needsTerms = gift || (canManual && priceChanged)
+  const quantityValue = Number(quantity)
+
+  // 试算预览：输入停顿 250ms 后按「当前明细 + 这一行」重新试算，右侧只读展示后端结果。
+  useEffect(() => {
+    if (!open || !product || !Number.isInteger(quantityValue) || quantityValue < 1) return
+    if (!gift && canManual && priceCents == null) return
+    if (needsTerms && !reason.trim()) {
+      setPreview({ status: 'blocked', message: gift
+        ? '搭赠需要填写审批原因，填好后这里显示将写入合同的明细。'
+        : '手改单价需要填写审批原因，填好后这里显示将写入合同的明细。' })
+      return
+    }
+    let active = true
+    const timer = window.setTimeout(async () => {
+      setPreview({ status: 'loading' })
+      try {
+        const line = await previewLine({
+          product, quantity: quantityValue, unit_id: unitId === '' ? null : Number(unitId),
+          gift, price_cents: priceChanged ? priceCents : null, reason: reason.trim(),
+        })
+        if (!active) return
+        setPreview({ status: 'ready', line })
+        // 未手改单价时，单价框显示后端试算价（方案价可能不同于档案价），避免框里与预览不一致。
+        const quoted = line?.price_cents
+        if (!touched && Number.isInteger(quoted)) {
+          const text = (quoted / 100).toFixed(2)
+          setPrice(current => current === text ? current : text)
+        }
+      } catch (err) {
+        if (active) setPreview({ status: 'error', message: err.message })
+      }
+    }, 250)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [open, product, unitId, quantity, price, gift, reason, canManual, touched])
+
+  function confirm() {
+    if (!product) { setError('请先选择商品'); return }
+    if (!Number.isInteger(quantityValue) || quantityValue < 1) { setError('数量必须是大于 0 的整数'); return }
+    if (gift && !canManual) { setError('当前账号没有手工搭赠权限'); return }
+    if (canManual && !gift && (priceCents == null || unitCents == null)) {
+      setError('请填写大于 0 的成交单价'); return
+    }
+    if (needsTerms && !reason.trim()) {
+      setError(gift ? '请填写搭赠审批原因' : '手改单价需要填写审批原因')
+      return
+    }
+    onConfirm({
+      product, quantity: quantityValue, unit_id: unitId === '' ? null : Number(unitId),
+      gift, price_cents: priceChanged ? priceCents : null, reason: reason.trim(),
+    })
+    // 落行后立即关闭；onClose 由父级把 open 置回 false。
+    ref.current?.close()
+  }
+
+  const detail = preview.status === 'ready' ? preview.line?.contract_detail ?? null : null
+  const fields = contractDetailFields(detail, { gift }).filter(field => PREVIEW_KEYS.includes(field.key))
+
+  return <dialog className="order-dialog line-dialog" ref={ref} aria-labelledby="line-dialog-title"
+    closedby="any" onClose={onClose}>
+    <div className="order-dialog-head">
+      <div className="order-dialog-heading">
+        <h1 id="line-dialog-title">添加商品</h1>
+        <span className="muted">确认后才加入明细，取消不产生行</span>
+      </div>
+      <button type="button" className="icon-button order-dialog-close" aria-label="关闭添加商品" onClick={() => ref.current?.close()}>
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.55"
+          strokeLinecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+      </button>
+    </div>
+    <div className="order-dialog-body line-dialog-body">
+      <div className="line-dialog-form">
+        <CatalogSelect useResource={useResource} kind="products" label="搜索商品" required
+          disabled={disabled} exclude={exclude} value={choice?.id ?? ''} onChange={setChoice} />
+        <label>销售单位<select value={unitId} disabled={disabled || !product} onChange={event => selectUnit(event.target.value)}>
+          {(product?.units ?? []).map(unit => <option key={unit.unit_id} value={String(unit.unit_id)}>{unit.name}</option>)}
+          {!product?.units?.length && <option value={unitId}>{product?.unit ?? '先选择商品'}</option>}
+        </select></label>
+        <label>数量<input type="number" min="1" max="100000" step="1" value={quantity} disabled={disabled || !product}
+          onChange={event => setQuantity(event.target.value)} />
+          {!!product && (product.minimum_quantity > 1 || product.quantity_multiple > 1) &&
+            <small>{product.minimum_quantity} 起订 · {product.quantity_multiple} 的倍数</small>}
+        </label>
+        <label>成交单价（元）<input inputMode="decimal" maxLength={12} value={price}
+          disabled={disabled || !product || !canManual} placeholder="按试算结果"
+          onChange={event => { setTouched(true); setPrice(event.target.value) }} />
+          <small>{canManual ? '可手改；与客户价不同会作为手工调价，需填审批原因'
+            : '当前账号无手工调价权限，按客户价成交'}</small>
+        </label>
+        <label>赠送标记<select value={gift ? 'yes' : 'no'} disabled={disabled || !product || !canManual}
+          onChange={event => setGift(event.target.value === 'yes')}>
+          <option value="no">否（正常销售）</option><option value="yes">是（搭赠）</option>
+        </select>
+          <small>搭赠行只计数量与运费，不计成交额与返利</small>
+        </label>
+        <label>审批原因<input maxLength={200} value={reason} disabled={disabled || !canManual}
+          placeholder={needsTerms ? '手改单价或搭赠时必填' : '留空沿用现有原因'}
+          onChange={event => setReason(event.target.value)} />
+        </label>
+      </div>
+      <aside className="line-dialog-preview" aria-label="将写入智邦合同的明细字段">
+        <h2>这一行将写入智邦合同</h2>
+        <dl>
+          {fields.map(field => <div key={field.key}>
+            <dt>{field.label}</dt>
+            <dd className={field.missing ? 'muted' : undefined}>{field.value}</dd>
+          </div>)}
+        </dl>
+        {preview.status === 'loading' && <p className="muted" role="status">正在按当前开单内容试算…</p>}
+        {preview.status === 'blocked' && <p className="muted" role="status">{preview.message}</p>}
+        {preview.status === 'error' && <p className="error" role="alert">{preview.message}</p>}
+        {preview.status === 'ready' && detail && <p className="muted">
+          金额与返利由后端试算返回，这里只读展示；未映射的合同字段显示「未配置」。</p>}
+        {preview.status === 'ready' && !detail && <p className="muted">
+          后端没有返回合同明细字段（接口未启用或未映射），此单暂不预览合同值。</p>}
+        {error && <p className="error" role="alert">{error}</p>}
+      </aside>
+    </div>
+    <div className="order-dialog-foot">
+      <button type="button" className="button secondary" onClick={() => ref.current?.close()}>取消</button>
+      <button type="button" className="button primary" disabled={disabled || !product} onClick={confirm}>加入明细</button>
+    </div>
+  </dialog>
+}

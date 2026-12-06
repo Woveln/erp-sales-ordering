@@ -62,3 +62,82 @@ test('ZhibangSettings 连接测试按 Bridge 三态提示', () => {
   // 兼容旧后端：没有 token_valid 字段时按令牌有效处理。
   assert.match(ui.zhibangTestText({ reachable: true, http_status: 200 }), /连接可达/)
 })
+
+// Issue #14：主表精简、行内展开合同字段、搭赠行与行级错误的紧贴关系。
+test('OrderLinesTable 精简 7 列并展示返利/运费窄列', () => {
+  const html = ui.renderOrderLinesCompact()
+  assert.equal((html.match(/<th scope="col"/g) ?? []).length, 7)
+  assert.match(html, /返利 \/ 运费/)
+  assert.match(html, /餐盒 A/)
+  assert.match(html, /P001 · 500ml/)
+  // 成交单价按方案价标色，金额 = 单价 × 数量；返利窄列显示合计返利与合计运费。
+  assert.match(html, /class="line-price price-scheme"/)
+  assert.match(html, /¥1,234\.50/)
+  assert.match(html, /¥184\.00/)
+  assert.match(html, /运费 (<!-- -->)?¥12\.00/)
+  // 价格来源不再用醒目徽标，改由颜色 + title 表达。
+  assert.doesNotMatch(html, /未命中客户专属价方案/)
+})
+
+test('OrderLinesTable 行内展开合同明细并保留行级错误紧贴', () => {
+  const html = ui.renderOrderLinesCompact()
+  assert.match(html, /aria-expanded="true"/)
+  assert.match(html, /id="line-detail-1"/)
+  for (const label of ['业务类型', '赠送标记', '单件返利', '合计返利', '单件运费', '合计运费', '运费支付方式', '物流公司'])
+    assert.match(html, new RegExp(label))
+  assert.match(html, /客户承担客户自付/)
+})
+
+test('OrderLinesTable 行级错误紧贴对应行，且失败行价格不回退', () => {
+  const html = ui.renderOrderLinesError()
+  assert.match(html, /该单位暂无价格，请改选单位/)
+  assert.match(html, /class="price-unavailable" title="该单位暂无价格，请改选单位">—/)
+  // 失败行金额同样显示「—」，不回退商品默认单位价。
+  assert.doesNotMatch(html, /¥1,234\.50/)
+  const main = html.indexOf('line-row')
+  const problem = html.indexOf('line-problem-row')
+  const detail = html.indexOf('line-gift-row')
+  assert.ok(main > -1 && problem > main && detail > problem, '行级错误必须紧跟主行，不能跑到明细区之外')
+})
+
+test('OrderLinesTable 搭赠行显示赠送标记且返利不计', () => {
+  const html = ui.renderOrderLinesCompact()
+  assert.match(html, /赠品勺/)
+  assert.match(html, /class="gift-tag">搭赠/)
+  assert.match(html, /不计返利/)
+  assert.match(html, /G001 · 搭赠/)
+  const gift = ui.renderOrderLinesGiftDetail()
+  assert.match(gift, /赠送标记<\/dt><dd>是/)
+  assert.match(gift, /业务类型<\/dt><dd>赠送/)
+  assert.match(gift, /不计返利/)
+  assert.match(gift, /满 10 箱赠 2 个/)
+})
+
+test('OrderLinesTable 未配置合同明细显示「未配置」而不是 0.00', () => {
+  const html = ui.renderOrderLinesUnconfigured()
+  assert.match(html, /未配置/)
+  assert.match(html, /合同明细字段未配置/)
+  assert.doesNotMatch(html, /¥0\.00/)
+})
+
+test('试算失败时展开区不冒充「未配置」，行级错误仍紧贴该行', () => {
+  const html = ui.renderOrderLinesQuoteFailed()
+  assert.match(html, /这一行还没通过试算/)
+  assert.doesNotMatch(html, /业务类型.{0,40}未配置/s)
+  // 失败行价格显示「—」，不回退档案价
+  assert.match(html, /class="price-unavailable" title="[^"]+">—</)
+  // 行顺序：主行 → 行级错误 → 展开行
+  const main = html.indexOf('class="line-row is-open"')
+  const problem = html.indexOf('class="line-problem-row"')
+  const detail = html.indexOf('class="line-detail-row"')
+  assert.ok(main > -1 && problem > main && detail > problem, '错误行与展开行都应紧跟所属主行')
+})
+
+test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {
+  const html = ui.renderAddLineDialog()
+  assert.match(html, /这一行将写入智邦合同/)
+  assert.match(html, /搜索商品/)
+  assert.match(html, /加入明细/)
+  for (const label of ['业务类型', '赠送标记', '单件返利', '合计返利', '单件运费', '合计运费'])
+    assert.match(html, new RegExp(label))
+})

@@ -125,6 +125,8 @@ button:disabled { cursor: default; }
 }
 .mobile-menu-header { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-block-end: 1.25rem; }
 .mobile-menu .nav-toggle { color: var(--rail-text); }
+.sidebar-toggle { display: none; }
+.nav-label { min-inline-size: 0; overflow-wrap: anywhere; }
 .mobile-menu .nav-toggle:hover { background: var(--rail-hover); color: #fff; }
 body:has(.mobile-menu[open]) { overflow: hidden; }
 
@@ -217,6 +219,9 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 }
 textarea { resize: vertical; }
 .picker, .note { padding: 0 var(--card-space) var(--card-space); }
+.line-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.875rem; }
+.line-picker .muted { flex: 1 1 14rem; margin: 0; font-size: 0.8125rem; line-height: 1.45; }
+.add-line-button { white-space: nowrap; }
 
 .empty {
   display: grid;
@@ -249,7 +254,7 @@ dd { margin: 0; font-size: 0.875rem; font-weight: 600; font-variant-numeric: tab
   font-size: 0.8125rem;
   font-weight: 650;
 }
-.amount strong { font-size: clamp(1.5rem, 3vw, 2rem); line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.amount strong { font-size: clamp(1.375rem, 1.1rem + 1.4vw, 2rem); line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: normal; word-break: keep-all; }
 .gift-note { display: flex; gap: 0.5rem; margin-block-end: 0.375rem; padding: 0.625rem; border-radius: var(--control-radius); background: var(--surface-subtle); color: var(--accent-hover); font-size: 0.8125rem; }
 .gift-note svg { flex: none; }
 .summary .button { inline-size: 100%; margin-block-start: 0.5rem; white-space: normal; }
@@ -303,22 +308,48 @@ tbody tr:focus-within { background: #edf6f3; }
 .required-mark { display: inline-block; margin-inline-start: 0.15em; color: var(--error); font-weight: 750; }
 .quantity { display: flex; align-items: center; gap: 0.375rem; white-space: nowrap; }
 .quantity input { inline-size: 5rem; min-block-size: 2.25rem; }
-.order-lines { min-inline-size: 60.5rem; table-layout: fixed; }
-.order-lines th, .order-lines td { padding: 0.5rem 0.375rem; vertical-align: middle; }
-.order-lines th { white-space: normal; text-align: center; line-height: 1.3; }
-.order-lines th:nth-child(1), .order-lines td:nth-child(1) { inline-size: 12rem; }
-.order-lines th:nth-child(2), .order-lines td:nth-child(2) { inline-size: 5.5rem; }
-.order-lines th:nth-child(3), .order-lines td:nth-child(3) { inline-size: 4rem; }
-.order-lines th:nth-child(4), .order-lines td:nth-child(4) { inline-size: 6.5rem; }
-.order-lines th:nth-child(5), .order-lines td:nth-child(5) { inline-size: 7rem; }
-.order-lines th:nth-child(6), .order-lines td:nth-child(6) { inline-size: 7.5rem; }
-.order-lines th:nth-child(7), .order-lines td:nth-child(7) { inline-size: 10.5rem; }
-.order-lines th:nth-child(8), .order-lines td:nth-child(8) { inline-size: 5rem; }
-.order-lines th:nth-child(9), .order-lines td:nth-child(9) { inline-size: 2.5rem; }
+.order-lines { min-inline-size: 0; table-layout: fixed; }
+/* fixed 布局下列宽之和大于容器时会撑出横向滚动；各列按比例让位，保证主表在窄容器里也放得下。 */
+.order-lines col.order-col-product { inline-size: 21%; }
+.order-lines col.order-col-unit { inline-size: 11%; }
+.order-lines col.order-col-quantity { inline-size: 14%; }
+.order-lines col.order-col-price { inline-size: 13%; }
+.order-lines col.order-col-amount { inline-size: 14%; }
+.order-lines col.order-col-totals { inline-size: 13%; }
+.order-lines col.order-col-actions { inline-size: 14%; }
+.order-lines th, .order-lines td { padding: 0.4375rem 0.375rem; vertical-align: middle; }
+.order-lines th { white-space: normal; text-align: center; line-height: 1.3; font-size: 0.8125rem; }
+.order-lines td:nth-child(2) { white-space: nowrap; }
+.order-lines td:nth-child(2) select { display: block; inline-size: 100%; min-inline-size: 0; block-size: 2.375rem; min-block-size: 2.375rem;
+  padding: 0.375rem 1.5rem 0.375rem 0.5rem; font-size: 0.875rem; }
 .order-lines td:first-child { overflow-wrap: anywhere; }
+.order-lines .line-product strong { display: block; font-size: 0.875rem; line-height: 1.3; }
+.order-lines .line-product small { margin-block-start: 0.125rem; font-size: 0.6875rem; line-height: 1.25; }
+.order-lines .line-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0.125rem; }
+.order-lines .line-detail-toggle { display: inline-flex; align-items: center; gap: 0.125rem; font-size: 0.75rem; white-space: nowrap; }
+.order-lines .line-detail-caret { font-size: 0.625rem; }
+.order-lines .line-totals { font-size: 0.8125rem; line-height: 1.3; text-align: end; }
+.order-lines .line-totals-value { display: grid; justify-items: end; gap: 0.0625rem; }
+.order-lines .line-rebate, .order-lines .line-totals-value > span { white-space: nowrap; }
+.order-lines .line-rebate { color: var(--accent); font-weight: 650; font-variant-numeric: tabular-nums; }
+.order-lines .line-rebate.is-muted { color: var(--muted); font-weight: 500; }
+.order-lines .line-freight { color: var(--error); font-size: 0.6875rem; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.order-lines .gift-tag { display: inline-block; padding: 0.0625rem 0.375rem; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, var(--surface)); color: var(--accent-hover); font-size: 0.6875rem; font-weight: 700; }
+.order-lines tr.line-row.is-open td { background: var(--surface-subtle); }
+.order-lines tr.line-detail-row > td { padding: 0; background: var(--surface-subtle); border-block-start: 1px solid var(--border); }
+.order-lines .line-detail { display: grid; gap: 0.5rem; padding: 0.625rem 0.75rem 0.75rem 0.875rem; border-inline-start: 3px solid var(--accent); }
+.order-lines .contract-chips { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.5rem 0.75rem; margin: 0; }
+.order-lines .contract-chips dt { color: var(--muted); font-size: 0.6875rem; font-weight: 600; }
+.order-lines .contract-chips dd { margin: 0.0625rem 0 0; font-size: 0.8125rem; font-weight: 650; overflow-wrap: anywhere; }
+.order-lines .contract-chips .is-missing dd { color: var(--muted); font-weight: 500; }
+.order-lines .line-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr)); gap: 0.375rem 0.75rem; }
+.order-lines .line-fields label { color: var(--muted); font-size: 0.6875rem; font-weight: 600; }
+.order-lines .line-fields input { block-size: 2rem; min-block-size: 2rem; padding: 0.25rem 0.4375rem; font-size: 0.8125rem; }
+@media (max-width: 47.99rem) { .order-lines .contract-chips { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .order-lines td > input { display: block; block-size: 2.375rem; min-block-size: 2.375rem; padding: 0.375rem 0.4375rem; font-size: 0.8125rem; }
-.order-lines .quantity { display: block; }
+.order-lines .quantity { display: grid; justify-items: center; gap: 0.125rem; }
 .order-lines .quantity input { inline-size: 100%; block-size: 2.375rem; min-block-size: 2.375rem; padding: 0.375rem 0.4375rem; text-align: center; }
+.order-lines .quantity small { color: var(--muted); font-size: 0.6875rem; white-space: normal; line-height: 1.2; }
 .order-lines td > input[type="number"] { text-align: center; }
 /* 成交价来源只靠颜色区分：客户专属价用强调色，档案价用次要色，原因收进 title。 */
 .order-lines .line-price { font-variant-numeric: tabular-nums; }
@@ -531,6 +562,34 @@ tbody tr:focus-within { background: #edf6f3; }
   .session-icon { display: grid; }
   .session-controls .button { padding-inline: 0.875rem; }
   .menu-toggle { display: none; }
+  .sidebar-toggle { display: grid; }
+  .workspace.is-sidebar-collapsed { grid-template-columns: 4.25rem minmax(0, 1fr); }
+  .workspace.is-sidebar-collapsed .sidebar { position: sticky; z-index: 3; padding-inline: 0.5rem; overflow: visible; }
+  .workspace.is-sidebar-collapsed .sidebar .brand { justify-content: center; padding: 0.25rem 0 1.5rem; }
+  .workspace.is-sidebar-collapsed .sidebar .brand strong { display: none; }
+  .workspace.is-sidebar-collapsed .workspace-nav button { justify-content: center; padding-inline: 0; }
+  .workspace.is-sidebar-collapsed .workspace-nav button .nav-label {
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-start: calc(100% + 0.5rem);
+    z-index: 6;
+    padding: 0.375rem 0.625rem;
+    border: 1px solid #365c53;
+    border-radius: var(--control-radius);
+    background: var(--rail-hover);
+    color: #fff;
+    font-size: 0.8125rem;
+    line-height: 1.2;
+    white-space: nowrap;
+    opacity: 0;
+    transform: translateY(-50%) translateX(-0.25rem);
+    pointer-events: none;
+  }
+  .workspace.is-sidebar-collapsed .workspace-nav button:hover .nav-label,
+  .workspace.is-sidebar-collapsed .workspace-nav button:focus-visible .nav-label {
+    opacity: 1;
+    transform: translateY(-50%);
+  }
   .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   input, select, textarea, .read-field { font-size: 0.875rem; }
 }
@@ -559,3 +618,26 @@ tbody tr:focus-within { background: #edf6f3; }
   .primary { border-color: ButtonText; }
 }
 
+
+/* ---------- 添加商品弹窗（Issue #14） ---------- */
+.order-dialog.line-dialog { inline-size: min(94vw, 56rem); max-inline-size: min(94vw, 56rem); }
+.line-dialog-body { display: grid; grid-template-columns: minmax(0, 1fr); }
+.line-dialog-form { display: grid; align-content: start; gap: 0.875rem; padding: 1rem var(--card-space) 1.25rem; }
+.line-dialog-preview { padding: 1rem var(--card-space) 1.25rem; border-block-start: 1px solid var(--border); background: var(--surface-subtle); }
+.line-dialog-preview h2 { font-size: 0.9375rem; }
+.line-dialog-preview dl { display: grid; gap: 0.4375rem; margin: 0.75rem 0 0; }
+.line-dialog-preview dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 0.75rem; }
+.line-dialog-preview dt { color: var(--muted); font-size: 0.8125rem; font-weight: 600; }
+.line-dialog-preview dd { font-size: 0.8125rem; font-weight: 650; text-align: end; overflow-wrap: anywhere; }
+.line-dialog-preview dd.muted { color: var(--muted); font-weight: 500; }
+.line-dialog-preview p { margin-block-start: 0.625rem; font-size: 0.75rem; line-height: 1.5; }
+
+@media (min-width: 48rem) {
+  .line-dialog-body { grid-template-columns: minmax(0, 1fr) 17rem; }
+  .line-dialog-preview { border-block-start: 0; border-inline-start: 1px dashed var(--border); }
+}
+
+@media (prefers-reduced-motion: no-preference) and (min-width: 48rem) {
+  .workspace { transition: grid-template-columns 160ms ease; }
+  .workspace-nav .nav-label { transition: opacity 120ms ease, transform 120ms ease; }
+}

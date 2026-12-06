@@ -4,6 +4,8 @@ import { PriceSchemes, buildSchemeQuery } from './src/price-schemes.jsx'
 import { PersonnelPage } from './src/personnel.jsx'
 import { PolicyImport } from './src/policy-import.jsx'
 import { ZhibangSettings, connectionTestText } from './src/zhibang-settings.jsx'
+import { OrderLinesTable } from './src/order-lines-table.jsx'
+import { AddLineDialog } from './src/order-line-dialog.jsx'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
 const api = async () => ({})
@@ -58,4 +60,55 @@ export function renderZhibangSettings() {
 // 连接测试结果文案在 SSR 中不会出现（初始为 null），单独导出供冒烟断言三种结果。
 export function zhibangTestText(testResult) {
   return connectionTestText(testResult)
+}
+
+// ---------- Issue #14：明细主表精简 + 行内展开 + 添加商品弹窗 ----------
+const lineProduct = { id: 1, name: '餐盒 A', code: 'P001', model: '500ml', unit: '箱',
+  units: [{ unit_id: 1, name: '箱', price_cents: 12345 }, { unit_id: 2, name: '个', price_cents: 1300 }],
+  minimum_quantity: 1, quantity_multiple: 1 }
+const lineDetail = { configured: true, business_type: '正常', gift_flag: '否', rebate_unit_cents: 1840,
+  rebate_total_cents: 18400, freight_unit_cents: 120, freight_total_cents: 1200,
+  freight_pay_mode: '客户承担客户自付', logistics_company: '顺丰' }
+const lineQuote = { lines: [
+  { product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 10,
+    price_cents: 12345, price_source: 'scheme', policy: null, contract_detail: lineDetail },
+  { product_id: 2, gift: true, name: '赠品勺', code: 'G001', unit: '个', quantity: 2, policy: '满 10 箱赠 2 个',
+    contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
+      rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 0 } },
+] }
+const lineItems = [{ product_id: 1, product: lineProduct, quantity: 10, unit_id: 1, note: '', points: 0 }]
+
+export function renderOrderLinesCompact() {
+  return renderToString(<OrderLinesTable items={lineItems} quote={lineQuote} quoteReady quoteStatus="ready"
+    expandedLines={{ 1: true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+export function renderOrderLinesError() {
+  return renderToString(<OrderLinesTable items={lineItems} quote={lineQuote} quoteReady quoteStatus="ready"
+    lineErrorsByProduct={new Map([[1, { index: 0, code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }]])}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+export function renderOrderLinesGiftDetail() {
+  return renderToString(<OrderLinesTable items={lineItems} quote={lineQuote} quoteReady quoteStatus="ready"
+    expandedLines={{ 'gift-2--0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+// 试算失败（quoteReady=false 且该行有 line_error）：展开区不能逐项显示「未配置」。
+export function renderOrderLinesQuoteFailed() {
+  return renderToString(<OrderLinesTable items={lineItems} quote={null} quoteReady={false} quoteStatus="error"
+    lineErrorsByProduct={new Map([[1, { index: 0, code: 'quantity_rule', message: '餐盒 A 起订 2 箱，订购数量须为 2 的倍数' }]])}
+    expandedLines={{ 1: true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+export function renderOrderLinesUnconfigured() {
+  const quote = { lines: [{ product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱',
+    quantity: 10, price_cents: 12345, price_source: 'catalog', policy: null }] }
+  return renderToString(<OrderLinesTable items={lineItems} quote={quote} quoteReady quoteStatus="ready"
+    expandedLines={{ 1: true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+export function renderAddLineDialog() {
+  return renderToString(<AddLineDialog open onClose={() => {}} onConfirm={() => {}}
+    previewLine={async () => null} api={async () => []} useResource={okResource([])} customerId={1} canManual />)
 }
