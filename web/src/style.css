@@ -387,6 +387,8 @@ tbody tr:focus-within { background: #edf6f3; }
 .order-lines .line-freight-detail { margin-block: 0.35rem 0; font-size: 0.75rem; }
 /* 手填运费覆盖规则：输入框爆红提示仍可提交，只做视觉提醒。 */
 input.is-conflict { border-color: var(--error); border-block-end-width: 2px; background: color-mix(in srgb, var(--error) 8%, var(--surface)); }
+/* 运费格式非法：与覆盖规则同样标红，但状态说明由字段下方的 role="alert" 文案给出。 */
+input.is-invalid { border-color: var(--error); border-block-end-width: 2px; background: color-mix(in srgb, var(--error) 8%, var(--surface)); }
 input.is-conflict:focus { outline-color: var(--error); }
 .line-dialog-form .field-warning { color: var(--error); font-weight: 600; }
 .order-lines .gift-tag { display: inline-block; padding: 0.0625rem 0.375rem; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, var(--surface)); color: var(--accent-hover); font-size: 0.6875rem; font-weight: 700; }

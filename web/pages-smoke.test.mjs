@@ -306,6 +306,12 @@ test('#25 添加商品弹窗有运费输入与手填说明', () => {
   assert.match(html, /运费（元\/单位）/)
   assert.match(html, /留空按规则/)
   assert.match(html, /按客户商品运费规则自动计算/)
+  // 质检 B3：运费格式非法时确认按钮禁用，且确认逻辑统一走 confirmLineGuard（不再各自漏校验）。
+  const dialogSource = readFileSync(new URL('./src/order-line-dialog.jsx', import.meta.url), 'utf8')
+  assert.match(dialogSource, /disabled=\{disabled \|\| !product \|\| freightInvalid\}/)
+  assert.match(dialogSource, /confirmLineGuard\(/)
+  assert.match(dialogSource, /guard\.focus === 'freight'/)
+  assert.match(dialogSource, /freightRef\.current\?\.focus\(\)/)
 })
 
 test('#25 开单页把 freight_unit_cents 带进 items 与草稿，且只在手填时发送', () => {
