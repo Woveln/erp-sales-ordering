@@ -429,12 +429,18 @@ impl Settings {
         for (label, field) in self.mapped_detail_labels() {
             let mut mismatched = sent_rows.len() != saved_rows.len();
             let mut unwritten = false;
+            let mut empty = false;
             if !mismatched {
                 for (sent, saved) in sent_rows.iter().zip(saved_rows.iter()) {
                     let Some(expected) = sent.get(field) else {
                         continue;
                     };
                     match contract_detail_value(saved, field) {
+                        // 回读是空串/空值：页面没填或保存没落库，等同于没写成功。
+                        Some(actual) if is_blank_value(actual) && !is_absent_value(expected) => {
+                            empty = true;
+                            break;
+                        }
                         Some(actual) if !equivalent_value(actual, expected) => {
                             mismatched = true;
                             break;
@@ -451,6 +457,8 @@ impl Settings {
             }
             if unwritten {
                 conflicts.push(("detail_field_missing", label, field));
+            } else if empty {
+                conflicts.push(("detail_field_empty", label, field));
             } else if mismatched {
                 conflicts.push(("detail_field", label, field));
             }
@@ -1053,6 +1061,15 @@ pub(super) fn is_absent_sent_value(sent_line: &Value, field: &str) -> bool {
 
 /// 判定合同报文中期望写入的值是否等于「未写入」（空值）：
 /// 空串、null、false 或数值 0，视为智邦未回写该明细字段。
+/// 回读值为空（空串、null 或只有空白）：说明该列页面没填或保存没落库。
+fn is_blank_value(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
 fn is_absent_value(expected: &Value) -> bool {
     match expected {
         Value::Null => true,
@@ -1404,13 +1421,20 @@ async fn submit_order(
             "detail_field_missing" => format!(
                 "智邦合同明细未保存该自定义列：{label}（{field}），请核对该实例是否接受此明细键"
             ),
+            "detail_field_empty" => {
+                format!("智邦已回写明细字段但回读为空（页面未填或保存未落库）：{label}（{field}）")
+            }
             _ => format!("智邦已回写明细字段但值与提交不一致：{label}（{field}）"),
         };
         sqlx::query(
             "INSERT INTO contract_write_notes(order_id,kind,detail,created_at) VALUES(?,?,?,?)",
         )
         .bind(&id)
-        .bind(kind)
+        .bind(if *kind == "detail_field_empty" {
+            "detail_field"
+        } else {
+            kind
+        })
         .bind(detail)
         .bind(now.to_rfc3339())
         .execute(&mut *tx)
@@ -1706,6 +1730,49 @@ mod tests {
         }]});
         let conflicts = settings.advisory_conflicts(&saved, &sent);
         assert!(conflicts.contains(&("detail_field", "单件运费", "sysIcusIInheritIdIidI4090")));
+        assert!(!conflicts.contains(&(
+            "detail_field_missing",
+            "单件运费",
+            "sysIcusIInheritIdIidI4090"
+        )));
+    }
+
+    #[test]
+    fn blank_readback_is_reported_as_empty_not_written() {
+        let settings = advisory_settings();
+        let line = snapshot_line(json!({
+            "product_id": 10, "code": "TEST-E", "name": "空回读商品", "unit": "件",
+            "quantity": 1, "price_cents": 5000, "gift": false,
+            "policy": Value::Null, "source_product_id": Value::Null,
+            "freight_cents": 150
+        }));
+        let mut payload = json!({});
+        settings.fill_detail_fields(
+            &mut payload,
+            &line,
+            &super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: None,
+            },
+        );
+        let sent = json!({"contractList": [payload]});
+        // 样本合同证明：未填的列是「键在、值为空串」，不是缺键。
+        let saved = json!({"contractlist": [{
+            "sysIcusIInheritIdIidI4090": "", "sysIcusIInheritIdIidI4091": "",
+            "sysIcusIInheritIdIidI4102": "正常", "IsGift": "否",
+            "sysIcusIInheritIdIidI4088": "公司承担公司自付"
+        }]});
+        let conflicts = settings.advisory_conflicts(&saved, &sent);
+        assert!(conflicts.contains(&(
+            "detail_field_empty",
+            "单件运费",
+            "sysIcusIInheritIdIidI4090"
+        )));
+        assert!(conflicts.contains(&(
+            "detail_field_empty",
+            "合计运费",
+            "sysIcusIInheritIdIidI4091"
+        )));
         assert!(!conflicts.contains(&(
             "detail_field_missing",
             "单件运费",
