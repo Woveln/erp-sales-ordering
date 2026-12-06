@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# release-tags.sh 的场景验证：正式版、预发布、非法标签、分支手动触发、版本不一致，
-# 以及 image/mirror 两个 job 是否共用同一份标签结果。
+# release-tags.sh 的场景验证：正式版、预发布、非法标签、分支手动触发、版本不一致、
+# 完整引用前缀（GHCR/ACR），以及 image/mirror 两个 job 是否共用同一份标签规则。
 #
 # 用法：scripts/test-release-tags.sh
 set -euo pipefail
@@ -24,21 +24,33 @@ edition = "2021"
 TOML
 
 SCRIPT=scripts/release-tags.sh
+GHCR=ghcr.io/example/erp-sales-ordering
+ACR=crpi-example.cn-hangzhou.personal.cr.aliyuncs.com/team/erp-sales-ordering
 passed=0
 
-# run <名称> <Cargo 文件> <ref> <ref_type> <event> [sha]
+# run <名称> <Cargo 文件> <ref> <ref_type> <event> [sha] [repo]
 run() {
-  local name=$1 cargo=$2 ref=$3 ref_type=$4 event=$5 sha=${6:-}
+  local name=$1 cargo=$2 ref=$3 ref_type=$4 event=$5 sha=${6:-} repo=${7:-}
   OUT="$WORK/out-${name}.txt"
   LOG="$WORK/log-${name}.txt"
   : >"$OUT"
+  # Bash 3.2 + set -u 下空数组展开会报 unbound，这里分成两条分支调用。
   set +e
-  GITHUB_REF="$ref" \
-    GITHUB_REF_TYPE="$ref_type" \
-    GITHUB_EVENT_NAME="$event" \
-    GITHUB_SHA="$sha" \
-    GITHUB_OUTPUT="$OUT" \
-    bash "$SCRIPT" "$cargo" >"$LOG" 2>&1
+  if [ -n "$repo" ]; then
+    GITHUB_REF="$ref" \
+      GITHUB_REF_TYPE="$ref_type" \
+      GITHUB_EVENT_NAME="$event" \
+      GITHUB_SHA="$sha" \
+      GITHUB_OUTPUT="$OUT" \
+      bash "$SCRIPT" --repo "$repo" "$cargo" >"$LOG" 2>&1
+  else
+    GITHUB_REF="$ref" \
+      GITHUB_REF_TYPE="$ref_type" \
+      GITHUB_EVENT_NAME="$event" \
+      GITHUB_SHA="$sha" \
+      GITHUB_OUTPUT="$OUT" \
+      bash "$SCRIPT" "$cargo" >"$LOG" 2>&1
+  fi
   RC=$?
   set -e
 }
@@ -130,17 +142,63 @@ run leading-zero "$WORK/Cargo-stable.toml" refs/tags/v01.0.0 tag push ""
 expect_fail "$CASE" '不是 vX.Y.Z'
 ok '非法形态 v1.0 / v01.0.0 → 拒绝'
 
-# 10. image 与 mirror 必须共用同一份标签结果：只调用一次 release-tags.sh，
-#     mirror 直接消费 image job 的输出，不允许各算一套。
+# 10. 完整引用：GHCR 必须逐行带仓库前缀（QA P1：短名会被推到 Docker Hub library/）
+CASE='GHCR 完整引用 push v1.0.0'
+run refs-ghcr "$WORK/Cargo-stable.toml" refs/tags/v1.0.0 tag push "" "$GHCR"
+expect_ok
+stable_is true
+for t in 1.0.0 1.0 1 latest; do tag_present "$CASE" "${GHCR}:${t}"; done
+tag_absent "$CASE" 1.0.0
+tag_absent "$CASE" latest
+ok "$CASE → ${GHCR}:1.0.0 / :1.0 / :1 / :latest"
+
+# 11. ACR 侧同样输出完整引用，且短标签列表与 GHCR 完全一致
+CASE='ACR 完整引用 push v1.0.0'
+ghcr_suffixes=$(sed -n 's/^suffixes=//p' "$WORK/out-refs-ghcr.txt")
+run refs-acr "$WORK/Cargo-stable.toml" refs/tags/v1.0.0 tag push "" "$ACR"
+expect_ok
+acr_suffixes=$(sed -n 's/^suffixes=//p' "$WORK/out-refs-acr.txt")
+[ "$ghcr_suffixes" = "$acr_suffixes" ] || die "$CASE 与 GHCR 的短标签不一致：$ghcr_suffixes vs $acr_suffixes"
+for t in 1.0.0 1.0 1 latest; do tag_present "$CASE" "${ACR}:${t}"; done
+ok "$CASE → ${ACR}:* 且短标签与 GHCR 一致"
+
+# 12. 预发布与手动触发在完整引用下同样只出对应标签
+CASE='完整引用 预发布 v1.1.0-rc.1'
+run refs-rc "$WORK/Cargo-rc.toml" refs/tags/v1.1.0-rc.1 tag push "" "$GHCR"
+expect_ok
+tag_present "$CASE" "${GHCR}:1.1.0-rc.1"
+tag_absent "$CASE" "${GHCR}:latest"
+CASE='完整引用 手动触发 v1.0.0'
+run refs-dispatch "$WORK/Cargo-stable.toml" refs/tags/v1.0.0 tag workflow_dispatch "0123456789abcdef" "$GHCR"
+expect_ok
+tag_present "$CASE" "${GHCR}:sha-0123456"
+tag_absent "$CASE" "${GHCR}:latest"
+tag_absent "$CASE" "${GHCR}:1.0.0"
+ok '完整引用下预发布 / 手动触发的标签范围不变'
+
+# 13. image 与 mirror 的标签必须来自同一份规则：各自调用 --repo，短标签逐项比对，
+#     copy 阶段直接用完整 ACR 引用，不允许再拿短名拼 MIRROR_IMAGE。
 WF=.github/workflows/ci.yml
-calls=$(grep -c 'bash scripts/release-tags.sh' "$WF")
-[ "$calls" -eq 1 ] || die "ci.yml 应只调用一次 release-tags.sh，实际 ${calls} 次"
-grep -q 'bash scripts/release-tags.sh Cargo.toml' "$WF" || die 'ci.yml 没有调用 release-tags.sh'
-grep -q 'TAGS: \${{ needs.image.outputs.tags }}' "$WF" \
-  || die 'mirror job 没有复用 image job 的 tags 输出'
+[ "$(grep -c 'bash scripts/release-tags.sh --repo' "$WF")" -eq 2 ] \
+  || die 'ci.yml 应分别以 IMAGE 与 MIRROR_IMAGE 调用 release-tags.sh 各一次'
+grep -q 'bash scripts/release-tags.sh --repo "${IMAGE}" Cargo.toml' "$WF" \
+  || die 'image job 没有用 IMAGE 生成完整引用'
+grep -q 'bash scripts/release-tags.sh --repo "${MIRROR_IMAGE}" Cargo.toml' "$WF" \
+  || die 'mirror job 没有用 MIRROR_IMAGE 生成完整引用'
+grep -q 'tags: \${{ steps.flags.outputs.tags }}' "$WF" \
+  || die 'build-push-action 没有使用完整 GHCR 引用'
+grep -q 'source_ref="${IMAGE}@${SOURCE_DIGEST}"' "$WF" \
+  || die '镜像复制没有按 GHCR digest 取源'
+grep -q 'docker buildx imagetools create --prefer-index=false -t "${target}" "${source_ref}"' "$WF" \
+  || die '镜像复制没有按 digest 使用完整 ACR 引用'
+grep -q 'TARGETS: \${{ steps.mirror.outputs.tags }}' "$WF" \
+  || die 'mirror 复制阶段没有使用完整 ACR 引用列表'
+if grep -q '"\${MIRROR_IMAGE}:\${tag}"' "$WF"; then
+  die 'ci.yml 仍在用短标签拼 ACR 引用'
+fi
 if grep -q 'metadata-action' "$WF"; then
   die 'ci.yml 仍在使用 metadata-action，标签规则会与 release-tags.sh 分叉'
 fi
-ok 'image/mirror 共用同一份标签输出（无重复语义）'
+ok 'image/mirror 标签同源（完整引用）且无重复语义'
 
 printf '\nrelease-tags 场景验证通过：%s 项\n' "$passed"

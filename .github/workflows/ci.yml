@@ -86,21 +86,16 @@ jobs:
       digest: ${{ steps.build.outputs.digest }}
       stable: ${{ steps.flags.outputs.stable }}
       version: ${{ steps.flags.outputs.version }}
-      tags: ${{ steps.tags.outputs.tags }}
+      suffixes: ${{ steps.flags.outputs.suffixes }}
     steps:
       - uses: actions/checkout@v4
 
-      # 唯一的发布规则：标签格式、与 Cargo.toml 版本一致、stable 判定都在这里，
-      # mirror job 直接复用本步输出的 tags，不再各算一套（避免两处语义分叉）。
-      - name: 计算发布标签
+      # 唯一的发布规则：标签格式、与 Cargo.toml 版本一致、stable 判定都在这里。
+      # 输出的是完整引用（ghcr.io/<owner>/erp-sales-ordering:1.0.0），build-push-action
+      # 与 imagetools 不会补仓库名，短名会被当成 Docker Hub library/ 下的镜像。
+      - name: 计算发布标签（GHCR 完整引用）
         id: flags
-        run: bash scripts/release-tags.sh Cargo.toml
-
-      - name: 展平标签供 mirror job 复用
-        id: tags
-        env:
-          TAGS: ${{ steps.flags.outputs.tags }}
-        run: echo "tags=$(printf '%s' "${TAGS}" | tr '\n' ' ')" >> "${GITHUB_OUTPUT}"
+        run: bash scripts/release-tags.sh --repo "${IMAGE}" Cargo.toml
 
       - uses: docker/setup-buildx-action@v3
 
@@ -143,7 +138,7 @@ jobs:
       - name: 记录制品信息
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          TAGS: ${{ steps.tags.outputs.tags }}
+          TAGS: ${{ steps.flags.outputs.tags }}
         run: |
           {
             echo "### 镜像发布"
@@ -185,6 +180,22 @@ jobs:
             exit 1
           fi
 
+      # 同一份规则脚本、同一个事件/引用/版本，只把仓库换成 ACR；
+      # 两处短的标签必须完全一致，否则说明规则分叉，直接失败。
+      - name: 计算 ACR 标签（完整引用）
+        id: mirror
+        env:
+          MIRROR_IMAGE: ${{ vars.MIRROR_IMAGE }}
+          EXPECTED_SUFFIXES: ${{ needs.image.outputs.suffixes }}
+        run: |
+          set -eu
+          bash scripts/release-tags.sh --repo "${MIRROR_IMAGE}" Cargo.toml
+          got=$(sed -n 's/^suffixes=//p' "${GITHUB_OUTPUT}" | tail -1)
+          if [ "${got}" != "${EXPECTED_SUFFIXES}" ]; then
+            echo "GHCR 与 ACR 计算出的标签列表不一致：${EXPECTED_SUFFIXES} vs ${got}" >&2
+            exit 1
+          fi
+
       - uses: docker/setup-buildx-action@v3
 
       - name: 登录 GHCR 与 ACR
@@ -199,23 +210,22 @@ jobs:
           registry="${MIRROR_IMAGE%%/*}"
           printf '%s' "${MIRROR_PASSWORD}" | docker login "${registry}" -u "${MIRROR_USERNAME}" --password-stdin
 
-      # 按 digest 复制，并要求 ACR 侧 digest 与 GHCR 严格相等。标签直接复用 image job 计算出的
-      # 同一份列表（needs.image.outputs.tags），保证两仓标签完全一致、不会各自漂移。
+      # 按 digest 复制，并要求 ACR 侧 digest 与 GHCR 严格相等。ACR 标签同样由 release-tags.sh
+      # 算出完整引用，且与 image job 的短标签列表逐项比对过，保证两仓不会各自漂移。
       # 关键：单平台源在默认参数下会被包成新的 image index，manifest 字节改变、digest 随之变化
       # （本机用隔离 registry 实测：默认 a945c7b1… ≠ 源 59c86e8f…；加 --prefer-index=false 后原样复制，
       #  digest 保持 59c86e8f…）。所以这里必须显式关闭 prefer-index。
       - name: 复制到 ACR 并核对 digest
         env:
           SOURCE_DIGEST: ${{ needs.image.outputs.digest }}
-          TAGS: ${{ needs.image.outputs.tags }}
-          MIRROR_IMAGE: ${{ vars.MIRROR_IMAGE }}
+          TARGETS: ${{ steps.mirror.outputs.tags }}
         run: |
           set -eu
           source_ref="${IMAGE}@${SOURCE_DIGEST}"
-          [ -n "${TAGS}" ] || { echo "image job 没有输出标签列表" >&2; exit 1; }
+          [ -n "${TARGETS}" ] || { echo "没有计算出 ACR 标签" >&2; exit 1; }
           : > "${RUNNER_TEMP}/acr-targets.txt"
-          for tag in ${TAGS}; do
-            target="${MIRROR_IMAGE}:${tag}"
+          while IFS= read -r target; do
+            [ -n "${target}" ] || continue
             echo "同步 ${source_ref} -> ${target}"
             docker buildx imagetools create --prefer-index=false -t "${target}" "${source_ref}"
             got=$(docker buildx imagetools inspect "${target}" --format '{{.Manifest.Digest}}')
@@ -225,7 +235,7 @@ jobs:
               exit 1
             fi
             echo "${target}" >> "${RUNNER_TEMP}/acr-targets.txt"
-          done
+          done <<< "${TARGETS}"
 
       - name: 记录交接信息
         env:

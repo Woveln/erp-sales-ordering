@@ -57,6 +57,10 @@ step 'bash scripts/test-release-tags.sh（发布标签规则场景）'
 bash scripts/test-release-tags.sh || fail '发布标签规则场景验证'
 ok '发布标签规则场景验证'
 
+step 'bash scripts/test-smoke-fail-path.sh（烟测失败路径）'
+bash scripts/test-smoke-fail-path.sh || fail '烟测失败路径自测'
+ok '烟测失败路径自测'
+
 step 'cargo build'
 cargo build || fail 'cargo build'
 ok 'cargo build'

@@ -35,12 +35,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# 失败路径必须稳定返回非零：日志输出本身出错（容器已被删、docker 不可用等）不能改变结果，
+# 所以 docker 调用一律 `|| true`，并且 exit 1 是最后一条语句（2026-12 QA 在 macOS Bash 3.2
+# 下复现过故障对照仍退出 0 的假通过）。
 fail() {
-  echo "烟测失败：$*" >&2
-  echo "--- 容器日志（$APP_CONTAINER）---" >&2
-  docker logs "$APP_CONTAINER" >&2 2>&1 || true
+  printf '\n烟测失败：%s\n' "$*" >&2
+  if [ -n "${APP_CONTAINER:-}" ]; then
+    printf -- '--- 容器日志（%s）---\n' "$APP_CONTAINER" >&2
+    docker logs "$APP_CONTAINER" >&2 2>&1 || true
+  fi
   exit 1
 }
+
+# 自测入口：用一个必然失败的断言走同一条 fail 路径，供 scripts/test-smoke-fail-path.sh 断言退出码。
+if [ "${SMOKE_SELF_TEST:-}" = "fail" ]; then
+  fail '自测：这是故意触发的失败（用于验证失败路径退出码）'
+fi
 
 # 宿主机映射端口是随机的，容器重启后可能重新分配，所以每次都重新解析（OrbStack 会换端口）。
 resolve_port() {
@@ -127,10 +137,15 @@ save_draft() {
 }
 
 assert_draft() {
-  local stage=$1 code
+  local stage=$1 code id
+  id="$SMOKE_DRAFT_ID"
+  # 故障对照：SMOKE_FAULT=draft-404 时故意读一个不存在的草稿，用来验证失败路径退出码。
+  if [ "${SMOKE_FAULT:-}" = "draft-404" ]; then
+    id="00000000-0000-4000-8000-ffffffffffff"
+  fi
   login
   code=$(curl -sS -o "${WORK_DIR}/get.json" -w '%{http_code}' -b "$COOKIE_JAR" \
-    "http://127.0.0.1:${HOST_PORT}/api/order-drafts/${SMOKE_DRAFT_ID}")
+    "http://127.0.0.1:${HOST_PORT}/api/order-drafts/${id}")
   [ "$code" = "200" ] || fail "${stage}：读取草稿失败（HTTP ${code}）"
   grep -q "${SMOKE_MARKER}" "${WORK_DIR}/get.json" || {
     cat "${WORK_DIR}/get.json" >&2
