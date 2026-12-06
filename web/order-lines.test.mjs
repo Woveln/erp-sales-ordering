@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { collectLineErrors, contractDetailFields, contractDetailOf, contractDetailValue, lineContractTotals, linePriceState,
-  moneyText, priceSourceClass, priceSourceHint, topLevelErrorText } from './src/order-lines.js'
+import { collectLineErrors, contractDetailFields, contractDetailOf, contractDetailValue, giftUnitHint, giftUnitOf,
+  lineContractTotals, linePriceState, manualPriceDecision, moneyText, priceSourceClass, priceSourceHint,
+  quoteErrorText, topLevelErrorText } from './src/order-lines.js'
 
 const items = [
   { product_id: 11 },
@@ -130,4 +131,52 @@ test('#14 窄列合计：未配置返回 null（界面显示「—」），零�
   assert.equal(contractDetailOf({}), null)
   assert.equal(contractDetailOf(null), null)
   assert.equal(moneyText(18400), '¥184.00')
+})
+
+// ---------- PR #15 三个阻断 ----------
+
+test('#15 阻断1：整单失败没有 line_errors 时结算区必须给出后端原因', () => {
+  // 整单优惠 99999 元超过订单金额：后端不带行级错误，只有顶层 message。
+  assert.equal(quoteErrorText({ message: '整单优惠金额不能超过订单金额' }), '整单优惠金额不能超过订单金额')
+  // lineErrors 缺失/非数组都不能抛错（早先这里引用了一个不存在的变量）。
+  assert.equal(quoteErrorText({ message: '订单不可为空' }), '订单不可为空')
+  assert.equal(quoteErrorText({ message: '订单不可为空', lineErrors: null }), '订单不可为空')
+  assert.equal(quoteErrorText(null), '')
+  assert.equal(quoteErrorText(undefined), '')
+  // 与行级提示同因的顶层文案不重复；不同原因（订单级）仍要保留。
+  const err = { message: '该单位暂无价格，请改选单位',
+    lineErrors: [{ index: 0, product_id: 11, message: '该单位暂无价格，请改选单位' }] }
+  assert.equal(quoteErrorText(err), '')
+  assert.equal(quoteErrorText({ message: '该客户已停用', lineErrors: err.lineErrors }), '该客户已停用')
+  // topLevelErrorText 的 items 参数必须是数组；传错类型不能连累整块提示。
+  assert.equal(topLevelErrorText('该客户已停用', err.lineErrors, 2), '该客户已停用')
+})
+
+test('#15 阻断2：手改价基准取这一行的试算默认价（方案价优先于档案价）', () => {
+  const schemeCents = 1234567 // 方案价 ¥12,345.67
+  const catalogCents = 92000 // 所选单位档案价 ¥920.00
+  // 客户有方案价，用户把价格改回档案价：与默认价不同，必须作为手工调价发出去。
+  assert.deepEqual(manualPriceDecision({ canManual: true, touched: true, priceCents: catalogCents, baselineCents: schemeCents }),
+    { changed: true, cents: catalogCents, baselineKnown: true })
+  // 改回默认价本身 = 没改，不写 manual_terms.prices，也不需要审批原因。
+  assert.deepEqual(manualPriceDecision({ canManual: true, touched: true, priceCents: schemeCents, baselineCents: schemeCents }),
+    { changed: false, cents: null, baselineKnown: true })
+  // 没碰过单价 / 无手工调价权限 / 价格为空，都不发调价。
+  assert.equal(manualPriceDecision({ canManual: true, touched: false, priceCents: catalogCents, baselineCents: schemeCents }).changed, false)
+  assert.equal(manualPriceDecision({ canManual: false, touched: true, priceCents: catalogCents, baselineCents: schemeCents }).changed, false)
+  assert.equal(manualPriceDecision({ canManual: true, touched: true, priceCents: null, baselineCents: schemeCents }).changed, false)
+  // 首次试算还没回来（基准未知）时宁可算手改，也不能吞掉用户输入。
+  assert.deepEqual(manualPriceDecision({ canManual: true, touched: true, priceCents: catalogCents, baselineCents: null }),
+    { changed: true, cents: catalogCents, baselineKnown: false })
+})
+
+test('#15 阻断3：搭赠单位锁商品默认单位并给出原因', () => {
+  const product = { id: 3, name: '餐盒 A', unit: '箱', unit_id: 1, price_cents: 12345,
+    units: [{ unit_id: 1, name: '箱', price_cents: 12345 }, { unit_id: 2, name: '个', price_cents: 1300 }] }
+  assert.deepEqual(giftUnitOf(product), { unitId: 1, unitName: '箱', priceCents: 12345 })
+  assert.equal(giftUnitHint(product), '搭赠按商品默认单位「箱」计价与计运费，不能改选单位')
+  // 没有单位字典时按商品自身的默认单位与档案价。
+  assert.deepEqual(giftUnitOf({ unit: '件', price_cents: 500 }), { unitId: '', unitName: '件', priceCents: 500 })
+  assert.equal(giftUnitHint({ unit: '件' }), '搭赠按商品默认单位「件」计价与计运费，不能改选单位')
+  assert.deepEqual(giftUnitOf(null), { unitId: '', unitName: '', priceCents: null })
 })

@@ -138,6 +138,10 @@ test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {
   assert.match(html, /这一行将写入智邦合同/)
   assert.match(html, /搜索商品/)
   assert.match(html, /加入明细/)
-  for (const label of ['业务类型', '赠送标记', '单件返利', '合计返利', '单件运费', '合计运费'])
-    assert.match(html, new RegExp(label))
+  // 单价框说明：手改的判定基准是「这一行试算默认价」，不是档案价（PR #15 阻断 2）。
+  assert.match(html, /按试算结果/)
+  assert.match(html, /与该行试算默认价不同会作为手工调价/)
+  // 还没选中商品、没有试算结果时不渲染字段表：那时每项都是「未配置」，会被读成已映射但留空。
+  assert.doesNotMatch(html, /业务类型/)
+  assert.doesNotMatch(html, /未配置/)
 })
