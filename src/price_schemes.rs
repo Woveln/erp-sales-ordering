@@ -285,7 +285,7 @@ async fn fetch_rows(
         catalog
             .get_at("/v1/price-schemes", "")
             .await
-            .map_err(|error| Error(error.0, format!("价格方案列表读取失败：{}", error.1)))?,
+            .map_err(|error| Error(error.0, format!("价格方案列表读取失败：{}", error.1).into()))?,
     )
     .map_err(|_| super::catalog::upstream("智邦 Bridge 价格方案列表格式无效"))?;
     if list.schemes.len() > MAX_SCHEMES {
@@ -310,7 +310,9 @@ async fn fetch_rows(
                 let detail = catalog
                     .get_at(&format!("/v1/price-schemes/{id}"), "")
                     .await
-                    .map_err(|error| Error(error.0, format!("方案 {id} 读取失败：{}", error.1)))?;
+                    .map_err(|error| {
+                        Error(error.0, format!("方案 {id} 读取失败：{}", error.1).into())
+                    })?;
                 Ok((list_index, scheme, detail["scheme"].clone()))
             });
         }

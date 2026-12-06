@@ -445,7 +445,7 @@ fn csv_error(input: &str, error: csv::Error) -> Error {
 
 fn row_error(line: u64, error: Error) -> Error {
     if error.0.is_client_error() {
-        line_error(line, &error.1)
+        line_error(line, &error.1.message)
     } else {
         error
     }
