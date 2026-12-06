@@ -787,6 +787,24 @@ pub(super) fn test_catalog_unit_fields(transport: TestTransport) -> Catalog {
     test_catalog_policy_fields(transport, None, &["unit_names", "unit_prices"])
 }
 
+/// 给测试目录挂上合同明细映射：开单页预览（Issue #14）需要真实 Settings。
+#[cfg(test)]
+pub(super) fn with_contract_write(mut catalog: Catalog, detail_fields: Value) -> Catalog {
+    let Catalog::Live(live) = &mut catalog else {
+        unreachable!("测试目录固定为 Live");
+    };
+    let live = std::sync::Arc::get_mut(live).expect("测试目录刚构造，只有一份引用");
+    let origin = "http://mock.invalid";
+    live.base = std::sync::RwLock::new(origin.to_owned());
+    live.contract_write_origin = Some(origin.to_owned());
+    let mut config: Value = serde_json::from_str(include_str!("../zhibang-contract-defaults.json"))
+        .expect("内置合同默认配置");
+    config["detail_fields"] = detail_fields;
+    live.contract_write = super::contract_write::Settings::configure(Some(config.to_string()))
+        .expect("测试写入配置应有效");
+    catalog
+}
+
 #[cfg(test)]
 pub(super) fn test_catalog(transport: TestTransport) -> Catalog {
     test_catalog_policy(

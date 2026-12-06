@@ -368,6 +368,9 @@ struct Line {
     points: i64,
     #[serde(default)]
     freight_cents: i64,
+    /// 开单页预览：这一行将写入智邦合同的明细字段值（派生值，不参与价格快照与比较）。
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    contract_detail: Option<contract_write::ContractDetail>,
 }
 
 impl Line {
@@ -408,6 +411,7 @@ impl Line {
             note: String::new(),
             points: 0,
             freight_cents: 0,
+            contract_detail: None,
         }
     }
 }
@@ -477,6 +481,26 @@ impl Snapshot {
             }
         }
         self
+    }
+
+    /// 补上每行「将写入智邦合同的明细字段」预览（Issue #14）。
+    /// 派生值：只在返回给开单页的视图里填充，不写回订单快照。
+    fn attach_contract_detail(&mut self, settings: Option<&contract_write::Settings>) {
+        let freight_mode = self.freight_mode.clone();
+        let rebates = self
+            .lines
+            .iter()
+            .map(|line| line_rebate_cents(self, line))
+            .collect::<Vec<_>>();
+        for (line, rebate) in self.lines.iter_mut().zip(rebates) {
+            let context = contract_write::DetailContext {
+                freight_mode: freight_mode.as_deref(),
+                line_rebate_cents: rebate,
+            };
+            line.contract_detail = Some(contract_write::ContractDetail::derive(
+                settings, line, &context,
+            ));
+        }
     }
 }
 
@@ -1120,11 +1144,11 @@ async fn quote(
     State(state): State<AppState>,
     Json(input): Json<OrderInput>,
 ) -> Result<Json<Snapshot>> {
-    Ok(Json(
-        calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
-            .await?
-            .for_viewer(&identity),
-    ))
+    let mut snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await?
+        .for_viewer(&identity);
+    snapshot.attach_contract_detail(state.catalog.contract_write_settings());
+    Ok(Json(snapshot))
 }
 
 const ORDER_SCOPE: &str =
