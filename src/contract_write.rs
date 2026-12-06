@@ -35,6 +35,25 @@ pub(super) struct DetailContext<'a> {
     pub line_rebate_cents: Option<i64>,
 }
 
+/// 金额（分）转两位小数文本；纯整数运算，不经过浮点。
+pub(super) fn cents_text(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.unsigned_abs();
+    format!("{sign}{}.{:02}", abs / 100, abs % 100)
+}
+
+/// 单件金额（分）：总额 ÷ 数量，四舍五入到分；`quantity` 必须大于 0。
+pub(super) fn unit_cents(total_cents: i64, quantity: i64) -> i64 {
+    let sign = if total_cents < 0 { -1 } else { 1 };
+    let abs = total_cents.abs();
+    sign * ((abs + quantity / 2) / quantity)
+}
+
+/// 单件返利与合计返利的偏差是否超出四舍五入可能造成的最大误差（数量 × 1 分）。
+pub(super) fn rebate_advisory_mismatch(unit_cents: i64, quantity: i64, total_cents: i64) -> bool {
+    (unit_cents * quantity - total_cents).abs() > quantity
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct DetailFields {
@@ -574,28 +593,35 @@ impl Settings {
         if let Some(field) = &self.detail_fields.freight_unit
             && line.quantity > 0
         {
-            payload[field] = json!(format_args!(
-                "{:.2}",
-                line.freight_cents as f64 / line.quantity as f64 / 100.0
-            ));
+            payload[field] = json!(cents_text(unit_cents(line.freight_cents, line.quantity)));
         }
         if let Some(field) = &self.detail_fields.freight_total {
-            payload[field] = json!(format_args!("{:.2}", line.freight_cents as f64 / 100.0));
+            payload[field] = json!(cents_text(line.freight_cents));
         }
         if let Some(field) = &self.detail_fields.rebate_unit
             && context.line_rebate_cents.is_some()
             && line.quantity > 0
         {
             let rebate = context.line_rebate_cents.unwrap_or_default();
-            payload[field] = json!(format_args!(
-                "{:.2}",
-                rebate as f64 / line.quantity as f64 / 100.0
-            ));
+            payload[field] = json!(cents_text(unit_cents(rebate, line.quantity)));
         }
         if let Some(field) = &self.detail_fields.rebate_total
             && let Some(rebate) = context.line_rebate_cents
         {
-            payload[field] = json!(format_args!("{:.2}", rebate as f64 / 100.0));
+            payload[field] = json!(cents_text(rebate));
+        }
+        if let Some(rebate) = context.line_rebate_cents
+            && self.detail_fields.rebate_unit.is_some()
+            && line.quantity > 0
+            && rebate_advisory_mismatch(unit_cents(rebate, line.quantity), line.quantity, rebate)
+        {
+            eprintln!(
+                "合同明细返利分摊超出四舍五入误差：商品 {} 数量 {} 合计返利 {} 分，单件返利按分四舍五入后与合计相差 {} 分，已按快照写入",
+                line.product_id,
+                line.quantity,
+                rebate,
+                unit_cents(rebate, line.quantity) * line.quantity - rebate
+            );
         }
         if let Some(field) = &self.detail_fields.discount_policy
             && let Some(policy) = line.policy.as_deref().filter(|p| !p.trim().is_empty())
@@ -1420,6 +1446,58 @@ mod tests {
 
     fn snapshot_line(value: serde_json::Value) -> Line {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn rebate_unit_uses_integer_rounding_and_tolerates_rounding_gap() {
+        let settings = advisory_settings();
+        let three = snapshot_line(json!({
+            "product_id": 9, "code": "TEST-C", "name": "测试商品", "unit": "件",
+            "quantity": 3, "price_cents": 5000, "gift": false,
+            "policy": Value::Null, "source_product_id": Value::Null,
+            "freight_cents": 0
+        }));
+        let mut payload = json!({});
+        settings.fill_detail_fields(
+            &mut payload,
+            &three,
+            &super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: Some(100),
+            },
+        );
+        // 3 件、行返利 100 分：单件四舍五入 33 分，合计保留快照原值 100 分。
+        assert_eq!(payload["sysIcusIInheritIdIidI4092"], "0.33");
+        assert_eq!(payload["sysIcusIInheritIdIidI4093"], "1.00");
+        assert!(!super::rebate_advisory_mismatch(
+            super::unit_cents(100, 3),
+            3,
+            100
+        ));
+
+        let two = snapshot_line(json!({
+            "product_id": 10, "code": "TEST-D", "name": "测试商品", "unit": "件",
+            "quantity": 2, "price_cents": 15000, "gift": false,
+            "policy": Value::Null, "source_product_id": Value::Null,
+            "freight_cents": 0
+        }));
+        let mut payload = json!({});
+        settings.fill_detail_fields(
+            &mut payload,
+            &two,
+            &super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: Some(3000),
+            },
+        );
+        assert_eq!(payload["sysIcusIInheritIdIidI4092"], "15.00");
+        assert_eq!(payload["sysIcusIInheritIdIidI4093"], "30.00");
+
+        // 超出「数量 × 1 分」的偏差才告警。
+        assert!(super::rebate_advisory_mismatch(100, 3, 100));
+        assert_eq!(super::cents_text(0), "0.00");
+        assert_eq!(super::cents_text(5), "0.05");
+        assert_eq!(super::cents_text(123456), "1234.56");
     }
 
     #[test]
