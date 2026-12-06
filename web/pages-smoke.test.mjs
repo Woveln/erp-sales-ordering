@@ -199,3 +199,20 @@ test('客户账号只看到开单与查询组，管理组整组不渲染', () =>
   assert.doesNotMatch(html, /人员管理/)
   assert.doesNotMatch(html, /系统设置/)
 })
+
+test('Issue #17 结算区只剩手工调整摘要，面板已从开单页移除', async () => {
+  const html = ui.renderManualTermsSummary()
+  assert.match(html, /手工调整/)
+  assert.match(html, /手改价 1 行 · 搭赠 1 行/)
+  assert.match(html, /审批原因/)
+  assert.match(html, /客户临时议价/)
+  // 没有手改价/搭赠时整块不渲染，不留空壳。
+  assert.equal(ui.renderManualTermsSummaryEmpty(), '')
+  // 面板确实从开单页代码里撤掉了：没有折叠面板、没有 ManualTerms 组件，摘要与无权限提示都在。
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  assert.ok(!source.includes('manual-terms'), '开单页不应再出现手工调价与搭赠面板')
+  assert.ok(!source.includes('function ManualTerms('), 'ManualTerms 组件应已删除')
+  assert.ok(source.includes('<ManualTermsSummary'), '结算区应渲染手工调整摘要')
+  assert.ok(source.includes('此单包含手工调价或搭赠，请由有权限的员工继续处理'), '无权限提示文案不能变')
+  assert.ok(source.includes('source_product_id: null'), '手工赠品固定按整单赠送')
+})

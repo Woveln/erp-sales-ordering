@@ -231,3 +231,16 @@ export function giftSwitchPlan({ next = false, product = null, unitId = '', unit
     baselineCents: null,
   }
 }
+
+/**
+ * 手工调整摘要（Issue #17）：面板撤掉后，结算区只留一行「影响行数」。
+ * 手改价与手工搭赠都只来自添加商品弹窗，空字符串价格视为没填。
+ */
+export function manualTermsSummary(manual = null) {
+  const prices = Object.entries(manual?.prices ?? {}).filter(([, value]) => String(value ?? '').trim() !== '')
+  const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
+  const parts = []
+  if (prices.length) parts.push('手改价 ' + prices.length + ' 行')
+  if (gifts.length) parts.push('搭赠 ' + gifts.length + ' 行')
+  return { priceLines: prices.length, giftLines: gifts.length, total: prices.length + gifts.length, text: parts.join(' · ') }
+}

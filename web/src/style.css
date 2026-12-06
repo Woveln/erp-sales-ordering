@@ -219,9 +219,27 @@ body:has(.mobile-menu[open]) { overflow: hidden; }
   font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
 }
-.manual-terms summary { cursor: pointer; font-weight: 700; font-size: 0.9375rem; }
-.manual-terms summary::marker { color: var(--accent); }
-.manual-terms summary:focus-visible { outline-offset: -4px; border-radius: var(--radius); }
+.manual-summary {
+  display: grid;
+  gap: 0.5rem;
+  margin-block-end: 1rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+}
+.manual-summary-line { display: flex; gap: 0.5rem; align-items: baseline; margin: 0; font-size: 0.875rem; }
+.manual-summary-tag {
+  padding: 0.0625rem 0.5rem;
+  border-radius: 999px;
+  background: var(--accent-light);
+  color: var(--accent);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.manual-summary p { margin: 0; }
+.manual-summary input { min-block-size: 2.25rem; }
 
 label, .field { display: grid; gap: 0.375rem; min-inline-size: 0; }
 label, .field > span, .catalog-select > span { color: var(--muted); font-size: 0.8125rem; font-weight: 600; }

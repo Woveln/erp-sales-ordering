@@ -8,6 +8,7 @@ import { collectLineErrors, contractDetailFields, contractDetailOf, lineContract
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
+import { ManualTermsSummary } from './manual-summary.jsx'
 import { OrderLinesTable } from './order-lines-table.jsx'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
@@ -62,7 +63,8 @@ const blankTerms = { reason: '', prices: {}, gifts: [] }
 const editTerms = terms => terms ? {
   reason: terms.reason,
   prices: Object.fromEntries(terms.prices.map(price => [price.product_id, (price.price_cents / 100).toFixed(2)])),
-  gifts: terms.gifts,
+  // Issue #17：手工赠品一律按整单赠送，不再提供「关联正品」，历史草稿里的关联也归一到 null。
+  gifts: terms.gifts.map(gift => ({ ...gift, source_product_id: null })),
 } : blankTerms
 
 async function sessionFetch(path, options) {
@@ -563,8 +565,6 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
           {quoteReady && <div><span className="muted">整单优惠核算</span><p>{yuan(quote.discount_cents)} · 商品应收 {yuan(quote.total_cents)}</p></div>}
         </div>
       </section>
-      {canManual && <ManualTerms value={manual} items={items} disabled={!currentCustomer || busy}
-        onChange={next => change(() => setManual(next))} />}
       {!canManual && previousTerms && <p className="inline-alert" role="status">此单包含手工调价或搭赠，请由有权限的员工继续处理。</p>}
       <section className="card">
         <div className="card-title"><h2>合同备注</h2><p className="muted">保存到智邦合同原生“备注”字段。</p></div>
@@ -588,6 +588,8 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
           {!customerId && <div><dt>预计返利合计</dt><dd>{yuan(quote.rebate_cents ?? 0)}</dd></div>}
           {rebateTypes.filter(kind => quote.rebate_by_type?.[kind.id] != null).map(kind =>
             <div key={kind.id}><dt>{kind.name}</dt><dd>{yuan(quote.rebate_by_type[kind.id])}</dd></div>)}</dl>}
+        {canManual && <ManualTermsSummary value={manual} disabled={busy || !currentCustomer}
+          onChange={next => change(() => setManual(next))} />}
         <p className="muted" role="status">{quoteStatus === 'waiting' || quoteStatus === 'loading' ? '正在根据当前开单内容更新价格与搭赠…' :
           lineErrorsByProduct.size
             ? '商品明细中有 ' + lineErrorsByProduct.size + ' 行需要处理，请查看对应行下方的提示。'
@@ -609,42 +611,6 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       exclude={items.map(item => String(item.product_id))} canManual={canManual}
       defaultReason={manual.reason} disabled={busy || !currentCustomer} />
   </div>
-}
-
-function ManualTerms({ value, items, disabled, onChange }) {
-  const updateGift = (index, field, next) => onChange({ ...value,
-    gifts: value.gifts.map((gift, i) => i === index ? { ...gift, [field]: next } : gift),
-  })
-  return <details className="card manual-terms">
-    <summary className="card-title">手工调价与搭赠</summary>
-    <div className="form-grid">
-      <label className="wide-field">审批原因<input maxLength={200} value={value.reason} disabled={disabled}
-        onChange={event => onChange({ ...value, reason: event.target.value })} /></label>
-      {items.map(({ product_id, product }) => <label key={product_id}>{product.name} 手工含税单价（元）
-        <input inputMode="decimal" placeholder="留空沿用客户价" value={value.prices[product_id] ?? ''} disabled={disabled}
-          onChange={event => onChange({ ...value, prices: { ...value.prices, [product_id]: event.target.value } })} />
-      </label>)}
-      <CatalogSelect useResource={useResource} kind="products" label="添加手工赠品"
-        disabled={disabled || value.gifts.length >= 20}
-        exclude={value.gifts.map(gift => String(gift.product_id))}
-        onChange={choice => choice && onChange({ ...value, gifts: [...value.gifts, {
-          product_id: Number(choice.id), quantity: 1, source_product_id: null,
-        }] })} />
-      {value.gifts.map((gift, index) => <div className="wide-field" key={gift.product_id}>
-        <CatalogSelect useResource={useResource} kind="products" label={'手工赠品 ' + (index + 1)}
-          disabled value={String(gift.product_id)} onChange={() => {}} />
-        <label>搭赠数量<input type="number" min="1" max="100000" value={gift.quantity} disabled={disabled}
-          onChange={event => updateGift(index, 'quantity', event.target.value)} /></label>
-        <label>关联正品<select value={gift.source_product_id ?? ''} disabled={disabled}
-          onChange={event => updateGift(index, 'source_product_id', Number(event.target.value) || null)}>
-          <option value="">整单</option>
-          {items.map(({ product_id, product }) => <option key={product_id} value={product_id}>{product.name}</option>)}
-        </select></label>
-        <button className="text-button" disabled={disabled} onClick={() => onChange({ ...value,
-          gifts: value.gifts.filter((_, i) => i !== index) })}>移除赠品</button>
-      </div>)}
-    </div>
-  </details>
 }
 
 function DraftList({ onEdit }) {

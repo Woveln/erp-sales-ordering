@@ -9,6 +9,7 @@ import { AddLineDialog } from './src/order-line-dialog.jsx'
 import { Brand, SidebarToggle, WorkspaceNav } from './src/sidebar-nav.jsx'
 import { visibleNavigationGroups } from './src/navigation.js'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
+import { ManualTermsSummary } from './src/manual-summary.jsx'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
 const api = async () => ({})
@@ -144,4 +145,14 @@ function renderWorkspaceSidebar(collapsed, identity, labels) {
     </aside>
     <SidebarToggle collapsed={collapsed} onToggle={() => {}} />
   </div>)
+}
+
+// Issue #17：手工调价与搭赠面板已撤掉，结算区只剩一行摘要 + 可编辑的审批原因。
+export function renderManualTermsSummary() {
+  return renderToString(<ManualTermsSummary disabled={false} onChange={() => {}}
+    value={{ reason: '客户临时议价', prices: { 1: '92.00', 2: '' }, gifts: [{ product_id: 3, quantity: 2 }] }} />)
+}
+
+export function renderManualTermsSummaryEmpty() {
+  return renderToString(<ManualTermsSummary disabled={false} onChange={() => {}} value={{ reason: '', prices: {}, gifts: [] }} />)
 }

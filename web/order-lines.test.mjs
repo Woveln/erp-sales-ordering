@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { collectLineErrors, contractDetailFields, contractDetailOf, contractDetailValue, giftSwitchPlan,
-  giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualPriceDecision, moneyText, priceSourceClass,
-  priceSourceHint, quoteErrorText, shouldRequestQuote, topLevelErrorText, unitPriceOf } from './src/order-lines.js'
+  giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualPriceDecision, manualTermsSummary, moneyText,
+  priceSourceClass, priceSourceHint, quoteErrorText, shouldRequestQuote, topLevelErrorText,
+  unitPriceOf } from './src/order-lines.js'
 
 const items = [
   { product_id: 11 },
@@ -214,4 +215,17 @@ test('#15 B4：赠送切回正常销售必须重置价格状态并重新报一�
   // 手改过非法单价时仍然停下等输入，不能拿空价去试算。
   assert.equal(shouldRequestQuote({ gift: false, touched: true, priceCents: null }), false)
   assert.equal(shouldRequestQuote({ gift: false, touched: true, priceCents: 9200 }), true)
+})
+
+test('#17 手工调整摘要：只数真正填了的行，空价与空搭赠都不算', () => {
+  // 面板撤掉后结算区靠这条摘要说明「影响几行」，不能把空输入算进去。
+  assert.deepEqual(manualTermsSummary(null), { priceLines: 0, giftLines: 0, total: 0, text: '' })
+  assert.deepEqual(manualTermsSummary({ reason: '客户临时议价', prices: {}, gifts: [] }),
+    { priceLines: 0, giftLines: 0, total: 0, text: '' })
+  assert.deepEqual(manualTermsSummary({ prices: { 1: '92.00', 2: '  ' }, gifts: [] }),
+    { priceLines: 1, giftLines: 0, total: 1, text: '手改价 1 行' })
+  assert.deepEqual(manualTermsSummary({ prices: {}, gifts: [{ product_id: 3, quantity: 2 }] }),
+    { priceLines: 0, giftLines: 1, total: 1, text: '搭赠 1 行' })
+  assert.deepEqual(manualTermsSummary({ prices: { 1: '92.00', 2: '0.01' }, gifts: [{ product_id: 3 }, { product_id: 4 }] }),
+    { priceLines: 2, giftLines: 2, total: 4, text: '手改价 2 行 · 搭赠 2 行' })
 })
