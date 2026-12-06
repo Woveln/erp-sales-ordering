@@ -118,6 +118,29 @@ impl DetailFields {
         self.number_fields.iter().any(|declared| declared == field)
     }
 
+    /// 是否配置了任一明细字段映射：开单页据此区分「未配置」与「已配置但本行无值」。
+    fn configured(&self) -> bool {
+        [
+            self.auxiliary_unit.as_deref(),
+            self.auxiliary_quantity.as_deref(),
+            self.warehouse.as_deref(),
+            self.storage_location.as_deref(),
+            self.outbound_method.as_deref(),
+            self.points.as_deref(),
+            self.business_type.as_deref(),
+            self.gift_flag.as_deref(),
+            self.freight_unit.as_deref(),
+            self.freight_total.as_deref(),
+            self.rebate_unit.as_deref(),
+            self.rebate_total.as_deref(),
+            self.discount_policy.as_deref(),
+            self.freight_pay_mode.as_deref(),
+            self.logistics_company.as_deref(),
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+
     /// 建议性明细键列表：写入合同报文但不参与严格核对。
     fn advisory_keys(&self) -> [Option<&str>; 9] {
         [
@@ -183,6 +206,72 @@ pub(super) struct Settings {
     gift_business_type_value: Option<String>,
     #[serde(default)]
     normal_business_type_value: Option<String>,
+}
+
+/// 行级明细字段的推导结果：映射缺失或没有数据的键为 `None`。
+/// 合同写入（`fill_detail_fields`）与开单页预览（`ContractDetail`）共用这份推导。
+#[derive(Default)]
+pub(super) struct DetailValues {
+    auxiliary_unit: Option<String>,
+    auxiliary_quantity: Option<f64>,
+    warehouse: Option<String>,
+    storage_location: Option<String>,
+    outbound_method: Option<String>,
+    points: Option<i64>,
+    business_type: Option<String>,
+    gift_flag: Option<&'static str>,
+    freight_unit_cents: Option<i64>,
+    freight_total_cents: Option<i64>,
+    rebate_unit_cents: Option<i64>,
+    rebate_total_cents: Option<i64>,
+    discount_policy: Option<String>,
+    freight_pay_mode: Option<String>,
+    logistics_company: Option<String>,
+}
+
+/// 开单页「这一行将写入智邦合同」的明细字段预览（Issue #14）。
+/// 只暴露有映射且有数据的键；未配置映射时 `configured=false`，其余全为 `null`。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub(super) struct ContractDetail {
+    pub configured: bool,
+    pub business_type: Option<String>,
+    pub gift_flag: Option<String>,
+    pub rebate_unit_cents: Option<i64>,
+    pub rebate_total_cents: Option<i64>,
+    pub freight_unit_cents: Option<i64>,
+    pub freight_total_cents: Option<i64>,
+    pub freight_pay_mode: Option<String>,
+    pub logistics_company: Option<String>,
+}
+
+impl ContractDetail {
+    pub(super) fn derive(
+        settings: Option<&Settings>,
+        line: &Line,
+        context: &DetailContext<'_>,
+    ) -> Self {
+        let Some(settings) = settings else {
+            return Self::default();
+        };
+        let values = settings.detail_values(line, context);
+        Self {
+            configured: settings.detail_fields.configured(),
+            business_type: values.business_type,
+            gift_flag: values.gift_flag.map(str::to_owned),
+            rebate_unit_cents: values.rebate_unit_cents,
+            rebate_total_cents: values.rebate_total_cents,
+            freight_unit_cents: values.freight_unit_cents,
+            freight_total_cents: values.freight_total_cents,
+            freight_pay_mode: values.freight_pay_mode,
+            logistics_company: values.logistics_company,
+        }
+    }
+}
+
+/// 去掉首尾空白后非空的文本；空串按「没有数据」处理。
+fn non_empty_text(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 impl Settings {
@@ -714,6 +803,75 @@ impl Settings {
         }
     }
 
+    /// 行级明细字段的推导结果：映射缺失或没有数据的键为 `None`。
+    /// 合同写入与开单页预览（`ContractDetail`）共用这一份推导，避免两处口径漂移。
+    pub(super) fn detail_values(&self, line: &Line, context: &DetailContext<'_>) -> DetailValues {
+        let fields = &self.detail_fields;
+        let rebate = context.line_rebate_cents;
+        DetailValues {
+            auxiliary_unit: fields
+                .auxiliary_unit
+                .as_ref()
+                .and(line.auxiliary_unit.as_deref())
+                .and_then(non_empty_text),
+            auxiliary_quantity: fields.auxiliary_quantity.as_ref().and_then(|_| {
+                (!line.auxiliary_quantity.trim().is_empty())
+                    .then(|| line.auxiliary_quantity.parse::<f64>().unwrap_or_default())
+            }),
+            warehouse: fields
+                .warehouse
+                .as_ref()
+                .and_then(|_| non_empty_text(&line.warehouse)),
+            storage_location: fields
+                .storage_location
+                .as_ref()
+                .and_then(|_| non_empty_text(&line.storage_location)),
+            outbound_method: fields
+                .outbound_method
+                .as_ref()
+                .and_then(|_| non_empty_text(&line.outbound_method)),
+            points: fields.points.as_ref().map(|_| line.points),
+            business_type: fields.business_type.as_ref().map(|_| {
+                if line.gift {
+                    self.gift_business_type_value()
+                } else {
+                    self.normal_business_type_value()
+                }
+                .to_owned()
+            }),
+            gift_flag: fields
+                .gift_flag
+                .as_ref()
+                .map(|_| if line.gift { "是" } else { "否" }),
+            freight_unit_cents: fields.freight_unit.as_ref().and_then(|_| {
+                (line.quantity > 0 && line.freight_cents > 0)
+                    .then(|| unit_cents(line.freight_cents, line.quantity))
+            }),
+            freight_total_cents: fields
+                .freight_total
+                .as_ref()
+                .and_then(|_| (line.freight_cents > 0).then_some(line.freight_cents)),
+            rebate_unit_cents: fields.rebate_unit.as_ref().and_then(|_| {
+                rebate
+                    .filter(|_| line.quantity > 0)
+                    .map(|cents| unit_cents(cents, line.quantity))
+            }),
+            rebate_total_cents: fields.rebate_total.as_ref().and(rebate),
+            discount_policy: fields
+                .discount_policy
+                .as_ref()
+                .and(line.policy.as_deref())
+                .and_then(non_empty_text),
+            freight_pay_mode: fields
+                .freight_pay_mode
+                .as_ref()
+                .and(context.freight_mode)
+                .and_then(non_empty_text),
+            // logistics_company：本地快照无物流公司数据源，映射保留但恒无值。
+            logistics_company: None,
+        }
+    }
+
     /// 把行级建议性字段写入合同报文；与严格键不同，缺少数据时静默跳过。
     pub(super) fn fill_detail_fields(
         &self,
@@ -721,94 +879,51 @@ impl Settings {
         line: &Line,
         context: &DetailContext<'_>,
     ) {
-        if let (Some(field), Some(value)) = (
-            self.detail_fields.auxiliary_unit.as_ref(),
-            line.auxiliary_unit.as_deref(),
-        ) && !value.trim().is_empty()
+        let fields = &self.detail_fields;
+        let values = self.detail_values(line, context);
+        if let (Some(field), Some(value)) =
+            (&fields.auxiliary_unit, values.auxiliary_unit.as_deref())
         {
-            payload[field] = json!(value.trim());
+            payload[field] = json!(value);
         }
-        if let Some(field) = &self.detail_fields.auxiliary_quantity
-            && !line.auxiliary_quantity.is_empty()
+        if let (Some(field), Some(value)) = (&fields.auxiliary_quantity, values.auxiliary_quantity)
         {
-            payload[field] = json!(line.auxiliary_quantity.parse::<f64>().unwrap_or_default());
+            payload[field] = json!(value);
         }
         for (field, value) in [
+            (fields.warehouse.as_ref(), values.warehouse.as_deref()),
             (
-                self.detail_fields.warehouse.as_ref(),
-                line.warehouse.as_str(),
+                fields.storage_location.as_ref(),
+                values.storage_location.as_deref(),
             ),
             (
-                self.detail_fields.storage_location.as_ref(),
-                line.storage_location.as_str(),
-            ),
-            (
-                self.detail_fields.outbound_method.as_ref(),
-                line.outbound_method.as_str(),
+                fields.outbound_method.as_ref(),
+                values.outbound_method.as_deref(),
             ),
         ] {
-            if let Some(field) = field
-                && !value.trim().is_empty()
-            {
-                payload[field] = json!(value.trim());
+            if let (Some(field), Some(value)) = (field, value) {
+                payload[field] = json!(value);
             }
         }
-        if let Some(field) = &self.detail_fields.points {
-            payload[field] = json!(line.points);
+        if let (Some(field), Some(points)) = (&fields.points, values.points) {
+            payload[field] = json!(points);
         }
-        // 以下均为建议性（advisory）键：写入但不参与严格核对。
-        if let Some(field) = &self.detail_fields.business_type {
-            payload[field] = json!(if line.gift {
-                self.gift_business_type_value()
-            } else {
-                self.normal_business_type_value()
-            });
-        }
-        if let Some(field) = &self.detail_fields.gift_flag {
-            payload[field] = json!(if line.gift { "是" } else { "否" });
-        }
-        if let Some(field) = &self.detail_fields.freight_unit
-            && line.quantity > 0
-            && line.freight_cents > 0
+        if let (Some(field), Some(value)) = (&fields.business_type, values.business_type.as_deref())
         {
-            write_amount(
-                payload,
-                field,
-                cents_text(unit_cents(line.freight_cents, line.quantity)),
-                self.detail_fields.is_number(field),
-            );
+            payload[field] = json!(value);
         }
-        if let Some(field) = &self.detail_fields.freight_total
-            && line.freight_cents > 0
-        {
-            write_amount(
-                payload,
-                field,
-                cents_text(line.freight_cents),
-                self.detail_fields.is_number(field),
-            );
+        if let (Some(field), Some(flag)) = (&fields.gift_flag, values.gift_flag) {
+            payload[field] = json!(flag);
         }
-        if let Some(field) = &self.detail_fields.rebate_unit
-            && context.line_rebate_cents.is_some()
-            && line.quantity > 0
-        {
-            let rebate = context.line_rebate_cents.unwrap_or_default();
-            write_amount(
-                payload,
-                field,
-                cents_text(unit_cents(rebate, line.quantity)),
-                self.detail_fields.is_number(field),
-            );
-        }
-        if let Some(field) = &self.detail_fields.rebate_total
-            && let Some(rebate) = context.line_rebate_cents
-        {
-            write_amount(
-                payload,
-                field,
-                cents_text(rebate),
-                self.detail_fields.is_number(field),
-            );
+        for (field, cents) in [
+            (&fields.freight_unit, values.freight_unit_cents),
+            (&fields.freight_total, values.freight_total_cents),
+            (&fields.rebate_unit, values.rebate_unit_cents),
+            (&fields.rebate_total, values.rebate_total_cents),
+        ] {
+            if let (Some(field), Some(cents)) = (field, cents) {
+                write_amount(payload, field, cents_text(cents), fields.is_number(field));
+            }
         }
         if let Some(rebate) = context.line_rebate_cents
             && self.detail_fields.rebate_unit.is_some()
@@ -823,17 +938,16 @@ impl Settings {
                 unit_cents(rebate, line.quantity) * line.quantity - rebate
             );
         }
-        if let Some(field) = &self.detail_fields.discount_policy
-            && let Some(policy) = line.policy.as_deref().filter(|p| !p.trim().is_empty())
+        if let (Some(field), Some(policy)) =
+            (&fields.discount_policy, values.discount_policy.as_deref())
         {
-            payload[field] = json!(policy.trim());
+            payload[field] = json!(policy);
         }
-        if let Some(field) = &self.detail_fields.freight_pay_mode
-            && let Some(mode) = context.freight_mode.filter(|mode| !mode.trim().is_empty())
+        if let (Some(field), Some(mode)) =
+            (&fields.freight_pay_mode, values.freight_pay_mode.as_deref())
         {
-            payload[field] = json!(mode.trim());
+            payload[field] = json!(mode);
         }
-        // logistics_company：本地快照无物流公司数据源，映射保留但暂不写入值。
     }
 
     pub(super) fn validate_order_mappings(&self, snapshot: &Snapshot) -> Result<()> {
@@ -1732,6 +1846,155 @@ mod tests {
         assert_eq!(super::cents_text(0), "0.00");
         assert_eq!(super::cents_text(5), "0.05");
         assert_eq!(super::cents_text(123456), "1234.56");
+    }
+
+    fn settings_with_detail_fields(detail_fields: Value) -> Settings {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"] = detail_fields;
+        Settings::configure(Some(config.to_string()))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn detail_line(quantity: i64, freight_cents: i64, gift: bool) -> Line {
+        snapshot_line(json!({
+            "product_id": 9, "code": "TEST-C", "name": "测试商品", "unit": "件",
+            "quantity": quantity, "price_cents": 5000, "gift": gift,
+            "policy": Value::Null, "source_product_id": Value::Null,
+            "freight_cents": freight_cents
+        }))
+    }
+
+    /// 开单页预览与合同写入必须同源：同一行、同一上下文推导出的分值
+    /// 落到报文里必须与预览完全一致（Issue #14）。
+    #[test]
+    fn contract_detail_previews_exactly_the_written_detail_values() {
+        let settings = advisory_settings();
+        let line = detail_line(3, 0, false);
+        let context = super::DetailContext {
+            freight_mode: None,
+            line_rebate_cents: Some(100),
+        };
+        let detail = super::ContractDetail::derive(Some(&settings), &line, &context);
+        assert!(detail.configured, "已配置映射时必须标记 configured");
+        assert_eq!(detail.business_type.as_deref(), Some("正常"));
+        assert_eq!(detail.gift_flag.as_deref(), Some("否"));
+        // 100 分 3 件：单件按分四舍五入 33，合计保留快照原值 100。
+        assert_eq!(detail.rebate_unit_cents, Some(33));
+        assert_eq!(detail.rebate_total_cents, Some(100));
+        assert_eq!(detail.freight_unit_cents, None);
+        assert_eq!(detail.freight_total_cents, None);
+        assert_eq!(detail.freight_pay_mode, None);
+        assert_eq!(detail.logistics_company, None);
+
+        let mut payload = json!({});
+        settings.fill_detail_fields(&mut payload, &line, &context);
+        assert_eq!(payload["sysIcusIInheritIdIidI4092"], "0.33");
+        assert_eq!(payload["sysIcusIInheritIdIidI4093"], "1.00");
+        assert_eq!(payload["sysIcusIInheritIdIidI4102"], "正常");
+        assert_eq!(payload["IsGift"], "否");
+        assert!(payload.get("sysIcusIInheritIdIidI4090").is_none());
+        assert!(payload.get("sysIcusIInheritIdIidI4091").is_none());
+
+        // 序列化后所有键都在，未命中的键显式为 null（前端据此显示「未配置/无值」）。
+        let serialized = serde_json::to_value(&detail).unwrap();
+        for key in [
+            "configured",
+            "business_type",
+            "gift_flag",
+            "rebate_unit_cents",
+            "rebate_total_cents",
+            "freight_unit_cents",
+            "freight_total_cents",
+            "freight_pay_mode",
+            "logistics_company",
+        ] {
+            assert!(serialized.get(key).is_some(), "预览缺少键 {key}");
+        }
+    }
+
+    /// 搭赠行、无返利规则行、运费为 0 的行按现写入口径给 null；
+    /// 规则命中且算出 0 仍写 0，不写成 null。
+    #[test]
+    fn contract_detail_keeps_nulls_for_gift_and_zero_value_rows() {
+        let settings = advisory_settings();
+        let gift = detail_line(2, 0, true);
+        let detail = super::ContractDetail::derive(
+            Some(&settings),
+            &gift,
+            &super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: None,
+            },
+        );
+        assert_eq!(detail.business_type.as_deref(), Some("赠送"));
+        assert_eq!(detail.gift_flag.as_deref(), Some("是"));
+        assert_eq!(detail.rebate_unit_cents, None);
+        assert_eq!(detail.rebate_total_cents, None);
+        assert_eq!(detail.freight_unit_cents, None);
+        assert_eq!(detail.freight_total_cents, None);
+        // 没选运费承担方式时预览保持 null，不冒充已选。
+        assert_eq!(detail.freight_pay_mode, None);
+
+        let freight = detail_line(3, 1200, false);
+        let context = super::DetailContext {
+            freight_mode: Some("客户承担公司代付"),
+            line_rebate_cents: Some(0),
+        };
+        let detail = super::ContractDetail::derive(Some(&settings), &freight, &context);
+        assert_eq!(detail.freight_unit_cents, Some(400));
+        assert_eq!(detail.freight_total_cents, Some(1200));
+        assert_eq!(detail.freight_pay_mode.as_deref(), Some("客户承担公司代付"));
+        assert_eq!(detail.rebate_unit_cents, Some(0));
+        assert_eq!(detail.rebate_total_cents, Some(0));
+
+        let mut payload = json!({});
+        settings.fill_detail_fields(&mut payload, &freight, &context);
+        assert_eq!(payload["sysIcusIInheritIdIidI4090"], "4.00");
+        assert_eq!(payload["sysIcusIInheritIdIidI4091"], "12.00");
+        assert_eq!(payload["sysIcusIInheritIdIidI4092"], "0.00");
+        assert_eq!(payload["sysIcusIInheritIdIidI4093"], "0.00");
+        assert_eq!(payload["sysIcusIInheritIdIidI4088"], "客户承担公司代付");
+    }
+
+    /// 未配置整个 `detail_fields`、或只映射了部分键时，未映射的键必须是 null，
+    /// 而不是用默认值冒充（前端据此区分「未配置」）。
+    #[test]
+    fn contract_detail_marks_unconfigured_mapping_as_null() {
+        let line = detail_line(3, 1200, false);
+        let context = super::DetailContext {
+            freight_mode: Some("公司承担公司自付"),
+            line_rebate_cents: Some(100),
+        };
+        let unset = super::ContractDetail::derive(None, &line, &context);
+        assert!(!unset.configured);
+        assert_eq!(unset.business_type, None);
+        assert_eq!(unset.gift_flag, None);
+        assert_eq!(unset.rebate_unit_cents, None);
+        assert_eq!(unset.rebate_total_cents, None);
+        assert_eq!(unset.freight_unit_cents, None);
+        assert_eq!(unset.freight_total_cents, None);
+        assert_eq!(unset.freight_pay_mode, None);
+
+        let empty = settings_with_detail_fields(json!({}));
+        let detail = super::ContractDetail::derive(Some(&empty), &line, &context);
+        assert!(!detail.configured);
+        assert_eq!(detail.business_type, None);
+
+        let partial = settings_with_detail_fields(json!({
+            "rebate_total": "sysIcusIInheritIdIidI4093",
+            "freight_unit": "sysIcusIInheritIdIidI4090"
+        }));
+        let detail = super::ContractDetail::derive(Some(&partial), &line, &context);
+        assert!(detail.configured);
+        assert_eq!(detail.business_type, None);
+        assert_eq!(detail.gift_flag, None);
+        assert_eq!(detail.rebate_unit_cents, None);
+        assert_eq!(detail.rebate_total_cents, Some(100));
+        assert_eq!(detail.freight_unit_cents, Some(400));
+        assert_eq!(detail.freight_total_cents, None);
+        assert_eq!(detail.freight_pay_mode, None);
     }
 
     #[test]

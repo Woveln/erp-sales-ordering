@@ -4605,6 +4605,102 @@ async fn multi_line_quote_keeps_hit_and_catalog_lines_independent() {
     assert_eq!(snapshot.total_cents, 260 * 2 + 5300);
 }
 
+/// Issue #14：开单页每行要看到「这一行将写入智邦合同」的明细字段预览，
+/// 且数值口径必须与合同写入一致；未映射的键为 null 而不是默认值。
+#[tokio::test]
+async fn quote_exposes_contract_detail_preview_per_line() {
+    let catalog = catalog::with_contract_write(
+        two_product_unit_catalog(),
+        json!({
+            "business_type": "sysIcusIInheritIdIidI4102",
+            "gift_flag": "IsGift",
+            "freight_unit": "sysIcusIInheritIdIidI4090",
+            "freight_total": "sysIcusIInheritIdIidI4091",
+            "rebate_unit": "sysIcusIInheritIdIidI4092",
+            "rebate_total": "sysIcusIInheritIdIidI4093"
+        }),
+    );
+    let (state, identity) = two_product_state(catalog).await;
+    let token = state.auth.issue(identity).await;
+    let router = app(state, PathBuf::from("web/dist"));
+    let quote = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [{"product_id": 1, "quantity": 2, "unit_id": 368}]
+        })),
+        Some(&format!("sales_session={token}")),
+    )
+    .await;
+    assert_eq!(quote.status(), StatusCode::OK);
+    let quote: Value =
+        serde_json::from_slice(&quote.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let detail = &quote["lines"][0]["contract_detail"];
+    assert_eq!(detail["configured"], true, "{quote}");
+    assert_eq!(detail["business_type"], "正常");
+    assert_eq!(detail["gift_flag"], "否");
+    // 该夹具没有返利规则、也没有运费：不写合同就不显示。
+    assert!(detail["rebate_unit_cents"].is_null(), "{detail}");
+    assert!(detail["rebate_total_cents"].is_null(), "{detail}");
+    assert!(detail["freight_unit_cents"].is_null(), "{detail}");
+    assert!(detail["freight_total_cents"].is_null(), "{detail}");
+    assert!(detail["freight_pay_mode"].is_null(), "{detail}");
+    // 未配置对应映射的键同样为 null（不是「0」或默认值）。
+    assert!(detail["logistics_company"].is_null(), "{detail}");
+    assert_eq!(
+        detail.as_object().map(|object| object.len()),
+        Some(9),
+        "预览键必须固定齐全：{detail}"
+    );
+}
+
+/// 未配置合同明细映射时，预览整体标记为未配置，全部为 null。
+#[tokio::test]
+async fn quote_contract_detail_reports_unconfigured_mapping() {
+    let (router, cookie) = two_product_router().await;
+    let quote = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [{"product_id": 1, "quantity": 1, "unit_id": 368}]
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(quote.status(), StatusCode::OK);
+    let quote: Value =
+        serde_json::from_slice(&quote.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let detail = &quote["lines"][0]["contract_detail"];
+    assert_eq!(detail["configured"], false, "{detail}");
+    assert!(detail["business_type"].is_null(), "{detail}");
+    assert!(detail["gift_flag"].is_null(), "{detail}");
+    assert!(detail["rebate_unit_cents"].is_null(), "{detail}");
+}
+
+/// `contract_detail` 是派生视图：回传的旧期望快照要忽略它，
+/// 未填充的行也不把它写进落库快照（否则快照比较会误判改动）。
+#[test]
+fn contract_detail_is_derived_and_never_part_of_the_stored_snapshot() {
+    let line: Line = serde_json::from_value(json!({
+        "product_id": 1, "code": "P1", "name": "商品", "unit": "件",
+        "quantity": 1, "price_cents": 100, "gift": false,
+        "contract_detail": {"configured": true, "business_type": "正常"}
+    }))
+    .expect("旧快照应可回读");
+    assert!(line.contract_detail.is_none(), "回读快照时必须丢弃派生预览");
+    let stored = serde_json::to_value(&line).unwrap();
+    assert!(
+        stored.get("contract_detail").is_none(),
+        "未填充的行不写入快照：{stored}"
+    );
+}
+
 async fn two_product_router() -> (Router, String) {
     let (state, identity) = two_product_state(two_product_unit_catalog()).await;
     let token = state.auth.issue(identity).await;
