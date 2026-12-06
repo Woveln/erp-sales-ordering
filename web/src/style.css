@@ -326,7 +326,7 @@ tbody tr:focus-within { background: #edf6f3; }
 .order-lines .line-price.price-catalog { color: var(--muted); }
 .order-lines .price-unavailable { color: var(--error); font-weight: 700; }
 /* 行级错误就地显示在对应明细行下方，只有定位不到行的整单错误才留在结算区。 */
-.order-lines tr.line-problem-row { background: #fdf1f1; }
+.order-lines tr.line-problem-row { background: var(--surface-subtle); background: color-mix(in srgb, var(--error) 8%, var(--surface)); }
 .order-lines tr.line-problem-row td { padding-block: 0 0.5rem; }
 .order-lines .line-problem { display: block; color: var(--error); font-size: 0.75rem; line-height: 1.4; overflow-wrap: anywhere; }
 .badge {

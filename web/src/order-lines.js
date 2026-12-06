@@ -33,6 +33,18 @@ export function collectLineErrors(lineErrors, items) {
 }
 
 /**
+ * 行级错误全部归位后，结算区还要不要显示顶层 `error`。
+ * 后端会把首个行级 message 同时放在顶层（旧前端兼容），这种重复不再显示；
+ * 只有与所有行级提示都不同原因的顶层文案才当作订单级原因保留。
+ */
+export function topLevelErrorText(message, lineErrors) {
+  const summary = typeof message === 'string' ? message.trim() : ''
+  const lineMessages = (Array.isArray(lineErrors) ? lineErrors : [])
+    .map(entry => (typeof entry?.message === 'string' ? entry.message.trim() : ''))
+  return summary && !lineMessages.includes(summary) ? summary : ''
+}
+
+/**
  * 成交价只认本次试算结果。试算失败或仍在进行时一律显示占位，
  * 绝不回退 item.product.price_cents（那是商品默认单位价，会显示错价）。
  */

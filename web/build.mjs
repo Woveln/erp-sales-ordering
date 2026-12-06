@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 
 // 产物名带内容哈希：入口 HTML 始终 no-cache，哈希资源可以长期缓存。
-// 否则客户浏览器会按启发式缓存复用旧 main.js（见 Issue #1）。
+// 否则客户浏览器会按启发式缓存复用旧 main.js（见 Issue #6）。
 const HASH_LENGTH = 12
 
 await mkdir('dist', { recursive: true })

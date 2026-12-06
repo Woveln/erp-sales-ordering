@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { collectLineErrors, linePriceState, priceSourceClass, priceSourceHint } from './src/order-lines.js'
+import { collectLineErrors, linePriceState, priceSourceClass, priceSourceHint, topLevelErrorText } from './src/order-lines.js'
 
 const items = [
   { product_id: 11 },
@@ -67,4 +67,16 @@ test('priceSourceClass 只用颜色区分数值来源', () => {
   assert.equal(priceSourceClass({ price_source: 'catalog' }), 'price-catalog')
   assert.equal(priceSourceClass({ price_source: 'other' }), '')
   assert.equal(priceSourceClass(null), '')
+})
+
+test('topLevelErrorText 不重复行级提示，但保留不同原因的订单级错误', () => {
+  const line = [{ index: 1, product_id: 22, message: '该单位暂无价格，请改选单位' }]
+  // 后端把首条行级 message 同时放在顶层：已就地展示，不再重复。
+  assert.equal(topLevelErrorText('该单位暂无价格，请改选单位', line), '')
+  // 顶层是另一个原因（订单级）：必须保留，不能被行级提示吞掉。
+  assert.equal(topLevelErrorText('该客户已停用，不能开单', line), '该客户已停用，不能开单')
+  // 无行级错误时维持旧行为，顶层文案照常显示。
+  assert.equal(topLevelErrorText('存在智邦未返回的商品或赠品，请重新选择', []), '存在智邦未返回的商品或赠品，请重新选择')
+  assert.equal(topLevelErrorText('  ', line), '')
+  assert.equal(topLevelErrorText(undefined, undefined), '')
 })

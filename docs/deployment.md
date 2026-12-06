@@ -25,13 +25,14 @@ cargo xtask build
 sudo useradd --system --home-dir /var/lib/sales-ordering --shell /usr/sbin/nologin sales-ordering
 sudo install -d -m 0755 /opt/sales-ordering /opt/sales-ordering/web
 sudo install -m 0755 target/release/sales-ordering /opt/sales-ordering/sales-ordering
+sudo rm -rf /opt/sales-ordering/web/dist
 sudo cp -a web/dist /opt/sales-ordering/web/
 sudo install -d -m 0750 /etc/sales-ordering
 sudo install -m 0600 /dev/null /etc/sales-ordering/production.env
 sudoedit /etc/sales-ordering/production.env
 ```
 
-首次安装执行 `useradd` 和环境文件创建。升级时保留已有账号和环境文件。不要用上面的空文件命令覆盖既有配置。
+首次安装执行 `useradd` 和环境文件创建。升级时保留已有账号和环境文件，前端按整目录替换 `web/dist`（先删旧目录再复制），避免旧哈希文件残留。不要用上面的空文件命令覆盖既有配置。
 
 本地管理员密码由部署方设置。下例通过标准输入生成 Argon2id 哈希，将输出填入配置文件并限制访问。密码无需写入配置。
 

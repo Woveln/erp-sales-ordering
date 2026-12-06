@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import './style.css'
 import './ui.css'
 import { Chip, DateRange, Field, InfoTip, SearchField, Tooltip } from './ui.jsx'
-import { collectLineErrors, linePriceState, priceSourceClass, priceSourceHint } from './order-lines.js'
+import { collectLineErrors, linePriceState, priceSourceClass, priceSourceHint, topLevelErrorText } from './order-lines.js'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
@@ -283,13 +283,13 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const { byProduct: lineErrorsByProduct } = collectLineErrors(lineErrors, items)
 
   // 行级错误就地展示：能落到行的错误不进顶部；定位不到行的才回退到顶层文案。
+  // 全部归位时保留不同原因的订单级 error，但不再重复首条行级提示（后端会把它同时放在顶层）。
   function applyLineErrors(err) {
     const errors = Array.isArray(err?.lineErrors) ? err.lineErrors : []
     setLineErrors(errors)
     const { unplaced } = collectLineErrors(errors, items)
     if (unplaced.length) setError(unplaced.map(entry => entry.message).join('；'))
-    else if (!errors.length) setError(err.message)
-    else setError('')
+    else setError(topLevelErrorText(err?.message, errors))
   }
 
   useEffect(() => {
