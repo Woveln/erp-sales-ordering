@@ -23,6 +23,7 @@ fi
 command -v docker >/dev/null 2>&1 || { echo "缺少 docker 命令" >&2; exit 1; }
 
 SUFFIX="$$-$RANDOM"
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sales-smoke.XXXXXX")
 APP_CONTAINER="sales-smoke-app-${SUFFIX}"
 BROKEN_CONTAINER="sales-smoke-broken-${SUFFIX}"
 VOLUME="sales-smoke-data-${SUFFIX}"
@@ -30,6 +31,7 @@ VOLUME="sales-smoke-data-${SUFFIX}"
 cleanup() {
   docker rm -f "$APP_CONTAINER" "$BROKEN_CONTAINER" >/dev/null 2>&1 || true
   docker volume rm "$VOLUME" "${VOLUME}-broken" >/dev/null 2>&1 || true
+  rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
 
@@ -94,10 +96,55 @@ curl -sS "http://127.0.0.1:${HOST_PORT}/" | grep -q 'id="root"' || fail "GET / �
 [ "$(http_status /main.js)" = "200" ] || fail "GET /main.js 不是 200"
 [ "$(http_status /main.css)" = "200" ] || fail "GET /main.css 不是 200"
 
-echo "== 4. 鉴权：匿名访问业务接口被拒 =="
+echo "== 4. 鉴权与业务写入（隔离演示库，不接智邦） =="
 [ "$(http_status /api/customers)" = "401" ] || fail "匿名 /api/customers 不是 401"
 
-echo "== 5. 数据目录可写，重启后数据仍在 =="
+# 通过真实业务 API 写入一条可识别的开单草稿：鉴权、草稿归属和 SQLite 落盘都和线上同一条路径，
+# 后续用它断言数据内容（而不只是数据库大小/健康检查）在重启和换容器后仍然保留。
+SMOKE_MARKER="smoke-${SUFFIX}-$(date +%s)"
+SMOKE_DRAFT_ID=$(printf '00000000-0000-4000-8000-%012d' $((RANDOM * 32768 + RANDOM)))
+COOKIE_JAR="${WORK_DIR}/cookies.txt"
+
+login() {
+  local code
+  : >"$COOKIE_JAR"
+  code=$(curl -sS -o "${WORK_DIR}/login.json" -w '%{http_code}' -c "$COOKIE_JAR" \
+    -H 'Content-Type: application/json' \
+    -H "Origin: http://127.0.0.1:${HOST_PORT}" \
+    --data '{"username":"admin","password":"demo-sales-admin"}' \
+    "http://127.0.0.1:${HOST_PORT}/api/auth/login")
+  [ "$code" = "200" ] || fail "管理员登录失败（HTTP ${code}）"
+}
+
+save_draft() {
+  local code
+  code=$(curl -sS -o "${WORK_DIR}/save.json" -w '%{http_code}' -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+    -X PUT -H 'Content-Type: application/json' \
+    -H "Origin: http://127.0.0.1:${HOST_PORT}" \
+    --data "{\"revision\":null,\"draft\":{\"customer_name\":\"容器烟测客户 ${SMOKE_MARKER}\",\"address\":\"隔离测试地址\",\"remark\":\"${SMOKE_MARKER}\",\"items\":[]}}" \
+    "http://127.0.0.1:${HOST_PORT}/api/order-drafts/${SMOKE_DRAFT_ID}")
+  [ "$code" = "200" ] || fail "保存草稿失败（HTTP ${code}）：$(cat "${WORK_DIR}/save.json")"
+}
+
+assert_draft() {
+  local stage=$1 code
+  login
+  code=$(curl -sS -o "${WORK_DIR}/get.json" -w '%{http_code}' -b "$COOKIE_JAR" \
+    "http://127.0.0.1:${HOST_PORT}/api/order-drafts/${SMOKE_DRAFT_ID}")
+  [ "$code" = "200" ] || fail "${stage}：读取草稿失败（HTTP ${code}）"
+  grep -q "${SMOKE_MARKER}" "${WORK_DIR}/get.json" || {
+    cat "${WORK_DIR}/get.json" >&2
+    fail "${stage}：草稿内容丢失"
+  }
+  grep -q "${SMOKE_DRAFT_ID}" "${WORK_DIR}/get.json" || fail "${stage}：草稿 ID 与写入时不一致"
+}
+
+login
+save_draft
+assert_draft "初始写入后"
+echo "   已写入草稿 ${SMOKE_DRAFT_ID}，标记 ${SMOKE_MARKER}"
+
+echo "== 5. 重启与同卷重建容器后业务数据保留 =="
 docker exec "$APP_CONTAINER" sh -c 'test -s /data/sales.sqlite' || fail "/data 下没有数据库文件"
 BEFORE=$(docker exec "$APP_CONTAINER" sh -c 'wc -c < /data/sales.sqlite')
 docker restart "$APP_CONTAINER" >/dev/null
@@ -110,9 +157,12 @@ done
 AFTER=$(docker exec "$APP_CONTAINER" sh -c 'wc -c < /data/sales.sqlite')
 [ -n "$BEFORE" ] && [ -n "$AFTER" ] || fail "读取数据库大小失败"
 echo "   重启前后数据库字节数：${BEFORE} → ${AFTER}"
+assert_draft "docker restart 后"
+
 docker rm -f "$APP_CONTAINER" >/dev/null
 start_app
-[ "$(http_status /api/health)" = "200" ] || fail "同一数据卷新建容器后未就绪"
+assert_draft "同卷删除并重建容器后"
+echo "   同一数据卷新建容器后草稿 ${SMOKE_DRAFT_ID} 内容与 ID 均保留"
 
 echo "== 6. 缺少必需配置时拒绝启动 =="
 set +e

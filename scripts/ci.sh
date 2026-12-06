@@ -53,6 +53,10 @@ step 'node --test mock/zhibang.test.mjs'
 node --test mock/zhibang.test.mjs || fail 'mock/zhibang.test.mjs'
 ok 'mock/zhibang.test.mjs'
 
+step 'bash scripts/test-release-tags.sh（发布标签规则场景）'
+bash scripts/test-release-tags.sh || fail '发布标签规则场景验证'
+ok '发布标签规则场景验证'
+
 step 'cargo build'
 cargo build || fail 'cargo build'
 ok 'cargo build'
