@@ -42,11 +42,12 @@ pub(super) struct DetailContext<'a> {
     pub line_rebate_cents: Option<i64>,
 }
 
-/// Bridge 保存响应里被跳过或需留意的列（`report.notes`）：列名写错时
-/// 没有这条信息，回读只会剩下「键缺失」这种模糊告警。
-pub(super) fn bridge_skip_notes(response: &Value) -> Vec<String> {
-    response
-        .pointer("/report/notes")
+/// Bridge 明细保存里被跳过或需留意的列：列名写错时没有这条信息，回读只会
+/// 剩下「键缺失」这种模糊告警。参数是 `Catalog::save_contract_detail_rows`
+/// 返回的 report 本身（`{"saved":true,"notes":[...]}`），不是外层信封。
+pub(super) fn bridge_skip_notes(report: &Value) -> Vec<String> {
+    report
+        .get("notes")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -2057,17 +2058,13 @@ mod tests {
 
     #[test]
     fn bridge_skip_notes_reads_report_notes() {
-        let response = json!({
-            "ok": true,
-            "report": {"saved": true, "notes": ["明细列 sysIcusIInheritIdIidI9999 已跳过"]}
-        });
+        // 参数按函数真实收到的形状写：save_contract_detail_rows 已经拆出 report。
+        let report = json!({"saved": true, "notes": ["明细列 sysIcusIInheritIdIidI9999 已跳过"]});
         assert_eq!(
-            super::bridge_skip_notes(&response),
+            super::bridge_skip_notes(&report),
             vec!["明细列 sysIcusIInheritIdIidI9999 已跳过".to_owned()]
         );
-        assert!(
-            super::bridge_skip_notes(&json!({"ok": true, "report": {"saved": true}})).is_empty()
-        );
+        assert!(super::bridge_skip_notes(&json!({"saved": true})).is_empty());
         assert!(super::bridge_skip_notes(&json!({})).is_empty());
     }
 

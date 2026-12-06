@@ -870,6 +870,16 @@ fn test_catalog_policy_fields(
     }))
 }
 
+/// 校验 Bridge 明细保存信封并取出 report：调用方拿到的是 report 本身
+/// （`{"saved":true,"notes":[...]}`），不是外层 `{"ok":true,"report":{...}}`。
+/// 换层形状时这里和 `bridge_skip_notes` 一起改，不做双形状兼容。
+pub(super) fn detail_fields_report(value: Value) -> Result<Value> {
+    if value["ok"] != json!(true) || value["report"]["saved"] != json!(true) {
+        return Err(upstream("Bridge 未确认合同明细保存结果"));
+    }
+    Ok(value["report"].clone())
+}
+
 impl LiveCatalog {
     pub(super) fn configure(settings: &impl Fn(&str) -> Option<String>) -> Result<Self> {
         let required = |name| {
@@ -1325,10 +1335,7 @@ impl LiveCatalog {
                 "Bridge 鉴权失败，请核对 ZHIBANG_BRIDGE_TOKEN".into(),
             ));
         }
-        if value["ok"] != json!(true) || value["report"]["saved"] != json!(true) {
-            return Err(upstream("Bridge 未确认合同明细保存结果"));
-        }
-        Ok(value["report"].clone())
+        detail_fields_report(value)
     }
 
     /// 取价镜像查询：Bridge 正常应答（ok:true）时返回命中方案报价，或带原因的
