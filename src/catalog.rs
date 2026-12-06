@@ -26,6 +26,10 @@ const PROBE_PATH: &str = "/v1/session";
 /// 档案读请求统一以 gateway 身份发出：移动端接口约定的空字符串 session 表示
 /// 由 zhibang-bridge 代入网关凭据；员工会话只用于合同新增及其回查。
 pub(super) const GATEWAY_SESSION: &str = "";
+/// 智邦/网关普通请求超时（秒）。合同明细保存要多走一次页面读取与表单提交，
+/// 单独使用更长的超时。
+const REQUEST_TIMEOUT_SECS: u64 = 12;
+const CONTRACT_DETAIL_SAVE_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Clone, Default)]
 struct CustomerDetail {
@@ -208,6 +212,27 @@ impl Catalog {
             .contract_document(token, CONTRACT_DETAIL, json!({"ord":id}))
             .await?;
         Ok(doc["Data"].clone())
+    }
+
+    /// 保存合同明细「业务类型」：OpenAPI 没有可用的合同修改接口，只能经
+    /// Bridge 复现智邦老版「合同修改」页保存。调用方负责回读核对。
+    pub(super) async fn save_contract_business_types(
+        &self,
+        ord: &str,
+        rows: &[(i64, String)],
+    ) -> Result<Value> {
+        let Self::Live(live) = self else {
+            return Err(unconfigured());
+        };
+        if live.url() != live.contract_write_origin {
+            return Err(Error::conflict(
+                "智邦连接地址已变更，请重启开单服务后再提交合同",
+            ));
+        }
+        let ord = ord
+            .parse::<i64>()
+            .map_err(|_| upstream("智邦合同内部 ID 无效"))?;
+        live.save_contract_business_types(ord, rows).await
     }
 
     async fn contract_document(
@@ -984,7 +1009,15 @@ impl LiveCatalog {
         let started = std::time::Instant::now();
         let mut http_status = None;
         let response = self
-            .send_at(base, path, data, token, &mut http_status, false)
+            .send_at(
+                base,
+                path,
+                data,
+                token,
+                &mut http_status,
+                false,
+                REQUEST_TIMEOUT_SECS,
+            )
             .await;
         match &response {
             Ok((status, body)) => super::audit::zhibang(
@@ -1009,6 +1042,7 @@ impl LiveCatalog {
         token: Option<&str>,
         http_status: &mut Option<u16>,
         raw_envelope: bool,
+        timeout_secs: u64,
     ) -> Result<(StatusCode, Value)> {
         #[cfg(test)]
         if let Some(transport) = self.transport {
@@ -1065,8 +1099,10 @@ impl LiveCatalog {
                     "=http,https",
                     "--connect-timeout",
                     "4",
-                    "--max-time",
-                    "12",
+                ])
+                .arg("--max-time")
+                .arg(timeout_secs.to_string())
+                .args([
                     "--max-filesize",
                     "8388608",
                     "--header",
@@ -1235,6 +1271,46 @@ impl LiveCatalog {
         parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))
     }
 
+    /// 通过 Bridge 的既有 Web 会话保存合同明细「业务类型」（OpenAPI 无法写入）。
+    /// 返回 Bridge 的保存报告；调用方仍需回读合同详情确认实际写入。
+    async fn save_contract_business_types(
+        &self,
+        ord: i64,
+        rows: &[(i64, String)],
+    ) -> Result<Value> {
+        let body = json!({
+            "rows": rows
+                .iter()
+                .map(|(row_id, business_type)| json!({
+                    "row_id": row_id,
+                    "business_type": business_type,
+                }))
+                .collect::<Vec<_>>()
+        });
+        let mut http_status = None;
+        let (status, value) = self
+            .send_at(
+                None,
+                &format!("/v1/contracts/{ord}/detail-fields"),
+                body,
+                None,
+                &mut http_status,
+                false,
+                CONTRACT_DETAIL_SAVE_TIMEOUT_SECS,
+            )
+            .await?;
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(Error(
+                StatusCode::BAD_GATEWAY,
+                "Bridge 鉴权失败，请核对 ZHIBANG_BRIDGE_TOKEN".into(),
+            ));
+        }
+        if value["ok"] != json!(true) || value["report"]["saved"] != json!(true) {
+            return Err(upstream("Bridge 未确认合同明细保存结果"));
+        }
+        Ok(value["report"].clone())
+    }
+
     /// 取价镜像查询：Bridge 正常应答（ok:true）时返回命中方案报价，或带原因的
     /// 未命中（供前端解释为何显示档案价）；接口或传输失败返回 Err（不静默回退，
     /// 保持既有失败即中止语义）。
@@ -1291,6 +1367,7 @@ impl LiveCatalog {
                 None,
                 &mut http_status,
                 true,
+                REQUEST_TIMEOUT_SECS,
             )
             .await?;
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {

@@ -63,3 +63,64 @@ test('mock logs requests without credentials and models catalog, contracts and d
   assert(!logOutput.includes('mock-password'))
   assert(!logOutput.includes(session))
 })
+
+test('legacy contract modify page saves detail business type by row id', () => {
+  const handle = createMock({ log: () => {} })
+  const post = (path, body, headers) => handle({ path, body, headers, method: 'POST' })
+  const fields = values => Object.entries(values).map(([id, val]) => ({ id, val }))
+
+  const login = post(paths.login, {
+    datas: fields({ user: 'txt:mock', password: 'txt:mock-password', serialnum: 'txt:testserial' }),
+  })
+  const session = login.body.header.session
+  const headers = { 'zbapi-token': session }
+  const row = { ProductCode: 'DEMO-001', ProductName: '荞麦窝窝头', productUnitName: '箱',
+    InvoiceTypeName: '增值税专用发票', Discount: 1, Concessions: 0, TaxRate: 13, IsTax: 1 }
+  post(paths.contractAdd, {
+    HTId: 'MOCK-LEGACY', Title: '模拟合同', CompanyName: '禾川商贸（模拟）',
+    SignDate: '2026-12-01', BeginDate: '2026-12-01', Currency: '人民币', SortName: '产品销售',
+    StatusName: '生效执行中', PaymentStatus: 1, PaybackMode: 1, InvoiceStatus: 2, InvoiceMode: 0,
+    contractList: JSON.stringify([{ ...row, Num: 10, Price: 92 }, { ...row, Num: 2, Price: 0 }]),
+  }, headers)
+  const list = post(paths.contractList, {
+    session, cmdkey: 'refresh', datas: fields({ htbh: 'MOCK-LEGACY' }),
+  })
+  const ord = list.body.body.source.table.rows[0][0]
+  const detail = post(paths.contractDetail, { ord }, headers).body.Data
+  const lineIds = detail.contractlist.map(line => line.Id)
+  assert.equal(detail.contractlist[0].sysIcusIInheritIdIidI4102, '')
+
+  // UI 登录 → 打开修改页拿时间戳 → 提交老版 bill save。
+  const webLogin = post(paths.webLogin, { usname: 'mock', password: 'mock-password', __msgid: 'DoLogin' })
+  assert.equal(webLogin.body.result, 0)
+  const checkin = post(paths.webCheckin, { sign: webLogin.body.message })
+  assert.match(checkin.raw, /登录成功/)
+  const cookie = checkin.headers['Set-Cookie'].split(';')[0]
+  const page = handle({
+    method: 'GET', path: paths.contractModify, headers: { cookie },
+    query: new URLSearchParams({ view: 'Modify', ord: String(ord) }),
+  })
+  const timestamp = /"savetimestamp":"([^"]+)"/.exec(page.raw)[1]
+  assert.match(page.raw, /window\.PageInitParams\[0\]=/)
+  const sep = '\u0001\u0003'
+  const rowSep = '\u0002\u0004'
+  const names = ['id', 'sysIcusIInheritIdIidI4102']
+  const table = names.join(sep) + rowSep +
+    [[lineIds[0], '正常'], [lineIds[1], '赠送']].map(values => values.join(sep)).join(rowSep)
+  const save = form => handle({
+    method: 'POST', path: paths.contractModify, headers: { cookie }, body: form,
+    query: new URLSearchParams({ view: 'Modify', ord: String(ord) }),
+  })
+  assert.match(save({
+    __cmdtag: '__cmd_change', __msgid: 'SysBillSave', __billsavetimestamp: timestamp,
+    b_f_sv_contractlist: table,
+  }).raw, /保存成功/)
+  const saved = post(paths.contractDetail, { ord }, headers).body.Data
+  assert.deepEqual(saved.contractlist.map(line => line.sysIcusIInheritIdIidI4102), ['正常', '赠送'])
+
+  // 同一时间戳重放：服务端判定重复提交。
+  assert.match(save({
+    __cmdtag: '__cmd_change', __msgid: 'SysBillSave', __billsavetimestamp: timestamp,
+    b_f_sv_contractlist: table,
+  }).raw, /重复提交/)
+})

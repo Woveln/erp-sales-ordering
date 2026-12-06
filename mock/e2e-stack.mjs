@@ -180,6 +180,8 @@ function startBridge(bin, port, mockBase, stateDir, log, errorLog) {
     ZB_BIND: '127.0.0.1:' + port, ZB_BASE_URL: mockBase, ZB_STATE_DIR: stateDir,
     ZB_WEB_USER: MOCK_USER, ZB_WEB_PASSWORD: MOCK_PASSWORD,
     ZB_API_USER: MOCK_USER, ZB_API_PASSWORD: MOCK_PASSWORD,
+    // 合同明细业务类型（4102）只能走老版「合同修改」页保存，Bridge 需独立 UI 写入账号。
+    ZB_SAVE_USER: MOCK_USER, ZB_SAVE_PASSWORD: MOCK_PASSWORD,
     ZB_ACCESS_TOKEN: BRIDGE_TOKEN, ZB_SCHEME_SYNC_SECONDS: '3600',
   }
   const child = spawn(bin, [], {

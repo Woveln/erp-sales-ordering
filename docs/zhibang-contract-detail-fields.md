@@ -29,19 +29,47 @@
 | `logistics_company` | 物流公司 | `sysIcusIInheritIdIidI4023` | 文本 | 本地快照暂无数据源，映射保留但暂不写值 |
 | （无映射） | 业务类型第二处 | `sysIcusIInheritIdIidI4103` | 下拉 | 详情返回但网格不显示，仅核对参考 |
 
-## 实测结论：明细级写入被 OpenAPI 静默忽略
+## 实测结论：OpenAPI 明细级写入被静默忽略
 
 在生产实例实测（2026-12，第四轮验收期间）：
 
 1. `POST /webapi/v3/sale/contract/add` 报文的明细行携带 `sysIcusIInheritIdIidI4102`（业务类型）或 `IsGift` 时，接口返回 `Code 200`（成功），但随后 `contract/detail` 回查：4102 全部为空、`IsGift` 全部为「否」——**上传值被静默忽略，无任何错误提示**。
 2. 用中文别名键（如「业务类型」）上传时报 `Code 500`。
-3. 旧版 mobile 合同新增接口同样写不进明细自定义字段。
-4. `approve`/`edit` 类接口只能审批或编辑既有字段，不能补写明细自定义字段。
-5. Web 表单复刻（模拟浏览器提交）不被采纳。
-6. 合同详情对 `4088–4103` 与 `IsGift` 的返回为固定空字符串/「否」，即使该行是零价赠品行。
-7. 合同头 `…506_0`（业务类型）同样不可写：`contract/add` 顶层携带时返回 `Code 200`，但 `contract/detail` 的 `Data` 顶层不回写该键——写入被静默忽略。
+3. 旧版 mobile 合同新增接口同样写不进明细自定义字段；`/webapi/v3/sales/contract/detail/edit` 与 `detail/add` 在生产实例返回 `Code 500`，不可用。
+4. `approve`/`edit` 类 OpenAPI 只能审批或编辑既有字段，不能补写明细自定义字段。
+5. 合同详情对 `4088–4103` 与 `IsGift` 的返回为固定空字符串/「否」，即使该行是零价赠品行。
+6. 合同头 `…506_0`（业务类型）同样不可写：`contract/add` 顶层携带时返回 `Code 200`，但 `contract/detail` 的 `Data` 顶层不回写该键——写入被静默忽略。
 
-结论：**当前实例明细级自定义字段实际不可写**，配置映射后写入动作本身不报错，但回查永远为空。本系统据此设计了「建议性（advisory）映射 + 回查告警」机制，不阻断开单链路。
+结论：**OpenAPI 写不进明细自定义字段**。但业务类型（4102）存在唯一可行补写通道：老版 WebForms「合同修改」页保存（见下一节）。本系统对 4102 走该通道，其余明细字段仍采用「建议性（advisory）映射 + 回查告警」机制，不阻断开单链路。
+
+## 补写通道：Bridge 老版「合同修改」页（业务类型 4102）
+
+实测（2026-12-06）确认：智邦 UI 的合同修改页 `/SYSN/view/sales/contract/contract.ashx?view=Modify&ord=<合同ID>`
+保存时提交全部表头字段 + `b_f_sv_contractlist` 控制字符表格，服务端会按行 `Id` 回写 4102。
+OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远忽略它。
+
+集成方式（`zhibang-bridge` 为唯一智邦通道）：
+
+1. Bridge 增加 `POST /v1/contracts/{ord}/detail-fields`：GET 修改页取最新 `__billsavetimestamp` 与页面模型，重建全部表单参数（含表格串）后保存；重复提交会自动换时间戳重试。
+2. Bridge 需要**有合同修改权限的 UI 账号**：`ZB_SAVE_USER` / `ZB_SAVE_PASSWORD`（支持 `ZB_SAVE_PASSWORD_FILE`）。未配置时该路由返回 `config_error`，主系统把「明细业务类型写入失败」写入告警，不阻断合同关联。
+3. 主系统在合同新增并回查成功后：若 `detail_fields.business_type` 映射到 `sysIcusIInheritIdIidI4102`，按合同详情行 `Id` 匹配快照行，搭赠行写 `gift_business_type_value`（默认「赠送」）、正常行写 `normal_business_type_value`（默认「正常」），调用 Bridge 补写后再回读核对。
+4. 回读一致即从 advisory 告警中移除 4102；不一致或写入失败写 `contract_write_notes`（`kind=detail_field`），提示「请在智邦合同详情手工核对/补填」。
+5. 写入者审计是 `ZB_SAVE_USER`，不是开单员工；合同新增仍由员工身份完成。
+
+启用 4102 的配置（`ZHIBANG_CONTRACT_WRITE`，只配这一项即可，其它建议性键按需）：
+
+```json
+{
+  "detail_fields": {
+    "points": "Points",
+    "business_type": "sysIcusIInheritIdIidI4102"
+  },
+  "gift_business_type_value": "赠送",
+  "normal_business_type_value": "正常"
+}
+```
+
+注意：Bridge 的保存页会重写整张合同明细表；主系统只在合同刚新增、尚未人工改动时调用，避免覆盖智邦侧同时进行的修改。
 
 ## 配置示例
 
@@ -79,19 +107,20 @@
 
 - 建议性键与严格键**不得使用同一个智邦键**，同一智邦键也不得映射到两个逻辑键；保存配置时重复会被明确拒绝（错误信息指明冲突的两个逻辑键）。
 - 明细映射的值必须是 `sysIcusIInheritIdIidI<id>` 形态（`gift_flag` 用内置 `IsGift`）；合同头形态的 `!B__SysCusmf_…` 键属于 `header_fields` 与 `ZHIBANG_CONTRACT_POLICY_FIELDS`，不要混用。
-- 内置默认配置（`zhibang-contract-defaults.json`）的建议性映射**留空**：原点实例明细级写不进去，默认不产生无意义的写入与告警。
+- 内置默认配置（`zhibang-contract-defaults.json`）只默认开启 `business_type` → `sysIcusIInheritIdIidI4102`（原点实例经 Bridge 老版修改页可写）；其余建议性键默认留空，避免对未支持的字段产生无意义写入与告警。
 - 内置默认配置的 `header_fields` 只映射销售人员（`SeleManName`）：原点实例合同头业务类型（`…506_0`）实测不回写，默认配置已不再发送该键；若其他实例确认支持，可配置 `header_fields.business_type`，本系统仅做建议性核对与告警。
 
 ## 写入语义与回查告警
 
 - 建议性键随合同报文明细行提交，但**不参与关联前的严格核对**（严格键语义不变：回查不一致仍拒绝关联）。
+- 明细 `business_type` 例外：提交后由 Bridge 老版修改页补写；回读一致则显示「已写入」，失败或不一致记录告警并提示人工补填。
 - 合同头建议性键：`header_fields.business_type` 为建议性映射——写入后回查缺失或不一致只记录告警（`kind=header_field`，文案「智邦未回写合同头字段：业务类型（<键>）」），不拒绝关联；未映射时不发送也不告警。
-- 提交回查后，建议性键回查值与写入值不一致（含详情固定空值）时，订单记录告警（`contract_write_notes` 表，`kind=detail_field`），并在订单详情与合同预览显示「智邦未回写明细字段：<名称>（<键>）」；合同仍正常关联。
+- 其余建议性明细键回查值与写入值不一致（含详情固定空值）时，订单记录告警（`contract_write_notes` 表，`kind=detail_field`），并在订单详情与合同预览显示「智邦未回写明细字段：<名称>（<键>）」；合同仍正常关联。
 - 合同预览每行展示「本地口径」（业务类型、数量、单价、金额、运费、返利）与每个已映射明细字段的智邦回写状态（已写入/未写入/未映射）。
 
 ## 限制与兜底
 
-明细级当前写不进去，生产可用的兜底口径全部在合同头与明细内置列：
+明细级目前只有业务类型（4102）可经 Bridge 补写；其余自定义明细字段仍写不进去，生产可用的兜底口径在合同头与明细内置列：
 
 | 兜底位置 | 内容 | 键 |
 | --- | --- | --- |
@@ -102,4 +131,4 @@
 | 合同头 | 运费承担方式 | `!B__SysCusmf_0_11001_3974_0` |
 | 合同头 | 备注（整单备注） | 原生 `Remark` |
 
-待智邦 OpenAPI 支持明细自定义字段写入后，只需按实际键名配置 `detail_fields` 建议性键即可生效，本系统代码无需改动；届时回查不再为空，告警自然消失。
+待智邦 OpenAPI 支持明细自定义字段写入后，其余建议性键只需按实际键名配置 `detail_fields` 即可生效，本系统代码无需改动；届时回查不再为空，告警自然消失。Bridge 的整表重写通道只用于 4102，不要用它补写其它字段（会覆盖整张明细表）。

@@ -10,6 +10,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// 智邦合同明细「业务类型」自定义字段（原点实例）。OpenAPI 会静默忽略它，
+/// 只能经 Bridge 复现老版「合同修改」页保存。
+pub(super) const BUSINESS_TYPE_DBNAME: &str = "sysIcusIInheritIdIidI4102";
+
 const EMBEDDED_DEFAULTS_INVALID: &str =
     "内置合同默认配置无效：请检查 zhibang-contract-defaults.json 的必需字段与票种表";
 
@@ -268,6 +272,78 @@ impl Settings {
     }
 
     /// 智邦明细字段标签（含建议性键），用于告警与预览。
+    /// 明细「业务类型」是否映射到原点实例的 4102 键：只有这个键能经 Bridge 补写，
+    /// 其它自定义键仍按 advisory 告警处理。
+    pub(super) fn bridges_business_type(&self) -> bool {
+        self.detail_fields
+            .business_type
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|field| field == BUSINESS_TYPE_DBNAME)
+    }
+
+    /// 按合同详情行 Id 生成业务类型写入列表：优先用商品编码+单位+数量匹配快照行，
+    /// 其次只按编码；匹配不到的行留给回读告警，不猜测。
+    pub(super) fn business_type_updates(
+        &self,
+        detail: &Value,
+        snapshot: &Snapshot,
+    ) -> Vec<(i64, String)> {
+        if !self.bridges_business_type() {
+            return Vec::new();
+        }
+        let Some(rows) = detail.get("contractlist").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut used = vec![false; snapshot.lines.len()];
+        let mut updates = Vec::new();
+        for row in rows {
+            let Some(row_id) =
+                catalog::integer(&row["Id"]).or_else(|| catalog::integer(&row["id"]))
+            else {
+                continue;
+            };
+            let Some(code) = clean_text(&row["ProductCode"]).or_else(|| clean_text(&row["Order1"]))
+            else {
+                continue;
+            };
+            let unit = clean_text(&row["productUnitName"]).or_else(|| clean_text(&row["Unit"]));
+            let quantity = catalog::whole_quantity(&row["Num"])
+                .or_else(|| catalog::whole_quantity(&row["num1"]));
+            let index = snapshot
+                .lines
+                .iter()
+                .enumerate()
+                .position(|(index, line)| {
+                    !used[index]
+                        && line.code == code
+                        && unit.is_none_or(|unit| line.unit == unit)
+                        && quantity.is_none_or(|quantity| line.quantity == quantity)
+                })
+                .or_else(|| {
+                    snapshot
+                        .lines
+                        .iter()
+                        .enumerate()
+                        .position(|(index, line)| !used[index] && line.code == code)
+                });
+            let Some(index) = index else {
+                continue;
+            };
+            used[index] = true;
+            let line = &snapshot.lines[index];
+            updates.push((
+                row_id,
+                if line.gift {
+                    self.gift_business_type_value().to_owned()
+                } else {
+                    self.normal_business_type_value().to_owned()
+                },
+            ));
+        }
+        updates
+    }
+
     pub(super) fn mapped_detail_labels(&self) -> Vec<(&'static str, &str)> {
         [
             ("业务类型", self.detail_fields.business_type.as_deref()),
@@ -1121,7 +1197,7 @@ async fn submit_order(
         };
         return Err(Error::conflict(message));
     };
-    let detail = catalog.contract_detail(token, &remote_id).await?;
+    let mut detail = catalog.contract_detail(token, &remote_id).await?;
     let policy_keys = catalog.contract_policy_keys();
     let verified = settings.verify(
         &detail,
@@ -1140,7 +1216,53 @@ async fn submit_order(
     );
     verified?;
     // 建议性明细字段回查不一致：只记录告警，不拒绝关联。
-    let advisory = settings.advisory_conflicts(&detail, &payload);
+    let mut advisory = settings.advisory_conflicts(&detail, &payload);
+    let mut detail_warnings: Vec<String> = Vec::new();
+    // 明细「业务类型」：OpenAPI 静默忽略，需经 Bridge 补写后再回读核对。
+    let business_type_rows = settings.business_type_updates(&detail, &snapshot);
+    if !business_type_rows.is_empty() {
+        match catalog
+            .save_contract_business_types(&remote_id, &business_type_rows)
+            .await
+        {
+            Ok(_) => {
+                detail = catalog.contract_detail(token, &remote_id).await?;
+                let mismatched: Vec<String> = business_type_rows
+                    .iter()
+                    .filter(|(row_id, wanted)| {
+                        let saved = detail
+                            .get("contractlist")
+                            .and_then(Value::as_array)
+                            .and_then(|rows| {
+                                rows.iter()
+                                    .find(|row| catalog::integer(&row["Id"]) == Some(*row_id))
+                            })
+                            .and_then(|row| clean_text(&row[BUSINESS_TYPE_DBNAME]));
+                        saved != Some(wanted.as_str())
+                    })
+                    .map(|(row_id, wanted)| format!("行 {row_id} 应为「{wanted}」"))
+                    .collect();
+                if mismatched.is_empty() {
+                    super::audit::contract(&order.number, "detail_business_type", "saved");
+                } else {
+                    super::audit::contract(&order.number, "detail_business_type", "mismatch");
+                    detail_warnings.push(format!(
+                        "智邦合同明细业务类型回读不一致（{}）；请在智邦合同详情手工核对",
+                        mismatched.join("、")
+                    ));
+                }
+                // 已通过专用通道写入并核对，不再按「智邦未回写明细字段」告警。
+                advisory.retain(|(_, _, field)| *field != BUSINESS_TYPE_DBNAME);
+            }
+            Err(error) => {
+                super::audit::contract(&order.number, "detail_business_type", "failed");
+                detail_warnings.push(format!(
+                    "智邦合同明细业务类型写入失败：{}；请在智邦合同详情手工补填",
+                    error.1
+                ));
+            }
+        }
+    }
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let current = read_order(&mut tx, &id, &identity).await?;
     check_submission_state(&current, revision)?;
@@ -1210,6 +1332,17 @@ async fn submit_order(
         .bind(&id)
         .bind(kind)
         .bind(detail)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+    }
+    for message in &detail_warnings {
+        sqlx::query(
+            "INSERT INTO contract_write_notes(order_id,kind,detail,created_at) VALUES(?,?,?,?)",
+        )
+        .bind(&id)
+        .bind("detail_field")
+        .bind(message)
         .bind(now.to_rfc3339())
         .execute(&mut *tx)
         .await?;
@@ -1357,6 +1490,44 @@ mod tests {
                 .advisory_conflicts(&saved_written, &sent)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn business_type_updates_map_detail_rows_to_gift_and_normal_lines() {
+        let settings = advisory_settings();
+        assert!(settings.bridges_business_type());
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 2400,
+            "lines": [
+                {"product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "箱",
+                 "quantity": 2, "price_cents": 1200, "gift": false},
+                {"product_id": 2, "code": "TEST-B", "name": "搭赠商品", "unit": "箱",
+                 "quantity": 1, "price_cents": 0, "gift": true}
+            ]
+        }))
+        .unwrap();
+        let detail = json!({"contractlist": [
+            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
+             "sysIcusIInheritIdIidI4102": ""},
+            {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 1,
+             "sysIcusIInheritIdIidI4102": ""},
+            {"Id": 66, "ProductCode": "UNKNOWN", "productUnitName": "箱", "Num": 1}
+        ]});
+        assert_eq!(
+            settings.business_type_updates(&detail, &snapshot),
+            vec![(64, "正常".to_owned()), (65, "赠送".to_owned())]
+        );
+
+        // 未映射业务类型时不启用 bridge 写入。
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"] = json!({"points": "Points"});
+        let plain = Settings::configure(Some(config.to_string()))
+            .unwrap()
+            .unwrap();
+        assert!(!plain.bridges_business_type());
+        assert!(plain.business_type_updates(&detail, &snapshot).is_empty());
     }
 
     #[test]
@@ -1601,6 +1772,11 @@ mod tests {
         assert_eq!(settings.deferred_invoice_mode, None);
         // 实测 506_0 不回写：内置默认不再映射合同头业务类型。
         assert_eq!(settings.header_fields.business_type, None);
+        // 明细业务类型（4102）走 Bridge 老版修改页补写，内置默认开启。
+        assert_eq!(
+            settings.detail_fields.business_type.as_deref(),
+            Some(super::BUSINESS_TYPE_DBNAME)
+        );
         let options = settings.invoice_options().unwrap();
         assert_eq!(options.len(), canonical.len());
         for (option, expected) in options.iter().zip(canonical.iter()) {

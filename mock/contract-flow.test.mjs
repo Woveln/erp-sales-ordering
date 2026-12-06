@@ -790,12 +790,13 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   assert.equal(linked.state, 'approved')
   assert.ok(linked.zhibang_id)
 
-  // 3) 回查告警：mock 明细自定义字段被静默忽略，回查为空 → 订单留告警记录。
+  // 3) 回查告警：明细业务类型（4102）由 Bridge 老版保存页补写成功，不再告警；
+  //    其余明细自定义字段仍被 OpenAPI 静默忽略，保留告警记录。
   const preview = await api(`/orders/${order.id}/contract-preview`)
   const notes = preview.contract_write_notes
   assert.ok(Array.isArray(notes) && notes.length >= 1, JSON.stringify(notes))
   assert(notes.some(note => note.includes('赠送标记（IsGift）')))
-  assert(notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')))
+  assert(!notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')), JSON.stringify(notes))
   assert(notes.some(note => note.includes('合计运费（sysIcusIInheritIdIidI4091）')))
   // 默认配置不再映射合同头业务类型：不应产生合同头告警，关联照常成功。
   assert(!notes.some(note => note.includes('未回写合同头字段')))
@@ -836,8 +837,8 @@ test('header business_type advisory warns on reconciliation without blocking lin
   assert.ok(Array.isArray(notes), JSON.stringify(notes))
   assert(notes.some(note => note.includes('智邦未回写合同头字段：业务类型（!B__SysCusmf_0_11001_506_0）')),
     JSON.stringify(notes))
-  // 明细建议性告警依旧存在；不存在拒绝关联的错误状态。
-  assert(notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')))
+  // 明细业务类型由 Bridge 补写成功；该实例未映射其它明细建议字段，关联不被拒绝。
+  assert(!notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')), JSON.stringify(notes))
   assert.equal(linked.state, 'approved')
 })
 

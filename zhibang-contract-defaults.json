@@ -119,7 +119,8 @@
     "salesperson": "SeleManName"
   },
   "detail_fields": {
-    "points": "Points"
+    "points": "Points",
+    "business_type": "sysIcusIInheritIdIidI4102"
   },
   "contract_list_json_text": true
 }

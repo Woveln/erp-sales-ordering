@@ -9,6 +9,10 @@ export const paths = {
   contractAdd: '/webapi/v3/sale/contract/add',
   contractList: '/sysa/mobilephone/salesmanage/contract/billlist.asp',
   contractDetail: '/webapi/v3/sales/contract/detail',
+  // 老版 WebForms 登录与「合同修改」页保存：Bridge 补写明细业务类型（4102）的唯一通道。
+  webLogin: '/sysn/view/init/login.ashx',
+  webCheckin: '/SYSA/checkin2.asp',
+  contractModify: '/SYSN/view/sales/contract/contract.ashx',
   shipmentList: '/sysa/mobilephone/storemanage/sent/list.asp',
   shipmentLines: '/sysa/mobilephone/storemanage/sent/moresendlist.asp',
 }
@@ -65,13 +69,91 @@ function validLine(line) {
     Number.isSafeInteger(line.Num) && line.Num > 0 && Number.isFinite(line.Price) && line.Price >= 0
 }
 
+// Bridge 登录表单把 19 个字段打包进单个 __zbservices_endata 字段：
+// 每对 key/value 用 \u0002 连接、对之间用 \u0001 连接，每个值再经 encode_value（随机两位 + 盐 +
+// base64 相邻字符互换 + 填充替换）。这里按 zhibang-bridge/src/crypto.rs 的逆过程解码，让 mock 与真实智邦同构。
+const WEB_SALT = '2TebEh4m6d7g9z'
+
+function swapPairs(input) {
+  const chars = [...input]
+  for (let i = 0; i + 1 < chars.length; i += 2) {
+    [chars[i], chars[i + 1]] = [chars[i + 1], chars[i]]
+  }
+  return chars.join('')
+}
+
+function decodeWebValue(encoded) {
+  if (encoded.length < 2 + WEB_SALT.length) throw new Error('invalid __zbservices_endata value')
+  const body = encoded.slice(2 + WEB_SALT.length)
+  const restored = body.replace('mss2gdhb', '==').replace('mssgdhb', '=')
+  return Buffer.from(swapPairs(restored), 'base64').toString('utf8')
+}
+
+function decodeWebForm(text) {
+  const raw = new URLSearchParams(text).get('__zbservices_endata')
+  if (raw === null) return null
+  const form = {}
+  for (const pair of raw.split('\u0001')) {
+    if (!pair) continue
+    const at = pair.indexOf('\u0002')
+    if (at < 0) continue
+    form[decodeWebValue(pair.slice(0, at))] = decodeWebValue(pair.slice(at + 1))
+  }
+  return form
+}
+
+// 老版「合同修改」页保存协议：列名/单元格用控制字符连接，后端按 Id 回写明细字段。
+const LEGACY_FIELD_SEP = '\u0001\u0003'
+const LEGACY_ROW_SEP = '\u0002\u0004'
+const LEGACY_COLUMNS = [
+  'id', 'ord', 'title', 'Order1', 'Unit', 'num1', 'money1', 'IsGift', 'sysIcusIInheritIdIidI4102',
+]
+
 export function createMock({ user = 'mock', password = 'mock-password', log = console.log,
   contractListJsonText = false } = {}) {
   const sessions = new Set()
   const contracts = new Map()
+  const webSessions = new Set()
+  const pendingSigns = new Set()
+  const saveTimestamps = new Map()
   let nextId = 1
+  let nextLineId = 1
 
-  function handle({ method, path, headers = {}, body = {}, invalid }) {
+  function legacyPage(contract, timestamp) {
+    const page = {
+      ord: contract.id, tempord: -1, uistate: 'modify', uistatetext: '合同修改',
+      savetimestamp: timestamp,
+      groups: [
+        { fields: [
+          { dbname: 'htid', value: contract.number },
+          { dbname: 'title', value: contract.title },
+        ] },
+        { fields: [{ dbname: 'contractlist', uitype: 'listview', value: '' }] },
+      ],
+      contractlist: {
+        id: 'contractlist',
+        headers: LEGACY_COLUMNS.map(dbname => ({ dbname, cansave: true })),
+        rows: contract.items.map(line => [
+          line.Id, contract.id, line.ProductName, line.ProductCode,
+          line.productUnitName, line.Num, line.Price, '否', line.businessType ?? '',
+        ]),
+      },
+    }
+    return '<html><head><script>window.PageInitParams[0]=' + JSON.stringify(page) +
+      ';</script></head><body>合同修改</body></html>'
+  }
+
+  function legacyContractList(form) {
+    const raw = form.b_f_sv_contractlist ?? ''
+    const blocks = raw.split(LEGACY_ROW_SEP)
+    const names = blocks[0].split(LEGACY_FIELD_SEP)
+    return blocks.slice(1).filter(Boolean).map(block => {
+      const values = block.split(LEGACY_FIELD_SEP)
+      return Object.fromEntries(names.map((name, index) => [name, values[index] ?? '']))
+    })
+  }
+
+  function handle({ method, path, headers = {}, body = {}, invalid, query = new URLSearchParams() }) {
     const filters = legacyFilters(body.datas)
     const token = headers['zbapi-token']
     let contractLines = body.contractList
@@ -100,21 +182,82 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       itemCount: items.length,
     }
     if (path === paths.contractDetail) request = { id: integer(body.ord) }
+    if (path === paths.webLogin) {
+      request = { msgid: body.__msgid, user: body.usname, keys: Object.keys(body).length }
+    }
     if ([paths.shipmentList, paths.shipmentLines].includes(path)) {
       request = { datatype: filters.get('datatype'), ord: integer(filters.get('ord')) }
     }
-    function reply(status, output) {
-      const response = { status, body: output }
+    function reply(status, output, extra = {}) {
+      const response = { status, body: output, ...extra }
       log(JSON.stringify({
         time: new Date().toISOString(), method, path, status,
-        code: output.Code ?? output.header?.status,
-        message: output.Msg ?? output.header?.message,
+        code: output?.Code ?? output?.header?.status,
+        message: output?.Msg ?? output?.header?.message,
         request,
       }))
       return response
     }
 
+    const rawReply = (html, extra = {}) => reply(200, null, {
+      raw: html, contentType: 'text/html; charset=utf-8', ...extra,
+    })
+
     if (path === '/health' && method === 'GET') return reply(200, { status: 'ok', service: 'zhibang-mock' })
+
+    // 老版 WebForms 登录：Bridge 用 ZB_SAVE_USER/ZB_SAVE_PASSWORD 建立独立的 UI 会话。
+    if (path === paths.webLogin && method === 'POST') {
+      if (body.__msgid !== 'DoLogin') return reply(200, { result: 1, message: '缺少登录参数' })
+      if (body.usname !== user || body.password !== password) {
+        return reply(200, { result: 4, message: '用户名或密码错误' })
+      }
+      const sign = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '')
+      pendingSigns.add(sign)
+      return reply(200, { result: 0, message: sign },
+        { headers: { 'Set-Cookie': 'MockLogin=1; Path=/' } })
+    }
+    if (path === paths.webCheckin && method === 'POST') {
+      if (!pendingSigns.delete(String(body.sign ?? ''))) {
+        return rawReply('登录失败：sign 已失效')
+      }
+      const cookie = randomUUID()
+      webSessions.add(cookie)
+      return rawReply('登录成功', { headers: { 'Set-Cookie': 'MockWebSession=' + cookie + '; Path=/' } })
+    }
+    if (path === paths.contractModify) {
+      const saved = /(?:^|;\s*)MockWebSession=([^;]+)/.exec(String(headers.cookie ?? ''))?.[1]
+      if (!saved || !webSessions.has(saved)) return rawReply('<html>请先登录</html>')
+      const ord = integer(query.get('ord'))
+      const contract = [...contracts.values()].find(item => item.id === ord)
+      if (!contract) return reply(404, { Msg: 'Mock contract not found' })
+      if (method === 'GET') {
+        if (query.get('view') !== 'Modify') return rawReply('<html>不支持的合同页面</html>')
+        const timestamp = 'ZB' + Date.now() + 'S0089'
+        saveTimestamps.set(contract.id, timestamp)
+        return rawReply(legacyPage(contract, timestamp))
+      }
+      if (method !== 'POST') return reply(405, { Msg: 'Expected GET or POST' })
+      if (body.__cmdtag !== '__cmd_change' || body.__msgid !== 'SysBillSave') {
+        return rawReply('<ajaxscript>(app||parent.app).PopMessage("无法保存。")</ajaxscript>')
+      }
+      const timestamp = saveTimestamps.get(contract.id)
+      saveTimestamps.delete(contract.id)
+      if (!timestamp || body.__billsavetimestamp !== timestamp) {
+        return rawReply('<ajaxscript>(app||parent.app).PopMessage("无法保存，系统检测到重复提交。")</ajaxscript>')
+      }
+      for (const row of legacyContractList(body)) {
+        const line = contract.items.find(item => String(item.Id) === String(row.id))
+        if (!line) {
+          return rawReply('<ajaxscript>(app||parent.app).PopMessage("明细行不存在。")</ajaxscript>')
+        }
+        if (row.sysIcusIInheritIdIidI4102 !== undefined) {
+          line.businessType = row.sysIcusIInheritIdIidI4102
+        }
+      }
+      return rawReply('<ajaxscript>(app||parent.app).PopMessage("保存成功");window.location.href=' +
+        '"../../../../SYSN/view/sales/contract/ContractSimpleList.ashx";Bill.HandleCallback();</ajaxscript>')
+    }
+
     if (!Object.values(paths).includes(path)) return reply(404, { Msg: 'Unknown mock endpoint' })
     if (method !== 'POST') return reply(405, { Msg: 'Expected POST' })
     if (invalid) return reply(invalid, { Msg: invalid === 413 ? 'Body too large' : 'Invalid JSON object' })
@@ -213,8 +356,12 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       if (contracts.has(number)) return reply(200, { Code: 300, Msg: 'Duplicate contract number' })
       // 实测原点智邦 OpenAPI 对明细行自定义字段（sysIcusIInheritIdIidI*）与 IsGift
       // 静默忽略：返回成功但合同详情里这些键全为空。mock 复刻同一行为。
-      items = items.map(line => Object.fromEntries(Object.entries(line)
-        .filter(([key]) => !key.startsWith('sysIcusIInheritIdIidI') && key !== 'IsGift')))
+      // 明细行 ID 由 mock 分配：老版修改页保存按 Id 回写业务类型，OpenAPI 详情也按 Id 返回。
+      items = items.map(line => ({
+        ...Object.fromEntries(Object.entries(line)
+          .filter(([key]) => !key.startsWith('sysIcusIInheritIdIidI') && key !== 'IsGift')),
+        Id: nextLineId++,
+      }))
       // 实测合同头 506_0（业务类型）写入同样被静默忽略：详情不回写，mock 直接丢弃。
       const policy = Object.fromEntries(Object.keys(body)
         .filter(key => key.startsWith('!B__SysCusmf_') && key !== mockContractFields.businessType)
@@ -244,6 +391,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         ...contract.policy, ...contract.headerFields,
         contractlist: contract.items.map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => ({
           ...line,
+          Id: line.Id, Ord: contract.id,
           InvoiceType: InvoiceTypeName, Type1: ProductType,
           Title: line.ProductName, Order1: line.ProductCode, Unit: line.productUnitName, num1: line.Num,
           priceAfterTax: line.Price, concessions: String(Concessions),
@@ -260,7 +408,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           sysIcusIInheritIdIidI4092: '',
           sysIcusIInheritIdIidI4093: '',
           sysIcusIInheritIdIidI4023: '',
-          sysIcusIInheritIdIidI4102: '',
+          sysIcusIInheritIdIidI4102: line.businessType ?? '',
           sysIcusIInheritIdIidI4103: '', IsGift: '否' })),
       },
     })
@@ -289,16 +437,23 @@ function serve() {
       if (!res.destroyed) res.end()
       return
     }
+    const url = new URL(req.url, 'http://localhost')
     let body = {}
     if (!invalid && req.method === 'POST') {
-      try {
-        body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        if (!record(body)) throw new Error('Expected object')
-      } catch { invalid = 400; body = {} }
+      const text = Buffer.concat(chunks).toString('utf8')
+      const contentType = String(req.headers['content-type'] ?? '')
+      if (contentType.includes('application/x-www-form-urlencoded')) {
+        body = decodeWebForm(text) ?? Object.fromEntries(new URLSearchParams(text))
+      } else {
+        try {
+          body = JSON.parse(text)
+          if (!record(body)) throw new Error('Expected object')
+        } catch { invalid = 400; body = {} }
+      }
     }
     const result = mock({
-      method: req.method, path: new URL(req.url, 'http://localhost').pathname,
-      headers: req.headers, body, invalid,
+      method: req.method, path: url.pathname,
+      headers: req.headers, body, invalid, query: url.searchParams,
     })
     if (dropAddResponse && req.url === paths.contractAdd && result.body.Code === 200) {
       dropAddResponse = false
@@ -313,7 +468,16 @@ function serve() {
       result.body.body.source.table.cols = []
       result.body.body.source.table.page.recordcount = 0
     }
-    res.writeHead(result.status, { 'Content-Type': 'application/json; charset=utf-8' })
+    if (result.raw !== undefined) {
+      res.writeHead(result.status, {
+        'Content-Type': result.contentType ?? 'text/html; charset=utf-8', ...(result.headers ?? {}),
+      })
+      res.end(result.raw)
+      return
+    }
+    res.writeHead(result.status, {
+      'Content-Type': 'application/json; charset=utf-8', ...(result.headers ?? {}),
+    })
     res.end(JSON.stringify(result.body))
   }).listen(port, '127.0.0.1', () => console.log('Mock Zhibang: http://127.0.0.1:' + server.address().port))
 }
