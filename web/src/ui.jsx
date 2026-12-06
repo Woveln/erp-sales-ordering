@@ -465,3 +465,24 @@ export function ResultSummary(props) {
     </p>
   )
 }
+
+export function Icon({ name }) {
+  const paths = {
+    plus: 'M12 5v14M5 12h14',
+    orders: 'M6 4h12v16H6zM9 8h6m-6 4h6m-6 4h4',
+    draft: 'M14 3H6v18h12v-6M14 3v5h5M14 3l5 5M9 11h4m-4 4h2m3 2 1-4 4-4 2 2-4 4-3 2Z',
+    rules: 'M4 7h16M4 17h16M8 4v6m8 4v6',
+    menu: 'M4 6h16M4 12h16M4 18h16',
+    user: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2m12-14a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z',
+    gift: 'M4 11h16v9H4zM3 7h18v4H3zm9 0v13M12 7c-6 0-6-5-3-5 2 0 3 3 3 5Zm0 0c6 0 6-5 3-5-2 0-3 3-3 5Z',
+    chart: 'M4 4v16h16M8 16v-4m5 4V9m5 7V6',
+    arrow: 'M6 12h12m-5-5 5 5-5 5',
+    search: 'M16 16l4 4M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z',
+    close: 'm6 6 12 12M18 6 6 18',
+    boxes: 'm12 3 8 4.5v9L12 21l-8-4.5v-9L12 3ZM4 7.5l8 4.5 8-4.5M12 12v9M8 5.2l8 4.6',
+    settings: 'M12 8.2a3.8 3.8 0 1 0 0 7.6 3.8 3.8 0 0 0 0-7.6Zm0-5 1 .2.7 2.2 2 .8 2-1.1.8.7-.5 2.2 1.4 1.6-1.4 1.6.5 2.2-.8.7-2-1.1-2 .8-.7 2.2-1 .2-1-.2-.7-2.2-2-.8-2 1.1-.8-.7.5-2.2-1.4-1.6 1.4-1.6-.5-2.2.8-.7 2 1.1 2-.8.7-2.2Z',
+    refresh: 'M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4',
+  }
+  return <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.55"
+    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>
+}

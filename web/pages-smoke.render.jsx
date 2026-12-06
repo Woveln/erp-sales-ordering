@@ -6,6 +6,9 @@ import { PolicyImport } from './src/policy-import.jsx'
 import { ZhibangSettings, connectionTestText } from './src/zhibang-settings.jsx'
 import { OrderLinesTable } from './src/order-lines-table.jsx'
 import { AddLineDialog } from './src/order-line-dialog.jsx'
+import { Brand, SidebarToggle, WorkspaceNav } from './src/sidebar-nav.jsx'
+import { visibleNavigationGroups } from './src/navigation.js'
+import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
 const api = async () => ({})
@@ -111,4 +114,34 @@ export function renderOrderLinesUnconfigured() {
 export function renderAddLineDialog() {
   return renderToString(<AddLineDialog open onClose={() => {}} onConfirm={() => {}}
     previewLine={async () => null} api={async () => []} useResource={okResource([])} customerId={1} canManual />)
+}
+
+const staffIdentity = { staff: true, can_open_order: true, can_manage_rules: true,
+  can_view_rebates: true, can_manage_personnel: true, can_manage_settings: true }
+const customerIdentity = { staff: false, can_open_order: true }
+
+// 用户 2026-12-06 更正：每次打开开单页侧栏都是收起态（68px 图标栏），不看 localStorage。
+export function renderWorkspaceSidebarDefault() {
+  return renderWorkspaceSidebar(initialSidebarCollapsed(), staffIdentity, {})
+}
+
+// 页面内手动展开（不刷新）：同一挂载内保持展开，刷新或重新挂载回到收起。
+export function renderWorkspaceSidebarExpandedInSession() {
+  return renderWorkspaceSidebar(false, staffIdentity, {})
+}
+
+// 客户账号：只有开单/查询里可见的项，管理组整组不渲染。
+export function renderWorkspaceSidebarCustomer() {
+  return renderWorkspaceSidebar(true, customerIdentity, { new: '商品订购', orders: '我的订单' })
+}
+
+function renderWorkspaceSidebar(collapsed, identity, labels) {
+  return renderToString(<div className={workspaceClass(collapsed)}>
+    <aside className="sidebar" id="workspace-nav-panel">
+      <Brand collapsed={collapsed} onToggle={() => {}} />
+      <WorkspaceNav groups={visibleNavigationGroups(identity)} page="new" labels={labels}
+        collapsed={collapsed} onNavigate={() => {}} />
+    </aside>
+    <SidebarToggle collapsed={collapsed} onToggle={() => {}} />
+  </div>)
 }
