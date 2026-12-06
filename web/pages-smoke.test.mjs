@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { buildPages } from './pages-smoke.helper.mjs'
 
 // SSR 渲染冒烟：页面模块必须在服务端可独立渲染，缺失 import（如 SearchField）
@@ -155,6 +156,11 @@ test('侧边栏默认渲染为收起态，页面内展开后提示与无障碍�
   assert.match(collapsed, /aria-expanded="false"/)
   assert.match(collapsed, /title="展开侧边栏"/)
   assert.match(collapsed, /aria-controls="workspace-nav-panel"/)
+  // 用户补充要求：点侧栏顶部「原」logo 也能收起/展开，做成 button 并带 aria-expanded。
+  assert.match(collapsed, /<button[^>]*class="brand brand-toggle"[^>]*aria-controls="workspace-nav-panel"[^>]*aria-expanded="false"/)
+  assert.match(collapsed, /aria-label="展开侧边栏"/)
+  assert.match(collapsed, /<span class="logo" aria-hidden="true">原<\/span>/)
+  assert.match(collapsed, /<strong>原点销售开单<\/strong>/)
 
   const expanded = ui.renderWorkspaceSidebarExpandedInSession()
   assert.match(expanded, /class="workspace"/)
@@ -162,4 +168,11 @@ test('侧边栏默认渲染为收起态，页面内展开后提示与无障碍�
   assert.doesNotMatch(expanded, /title="开销售单"/)
   assert.match(expanded, /aria-expanded="true"/)
   assert.match(expanded, /title="收起侧边栏"/)
+  assert.match(expanded, /<button[^>]*class="brand brand-toggle"[^>]*aria-expanded="true"/)
+  assert.match(expanded, /aria-label="收起侧边栏"/)
+
+  // 两个入口同源：侧栏品牌区与顶栏按钮都接 toggleSidebar。
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  assert.match(source, /<Brand collapsed=\{sidebarCollapsed\} onToggle=\{toggleSidebar\} \/>/)
+  assert.match(source, /<SidebarToggle collapsed=\{sidebarCollapsed\} onToggle=\{toggleSidebar\} \/>/)
 })

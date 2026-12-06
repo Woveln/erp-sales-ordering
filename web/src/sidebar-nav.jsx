@@ -19,3 +19,13 @@ export function SidebarToggle({ collapsed, onToggle }) {
     aria-label={sidebarToggleLabel(collapsed)} title={sidebarToggleLabel(collapsed)}
     onClick={onToggle}><Icon name="menu" /></button>
 }
+
+// 侧栏顶部品牌区：给了 onToggle 就做成收起/展开按钮（logo 也可点），否则保持普通展示。
+export function Brand({ onToggle, collapsed = false }) {
+  const content = <><span className="logo" aria-hidden="true">原</span><strong>原点销售开单</strong></>
+  if (!onToggle) return <div className="brand">{content}</div>
+  const label = sidebarToggleLabel(collapsed)
+  return <button type="button" className="brand brand-toggle"
+    aria-controls="workspace-nav-panel" aria-expanded={!collapsed}
+    aria-label={label} title={label} onClick={onToggle}>{content}</button>
+}

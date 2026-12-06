@@ -6,7 +6,7 @@ import { PolicyImport } from './src/policy-import.jsx'
 import { ZhibangSettings, connectionTestText } from './src/zhibang-settings.jsx'
 import { OrderLinesTable } from './src/order-lines-table.jsx'
 import { AddLineDialog } from './src/order-line-dialog.jsx'
-import { SidebarToggle, WorkspaceNav } from './src/sidebar-nav.jsx'
+import { Brand, SidebarToggle, WorkspaceNav } from './src/sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
@@ -130,6 +130,7 @@ export function renderWorkspaceSidebarExpandedInSession() {
 function renderWorkspaceSidebar(collapsed) {
   return renderToString(<div className={workspaceClass(collapsed)}>
     <aside className="sidebar" id="workspace-nav-panel">
+      <Brand collapsed={collapsed} onToggle={() => {}} />
       <WorkspaceNav entries={navEntries} page="new" labels={{}} collapsed={collapsed} onNavigate={() => {}} />
     </aside>
     <SidebarToggle collapsed={collapsed} onToggle={() => {}} />

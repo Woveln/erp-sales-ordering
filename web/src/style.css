@@ -52,6 +52,22 @@ button:disabled { cursor: default; }
 .sidebar { display: none; }
 .brand { display: flex; align-items: center; gap: 0.75rem; min-inline-size: 0; }
 .brand strong { color: inherit; font-size: 1rem; font-weight: 750; }
+/* 品牌区兼作收起/展开开关：保留原排版，只用 logo 反馈 hover/active，不撑破 68px 图标栏。 */
+.brand-toggle {
+  inline-size: 100%;
+  border: 0;
+  border-radius: var(--control-radius);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+.brand-toggle:hover .logo,
+.brand-toggle:active .logo { background: #fff; }
+.brand-toggle:active { transform: translateY(1px); }
+@media (prefers-reduced-motion: no-preference) {
+  .brand-toggle, .brand-toggle .logo { transition: background-color 140ms ease, transform 140ms ease; }
+}
 .logo {
   display: grid;
   place-items: center;

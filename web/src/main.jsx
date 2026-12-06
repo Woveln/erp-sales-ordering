@@ -6,7 +6,7 @@ import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './u
 import { collectLineErrors, contractDetailFields, contractDetailOf, lineContractTotals, linePriceState,
   priceSourceClass, priceSourceHint, quoteErrorText } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
-import { WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
+import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
 import { ReportTable } from './report-table.jsx'
@@ -120,10 +120,6 @@ async function downloadExcel(path, fallback) {
 
 function Empty({ text }) {
   return <div className="empty" role="status"><span className="empty-icon"><Icon name="boxes" /></span><p>{text}</p></div>
-}
-
-function Brand() {
-  return <div className="brand"><span className="logo" aria-hidden="true">原</span><strong>原点销售开单</strong></div>
 }
 
 function Badge({ state }) {
@@ -1471,7 +1467,7 @@ function Workspace({ identity, signOut, notice }) {
   return <div className={workspaceClass(sidebarCollapsed)}>
     <a className="skip-link" href="#page-title">跳到主要内容</a>
     <aside className="sidebar" id="workspace-nav-panel">
-      <Brand />
+      <Brand collapsed={sidebarCollapsed} onToggle={toggleSidebar} />
       <WorkspaceNav entries={entries} page={page} labels={labels} collapsed={sidebarCollapsed} onNavigate={go} />
     </aside>
     <dialog id="workspace-menu" className="mobile-menu" aria-label="工作台导航" ref={drawer}
