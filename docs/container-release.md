@@ -36,7 +36,7 @@
 | `GITHUB_TOKEN` | 自动提供 | 是 | 登录 GHCR 并推送，需要工作流 `packages: write` 权限 |
 
 - 敏感值只放在 GitHub Secrets，不写进仓库、文档、Issue、PR、日志或镜像层。
-- PR 工作流不引用上述 Secrets；发布凭据只对 Tag 触发的发布任务可见。
+- PR 检查只运行只读任务，使用 GitHub 自动提供的 `GITHUB_TOKEN`（无 `packages: write`），不引用 `MIRROR_*`。镜像构建与 ACR 同步只在版本 Tag 或手动 `workflow_dispatch` 校验构建中运行。仓库级 Secrets 对所有工作流配置可见，不能理解为只对某个事件可见；因此发布任务必须限定为非 PR 事件，并按 job 授予最小权限、仅在镜像与同步步骤注入凭据。
 - 仓库为私有，GHCR 包默认也是私有；部署机拉取需要只读凭据（例如 `read:packages` 的令牌）。ACR 侧可见性由运维确认真实拉取方式，任何令牌都不进入部署日志和群聊。
 
 ## 构建产物与失败处理
@@ -88,19 +88,21 @@
 
 ```bash
 # 镜像标签是 1.0.0（Git Tag 才是 v1.0.0）；实际值用发布交接单里的 digest
+TAG=1.0.0
+STAMP=$(date +%Y%m%d%H%M%S)
 podman pull ghcr.io/woveln/erp-sales-ordering@sha256:<digest>
 
-# 升级时先停旧容器并保留为回滚对象，不要 rm，也不要在同名占用时直接 run
+# 升级时先停旧容器，再用唯一留存名保留回滚对象（带时间戳，不要固定 old），不要 rm
 podman stop sales-ordering
-podman rename sales-ordering sales-ordering-old
+podman rename sales-ordering "sales-ordering-old-${STAMP}"
 # 若生产由 systemd unit / Quadlet 等服务管理器托管，改用其 stop 并保留旧容器，不手工删除
 
 # 一致备份：确认旧进程已退出后做 SQLite 快照；不要假设数据库永无 WAL
 mkdir -p /var/backups/sales-ordering
 sqlite3 /srv/sales-ordering/data/sales.sqlite \
-  ".backup '/var/backups/sales-ordering/sales-ordering-1.0.0-$(date +%Y%m%d%H%M).sqlite'"
+  ".backup '/var/backups/sales-ordering/sales-ordering-before-${TAG}-${STAMP}.sqlite'"
 # 宿主机没有 sqlite3 时，改为停服后整目录归档，必须包含 -wal/-shm：
-# tar -C /srv/sales-ordering -czf /var/backups/sales-ordering/sales-ordering-1.0.0-$(date +%Y%m%d%H%M).tar.gz data
+# tar -C /srv/sales-ordering -czf /var/backups/sales-ordering/sales-ordering-before-${TAG}-${STAMP}.tar.gz data
 
 # 用新 digest 启动同名新容器（示例；数据卷挂到 /data）
 podman run -d --name sales-ordering --restart=unless-stopped \
@@ -120,9 +122,10 @@ curl -fsS http://127.0.0.1:3000/api/health
 ### 升级与回滚
 
 - 升级前必须做数据库备份：迁移只前进，没有回退脚本，新版本可能已改动表结构。
-- 升级顺序与示例一致：拉取新 digest → 停旧容器并保留（rename）→ 确认无进程后备份 → 用新 digest 启动同名新容器 → 健康检查与登录抽查。
+- 升级顺序与示例一致：拉取新 digest → 停旧容器并改为唯一留存名（`sales-ordering-old-<时间戳>`）→ 确认无进程后备份 → 用新 digest 启动同名新容器 → 健康检查与登录抽查。
 - 首次安装与升级不同：首次没有旧容器和旧库，不需要停服、rename 或备份；从升级开始每次都要备份。
-- 回滚：先停新容器并确认端口无访问，再恢复升级前的数据库备份（不能在新容器运行时覆盖数据库），然后把旧容器改回原名并以旧 digest 启动。只回退镜像而保留已迁移的数据库可能因结构不匹配而失败。
+- 回滚：先停新容器，再把它改为唯一留存名 `sales-ordering-failed-<新版本>-<时间戳>`，释放 `sales-ordering` 名称；停止的容器仍占用原名称，不先改名会与旧容器重名冲突。失败容器不要删除，保留日志与配置以便排查。确认端口无访问、没有进程使用数据库后，恢复升级前备份，再把旧容器留存名改回 `sales-ordering` 并以旧 digest 启动。
+- 旧容器、失败容器和备份文件名都使用版本/时间后缀，不复用固定 `sales-ordering-old`，否则第二次升级会重名冲突；留存容器只作回滚对象，不参与服务发现。
 - 记录回滚原因、涉及 digest 与数据库备份路径；生产操作仍按运维既有审批边界执行。
 
 ## 不在本文范围
