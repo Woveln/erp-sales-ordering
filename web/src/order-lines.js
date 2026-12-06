@@ -263,6 +263,28 @@ export function canRemoveGiftLine(line, manualGiftIds = null) {
 }
 
 /**
+ * 添加商品弹窗的检索排除集（用户要求「买了 A 还想再送几件 A」）：
+ * - 正常销售模式：排除已有销售行的商品，避免同一商品出现两条销售行；
+ * - 搭赠模式：只排除已登记的手工搭赠，已购商品照样能搜到、能选，重复加同一赠品时由
+ *   addLineFromDialog 替换那一条。
+ */
+export function catalogExcludeFor({ gift = false, itemIds = [], giftIds = [] } = {}) {
+  const ids = gift ? giftIds : itemIds
+  return (Array.isArray(ids) ? ids : []).map(id => String(id))
+}
+
+/**
+ * 正常销售模式下重复添加已在明细里的商品：不静默合并，直接告诉用户改原行数量或改用搭赠。
+ */
+export const DUPLICATE_SALE_LINE_MESSAGE = '该商品已有销售行，请直接修改原行数量；如果想再送几件，请把「赠送标记」改为「是（搭赠）」再添加。'
+
+export function duplicateSaleLineMessage(productId, itemIds = []) {
+  const id = Number(productId)
+  const hit = (Array.isArray(itemIds) ? itemIds : []).some(itemId => Number(itemId) === id)
+  return hit ? DUPLICATE_SALE_LINE_MESSAGE : ''
+}
+
+/**
  * 撤掉一条手工赠品：只从 `manual_terms.gifts` 删除，试算由父组件的 change() 触发重算。
  * 手改价与赠品都清空时把审批原因一起复位，摘要整块消失，不留没有作用的原因。
  */

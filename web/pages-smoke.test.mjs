@@ -124,6 +124,25 @@ test('#21 回归：手工赠品行有移除入口，自动搭赠行没有', () =
   assert.match(html, /规则自动搭赠/)
 })
 
+test('用户要求：同一商品可以同时有销售行和赠品行，两行都渲染且无 key 冲突', () => {
+  const warnings = []
+  const originalError = console.error
+  console.error = (...args) => { warnings.push(args.map(String).join(' ')) }
+  let html = ''
+  try {
+    html = ui.renderOrderLinesSameProductSoldAndGift()
+  } finally {
+    console.error = originalError
+  }
+  // 销售行与赠品行各一条，都是同一个商品。
+  assert.equal((html.match(/红糖馒头/g) ?? []).length >= 2, true)
+  assert.equal((html.match(/line-gift-row/g) ?? []).length, 1)
+  assert.match(html, /class="line-row"><td class="line-product"><strong>红糖馒头/)
+  assert.match(html, /aria-label="移除赠品红糖馒头"/)
+  // 两行 key 不同（商品行用 product_id，赠品行用 gift- 前缀），不应出现重复 key 警告。
+  assert.equal(warnings.filter(warning => /same key|unique "key"/.test(warning)).length, 0)
+})
+
 test('OrderLinesTable 未配置合同明细显示「未配置」而不是 0.00', () => {
   const html = ui.renderOrderLinesUnconfigured()
   assert.match(html, /未配置/)

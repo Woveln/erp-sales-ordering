@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { canRemoveGiftLine, collectLineErrors, contractDetailFields, contractDetailOf, contractDetailValue,
+import { canRemoveGiftLine, catalogExcludeFor, collectLineErrors, contractDetailFields, contractDetailOf,
+  contractDetailValue, duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
   giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualGiftIds, manualPriceDecision,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift,
   shouldRequestQuote, topLevelErrorText, unitPriceOf } from './src/order-lines.js'
@@ -268,4 +269,32 @@ test('#21 回归：移除手工赠品只删那一行，摘要与原因跟着收�
     gifts: [{ product_id: 4, quantity: 1, source_product_id: null }] }, 4)
   assert.equal(priceKept.reason, '客户临时议价')
   assert.equal(manualTermsSummary(priceKept).text, '手改价 1 行')
+})
+
+test('用户要求：买了 A 还想送几件 A —— 搭赠模式下已购商品仍能选', () => {
+  const itemIds = ['1', '2']
+  const giftIds = ['3']
+
+  // 正常销售模式照旧排除已有销售行，避免出现两条销售行。
+  assert.deepEqual(catalogExcludeFor({ gift: false, itemIds, giftIds }), ['1', '2'])
+  // 搭赠模式只排除已登记的手工搭赠：商品 1 虽在销售行里，也能被选来当赠品。
+  assert.deepEqual(catalogExcludeFor({ gift: true, itemIds, giftIds }), ['3'])
+  assert.ok(!catalogExcludeFor({ gift: true, itemIds, giftIds }).includes('1'))
+  // 同一商品重复加赠品时靠排除集 + 替换语义收敛成一条。
+  assert.ok(catalogExcludeFor({ gift: true, itemIds, giftIds }).includes('3'))
+  // 数字 id 统一成字符串，CatalogSelect 的 id 比较才一致。
+  assert.deepEqual(catalogExcludeFor({ gift: false, itemIds: [1, 2], giftIds: [] }), ['1', '2'])
+  assert.deepEqual(catalogExcludeFor(), [])
+  assert.deepEqual(catalogExcludeFor({ gift: true }), [])
+})
+
+test('用户要求：正常销售模式重复添加给出明确提示，不静默合并', () => {
+  assert.equal(duplicateSaleLineMessage(1, ['1', '2']), DUPLICATE_SALE_LINE_MESSAGE)
+  assert.equal(duplicateSaleLineMessage('2', [1, 2]), DUPLICATE_SALE_LINE_MESSAGE)
+  assert.equal(duplicateSaleLineMessage(3, ['1', '2']), '')
+  assert.equal(duplicateSaleLineMessage(1, []), '')
+  // 提示要同时给两条出路：改原行数量，或改用搭赠。
+  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /已有销售行/)
+  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /修改原行数量/)
+  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /赠送标记/)
 })

@@ -123,6 +123,24 @@ export function renderOrderLinesGiftRemoval() {
     onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
+// 用户要求：同一商品既有销售行、又有一条手工搭赠（买了 A 再送几件 A），两行都要正常渲染。
+export function renderOrderLinesSameProductSoldAndGift() {
+  const product = { id: 2, name: '红糖馒头', code: 'DEMO-002', model: '红糖', unit: '箱',
+    units: [{ unit_id: 8, name: '箱', price_cents: 8600 }, { unit_id: 9, name: '件', price_cents: 860 }],
+    minimum_quantity: 1, quantity_multiple: 1 }
+  const items = [{ product_id: 2, product, quantity: 10, unit_id: 8, note: '', points: 0 }]
+  const quote = { lines: [
+    { product_id: 2, gift: false, name: '红糖馒头', code: 'DEMO-002', unit: '箱', quantity: 10,
+      price_cents: 8600, price_source: 'scheme', policy: null, contract_detail: lineDetail },
+    { product_id: 2, gift: true, name: '红糖馒头', code: 'DEMO-002', unit: '箱', quantity: 2, policy: null,
+      contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
+        rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 240 } },
+  ] }
+  return renderToString(<OrderLinesTable items={items} quote={quote} quoteReady quoteStatus="ready"
+    manualGiftIds={new Set([2])} onRemoveGift={() => {}}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
 export function renderOrderLinesUnconfigured() {
   const quote = { lines: [{ product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱',
     quantity: 10, price_cents: 12345, price_source: 'catalog', policy: null }] }

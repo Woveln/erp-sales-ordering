@@ -3,8 +3,8 @@ import { createRoot } from 'react-dom/client'
 import './style.css'
 import './ui.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
-import { collectLineErrors, contractDetailFields, contractDetailOf, lineContractTotals, linePriceState,
-  manualGiftIds, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift } from './order-lines.js'
+import { collectLineErrors, contractDetailFields, contractDetailOf, duplicateSaleLineMessage, lineContractTotals,
+  linePriceState, manualGiftIds, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
@@ -334,6 +334,12 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   }
   function addLineFromDialog({ product: picked, quantity, unit_id, gift, price_cents, baseline_cents: baselineCents, reason }) {
     const id = Number(picked.id)
+    // 兜底：正常销售行已经在明细里就不再追加，避免绕过弹窗时静默替换成一行。
+    // 搭赠分支不拦：同一商品可以既有销售行又有一条手工搭赠，重复搭赠只替换那一条。
+    if (!gift) {
+      const duplicate = duplicateSaleLineMessage(id, items.map(item => item.product_id))
+      if (duplicate) { setError(duplicate); return }
+    }
     // 手改价按弹窗给的「该行试算默认价」基准判定（方案命中即方案价），不再拿所选单位档案价当基准：
     // 客户有方案价时把价格改回档案价，早先会被判成没改，调价被静默丢掉。
     const manualCents = price_cents != null && price_cents !== baselineCents ? price_cents : null
@@ -615,6 +621,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     <AddLineDialog open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
       previewLine={previewLine} api={api} useResource={useResource} customerId={currentCustomer?.id}
       exclude={items.map(item => String(item.product_id))} canManual={canManual}
+      giftExclude={manual.gifts.map(gift => String(gift.product_id))}
       defaultReason={manual.reason} disabled={busy || !currentCustomer} />
   </div>
 }
