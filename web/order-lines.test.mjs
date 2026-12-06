@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { collectLineErrors, contractDetailFields, contractDetailOf, contractDetailValue, giftUnitHint, giftUnitOf,
-  lineContractTotals, linePriceState, manualPriceDecision, moneyText, priceSourceClass, priceSourceHint,
-  quoteErrorText, topLevelErrorText } from './src/order-lines.js'
+import { collectLineErrors, contractDetailFields, contractDetailOf, contractDetailValue, giftSwitchPlan,
+  giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualPriceDecision, moneyText, priceSourceClass,
+  priceSourceHint, quoteErrorText, shouldRequestQuote, topLevelErrorText, unitPriceOf } from './src/order-lines.js'
 
 const items = [
   { product_id: 11 },
@@ -179,4 +179,39 @@ test('#15 阻断3：搭赠单位锁商品默认单位并给出原因', () => {
   assert.deepEqual(giftUnitOf({ unit: '件', price_cents: 500 }), { unitId: '', unitName: '件', priceCents: 500 })
   assert.equal(giftUnitHint({ unit: '件' }), '搭赠按商品默认单位「件」计价与计运费，不能改选单位')
   assert.deepEqual(giftUnitOf(null), { unitId: '', unitName: '', priceCents: null })
+})
+
+test('#15 B4：赠送切回正常销售必须重置价格状态并重新报一次正常价', () => {
+  // 真实商品：箱 7 是默认单位（档案价 9200），件 6 是本单选的单位（档案价 920）。
+  const product = { id: 1, name: '荞麦窝窝头', unit: '箱', unit_id: 7, price_cents: 9200,
+    units: [{ unit_id: 6, name: '件', price_cents: 920 }, { unit_id: 7, name: '箱', price_cents: 9200 }] }
+  assert.equal(unitPriceOf(product, '6'), 920)
+
+  // 打开弹窗默认落在箱：9200。用户改选「件」后是 920。
+  const before = { unitId: '6', priceText: '9.20' }
+  // 勾搭赠：单位锁到默认单位「箱」，单价清空，手改判定与试算基准一起清零。
+  const giftPlan = giftSwitchPlan({ next: true, product, unitId: before.unitId, unitBeforeGift: '' })
+  assert.deepEqual(giftPlan, { unitId: '7', priceText: '', touched: false, baselineCents: null })
+  // 搭赠那次试算返回价是 0：不能写回单价框，也不能当手改基准；空价时仍要继续报价。
+  assert.equal(shouldRequestQuote({ gift: true, touched: false, priceCents: null }), true)
+  assert.equal(shouldRequestQuote({ gift: false, touched: false, priceCents: null }), true)
+
+  // 切回正常销售：单位恢复「件」、单价回到该单位档案价，状态全清零 —— 这就是重报价的起点。
+  const backPlan = giftSwitchPlan({ next: false, product, unitId: '7', unitBeforeGift: before.unitId })
+  assert.deepEqual(backPlan, { unitId: '6', priceText: '9.20', touched: false, baselineCents: null })
+  // 恢复后的价格可解析、可直接加入明细；不会留下 0.00 或空价。
+  assert.notEqual(backPlan.priceText, '')
+  assert.ok(Number(backPlan.priceText) > 0)
+
+  // 快速连点两次：先切搭赠再切回，最终状态等于起点，没有中间态残留。
+  const toggleBack = giftSwitchPlan({ next: false, product, unitId: giftPlan.unitId,
+    unitBeforeGift: before.unitId })
+  assert.deepEqual(toggleBack, backPlan)
+  // 没有记下原单位（例如刚换过商品）时按默认单位恢复，也不会回到空价。
+  assert.deepEqual(giftSwitchPlan({ next: false, product, unitId: '7', unitBeforeGift: '' }),
+    { unitId: '7', priceText: '92.00', touched: false, baselineCents: null })
+
+  // 手改过非法单价时仍然停下等输入，不能拿空价去试算。
+  assert.equal(shouldRequestQuote({ gift: false, touched: true, priceCents: null }), false)
+  assert.equal(shouldRequestQuote({ gift: false, touched: true, priceCents: 9200 }), true)
 })

@@ -187,3 +187,47 @@ export function giftUnitHint(product) {
     ? '搭赠按商品默认单位「' + unit.unitName + '」计价与计运费，不能改选单位'
     : '搭赠按商品默认单位计价与计运费，不能改选单位'
 }
+
+/** 商品在指定销售单位下的档案价（分）。没有单位字典时退回商品默认单位档案价。 */
+export function unitPriceOf(product, unitId) {
+  const units = product?.units ?? []
+  // 商品没有单位字典（或未选单位）时只能按默认单位档案价取值，不能当成「换了单位」判空。
+  if (unitId == null || unitId === '' || Number(unitId) === 0) return product?.price_cents ?? null
+  const found = units.find(unit => Number(unit.unit_id) === Number(unitId))
+  if (found) return found.price_cents ?? null
+  const isDefault = Number(product?.unit_id) === Number(unitId) || !units.length
+  return isDefault ? (product?.price_cents ?? null) : null
+}
+
+/**
+ * 弹窗要不要发起这次试算（PR #15 B4）：只有「用户手改过单价、且改成了非法值」才停下等输入；
+ * 没碰过单价时价格框是空的也要继续报价，否则拿不到默认价，
+ * 从搭赠切回正常销售后就再也恢复不出成交价。
+ */
+export function shouldRequestQuote({ gift = false, touched = false, priceCents = null } = {}) {
+  if (gift) return true
+  if (touched) return priceCents != null
+  return true
+}
+
+/**
+ * 赠送标记切换后的价格状态（PR #15 B4）：切到搭赠按商品默认单位、单价清空；
+ * 切回正常销售要恢复用户原先选的单位、单价回到该单位档案价，并清空手改判定与试算基准，
+ * 让接下来那次正常试算重新按方案价/档案价报价。预览与错误由调用方一并重置。
+ */
+export function giftSwitchPlan({ next = false, product = null, unitId = '', unitBeforeGift = '' } = {}) {
+  const base = giftUnitOf(product)
+  if (next) {
+    const giftUnitId = base.unitId === '' ? '' : String(base.unitId)
+    return { unitId: giftUnitId, priceText: '', touched: false, baselineCents: null }
+  }
+  const restored = unitBeforeGift === '' || unitBeforeGift == null ? base.unitId : unitBeforeGift
+  const restoredId = restored === '' || restored == null ? '' : String(restored)
+  const cents = unitPriceOf(product, restoredId)
+  return {
+    unitId: restoredId,
+    priceText: cents == null ? '' : (cents / 100).toFixed(2),
+    touched: false,
+    baselineCents: null,
+  }
+}
