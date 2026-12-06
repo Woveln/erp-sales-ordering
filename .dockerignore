@@ -1,0 +1,18 @@
+# 构建上下文裁剪：源码、迁移和前端源码要进镜像构建，其余产物/工作区状态不进。
+target
+dist
+data
+web/node_modules
+web/dist
+web/.smoke
+.git
+.github
+.dsh-project-memory
+.DS_Store
+.env
+.env.*
+!.env.example
+docs
+mock
+scripts
+*.md

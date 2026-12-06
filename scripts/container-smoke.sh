@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# 容器烟测：对已构建好的镜像做最小可运行性验证。
+#
+# 用法：scripts/container-smoke.sh <image-ref>
+#
+# 覆盖（Issue #2「容器烟测」）：
+#   1. 运行镜像里 curl 可用、CA 证书可读（程序用它访问 zhibang-bridge）；
+#   2. 前端静态资源由程序自身托管：/ 返回页面、/main.js 与 /main.css 可取；
+#   3. /api/health 返回 ok，且匿名访问业务接口被拒（401）；
+#   4. 非 root 运行（uid 10001），数据目录可写，重启后数据仍在；
+#   5. 缺少必需配置（SALES_CATALOG=zhibang 但无 ZHIBANG_URL）时拒绝启动并以非零码退出；
+#   6. 镜像里没有源码/工具链/秘密。
+#
+# 只在本机或 CI 用隔离数据卷运行，不接触真实智邦、不写生产数据。
+set -euo pipefail
+
+IMAGE="${1:-}"
+if [ -z "$IMAGE" ]; then
+  echo "用法：scripts/container-smoke.sh <image-ref>" >&2
+  exit 2
+fi
+
+command -v docker >/dev/null 2>&1 || { echo "缺少 docker 命令" >&2; exit 1; }
+
+SUFFIX="$$-$RANDOM"
+APP_CONTAINER="sales-smoke-app-${SUFFIX}"
+BROKEN_CONTAINER="sales-smoke-broken-${SUFFIX}"
+VOLUME="sales-smoke-data-${SUFFIX}"
+
+cleanup() {
+  docker rm -f "$APP_CONTAINER" "$BROKEN_CONTAINER" >/dev/null 2>&1 || true
+  docker volume rm "$VOLUME" "${VOLUME}-broken" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+fail() {
+  echo "烟测失败：$*" >&2
+  echo "--- 容器日志（$APP_CONTAINER）---" >&2
+  docker logs "$APP_CONTAINER" >&2 2>&1 || true
+  exit 1
+}
+
+# 宿主机映射端口是随机的，容器重启后可能重新分配，所以每次都重新解析（OrbStack 会换端口）。
+resolve_port() {
+  local mapping
+  mapping=$(docker port "$APP_CONTAINER" 3000/tcp) || fail "容器没有映射 3000 端口"
+  HOST_PORT="${mapping##*:}"
+}
+
+# demo 模式自带种子数据，不依赖智邦服务，用来验证「能起来 + 静态资源 + 鉴权」。
+start_app() {
+  docker run -d \
+    --name "$APP_CONTAINER" \
+    -e SALES_CATALOG=demo \
+    -e SALES_PORT=3000 \
+    -v "${VOLUME}:/data" \
+    -p "127.0.0.1::3000" \
+    "$IMAGE" >/dev/null
+  resolve_port
+  local i
+  for i in $(seq 1 120); do
+    if curl -fsS "http://127.0.0.1:${HOST_PORT}/api/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    if [ "$(docker inspect -f '{{.State.Running}}' "$APP_CONTAINER" 2>/dev/null)" != "true" ]; then
+      fail "容器在健康检查通过前退出"
+    fi
+    sleep 0.5
+  done
+  fail "60 秒内 /api/health 未就绪"
+}
+
+http_status() {
+  curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${HOST_PORT}$1"
+}
+
+echo "== 1. 启动容器并等待 /api/health =="
+start_app
+echo "   已就绪：http://127.0.0.1:${HOST_PORT}/api/health"
+
+echo "== 2. 运行环境：curl / CA / 非 root =="
+docker exec "$APP_CONTAINER" curl --version >/dev/null || fail "镜像内缺少 curl"
+docker exec "$APP_CONTAINER" sh -c 'test -s /etc/ssl/certs/ca-certificates.crt' \
+  || fail "镜像内缺少 CA 证书包"
+APP_UID=$(docker exec "$APP_CONTAINER" id -u)
+[ "$APP_UID" = "10001" ] || fail "进程不是以 uid 10001 运行，实际 uid=${APP_UID}"
+if docker exec "$APP_CONTAINER" sh -c 'command -v node cargo rustc' >/dev/null 2>&1; then
+  fail "运行镜像里出现了构建工具链"
+fi
+
+echo "== 3. 静态资源由程序自身托管 =="
+[ "$(http_status /)" = "200" ] || fail "GET / 不是 200"
+curl -sS "http://127.0.0.1:${HOST_PORT}/" | grep -q 'id="root"' || fail "GET / 不是开单页面"
+[ "$(http_status /main.js)" = "200" ] || fail "GET /main.js 不是 200"
+[ "$(http_status /main.css)" = "200" ] || fail "GET /main.css 不是 200"
+
+echo "== 4. 鉴权：匿名访问业务接口被拒 =="
+[ "$(http_status /api/customers)" = "401" ] || fail "匿名 /api/customers 不是 401"
+
+echo "== 5. 数据目录可写，重启后数据仍在 =="
+docker exec "$APP_CONTAINER" sh -c 'test -s /data/sales.sqlite' || fail "/data 下没有数据库文件"
+BEFORE=$(docker exec "$APP_CONTAINER" sh -c 'wc -c < /data/sales.sqlite')
+docker restart "$APP_CONTAINER" >/dev/null
+for i in $(seq 1 120); do
+  resolve_port
+  curl -fsS "http://127.0.0.1:${HOST_PORT}/api/health" >/dev/null 2>&1 && break
+  [ "$i" = "120" ] && fail "重启后 60 秒内未恢复"
+  sleep 0.5
+done
+AFTER=$(docker exec "$APP_CONTAINER" sh -c 'wc -c < /data/sales.sqlite')
+[ -n "$BEFORE" ] && [ -n "$AFTER" ] || fail "读取数据库大小失败"
+echo "   重启前后数据库字节数：${BEFORE} → ${AFTER}"
+docker rm -f "$APP_CONTAINER" >/dev/null
+start_app
+[ "$(http_status /api/health)" = "200" ] || fail "同一数据卷新建容器后未就绪"
+
+echo "== 6. 缺少必需配置时拒绝启动 =="
+set +e
+# 启动顺序（src/main.rs:2162-2173）：先 Catalog::configure 校验智邦地址，再 Auth::configure 校验口令哈希，
+# 所以只给 SALES_CATALOG=zhibang 就能稳定命中「智邦地址未配置」这条失败路径。
+BROKEN_OUTPUT=$(docker run --rm --name "$BROKEN_CONTAINER" \
+  -e SALES_CATALOG=zhibang \
+  -v "${VOLUME}-broken:/data" \
+  "$IMAGE" 2>&1)
+BROKEN_RC=$?
+set -e
+[ "$BROKEN_RC" -ne 0 ] || fail "缺少 ZHIBANG_URL 时容器却启动成功"
+printf '%s' "$BROKEN_OUTPUT" | grep -q '智邦地址未配置' \
+  || { printf '%s\n' "$BROKEN_OUTPUT" >&2; fail "缺配置退出时没有给出明确原因"; }
+echo "   退出码 ${BROKEN_RC}，原因：智邦地址未配置"
+
+echo "== 7. 镜像内不含源码与秘密 =="
+if docker run --rm --entrypoint sh "$IMAGE" -c 'test -e /app/src || test -e /app/Cargo.toml'; then
+  fail "镜像里带上了源码"
+fi
+if docker run --rm --entrypoint sh "$IMAGE" -c 'env' | grep -Eq 'ZHIBANG_BRIDGE_TOKEN=./|SALES_ADMIN_PASSWORD_HASH=./'; then
+  fail "镜像默认环境里带上了秘密类变量"
+fi
+
+echo "容器烟测通过：$IMAGE"

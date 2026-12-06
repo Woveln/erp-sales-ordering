@@ -1,0 +1,275 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  IMAGE: ghcr.io/woveln/erp-sales-ordering
+
+  # 三层 e2e 用的固定版本 Bridge 二进制。按 digest 固定，升级 Bridge 时改这一行。
+  # 二进制从发布镜像里提取：镜像本身是 scratch，没有 shell/curl，只能 docker cp 出来跑。
+  BRIDGE_IMAGE: ghcr.io/woveln/zhibang-bridge@sha256:cb37b0a42aadcb8ac9bd1a12f11cdb5054a2db59a79d04ec2bb1c94d5c2a8806
+
+jobs:
+  check:
+    name: fmt / clippy / test / e2e
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # 读取固定版本的公开 Bridge 镜像（提取 e2e 二进制）
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+
+      # scripts/ci.sh 只调 `node build.mjs`，不会自己装依赖；干净 runner 上先补 npm ci。
+      - name: 安装前端依赖
+        run: npm --prefix web ci --no-audit --no-fund
+
+      - name: 提取固定版本 Bridge 二进制（三层 e2e 用）
+        id: bridge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          image="${BRIDGE_IMAGE}"
+          printf '%s' "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          if ! cid=$(docker create "${image}" 2>/tmp/bridge-pull.err); then
+            cat /tmp/bridge-pull.err >&2
+            echo "无法读取固定版本 Bridge 镜像 ${image}。" >&2
+            echo "若 GHCR 包是私有的，请在 github.com/Woveln/zhibang-bridge 的包设置里" >&2
+            echo "给 Woveln/erp-sales-ordering 授权读取，或把该包改为 public。" >&2
+            exit 1
+          fi
+          trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+          docker cp "${cid}:/usr/local/bin/zhibang-bridge" "${RUNNER_TEMP}/zhibang-bridge"
+          docker rm -f "${cid}" >/dev/null
+          chmod +x "${RUNNER_TEMP}/zhibang-bridge"
+          file "${RUNNER_TEMP}/zhibang-bridge"
+          echo "MOCK_TEST_BRIDGE_BIN=${RUNNER_TEMP}/zhibang-bridge" >> "${GITHUB_ENV}"
+
+      # 全量门禁：格式、clippy（4 条既有基线）、Rust 测试、前端构建与 SSR 冒烟、
+      # mock 单测、强制三层 e2e。任一步失败即整步失败，不允许跳过。
+      - name: scripts/ci.sh
+        run: bash scripts/ci.sh
+
+  image:
+    name: docker image
+    needs: check
+    # 只有版本 Tag 或手动校验构建才出镜像；main 的普通提交只跑检查。
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      stable: ${{ steps.flags.outputs.stable }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验标签与 Cargo.toml 版本一致
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          if ! printf '%s' "${tag}" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+            echo "标签 ${tag} 不是 vX.Y.Z 或 vX.Y.Z-预发布 格式" >&2
+            exit 1
+          fi
+          crate_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v${crate_version}" != "${tag}" ]; then
+            echo "标签 ${tag} 与 Cargo.toml 版本 v${crate_version} 不一致" >&2
+            exit 1
+          fi
+
+      # 预发布（v1.2.3-rc.1）只打 semver 标签，绝不覆盖 latest。
+      - name: 判断是否正式版
+        id: flags
+        run: |
+          set -eu
+          stable=false
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && ! printf '%s' "${GITHUB_REF_NAME}" | grep -q '-'; then
+            stable=true
+          fi
+          echo "stable=${stable}" >> "${GITHUB_OUTPUT}"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 标签规则：正式版给 semver + latest；sha-* 只给手动触发的校验构建。
+      # tags 块里只放标签定义行，注释一律写在块外，避免被当成标签数据解析。
+      - name: 生成镜像标签
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-,format=short,enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest,enable=${{ steps.flags.outputs.stable }}
+
+      - name: 构建并推送（linux/amd64）
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          # 部署机只有 x86_64；Dockerfile 里也固定编 x86_64-unknown-linux-musl。
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # 关掉 attestation：buildx 会额外挂一个 application/vnd.oci.empty.v1+json 引用清单，
+          # 阿里云 ACR 会拒收，导致同步失败。
+          provenance: false
+          sbom: false
+
+      - name: 拉取已推送镜像并跑容器烟测
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -eu
+          image_ref="${IMAGE}@${DIGEST}"
+          docker pull "${image_ref}"
+          bash scripts/container-smoke.sh "${image_ref}"
+
+      - name: 记录制品信息
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### 镜像发布"
+            echo ""
+            echo "- commit：\`${GITHUB_SHA}\`"
+            echo "- 平台：\`linux/amd64\`"
+            echo "- GHCR：\`${IMAGE}@${DIGEST}\`"
+            echo "- 标签：\`$(printf '%s' "${{ steps.meta.outputs.tags }}" | tr '\n' ' ')\`"
+            echo "- 正式版（含 latest）：\`${{ steps.flags.outputs.stable }}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  mirror:
+    name: 同步到 ACR（必需目标）
+    needs: image
+    if: needs.image.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      # 双仓发布：GHCR 与 ACR 都是必需目标，任一缺配置直接失败，不静默跳过。
+      - name: 校验双仓配置齐全
+        env:
+          MIRROR_IMAGE: ${{ vars.MIRROR_IMAGE }}
+          MIRROR_USERNAME: ${{ secrets.MIRROR_USERNAME }}
+          MIRROR_PASSWORD: ${{ secrets.MIRROR_PASSWORD }}
+        run: |
+          set -eu
+          missing=""
+          [ -n "${MIRROR_IMAGE}" ] || missing="${missing} Variables.MIRROR_IMAGE"
+          [ -n "${MIRROR_USERNAME}" ] || missing="${missing} Secrets.MIRROR_USERNAME"
+          [ -n "${MIRROR_PASSWORD}" ] || missing="${missing} Secrets.MIRROR_PASSWORD"
+          if [ -n "${missing}" ]; then
+            echo "缺少双仓发布配置：${missing}" >&2
+            echo "请在仓库 Settings → Secrets and variables → Actions 补齐。" >&2
+            echo "MIRROR_IMAGE 例：crpi-xxxx.cn-hangzhou.personal.cr.aliyuncs.com/woveln/erp-sales-ordering" >&2
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR 与 ACR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIRROR_IMAGE: ${{ vars.MIRROR_IMAGE }}
+          MIRROR_USERNAME: ${{ secrets.MIRROR_USERNAME }}
+          MIRROR_PASSWORD: ${{ secrets.MIRROR_PASSWORD }}
+        run: |
+          set -eu
+          printf '%s' "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          registry="${MIRROR_IMAGE%%/*}"
+          printf '%s' "${MIRROR_PASSWORD}" | docker login "${registry}" -u "${MIRROR_USERNAME}" --password-stdin
+
+      # ACR 侧标签与 GHCR 完全一致；tags 块只放标签定义行，注释写在块外。
+      - name: 生成 ACR 标签
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ vars.MIRROR_IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-,format=short,enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest,enable=${{ needs.image.outputs.stable == 'true' }}
+
+      # 按 digest 复制，并要求 ACR 侧 digest 与 GHCR 严格相等。
+      # 关键：单平台源在默认参数下会被包成新的 image index，manifest 字节改变、digest 随之变化
+      # （本机用隔离 registry 实测：默认 a945c7b1… ≠ 源 59c86e8f…；加 --prefer-index=false 后原样复制，
+      #  digest 保持 59c86e8f…）。所以这里必须显式关闭 prefer-index。
+      - name: 复制到 ACR 并核对 digest
+        env:
+          SOURCE_DIGEST: ${{ needs.image.outputs.digest }}
+          TARGETS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -eu
+          source_ref="${IMAGE}@${SOURCE_DIGEST}"
+          while IFS= read -r target; do
+            [ -n "${target}" ] || continue
+            echo "同步 ${source_ref} -> ${target}"
+            docker buildx imagetools create --prefer-index=false -t "${target}" "${source_ref}"
+            got=$(docker buildx imagetools inspect "${target}" --format '{{.Manifest.Digest}}')
+            echo "  ACR digest：${got}"
+            if [ "${got}" != "${SOURCE_DIGEST}" ]; then
+              echo "ACR 与 GHCR 的 digest 不一致，交接信息不可用" >&2
+              exit 1
+            fi
+            echo "${target}" >> "${RUNNER_TEMP}/acr-targets.txt"
+          done <<< "${TARGETS}"
+
+      - name: 记录交接信息
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          {
+            echo "### 双仓发布完成"
+            echo ""
+            echo "- commit：\`${GITHUB_SHA}\`"
+            echo "- 平台：\`linux/amd64\`"
+            echo "- digest（两仓一致）：\`${DIGEST}\`"
+            echo "- GHCR：\`${IMAGE}@${DIGEST}\`"
+            echo "- ACR 标签："
+            sed 's/^/  - `/; s/$/`/' "${RUNNER_TEMP}/acr-targets.txt"
+            echo ""
+            echo "生产拉取与回滚请使用上面的 digest，不要只写 latest。"
+          } >> "${GITHUB_STEP_SUMMARY}"
