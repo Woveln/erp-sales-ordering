@@ -5,7 +5,8 @@
 #
 # 覆盖（Issue #2「容器烟测」）：
 #   1. 运行镜像里 curl 可用、CA 证书可读（程序用它访问 zhibang-bridge）；
-#   2. 前端静态资源由程序自身托管：/ 返回页面、/main.js 与 /main.css 可取；
+#   2. 前端静态资源由程序自身托管：/ 返回页面，页面引用的 main.<hash>.js / main.<hash>.css 可取，
+#      旧的无哈希入口 /main.js、/main.css 必须 404（否则浏览器会长期缓存旧包，见 Issue #6）；
 #   3. /api/health 返回 ok，且匿名访问业务接口被拒（401）；
 #   4. 非 root 运行（uid 10001），数据目录可写，重启后数据仍在；
 #   5. 缺少必需配置（SALES_CATALOG=zhibang 但无 ZHIBANG_URL）时拒绝启动并以非零码退出；
@@ -100,11 +101,32 @@ if docker exec "$APP_CONTAINER" sh -c 'command -v node cargo rustc' >/dev/null 2
   fail "运行镜像里出现了构建工具链"
 fi
 
-echo "== 3. 静态资源由程序自身托管 =="
+echo "== 3. 静态资源由程序自身托管（产物带内容哈希） =="
 [ "$(http_status /)" = "200" ] || fail "GET / 不是 200"
-curl -sS "http://127.0.0.1:${HOST_PORT}/" | grep -q 'id="root"' || fail "GET / 不是开单页面"
-[ "$(http_status /main.js)" = "200" ] || fail "GET /main.js 不是 200"
-[ "$(http_status /main.css)" = "200" ] || fail "GET /main.css 不是 200"
+page="$(curl -sS "http://127.0.0.1:${HOST_PORT}/")"
+printf '%s' "$page" | grep -q 'id="root"' || fail "GET / 不是开单页面"
+js_asset="$(printf '%s' "$page" | grep -oE 'main\.[0-9a-f]{12}\.js' | head -n 1)"
+css_asset="$(printf '%s' "$page" | grep -oE 'main\.[0-9a-f]{12}\.css' | head -n 1)"
+[ -n "$js_asset" ] || fail "GET / 页面里没有带内容哈希的 main.<hash>.js"
+[ -n "$css_asset" ] || fail "GET / 页面里没有带内容哈希的 main.<hash>.css"
+[ "$(http_status "/${js_asset}")" = "200" ] || fail "GET /${js_asset} 不是 200"
+[ "$(http_status "/${css_asset}")" = "200" ] || fail "GET /${css_asset} 不是 200"
+# 拿到的是入口页，必须每次回源；带哈希的产物才可长期缓存。
+cache_header() {
+  curl -sS -D - -o /dev/null "http://127.0.0.1:${HOST_PORT}$1" |
+    tr -d '\r' | awk 'tolower($1) == "cache-control:" { print tolower($0); exit }'
+}
+case "$(cache_header /)" in
+  *no-cache*) ;;
+  *) fail "GET / 的 Cache-Control 应含 no-cache，实际：$(cache_header /)" ;;
+esac
+case "$(cache_header "/${js_asset}")" in
+  *immutable*) ;;
+  *) fail "GET /${js_asset} 的 Cache-Control 应含 immutable" ;;
+esac
+# 旧的无哈希入口不再提供：留着会让客户浏览器继续跑旧前端（Issue #6 的根因）。
+[ "$(http_status /main.js)" = "404" ] || fail "GET /main.js 应返回 404（无哈希旧入口不该继续提供）"
+[ "$(http_status /main.css)" = "404" ] || fail "GET /main.css 应返回 404（无哈希旧入口不该继续提供）"
 
 echo "== 4. 鉴权与业务写入（隔离演示库，不接智邦） =="
 [ "$(http_status /api/customers)" = "401" ] || fail "匿名 /api/customers 不是 401"
