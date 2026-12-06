@@ -147,32 +147,55 @@ test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {
   assert.doesNotMatch(html, /未配置/)
 })
 
-test('侧边栏默认渲染为收起态，页面内展开后提示与无障碍属性正确', () => {
+test('侧边栏默认渲染为收起态，分组标题、悬浮标签与无障碍属性正确', () => {
   const collapsed = ui.renderWorkspaceSidebarDefault()
   assert.match(collapsed, /class="workspace is-sidebar-collapsed"/)
   // 收起态靠图标按钮的 title / aria-label 保留名称，切换按钮提示「展开侧边栏」。
   assert.match(collapsed, /title="开销售单"/)
   assert.match(collapsed, /aria-label="开销售单"/)
   assert.match(collapsed, /aria-expanded="false"/)
-  assert.match(collapsed, /title="展开侧边栏"/)
   assert.match(collapsed, /aria-controls="workspace-nav-panel"/)
+
+  // 侧栏按业务流程分组：开单 / 查询 / 规则 / 管理，组名在 aria-label，视觉标题不重复朗读。
+  const groups = [...collapsed.matchAll(/class="nav-group" role="group" aria-label="([^"]+)"/g)].map(match => match[1])
+  assert.deepEqual(groups, ['开单', '查询', '规则', '管理'])
+  assert.match(collapsed, /<p class="nav-group-title" aria-hidden="true">开单<\/p>/)
+  assert.match(collapsed, /<p class="nav-group-title" aria-hidden="true">管理<\/p>/)
+
   // 用户补充要求：点侧栏顶部「原」logo 也能收起/展开，做成 button 并带 aria-expanded。
   assert.match(collapsed, /<button[^>]*class="brand brand-toggle"[^>]*aria-controls="workspace-nav-panel"[^>]*aria-expanded="false"/)
   assert.match(collapsed, /aria-label="展开侧边栏"/)
   assert.match(collapsed, /<span class="logo" aria-hidden="true">原<\/span>/)
   assert.match(collapsed, /<strong>原点销售开单<\/strong>/)
 
+  // 站内悬浮标签：品牌区与顶栏按钮各一个，aria-hidden，文案跟状态同步。
+  const tips = [...collapsed.matchAll(/<span class="rail-tip" aria-hidden="true">([^<]+)<\/span>/g)].map(match => match[1])
+  assert.deepEqual(tips, ['展开侧边栏', '展开侧边栏'])
+
   const expanded = ui.renderWorkspaceSidebarExpandedInSession()
   assert.match(expanded, /class="workspace"/)
   assert.doesNotMatch(expanded, /is-sidebar-collapsed/)
-  assert.doesNotMatch(expanded, /title="开销售单"/)
   assert.match(expanded, /aria-expanded="true"/)
   assert.match(expanded, /title="收起侧边栏"/)
   assert.match(expanded, /<button[^>]*class="brand brand-toggle"[^>]*aria-expanded="true"/)
   assert.match(expanded, /aria-label="收起侧边栏"/)
+  assert.match(expanded, /<span class="rail-tip" aria-hidden="true">收起侧边栏<\/span>/)
+  assert.doesNotMatch(expanded, /title="开销售单"/)
 
   // 两个入口同源：侧栏品牌区与顶栏按钮都接 toggleSidebar。
   const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
   assert.match(source, /<Brand collapsed=\{sidebarCollapsed\} onToggle=\{toggleSidebar\} \/>/)
   assert.match(source, /<SidebarToggle collapsed=\{sidebarCollapsed\} onToggle=\{toggleSidebar\} \/>/)
+})
+
+test('客户账号只看到开单与查询组，管理组整组不渲染', () => {
+  const html = ui.renderWorkspaceSidebarCustomer()
+  const groups = [...html.matchAll(/class="nav-group" role="group" aria-label="([^"]+)"/g)].map(match => match[1])
+  assert.deepEqual(groups, ['开单', '查询'])
+  assert.doesNotMatch(html, /aria-label="管理"/)
+  assert.doesNotMatch(html, /aria-label="规则"/)
+  assert.match(html, /商品订购/)
+  assert.match(html, /我的订单/)
+  assert.doesNotMatch(html, /人员管理/)
+  assert.doesNotMatch(html, /系统设置/)
 })

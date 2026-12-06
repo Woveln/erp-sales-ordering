@@ -7,6 +7,7 @@ import { ZhibangSettings, connectionTestText } from './src/zhibang-settings.jsx'
 import { OrderLinesTable } from './src/order-lines-table.jsx'
 import { AddLineDialog } from './src/order-line-dialog.jsx'
 import { Brand, SidebarToggle, WorkspaceNav } from './src/sidebar-nav.jsx'
+import { visibleNavigationGroups } from './src/navigation.js'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
@@ -115,23 +116,31 @@ export function renderAddLineDialog() {
     previewLine={async () => null} api={async () => []} useResource={okResource([])} customerId={1} canManual />)
 }
 
-const navEntries = [['new', '开销售单', 'plus'], ['orders', '订单管理', 'orders']]
+const staffIdentity = { staff: true, can_open_order: true, can_manage_rules: true,
+  can_view_rebates: true, can_manage_personnel: true, can_manage_settings: true }
+const customerIdentity = { staff: false, can_open_order: true }
 
 // 用户 2026-12-06 更正：每次打开开单页侧栏都是收起态（68px 图标栏），不看 localStorage。
 export function renderWorkspaceSidebarDefault() {
-  return renderWorkspaceSidebar(initialSidebarCollapsed())
+  return renderWorkspaceSidebar(initialSidebarCollapsed(), staffIdentity, {})
 }
 
 // 页面内手动展开（不刷新）：同一挂载内保持展开，刷新或重新挂载回到收起。
 export function renderWorkspaceSidebarExpandedInSession() {
-  return renderWorkspaceSidebar(false)
+  return renderWorkspaceSidebar(false, staffIdentity, {})
 }
 
-function renderWorkspaceSidebar(collapsed) {
+// 客户账号：只有开单/查询里可见的项，管理组整组不渲染。
+export function renderWorkspaceSidebarCustomer() {
+  return renderWorkspaceSidebar(true, customerIdentity, { new: '商品订购', orders: '我的订单' })
+}
+
+function renderWorkspaceSidebar(collapsed, identity, labels) {
   return renderToString(<div className={workspaceClass(collapsed)}>
     <aside className="sidebar" id="workspace-nav-panel">
       <Brand collapsed={collapsed} onToggle={() => {}} />
-      <WorkspaceNav entries={navEntries} page="new" labels={{}} collapsed={collapsed} onNavigate={() => {}} />
+      <WorkspaceNav groups={visibleNavigationGroups(identity)} page="new" labels={labels}
+        collapsed={collapsed} onNavigate={() => {}} />
     </aside>
     <SidebarToggle collapsed={collapsed} onToggle={() => {}} />
   </div>)

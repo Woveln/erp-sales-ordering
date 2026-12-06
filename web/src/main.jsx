@@ -17,20 +17,8 @@ import { ZhibangSettings } from './zhibang-settings.jsx'
 import { PriceSchemes } from './price-schemes.jsx'
 import { PersonnelPage } from './personnel.jsx'
 import { GiftRulesPage, RebateRulesPage } from './rebate-gift-rules.jsx'
+import { navigationItems as navigation, visibleNavigationGroups } from './navigation.js'
 
-const navigation = [
-  ['new', '开销售单', 'plus'],
-  ['drafts', '我的草稿', 'draft'],
-  ['orders', '订单管理', 'orders'],
-  ['price-schemes', '客户价格方案', 'chart'],
-  ['gifts', '搭赠查询', 'gift'],
-  ['rebates', '月度返利', 'chart'],
-  ['rebate-rules', '返利规则', 'rules'],
-  ['gift-rules', '搭赠规则', 'gift'],
-  ['freight', '客户商品运费', 'rules'],
-  ['personnel', '人员管理', 'user'],
-  ['settings', '系统设置', 'settings'],
-]
 const status = { pending: '待审核', approved: '已审核', returned: '已退回', cancelled: '已取消' }
 const contractLabels = { pending: '待关联', uncertain: '写入结果待确认', linked: '已关联' }
 const deliveryMethods = { delivery: '送货', pickup: '自提' }
@@ -1439,14 +1427,7 @@ function Workspace({ identity, signOut, notice }) {
   const title = draft ? '继续编辑草稿' : repeated ? (identity.staff ? '复制开单' : '再次订购') :
     returned ? '修改退回订单' : labels[page] ?? navigation.find(([key]) => key === page)[1]
   const previousTitle = useRef(title)
-  const entries = navigation.filter(([key]) => (key !== 'new' || identity.can_open_order)
-    && (key !== 'drafts' || canDraft)
-    && (!['rebate-rules', 'gift-rules', 'freight'].includes(key) || identity.can_manage_rules)
-    && (key !== 'gifts' || identity.staff)
-    && (key !== 'price-schemes' || identity.staff)
-    && (key !== 'rebates' || identity.can_view_rebates)
-    && (key !== 'personnel' || identity.can_manage_personnel)
-    && (key !== 'settings' || identity.can_manage_settings))
+  const groups = visibleNavigationGroups(identity)
   useEffect(() => {
     if (previousTitle.current === title) return
     previousTitle.current = title
@@ -1468,7 +1449,7 @@ function Workspace({ identity, signOut, notice }) {
     <a className="skip-link" href="#page-title">跳到主要内容</a>
     <aside className="sidebar" id="workspace-nav-panel">
       <Brand collapsed={sidebarCollapsed} onToggle={toggleSidebar} />
-      <WorkspaceNav entries={entries} page={page} labels={labels} collapsed={sidebarCollapsed} onNavigate={go} />
+      <WorkspaceNav groups={groups} page={page} labels={labels} collapsed={sidebarCollapsed} onNavigate={go} />
     </aside>
     <dialog id="workspace-menu" className="mobile-menu" aria-label="工作台导航" ref={drawer}
       onCancel={() => setMenuOpen(false)}
@@ -1478,7 +1459,7 @@ function Workspace({ identity, signOut, notice }) {
           <button type="button" className="icon-button nav-toggle" ref={closeMenuButton}
             aria-label="关闭导航" onClick={closeMenu}><Icon name="close" /></button>
         </div>
-        <WorkspaceNav entries={entries} page={page} labels={labels} onNavigate={next => {
+        <WorkspaceNav groups={groups} page={page} labels={labels} onNavigate={next => {
           closeMenu()
           go(next)
         }} />
