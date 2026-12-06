@@ -217,12 +217,13 @@ impl Catalog {
         Ok(doc["Data"].clone())
     }
 
-    /// 保存合同明细「业务类型」：OpenAPI 没有可用的合同修改接口，只能经
-    /// Bridge 复现智邦老版「合同修改」页保存。调用方负责回读核对。
-    pub(super) async fn save_contract_business_types(
+    /// 保存合同明细自定义列（业务类型、返利/运费、运费支付方式）：OpenAPI 没有
+    /// 可用的合同修改接口，只能经 Bridge 复现智邦老版「合同修改」页保存。
+    /// 调用方负责回读核对。
+    pub(super) async fn save_contract_detail_rows(
         &self,
         ord: &str,
-        rows: &[(i64, String)],
+        rows: &[super::contract_write::DetailRowWrite],
     ) -> Result<Value> {
         let Self::Live(live) = self else {
             return Err(unconfigured());
@@ -235,7 +236,7 @@ impl Catalog {
         let ord = ord
             .parse::<i64>()
             .map_err(|_| upstream("智邦合同内部 ID 无效"))?;
-        live.save_contract_business_types(ord, rows).await
+        live.save_contract_detail_rows(ord, rows).await
     }
 
     async fn contract_document(
@@ -1283,20 +1284,27 @@ impl LiveCatalog {
         parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))
     }
 
-    /// 通过 Bridge 的既有 Web 会话保存合同明细「业务类型」（OpenAPI 无法写入）。
+    /// 通过 Bridge 的既有 Web 会话保存合同明细自定义列（OpenAPI 无法写入）：
+    /// 业务类型 + 返利/运费四列 + 运费支付方式，按页面 dbname 批量 patch。
     /// 返回 Bridge 的保存报告；调用方仍需回读合同详情确认实际写入。
-    async fn save_contract_business_types(
+    async fn save_contract_detail_rows(
         &self,
         ord: i64,
-        rows: &[(i64, String)],
+        rows: &[super::contract_write::DetailRowWrite],
     ) -> Result<Value> {
         let body = json!({
             "rows": rows
                 .iter()
-                .map(|(row_id, business_type)| json!({
-                    "row_id": row_id,
-                    "business_type": business_type,
-                }))
+                .map(|row| {
+                    let mut value = json!({
+                        "row_id": row.row_id,
+                        "business_type": row.business_type,
+                    });
+                    if !row.fields.is_empty() {
+                        value["fields"] = json!(row.fields);
+                    }
+                    value
+                })
                 .collect::<Vec<_>>()
         });
         let mut http_status = None;

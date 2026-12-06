@@ -27,6 +27,13 @@ struct HeaderFields {
     recipient_phone: Option<String>,
 }
 
+/// 经 Bridge 补写的单行明细：业务类型为必填（Bridge 页面模型要求），其余列按需。
+pub(super) struct DetailRowWrite {
+    pub row_id: i64,
+    pub business_type: String,
+    pub fields: std::collections::BTreeMap<String, String>,
+}
+
 /// 行级建议性字段的数据来源：由 contract_payload 按快照组装。
 pub(super) struct DetailContext<'a> {
     /// 整单运费承担方式（freight_pay_mode）。
@@ -322,21 +329,14 @@ impl Settings {
             .is_some_and(|field| field == BUSINESS_TYPE_DBNAME)
     }
 
-    /// 按合同详情行 Id 生成业务类型写入列表：优先用商品编码+单位+数量匹配快照行，
-    /// 其次只按编码；匹配不到的行留给回读告警，不猜测。
-    pub(super) fn business_type_updates(
-        &self,
-        detail: &Value,
-        snapshot: &Snapshot,
-    ) -> Vec<(i64, String)> {
-        if !self.bridges_business_type() {
-            return Vec::new();
-        }
+    /// 合同详情行 Id 与快照行的配对：优先用商品编码+单位+数量，其次只按编码；
+    /// 匹配不到的行留给回读告警，不猜测。
+    fn detail_row_matches(&self, detail: &Value, snapshot: &Snapshot) -> Vec<(i64, usize)> {
         let Some(rows) = detail.get("contractlist").and_then(Value::as_array) else {
             return Vec::new();
         };
         let mut used = vec![false; snapshot.lines.len()];
-        let mut updates = Vec::new();
+        let mut matches = Vec::new();
         for row in rows {
             let Some(row_id) =
                 catalog::integer(&row["Id"]).or_else(|| catalog::integer(&row["id"]))
@@ -371,17 +371,130 @@ impl Settings {
                 continue;
             };
             used[index] = true;
+            matches.push((row_id, index));
+        }
+        matches
+    }
+
+    /// 经 Bridge 补写的明细列（OpenAPI 静默忽略的自定义列）。
+    fn bridged_detail_fields(&self) -> bool {
+        self.detail_fields.rebate_unit.is_some()
+            || self.detail_fields.rebate_total.is_some()
+            || self.detail_fields.freight_unit.is_some()
+            || self.detail_fields.freight_total.is_some()
+            || self.detail_fields.freight_pay_mode.is_some()
+    }
+
+    /// 行级 Bridge 写入值：与 `fill_detail_fields` 同一口径的两位小数文本。
+    /// 物流公司暂无数据源，映射保留但不写入值。
+    fn detail_bridge_values(
+        &self,
+        line: &Line,
+        snapshot: &Snapshot,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut fields = std::collections::BTreeMap::new();
+        let rebate = super::line_rebate_cents(snapshot, line);
+        for (field, value) in [
+            (
+                self.detail_fields.freight_unit.as_ref(),
+                (line.quantity > 0)
+                    .then(|| cents_text(unit_cents(line.freight_cents, line.quantity))),
+            ),
+            (
+                self.detail_fields.freight_total.as_ref(),
+                Some(cents_text(line.freight_cents)),
+            ),
+            (
+                self.detail_fields.rebate_unit.as_ref(),
+                rebate.and_then(|rebate| {
+                    (line.quantity > 0).then(|| cents_text(unit_cents(rebate, line.quantity)))
+                }),
+            ),
+            (
+                self.detail_fields.rebate_total.as_ref(),
+                rebate.map(cents_text),
+            ),
+            (
+                self.detail_fields.freight_pay_mode.as_ref(),
+                snapshot
+                    .freight_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|mode| !mode.is_empty())
+                    .map(str::to_owned),
+            ),
+        ] {
+            if let (Some(field), Some(value)) = (field, value) {
+                fields.insert(field.clone(), value);
+            }
+        }
+        fields
+    }
+
+    /// 按合同详情行 Id 生成 Bridge 明细写入列表：业务类型沿用既有口径
+    /// （未映射业务类型时回传页面当前值，避免整列被清空），其余列按需补写。
+    pub(super) fn detail_row_updates(
+        &self,
+        detail: &Value,
+        snapshot: &Snapshot,
+    ) -> Vec<DetailRowWrite> {
+        if !self.bridges_business_type() && !self.bridged_detail_fields() {
+            return Vec::new();
+        }
+        let rows = detail.get("contractlist").and_then(Value::as_array);
+        let mut updates = Vec::new();
+        for (row_id, index) in self.detail_row_matches(detail, snapshot) {
             let line = &snapshot.lines[index];
-            updates.push((
-                row_id,
-                if line.gift {
-                    self.gift_business_type_value().to_owned()
+            let business_type = if self.bridges_business_type() {
+                Some(if line.gift {
+                    self.gift_business_type_value()
                 } else {
-                    self.normal_business_type_value().to_owned()
-                },
-            ));
+                    self.normal_business_type_value()
+                })
+            } else {
+                rows.and_then(|rows| {
+                    rows.iter()
+                        .find(|row| catalog::integer(&row["Id"]) == Some(row_id))
+                        .and_then(|row| clean_text(&row[BUSINESS_TYPE_DBNAME]))
+                })
+            };
+            let Some(business_type) = business_type else {
+                continue;
+            };
+            updates.push(DetailRowWrite {
+                row_id,
+                business_type: business_type.to_owned(),
+                fields: self.detail_bridge_values(line, snapshot),
+            });
         }
         updates
+    }
+
+    /// 按合同详情行 Id 生成业务类型写入列表：优先用商品编码+单位+数量匹配快照行，
+    /// 其次只按编码；匹配不到的行留给回读告警，不猜测。
+    #[cfg(test)]
+    pub(super) fn business_type_updates(
+        &self,
+        detail: &Value,
+        snapshot: &Snapshot,
+    ) -> Vec<(i64, String)> {
+        if !self.bridges_business_type() {
+            return Vec::new();
+        }
+        self.detail_row_matches(detail, snapshot)
+            .into_iter()
+            .map(|(row_id, index)| {
+                let line = &snapshot.lines[index];
+                (
+                    row_id,
+                    if line.gift {
+                        self.gift_business_type_value().to_owned()
+                    } else {
+                        self.normal_business_type_value().to_owned()
+                    },
+                )
+            })
+            .collect()
     }
 
     pub(super) fn mapped_detail_labels(&self) -> Vec<(&'static str, &str)> {
@@ -1313,29 +1426,32 @@ async fn submit_order(
     // 建议性明细字段回查不一致：只记录告警，不拒绝关联。
     let mut advisory = settings.advisory_conflicts(&detail, &payload);
     let mut detail_warnings: Vec<String> = Vec::new();
-    // 明细「业务类型」：OpenAPI 静默忽略，需经 Bridge 补写后再回读核对。
-    let business_type_rows = settings.business_type_updates(&detail, &snapshot);
-    if !business_type_rows.is_empty() {
+    // 明细自定义列（业务类型、返利/运费、运费支付方式）：OpenAPI 静默忽略，
+    // 需经 Bridge 按页面列名补写后再回读核对。
+    let detail_rows = settings.detail_row_updates(&detail, &snapshot);
+    if !detail_rows.is_empty() {
         match catalog
-            .save_contract_business_types(&remote_id, &business_type_rows)
+            .save_contract_detail_rows(&remote_id, &detail_rows)
             .await
         {
             Ok(_) => {
                 detail = catalog.contract_detail(token, &remote_id).await?;
-                let mismatched: Vec<String> = business_type_rows
+                let mismatched: Vec<String> = detail_rows
                     .iter()
-                    .filter(|(row_id, wanted)| {
+                    .filter(|row| {
+                        let wanted = &row.business_type;
                         let saved = detail
                             .get("contractlist")
                             .and_then(Value::as_array)
                             .and_then(|rows| {
-                                rows.iter()
-                                    .find(|row| catalog::integer(&row["Id"]) == Some(*row_id))
+                                rows.iter().find(|saved| {
+                                    catalog::integer(&saved["Id"]) == Some(row.row_id)
+                                })
                             })
-                            .and_then(|row| clean_text(&row[BUSINESS_TYPE_DBNAME]));
+                            .and_then(|saved| clean_text(&saved[BUSINESS_TYPE_DBNAME]));
                         saved != Some(wanted.as_str())
                     })
-                    .map(|(row_id, wanted)| format!("行 {row_id} 应为「{wanted}」"))
+                    .map(|row| format!("行 {} 应为「{}」", row.row_id, row.business_type))
                     .collect();
                 if mismatched.is_empty() {
                     super::audit::contract(&order.number, "detail_business_type", "saved");
@@ -1346,13 +1462,15 @@ async fn submit_order(
                         mismatched.join("、")
                     ));
                 }
-                // 已通过专用通道写入并核对，不再按「智邦未回写明细字段」告警。
+                // 业务类型已用专用回读核对，不再按「智邦未回写明细字段」告警；
+                // 其余明细列用回写后的详情重做三态核对：缺键 / 回读为空 / 值不一致。
+                advisory = settings.advisory_conflicts(&detail, &payload);
                 advisory.retain(|(_, _, field)| *field != BUSINESS_TYPE_DBNAME);
             }
             Err(error) => {
                 super::audit::contract(&order.number, "detail_business_type", "failed");
                 detail_warnings.push(format!(
-                    "智邦合同明细业务类型写入失败：{}；请在智邦合同详情手工补填",
+                    "智邦合同明细自定义列写入失败：{}；请在智邦合同详情手工补填",
                     error.1
                 ));
             }
@@ -1816,6 +1934,80 @@ mod tests {
             .unwrap();
         assert!(!plain.bridges_business_type());
         assert!(plain.business_type_updates(&detail, &snapshot).is_empty());
+    }
+
+    #[test]
+    fn detail_row_updates_carry_six_bridge_columns_per_line() {
+        let settings = advisory_settings();
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "freight_mode": "客户承担客户自付", "rebate_bps": 0, "total_cents": 2400,
+            "product_rebate_per_unit_cents": {"1": 50},
+            "lines": [
+                {"product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "箱",
+                 "quantity": 2, "price_cents": 1200, "gift": false, "freight_cents": 300},
+                {"product_id": 2, "code": "TEST-B", "name": "搭赠商品", "unit": "箱",
+                 "quantity": 1, "price_cents": 0, "gift": true, "freight_cents": 100}
+            ]
+        }))
+        .unwrap();
+        let detail = json!({"contractlist": [
+            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
+             "sysIcusIInheritIdIidI4102": ""},
+            {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 1,
+             "sysIcusIInheritIdIidI4102": ""}
+        ]});
+        let rows = settings.detail_row_updates(&detail, &snapshot);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].row_id, 64);
+        assert_eq!(rows[0].business_type, "正常");
+        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4090"], "1.50");
+        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4091"], "3.00");
+        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4092"], "0.50");
+        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4093"], "1.00");
+        assert_eq!(
+            rows[0].fields["sysIcusIInheritIdIidI4088"],
+            "客户承担客户自付"
+        );
+        // 搭赠行不计返利，但运费照计。
+        assert_eq!(rows[1].row_id, 65);
+        assert_eq!(rows[1].business_type, "赠送");
+        assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4090"], "1.00");
+        assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4091"], "1.00");
+        assert!(!rows[1].fields.contains_key("sysIcusIInheritIdIidI4092"));
+        assert!(!rows[1].fields.contains_key("sysIcusIInheritIdIidI4093"));
+    }
+
+    #[test]
+    fn detail_row_updates_keep_page_business_type_when_not_mapped() {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"] = json!({
+            "freight_total": "sysIcusIInheritIdIidI4091",
+            "rebate_total": "sysIcusIInheritIdIidI4093"
+        });
+        let settings = Settings::configure(Some(config.to_string()))
+            .unwrap()
+            .unwrap();
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 2400,
+            "lines": [
+                {"product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "箱",
+                 "quantity": 2, "price_cents": 1200, "gift": false, "freight_cents": 300}
+            ]
+        }))
+        .unwrap();
+        let detail = json!({"contractlist": [
+            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
+             "sysIcusIInheritIdIidI4102": "正常"}
+        ]});
+        let rows = settings.detail_row_updates(&detail, &snapshot);
+        assert_eq!(rows.len(), 1);
+        // 未映射业务类型：回传页面当前值，避免整列被清空。
+        assert_eq!(rows[0].business_type, "正常");
+        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4091"], "3.00");
+        assert_eq!(rows[0].fields.len(), 2);
     }
 
     #[test]
