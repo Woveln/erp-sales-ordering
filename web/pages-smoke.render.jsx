@@ -10,6 +10,7 @@ import { Brand, SidebarToggle, WorkspaceNav } from './src/sidebar-nav.jsx'
 import { visibleNavigationGroups } from './src/navigation.js'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 import { ManualTermsSummary } from './src/manual-summary.jsx'
+import { FreightManagement } from './src/freight-management.jsx'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
 const api = async () => ({})
@@ -211,4 +212,67 @@ export function renderManualTermsSummary() {
 
 export function renderManualTermsSummaryEmpty() {
   return renderToString(<ManualTermsSummary disabled={false} onChange={() => {}} value={{ reason: '', prices: {}, gifts: [] }} />)
+}
+
+// ---------- Issue #25：手动行运费 + 运费清单名称化 ----------
+export function renderOrderLinesManualFreight() {
+  const items = [{ product_id: 2, product: { id: 2, name: '红糖馒头', code: 'DEMO-002', unit: '箱' },
+    quantity: 2, unit_id: 8, freight_unit_cents: 60, note: '', points: 0 }]
+  const quote = { lines: [
+    { product_id: 2, gift: false, name: '红糖馒头', code: 'DEMO-002', unit: '箱', quantity: 2,
+      price_cents: 8600, price_source: 'catalog', policy: null,
+      freight_unit_cents: 60, freight_cents: 120, freight_source: 'manual',
+      contract_detail: { ...lineDetail, business_type: '正常', gift_flag: '否', rebate_unit_cents: 172,
+        rebate_total_cents: 344, freight_unit_cents: 60, freight_total_cents: 120 } },
+  ] }
+  return renderToString(<OrderLinesTable items={items} quote={quote} quoteReady quoteStatus="ready"
+    expandedLines={{ 'row-0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+export function renderOrderLinesRuleFreight() {
+  const quote = { lines: [
+    { product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 10,
+      price_cents: 12345, price_source: 'scheme', policy: null,
+      freight_unit_cents: 120, freight_cents: 1200, freight_source: 'rule', contract_detail: lineDetail },
+  ] }
+  return renderToString(<OrderLinesTable items={lineItems} quote={quote} quoteReady quoteStatus="ready"
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+const freightRatePage = {
+  rates: [
+    { customer_id: 1, product_id: 1, unit_cents: 120, customer_name: '禾川商贸（模拟）',
+      product_name: '荞麦窝窝头', product_code: 'DEMO-001' },
+    { customer_id: 123, product_id: 456, unit_cents: 0, customer_name: null,
+      product_name: null, product_code: null },
+  ],
+  previous_offset: null, next_offset: 50,
+}
+const freightManualPage = {
+  // 后端字段名是 entries；旧版/测试替身用 records，两种都要能渲染。
+  entries: [
+    { id: 9, created_at: '2026-12-07T06:30:45+08:00', order_number: 'SO-20261207-0001',
+      customer_id: 1, customer_name: '禾川商贸（模拟）', product_id: 2, product_name: '红糖馒头',
+      product_code: 'DEMO-002', freight_unit_cents: 60, quantity: 2 },
+  ],
+  previous_offset: null, next_offset: 50,
+}
+
+export function renderFreightManagement() {
+  const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual') ? freightManualPage
+    : String(path).startsWith('/admin/freight') ? freightRatePage : [], error: null, refresh: () => {} })
+  return renderToString(<FreightManagement api={api} useResource={useResource} />)
+}
+
+export function renderFreightManagementLegacyRecords() {
+  const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual')
+    ? { records: freightManualPage.entries } : String(path).startsWith('/admin/freight') ? freightRatePage : [],
+    error: null, refresh: () => {} })
+  return renderToString(<FreightManagement api={api} useResource={useResource} />)
+}
+
+export function renderFreightManagementEmpty() {
+  const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual') ? { records: [] }
+    : String(path).startsWith('/admin/freight') ? { rates: [] } : [], error: null, refresh: () => {} })
+  return renderToString(<FreightManagement api={api} useResource={useResource} />)
 }

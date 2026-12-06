@@ -157,6 +157,8 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     .filter(line => !line.gift).map(line => ({
       product_id: line.product_id, product: line, quantity: line.quantity, fromSnapshot: true,
       unit_id: line.unit_id ?? null,
+      // 草稿/复制开单保留手填的每单位运费；快照里没有这个字段时按规则计算（null）。
+      freight_unit_cents: line.freight_unit_cents ?? null,
       note: line.note ?? '', points: line.points ?? 0,
       row_key: line.row_key ?? newRowKey(),
     })))
@@ -235,6 +237,12 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     if (!prices.length && !gifts.length) return undefined
     return { prices, gifts, reason: manual.reason }
   }
+  // items[] 只在用户真的手填了每单位运费时才带 freight_unit_cents，留空按规则计算。
+  // 必须定义在 input() 之前：input() 在渲染期就会被调用，晚于它的 const 会触发 TDZ。
+  const itemInput = item => ({ product_id: item.product_id, quantity: Number(item.quantity),
+    unit_id: item.unit_id ?? null, note: item.note?.trim() ?? '', points: Number(item.points || 0),
+    ...(item.freight_unit_cents != null ? { freight_unit_cents: item.freight_unit_cents } : {}) })
+  const lineInput = itemInput
   const headerInput = () => ({
     ...header,
     discount_value: moneyCents(header.discount_value || '0'),
@@ -245,8 +253,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     header: headerInput(), address: delivery ? address : '',
     delivery_method: deliveryMethod || undefined,
     freight_mode: freightMode || undefined,
-    items: items.map(i => ({ product_id: i.product_id, quantity: Number(i.quantity), unit_id: i.unit_id ?? null,
-      note: i.note?.trim() ?? '', points: Number(i.points || 0) })), remark,
+    items: items.map(itemInput), remark,
     manual_terms: manualInput(),
   })
   const canQuote = !!currentCustomer && items.length > 0
@@ -314,10 +321,8 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     setDraftSaved('')
     setRequestId(newId())
   }
-  const lineInput = item => ({ product_id: item.product_id, quantity: Number(item.quantity),
-    unit_id: item.unit_id ?? null, note: item.note?.trim() ?? '', points: Number(item.points || 0) })
   // 弹窗预览：把「当前明细 + 待加入的一行」按同一套入参试算，右侧只读展示后端返回的合同明细字段。
-  async function previewLine({ product: picked, quantity, unit_id, gift, price_cents, reason }) {
+  async function previewLine({ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents, reason }) {
     if (!currentCustomer) throw new Error('请先选择订货客户')
     const id = Number(picked.id)
     const base = manualInput() ?? { prices: [], gifts: [], reason: manual.reason }
@@ -329,7 +334,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       gifts: gift ? [...gifts, { product_id: id, quantity, source_product_id: null }] : gifts,
     }
     const nextItems = gift ? items : [...items.filter(item => Number(item.product_id) !== id),
-      { product_id: id, product: picked, quantity, unit_id, note: '', points: 0 }]
+      { product_id: id, product: picked, quantity, unit_id, freight_unit_cents: freight_unit_cents ?? null, note: '', points: 0 }]
     // 搭赠行不占 items：试算入参只带正常行，搭赠走 manual_terms.gifts，和提交时一致。
     const result = await api('/quote', {
       ...input(), request_id: newId(), items: nextItems.map(lineInput),
@@ -338,7 +343,8 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     return result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift
       && (!gift || line.rule_source === 'manual')) ?? null
   }
-  function addLineFromDialog({ product: picked, quantity, unit_id, gift, price_cents, baseline_cents: baselineCents, reason }) {
+  function addLineFromDialog({ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents: freightUnitCents,
+  baseline_cents: baselineCents, reason }) {
     const id = Number(picked.id)
     // 兜底：正常销售行已经在明细里就不再追加，避免绕过弹窗时静默替换成一行。
     // 搭赠分支不拦：同一商品可以既有销售行又有一条手工搭赠，重复搭赠只替换那一条。
@@ -357,7 +363,8 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         return
       }
       setItems(previous => [...previous.filter(item => Number(item.product_id) !== id),
-        { product_id: id, product: picked, quantity, unit_id, note: '', points: 0, row_key: newRowKey() }])
+        { product_id: id, product: picked, quantity, unit_id, freight_unit_cents: freightUnitCents ?? null,
+          note: '', points: 0, row_key: newRowKey() }])
       // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就清掉旧的调价记录，避免沿用上一行的手改价。
       if (manualCents != null) {
         setManual(previous => ({ ...previous, reason: reason || previous.reason,
@@ -434,6 +441,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         address: delivery ? address : '', delivery_method: deliveryMethod || null,
         freight_mode: freightMode || null, remark,
           items: items.map(item => ({ product_id: item.product_id, quantity: Number(item.quantity), unit_id: item.unit_id ?? null,
+          freight_unit_cents: item.freight_unit_cents ?? null,
           name: item.product.name, code: item.product.code, unit: item.product.unit,
           note: item.note ?? '', points: Number(item.points || 0) })),
         manual_terms: manualInput(),

@@ -4,7 +4,8 @@ import { canRemoveGiftLine, catalogExcludeFor, collectLineErrors, contractDetail
   contractDetailValue, duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
   giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualGiftIds, manualPriceDecision,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift,
-  shouldRequestQuote, topLevelErrorText, unitPriceOf } from './src/order-lines.js'
+  shouldRequestQuote, topLevelErrorText, unitPriceOf, parseFreightInput, freightInputState, freightRequestValue,
+  lineFreightOf, freightSourceLabel, freightLineText } from './src/order-lines.js'
 
 const items = [
   { product_id: 11 },
@@ -315,4 +316,64 @@ test('用户要求：正常销售模式重复添加给出明确提示，不静�
   assert.match(DUPLICATE_SALE_LINE_MESSAGE, /已有销售行/)
   assert.match(DUPLICATE_SALE_LINE_MESSAGE, /修改原行数量/)
   assert.match(DUPLICATE_SALE_LINE_MESSAGE, /赠送标记/)
+})
+
+// ---------- Issue #25：手动行运费 ----------
+test('#25 运费输入：两位小数校验，非负，超精度直接判无效', () => {
+  assert.deepEqual(parseFreightInput(''), { empty: true, cents: null, invalid: false })
+  assert.deepEqual(parseFreightInput(' 2.5 '), { empty: false, cents: 250, invalid: false })
+  assert.deepEqual(parseFreightInput('0'), { empty: false, cents: 0, invalid: false })
+  assert.deepEqual(parseFreightInput('12.30'), { empty: false, cents: 1230, invalid: false })
+  // 超过两位小数、负数、带字母都拒绝，避免静默四舍五入。
+  assert.equal(parseFreightInput('1.234').invalid, true)
+  assert.equal(parseFreightInput('-1').invalid, true)
+  assert.equal(parseFreightInput('abc').invalid, true)
+})
+
+test('#25 命中规则时手填爆红态，且仍可提交', () => {
+  const hit = freightInputState({ ruleUnitCents: 120, ruleKnown: true, text: '2.00' })
+  assert.equal(hit.conflict, true)
+  assert.equal(hit.overridden, true)
+  assert.equal(hit.invalid, false)
+  assert.match(hit.hint, /已命中规则 ¥1\.20\/单位，手动值将覆盖/)
+  // 爆红态不阻止提交：请求值就是手填值。
+  assert.equal(freightRequestValue(hit), 200)
+  // 与规则一致时不算覆盖，也不爆红。
+  const same = freightInputState({ ruleUnitCents: 120, ruleKnown: true, text: '1.20' })
+  assert.equal(same.conflict, false)
+  assert.equal(freightRequestValue(same), 120)
+})
+
+test('#25 未命中规则给可手填提示，清空回落到规则值与 0', () => {
+  const miss = freightInputState({ ruleUnitCents: null, ruleKnown: true, text: '' })
+  assert.equal(miss.hint, '该客户此商品没有运费规则，可手动填写')
+  assert.equal(miss.overridden, false)
+  assert.equal(miss.cents, 0)
+  assert.equal(freightRequestValue(miss), undefined)
+  // 有规则时清空 = 回落到规则值，且不带 freight_unit_cents（没手填就不进请求）。
+  const empty = freightInputState({ ruleUnitCents: 120, ruleKnown: true, text: '' })
+  assert.equal(empty.cents, 120)
+  assert.equal(empty.overridden, false)
+  assert.match(empty.hint, /按规则 ¥1\.20\/单位/)
+  assert.equal(freightRequestValue(empty), undefined)
+  // 旧后端没有运费来源字段时不做命中判断，只按手动值算。
+  const legacy = freightInputState({ ruleUnitCents: null, ruleKnown: false, text: '0.60' })
+  assert.equal(legacy.conflict, false)
+  assert.equal(freightRequestValue(legacy), 60)
+  assert.equal(freightRequestValue(freightInputState({ ruleKnown: true, text: '1.234' })), undefined)
+})
+
+test('#25 行运费：来源与每单位金额优先取行级字段，旧后端回退合同明细', () => {
+  const manual = lineFreightOf({ freight_unit_cents: 60, freight_cents: 120, freight_source: 'manual' })
+  assert.deepEqual(manual, { unitCents: 60, totalCents: 120, source: 'manual' })
+  assert.equal(freightSourceLabel(manual.source), '手动')
+  const rule = lineFreightOf({ freight_unit_cents: 120, freight_cents: 1200, freight_source: 'rule' })
+  assert.equal(freightSourceLabel(rule.source), '规则')
+  // 旧后端：只有 contract_detail 映射值。
+  const legacy = lineFreightOf({ contract_detail: { configured: true, freight_unit_cents: 120, freight_total_cents: 240 } })
+  assert.deepEqual(legacy, { unitCents: 120, totalCents: 240, source: 'rule' })
+  assert.deepEqual(lineFreightOf(null), { unitCents: null, totalCents: null, source: 'none' })
+  assert.equal(freightLineText(manual, 2), '手动运费 ¥0.60/单位 × 2 = ¥1.20（覆盖规则运费）')
+  assert.equal(freightLineText(rule, 10), '规则运费 ¥1.20/单位 × 10 = ¥12.00')
+  assert.equal(freightLineText(null, 10), '')
 })
