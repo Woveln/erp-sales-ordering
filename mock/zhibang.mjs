@@ -105,9 +105,22 @@ function decodeWebForm(text) {
 // 老版「合同修改」页保存协议：列名/单元格用控制字符连接，后端按 Id 回写明细字段。
 const LEGACY_FIELD_SEP = '\u0001\u0003'
 const LEGACY_ROW_SEP = '\u0002\u0004'
-const LEGACY_COLUMNS = [
-  'id', 'ord', 'title', 'Order1', 'Unit', 'num1', 'money1', 'IsGift', 'sysIcusIInheritIdIidI4102',
+// 合同明细自定义列（单件/合计返利、单件/合计运费、物流公司、运费支付方式）与业务类型：
+// 只能经老版「合同修改」页按 dbname 保存，OpenAPI 的 contract/add 会静默忽略。
+const BRIDGED_DETAIL_COLUMNS = [
+  'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093',
+  'sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
+  'sysIcusIInheritIdIidI4023', 'sysIcusIInheritIdIidI4088',
 ]
+const BUSINESS_TYPE_COLUMN = 'sysIcusIInheritIdIidI4102'
+const LEGACY_COLUMNS = [
+  'id', 'ord', 'title', 'Order1', 'Unit', 'num1', 'money1', 'IsGift', BUSINESS_TYPE_COLUMN,
+  ...BRIDGED_DETAIL_COLUMNS,
+]
+// 测试钩子：备注含该标记的合同，详情里故意缺 `sysIcusIInheritIdIidI4092` 列，
+// 用于验证开单侧落到 `detail_field_missing`（实例不接受某个明细键的场景）。
+const DROP_MARKER = 'MOCK-DROP-4092'
+const DROPPED_COLUMN = 'sysIcusIInheritIdIidI4092'
 
 export function createMock({ user = 'mock', password = 'mock-password', log = console.log,
   contractListJsonText = false } = {}) {
@@ -139,6 +152,15 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         ]),
       },
     }
+    // 明细行单元格按 dbname 取当前值，让 Bridge 只 patch 传入列、其余列原样回传。
+    page.contractlist.rows = contract.items.map(line => LEGACY_COLUMNS.map(dbname => {
+      if (dbname === BUSINESS_TYPE_COLUMN) return line.businessType ?? ''
+      if (BRIDGED_DETAIL_COLUMNS.includes(dbname)) return (line.detail ?? {})[dbname] ?? ''
+      return {
+        id: line.Id, ord: contract.id, title: line.ProductName, Order1: line.ProductCode,
+        Unit: line.productUnitName, num1: line.Num, money1: line.Price, IsGift: '否',
+      }[dbname] ?? ''
+    }))
     return '<html><head><script>window.PageInitParams[0]=' + JSON.stringify(page) +
       ';</script></head><body>合同修改</body></html>'
   }
@@ -250,8 +272,13 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         if (!line) {
           return rawReply('<ajaxscript>(app||parent.app).PopMessage("明细行不存在。")</ajaxscript>')
         }
-        if (row.sysIcusIInheritIdIidI4102 !== undefined) {
-          line.businessType = row.sysIcusIInheritIdIidI4102
+        if (row[BUSINESS_TYPE_COLUMN] !== undefined) {
+          line.businessType = row[BUSINESS_TYPE_COLUMN]
+        }
+        for (const dbname of BRIDGED_DETAIL_COLUMNS) {
+          if (row[dbname] !== undefined) {
+            line.detail = { ...line.detail, [dbname]: row[dbname] }
+          }
         }
       }
       return rawReply('<ajaxscript>(app||parent.app).PopMessage("保存成功");window.location.href=' +
@@ -398,18 +425,20 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           ...(Points === undefined ? {} : { Jf: String(Points) }),
           taxRate: line.TaxRate, isTax: line.IsTax,
           IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',
-        })).map(line => ({ ...line,
-          // 生产实测：明细自定义字段键为 sysIcusIInheritIdIidI<id>，contract/add 静默忽略后
-          // 详情固定返回空字符串；IsGift 为内置键，固定「否」。
-          sysIcusIInheritIdIidI4088: '',
-          sysIcusIInheritIdIidI4089: '',
-          sysIcusIInheritIdIidI4090: '',
-          sysIcusIInheritIdIidI4091: '',
-          sysIcusIInheritIdIidI4092: '',
-          sysIcusIInheritIdIidI4093: '',
-          sysIcusIInheritIdIidI4023: '',
-          sysIcusIInheritIdIidI4102: line.businessType ?? '',
-          sysIcusIInheritIdIidI4103: '', IsGift: '否' })),
+        })).map(line => {
+          // contract/add 静默忽略明细自定义列；只有老版保存页写过的值才回读得到。
+          const row = { ...line,
+            sysIcusIInheritIdIidI4088: '', sysIcusIInheritIdIidI4089: '',
+            sysIcusIInheritIdIidI4090: '', sysIcusIInheritIdIidI4091: '',
+            sysIcusIInheritIdIidI4092: '', sysIcusIInheritIdIidI4093: '',
+            sysIcusIInheritIdIidI4023: '', sysIcusIInheritIdIidI4103: '',
+            ...(line.detail ?? {}),
+            [BUSINESS_TYPE_COLUMN]: line.businessType ?? '',
+            IsGift: '否' }
+          // 测试钩子：实例不接受该明细列时，详情里整个键都不出现。
+          if ((contract.remark ?? '').includes(DROP_MARKER)) delete row[DROPPED_COLUMN]
+          return row
+        }),
       },
     })
   }

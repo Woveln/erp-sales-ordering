@@ -1924,18 +1924,12 @@ fn line_rebate_cents(snapshot: &Snapshot, line: &Line) -> Option<i64> {
     if line.gift {
         return None;
     }
-    let per_unit = snapshot
-        .product_rebate_per_unit_cents
-        .get(&line.product_id)
-        .and_then(|value| if *value != 0 { Some(*value) } else { None });
-    if let Some(per_unit) = per_unit {
+    // 写与不写要分开：无规则返回 None（合同里不出现这一列），
+    // 规则命中但算出来是零仍返回 Some(0)，按 0.00 落库。
+    if let Some(per_unit) = snapshot.product_rebate_per_unit_cents.get(&line.product_id) {
         return Some(per_unit * line.quantity);
     }
-    let bps = snapshot
-        .product_rebate_bps
-        .get(&line.product_id)
-        .copied()
-        .unwrap_or(0);
+    let bps = snapshot.product_rebate_bps.get(&line.product_id)?;
     Some((line.price_cents * line.quantity - line.discount_cents) * bps / 10_000)
 }
 

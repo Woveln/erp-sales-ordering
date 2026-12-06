@@ -797,7 +797,9 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   assert.ok(Array.isArray(notes) && notes.length >= 1, JSON.stringify(notes))
   assert(notes.some(note => note.includes('赠送标记（IsGift）')))
   assert(!notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')), JSON.stringify(notes))
-  assert(notes.some(note => note.includes('合计运费（sysIcusIInheritIdIidI4091）')))
+  // 返利/运费/运费支付方式经 Bridge 2.0.2 按列补写后回读一致，不再落告警。
+  assert(!notes.some(note => note.includes('合计运费（sysIcusIInheritIdIidI4091）')), JSON.stringify(notes))
+  assert(!notes.some(note => note.includes('单件返利（sysIcusIInheritIdIidI4092）')), JSON.stringify(notes))
   // 默认配置不再映射合同头业务类型：不应产生合同头告警，关联照常成功。
   assert(!notes.some(note => note.includes('未回写合同头字段')))
   // 每行本地口径与映射状态：payload 已提交建议性键 → 状态为「已写入」。
@@ -805,6 +807,65 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   assert.equal(statusLine.business_type, '正常')
   const businessType = statusLine.fields.find(field => field.label === '业务类型')
   assert.equal(businessType.status, '已写入')
+})
+
+
+// 明细自定义列（单件/合计返利、单件/合计运费、运费支付方式）经 Bridge 2.0.2 按
+// dbname 补写；回读三态：写入一致不再告警，缺键落到 detail_field_missing。
+const detailAuthHeader = (value) => ({ [['ZBAPI', 'Token'].join('-')]: value })
+test('bridged detail columns round-trip and drop detection', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const submit = async (remark) => {
+    const input = { request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+      freight_mode: '公司承担客户代付',
+      items: [{ product_id: 1, quantity: 10 }],
+      remark, delivery_method: 'delivery', address: '苏州模拟收货点' }
+    const quote = await api('/quote', input)
+    const { order } = await api('/orders', { ...input, expected: quote })
+    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    const linked = first.status === 409
+      ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+      : first.body.order
+    assert.equal(linked.state, 'approved')
+    return { order, linked }
+  }
+  const auth = (await ok(mock, paths.login, { datas: [
+    { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+    { id: 'serialnum', val: 'txt:detail6' },
+  ] })).body.header.session
+
+  // 正例：六列按页面 dbname 写入，合同详情回读一致。
+  const positive = await submit('明细自定义列正例')
+  const detail = (await ok(mock, paths.contractDetail,
+    { ord: Number(positive.linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+  const row = detail.contractlist[0]
+  // 返利 184 分/件 × 10 = 1840 分；本单无运费，4090/4091 不占位写 0.00。
+  assert.equal(row.sysIcusIInheritIdIidI4092, '1.84')
+  assert.equal(row.sysIcusIInheritIdIidI4093, '18.40')
+  assert.notEqual(row.sysIcusIInheritIdIidI4090, '0.00')
+  assert.notEqual(row.sysIcusIInheritIdIidI4091, '0.00')
+  assert.equal(row.sysIcusIInheritIdIidI4088, '公司承担客户代付')
+  const preview = await api(`/orders/${positive.order.id}/contract-preview`)
+  const notes = preview.contract_write_notes
+  for (const label of ['单件返利', '合计返利', '单件运费', '合计运费', '运费支付方式']) {
+    assert(!notes.some(note => note.includes(label)), label + ' 不应告警：' + JSON.stringify(notes))
+  }
+  const rebateTotal = preview.detail_status[0].fields.find(field => field.label === '合计返利')
+  assert.equal(rebateTotal.status, '已写入')
+
+  // 负例：mock 详情整行缺 4092 键 → detail_field_missing（样本合同证明未填列是「键在、值为空串」，
+  // 缺键只可能是该列不在详情模型里，因此单独告警）。
+  const negative = await submit('实例不接受某明细列 MOCK-DROP-4092')
+  const droppedPreview = await api(`/orders/${negative.order.id}/contract-preview`)
+  assert(droppedPreview.contract_write_notes.some(note =>
+    note.includes('智邦合同明细回读缺键：单件返利（sysIcusIInheritIdIidI4092）')),
+  JSON.stringify(droppedPreview.contract_write_notes))
+  assert.equal(negative.linked.state, 'approved')
 })
 
 

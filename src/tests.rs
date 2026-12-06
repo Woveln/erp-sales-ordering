@@ -10,6 +10,41 @@ use std::io::{Cursor, Read};
 use tower::ServiceExt;
 use zip::ZipArchive;
 
+/// Bridge 明细保存的返回边界：调用方拿到的是拆出来的 report，
+/// `bridge_skip_notes` 必须能从这个形状读到跳过原因。
+#[test]
+fn bridge_detail_save_boundary_exposes_skip_notes() {
+    let envelope = serde_json::json!({
+        "ok": true,
+        "report": {
+            "ord": 46, "saved": true, "attempts": 1, "rows": [],
+            "notes": ["明细列 sysIcusIInheritIdIidI9999 已跳过"]
+        }
+    });
+    let report = catalog::detail_fields_report(envelope).expect("信封合法时应返回 report");
+    assert!(report.get("ok").is_none(), "调用方拿到的是 report 本身");
+    assert_eq!(report["saved"], serde_json::json!(true));
+    assert_eq!(
+        contract_write::bridge_skip_notes(&report),
+        vec!["明细列 sysIcusIInheritIdIidI9999 已跳过".to_owned()]
+    );
+
+    // 没有跳过项：不产生告警。
+    let clean = catalog::detail_fields_report(serde_json::json!({
+        "ok": true, "report": {"ord": 46, "saved": true, "attempts": 1, "rows": []}
+    }))
+    .expect("信封合法时应返回 report");
+    assert!(contract_write::bridge_skip_notes(&clean).is_empty());
+
+    // Bridge 没确认保存：报错，不返回半成品 report。
+    assert!(
+        catalog::detail_fields_report(serde_json::json!({
+            "ok": true, "report": {"ord": 46, "saved": false}
+        }))
+        .is_err()
+    );
+}
+
 #[tokio::test]
 async fn typed_rebates_are_calculated_and_reported_independently() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
