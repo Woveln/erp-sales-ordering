@@ -236,13 +236,31 @@ test('#21 回归：只有手工赠品能移除，自动搭赠不给入口', () =
     gifts: [{ product_id: 3, quantity: 2, source_product_id: null }, { product_id: 4, quantity: 1, source_product_id: null }] }
   const ids = manualGiftIds(manual)
   assert.deepEqual([...ids], [3, 4])
-  assert.equal(canRemoveGiftLine({ product_id: 3, gift: true }, ids), true)
+  assert.equal(canRemoveGiftLine({ product_id: 3, gift: true, rule_source: 'manual' }, ids), true)
   // 规则算出来的自动搭赠不在 manual_terms.gifts 里，永远没有移除入口。
   assert.equal(canRemoveGiftLine({ product_id: 9, gift: true, policy: '满 10 箱赠 2 个' }, ids), false)
   // 正常销售行也不是赠品行。
-  assert.equal(canRemoveGiftLine({ product_id: 3, gift: false }, ids), false)
-  assert.equal(canRemoveGiftLine({ product_id: 3, gift: true }, null), false)
+  assert.equal(canRemoveGiftLine({ product_id: 3, gift: false, rule_source: 'manual' }, ids), false)
+  assert.equal(canRemoveGiftLine({ product_id: 3, gift: true, rule_source: 'manual' }, null), false)
   assert.equal(manualGiftIds(null).size, 0)
+})
+
+test('质检 B1：同品自动搭赠与手工搭赠并存时只认手工那条，绕过入口调用也不删东西', () => {
+  const manual = { reason: '客户要试吃', prices: { 1: '90.00' }, gifts: [{ product_id: 1, quantity: 3, source_product_id: null }] }
+  const ids = manualGiftIds(manual)
+  // 同一 product_id 的两条赠品行：自动行（rule_source 为规则来源）没有入口，手工行有。
+  const autoLine = { product_id: 1, gift: true, rule_source: 'rule', policy: '满 10 箱赠 2 箱', quantity: 2 }
+  const manualLine = { product_id: 1, gift: true, rule_source: 'manual', quantity: 3 }
+  assert.equal(canRemoveGiftLine(autoLine, ids), false)
+  assert.equal(canRemoveGiftLine(manualLine, ids), true)
+  // 真被误点（回调被绕过）时，removeGiftLine 的入口判定会拦住自动行：gifts 一条不动。
+  const guard = line => (canRemoveGiftLine(line, ids) ? removeManualGift(manual, line.product_id) : manual)
+  assert.equal(guard(autoLine), manual)
+  assert.deepEqual(guard(autoLine).gifts, [{ product_id: 1, quantity: 3, source_product_id: null }])
+  // 点手工行只删手工那一条，自动搭赠属于规则结果、不在 manual_terms.gifts 里，天然保留。
+  const afterManual = guard(manualLine)
+  assert.deepEqual(afterManual.gifts, [])
+  assert.equal(afterManual.reason, '客户要试吃')
 })
 
 test('#21 回归：移除手工赠品只删那一行，摘要与原因跟着收敛', () => {

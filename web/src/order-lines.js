@@ -246,10 +246,10 @@ export function manualTermsSummary(manual = null) {
 }
 
 /**
- * 手工赠品判定（#21 回归）：撤掉「手工调价与搭赠」面板后，单据里只剩表单自己的
- * `manual_terms.gifts` 知道哪些搭赠是人工加的；规则算出来的自动搭赠只出现在试算
- * 返回的 `lines` 里，从不写进 `manual_terms.gifts`。因此按商品 ID 集合对位：在集合
- * 里的赠品行才能撤，自动赠品行一律不给入口，避免误删规则结果。
+ * 手工赠品判定（#21 回归 + PR #22 B1）：撤掉「手工调价与搭赠」面板后，单据里只剩
+ * 表单自己的 `manual_terms.gifts` 知道哪些搭赠是人工加的；规则算出来的自动搭赠只出现在
+ * 试算返回的 `lines` 里，从不写进 `manual_terms.gifts`。因此用商品 ID 集合对位，
+ * 再叠加行上的 rule_source === 'manual'：同一商品既有自动行又有手工行时只认手工那条。
  */
 export function manualGiftIds(manual = null) {
   const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
@@ -258,6 +258,10 @@ export function manualGiftIds(manual = null) {
 
 export function canRemoveGiftLine(line, manualGiftIds = null) {
   if (!line?.gift) return false
+  // 同一商品可能同时有规则自动搭赠和手工搭赠两条，光看商品 ID 会两条都命中。
+  // 试算返回的赠品行里，手工搭赠带 rule_source === 'manual'，规则自动搭赠没有这个值，
+  // 所以入口必须同时满足「行本身是手工来源」和「商品在 manual_terms.gifts 里」。
+  if (line.rule_source !== 'manual') return false
   if (!(manualGiftIds instanceof Set)) return false
   return manualGiftIds.has(line.product_id)
 }
