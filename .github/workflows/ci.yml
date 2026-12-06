@@ -159,20 +159,27 @@ jobs:
       contents: read
       packages: read
     steps:
+      # 计算 ACR 标签要跑仓库里的 scripts/release-tags.sh、读 Cargo.toml：每个 job 都是全新
+      # runner，工作区为空，所以必须先拉取代码（PR 事件下本 job 被跳过，容易漏掉）。
+      # 默认检出触发事件的 ref，与 image job 相同，配合同样的 GITHUB_* 环境变量得到同样的标签。
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       # 双仓发布：GHCR 与 ACR 都是必需目标，任一缺配置直接失败，不静默跳过。
       - name: 校验双仓配置齐全
         env:
           MIRROR_IMAGE: ${{ vars.MIRROR_IMAGE }}
           MIRROR_USERNAME: ${{ secrets.MIRROR_USERNAME }}
           MIRROR_PASSWORD: ${{ secrets.MIRROR_PASSWORD }}
-          TAGS: ${{ needs.image.outputs.tags }}
+          SUFFIXES: ${{ needs.image.outputs.suffixes }}
         run: |
           set -eu
           missing=""
           [ -n "${MIRROR_IMAGE}" ] || missing="${missing} Variables.MIRROR_IMAGE"
           [ -n "${MIRROR_USERNAME}" ] || missing="${missing} Secrets.MIRROR_USERNAME"
           [ -n "${MIRROR_PASSWORD}" ] || missing="${missing} Secrets.MIRROR_PASSWORD"
-          [ -n "${TAGS}" ] || missing="${missing} image.tags"
+          [ -n "${SUFFIXES}" ] || missing="${missing} image.suffixes"
           if [ -n "${missing}" ]; then
             echo "缺少双仓发布配置：${missing}" >&2
             echo "请在仓库 Settings → Secrets and variables → Actions 补齐。" >&2

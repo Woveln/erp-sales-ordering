@@ -201,4 +201,27 @@ if grep -q 'metadata-action' "$WF"; then
 fi
 ok 'image/mirror 标签同源（完整引用）且无重复语义'
 
+# 14. 工作流接线：执行仓库脚本/读 Cargo.toml 的 job 必须先 actions/checkout。
+#     PR 事件下 mirror 会被跳过，Actions 仍显示成功，所以这里用结构断言守住。
+CASE='工作流接线检查（ci.yml）'
+command -v ruby >/dev/null 2>&1 || die "$CASE 需要 Ruby 标准库 yaml，当前环境没有 ruby"
+ruby scripts/check-workflow-checkout.rb "$WF" >"$WORK/wiring.log" 2>&1 \
+  || die "$CASE 未通过：$(cat "$WORK/wiring.log")"
+ok "$CASE → 执行脚本的步骤之前都有 actions/checkout"
+
+CASE='工作流接线检查（负向：故意缺 checkout）'
+cat >"$WORK/ci-broken.yml" <<'YAML'
+jobs:
+  mirror:
+    steps:
+      - name: 计算 ACR 标签（完整引用）
+        run: bash scripts/release-tags.sh --repo example Cargo.toml
+YAML
+if ruby scripts/check-workflow-checkout.rb "$WORK/ci-broken.yml" >"$WORK/wiring-bad.log" 2>&1; then
+  die "$CASE 应失败，实际通过"
+fi
+grep -q '没有 actions/checkout' "$WORK/wiring-bad.log" \
+  || die "$CASE 的失败信息不明确"
+ok "$CASE → 缺 checkout 的 job 被拦下"
+
 printf '\nrelease-tags 场景验证通过：%s 项\n' "$passed"
