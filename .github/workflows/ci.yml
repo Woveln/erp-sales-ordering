@@ -20,7 +20,7 @@ env:
 
   # 三层 e2e 用的固定版本 Bridge 二进制。按 digest 固定，升级 Bridge 时改这一行。
   # 该包已公开，可匿名拉取；镜像本身是 scratch，没有 shell/curl，只能 docker cp 出来跑。
-  BRIDGE_IMAGE: ghcr.io/woveln/zhibang-bridge@sha256:cb37b0a42aadcb8ac9bd1a12f11cdb5054a2db59a79d04ec2bb1c94d5c2a8806
+  BRIDGE_IMAGE: ghcr.io/woveln/zhibang-bridge@sha256:4d9b5867a3e1291768f9a8fcfc62903a0be88108dcbc3466001d95b252ff8fc8
 
 jobs:
   check:
