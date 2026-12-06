@@ -2,10 +2,12 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
 import './ui.css'
-import { Chip, DateRange, Field, InfoTip, SearchField, Tooltip } from './ui.jsx'
+import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, lineContractTotals, linePriceState,
   priceSourceClass, priceSourceHint, quoteErrorText } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
+import { WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
+import { readSidebarCollapsed, workspaceClass, writeSidebarCollapsed } from './sidebar-state.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
@@ -114,27 +116,6 @@ async function downloadExcel(path, fallback) {
   link.click()
   link.remove()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
-function Icon({ name }) {
-  const paths = {
-    plus: 'M12 5v14M5 12h14',
-    orders: 'M6 4h12v16H6zM9 8h6m-6 4h6m-6 4h4',
-    draft: 'M14 3H6v18h12v-6M14 3v5h5M14 3l5 5M9 11h4m-4 4h2m3 2 1-4 4-4 2 2-4 4-3 2Z',
-    rules: 'M4 7h16M4 17h16M8 4v6m8 4v6',
-    menu: 'M4 6h16M4 12h16M4 18h16',
-    user: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2m12-14a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z',
-    gift: 'M4 11h16v9H4zM3 7h18v4H3zm9 0v13M12 7c-6 0-6-5-3-5 2 0 3 3 3 5Zm0 0c6 0 6-5 3-5-2 0-3 3-3 5Z',
-    chart: 'M4 4v16h16M8 16v-4m5 4V9m5 7V6',
-    arrow: 'M6 12h12m-5-5 5 5-5 5',
-    search: 'M16 16l4 4M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z',
-    close: 'm6 6 12 12M18 6 6 18',
-    boxes: 'm12 3 8 4.5v9L12 21l-8-4.5v-9L12 3ZM4 7.5l8 4.5 8-4.5M12 12v9M8 5.2l8 4.6',
-    settings: 'M12 8.2a3.8 3.8 0 1 0 0 7.6 3.8 3.8 0 0 0 0-7.6Zm0-5 1 .2.7 2.2 2 .8 2-1.1.8.7-.5 2.2 1.4 1.6-1.4 1.6.5 2.2-.8.7-2-1.1-2 .8-.7 2.2-1 .2-1-.2-.7-2.2-2-.8-2 1.1-.8-.7.5-2.2-1.4-1.6 1.4-1.6-.5-2.2.8-.7 2 1.1 2-.8.7-2.2Z',
-    refresh: 'M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4',
-  }
-  return <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.55"
-    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>
 }
 
 function Empty({ text }) {
@@ -1432,17 +1413,6 @@ function App() {
   return <Workspace key={identity.username} identity={identity} signOut={signOut} notice={notice} />
 }
 
-function WorkspaceNav({ entries, page, labels, collapsed = false, onNavigate }) {
-  return <nav className="workspace-nav" aria-label="主导航">
-    {entries.map(([key, label, icon]) => {
-      const text = labels[key] ?? label
-      return <button type="button" aria-current={key === page ? 'page' : undefined}
-        key={key} title={collapsed ? text : undefined} aria-label={collapsed ? text : undefined}
-        onClick={() => onNavigate(key)}><Icon name={icon} /><span className="nav-label">{text}</span></button>
-    })}
-  </nav>
-}
-
 function Workspace({ identity, signOut, notice }) {
   const [page, setPage] = useState(identity.can_open_order ? 'new' : 'orders')
   const [orderId, setOrderId] = useState(null)
@@ -1452,14 +1422,13 @@ function Workspace({ identity, signOut, notice }) {
   const canDraft = identity.staff && identity.can_open_order
   const [reportRefresh, setReportRefresh] = useState(0)
   const [menuOpen, setMenuOpen] = useState(false)
-  // 桌面端侧边栏可收成图标栏，把宽度让给明细表；状态记在 localStorage，刷新和换页保持。
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    if (typeof window === 'undefined') return false
-    try { return window.localStorage.getItem('workspace:sidebar-collapsed') === '1' } catch { return false }
-  })
+  // 桌面端侧边栏默认收成图标栏，把宽度让给明细表；用户显式展开/收起的选择记在 localStorage，
+  // 刷新和换页保持。移动端在窄屏用抽屉导航，不受这个状态影响。
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
+    readSidebarCollapsed(typeof window === 'undefined' ? null : window.localStorage))
   const toggleSidebar = () => setSidebarCollapsed(previous => {
     const next = !previous
-    try { window.localStorage.setItem('workspace:sidebar-collapsed', next ? '1' : '0') } catch { /* 隐私模式下不记忆 */ }
+    writeSidebarCollapsed(window.localStorage, next)
     return next
   })
   const drawer = useRef(null)
@@ -1504,7 +1473,7 @@ function Workspace({ identity, signOut, notice }) {
     setMenuOpen(true)
   }
 
-  return <div className={'workspace' + (sidebarCollapsed ? ' is-sidebar-collapsed' : '')}>
+  return <div className={workspaceClass(sidebarCollapsed)}>
     <a className="skip-link" href="#page-title">跳到主要内容</a>
     <aside className="sidebar" id="workspace-nav-panel">
       <Brand />
@@ -1528,10 +1497,7 @@ function Workspace({ identity, signOut, notice }) {
       <header className="top">
         <button type="button" className="icon-button nav-toggle menu-toggle" aria-label="打开导航"
           aria-controls="workspace-menu" aria-expanded={menuOpen} onClick={openMenu}><Icon name="menu" /></button>
-        <button type="button" className="icon-button nav-toggle sidebar-toggle"
-          aria-controls="workspace-nav-panel" aria-expanded={!sidebarCollapsed}
-          aria-label={sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'}
-          title={sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'} onClick={toggleSidebar}><Icon name="menu" /></button>
+        <SidebarToggle collapsed={sidebarCollapsed} onToggle={toggleSidebar} />
         <strong className="workspace-label">{workspaceLabel}</strong>
         <div className="session-controls"><span className="session-icon"><Icon name="user" /></span>
           <span className="session-name" title={identity.username}>{identity.username}</span>

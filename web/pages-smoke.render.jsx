@@ -6,6 +6,8 @@ import { PolicyImport } from './src/policy-import.jsx'
 import { ZhibangSettings, connectionTestText } from './src/zhibang-settings.jsx'
 import { OrderLinesTable } from './src/order-lines-table.jsx'
 import { AddLineDialog } from './src/order-line-dialog.jsx'
+import { SidebarToggle, WorkspaceNav } from './src/sidebar-nav.jsx'
+import { readSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
 const api = async () => ({})
@@ -111,4 +113,27 @@ export function renderOrderLinesUnconfigured() {
 export function renderAddLineDialog() {
   return renderToString(<AddLineDialog open onClose={() => {}} onConfirm={() => {}}
     previewLine={async () => null} api={async () => []} useResource={okResource([])} customerId={1} canManual />)
+}
+
+const navEntries = [['new', '开销售单', 'plus'], ['orders', '订单管理', 'orders']]
+const emptyStorage = () => ({ getItem: () => null })
+
+// 用户 2026-12-06 的要求：无 localStorage 记录时开单页侧栏默认收起（68px 图标栏）。
+export function renderWorkspaceSidebarWithoutStorage() {
+  return renderWorkspaceSidebar(emptyStorage())
+}
+
+// 用户显式展开过（存储里是 '0'）时刷新仍保持展开。
+export function renderWorkspaceSidebarExpanded() {
+  return renderWorkspaceSidebar({ getItem: () => '0' })
+}
+
+function renderWorkspaceSidebar(storage) {
+  const collapsed = readSidebarCollapsed(storage)
+  return renderToString(<div className={workspaceClass(collapsed)}>
+    <aside className="sidebar" id="workspace-nav-panel">
+      <WorkspaceNav entries={navEntries} page="new" labels={{}} collapsed={collapsed} onNavigate={() => {}} />
+    </aside>
+    <SidebarToggle collapsed={collapsed} onToggle={() => {}} />
+  </div>)
 }

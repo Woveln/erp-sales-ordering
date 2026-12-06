@@ -145,3 +145,21 @@ test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {
   assert.doesNotMatch(html, /业务类型/)
   assert.doesNotMatch(html, /未配置/)
 })
+
+test('侧边栏无存储时默认收起，显式展开后才保持展开', () => {
+  const collapsed = ui.renderWorkspaceSidebarWithoutStorage()
+  assert.match(collapsed, /class="workspace is-sidebar-collapsed"/)
+  // 收起态靠图标按钮的 title / aria-label 保留名称，且切换按钮提示「展开侧边栏」。
+  assert.match(collapsed, /title="开销售单"/)
+  assert.match(collapsed, /aria-label="开销售单"/)
+  assert.match(collapsed, /aria-expanded="false"/)
+  assert.match(collapsed, /title="展开侧边栏"/)
+  assert.match(collapsed, /aria-controls="workspace-nav-panel"/)
+
+  const expanded = ui.renderWorkspaceSidebarExpanded()
+  assert.match(expanded, /class="workspace"/)
+  assert.doesNotMatch(expanded, /is-sidebar-collapsed/)
+  assert.doesNotMatch(expanded, /title="开销售单"/)
+  assert.match(expanded, /aria-expanded="true"/)
+  assert.match(expanded, /title="收起侧边栏"/)
+})
