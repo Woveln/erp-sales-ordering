@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { SIDEBAR_STORAGE_KEY, readSidebarCollapsed, sidebarToggleLabel, workspaceClass,
-  writeSidebarCollapsed } from './src/sidebar-state.js'
+import { LEGACY_SIDEBAR_KEY, initialSidebarCollapsed, sidebarToggleLabel, workspaceClass } from './src/sidebar-state.js'
 
 function memoryStorage(initial = {}) {
   const data = { ...initial }
@@ -12,29 +11,26 @@ function memoryStorage(initial = {}) {
   }
 }
 
-test('侧边栏默认收起：没有存储记录时读成收起态', () => {
-  // 用户 2026-12-06 的要求：首次访问、无 localStorage 记录时就是 68px 图标栏。
-  assert.equal(readSidebarCollapsed(memoryStorage()), true)
-  assert.equal(readSidebarCollapsed(null), true)
-  assert.equal(readSidebarCollapsed(undefined), true)
+test('侧边栏每次打开都是收起态：无存储记录时初始化收起', () => {
+  // 用户 2026-12-06 更正：默认收起，之后每次打开都默认收起。
+  assert.equal(initialSidebarCollapsed(), true)
+  assert.equal(initialSidebarCollapsed(memoryStorage()), true)
+  assert.equal(initialSidebarCollapsed(null), true)
 })
 
-test('侧边栏记忆：显式展开记 false，显式收起记 true', () => {
-  assert.equal(readSidebarCollapsed(memoryStorage({ [SIDEBAR_STORAGE_KEY]: '0' })), false)
-  assert.equal(readSidebarCollapsed(memoryStorage({ [SIDEBAR_STORAGE_KEY]: '1' })), true)
-  // 不认识的旧值按默认收起处理，不能因为脏数据把侧栏撑开。
-  assert.equal(readSidebarCollapsed(memoryStorage({ [SIDEBAR_STORAGE_KEY]: 'yes' })), true)
+test('侧边栏不记忆展开：localStorage 里有旧的展开记录时初始化仍是收起', () => {
+  const legacyExpanded = memoryStorage({ [LEGACY_SIDEBAR_KEY]: '0' })
+  assert.equal(initialSidebarCollapsed(legacyExpanded), true)
+  // 旧记录原样保留也不影响结果，且初始化不会去写存储。
+  assert.equal(legacyExpanded.data[LEGACY_SIDEBAR_KEY], '0')
+  assert.equal(initialSidebarCollapsed(memoryStorage({ [LEGACY_SIDEBAR_KEY]: '1' })), true)
+  assert.equal(initialSidebarCollapsed(memoryStorage({ [LEGACY_SIDEBAR_KEY]: 'yes' })), true)
 })
 
-test('侧边栏记忆：写入用 1/0，隐私模式下不抛错', () => {
-  const storage = memoryStorage()
-  writeSidebarCollapsed(storage, false)
-  assert.equal(storage.data[SIDEBAR_STORAGE_KEY], '0')
-  writeSidebarCollapsed(storage, true)
-  assert.equal(storage.data[SIDEBAR_STORAGE_KEY], '1')
+test('侧边栏初始化不依赖、也不会抛错于存储访问', () => {
   const broken = { getItem() { throw new Error('denied') }, setItem() { throw new Error('denied') } }
-  assert.equal(readSidebarCollapsed(broken), true)
-  assert.doesNotThrow(() => writeSidebarCollapsed(broken, false))
+  assert.equal(initialSidebarCollapsed(broken), true)
+  assert.doesNotThrow(() => initialSidebarCollapsed(broken))
 })
 
 test('侧边栏外壳类名与按钮文案', () => {

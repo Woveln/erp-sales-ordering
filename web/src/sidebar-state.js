@@ -1,23 +1,11 @@
-// 桌面端侧边栏收起状态（Issue #18 的侧栏 + 用户 2026-12-06 的新要求：默认就是收起的）。
-// 存储里只放用户的显式选择：'1' 收起、'0' 展开；没有记录、读不到或隐私模式下一律按收起处理。
-export const SIDEBAR_STORAGE_KEY = 'workspace:sidebar-collapsed'
+// 桌面端侧边栏收起状态。用户 2026-12-06 更正后的口径：每次打开页面都从收起开始，
+// 不读也不写「展开」记忆；页面内手动展开只在本次挂载期间有效，刷新或重新挂载回到收起。
+export const LEGACY_SIDEBAR_KEY = 'workspace:sidebar-collapsed'
 
-export function readSidebarCollapsed(storage) {
-  try {
-    const raw = storage?.getItem?.(SIDEBAR_STORAGE_KEY)
-    if (raw === '0') return false
-    return true
-  } catch {
-    return true
-  }
-}
-
-export function writeSidebarCollapsed(storage, collapsed) {
-  try {
-    storage?.setItem?.(SIDEBAR_STORAGE_KEY, collapsed ? '1' : '0')
-  } catch {
-    // 隐私模式或存储被禁用时不记忆，本次会话内仍按点击结果切换。
-  }
+// 旧版本把用户的展开选择写在 localStorage 里（'0' 展开、'1' 收起）。这里一律忽略，
+// 无论存储里有什么（包括旧的「展开」记录）初始化都是收起。
+export function initialSidebarCollapsed() {
+  return true
 }
 
 export function workspaceClass(collapsed) {

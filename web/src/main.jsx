@@ -7,7 +7,7 @@ import { collectLineErrors, contractDetailFields, contractDetailOf, lineContract
   priceSourceClass, priceSourceHint, quoteErrorText } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
-import { readSidebarCollapsed, workspaceClass, writeSidebarCollapsed } from './sidebar-state.js'
+import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
@@ -1422,15 +1422,10 @@ function Workspace({ identity, signOut, notice }) {
   const canDraft = identity.staff && identity.can_open_order
   const [reportRefresh, setReportRefresh] = useState(0)
   const [menuOpen, setMenuOpen] = useState(false)
-  // 桌面端侧边栏默认收成图标栏，把宽度让给明细表；用户显式展开/收起的选择记在 localStorage，
-  // 刷新和换页保持。移动端在窄屏用抽屉导航，不受这个状态影响。
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
-    readSidebarCollapsed(typeof window === 'undefined' ? null : window.localStorage))
-  const toggleSidebar = () => setSidebarCollapsed(previous => {
-    const next = !previous
-    writeSidebarCollapsed(window.localStorage, next)
-    return next
-  })
+  // 桌面端侧边栏每次打开都是收起态（68px 图标栏），把宽度让给明细表。手动展开只在本页
+  // 本次挂载内有效，刷新或重新进入开单页回到收起，也不写任何记忆。移动端用抽屉导航，不受影响。
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(initialSidebarCollapsed)
+  const toggleSidebar = () => setSidebarCollapsed(previous => !previous)
   const drawer = useRef(null)
   const closeMenuButton = useRef(null)
   const heading = useRef(null)
