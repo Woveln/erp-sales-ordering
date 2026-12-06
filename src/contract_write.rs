@@ -42,8 +42,21 @@ pub(super) struct DetailContext<'a> {
     pub line_rebate_cents: Option<i64>,
 }
 
+/// Bridge 保存响应里被跳过或需留意的列（`report.notes`）：列名写错时
+/// 没有这条信息，回读只会剩下「键缺失」这种模糊告警。
+pub(super) fn bridge_skip_notes(response: &Value) -> Vec<String> {
+    response
+        .pointer("/report/notes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// 金额（分）转两位小数文本；纯整数运算，不经过浮点。
-pub(super) fn cents_text(cents: i64) -> String {
+fn cents_text(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
     let abs = cents.unsigned_abs();
     format!("{sign}{}.{:02}", abs / 100, abs % 100)
@@ -395,14 +408,15 @@ impl Settings {
         let mut fields = std::collections::BTreeMap::new();
         let rebate = super::line_rebate_cents(snapshot, line);
         for (field, value) in [
+            // 没有运费就不占位：写 "0.00" 会让 ERP 里「未收运费」和「收 0 元」混在一起。
             (
                 self.detail_fields.freight_unit.as_ref(),
-                (line.quantity > 0)
+                (line.quantity > 0 && line.freight_cents > 0)
                     .then(|| cents_text(unit_cents(line.freight_cents, line.quantity))),
             ),
             (
                 self.detail_fields.freight_total.as_ref(),
-                Some(cents_text(line.freight_cents)),
+                (line.freight_cents > 0).then(|| cents_text(line.freight_cents)),
             ),
             (
                 self.detail_fields.rebate_unit.as_ref(),
@@ -754,6 +768,7 @@ impl Settings {
         }
         if let Some(field) = &self.detail_fields.freight_unit
             && line.quantity > 0
+            && line.freight_cents > 0
         {
             write_amount(
                 payload,
@@ -762,7 +777,9 @@ impl Settings {
                 self.detail_fields.is_number(field),
             );
         }
-        if let Some(field) = &self.detail_fields.freight_total {
+        if let Some(field) = &self.detail_fields.freight_total
+            && line.freight_cents > 0
+        {
             write_amount(
                 payload,
                 field,
@@ -1443,7 +1460,16 @@ async fn submit_order(
             .save_contract_detail_rows(&remote_id, &detail_rows)
             .await
         {
-            Ok(_) => {
+            Ok(response) => {
+                // Bridge 会跳过实例上不存在的列并写在 report.notes 里；列名写错时
+                // 不回读就只剩「键缺失」一条模糊告警，这里把原因带进明细告警。
+                let skipped = bridge_skip_notes(&response);
+                if !skipped.is_empty() {
+                    detail_warnings.push(format!(
+                        "智邦合同明细列有跳过项（{}）；请核对配置的明细列名",
+                        skipped.join("；")
+                    ));
+                }
                 detail = catalog.contract_detail(token, &remote_id).await?;
                 let mismatched: Vec<String> = detail_rows
                     .iter()
@@ -2030,6 +2056,101 @@ mod tests {
     }
 
     #[test]
+    fn bridge_skip_notes_reads_report_notes() {
+        let response = json!({
+            "ok": true,
+            "report": {"saved": true, "notes": ["明细列 sysIcusIInheritIdIidI9999 已跳过"]}
+        });
+        assert_eq!(
+            super::bridge_skip_notes(&response),
+            vec!["明细列 sysIcusIInheritIdIidI9999 已跳过".to_owned()]
+        );
+        assert!(
+            super::bridge_skip_notes(&json!({"ok": true, "report": {"saved": true}})).is_empty()
+        );
+        assert!(super::bridge_skip_notes(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn detail_row_updates_skip_absent_rebate_and_freight_columns() {
+        let settings = advisory_settings();
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 2400,
+            "lines": [
+                {"product_id": 1, "code": "TEST-A", "name": "无规则商品", "unit": "箱",
+                 "quantity": 2, "price_cents": 1200, "gift": false, "freight_cents": 0}
+            ]
+        }))
+        .unwrap();
+        let detail = json!({"contractlist": [
+            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
+             "sysIcusIInheritIdIidI4102": ""}
+        ]});
+        let rows = settings.detail_row_updates(&detail, &snapshot);
+        assert_eq!(rows.len(), 1);
+        // 没有返利规则、没有运费、没选承担方式：这些列一个键都不出现，
+        // 不拿 "0.00" 占位，页面上的「未填」与「填了 0」不能混。
+        for field in [
+            "sysIcusIInheritIdIidI4090",
+            "sysIcusIInheritIdIidI4091",
+            "sysIcusIInheritIdIidI4092",
+            "sysIcusIInheritIdIidI4093",
+            "sysIcusIInheritIdIidI4088",
+        ] {
+            assert!(!rows[0].fields.contains_key(field), "{field} 不应写入");
+        }
+        // 业务类型仍按口径写入。
+        assert_eq!(rows[0].business_type, "正常");
+
+        // 同样的数据走合同新增报文：也不占位。
+        let line = snapshot_line(json!({
+            "product_id": 1, "code": "TEST-A", "name": "无规则商品", "unit": "箱",
+            "quantity": 2, "price_cents": 1200, "gift": false,
+            "freight_cents": 0
+        }));
+        let mut payload = json!({});
+        settings.fill_detail_fields(
+            &mut payload,
+            &line,
+            &super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: None,
+            },
+        );
+        assert!(payload.get("sysIcusIInheritIdIidI4090").is_none());
+        assert!(payload.get("sysIcusIInheritIdIidI4091").is_none());
+        assert!(payload.get("sysIcusIInheritIdIidI4092").is_none());
+        assert!(payload.get("sysIcusIInheritIdIidI4093").is_none());
+    }
+
+    #[test]
+    fn detail_row_updates_write_zero_when_rule_hits_zero() {
+        let settings = advisory_settings();
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 2400,
+            "product_rebate_bps": {"1": 0},
+            "lines": [
+                {"product_id": 1, "code": "TEST-A", "name": "零比例返利商品", "unit": "箱",
+                 "quantity": 2, "price_cents": 1200, "gift": false, "freight_cents": 0}
+            ]
+        }))
+        .unwrap();
+        let detail = json!({"contractlist": [
+            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
+             "sysIcusIInheritIdIidI4102": ""}
+        ]});
+        let rows = settings.detail_row_updates(&detail, &snapshot);
+        assert_eq!(rows.len(), 1);
+        // 规则命中、算出来是零：仍然写入 0.00，表示「按规则算是零」。
+        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4092"], "0.00");
+        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4093"], "0.00");
+        // 运费仍然没有，不写。
+        assert!(!rows[0].fields.contains_key("sysIcusIInheritIdIidI4090"));
+    }
+
+    #[test]
     fn detail_row_updates_keep_page_business_type_when_not_mapped() {
         let mut config: Value =
             serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
@@ -2058,7 +2179,9 @@ mod tests {
         // 未映射业务类型：回传页面当前值，避免整列被清空。
         assert_eq!(rows[0].business_type, "正常");
         assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4091"], "3.00");
-        assert_eq!(rows[0].fields.len(), 2);
+        // 映射了合计返利但本单没有返利规则：不写 4093，也不拿 0.00 占位。
+        assert!(!rows[0].fields.contains_key("sysIcusIInheritIdIidI4093"));
+        assert_eq!(rows[0].fields.len(), 1);
     }
 
     #[test]

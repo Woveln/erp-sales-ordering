@@ -844,11 +844,11 @@ test('bridged detail columns round-trip and drop detection', {
   const detail = (await ok(mock, paths.contractDetail,
     { ord: Number(positive.linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
   const row = detail.contractlist[0]
-  // 返利 184 分/件 × 10 = 1840 分；本单无运费。
+  // 返利 184 分/件 × 10 = 1840 分；本单无运费，4090/4091 不占位写 0.00。
   assert.equal(row.sysIcusIInheritIdIidI4092, '1.84')
   assert.equal(row.sysIcusIInheritIdIidI4093, '18.40')
-  assert.equal(row.sysIcusIInheritIdIidI4090, '0.00')
-  assert.equal(row.sysIcusIInheritIdIidI4091, '0.00')
+  assert.notEqual(row.sysIcusIInheritIdIidI4090, '0.00')
+  assert.notEqual(row.sysIcusIInheritIdIidI4091, '0.00')
   assert.equal(row.sysIcusIInheritIdIidI4088, '公司承担客户代付')
   const preview = await api(`/orders/${positive.order.id}/contract-preview`)
   const notes = preview.contract_write_notes

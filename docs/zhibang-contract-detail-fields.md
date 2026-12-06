@@ -27,7 +27,7 @@
 | `rebate_total` | 合计返利 | `sysIcusIInheritIdIidI4093` | 公式 | — |
 | `freight_pay_mode` | 运费支付方式 | `sysIcusIInheritIdIidI4088` | 下拉 | 公司承担公司自付、公司承担客户代付、客户承担公司代付、客户承担客户自付（与合同头 `freight_mode`（键 `…3974_0`）一致） |
 | `logistics_company` | 物流公司 | `sysIcusIInheritIdIidI4023` | 文本 | 本地快照暂无数据源，映射保留但暂不写值 |
-| （无映射） | 业务类型第二处 | `sysIcusIInheritIdIidI4103` | 下拉 | 详情返回但网格不显示，仅核对参考 |
+| （无映射，本系统不写） | 实收金额 | `sysIcusIInheritIdIidI4103` | 数值 | 由智邦按收款回填，写入会覆盖；不在配置项内 |
 
 ## 实测结论：OpenAPI 明细级写入被静默忽略
 
@@ -57,7 +57,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 5. 回读后重做三态核对：与提交一致则显示「已写入」；缺键/回读为空/值不一致分别写 `contract_write_notes`（`detail_field_missing`/`detail_field`），提示「请在智邦合同详情手工核对/补填」。
 5. 写入者审计是 `ZB_SAVE_USER`，不是开单员工；合同新增仍由员工身份完成。
 
-启用 4102 的配置（`ZHIBANG_CONTRACT_WRITE`，只配这一项即可，其它建议性键按需）：
+启用 4102 的配置（`ZHIBANG_CONTRACT_WRITE`，最小配置只配这一项；六列见下方「明细自定义列」示例，按需显式追加）：
 
 ```json
 {
@@ -109,7 +109,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 - `number_fields` 可选，只影响合同新增报文里的 JSON 类型（默认文本）：列出的键以 JSON 数字写入（金额仍按整数分换算成两位小数文本后由 `serde_json::Number` 解析，不经过浮点运算）。真正落库的明细自定义列由 Bridge 按字符串 patch，**不经过 number_fields**；原点实例实测 moneybox 列原样提交字符串，因此默认配置不为 4090–4093 声明 `number_fields`。
 - 建议性键与严格键**不得使用同一个智邦键**，同一智邦键也不得映射到两个逻辑键；保存配置时重复会被明确拒绝（错误信息指明冲突的两个逻辑键）。
 - 明细映射的值必须是 `sysIcusIInheritIdIidI<id>` 形态（`gift_flag` 用内置 `IsGift`）；合同头形态的 `!B__SysCusmf_…` 键属于 `header_fields` 与 `ZHIBANG_CONTRACT_POLICY_FIELDS`，不要混用。
-- 内置默认配置（`zhibang-contract-defaults.json`）为原点实例默认开启业务类型（4102）、单件/合计返利（4092/4093）、单件/合计运费（4090/4091）和运费支付方式（4088），均经 Bridge 2.0.2 老版修改页写入；物流公司（4023）映射保留但暂无数据源，写入时不出现该键、也不产生告警。
+- 内置默认配置（`zhibang-contract-defaults.json`）只配置 `points` 与业务类型（4102）。单件/合计返利（4092/4093）、单件/合计运费（4090/4091）、运费支付方式（4088）和物流公司（4023）要写必须显式配置：出厂默认不开，升级不会自动开始往客户 ERP 写。无返利规则的行不写 4092/4093，无运费的行不写 4090/4091，未选承担方式不写 4088（都不拿 `0.00` 占位）；规则命中但算出 0 时仍写 `0.00`。
 - 内置默认配置的 `header_fields` 只映射销售人员（`SeleManName`）：原点实例合同头业务类型（`…506_0`）实测不回写，默认配置已不再发送该键；若其他实例确认支持，可配置 `header_fields.business_type`，本系统仅做建议性核对与告警。
 
 ## 写入语义与回查告警
@@ -142,4 +142,4 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 
 `contract/add` 的接口帮助中 `contractList` 只列出原生列，未列出上述自定义明细键，因此本系统能否把这些键真正写进智邦，必须以目标实例的实际探测结果为准（生产标记测试合同的回读矩阵）。**探测显示不被接受的键不要配置**；已配置但未被接受的键只会产生 `detail_field_missing` 告警，不会影响合同关联。
 
-待智邦 OpenAPI 支持明细自定义字段写入后，其余建议性键只需按实际键名配置 `detail_fields` 即可生效，本系统代码无需改动；届时回查不再为空，告警自然消失。Bridge 的整表重写通道只用于 4102，不要用它补写其它字段（会覆盖整张明细表）。
+自定义明细列（4090/4091/4092/4093/4088/4023）经 Bridge 2.0.2 老版「合同修改」页按页面 dbname 一次批量补写，其余建议性键只需按实际键名配置 `detail_fields` 即可生效，代码无需改动。目标实例不认某列时，Bridge 会跳过并在响应 `report.notes` 说明，本系统把它合并进合同明细告警，便于发现列名写错。
