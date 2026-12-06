@@ -9,6 +9,8 @@ Rust / Axum 后端与 React 前端。销售人员在同一张开单中填写客�
 - [系统架构与实施计划](docs/architecture-and-plan.md)
 - [智邦模拟联调](docs/zhibang-mock.md)
 - [一期完成目标与验收清单](docs/acceptance.md)
+- [容器镜像发布与运维交接](docs/container-release.md)
+- [参与开发](CONTRIBUTING.md)
 - [开发与自动化代理约定](AGENTS.md)
 
 ## 启动和打包
@@ -25,6 +27,8 @@ cargo xtask build
 CentOS 7 等 glibc 2.17 的旧系统不能运行 Node 18+ 的官方预编译包（需要 glibc 2.28），表现为 `GLIBC_2.28 not found` 或 `CXXABI_1.3.11 not found`，`npm` 也随之失效。改用 Node 官方 unofficial-builds 的 glibc-217 构建（例如 `node-v22.23.1-linux-x64-glibc-217`）即可，前端可在该机器上直接构建。
 
 `build` 构建前后端，在 `dist/` 输出当前操作系统和架构的 ZIP。用 `cargo xtask build --output 路径` 指定输出目录。发布包包含本机程序和前端资源，解压后可直接启动，智邦模式需要 PATH 中的 curl。
+
+版本发布使用 `vX.Y.Z` Tag（须与 `Cargo.toml` 版本一致），自动构建 `linux/amd64` 最小镜像并同时发布到 GHCR 与 ACR；CI 不部署生产。镜像所需的 Variables/Secrets、运行契约、持久卷、备份与回滚流程见[容器镜像发布与运维交接](docs/container-release.md)，协作与评审流程见[参与开发](CONTRIBUTING.md)。
 
 接入真实智邦并沿用 Windows 试用数据：
 

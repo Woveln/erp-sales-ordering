@@ -1,0 +1,135 @@
+# 容器镜像发布与运维交接
+
+本文说明版本 Tag 触发的容器镜像构建、GHCR 与 ACR 双仓发布、失败处理，以及移交原点运维部署时需要的 digest、持久卷、备份和回滚信息。CI 只构建和发布镜像，不自动部署生产；合并、正式 Tag、发版与生产变更仍须用户明确确认。
+
+镜像实现见 Issue #2（`Dockerfile`、`.dockerignore`、`.github/workflows/ci.yml`、`scripts/container-smoke.sh`）。本文的运行契约已按 Issue #2 当前 Dockerfile 对齐（alpine 运行镜像、uid 10001、数据目录 `/data`、curl 探活 `/api/health`）；本地容器烟测由 Issue #2 执行并以其结果为准，本文不把尚未发生的结果写成已实测，真实服务器部署仍由原点运维另行验证。
+
+## 本次发布（v1.0.0）
+
+- 本次目标版本为 `v1.0.0`，与 `Cargo.toml` 的本包版本 `1.0.0` 一致；用户已明确要求本次发布并构建 `v1.0.0`，因此本次 Tag、GHCR/ACR 双仓发布及发布所需 PR 合入不再逐项索要授权。
+- 该授权只覆盖本次 `v1.0.0`，不是对所有未来版本的长期授权。后续每个正式版本仍需用户逐次确认后才能合并发布改动、创建并推送 Tag。
+- 生产部署、生产迁移和真实 ERP 写入不在本次授权内，仍由原点运维在获得确认后按 digest 执行。
+
+## 触发与版本
+
+- 只有推送版本 Tag（`vX.Y.Z` 或 `vX.Y.Z-预发布`）或手动触发校验构建才构建镜像；`main` 上的提交和 PR 只跑检查，不产出镜像、不持有发布凭据。
+- Tag 必须与 `Cargo.toml` 的 `version` 严格一致（`v1.0.0` ↔ `version = "1.0.0"`）；格式或版本不一致时工作流在构建前失败。
+- 正式版本产出 `X.Y.Z`、`X.Y`、`X` 和 `latest`；预发布（如 `v0.2.0-rc.1`）只产出自己的版本标签，不更新 `latest`，也不覆盖主次版本别名。判定依据是 Tag 名是否含 `-`。
+- 本次 `v1.0.0` 已获用户明确授权；后续版本 Tag 仍由主理在用户逐次确认后创建并推送。不移动、不删除已发布 Tag。发布后在任何环境都按 digest 引用，不按 `latest` 部署。
+
+## 镜像仓库
+
+| 仓库 | 地址 | 用途 |
+| --- | --- | --- |
+| GHCR | `ghcr.io/woveln/erp-sales-ordering` | 主仓库，随 GitHub 仓库一起维护 |
+| ACR | `${{ vars.MIRROR_IMAGE }}`，形如 `<ACR 域名>/woveln/erp-sales-ordering` | 国内拉取镜像源，内容与 GHCR 同 digest |
+
+两个仓库都是发布必需目标：任一仓库未配置、登录失败或推送失败，发布即失败，不降级为只推一个仓库。
+
+### Variables 与 Secrets
+
+| 名称 | 类型 | 必需 | 说明 |
+| --- | --- | --- | --- |
+| `MIRROR_IMAGE` | Repository variable | 是 | ACR 侧镜像地址（含命名空间与镜像名，不带 Tag） |
+| `MIRROR_USERNAME` | Repository secret | 是 | ACR 登录用户名 |
+| `MIRROR_PASSWORD` | Repository secret | 是 | ACR 登录密码或访问令牌 |
+| `GITHUB_TOKEN` | 自动提供 | 是 | 登录 GHCR 并推送，需要工作流 `packages: write` 权限 |
+
+- 敏感值只放在 GitHub Secrets，不写进仓库、文档、Issue、PR、日志或镜像层。
+- PR 工作流不引用上述 Secrets；发布凭据只对 Tag 触发的发布任务可见。
+- 仓库为私有，GHCR 包默认也是私有；部署机拉取需要只读凭据（例如 `read:packages` 的令牌）。ACR 侧可见性由运维确认真实拉取方式，任何令牌都不进入部署日志和群聊。
+
+## 构建产物与失败处理
+
+- 平台固定 `linux/amd64`；运行镜像基于 alpine，只含 musl 静态二进制、前端构建产物、`curl` 与 CA 证书（访问 zhibang-bridge 需要）；Node、Rust 源码和构建缓存不进入运行镜像。
+- 检查任务用固定 digest 的公开 Bridge 镜像提取 e2e 二进制，`scripts/ci.sh` 全门禁缺 Bridge 时失败，不跳过。
+- 镜像推送后立即拉回并运行 `scripts/container-smoke.sh`：验证 curl/CA、静态资源、`/api/health`、匿名访问 401、非 root（uid 10001）、数据卷可写且重启保留、缺必需配置时拒绝启动。
+- 镜像关闭 provenance 与 SBOM 附加清单：buildx 会额外挂 `application/vnd.oci.empty.v1+json` 引用清单，ACR 会拒收导致同步失败。
+- 镜像同步用 manifest 复制（`docker buildx imagetools create --prefer-index=false`）。不加 `--prefer-index=false` 时，单平台源 manifest 会被包成新 index，digest 随之改变；只有尝试按原格式复制并与源 digest 严格相等，交接的 digest 才可用。工作流内逐一比对 ACR 与 GHCR 的 digest，不一致即失败。
+- 常见失败处理：
+  - Tag 与 `Cargo.toml` 版本不一致：改由主理按 Cargo 版本重新打 Tag，不改动已推送 Tag。
+  - `MIRROR_IMAGE`/`MIRROR_USERNAME`/`MIRROR_PASSWORD` 缺失或 ACR 登录失败：补齐 Variables/Secrets 后重跑失败的镜像任务；GHCR 已推送成功时只重跑镜像同步，不重新构建。
+  - 构建或检查失败：修复后提升 `Cargo.toml` 版本并重新打 Tag，不复用旧 Tag。
+- 发布完成后记录：Tag、`Cargo.toml` 版本、提交 SHA、GHCR digest、ACR digest、平台。用
+  `docker buildx imagetools inspect ghcr.io/woveln/erp-sales-ordering:<镜像标签>` 核对清单 digest，镜像标签是 `1.0.0`（Git Tag 才是 `v1.0.0`）。
+
+## 运行契约
+
+以下为容器运行所需的最小事实（来源：`src/launch.rs`、`src/main.rs`、README 环境变量表）：
+
+| 项 | 约定 | 说明 |
+| --- | --- | --- |
+| 端口 | `3000/tcp` | `SALES_PORT=3000`；镜像内 `SALES_BIND=0.0.0.0`，宿主机只映射回环地址，由 HTTPS 反代对外 |
+| 数据目录 | `/data` | `SALES_DB_PATH=/data/sales.sqlite`；卷挂载到 `/data`，属主需匹配 uid/gid 10001 |
+| 前端静态文件 | `/app/web/dist` | `SALES_WEB_DIST=/app/web/dist`，由程序自身托管；不要挂载宿主目录覆盖 |
+| 健康检查 | `GET /api/health` | 镜像 `HEALTHCHECK` 用自带 curl 请求 `http://127.0.0.1:3000/api/health`，返回 `{"status":"ok"}` |
+| 运行用户 | 非 root，uid/gid 10001 | alpine 内已创建 `app` 用户；数据卷需可写 |
+| 网络依赖 | `curl` 与 CA 证书 | 访问 zhibang-bridge 的 HTTP/HTTPS 地址，镜像已内置；静态二进制本身不依赖 glibc |
+| 数据库迁移 | 启动时自动执行 | 迁移内嵌在二进制中（`sqlx::migrate!()`），无需挂载 `migrations/` |
+| 字段映射 | 内嵌默认 `catalog-fields.json` | 需要覆盖时通过 `--catalog-fields` 或环境变量另行提供 |
+
+其余 `SALES_*`、`ZHIBANG_*` 变量见 [README.md](../README.md) 的环境变量表。生产必须提供 `SALES_ADMIN_PASSWORD_HASH`；智邦模式必须提供 `ZHIBANG_URL`，否则启动失败。
+
+### 单实例约束
+
+会话保存在进程内存（`src/auth.rs`），SQLite 为单文件数据库，查询缓存也在进程内。因此本服务只能单实例运行：不要水平扩容，也不要让两个容器同时挂载同一个数据库文件。容器重启会让在线会话失效，需要重新登录。
+
+## 部署交接（原点运维）
+
+发布方每个正式版本向运维提供：
+
+1. Tag 与 `Cargo.toml` 版本；
+2. GHCR 与 ACR 的完整引用，包含 `@sha256:` digest；
+3. 平台（`linux/amd64`）与本次发布涉及的迁移；
+4. 新增/变更的环境变量或卷需求（没有则写“无”）；
+5. 已验证范围与未验证范围。
+
+运维按 digest 拉取，停服备份后部署、验证并记录（首次安装无需停服和备份，见下）：
+
+```bash
+# 镜像标签是 1.0.0（Git Tag 才是 v1.0.0）；实际值用发布交接单里的 digest
+podman pull ghcr.io/woveln/erp-sales-ordering@sha256:<digest>
+
+# 升级时先停旧容器并保留为回滚对象，不要 rm，也不要在同名占用时直接 run
+podman stop sales-ordering
+podman rename sales-ordering sales-ordering-old
+# 若生产由 systemd unit / Quadlet 等服务管理器托管，改用其 stop 并保留旧容器，不手工删除
+
+# 一致备份：确认旧进程已退出后做 SQLite 快照；不要假设数据库永无 WAL
+mkdir -p /var/backups/sales-ordering
+sqlite3 /srv/sales-ordering/data/sales.sqlite \
+  ".backup '/var/backups/sales-ordering/sales-ordering-1.0.0-$(date +%Y%m%d%H%M).sqlite'"
+# 宿主机没有 sqlite3 时，改为停服后整目录归档，必须包含 -wal/-shm：
+# tar -C /srv/sales-ordering -czf /var/backups/sales-ordering/sales-ordering-1.0.0-$(date +%Y%m%d%H%M).tar.gz data
+
+# 用新 digest 启动同名新容器（示例；数据卷挂到 /data）
+podman run -d --name sales-ordering --restart=unless-stopped \
+  --env-file /etc/sales-ordering/production.env \
+  -p 127.0.0.1:3000:3000 \
+  -v /srv/sales-ordering/data:/data \
+  ghcr.io/woveln/erp-sales-ordering@sha256:<digest>
+
+# 验证
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+首次安装没有旧容器和旧数据库，跳过停服、rename 与备份步骤，直接拉取后启动；备份要求只针对升级。若数据库目录里存在 `-wal`/`-shm` 文件，说明有 WAL 状态，必须用 `sqlite3 .backup` 或整目录归档，不能只复制 `sales.sqlite` 主文件。
+
+验证项：健康检查通过；管理员登录正常；抽查订单列表与详情；合同写入能力按发布范围确认（未获真实 ERP 写入授权时不做写入测试）；确认版本 digest 与交接单一致。
+
+### 升级与回滚
+
+- 升级前必须做数据库备份：迁移只前进，没有回退脚本，新版本可能已改动表结构。
+- 升级顺序与示例一致：拉取新 digest → 停旧容器并保留（rename）→ 确认无进程后备份 → 用新 digest 启动同名新容器 → 健康检查与登录抽查。
+- 首次安装与升级不同：首次没有旧容器和旧库，不需要停服、rename 或备份；从升级开始每次都要备份。
+- 回滚：先停新容器并确认端口无访问，再恢复升级前的数据库备份（不能在新容器运行时覆盖数据库），然后把旧容器改回原名并以旧 digest 启动。只回退镜像而保留已迁移的数据库可能因结构不匹配而失败。
+- 记录回滚原因、涉及 digest 与数据库备份路径；生产操作仍按运维既有审批边界执行。
+
+## 不在本文范围
+
+- 自动部署、自动回滚和定时任务；
+- 真实智邦 ERP 写入验证；
+- 镜像仓库可见性变更与凭据发放；
+- 前端/业务功能变更。
+
+以上均需另行授权。
