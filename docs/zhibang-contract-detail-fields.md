@@ -92,7 +92,13 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
     "rebate_unit": "sysIcusIInheritIdIidI4092",
     "rebate_total": "sysIcusIInheritIdIidI4093",
     "freight_pay_mode": "sysIcusIInheritIdIidI4088",
-    "logistics_company": "sysIcusIInheritIdIidI4023"
+    "logistics_company": "sysIcusIInheritIdIidI4023",
+    "number_fields": [
+      "sysIcusIInheritIdIidI4090",
+      "sysIcusIInheritIdIidI4091",
+      "sysIcusIInheritIdIidI4092",
+      "sysIcusIInheritIdIidI4093"
+    ]
   }
 }
 ```
@@ -105,6 +111,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 
 注意：
 
+- `number_fields` 声明哪些明细键是数值型（默认文本）。列出的键以 JSON 数字写入（金额仍按整数分换算成两位小数文本后由 `serde_json::Number` 解析，不经过浮点运算），未列出的键写文本。原点实例的单件/合计返利、单件/合计运费（4090–4093）为数值列，应列入。
 - 建议性键与严格键**不得使用同一个智邦键**，同一智邦键也不得映射到两个逻辑键；保存配置时重复会被明确拒绝（错误信息指明冲突的两个逻辑键）。
 - 明细映射的值必须是 `sysIcusIInheritIdIidI<id>` 形态（`gift_flag` 用内置 `IsGift`）；合同头形态的 `!B__SysCusmf_…` 键属于 `header_fields` 与 `ZHIBANG_CONTRACT_POLICY_FIELDS`，不要混用。
 - 内置默认配置（`zhibang-contract-defaults.json`）只默认开启 `business_type` → `sysIcusIInheritIdIidI4102`（原点实例经 Bridge 老版修改页可写）；其余建议性键默认留空，避免对未支持的字段产生无意义写入与告警。
@@ -115,7 +122,10 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 - 建议性键随合同报文明细行提交，但**不参与关联前的严格核对**（严格键语义不变：回查不一致仍拒绝关联）。
 - 明细 `business_type` 例外：提交后由 Bridge 老版修改页补写；回读一致则显示「已写入」，失败或不一致记录告警并提示人工补填。
 - 合同头建议性键：`header_fields.business_type` 为建议性映射——写入后回查缺失或不一致只记录告警（`kind=header_field`，文案「智邦未回写合同头字段：业务类型（<键>）」），不拒绝关联；未映射时不发送也不告警。
-- 其余建议性明细键回查值与写入值不一致（含详情固定空值）时，订单记录告警（`contract_write_notes` 表，`kind=detail_field`），并在订单详情与合同预览显示「智邦未回写明细字段：<名称>（<键>）」；合同仍正常关联。
+- 其余建议性明细键回查时区分两种告警，均只记录不拒绝关联：
+  - `kind=detail_field_missing`：回读的明细行里**根本没有这个键**——智邦没有保存该自定义列，文案「智邦合同明细未保存该自定义列：<名称>（<键>），请核对该实例是否接受此明细键」。
+  - `kind=detail_field`：键存在但值与提交不一致，文案「智邦已回写明细字段但值与提交不一致：<名称>（<键>）」。
+  - 订单详情与合同预览同样显示上述两类告警。
 - 合同预览每行展示「本地口径」（业务类型、数量、单价、金额、运费、返利）与每个已映射明细字段的智邦回写状态（已写入/未写入/未映射）。
 
 ## 限制与兜底
@@ -130,5 +140,9 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 | 合同头 | 运费参考 | `!B__SysCusmf_0_11001_510_0` |
 | 合同头 | 运费承担方式 | `!B__SysCusmf_0_11001_3974_0` |
 | 合同头 | 备注（整单备注） | 原生 `Remark` |
+
+**实收金额（`sysIcusIInheritIdIidI4103`）不在配置项内**：其口径（按合同金额、含税或财务调整）尚未确认，默认由智邦计算/财务回填，本系统不写。**建议售价（`suggestsaleprice`）与建议总价（`tpricejy`）是智邦原生只读列**，也不写入。
+
+`contract/add` 的接口帮助中 `contractList` 只列出原生列，未列出上述自定义明细键，因此本系统能否把这些键真正写进智邦，必须以目标实例的实际探测结果为准（生产标记测试合同的回读矩阵）。**探测显示不被接受的键不要配置**；已配置但未被接受的键只会产生 `detail_field_missing` 告警，不会影响合同关联。
 
 待智邦 OpenAPI 支持明细自定义字段写入后，其余建议性键只需按实际键名配置 `detail_fields` 即可生效，本系统代码无需改动；届时回查不再为空，告警自然消失。Bridge 的整表重写通道只用于 4102，不要用它补写其它字段（会覆盖整张明细表）。

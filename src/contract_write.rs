@@ -54,6 +54,19 @@ pub(super) fn rebate_advisory_mismatch(unit_cents: i64, quantity: i64, total_cen
     (unit_cents * quantity - total_cents).abs() > quantity
 }
 
+/// 按声明的类型写入金额：数值型键写 JSON 数字（十进制文本直接解析，不经过浮点运算），
+/// 其余键写文本。解析失败时退回文本，避免把不确定的值写成 0。
+pub(super) fn write_amount(payload: &mut Value, field: &str, text: String, numeric: bool) {
+    payload[field] = if numeric {
+        match text.parse::<serde_json::Number>() {
+            Ok(number) => Value::Number(number),
+            Err(_) => Value::String(text),
+        }
+    } else {
+        Value::String(text)
+    };
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct DetailFields {
@@ -73,9 +86,17 @@ struct DetailFields {
     discount_policy: Option<String>,
     freight_pay_mode: Option<String>,
     logistics_company: Option<String>,
+    /// 类型声明：列出的键以 JSON 数字写入，其余默认按文本写入。
+    /// 智邦明细自定义列（`sysIcusIInheritIdIidI<ID>`）中返利/运费为数值型。
+    number_fields: Vec<String>,
 }
 
 impl DetailFields {
+    /// 该键是否按数值型写入（默认文本）。
+    fn is_number(&self, field: &str) -> bool {
+        self.number_fields.iter().any(|declared| declared == field)
+    }
+
     /// 建议性明细键列表：写入合同报文但不参与严格核对。
     fn advisory_keys(&self) -> [Option<&str>; 9] {
         [
@@ -406,20 +427,31 @@ impl Settings {
             return conflicts;
         };
         for (label, field) in self.mapped_detail_labels() {
-            let mismatched = sent_rows.len() != saved_rows.len()
-                || sent_rows
-                    .iter()
-                    .zip(saved_rows.iter())
-                    .any(|(sent, saved)| {
-                        let Some(expected) = sent.get(field) else {
-                            return false;
-                        };
-                        match contract_detail_value(saved, field) {
-                            Some(actual) => !equivalent_value(actual, expected),
-                            None => !is_absent_value(expected),
+            let mut mismatched = sent_rows.len() != saved_rows.len();
+            let mut unwritten = false;
+            if !mismatched {
+                for (sent, saved) in sent_rows.iter().zip(saved_rows.iter()) {
+                    let Some(expected) = sent.get(field) else {
+                        continue;
+                    };
+                    match contract_detail_value(saved, field) {
+                        Some(actual) if !equivalent_value(actual, expected) => {
+                            mismatched = true;
+                            break;
                         }
-                    });
-            if mismatched {
+                        Some(_) => {}
+                        None if !is_absent_value(expected) => {
+                            // 键在回读里根本不存在：智邦没有保存该列，与「值不一致」区分开。
+                            unwritten = true;
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if unwritten {
+                conflicts.push(("detail_field_missing", label, field));
+            } else if mismatched {
                 conflicts.push(("detail_field", label, field));
             }
         }
@@ -593,22 +625,42 @@ impl Settings {
         if let Some(field) = &self.detail_fields.freight_unit
             && line.quantity > 0
         {
-            payload[field] = json!(cents_text(unit_cents(line.freight_cents, line.quantity)));
+            write_amount(
+                payload,
+                field,
+                cents_text(unit_cents(line.freight_cents, line.quantity)),
+                self.detail_fields.is_number(field),
+            );
         }
         if let Some(field) = &self.detail_fields.freight_total {
-            payload[field] = json!(cents_text(line.freight_cents));
+            write_amount(
+                payload,
+                field,
+                cents_text(line.freight_cents),
+                self.detail_fields.is_number(field),
+            );
         }
         if let Some(field) = &self.detail_fields.rebate_unit
             && context.line_rebate_cents.is_some()
             && line.quantity > 0
         {
             let rebate = context.line_rebate_cents.unwrap_or_default();
-            payload[field] = json!(cents_text(unit_cents(rebate, line.quantity)));
+            write_amount(
+                payload,
+                field,
+                cents_text(unit_cents(rebate, line.quantity)),
+                self.detail_fields.is_number(field),
+            );
         }
         if let Some(field) = &self.detail_fields.rebate_total
             && let Some(rebate) = context.line_rebate_cents
         {
-            payload[field] = json!(cents_text(rebate));
+            write_amount(
+                payload,
+                field,
+                cents_text(rebate),
+                self.detail_fields.is_number(field),
+            );
         }
         if let Some(rebate) = context.line_rebate_cents
             && self.detail_fields.rebate_unit.is_some()
@@ -1347,10 +1399,12 @@ async fn submit_order(
     .execute(&mut *tx)
     .await?;
     for (kind, label, field) in &advisory {
-        let detail = if *kind == "header_field" {
-            format!("智邦未回写合同头字段：{label}（{field}）")
-        } else {
-            format!("智邦未回写明细字段：{label}（{field}）")
+        let detail = match *kind {
+            "header_field" => format!("智邦未回写合同头字段：{label}（{field}）"),
+            "detail_field_missing" => format!(
+                "智邦合同明细未保存该自定义列：{label}（{field}），请核对该实例是否接受此明细键"
+            ),
+            _ => format!("智邦已回写明细字段但值与提交不一致：{label}（{field}）"),
         };
         sqlx::query(
             "INSERT INTO contract_write_notes(order_id,kind,detail,created_at) VALUES(?,?,?,?)",
@@ -1551,9 +1605,18 @@ mod tests {
         let sent = json!({"contractList": [payload, gift_payload]});
         let saved_empty = json!({"contractlist": [{}, {}]});
         let conflicts = settings.advisory_conflicts(&saved_empty, &sent);
-        assert!(conflicts.contains(&("detail_field", "业务类型", "sysIcusIInheritIdIidI4102")));
-        assert!(conflicts.contains(&("detail_field", "赠送标记", "IsGift")));
-        assert!(conflicts.contains(&("detail_field", "合计运费", "sysIcusIInheritIdIidI4091")));
+        // 回读里没有这些明细列：标记为 detail_field_missing，与「值不一致」区分。
+        assert!(conflicts.contains(&(
+            "detail_field_missing",
+            "业务类型",
+            "sysIcusIInheritIdIidI4102"
+        )));
+        assert!(conflicts.contains(&("detail_field_missing", "赠送标记", "IsGift")));
+        assert!(conflicts.contains(&(
+            "detail_field_missing",
+            "合计运费",
+            "sysIcusIInheritIdIidI4091"
+        )));
         let saved_written = json!({"contractlist": [
             {"sysIcusIInheritIdIidI4102": "正常", "IsGift": "否",
              "sysIcusIInheritIdIidI4090": "2.50", "sysIcusIInheritIdIidI4091": "5.00",
@@ -1568,6 +1631,86 @@ mod tests {
                 .advisory_conflicts(&saved_written, &sent)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn numeric_detail_fields_write_json_numbers() {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"] = json!({
+            "freight_unit": "sysIcusIInheritIdIidI4090",
+            "freight_total": "sysIcusIInheritIdIidI4091",
+            "rebate_unit": "sysIcusIInheritIdIidI4092",
+            "rebate_total": "sysIcusIInheritIdIidI4093",
+            "number_fields": [
+                "sysIcusIInheritIdIidI4090", "sysIcusIInheritIdIidI4091",
+                "sysIcusIInheritIdIidI4092", "sysIcusIInheritIdIidI4093"
+            ]
+        });
+        let settings = Settings::configure(Some(config.to_string()))
+            .unwrap()
+            .unwrap();
+        let line = snapshot_line(json!({
+            "product_id": 7, "code": "TEST-N", "name": "数值列商品", "unit": "件",
+            "quantity": 2, "price_cents": 5000, "gift": false,
+            "policy": Value::Null, "source_product_id": Value::Null,
+            "freight_cents": 500
+        }));
+        let mut payload = json!({});
+        settings.fill_detail_fields(
+            &mut payload,
+            &line,
+            &super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: Some(480),
+            },
+        );
+        // 数值型键写 JSON 数字，不写字符串。
+        assert_eq!(payload["sysIcusIInheritIdIidI4090"], json!(2.5));
+        assert_eq!(payload["sysIcusIInheritIdIidI4091"], json!(5.0));
+        assert_eq!(payload["sysIcusIInheritIdIidI4092"], json!(2.4));
+        assert_eq!(payload["sysIcusIInheritIdIidI4093"], json!(4.8));
+        assert!(payload["sysIcusIInheritIdIidI4090"].is_number());
+        // 回读是文本 "2.5" 时按数值等价，不产生告警。
+        let sent = json!({"contractList": [payload]});
+        let saved = json!({"contractlist": [{
+            "sysIcusIInheritIdIidI4090": "2.500000000000",
+            "sysIcusIInheritIdIidI4091": "5.00",
+            "sysIcusIInheritIdIidI4092": "2.4",
+            "sysIcusIInheritIdIidI4093": "4.80"
+        }]});
+        assert!(settings.advisory_conflicts(&saved, &sent).is_empty());
+    }
+
+    #[test]
+    fn written_but_different_value_is_reported_as_value_mismatch() {
+        let settings = advisory_settings();
+        let line = snapshot_line(json!({
+            "product_id": 8, "code": "TEST-M", "name": "对不上商品", "unit": "件",
+            "quantity": 1, "price_cents": 5000, "gift": false,
+            "policy": Value::Null, "source_product_id": Value::Null,
+            "freight_cents": 300
+        }));
+        let mut payload = json!({});
+        settings.fill_detail_fields(
+            &mut payload,
+            &line,
+            &super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: None,
+            },
+        );
+        let sent = json!({"contractList": [payload]});
+        let saved = json!({"contractlist": [{
+            "sysIcusIInheritIdIidI4090": "9.00", "sysIcusIInheritIdIidI4091": "9.00"
+        }]});
+        let conflicts = settings.advisory_conflicts(&saved, &sent);
+        assert!(conflicts.contains(&("detail_field", "单件运费", "sysIcusIInheritIdIidI4090")));
+        assert!(!conflicts.contains(&(
+            "detail_field_missing",
+            "单件运费",
+            "sysIcusIInheritIdIidI4090"
+        )));
     }
 
     #[test]
