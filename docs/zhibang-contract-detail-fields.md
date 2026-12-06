@@ -93,13 +93,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
     "rebate_unit": "sysIcusIInheritIdIidI4092",
     "rebate_total": "sysIcusIInheritIdIidI4093",
     "freight_pay_mode": "sysIcusIInheritIdIidI4088",
-    "logistics_company": "sysIcusIInheritIdIidI4023",
-    "number_fields": [
-      "sysIcusIInheritIdIidI4090",
-      "sysIcusIInheritIdIidI4091",
-      "sysIcusIInheritIdIidI4092",
-      "sysIcusIInheritIdIidI4093"
-    ]
+    "logistics_company": "sysIcusIInheritIdIidI4023"
   }
 }
 ```
@@ -112,10 +106,10 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 
 注意：
 
-- `number_fields` 声明哪些明细键是数值型（默认文本）。列出的键以 JSON 数字写入（金额仍按整数分换算成两位小数文本后由 `serde_json::Number` 解析，不经过浮点运算），未列出的键写文本。原点实例的单件/合计返利、单件/合计运费（4090–4093）为数值列，应列入。
+- `number_fields` 可选，只影响合同新增报文里的 JSON 类型（默认文本）：列出的键以 JSON 数字写入（金额仍按整数分换算成两位小数文本后由 `serde_json::Number` 解析，不经过浮点运算）。真正落库的明细自定义列由 Bridge 按字符串 patch，**不经过 number_fields**；原点实例实测 moneybox 列原样提交字符串，因此默认配置不为 4090–4093 声明 `number_fields`。
 - 建议性键与严格键**不得使用同一个智邦键**，同一智邦键也不得映射到两个逻辑键；保存配置时重复会被明确拒绝（错误信息指明冲突的两个逻辑键）。
 - 明细映射的值必须是 `sysIcusIInheritIdIidI<id>` 形态（`gift_flag` 用内置 `IsGift`）；合同头形态的 `!B__SysCusmf_…` 键属于 `header_fields` 与 `ZHIBANG_CONTRACT_POLICY_FIELDS`，不要混用。
-- 内置默认配置（`zhibang-contract-defaults.json`）只默认开启 `business_type` → `sysIcusIInheritIdIidI4102`（原点实例经 Bridge 老版修改页可写）；其余建议性键默认留空，避免对未支持的字段产生无意义写入与告警。
+- 内置默认配置（`zhibang-contract-defaults.json`）为原点实例默认开启业务类型（4102）、单件/合计返利（4092/4093）、单件/合计运费（4090/4091）和运费支付方式（4088），均经 Bridge 2.0.2 老版修改页写入；物流公司（4023）映射保留但暂无数据源，写入时不出现该键、也不产生告警。
 - 内置默认配置的 `header_fields` 只映射销售人员（`SeleManName`）：原点实例合同头业务类型（`…506_0`）实测不回写，默认配置已不再发送该键；若其他实例确认支持，可配置 `header_fields.business_type`，本系统仅做建议性核对与告警。
 
 ## 写入语义与回查告警
@@ -124,10 +118,10 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 - 明细自定义列（业务类型、返利/运费四列、运费支付方式）例外：提交后由 Bridge 老版修改页补写；回读一致则显示「已写入」，失败或三态不一致记录告警并提示人工补填。
 - 合同头建议性键：`header_fields.business_type` 为建议性映射——写入后回查缺失或不一致只记录告警（`kind=header_field`，文案「智邦未回写合同头字段：业务类型（<键>）」），不拒绝关联；未映射时不发送也不告警。
 - 其余建议性明细键回查时区分三种告警，均只记录不拒绝关联：
-  - `kind=detail_field_missing`：回读的明细行里**根本没有这个键**——智邦没有保存该自定义列，文案「智邦合同明细未保存该自定义列：<名称>（<键>），请核对该实例是否接受此明细键」。
-  - `kind=detail_field`（回读为空）：我们写了非空值、回读是空串/空值——页面没填或保存没落库，文案「智邦已回写明细字段但回读为空（页面未填或保存未落库）：<名称>（<键>）」。
+  - `kind=detail_field_missing`：回读的明细行里**根本没有这个键**——文案「智邦合同明细回读缺键：<名称>（<键>）——该明细行里没有这一列，请核对键名是否属于该实例」。
+  - `kind=detail_field`（回读为空串）：我们写入非空值、回读是空串——键已被实例接受，只是值没落库（页面未填或保存未落库），文案「智邦合同明细回读为空串：<名称>（<键>）——键已存在但值为空…不算缺键」。
   - `kind=detail_field`（值不一致）：键存在、值非空但与提交不一致，文案「智邦已回写明细字段但值与提交不一致：<名称>（<键>）」。
-  - 我们没配置或本次没写值的键（报文中没有该键，或值为空）不参与判断。原文用智邦 `contract/detail` 的 `Data.contractlist.List`：未填列是「键在、值为空串」，数值列返回字符串，因此空串必须判为未写入，不能当成写成功。
+  - 我们没配置或本次没写值的键（报文中没有该键，或值为空）不参与判断。依据智邦 `contract/detail` 的 `Data.contractlist.List`：未填列是「键在、值为空串」，所以**空串不能算缺键**，也不能报成「实例不接受该键」；只有整行都没有这个键才是 `detail_field_missing`。数值列回读是字符串，按数值等价比较。
   - 订单详情与合同预览同样显示上述告警。
 - 合同预览每行展示「本地口径」（业务类型、数量、单价、金额、运费、返利）与每个已映射明细字段的智邦回写状态（已写入/未写入/未映射）。
 

@@ -540,6 +540,14 @@ impl Settings {
             return conflicts;
         };
         for (label, field) in self.mapped_detail_labels() {
+            // 本次报文没有为这一列写入任何值（例如物流公司暂无数据源）：不参与判断。
+            // 样本合同证明未填的列回读是「键在、值为空串」，既不是缺键，也不算异常。
+            let written = sent_rows
+                .iter()
+                .any(|row| row.get(field).is_some_and(|value| !is_absent_value(value)));
+            if !written {
+                continue;
+            }
             let mut mismatched = sent_rows.len() != saved_rows.len();
             let mut unwritten = false;
             let mut empty = false;
@@ -549,7 +557,8 @@ impl Settings {
                         continue;
                     };
                     match contract_detail_value(saved, field) {
-                        // 回读是空串/空值：页面没填或保存没落库，等同于没写成功。
+                        // 回读是「键在、值为空串」：键被实例接受，只是值没落库；
+                        // 与「缺键」区分开，不能报成实例不接受该列。
                         Some(actual) if is_blank_value(actual) && !is_absent_value(expected) => {
                             empty = true;
                             break;
@@ -560,7 +569,7 @@ impl Settings {
                         }
                         Some(_) => {}
                         None if !is_absent_value(expected) => {
-                            // 键在回读里根本不存在：智邦没有保存该列，与「值不一致」区分开。
+                            // 回读的明细行里根本没有这个键：与「键在值为空」区分开。
                             unwritten = true;
                             break;
                         }
@@ -1537,10 +1546,12 @@ async fn submit_order(
         let detail = match *kind {
             "header_field" => format!("智邦未回写合同头字段：{label}（{field}）"),
             "detail_field_missing" => format!(
-                "智邦合同明细未保存该自定义列：{label}（{field}），请核对该实例是否接受此明细键"
+                "智邦合同明细回读缺键：{label}（{field}）——该明细行里没有这一列，请核对键名是否属于该实例"
             ),
             "detail_field_empty" => {
-                format!("智邦已回写明细字段但回读为空（页面未填或保存未落库）：{label}（{field}）")
+                format!(
+                    "智邦合同明细回读为空串：{label}（{field}）——键已存在但值为空（页面未填或保存未落库），不算缺键"
+                )
             }
             _ => format!("智邦已回写明细字段但值与提交不一致：{label}（{field}）"),
         };
@@ -1896,6 +1907,46 @@ mod tests {
             "单件运费",
             "sysIcusIInheritIdIidI4090"
         )));
+    }
+
+    #[test]
+    fn unwritten_mapped_column_with_blank_readback_is_not_reported() {
+        let settings = advisory_settings();
+        let line = snapshot_line(json!({
+            "product_id": 11, "code": "TEST-U", "name": "未写列商品", "unit": "件",
+            "quantity": 1, "price_cents": 5000, "gift": false,
+            "policy": Value::Null, "source_product_id": Value::Null,
+            "freight_cents": 0
+        }));
+        let mut payload = json!({});
+        settings.fill_detail_fields(
+            &mut payload,
+            &line,
+            &super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: None,
+            },
+        );
+        // 物流公司映射了但没有数据源：报文里不出现该键。
+        assert!(payload.get("sysIcusIInheritIdIidI4023").is_none());
+        assert!(payload.get("sysIcusIInheritIdIidI4088").is_none());
+        let sent = json!({"contractList": [payload]});
+        // 样本合同：未填列回读是「键在、值为空串」，不能因此报缺键或回读为空。
+        let saved = json!({"contractlist": [{
+            "sysIcusIInheritIdIidI4023": "",
+            "sysIcusIInheritIdIidI4088": "",
+            "sysIcusIInheritIdIidI4090": "0.00",
+            "sysIcusIInheritIdIidI4091": "0.00",
+            "sysIcusIInheritIdIidI4102": "正常",
+            "IsGift": "否"
+        }]});
+        let conflicts = settings.advisory_conflicts(&saved, &sent);
+        assert!(
+            !conflicts
+                .iter()
+                .any(|(_, label, _)| *label == "物流公司" || *label == "运费支付方式"),
+            "{conflicts:?}"
+        );
     }
 
     #[test]

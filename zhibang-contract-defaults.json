@@ -120,7 +120,13 @@
   },
   "detail_fields": {
     "points": "Points",
-    "business_type": "sysIcusIInheritIdIidI4102"
+    "business_type": "sysIcusIInheritIdIidI4102",
+    "freight_unit": "sysIcusIInheritIdIidI4090",
+    "freight_total": "sysIcusIInheritIdIidI4091",
+    "rebate_unit": "sysIcusIInheritIdIidI4092",
+    "rebate_total": "sysIcusIInheritIdIidI4093",
+    "freight_pay_mode": "sysIcusIInheritIdIidI4088",
+    "logistics_company": "sysIcusIInheritIdIidI4023"
   },
   "contract_list_json_text": true
 }

@@ -858,11 +858,12 @@ test('bridged detail columns round-trip and drop detection', {
   const rebateTotal = preview.detail_status[0].fields.find(field => field.label === '合计返利')
   assert.equal(rebateTotal.status, '已写入')
 
-  // 负例：mock 详情缺 4092 键（模拟实例不接受该明细列）→ detail_field_missing。
+  // 负例：mock 详情整行缺 4092 键 → detail_field_missing（样本合同证明未填列是「键在、值为空串」，
+  // 缺键只可能是该列不在详情模型里，因此单独告警）。
   const negative = await submit('实例不接受某明细列 MOCK-DROP-4092')
   const droppedPreview = await api(`/orders/${negative.order.id}/contract-preview`)
   assert(droppedPreview.contract_write_notes.some(note =>
-    note.includes('智邦合同明细未保存该自定义列：单件返利（sysIcusIInheritIdIidI4092）')),
+    note.includes('智邦合同明细回读缺键：单件返利（sysIcusIInheritIdIidI4092）')),
   JSON.stringify(droppedPreview.contract_write_notes))
   assert.equal(negative.linked.state, 'approved')
 })
