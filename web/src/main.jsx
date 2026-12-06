@@ -4,7 +4,7 @@ import './style.css'
 import './ui.css'
 import { Chip, DateRange, Field, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, lineContractTotals, linePriceState,
-  priceSourceClass, priceSourceHint, topLevelErrorText } from './order-lines.js'
+  priceSourceClass, priceSourceHint, quoteErrorText } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { OrderLinesTable } from './order-lines-table.jsx'
 import { ReportTable } from './report-table.jsx'
@@ -293,8 +293,9 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   function applyLineErrors(err) {
     const errors = Array.isArray(err?.lineErrors) ? err.lineErrors : []
     setLineErrors(errors)
-    // 定位不到行的提示显示在明细区上方，这里不再重复；只有与行级提示不同原因的订单级文案才进结算区。
-    setError(topLevelErrorText(err?.message, errors, unplacedCount(errors)))
+    // 定位不到行的提示显示在明细区上方；只有与行级提示不同原因的订单级文案才进结算区。
+    // 没有 line_errors 的整单失败（如整单优惠超额）必须显示后端顶层原因，不能留白。
+    setError(quoteErrorText(err))
   }
 
   useEffect(() => {
@@ -364,10 +365,11 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     })
     return result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift) ?? null
   }
-  function addLineFromDialog({ product: picked, quantity, unit_id, gift, price_cents, reason }) {
+  function addLineFromDialog({ product: picked, quantity, unit_id, gift, price_cents, baseline_cents: baselineCents, reason }) {
     const id = Number(picked.id)
-    const unitCents = picked.units?.find(unit => Number(unit.unit_id) === Number(unit_id))?.price_cents
-      ?? picked.price_cents
+    // 手改价按弹窗给的「该行试算默认价」基准判定（方案命中即方案价），不再拿所选单位档案价当基准：
+    // 客户有方案价时把价格改回档案价，早先会被判成没改，调价被静默丢掉。
+    const manualCents = price_cents != null && price_cents !== baselineCents ? price_cents : null
     change(() => {
       if (gift) {
         setManual(previous => ({ ...previous, reason: reason || previous.reason,
@@ -378,9 +380,9 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       setItems(previous => [...previous.filter(item => Number(item.product_id) !== id),
         { product_id: id, product: picked, quantity, unit_id, note: '', points: 0 }])
       // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就清掉旧的调价记录，避免沿用上一行的手改价。
-      if (price_cents != null && price_cents !== unitCents) {
+      if (manualCents != null) {
         setManual(previous => ({ ...previous, reason: reason || previous.reason,
-          prices: { ...previous.prices, [id]: (price_cents / 100).toFixed(2) } }))
+          prices: { ...previous.prices, [id]: (manualCents / 100).toFixed(2) } }))
       } else {
         setManual(previous => {
           if (previous.prices[id] == null && !(reason && !previous.reason)) return previous
