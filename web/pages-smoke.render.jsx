@@ -76,7 +76,7 @@ const lineDetail = { configured: true, business_type: '正常', gift_flag: '否'
 const lineQuote = { lines: [
   { product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 10,
     price_cents: 12345, price_source: 'scheme', policy: null, contract_detail: lineDetail },
-  { product_id: 2, gift: true, name: '赠品勺', code: 'G001', unit: '个', quantity: 2, policy: '满 10 箱赠 2 个',
+  { product_id: 2, gift: true, rule_source: 'rule', name: '赠品勺', code: 'G001', unit: '个', quantity: 2, policy: '满 10 箱赠 2 个',
     contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
       rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 0 } },
 ] }
@@ -84,7 +84,7 @@ const lineItems = [{ product_id: 1, product: lineProduct, quantity: 10, unit_id:
 
 export function renderOrderLinesCompact() {
   return renderToString(<OrderLinesTable items={lineItems} quote={lineQuote} quoteReady quoteStatus="ready"
-    expandedLines={{ 1: true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+    expandedLines={{ 'row-0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
 export function renderOrderLinesError() {
@@ -102,14 +102,70 @@ export function renderOrderLinesGiftDetail() {
 export function renderOrderLinesQuoteFailed() {
   return renderToString(<OrderLinesTable items={lineItems} quote={null} quoteReady={false} quoteStatus="error"
     lineErrorsByProduct={new Map([[1, { index: 0, code: 'quantity_rule', message: '餐盒 A 起订 2 箱，订购数量须为 2 的倍数' }]])}
-    expandedLines={{ 1: true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+    expandedLines={{ 'row-0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+// #21 回归：手工搭赠（在 manual_terms.gifts 里）有移除入口，规则自动搭赠没有。
+export function renderOrderLinesGiftRemoval() {
+  const quote = { lines: [
+    { product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 10,
+      price_cents: 12345, price_source: 'scheme', policy: null, contract_detail: lineDetail },
+    { product_id: 3, gift: true, rule_source: 'manual', name: '手工赠品勺', code: 'G001', unit: '个', quantity: 2, policy: null,
+      contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
+        rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 0 } },
+    { product_id: 4, gift: true, rule_source: 'rule', name: '自动赠品盘', code: 'G002', unit: '个', quantity: 1, policy: '满 10 箱赠 1 个',
+      contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
+        rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 0 } },
+  ] }
+  return renderToString(<OrderLinesTable items={lineItems} quote={quote} quoteReady quoteStatus="ready"
+    manualGiftIds={new Set([3])} onRemoveGift={() => {}}
+    expandedLines={{ 'gift-3--0': true, 'gift-4--1': true }}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+// 用户要求：同一商品既有销售行、又有一条手工搭赠（买了 A 再送几件 A），两行都要正常渲染。
+export function renderOrderLinesSameProductSoldAndGift() {
+  const product = { id: 2, name: '红糖馒头', code: 'DEMO-002', model: '红糖', unit: '箱',
+    units: [{ unit_id: 8, name: '箱', price_cents: 8600 }, { unit_id: 9, name: '件', price_cents: 860 }],
+    minimum_quantity: 1, quantity_multiple: 1 }
+  const items = [{ product_id: 2, product, quantity: 10, unit_id: 8, note: '', points: 0 }]
+  const quote = { lines: [
+    { product_id: 2, gift: false, name: '红糖馒头', code: 'DEMO-002', unit: '箱', quantity: 10,
+      price_cents: 8600, price_source: 'scheme', policy: null, contract_detail: lineDetail },
+    { product_id: 2, gift: true, rule_source: 'manual', name: '红糖馒头', code: 'DEMO-002', unit: '箱', quantity: 2, policy: null,
+      contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
+        rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 240 } },
+  ] }
+  return renderToString(<OrderLinesTable items={items} quote={quote} quoteReady quoteStatus="ready"
+    manualGiftIds={new Set([2])} onRemoveGift={() => {}}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+// 质检 B1：同一商品既有规则自动搭赠、又有手工搭赠时，只有手工那条能撤。
+export function renderOrderLinesAutoAndManualGiftSameProduct() {
+  const quote = { lines: [
+    { product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 10,
+      price_cents: 12345, price_source: 'scheme', policy: null, contract_detail: lineDetail },
+    { product_id: 1, gift: true, rule_source: 'rule', name: '餐盒 A', code: 'P001', unit: '箱', quantity: 2,
+      policy: '满 10 箱赠 2 箱',
+      contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
+        rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 240 } },
+    { product_id: 1, gift: true, rule_source: 'manual', name: '餐盒 A', code: 'P001', unit: '箱', quantity: 3,
+      policy: null,
+      contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
+        rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 360 } },
+  ] }
+  return renderToString(<OrderLinesTable items={lineItems} quote={quote} quoteReady quoteStatus="ready"
+    manualGiftIds={new Set([1])} onRemoveGift={() => {}}
+    expandedLines={{ 'gift-1--0': true, 'gift-1--1': true }}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
 export function renderOrderLinesUnconfigured() {
   const quote = { lines: [{ product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱',
     quantity: 10, price_cents: 12345, price_source: 'catalog', policy: null }] }
   return renderToString(<OrderLinesTable items={lineItems} quote={quote} quoteReady quoteStatus="ready"
-    expandedLines={{ 1: true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+    expandedLines={{ 'row-0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
 export function renderAddLineDialog() {

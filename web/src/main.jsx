@@ -3,8 +3,8 @@ import { createRoot } from 'react-dom/client'
 import './style.css'
 import './ui.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
-import { collectLineErrors, contractDetailFields, contractDetailOf, lineContractTotals, linePriceState,
-  priceSourceClass, priceSourceHint, quoteErrorText } from './order-lines.js'
+import { collectLineErrors, contractDetailFields, contractDetailOf, duplicateSaleLineMessage, lineContractTotals,
+  linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
@@ -54,6 +54,9 @@ const newId = () => {
   return [...crypto.getRandomValues(new Uint8Array(16))]
     .map(byte => byte.toString(16).padStart(2, '0')).join('')
 }
+// 明细行的稳定标识：同一商品允许「销售行 + 手工搭赠行」并存，所以行 key、展开区定位
+// 和移除回调都不能依赖 product_id 唯一，每条销售行自带一个 row_key（草稿恢复时补发）。
+const newRowKey = () => 'line-' + newId()
 const shortNumber = value => value.length > 25 ? value.slice(0, 12) + '…' + value.slice(-8) : value
 const moneyCents = value => {
   const match = /^(\d{1,9})(?:\.(\d{1,2}))?$/.exec(value.trim())
@@ -154,6 +157,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       product_id: line.product_id, product: line, quantity: line.quantity, fromSnapshot: true,
       unit_id: line.unit_id ?? null,
       note: line.note ?? '', points: line.points ?? 0,
+      row_key: line.row_key ?? newRowKey(),
     })))
   const restoredKey = items.map(item => item.product_id).join(',')
   // 草稿恢复/复制开单时快照行不含销售单位字典，按商品重新拉取详情补全，
@@ -330,10 +334,17 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       ...input(), request_id: newId(), items: nextItems.map(lineInput),
       manual_terms: manualTerms.prices.length || manualTerms.gifts.length ? manualTerms : undefined,
     })
-    return result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift) ?? null
+    return result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift
+      && (!gift || line.rule_source === 'manual')) ?? null
   }
   function addLineFromDialog({ product: picked, quantity, unit_id, gift, price_cents, baseline_cents: baselineCents, reason }) {
     const id = Number(picked.id)
+    // 兜底：正常销售行已经在明细里就不再追加，避免绕过弹窗时静默替换成一行。
+    // 搭赠分支不拦：同一商品可以既有销售行又有一条手工搭赠，重复搭赠只替换那一条。
+    if (!gift) {
+      const duplicate = duplicateSaleLineMessage(id, items.map(item => item.product_id))
+      if (duplicate) { setError(duplicate); return }
+    }
     // 手改价按弹窗给的「该行试算默认价」基准判定（方案命中即方案价），不再拿所选单位档案价当基准：
     // 客户有方案价时把价格改回档案价，早先会被判成没改，调价被静默丢掉。
     const manualCents = price_cents != null && price_cents !== baselineCents ? price_cents : null
@@ -345,7 +356,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         return
       }
       setItems(previous => [...previous.filter(item => Number(item.product_id) !== id),
-        { product_id: id, product: picked, quantity, unit_id, note: '', points: 0 }])
+        { product_id: id, product: picked, quantity, unit_id, note: '', points: 0, row_key: newRowKey() }])
       // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就清掉旧的调价记录，避免沿用上一行的手改价。
       if (manualCents != null) {
         setManual(previous => ({ ...previous, reason: reason || previous.reason,
@@ -369,6 +380,13 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       setManual({ ...manual, prices,
         gifts: manual.gifts.map(gift => gift.source_product_id === item.product_id ? { ...gift, source_product_id: null } : gift) })
     })
+  }
+  // #21 回归：撤掉手工搭赠只从 manual_terms.gifts 删一行，change() 会触发重新试算，
+  // 金额、运费、返利与结算摘要随之更新；自动搭赠不在 gifts 里，所以点不到这里。
+  // 防守：同一商品可能同时有自动行与手工行，只有 rule_source === 'manual' 的行才允许撤。
+  function removeGiftLine(line) {
+    if (!canRemoveGiftLine(line, manualGiftIds(manual))) return
+    change(() => setManual(previous => removeManualGift(previous, line.product_id)))
   }
   async function submitOrder() {
     setBusy(true)
@@ -501,6 +519,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
             lineErrorsByProduct={lineErrorsByProduct} expandedLines={expandedLines}
+            manualGiftIds={manualGiftIds(manual)} onRemoveGift={removeGiftLine}
             onToggleDetail={toggleLineDetail} onChangeLine={updateLine}
             onRemove={removeLine} />}
       </section>
@@ -609,6 +628,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     <AddLineDialog open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
       previewLine={previewLine} api={api} useResource={useResource} customerId={currentCustomer?.id}
       exclude={items.map(item => String(item.product_id))} canManual={canManual}
+      giftExclude={manual.gifts.map(gift => String(gift.product_id))}
       defaultReason={manual.reason} disabled={busy || !currentCustomer} />
   </div>
 }

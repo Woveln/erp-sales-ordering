@@ -244,3 +244,59 @@ export function manualTermsSummary(manual = null) {
   if (gifts.length) parts.push('搭赠 ' + gifts.length + ' 行')
   return { priceLines: prices.length, giftLines: gifts.length, total: prices.length + gifts.length, text: parts.join(' · ') }
 }
+
+/**
+ * 手工赠品判定（#21 回归 + PR #22 B1）：撤掉「手工调价与搭赠」面板后，单据里只剩
+ * 表单自己的 `manual_terms.gifts` 知道哪些搭赠是人工加的；规则算出来的自动搭赠只出现在
+ * 试算返回的 `lines` 里，从不写进 `manual_terms.gifts`。因此用商品 ID 集合对位，
+ * 再叠加行上的 rule_source === 'manual'：同一商品既有自动行又有手工行时只认手工那条。
+ */
+export function manualGiftIds(manual = null) {
+  const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
+  return new Set(gifts.map(gift => gift?.product_id).filter(id => id != null))
+}
+
+export function canRemoveGiftLine(line, manualGiftIds = null) {
+  if (!line?.gift) return false
+  // 同一商品可能同时有规则自动搭赠和手工搭赠两条，光看商品 ID 会两条都命中。
+  // 试算返回的赠品行里，手工搭赠带 rule_source === 'manual'，规则自动搭赠没有这个值，
+  // 所以入口必须同时满足「行本身是手工来源」和「商品在 manual_terms.gifts 里」。
+  if (line.rule_source !== 'manual') return false
+  if (!(manualGiftIds instanceof Set)) return false
+  return manualGiftIds.has(line.product_id)
+}
+
+/**
+ * 添加商品弹窗的检索排除集（用户要求「买了 A 还想再送几件 A」）：
+ * - 正常销售模式：排除已有销售行的商品，避免同一商品出现两条销售行；
+ * - 搭赠模式：只排除已登记的手工搭赠，已购商品照样能搜到、能选，重复加同一赠品时由
+ *   addLineFromDialog 替换那一条。
+ */
+export function catalogExcludeFor({ gift = false, itemIds = [], giftIds = [] } = {}) {
+  const ids = gift ? giftIds : itemIds
+  return (Array.isArray(ids) ? ids : []).map(id => String(id))
+}
+
+/**
+ * 正常销售模式下重复添加已在明细里的商品：不静默合并，直接告诉用户改原行数量或改用搭赠。
+ */
+export const DUPLICATE_SALE_LINE_MESSAGE = '该商品已有销售行，请直接修改原行数量；如果想再送几件，请把「赠送标记」改为「是（搭赠）」再添加。'
+
+export function duplicateSaleLineMessage(productId, itemIds = []) {
+  const id = Number(productId)
+  const hit = (Array.isArray(itemIds) ? itemIds : []).some(itemId => Number(itemId) === id)
+  return hit ? DUPLICATE_SALE_LINE_MESSAGE : ''
+}
+
+/**
+ * 撤掉一条手工赠品：只从 `manual_terms.gifts` 删除，试算由父组件的 change() 触发重算。
+ * 手改价与赠品都清空时把审批原因一起复位，摘要整块消失，不留没有作用的原因。
+ */
+export function removeManualGift(manual = null, productId = null) {
+  const gifts = (Array.isArray(manual?.gifts) ? manual.gifts : [])
+    .filter(gift => gift?.product_id !== productId)
+  const prices = manual?.prices ?? {}
+  const hasPrice = Object.values(prices).some(value => String(value ?? '').trim() !== '')
+  const reason = hasPrice || gifts.length ? (manual?.reason ?? '') : ''
+  return { ...manual, prices, gifts, reason }
+}

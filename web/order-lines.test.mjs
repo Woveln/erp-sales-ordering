@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { collectLineErrors, contractDetailFields, contractDetailOf, contractDetailValue, giftSwitchPlan,
-  giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualPriceDecision, manualTermsSummary, moneyText,
-  priceSourceClass, priceSourceHint, quoteErrorText, shouldRequestQuote, topLevelErrorText,
-  unitPriceOf } from './src/order-lines.js'
+import { canRemoveGiftLine, catalogExcludeFor, collectLineErrors, contractDetailFields, contractDetailOf,
+  contractDetailValue, duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
+  giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualGiftIds, manualPriceDecision,
+  manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift,
+  shouldRequestQuote, topLevelErrorText, unitPriceOf } from './src/order-lines.js'
 
 const items = [
   { product_id: 11 },
@@ -228,4 +229,90 @@ test('#17 手工调整摘要：只数真正填了的行，空价与空搭赠都�
     { priceLines: 0, giftLines: 1, total: 1, text: '搭赠 1 行' })
   assert.deepEqual(manualTermsSummary({ prices: { 1: '92.00', 2: '0.01' }, gifts: [{ product_id: 3 }, { product_id: 4 }] }),
     { priceLines: 2, giftLines: 2, total: 4, text: '手改价 2 行 · 搭赠 2 行' })
+})
+
+test('#21 回归：只有手工赠品能移除，自动搭赠不给入口', () => {
+  const manual = { reason: '客户临时议价', prices: { 1: '92.00' },
+    gifts: [{ product_id: 3, quantity: 2, source_product_id: null }, { product_id: 4, quantity: 1, source_product_id: null }] }
+  const ids = manualGiftIds(manual)
+  assert.deepEqual([...ids], [3, 4])
+  assert.equal(canRemoveGiftLine({ product_id: 3, gift: true, rule_source: 'manual' }, ids), true)
+  // 规则算出来的自动搭赠不在 manual_terms.gifts 里，永远没有移除入口。
+  assert.equal(canRemoveGiftLine({ product_id: 9, gift: true, policy: '满 10 箱赠 2 个' }, ids), false)
+  // 正常销售行也不是赠品行。
+  assert.equal(canRemoveGiftLine({ product_id: 3, gift: false, rule_source: 'manual' }, ids), false)
+  assert.equal(canRemoveGiftLine({ product_id: 3, gift: true, rule_source: 'manual' }, null), false)
+  assert.equal(manualGiftIds(null).size, 0)
+})
+
+test('质检 B1：同品自动搭赠与手工搭赠并存时只认手工那条，绕过入口调用也不删东西', () => {
+  const manual = { reason: '客户要试吃', prices: { 1: '90.00' }, gifts: [{ product_id: 1, quantity: 3, source_product_id: null }] }
+  const ids = manualGiftIds(manual)
+  // 同一 product_id 的两条赠品行：自动行（rule_source 为规则来源）没有入口，手工行有。
+  const autoLine = { product_id: 1, gift: true, rule_source: 'rule', policy: '满 10 箱赠 2 箱', quantity: 2 }
+  const manualLine = { product_id: 1, gift: true, rule_source: 'manual', quantity: 3 }
+  assert.equal(canRemoveGiftLine(autoLine, ids), false)
+  assert.equal(canRemoveGiftLine(manualLine, ids), true)
+  // 真被误点（回调被绕过）时，removeGiftLine 的入口判定会拦住自动行：gifts 一条不动。
+  const guard = line => (canRemoveGiftLine(line, ids) ? removeManualGift(manual, line.product_id) : manual)
+  assert.equal(guard(autoLine), manual)
+  assert.deepEqual(guard(autoLine).gifts, [{ product_id: 1, quantity: 3, source_product_id: null }])
+  // 点手工行只删手工那一条，自动搭赠属于规则结果、不在 manual_terms.gifts 里，天然保留。
+  const afterManual = guard(manualLine)
+  assert.deepEqual(afterManual.gifts, [])
+  assert.equal(afterManual.reason, '客户要试吃')
+})
+
+test('#21 回归：移除手工赠品只删那一行，摘要与原因跟着收敛', () => {
+  const manual = { reason: '客户临时议价', prices: { 1: '92.00' },
+    gifts: [{ product_id: 3, quantity: 2, source_product_id: null }, { product_id: 4, quantity: 1, source_product_id: null }] }
+
+  const oneLeft = removeManualGift(manual, 3)
+  assert.deepEqual(oneLeft.gifts, [{ product_id: 4, quantity: 1, source_product_id: null }])
+  assert.deepEqual(oneLeft.prices, { 1: '92.00' })
+  assert.equal(oneLeft.reason, '客户临时议价')
+  assert.equal(manualTermsSummary(oneLeft).text, '手改价 1 行 · 搭赠 1 行')
+  // 原对象不被改写，React 才能判出变化。
+  assert.equal(manual.gifts.length, 2)
+
+  // 撤掉最后一条赠品、且没有手改价时，摘要整块消失，原因一起复位。
+  const onlyGift = { reason: '客户临时议价', prices: {}, gifts: [{ product_id: 4, quantity: 1, source_product_id: null }] }
+  const empty = removeManualGift(onlyGift, 4)
+  assert.deepEqual(empty.gifts, [])
+  assert.equal(empty.reason, '')
+  assert.equal(manualTermsSummary(empty).total, 0)
+
+  // 手改价还在时保留原因，别把审批留痕清掉。
+  const priceKept = removeManualGift({ reason: '客户临时议价', prices: { 1: '92.00' },
+    gifts: [{ product_id: 4, quantity: 1, source_product_id: null }] }, 4)
+  assert.equal(priceKept.reason, '客户临时议价')
+  assert.equal(manualTermsSummary(priceKept).text, '手改价 1 行')
+})
+
+test('用户要求：买了 A 还想送几件 A —— 搭赠模式下已购商品仍能选', () => {
+  const itemIds = ['1', '2']
+  const giftIds = ['3']
+
+  // 正常销售模式照旧排除已有销售行，避免出现两条销售行。
+  assert.deepEqual(catalogExcludeFor({ gift: false, itemIds, giftIds }), ['1', '2'])
+  // 搭赠模式只排除已登记的手工搭赠：商品 1 虽在销售行里，也能被选来当赠品。
+  assert.deepEqual(catalogExcludeFor({ gift: true, itemIds, giftIds }), ['3'])
+  assert.ok(!catalogExcludeFor({ gift: true, itemIds, giftIds }).includes('1'))
+  // 同一商品重复加赠品时靠排除集 + 替换语义收敛成一条。
+  assert.ok(catalogExcludeFor({ gift: true, itemIds, giftIds }).includes('3'))
+  // 数字 id 统一成字符串，CatalogSelect 的 id 比较才一致。
+  assert.deepEqual(catalogExcludeFor({ gift: false, itemIds: [1, 2], giftIds: [] }), ['1', '2'])
+  assert.deepEqual(catalogExcludeFor(), [])
+  assert.deepEqual(catalogExcludeFor({ gift: true }), [])
+})
+
+test('用户要求：正常销售模式重复添加给出明确提示，不静默合并', () => {
+  assert.equal(duplicateSaleLineMessage(1, ['1', '2']), DUPLICATE_SALE_LINE_MESSAGE)
+  assert.equal(duplicateSaleLineMessage('2', [1, 2]), DUPLICATE_SALE_LINE_MESSAGE)
+  assert.equal(duplicateSaleLineMessage(3, ['1', '2']), '')
+  assert.equal(duplicateSaleLineMessage(1, []), '')
+  // 提示要同时给两条出路：改原行数量，或改用搭赠。
+  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /已有销售行/)
+  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /修改原行数量/)
+  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /赠送标记/)
 })

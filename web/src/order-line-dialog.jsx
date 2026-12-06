@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
-import { contractDetailFields, giftSwitchPlan, giftUnitHint, giftUnitOf, manualPriceDecision,
-  shouldRequestQuote, unitPriceOf } from './order-lines.js'
+import { catalogExcludeFor, contractDetailFields, duplicateSaleLineMessage, giftSwitchPlan, giftUnitHint,
+  giftUnitOf, manualPriceDecision, shouldRequestQuote, unitPriceOf } from './order-lines.js'
 
 // 添加商品改成弹窗（Issue #14 方案 A）：搜索 → 选商品 → 单位 → 数量 → 成交单价 → 赠品标记，
 // 右侧只读预览「这一行将写入智邦合同」的明细字段。预览值一律取 /api/quote 的试算结果，
@@ -16,7 +16,7 @@ const parsePriceCents = text => {
 }
 
 export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useResource, customerId, exclude = [],
-  canManual = false, defaultReason = '', disabled = false }) {
+  giftExclude = [], canManual = false, defaultReason = '', disabled = false }) {
   const ref = useRef(null)
   const [choice, setChoice] = useState(null)
   const [product, setProduct] = useState(null)
@@ -150,6 +150,11 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
 
   function confirm() {
     if (!product) { setError('请先选择商品'); return }
+    // 正常销售模式不允许把同一商品再加成第二条销售行；想送这个商品请把赠送标记改为「是」。
+    if (!gift) {
+      const duplicate = duplicateSaleLineMessage(product.id, exclude)
+      if (duplicate) { setError(duplicate); return }
+    }
     if (!Number.isInteger(quantityValue) || quantityValue < 1) { setError('数量必须是大于 0 的整数'); return }
     if (gift && !canManual) { setError('当前账号没有手工搭赠权限'); return }
     if (canManual && !gift && priceCents == null) {
@@ -184,8 +189,10 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     </div>
     <div className="order-dialog-body line-dialog-body">
       <div className="line-dialog-form">
+        {/* 排除集随「赠送标记」切换：搭赠模式下已在销售行里的商品也要能搜到，才能买了再送。 */}
         <CatalogSelect useResource={useResource} kind="products" label="搜索商品" required
-          disabled={disabled} exclude={exclude} value={choice?.id ?? ''} onChange={setChoice} />
+          disabled={disabled} exclude={catalogExcludeFor({ gift, itemIds: exclude, giftIds: giftExclude })}
+          value={choice?.id ?? ''} onChange={setChoice} />
         <label>销售单位<select value={shownUnitId} disabled={disabled || !product || gift} onChange={event => selectUnit(event.target.value)}>
           {(product?.units ?? []).map(unit => <option key={unit.unit_id} value={String(unit.unit_id)}>{unit.name}</option>)}
           {!product?.units?.length && <option value={shownUnitId}>{product?.unit ?? '先选择商品'}</option>}
@@ -204,7 +211,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
             : canManual ? '可手改；与该行试算默认价不同会作为手工调价，需填审批原因'
               : '当前账号无手工调价权限，按客户价成交'}</small>
         </label>
-        <label>赠送标记<select value={gift ? 'yes' : 'no'} disabled={disabled || !product || !canManual}
+        <label>赠送标记<select value={gift ? 'yes' : 'no'} disabled={disabled || !canManual}
           onChange={event => selectGift(event.target.value === 'yes')}>
           <option value="no">否（正常销售）</option><option value="yes">是（搭赠）</option>
         </select>

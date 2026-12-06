@@ -1,6 +1,6 @@
 import { Fragment } from 'react'
 import { moneyText, contractDetailFields, contractDetailOf, lineContractTotals, linePriceState,
-  priceSourceClass, priceSourceHint } from './order-lines.js'
+  priceSourceClass, priceSourceHint, canRemoveGiftLine } from './order-lines.js'
 
 /** 主表「返利 / 运费」窄列：合计返利来自合同明细，运费非零才显示并标色。 */
 export function LineContractTotals({ totals, gift = false }) {
@@ -29,6 +29,7 @@ export function ContractDetailChips({ detail, gift = false }) {
 export function OrderLinesTable({
   items = [], quote = null, quoteReady = false, quoteStatus = null, busy = false,
   lineErrorsByProduct = new Map(), expandedLines = {}, onToggleDetail, onChangeLine, onRemove,
+  manualGiftIds = new Set(), onRemoveGift,
 }) {
   const giftLines = quoteReady && quote ? quote.lines.filter(line => line.gift) : []
   return <div className="table-scroll order-lines-scroll" role="region" aria-labelledby="product-lines" tabIndex={0}>
@@ -46,7 +47,7 @@ export function OrderLinesTable({
         <th scope="col" className="line-totals-col">返利 / 运费</th>
         <th scope="col" aria-label="操作" /></tr></thead>
       <tbody>
-        {items.map(item => {
+        {items.map((item, index) => {
           const quoteLine = quoteReady && quote
             ? quote.lines.find(line => !line.gift && line.product_id === item.product_id)
             : null
@@ -57,9 +58,12 @@ export function OrderLinesTable({
           const lineError = lineErrorsByProduct.get(item.product_id) ?? null
           const detail = contractDetailOf(quoteLine)
           const totals = lineContractTotals(detail)
-          const open = !!expandedLines[item.product_id]
-          const detailId = 'line-detail-' + item.product_id
-          return <Fragment key={item.product_id}>
+          // 行 key 不依赖 product_id 唯一：同一商品允许再有一条手工搭赠，
+          // 行序或商品行自带的 row_key 才是明细行的身份。
+          const rowKey = item.row_key ?? 'row-' + index
+          const open = !!expandedLines[rowKey]
+          const detailId = 'line-detail-' + rowKey
+          return <Fragment key={rowKey}>
             <tr className={'line-row' + (open ? ' is-open' : '')}>
               <td className="line-product"><strong>{item.product.name}</strong><small>{[item.product.code, item.product.model]
                 .filter(Boolean).join(' · ') || '无型号'}</small></td>
@@ -84,7 +88,7 @@ export function OrderLinesTable({
               <td className="line-totals"><LineContractTotals totals={totals} /></td>
               <td className="line-actions">
                 <button type="button" className="text-button line-detail-toggle" aria-expanded={open}
-                  aria-controls={detailId} disabled={busy} onClick={() => onToggleDetail(item.product_id)}>
+                  aria-controls={detailId} disabled={busy} onClick={() => onToggleDetail(rowKey)}>
                   明细<span className="line-detail-caret" aria-hidden="true">{open ? '▴' : '▾'}</span></button>
                 <button className="icon-button" disabled={busy} aria-label={'移除' + item.product.name}
                   onClick={() => onRemove(item)}><span aria-hidden="true">✕</span></button>
@@ -116,6 +120,7 @@ export function OrderLinesTable({
           const totals = lineContractTotals(detail)
           const open = !!expandedLines[key]
           const detailId = 'line-detail-gift-' + index
+          const manualGift = line.rule_source === 'manual'
           return <Fragment key={key}>
             <tr className={'line-row line-gift-row' + (open ? ' is-open' : '')}>
               <td className="line-product"><strong>{line.name}</strong><small>{[line.code, '搭赠']
@@ -127,13 +132,19 @@ export function OrderLinesTable({
               <td className="line-totals"><LineContractTotals totals={totals} gift /></td>
               <td className="line-actions"><button type="button" className="text-button line-detail-toggle"
                 aria-expanded={open} aria-controls={detailId} onClick={() => onToggleDetail(key)}>
-                明细<span className="line-detail-caret" aria-hidden="true">{open ? '▴' : '▾'}</span></button></td>
+                明细<span className="line-detail-caret" aria-hidden="true">{open ? '▴' : '▾'}</span></button>
+                {/* 只有 manual_terms.gifts 里登记过的手工赠品才能撤；规则自动生成的搭赠不给入口。 */}
+                {canRemoveGiftLine(line, manualGiftIds) && <button className="icon-button" disabled={busy}
+                  aria-label={'移除赠品' + line.name} title="从本单移除这条手工搭赠"
+                  onClick={() => onRemoveGift?.(line)}><span aria-hidden="true">✕</span></button>}</td>
             </tr>
             {open && <tr className="line-detail-row">
               <td colSpan={7}><div className="line-detail" id={detailId}>
                 {quoteReady && <ContractDetailChips detail={detail} gift />}
-                <p className="muted">{line.policy ? '搭赠来源：' + line.policy
-                  : '搭赠行只按数量计运费，不计成交额与返利；手工调整请到「手工调价与搭赠」。'}</p>
+                <p className="muted">{manualGift
+                  ? '手工搭赠，可点行尾移除：只按数量计运费，不计成交额与返利。'
+                  : line.policy ? '搭赠来源：' + line.policy + '（规则自动搭赠，随商品数量自动增减，不能再手工移除）'
+                    : '规则自动搭赠，随商品数量自动增减，不能再手工移除。'}</p>
               </div></td>
             </tr>}
           </Fragment>

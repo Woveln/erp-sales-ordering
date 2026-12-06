@@ -83,7 +83,7 @@ test('OrderLinesTable 精简 7 列并展示返利/运费窄列', () => {
 test('OrderLinesTable 行内展开合同明细并保留行级错误紧贴', () => {
   const html = ui.renderOrderLinesCompact()
   assert.match(html, /aria-expanded="true"/)
-  assert.match(html, /id="line-detail-1"/)
+  assert.match(html, /id="line-detail-row-0"/)
   for (const label of ['业务类型', '赠送标记', '单件返利', '合计返利', '单件运费', '合计运费', '运费支付方式', '物流公司'])
     assert.match(html, new RegExp(label))
   assert.match(html, /客户承担客户自付/)
@@ -112,6 +112,45 @@ test('OrderLinesTable 搭赠行显示赠送标记且返利不计', () => {
   assert.match(gift, /业务类型<\/dt><dd>赠送/)
   assert.match(gift, /不计返利/)
   assert.match(gift, /满 10 箱赠 2 个/)
+})
+
+test('#21 回归：手工赠品行有移除入口，自动搭赠行没有', () => {
+  const html = ui.renderOrderLinesGiftRemoval()
+  assert.match(html, /aria-label="移除赠品手工赠品勺"/)
+  assert.match(html, /手工赠品勺/)
+  assert.match(html, /自动赠品盘/)
+  assert.doesNotMatch(html, /aria-label="移除赠品自动赠品盘"/)
+  assert.match(html, /手工搭赠，可点行尾移除/)
+  assert.match(html, /规则自动搭赠/)
+})
+
+test('用户要求：同一商品可以同时有销售行和赠品行，两行都渲染且无 key 冲突', () => {
+  const warnings = []
+  const originalError = console.error
+  console.error = (...args) => { warnings.push(args.map(String).join(' ')) }
+  let html = ''
+  try {
+    html = ui.renderOrderLinesSameProductSoldAndGift()
+  } finally {
+    console.error = originalError
+  }
+  // 销售行与赠品行各一条，都是同一个商品。
+  assert.equal((html.match(/红糖馒头/g) ?? []).length >= 2, true)
+  assert.equal((html.match(/line-gift-row/g) ?? []).length, 1)
+  assert.match(html, /class="line-row"><td class="line-product"><strong>红糖馒头/)
+  assert.match(html, /aria-label="移除赠品红糖馒头"/)
+  // 行 key 不依赖 product_id 唯一（商品行用 row_key，赠品行用 gift- 前缀），不应出现重复 key 警告。
+  assert.equal(warnings.filter(warning => /same key|unique "key"/.test(warning)).length, 0)
+})
+
+test('质检 B1：同品自动搭赠与手工搭赠并存时，只有手工那条能撤且文案分开', () => {
+  const html = ui.renderOrderLinesAutoAndManualGiftSameProduct()
+  // 两条赠品行都渲染，移除入口只有手工那条（自动行 product_id 相同也不能命中）。
+  assert.equal((html.match(/line-gift-row/g) ?? []).length, 2)
+  assert.equal((html.match(/aria-label="移除赠品餐盒 A"/g) ?? []).length, 1)
+  assert.match(html, /手工搭赠，可点行尾移除/)
+  assert.match(html, /搭赠来源：满 10 箱赠 2 箱（规则自动搭赠，随商品数量自动增减，不能再手工移除）/)
+  assert.match(html, /手工搭赠，可点行尾移除/)
 })
 
 test('OrderLinesTable 未配置合同明细显示「未配置」而不是 0.00', () => {
