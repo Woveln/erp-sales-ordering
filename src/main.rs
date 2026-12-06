@@ -1616,6 +1616,25 @@ async fn resubmit_order(
         .bind(edit.input.customer_id).bind(serde_json::to_string(&snapshot)?)
         .bind(snapshot.contract_total_cents()).bind(edit.input.remark.trim()).bind(&id)
         .execute(&mut *tx).await?;
+    // 重提会替换快照，手填运费留档跟着换成最近一次提交的口径：先清掉该订单的旧记录，
+    // 再按新快照写入；同一订单重复重提不会叠加出重复留档，全部在同一事务内提交或回滚。
+    let entries = manual_freight_entries(&snapshot);
+    sqlx::query("DELETE FROM freight_manual_entries WHERE order_id=?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    if !entries.is_empty() {
+        freight::record_manual_entries(
+            &mut tx,
+            &id,
+            &order.number,
+            edit.input.customer_id,
+            &entries,
+            Some(&identity.username),
+            &local_time().to_rfc3339(),
+        )
+        .await?;
+    }
     let order = read_order(&mut tx, &id, &identity).await?;
     tx.commit().await?;
     Ok(Json(visible_order(order, &identity)?))

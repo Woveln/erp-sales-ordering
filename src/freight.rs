@@ -350,12 +350,22 @@ pub(super) async fn list_manual(
 }
 
 /// 把手填记录采纳为正式规则（同客户同商品 upsert），返回生效后的规则。
+/// 手填记录 id 一律按「找不到」处理：非数字、溢出、零和负数都返回同一条中文 404，
+/// 不把 axum 的英文路径解析错误或数据库类型错误暴露给前端。
+fn manual_entry_id(raw: &str) -> Result<i64> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| Error::missing("手填运费记录不存在"))
+}
+
 pub(super) async fn adopt(
     user: Identity,
     State(state): State<AppState>,
-    Path(id): Path<i64>,
+    Path(raw): Path<String>,
 ) -> Result<Json<RateView>> {
     rules::require_admin(user)?;
+    let id = manual_entry_id(&raw)?;
     let (customer_id, product_id, unit_cents) = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT customer_id,product_id,unit_cents FROM freight_manual_entries WHERE id=?",
     )
