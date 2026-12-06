@@ -271,6 +271,49 @@ struct Item {
     outbound_method: String,
     note: String,
     points: i64,
+    /// 手填明细运费（整数分/单位，0 表示免运费）；未传时按客户运费规则。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    freight_unit_cents: Option<ManualCents>,
+}
+
+/// 手填运费的网络入参：JSON 整数是正常形态，小数/字符串留着在 `validate` 里
+/// 给出中文原因，避免 serde 直接拒绝时只回英文 422。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ManualCents {
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+/// 把手填入参折算成「整数分/单位」；错误文案直接面向开单人。
+fn manual_freight_cents(
+    value: Option<&ManualCents>,
+) -> std::result::Result<Option<i64>, &'static str> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let cents = match value {
+        ManualCents::Int(cents) => *cents,
+        ManualCents::Float(cents) => {
+            if !cents.is_finite() || cents.fract() != 0.0 {
+                return Err("每单位运费须为整数分");
+            }
+            *cents as i64
+        }
+        ManualCents::Text(text) => text
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| "每单位运费须为整数分")?,
+    };
+    if !(0..=1_000_000).contains(&cents) {
+        return Err(if cents < 0 {
+            "每单位运费不可为负数"
+        } else {
+            "每单位运费不可超过 10000 元"
+        });
+    }
+    Ok(Some(cents))
 }
 
 /// 智邦合同「运费承担方式」下拉字段的可选值，必须与智邦实例的选项文本一致。
@@ -368,6 +411,12 @@ struct Line {
     points: i64,
     #[serde(default)]
     freight_cents: i64,
+    /// 手填运费留档：只有手填行才有值（整数分/单位）；规则价与无运费都是 null。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    freight_unit_cents: Option<i64>,
+    /// 该行运费来源：manual 手填 / rule 客户运费规则 / none 无运费（旧快照缺省为 none）。
+    #[serde(default = "freight_source_none")]
+    freight_source: String,
     /// 开单页预览：这一行将写入智邦合同的明细字段值（派生值，不参与价格快照与比较）。
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     contract_detail: Option<contract_write::ContractDetail>,
@@ -411,6 +460,8 @@ impl Line {
             note: String::new(),
             points: 0,
             freight_cents: 0,
+            freight_unit_cents: None,
+            freight_source: "none".into(),
             contract_detail: None,
         }
     }
@@ -624,6 +675,15 @@ fn validate(input: &OrderInput) -> Result<()> {
                 "积分数量超出范围",
             ));
         }
+        // 手填运费只校验形态与范围，不要求该客户已有运费规则。
+        if let Err(message) = manual_freight_cents(item.freight_unit_cents.as_ref()) {
+            return Err(Error::line(
+                index,
+                item.product_id,
+                "freight_unit_invalid",
+                message,
+            ));
+        }
     }
     Ok(())
 }
@@ -715,6 +775,11 @@ struct AppState {
 
 fn is_zero_unit_id(unit_id: &i64) -> bool {
     *unit_id == 0
+}
+
+/// 旧快照没有 `freight_source` 字段，读回后按「无运费」处理。
+fn freight_source_none() -> String {
+    "none".into()
 }
 
 fn order_number_prefix(value: Option<String>) -> Result<String> {
@@ -934,8 +999,20 @@ async fn calculate(
         sale.outbound_method.clone_from(&item.outbound_method);
         sale.note.clone_from(&item.note);
         sale.points = item.points;
-        sale.freight_cents =
-            freight_rates.get(&item.product_id).copied().unwrap_or(0) * item.quantity;
+        // 手填运费优先于客户运费规则；都没命中时记为「无运费」。
+        // 搭赠行不继承来源行的手填值：赠品按赠品商品自己的规则计费。
+        let manual_unit = manual_freight_cents(item.freight_unit_cents.as_ref())
+            .map_err(|message| line_error("freight_unit_invalid", message))?;
+        let (unit_cents, freight_source) = if let Some(unit) = manual_unit {
+            (unit, "manual")
+        } else if let Some(unit) = freight_rates.get(&item.product_id).copied() {
+            (unit, "rule")
+        } else {
+            (0, "none")
+        };
+        sale.freight_unit_cents = manual_unit;
+        sale.freight_source = freight_source.into();
+        sale.freight_cents = unit_cents * item.quantity;
         freight_cents += sale.freight_cents;
         let amount = sale.price_cents * item.quantity;
         let normal = rebates
@@ -971,6 +1048,11 @@ async fn calculate(
             line.storage_location.clone_from(&item.storage_location);
             line.outbound_method.clone_from(&item.outbound_method);
             line.note = format!("搭赠｜{}", rule.label);
+            line.freight_source = if freight_rates.contains_key(&rule.gift_product_id) {
+                "rule".into()
+            } else {
+                "none".into()
+            };
             line.freight_cents = freight_rates
                 .get(&rule.gift_product_id)
                 .copied()
@@ -986,6 +1068,11 @@ async fn calculate(
             line.policy = Some("手工搭赠".into());
             line.source_product_id = gift.source_product_id;
             line.rule_source = Some("manual".into());
+            line.freight_source = if freight_rates.contains_key(&gift.product_id) {
+                "rule".into()
+            } else {
+                "none".into()
+            };
             line.freight_cents =
                 freight_rates.get(&gift.product_id).copied().unwrap_or(0) * gift.quantity;
             freight_cents += line.freight_cents;
@@ -1236,6 +1323,22 @@ async fn create(
     .await
 }
 
+/// 需要留痕的手填运费行：(product_id, unit_cents, quantity)，在订单事务内写库。
+fn manual_freight_entries(snapshot: &Snapshot) -> Vec<(i64, i64, i64)> {
+    snapshot
+        .lines
+        .iter()
+        .filter(|line| line.freight_source == "manual")
+        .map(|line| {
+            (
+                line.product_id,
+                line.freight_unit_cents.unwrap_or(0),
+                line.quantity,
+            )
+        })
+        .collect()
+}
+
 async fn create_order(
     identity: Identity,
     state: AppState,
@@ -1267,11 +1370,22 @@ async fn create_order(
     let number = next_order_number(&mut tx, &state.order_number_prefix, &now).await?;
     sqlx::query("INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,remark,request_body,created_by,source)
                  VALUES(?,?,?,'pending',?,?,?,?,?,?,?)")
-        .bind(&id).bind(number).bind(input.customer_id).bind(now.to_rfc3339())
+        .bind(&id).bind(number.as_str()).bind(input.customer_id).bind(now.to_rfc3339())
         .bind(serde_json::to_string(&snapshot)?).bind(snapshot.contract_total_cents()).bind(input.remark.trim())
         .bind(request_body).bind(Some(identity.username.as_str()))
         .bind(if identity.customer().is_some() { "customer" } else { "staff" })
         .execute(&mut *tx).await?;
+    let manual_entries = manual_freight_entries(&snapshot);
+    freight::record_manual_entries(
+        &mut tx,
+        &id,
+        &number,
+        input.customer_id,
+        &manual_entries,
+        Some(&identity.username),
+        &now.to_rfc3339(),
+    )
+    .await?;
     let order = read_order(&mut tx, &id, &identity).await?;
     tx.commit().await?;
     Ok(Json(visible_order(order, &identity)?))
@@ -1385,6 +1499,17 @@ async fn create_and_submit(
     .bind(request_body)
     .bind(Some(identity.username.as_str()))
     .execute(&mut *tx)
+    .await?;
+    let manual_entries = manual_freight_entries(&snapshot);
+    freight::record_manual_entries(
+        &mut tx,
+        &id,
+        &number,
+        input.customer_id,
+        &manual_entries,
+        Some(&identity.username),
+        &now.to_rfc3339(),
+    )
     .await?;
     sqlx::query("INSERT INTO contract_exports(order_id,external_number) VALUES(?,?)")
         .bind(&id)
@@ -2172,6 +2297,8 @@ fn app(state: AppState, web: PathBuf) -> Router {
         )
         .route("/api/admin/default-rules", get(default_rules::list))
         .route("/api/admin/freight", get(freight::list))
+        .route("/api/admin/freight/manual", get(freight::list_manual))
+        .route("/api/admin/freight/manual/{id}/adopt", post(freight::adopt))
         .route(
             "/api/admin/freight/{customer_id}/{product_id}",
             axum::routing::put(freight::save).delete(freight::remove),
