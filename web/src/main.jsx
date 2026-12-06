@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
 import './ui.css'
+import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, duplicateSaleLineMessage, lineContractTotals,
   linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift } from './order-lines.js'

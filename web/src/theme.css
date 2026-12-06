@@ -1,0 +1,219 @@
+/*
+ * 留白主题（用户 2026-12-07 选定 A「留白」方向）
+ *
+ * 只覆盖视觉：颜色、分隔线、间距、字重、圆角、阴影。
+ * 不新增/删除任何类名，不改 DOM 结构；必须排在 style.css / ui.css 之后加载。
+ * 分层规则：正文用分区分割线，表单用下划线；只有弹窗、抽屉、下拉浮层保留白底与轻阴影，
+ * 否则浮层与纸感底会糊在一起。
+ */
+
+:root {
+  color-scheme: light;
+  /* 纸感底与正文 */
+  --paper: #faf9f6;
+  --ink: #1a1d21;
+  --muted: #646d77;
+  --rule: #e7e5df;
+  /* 次要面板（结果条、预览区）比纸色略深一档 */
+  --surface: #fff;
+  --surface-subtle: #f4f3ef;
+  --border: #e7e5df;
+  --control-border: #d9d7cf;
+  --accent: #0f6b57;
+  --accent-hover: #0b5544;
+  --accent-light: #e9f2ee;
+  --focus: #0f6b57;
+  /* 卡片不再带圆角与阴影；控件只留极轻圆角 */
+  --radius: 0;
+  --control-radius: 0.125rem;
+  --shadow: none;
+  --shadow-dialog: 0 18px 48px #1a1d211f, 0 2px 6px #1a1d2112;
+}
+
+body {
+  background: var(--paper);
+  color: var(--ink);
+}
+
+/* 页面标题与顶栏：字号更大、字距收紧，层级靠字重而不是框线。 */
+h1 { font-size: 26px; font-size: 1.625rem; font-weight: 650; letter-spacing: -0.02em; }
+h2 { font-size: 1.0625rem; font-weight: 620; }
+h3 { font-size: 0.9375rem; font-weight: 620; }
+.page-header { margin-block-end: 1.125rem; min-block-size: 2.5rem; }
+.workspace-label { color: var(--muted); font-size: 12.5px; font-size: 0.78125rem; font-weight: 500; letter-spacing: 0; }
+.content { padding-block-start: clamp(1.5rem, 3vw, 2.25rem); }
+
+.top {
+  background: var(--paper);
+  border-block-end: 1px solid var(--rule);
+  color: var(--ink);
+}
+.session-name, .session-icon { color: var(--muted); }
+.session-icon { background: var(--accent-light); color: var(--accent); }
+
+/* ---------- 卡片 → 分区 ---------- */
+.card {
+  padding: 22px 2px;
+  border: 0;
+  border-block-start: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.card > .card-title { padding: 0 0 0.875rem; }
+.card > :where(.form-grid, .picker, .note) { padding-inline: 0; padding-block-end: 0; }
+.card > :where(.table-scroll, .orders-scroll) { margin-inline: 0; }
+.card .table-scroll > table > :where(thead, tbody) > tr > :where(th, td):first-child { padding-inline-start: 0.5rem; }
+.card .table-scroll > table > :where(thead, tbody) > tr > :where(th, td):last-child { padding-inline-end: 0.5rem; }
+.card-title.spread { align-items: baseline; }
+.card > .summary { border: 0; }
+
+/* ---------- 表格：去斑马纹、去表头底色 ---------- */
+.order-lines th { font-size: 0.6875rem; }
+.report-grid th,
+.rg-table thead th,
+.orders-table thead th,
+.order-lines thead th,
+.report-grid > table > thead th { background: transparent; }
+.report-grid .report-row > td { border-inline-end: 0; }
+th, td { border-block-start: 1px solid var(--rule); }
+table th {
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+td { border-block-start-color: #f0eee8; }
+tbody tr:nth-child(even) { background: transparent; }
+tbody tr:hover { background: #f5f4ef; }
+tbody tr:focus-within { background: #f1f5f2; }
+th, dd, .numeric, .amount strong, .amount, .result-bar { font-variant-numeric: tabular-nums; }
+.orders-table tbody tr:hover { background: #f5f4ef; }
+.orders-table thead th { background: var(--paper); }
+.result-bar {
+  background: transparent;
+  border-block-start: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+/* ---------- 表单控件：下划线 ---------- */
+input, select, textarea, .read-field {
+  min-block-size: 2.25rem;
+  padding: 0.375rem 2px;
+  border: 0;
+  border-block-end: 1px solid var(--control-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+}
+input:focus, select:focus, textarea:focus, .read-field:focus {
+  border-block-end-color: var(--accent);
+  border-block-end-width: 2px;
+  outline: none;
+}
+input:focus-visible, select:focus-visible, textarea:focus-visible, .read-field:focus-visible {
+  outline: 1px solid var(--focus);
+  outline-offset: 2px;
+}
+input:disabled, select:disabled, textarea:disabled, .read-field:disabled {
+  border-block-end-color: var(--rule);
+  background: transparent;
+  color: var(--muted);
+}
+select { padding-inline-end: 1.25rem; }
+input[type="checkbox"], input[type="radio"] { inline-size: auto; min-block-size: auto; accent-color: var(--accent); }
+textarea { border: 1px solid var(--control-border); border-radius: 2px; padding: 0.5rem; }
+textarea:focus { border-color: var(--accent); }
+.field > span, label { font-weight: 500; }
+label, .field > span, .catalog-select > span { color: var(--muted); font-size: 0.75rem; letter-spacing: 0.01em; }
+.required-mark { color: var(--error); }
+
+/* ---------- 按钮 ---------- */
+.button {
+  border-radius: 8px;
+  font-weight: 560;
+  box-shadow: none;
+  background-image: none;
+}
+.primary, .button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+  border-radius: 8px;
+  box-shadow: none;
+  background-image: none;
+}
+.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+.secondary, .button.secondary {
+  border: 1px solid var(--control-border);
+  background: transparent;
+  color: var(--ink);
+}
+.secondary:hover:not(:disabled) { background: #f1f0eb; border-color: var(--muted); }
+.danger { border-radius: 8px; }
+.button:disabled { border-color: var(--rule); background: transparent; color: var(--muted); }
+.icon-button, .text-button { color: var(--accent); border-radius: 4px; }
+.icon-button:hover:not(:disabled) { background: transparent; color: var(--accent-hover); }
+.chip-button { border-radius: 999px; background: transparent; }
+.add-line-button { border-style: dashed; border-color: var(--control-border); background: transparent; color: var(--accent); }
+
+/* ---------- 汇总/金额/提示块：去掉色块，改用线与字 ---------- */
+.amount {
+  padding: 0.625rem 0 0.75rem;
+  border-block-end: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+}
+.amount strong { font-size: clamp(1.5rem, 1.2rem + 1.6vw, 2.125rem); font-weight: 680; letter-spacing: -0.02em; }
+.summary { border: 0; box-shadow: none; background: transparent; }
+.summary dl div { border-block-end: 1px solid #f0eee8; padding-block: 0.375rem; }
+.manual-summary { border: 1px solid var(--rule); border-radius: 2px; background: transparent; }
+.manual-summary-tag { background: transparent; color: var(--accent); font-weight: 600; }
+.gift-note { background: transparent; border: 1px solid var(--rule); border-radius: 2px; }
+.item-count { border: 0; padding: 0; color: var(--muted); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
+.line-dialog-preview { background: #fbfaf7; border-block-start: 1px solid var(--rule); }
+.line-dialog-preview dl > div { border-block-end: 1px solid #f4f2ec; padding-block: 0.25rem; }
+.line-dialog-preview dd { font-weight: 560; }
+.line-problem { color: var(--error); }
+.badge { box-shadow: none; border: 1px solid currentColor; background-image: none; }
+
+/* ---------- 弹窗/抽屉/下拉：唯一保留白底与阴影的层 ---------- */
+.order-dialog,
+.rule-dialog {
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: var(--shadow-dialog);
+  padding: 0;
+}
+.order-dialog[open], .rule-dialog[open] { box-shadow: var(--shadow-dialog); }
+.order-dialog::backdrop, .rule-dialog::backdrop { background: #1a1d2140; }
+.order-dialog-head, .rule-dialog-head { border-block-end: 1px solid var(--rule); }
+.rule-dialog-card { padding: var(--card-space); }
+.catalog-select-menu,
+.catalog-select-empty,
+.tip-bubble {
+  background: #fff;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  box-shadow: var(--shadow-dialog);
+}
+
+/* 窄屏没有悬浮轨道，站内悬浮标签不该以正文形式漏出来（#20 遗留）。 */
+@media (max-width: 47.999rem) {
+  .rail-tip { display: none; }
+}
+
+/* 侧栏保持深色轨道，与纸感正文形成唯一的高对比锚点。 */
+.sidebar, .mobile-menu { background: var(--rail); }
+.brand-toggle { background: transparent; }
+.skip-link { background: #fff; border: 1px solid var(--rule); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .orders-table tbody tr, .ipc-table tbody tr { transition: none; }
+}
