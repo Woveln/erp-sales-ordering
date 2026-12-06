@@ -37,10 +37,12 @@ export function collectLineErrors(lineErrors, items) {
  * 后端会把首个行级 message 同时放在顶层（旧前端兼容），这种重复不再显示；
  * 只有与所有行级提示都不同原因的顶层文案才当作订单级原因保留。
  */
-export function topLevelErrorText(message, lineErrors) {
+export function topLevelErrorText(message, lineErrors, items = null) {
   const summary = typeof message === 'string' ? message.trim() : ''
-  const lineMessages = (Array.isArray(lineErrors) ? lineErrors : [])
-    .map(entry => (typeof entry?.message === 'string' ? entry.message.trim() : ''))
+  const entries = Array.isArray(lineErrors) ? lineErrors : []
+  // 与任一行级提示相同原因的顶层文案不再重复；items 传入时只排除「已落到行」的提示。
+  const shown = items ? collectLineErrors(entries, items).byProduct : entries
+  const lineMessages = [...shown.values()].map(entry => entry.message)
   return summary && !lineMessages.includes(summary) ? summary : ''
 }
 
@@ -78,4 +80,58 @@ export function priceSourceClass(quoteLine) {
   if (quoteLine?.price_source === 'scheme') return 'price-scheme'
   if (quoteLine?.price_source === 'catalog') return 'price-catalog'
   return ''
+}
+
+/**
+ * 合同明细预览（Issue #14 后端契约）：`Line.contract_detail`。
+ * 该字段缺失、`configured === false`、或单个键为 null，都表示「这一列没有映射」，
+ * 界面必须显示「未配置」——合同里 0 与「没填」是两回事，不能把缺省渲染成 0.00。
+ */
+export const CONTRACT_DETAIL_FIELDS = [
+  ['business_type', '业务类型'],
+  ['gift_flag', '赠送标记'],
+  ['rebate_unit_cents', '单件返利'],
+  ['rebate_total_cents', '合计返利'],
+  ['freight_unit_cents', '单件运费'],
+  ['freight_total_cents', '合计运费'],
+  ['freight_pay_mode', '运费支付方式'],
+  ['logistics_company', '物流公司'],
+]
+
+/** 与 main.jsx 的 yuan() 同一口径，供纯函数与弹窗复用。 */
+export function moneyText(cents) {
+  return '¥' + (cents / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
+
+export function contractDetailOf(line) {
+  const detail = line?.contract_detail
+  return detail && typeof detail === 'object' ? detail : null
+}
+
+export function contractDetailValue(detail, key) {
+  if (!detail || detail.configured === false) return '未配置'
+  const value = detail[key]
+  if (value == null) return '未配置'
+  if (typeof value === 'number') return Number.isFinite(value) ? moneyText(value) : '未配置'
+  const text = String(value).trim()
+  return text || '未配置'
+}
+
+/** 展开区与弹窗共用的一行字段表；搭赠行返利按「不计返利」表达。 */
+export function contractDetailFields(detail, { gift = false } = {}) {
+  return CONTRACT_DETAIL_FIELDS.map(([key, label]) => {
+    const value = gift && (key === 'rebate_unit_cents' || key === 'rebate_total_cents')
+      ? '不计返利'
+      : contractDetailValue(detail, key)
+    return { key, label, value, missing: value === '未配置' }
+  })
+}
+
+/** 主表窄列：这一行将写入合同的合计返利与合计运费；未配置时为 null，界面显示「—」。 */
+export function lineContractTotals(detail) {
+  const configured = !!detail && detail.configured !== false
+  return {
+    rebateCents: configured && typeof detail.rebate_total_cents === 'number' ? detail.rebate_total_cents : null,
+    freightCents: configured && typeof detail.freight_total_cents === 'number' ? detail.freight_total_cents : null,
+  }
 }

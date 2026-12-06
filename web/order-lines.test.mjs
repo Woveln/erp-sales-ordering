@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { collectLineErrors, linePriceState, priceSourceClass, priceSourceHint, topLevelErrorText } from './src/order-lines.js'
+import { collectLineErrors, contractDetailFields, contractDetailOf, contractDetailValue, lineContractTotals, linePriceState,
+  moneyText, priceSourceClass, priceSourceHint, topLevelErrorText } from './src/order-lines.js'
 
 const items = [
   { product_id: 11 },
@@ -79,4 +80,54 @@ test('topLevelErrorText 不重复行级提示，但保留不同原因的订单�
   assert.equal(topLevelErrorText('存在智邦未返回的商品或赠品，请重新选择', []), '存在智邦未返回的商品或赠品，请重新选择')
   assert.equal(topLevelErrorText('  ', line), '')
   assert.equal(topLevelErrorText(undefined, undefined), '')
+})
+
+const configuredDetail = {
+  configured: true, business_type: '正常', gift_flag: '否',
+  rebate_unit_cents: 1840, rebate_total_cents: 18400,
+  freight_unit_cents: 120, freight_total_cents: 1200,
+  freight_pay_mode: '公司承担公司自付', logistics_company: '顺丰',
+}
+
+test('#14 合同明细：1840 分/10 件显示 ¥18.40 与 ¥184.00', () => {
+  const fields = Object.fromEntries(contractDetailFields(configuredDetail).map(({ key, value }) => [key, value]))
+  assert.equal(fields.rebate_unit_cents, '¥18.40')
+  assert.equal(fields.rebate_total_cents, '¥184.00')
+  assert.equal(fields.freight_total_cents, '¥12.00')
+  assert.equal(fields.business_type, '正常')
+  assert.equal(fields.freight_pay_mode, '公司承担公司自付')
+  assert.equal(contractDetailValue(configuredDetail, 'logistics_company'), '顺丰')
+})
+
+test('#14 合同明细：未配置的字段显示「未配置」而不是 0.00', () => {
+  assert.equal(contractDetailValue(null, 'rebate_total_cents'), '未配置')
+  assert.equal(contractDetailValue({ configured: false, rebate_total_cents: 0 }, 'rebate_total_cents'), '未配置')
+  assert.equal(contractDetailValue({ configured: true, rebate_total_cents: null }, 'rebate_total_cents'), '未配置')
+  assert.equal(contractDetailValue({ configured: true, freight_pay_mode: '  ' }, 'freight_pay_mode'), '未配置')
+  assert.equal(contractDetailValue({ configured: true, rebate_total_cents: 0 }, 'rebate_total_cents'), '¥0.00')
+  const fields = contractDetailFields(null)
+  assert.equal(fields.length, 8)
+  assert.ok(fields.every(field => field.missing && field.value === '未配置'))
+})
+
+test('#14 搭赠行：业务类型与赠送标记按合同值显示，返利显示「不计返利」', () => {
+  const giftDetail = { ...configuredDetail, business_type: '赠送', gift_flag: '是' }
+  const fields = Object.fromEntries(contractDetailFields(giftDetail, { gift: true }).map(({ key, value }) => [key, value]))
+  assert.equal(fields.business_type, '赠送')
+  assert.equal(fields.gift_flag, '是')
+  assert.equal(fields.rebate_unit_cents, '不计返利')
+  assert.equal(fields.rebate_total_cents, '不计返利')
+  assert.equal(fields.freight_total_cents, '¥12.00')
+})
+
+test('#14 窄列合计：未配置返回 null（界面显示「—」），零值仍显示 0', () => {
+  assert.deepEqual(lineContractTotals(configuredDetail), { rebateCents: 18400, freightCents: 1200 })
+  assert.deepEqual(lineContractTotals({ configured: true, rebate_total_cents: 0, freight_total_cents: 0 }),
+    { rebateCents: 0, freightCents: 0 })
+  assert.deepEqual(lineContractTotals(null), { rebateCents: null, freightCents: null })
+  assert.deepEqual(lineContractTotals({ configured: false, rebate_total_cents: 0 }), { rebateCents: null, freightCents: null })
+  assert.equal(contractDetailOf({ contract_detail: { configured: true } }).configured, true)
+  assert.equal(contractDetailOf({}), null)
+  assert.equal(contractDetailOf(null), null)
+  assert.equal(moneyText(18400), '¥184.00')
 })
