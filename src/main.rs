@@ -23,8 +23,9 @@ mod zhibang_settings;
 
 use axum::{
     Json, Router,
-    extract::{FromRef, Path, Query, State},
-    http::StatusCode,
+    extract::{FromRef, Path, Query, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -41,8 +42,78 @@ use std::{
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
+/// 行级错误：试算/提交被拒绝时指出具体明细行，供前端定位。
+/// `index` 是 `items` 数组下标（从 0 开始），`code` 供程序分支，`message` 是中文提示。
+#[derive(Clone, Debug, Serialize)]
+struct LineError {
+    index: usize,
+    product_id: i64,
+    code: &'static str,
+    message: String,
+}
+
+/// 错误正文：`message` 保持旧前端使用的顶层 `error` 字段语义，
+/// `line_errors` 补充行级定位（空数组不输出）。
+#[derive(Debug, Default)]
+struct ErrorDetails {
+    message: String,
+    line_errors: Vec<LineError>,
+}
+
+impl From<&str> for ErrorDetails {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+            line_errors: Vec::new(),
+        }
+    }
+}
+
+impl From<String> for ErrorDetails {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            line_errors: Vec::new(),
+        }
+    }
+}
+
+impl From<ErrorDetails> for String {
+    fn from(details: ErrorDetails) -> Self {
+        details.message
+    }
+}
+
+impl std::fmt::Display for ErrorDetails {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ErrorDetails {}
+
+impl ErrorDetails {
+    /// 测试断言用：判断提示是否包含某段文字。
+    #[cfg(test)]
+    fn contains(&self, pattern: &str) -> bool {
+        self.message.contains(pattern)
+    }
+}
+
+impl PartialEq<&str> for ErrorDetails {
+    fn eq(&self, other: &&str) -> bool {
+        self.message == *other
+    }
+}
+
+impl PartialEq<ErrorDetails> for ErrorDetails {
+    fn eq(&self, other: &ErrorDetails) -> bool {
+        self.message == other.message && self.line_errors.is_empty() && other.line_errors.is_empty()
+    }
+}
+
 #[derive(Debug)]
-struct Error(StatusCode, String);
+struct Error(StatusCode, ErrorDetails);
 
 impl Error {
     fn bad(message: &str) -> Self {
@@ -53,6 +124,21 @@ impl Error {
     }
     fn conflict(message: &str) -> Self {
         Self(StatusCode::CONFLICT, message.into())
+    }
+    /// 指明具体明细行的拒绝；顶层 error 与行级 message 一致，旧前端可直接显示。
+    fn line(index: usize, product_id: i64, code: &'static str, message: &str) -> Self {
+        Self(
+            StatusCode::BAD_REQUEST,
+            ErrorDetails {
+                message: message.to_owned(),
+                line_errors: vec![LineError {
+                    index,
+                    product_id,
+                    code,
+                    message: message.to_owned(),
+                }],
+            },
+        )
     }
 }
 
@@ -72,7 +158,11 @@ impl From<serde_json::Error> for Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        let mut body = json!({ "error": self.1.message });
+        if !self.1.line_errors.is_empty() {
+            body["line_errors"] = json!(self.1.line_errors);
+        }
+        (self.0, Json(body)).into_response()
     }
 }
 type Result<T> = std::result::Result<T, Error>;
@@ -468,9 +558,15 @@ fn validate(input: &OrderInput) -> Result<()> {
         return Err(Error::bad("整单优惠金额或折扣比例超出范围"));
     }
     let mut ids = std::collections::HashSet::new();
-    for item in &input.items {
+    for (index, item) in input.items.iter().enumerate() {
+        // 明细级校验同样带行号，前端可定位到具体行。
         if item.quantity < 1 || item.quantity > 100_000 || !ids.insert(item.product_id) {
-            return Err(Error::bad("每个商品只录一次，数量须为 1 至 100000 的整数"));
+            return Err(Error::line(
+                index,
+                item.product_id,
+                "quantity_invalid",
+                "每个商品只录一次，数量须为 1 至 100000 的整数",
+            ));
         }
         for (value, limit, label) in [
             (&item.warehouse, 100, "仓库"),
@@ -479,17 +575,30 @@ fn validate(input: &OrderInput) -> Result<()> {
             (&item.note, 200, "商品备注"),
         ] {
             if value.chars().count() > limit || value.chars().any(char::is_control) {
-                return Err(Error::bad(&format!(
-                    "{label}不可超过 {limit} 字或包含控制字符"
-                )));
+                return Err(Error::line(
+                    index,
+                    item.product_id,
+                    "item_text_invalid",
+                    &format!("{label}不可超过 {limit} 字或包含控制字符"),
+                ));
             }
         }
         if !item.auxiliary_quantity.is_empty() && !valid_decimal_quantity(&item.auxiliary_quantity)
         {
-            return Err(Error::bad("辅助数量须为大于零且不超过 100000 的数字"));
+            return Err(Error::line(
+                index,
+                item.product_id,
+                "auxiliary_quantity_invalid",
+                "辅助数量须为大于零且不超过 100000 的数字",
+            ));
         }
         if !(0..=1_000_000_000).contains(&item.points) {
-            return Err(Error::bad("积分数量超出范围"));
+            return Err(Error::line(
+                index,
+                item.product_id,
+                "points_invalid",
+                "积分数量超出范围",
+            ));
         }
     }
     Ok(())
@@ -698,8 +807,11 @@ async fn calculate(
     let mut product_rebate_bps = std::collections::BTreeMap::new();
     let mut product_rebate_per_unit_cents = std::collections::BTreeMap::new();
     let mut lines = Vec::new();
-    for item in &input.items {
+    for (index, item) in input.items.iter().enumerate() {
         let p = &products[&item.product_id];
+        // 行级拒绝都带明细行下标，前端可定位到具体行（index 为 items 数组下标，从 0 开始）。
+        let line_error =
+            |code: &'static str, message: &str| Error::line(index, item.product_id, code, message);
         // 按单位开单：行价格取所选单位的档案价；指定单位价缺失或为零时明确报错。
         let chosen_unit_id = item.unit_id.filter(|id| *id > 0).unwrap_or(p.unit_id);
         let mut sale = if chosen_unit_id != p.unit_id {
@@ -707,56 +819,73 @@ async fn calculate(
                 .units
                 .iter()
                 .find(|unit| unit.unit_id == chosen_unit_id)
-                .ok_or_else(|| Error::bad("所选单位不在该商品的销售单位中"))?;
-            // 客户专属价方案按单位命中：优先取所选单位的方案价，
-            // 未命中再回退单位档案价。
-            let scheme_quote = state
+                .ok_or_else(|| line_error("unit_unknown", "所选单位不在该商品的销售单位中"))?;
+            // 客户专属价方案按单位命中：优先取所选单位的方案价，未命中再回退该单位档案价。
+            let other_unit_price = p.units.iter().any(|unit| {
+                unit.unit_id != chosen_unit_id && unit.price_cents.is_some_and(|cents| cents > 0)
+            });
+            match state
                 .catalog
-                .unit_scheme_price(input.customer_id, p.id, chosen_unit_id)
-                .await?;
-            if let Some(quote) = scheme_quote {
-                let mut line = Line::new(p, item.quantity, false, chosen_unit_id);
-                line.price_cents = quote.price_cents;
-                line.price_source = Some("scheme".to_owned());
-                line.price_note = None;
-                line.scheme_title = quote.scheme_title.clone();
-                line.effect_from = quote.effect_from.clone();
-                line.effect_to = quote.effect_to.clone();
-                line.unit_name = quote.unit_name.clone();
-                line.refreshed_at = quote.refreshed_at.clone();
-                line
-            } else if unit.price_cents.is_none_or(|cents| cents <= 0) {
-                return Err(Error::bad("该单位暂无价格，请改选单位"));
-            } else {
-                let mut line = Line::new(p, item.quantity, false, chosen_unit_id);
-                // 档案单位价成交：该行并未按默认单位的方案价计价，
-                // 即使数值恰好相等也按档案价来源留档并清空方案元数据。
-                line.price_cents = unit.price_cents.unwrap_or(p.price_cents);
-                line.price_source = Some("catalog".to_owned());
-                line.price_note = None;
-                line.scheme_title = None;
-                line.effect_from = None;
-                line.effect_to = None;
-                line.unit_name = None;
-                line.refreshed_at = None;
-                line
+                .unit_scheme_lookup(input.customer_id, p.id, chosen_unit_id)
+                .await?
+            {
+                catalog::UnitSchemeLookup::Hit(quote) => {
+                    let mut line = Line::new(p, item.quantity, false, chosen_unit_id);
+                    line.price_cents = quote.price_cents;
+                    line.price_source = Some("scheme".to_owned());
+                    line.price_note = None;
+                    line.scheme_title = quote.scheme_title.clone();
+                    line.effect_from = quote.effect_from.clone();
+                    line.effect_to = quote.effect_to.clone();
+                    line.unit_name = quote.unit_name.clone();
+                    line.refreshed_at = quote.refreshed_at.clone();
+                    line
+                }
+                catalog::UnitSchemeLookup::Miss(reason) => {
+                    if unit.price_cents.is_none_or(|cents| cents <= 0) {
+                        return Err(line_error(
+                            "unit_price_missing",
+                            "该单位暂无价格，请改选单位",
+                        ));
+                    }
+                    let mut line = Line::new(p, item.quantity, false, chosen_unit_id);
+                    // 档案单位价成交：该行并未按默认单位的方案价计价，
+                    // 即使数值恰好相等也按档案价来源留档并清空方案元数据，
+                    // 同时带上「未覆盖该单位/已过期」的可操作说明。
+                    line.price_cents = unit.price_cents.unwrap_or(0);
+                    line.price_source = Some("catalog".to_owned());
+                    line.price_note = Some(catalog::scheme_note(&reason, other_unit_price));
+                    line.scheme_title = None;
+                    line.effect_from = None;
+                    line.effect_to = None;
+                    line.unit_name = None;
+                    line.refreshed_at = None;
+                    line
+                }
             }
         } else {
             if p.price_cents == 0 {
-                return Err(Error::bad(
+                return Err(line_error(
+                    "unit_price_missing",
                     "该单位暂无价格，请改选单位；零价商品只能作为搭赠",
                 ));
             }
             Line::new(p, item.quantity, false, chosen_unit_id)
         };
         if sale.price_cents <= 0 {
-            return Err(Error::bad("销售商品缺少有效成交价，零价商品只能作为搭赠"));
+            return Err(line_error(
+                "unit_price_missing",
+                "销售商品缺少有效成交价，零价商品只能作为搭赠",
+            ));
         }
         if item.quantity < p.minimum_quantity || item.quantity % p.quantity_multiple != 0 {
-            return Err(Error::bad(&format!(
-                "{}起订 {} {}，订购数量须为 {} 的倍数",
-                p.name, p.minimum_quantity, p.unit, p.quantity_multiple
-            )));
+            return Err(line_error(
+                "quantity_rule",
+                &format!(
+                    "{}起订 {} {}，订购数量须为 {} 的倍数",
+                    p.name, p.minimum_quantity, p.unit, p.quantity_multiple
+                ),
+            ));
         }
         if let Some(price) = input.manual_terms.as_ref().and_then(|terms| {
             terms
@@ -807,7 +936,7 @@ async fn calculate(
             let quantity = uses
                 .checked_mul(rule.gift_quantity)
                 .filter(|n| *n <= 100_000)
-                .ok_or_else(|| Error::bad("搭赠数量超出上限"))?;
+                .ok_or_else(|| line_error("gift_quantity", "搭赠数量超出上限"))?;
             // 赠品行跟随赠品商品自身的默认单位，不沿用来源商品的单位。
             let gift_product = &products[&rule.gift_product_id];
             let mut line = Line::new(gift_product, quantity, true, gift_product.unit_id);
@@ -1944,6 +2073,43 @@ async fn contract_lookup(
     Ok(Json(result))
 }
 
+/// 静态资源缓存策略：入口 HTML 每次回源校验，带内容哈希的产物可长期缓存。
+/// 只处理非 /api 请求，接口响应不在本中间件的职责内。
+async fn static_cache_control(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_owned();
+    let mut response = next.run(request).await;
+    if path.starts_with("/api/") {
+        return response;
+    }
+    let cache_control = if response.status().is_success() && hashed_asset(&path) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache, must-revalidate"
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
+    response
+}
+
+/// 文件名形如 `main.<16 进制哈希>.js/css` 时视为内容哈希产物。
+fn hashed_asset(path: &str) -> bool {
+    let Some(file) = path.rsplit('/').next() else {
+        return false;
+    };
+    let Some((stem, extension)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if extension != "js" && extension != "css" {
+        return false;
+    }
+    let Some((_, hash)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    hash.len() >= 8 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn app(state: AppState, web: PathBuf) -> Router {
     Router::new()
         .route(
@@ -2075,6 +2241,7 @@ fn app(state: AppState, web: PathBuf) -> Router {
             auth::private_api,
         ))
         .fallback_service(ServeDir::new(web))
+        .layer(axum::middleware::from_fn(static_cache_control))
         .with_state(state)
 }
 

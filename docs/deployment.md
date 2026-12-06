@@ -25,13 +25,14 @@ cargo xtask build
 sudo useradd --system --home-dir /var/lib/sales-ordering --shell /usr/sbin/nologin sales-ordering
 sudo install -d -m 0755 /opt/sales-ordering /opt/sales-ordering/web
 sudo install -m 0755 target/release/sales-ordering /opt/sales-ordering/sales-ordering
+sudo rm -rf /opt/sales-ordering/web/dist
 sudo cp -a web/dist /opt/sales-ordering/web/
 sudo install -d -m 0750 /etc/sales-ordering
 sudo install -m 0600 /dev/null /etc/sales-ordering/production.env
 sudoedit /etc/sales-ordering/production.env
 ```
 
-首次安装执行 `useradd` 和环境文件创建。升级时保留已有账号和环境文件。不要用上面的空文件命令覆盖既有配置。
+首次安装执行 `useradd` 和环境文件创建。升级时保留已有账号和环境文件，前端按整目录替换 `web/dist`（先删旧目录再复制），避免旧哈希文件残留。不要用上面的空文件命令覆盖既有配置。
 
 本地管理员密码由部署方设置。下例通过标准输入生成 Argon2id 哈希，将输出填入配置文件并限制访问。密码无需写入配置。
 
@@ -161,7 +162,7 @@ sudo sqlite3 /var/lib/sales-ordering/sales.sqlite \
   ".backup '/受限备份目录/sales-before-release.sqlite'"
 ```
 
-安装新二进制和新前端后重启。程序启动时应用数据库迁移。检查日志、健康、前端页面及档案试算。如果新版本的迁移不能与旧二进制兼容，需要停止应用并从备份恢复后再回滚程序。恢复数据库会丢弃备份之后的写入，应由业务负责人确认。定期在隔离环境试做恢复。
+安装新二进制和新前端后重启；前端产物文件名带内容哈希，升级时整目录替换 `web/dist` 即可，浏览器刷新一次就会加载新版，不需要让客户清缓存。程序启动时应用数据库迁移。检查日志、健康、前端页面及档案试算。如果新版本的迁移不能与旧二进制兼容，需要停止应用并从备份恢复后再回滚程序。恢复数据库会丢弃备份之后的写入，应由业务负责人确认。定期在隔离环境试做恢复。
 
 获授权员工在开单确认时可直接创建智邦合同；其他已审核订单仍可由授权人员在订单详情提交。合同读回核对通过后，系统记录合同编号及内部 ID。手工登记入口用于未发起系统写入的订单。正式启用前，用真实测试实例确认必填项、源单号查重、字段映射、赠品写入、合同打印及下游出库发货。
 

@@ -320,6 +320,15 @@ tbody tr:focus-within { background: #edf6f3; }
 .order-lines .quantity { display: block; }
 .order-lines .quantity input { inline-size: 100%; block-size: 2.375rem; min-block-size: 2.375rem; padding: 0.375rem 0.4375rem; text-align: center; }
 .order-lines td > input[type="number"] { text-align: center; }
+/* 成交价来源只靠颜色区分：客户专属价用强调色，档案价用次要色，原因收进 title。 */
+.order-lines .line-price { font-variant-numeric: tabular-nums; }
+.order-lines .line-price.price-scheme { color: var(--accent); font-weight: 700; }
+.order-lines .line-price.price-catalog { color: var(--muted); }
+.order-lines .price-unavailable { color: var(--error); font-weight: 700; }
+/* 行级错误就地显示在对应明细行下方，只有定位不到行的整单错误才留在结算区。 */
+.order-lines tr.line-problem-row { background: var(--surface-subtle); background: color-mix(in srgb, var(--error) 8%, var(--surface)); }
+.order-lines tr.line-problem-row td { padding-block: 0 0.5rem; }
+.order-lines .line-problem { display: block; color: var(--error); font-size: 0.75rem; line-height: 1.4; overflow-wrap: anywhere; }
 .badge {
   display: inline-flex;
   align-items: center;

@@ -147,21 +147,24 @@ impl Catalog {
         Err(unconfigured())
     }
 
-    /// 按指定销售单位查询客户专属价方案；未命中返回 None（供改选单位时
-    /// 优先走方案价，再回退单位档案价）。Demo 档案没有取价镜像，恒为未命中。
-    pub(super) async fn unit_scheme_price(
+    /// 按指定销售单位查询客户专属价方案：命中返回报价，未命中返回原因
+    /// （供改选单位时优先走方案价、再回退单位档案价，并向界面解释原因）。
+    /// Demo 档案没有取价镜像，恒按「未命中方案」处理。
+    pub(super) async fn unit_scheme_lookup(
         &self,
         customer_id: i64,
         product_id: i64,
         unit_id: i64,
-    ) -> Result<Option<SchemeQuote>> {
+    ) -> Result<UnitSchemeLookup> {
         let Self::Live(live) = self else {
-            return Ok(None);
+            return Ok(UnitSchemeLookup::Miss(PriceMiss::NoScheme));
         };
-        match live.lookup_price(customer_id, product_id, unit_id).await? {
-            PriceLookup::Hit(quote) => Ok(Some(quote)),
-            PriceLookup::Miss(_) => Ok(None),
-        }
+        Ok(
+            match live.lookup_price(customer_id, product_id, unit_id).await? {
+                PriceLookup::Hit(quote) => UnitSchemeLookup::Hit(quote),
+                PriceLookup::Miss(reason) => UnitSchemeLookup::Miss(reason),
+            },
+        )
     }
 
     pub(super) fn contract_write_settings(&self) -> Option<&super::contract_write::Settings> {
@@ -277,7 +280,7 @@ impl Catalog {
                 };
                 Err(Error(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("智邦校验拒绝新增合同：{message}{hint}"),
+                    format!("智邦校验拒绝新增合同：{message}{hint}").into(),
                 ))
             }
             Some(400) => Err(Error(
@@ -599,12 +602,15 @@ pub(super) fn upstream(message: &str) -> Error {
     Error(StatusCode::BAD_GATEWAY, message.into())
 }
 
-/// 未命中方案时的档案价说明；默认单位无价但存在其它单位价时提示改选单位（不写死单位名）。
-fn scheme_note(reason: &PriceMiss, other_unit_hint: bool) -> String {
-    if other_unit_hint {
-        format!("{}；可改选其它销售单位", reason.note())
-    } else {
-        reason.note().to_owned()
+/// 未命中方案时的档案价说明：区分「方案未覆盖该单位」「方案已过期」
+/// 「方案按其它单位定价」三种可操作情形，不写死具体单位名。
+pub(super) fn scheme_note(reason: &PriceMiss, other_unit_hint: bool) -> String {
+    match (reason, other_unit_hint) {
+        (PriceMiss::NoScheme, true) => "未命中客户专属价方案；可改选其它销售单位".to_owned(),
+        (PriceMiss::NoScheme, false) => reason.note().to_owned(),
+        (PriceMiss::Expired, _) => "客户专属价方案已过期，按档案价成交".to_owned(),
+        (PriceMiss::UnitMismatch, true) => "方案未覆盖该销售单位；可改选其它销售单位".to_owned(),
+        (PriceMiss::UnitMismatch, false) => reason.note().to_owned(),
     }
 }
 
@@ -626,19 +632,19 @@ fn bridge_envelope_error(code: &str, error: &Value) -> Error {
         ),
         "bad_request" => Error(
             StatusCode::BAD_GATEWAY,
-            format!("智邦 Bridge 拒绝该请求：{message}"),
+            format!("智邦 Bridge 拒绝该请求：{message}").into(),
         ),
         "not_found" => Error(
             StatusCode::BAD_GATEWAY,
-            format!("智邦 Bridge 未提供该接口：{message}"),
+            format!("智邦 Bridge 未提供该接口：{message}").into(),
         ),
         "config_error" => Error(
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("智邦 Bridge 配置错误：{message}"),
+            format!("智邦 Bridge 配置错误：{message}").into(),
         ),
         _ => Error(
             StatusCode::BAD_GATEWAY,
-            format!("智邦 Bridge 返回错误（{code}）：{message}"),
+            format!("智邦 Bridge 返回错误（{code}）：{message}").into(),
         ),
     }
 }
@@ -714,6 +720,12 @@ impl PriceMiss {
             Self::UnitMismatch => "方案单位与商品单位不一致",
         }
     }
+}
+
+/// 按单位取价的结果：命中方案报价，或带原因的未命中。
+pub(super) enum UnitSchemeLookup {
+    Hit(SchemeQuote),
+    Miss(PriceMiss),
 }
 
 /// 一次取价镜像查询的结果：命中方案价或带原因回退档案价。
@@ -1027,7 +1039,7 @@ impl LiveCatalog {
                 "received",
                 started,
             ),
-            Err(error) => super::audit::zhibang(path, http_status, None, &error.1, started),
+            Err(error) => super::audit::zhibang(path, http_status, None, &error.1.message, started),
         }
         response
     }
@@ -1386,7 +1398,7 @@ impl LiveCatalog {
                 StatusCode::BAD_GATEWAY,
                 format!(
                     "价格方案同步失败：{reason}。请检查智邦 Web 账号权限与网络，同步期间旧镜像仍可查询"
-                ),
+                ).into(),
             ));
         }
         let summary: SchemeSyncSummary = serde_json::from_value(body["sync"].clone())

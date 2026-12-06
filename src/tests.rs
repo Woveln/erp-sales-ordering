@@ -216,7 +216,7 @@ async fn document_invoice_type_is_chosen_per_order_and_ignores_product_tax_field
         .err()
         .expect("a document invoice type is still required before submission");
     assert_eq!(missing.0, StatusCode::BAD_REQUEST);
-    assert!(missing.1.contains("票据类型"));
+    assert!(missing.1.message.contains("票据类型"));
 
     let snapshot = calculate(
         &state,
@@ -1047,7 +1047,7 @@ async fn unit_pricing_branches_honor_selected_units() {
     };
     assert_eq!(error.0, StatusCode::BAD_REQUEST);
     assert!(
-        error.1.contains("该单位暂无价格，请改选单位"),
+        error.1.message.contains("该单位暂无价格，请改选单位"),
         "{}",
         error.1
     );
@@ -1065,7 +1065,7 @@ async fn unit_pricing_branches_honor_selected_units() {
         Err(error) => error,
     };
     assert!(
-        error.1.contains("所选单位不在该商品的销售单位中"),
+        error.1.message.contains("所选单位不在该商品的销售单位中"),
         "{}",
         error.1
     );
@@ -1135,7 +1135,14 @@ async fn equal_unit_price_still_records_catalog_source() {
     assert_eq!(line.price_cents, 1200);
     assert_eq!(line.unit_id, 6);
     assert_eq!(line.price_source.as_deref(), Some("catalog"));
-    assert_eq!(line.price_note, None);
+    // 未命中方案时按单位档案价成交，同时保留可操作说明（提示可改选单位）。
+    assert!(
+        line.price_note
+            .as_deref()
+            .is_some_and(|note| note.contains("可改选其它销售单位")),
+        "{:?}",
+        line.price_note
+    );
     assert_eq!(line.scheme_title, None);
     assert_eq!(line.unit_name, None);
 }
@@ -4347,4 +4354,317 @@ async fn rejects_unknown_freight_mode() {
     let body: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["error"], "运费承担方式无效，请重新选择");
+}
+
+#[tokio::test]
+async fn static_assets_use_hash_based_cache_headers() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let web = std::env::temp_dir().join(format!("sales-static-{}", std::process::id()));
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(
+        web.join("index.html"),
+        b"<!doctype html><script src=\"/main.0123456789ab.js\"></script>",
+    )
+    .unwrap();
+    std::fs::write(web.join("main.0123456789ab.js"), b"console.log(1)").unwrap();
+    std::fs::write(web.join("main.js"), b"console.log(2)").unwrap();
+    let router = app(
+        AppState {
+            db: db.clone(),
+            catalog: Catalog::Demo,
+            auth: Auth::new(String::new(), false),
+            order_number_prefix: "SO-".into(),
+        },
+        web.clone(),
+    );
+
+    // 入口 HTML 每次回源校验，避免客户浏览器长期跑旧 bundle。
+    let index = respond(&router, "/", None).await;
+    assert_eq!(index.status(), StatusCode::OK);
+    assert_eq!(
+        index.headers()[header::CACHE_CONTROL],
+        "no-cache, must-revalidate"
+    );
+
+    let hashed = respond(&router, "/main.0123456789ab.js", None).await;
+    assert_eq!(hashed.status(), StatusCode::OK);
+    assert_eq!(
+        hashed.headers()[header::CACHE_CONTROL],
+        "public, max-age=31536000, immutable"
+    );
+
+    // 未带内容哈希的旧产物不能被长期缓存。
+    let legacy = respond(&router, "/main.js", None).await;
+    assert_eq!(legacy.status(), StatusCode::OK);
+    assert_eq!(
+        legacy.headers()[header::CACHE_CONTROL],
+        "no-cache, must-revalidate"
+    );
+
+    db.close().await;
+    std::fs::remove_dir_all(&web).unwrap();
+}
+/// 两商品多单位行桩：商品 1 默认单位 369（包，方案只按 368 件定价），
+/// 商品 2 默认单位 368（件）。用于多行逐行取价回归。
+fn two_product_unit_table() -> Value {
+    let cols: Vec<Value> = [
+        "price",
+        "product_id",
+        "product_code",
+        "product_name",
+        "unit",
+        "unit_id",
+        "unit_names",
+        "unit_prices",
+    ]
+    .into_iter()
+    .map(|id| json!({"id": id}))
+    .collect();
+    json!({"header":{"status":0},"body":{"source":{"table":{
+        "cols": cols,
+        "rows": [
+            json!([0, 1, "3.05.001.0001", "原点荠菜卷", "包", 369,
+                r#"{"368":"件","369":"包"}"#, r#"{"368":"150","369":"2.6"}"#]),
+            json!([0, 2, "3.05.001.0002", "原点芹菜卷", "件", 368,
+                r#"{"368":"件","369":"包"}"#, r#"{"368":"53","369":"0"}"#]),
+        ],
+        "page": {"recordcount": 2},
+    }}}})
+}
+
+fn two_product_unit_catalog() -> Catalog {
+    catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            if path.contains("product_id=1") && path.contains("unit_id=368") {
+                return Ok((
+                    StatusCode::OK,
+                    json!({"ok": true, "lookup": {
+                        "found": true, "effective_now": true, "price_e4": 1500000,
+                        "scheme_title": "乘云帆方案", "unit_name": "件",
+                    }}),
+                ));
+            }
+            if path.contains("product_id=2") && path.contains("unit_id=368") {
+                return Ok((
+                    StatusCode::OK,
+                    json!({"ok": true, "lookup": {
+                        "found": true, "effective_now": true, "price_e4": 530000,
+                        "scheme_title": "乘云帆方案", "unit_name": "件",
+                    }}),
+                ));
+            }
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, two_product_unit_table()))
+    })
+}
+
+async fn two_product_state(catalog: Catalog) -> (AppState, Identity) {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db,
+        catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let identity = Identity {
+        username: "fixture".into(),
+        token: Some("fixture".into()),
+        admin: false,
+        review_finance: false,
+        access: Default::default(),
+    };
+    (state, identity)
+}
+
+fn two_line_input(unit_ids: [Option<i64>; 2]) -> OrderInput {
+    OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: 7,
+        order_number: None,
+        header: ContractHeader {
+            invoice_type: Some("自定义单据票种".into()),
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        },
+        items: vec![
+            Item {
+                product_id: 1,
+                quantity: 2,
+                unit_id: unit_ids[0],
+                ..Default::default()
+            },
+            Item {
+                product_id: 2,
+                quantity: 1,
+                unit_id: unit_ids[1],
+                ..Default::default()
+            },
+        ],
+        remark: String::new(),
+        address: String::new(),
+        delivery_method: Some(DeliveryMethod::Pickup),
+        freight_mode: None,
+        draft: None,
+        manual_terms: None,
+        expected: None,
+    }
+}
+
+/// 多行都按所选单位「件」时，每行都必须各自命中方案，不允许只有首行命中。
+#[tokio::test]
+async fn multi_line_quote_hits_scheme_per_line_on_the_chosen_unit() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &two_line_input([Some(368), Some(368)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.1));
+    assert_eq!(snapshot.lines.len(), 2);
+    for line in &snapshot.lines {
+        assert_eq!(
+            line.price_source.as_deref(),
+            Some("scheme"),
+            "line {} unit {} price {}",
+            line.product_id,
+            line.unit_id,
+            line.price_cents
+        );
+        assert_eq!(line.unit_id, 368);
+        assert_eq!(line.unit, "件");
+    }
+    assert_eq!(snapshot.lines[0].price_cents, 15000);
+    assert_eq!(snapshot.lines[1].price_cents, 5300);
+    assert_eq!(snapshot.total_cents, 15000 * 2 + 5300);
+}
+
+/// 一行按默认单位 369（方案未覆盖该单位、按档案价 2.6 元），另一行按 368 命中方案：
+/// 两行结果必须各自正确，不能整单回退，也不能把 150 元当成 369 的价。
+#[tokio::test]
+async fn multi_line_quote_keeps_hit_and_catalog_lines_independent() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &two_line_input([Some(369), Some(368)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.1));
+    let first = &snapshot.lines[0];
+    assert_eq!(first.unit_id, 369);
+    assert_eq!(first.price_cents, 260);
+    assert_eq!(first.price_source.as_deref(), Some("catalog"));
+    let second = &snapshot.lines[1];
+    assert_eq!(second.unit_id, 368);
+    assert_eq!(second.price_cents, 5300);
+    assert_eq!(second.price_source.as_deref(), Some("scheme"));
+    assert_eq!(snapshot.total_cents, 260 * 2 + 5300);
+}
+
+async fn two_product_router() -> (Router, String) {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let token = state.auth.issue(identity).await;
+    let router = app(state, PathBuf::from("web/dist"));
+    (router, format!("sales_session={token}"))
+}
+
+/// 试算被拒时必须在响应里给出行级定位：顶层 error 保持旧前端兼容，
+/// line_errors 指出具体 items 下标（0 起）、商品与错误码。
+#[tokio::test]
+async fn quote_rejects_with_line_errors_pointing_at_the_offending_row() {
+    let (router, cookie) = two_product_router().await;
+    let response = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [
+                {"product_id": 1, "quantity": 2, "unit_id": 368},
+                // 商品 2 的 369「包」没有档案价：第 2 行（下标 1）应被单独指出。
+                {"product_id": 2, "quantity": 1, "unit_id": 369}
+            ]
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"], "该单位暂无价格，请改选单位");
+    let line_errors = body["line_errors"]
+        .as_array()
+        .unwrap_or_else(|| panic!("缺少 line_errors：{body}"));
+    assert_eq!(line_errors.len(), 1, "{body}");
+    assert_eq!(line_errors[0]["index"], 1);
+    assert_eq!(line_errors[0]["product_id"], 2);
+    assert_eq!(line_errors[0]["code"], "unit_price_missing");
+    assert_eq!(line_errors[0]["message"], "该单位暂无价格，请改选单位");
+}
+
+/// 所选单位不在商品销售单位字典里时，同样给出行号与可操作提示。
+#[tokio::test]
+async fn unknown_unit_reports_line_index() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let error = calculate(
+        &state,
+        &identity,
+        &two_line_input([Some(368), Some(999)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .err()
+    .unwrap_or_else(|| panic!("未知单位必须拒绝"));
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(error.1.message, "所选单位不在该商品的销售单位中");
+    assert_eq!(error.1.line_errors.len(), 1);
+    assert_eq!(error.1.line_errors[0].index, 1);
+    assert_eq!(error.1.line_errors[0].product_id, 2);
+    assert_eq!(error.1.line_errors[0].code, "unit_unknown");
+}
+
+/// 方案已过期时按档案价成交，并给出与「未覆盖单位」不同的可操作说明。
+#[tokio::test]
+async fn expired_scheme_falls_back_to_unit_price_with_distinct_note() {
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((
+                StatusCode::OK,
+                json!({"ok": true, "lookup": {
+                    "found": true, "effective_now": false, "price_e4": 1500000,
+                    "scheme_title": "乘云帆方案", "unit_name": "件", "unit_id": 368,
+                }}),
+            ));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, two_product_unit_table()))
+    });
+    let (state, identity) = two_product_state(catalog).await;
+    let input = two_line_input([Some(368), Some(368)]);
+    // 只有第一行按单位 368 计价：把第二行换成默认单位，避免干扰断言。
+    let mut input = input;
+    input.items.truncate(1);
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.1));
+    let line = &snapshot.lines[0];
+    assert_eq!(line.price_cents, 15000, "过期方案不回退到档案价以外的价");
+    assert_eq!(line.price_source.as_deref(), Some("catalog"));
+    assert_eq!(line.scheme_title, None);
+    assert_eq!(
+        line.price_note.as_deref(),
+        Some("客户专属价方案已过期，按档案价成交")
+    );
 }

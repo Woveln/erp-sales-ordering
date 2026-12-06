@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
 import './ui.css'
 import { Chip, DateRange, Field, InfoTip, SearchField, Tooltip } from './ui.jsx'
+import { collectLineErrors, linePriceState, priceSourceClass, priceSourceHint, topLevelErrorText } from './order-lines.js'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
@@ -88,7 +89,10 @@ async function api(path, data, method = data === undefined ? 'GET' : 'POST') {
   })
   if (!res.ok) {
     const problem = await res.json().catch(() => null)
-    throw new Error(problem?.error ?? ('请求失败 (' + res.status + ')'))
+    const error = new Error(problem?.error ?? ('请求失败 (' + res.status + ')'))
+    // 行级错误是可选契约：后端未带 line_errors 时保持旧行为，只显示顶层 error。
+    if (Array.isArray(problem?.line_errors)) error.lineErrors = problem.line_errors
+    throw error
   }
   return res.status === 204 ? null : await res.json()
 }
@@ -222,6 +226,8 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [quote, setQuote] = useState(null)
   const [quoteResultKey, setQuoteResultKey] = useState('')
   const [quoteStatus, setQuoteStatus] = useState('idle')
+  // 最近一次试算/提交失败带回来的行级错误；能落到行的提示就地显示，不进顶部。
+  const [lineErrors, setLineErrors] = useState([])
   const [draftRef, setDraftRef] = useState(() => draftEntry
     ? { id: draftEntry.id, revision: draftEntry.revision }
     : { id: newId(), revision: null })
@@ -274,6 +280,17 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     invoice_type: header.invoice_type,
   })
   const quoteReady = !!quote && quoteStatus === 'ready' && quoteResultKey === quoteKey
+  const { byProduct: lineErrorsByProduct } = collectLineErrors(lineErrors, items)
+
+  // 行级错误就地展示：能落到行的错误不进顶部；定位不到行的才回退到顶层文案。
+  // 全部归位时保留不同原因的订单级 error，但不再重复首条行级提示（后端会把它同时放在顶层）。
+  function applyLineErrors(err) {
+    const errors = Array.isArray(err?.lineErrors) ? err.lineErrors : []
+    setLineErrors(errors)
+    const { unplaced } = collectLineErrors(errors, items)
+    if (unplaced.length) setError(unplaced.map(entry => entry.message).join('；'))
+    else setError(topLevelErrorText(err?.message, errors))
+  }
 
   useEffect(() => {
     let active = true
@@ -287,6 +304,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     setQuoteResultKey('')
     setQuoteStatus('waiting')
     setError('')
+    setLineErrors([])
     const timer = window.setTimeout(async () => {
       setQuoteStatus('loading')
       try {
@@ -300,7 +318,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         setQuote(null)
         setQuoteResultKey('')
         setQuoteStatus('error')
-        setError(err.message)
+        applyLineErrors(err)
       }
     }, 250)
     return () => {
@@ -314,6 +332,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     setQuote(null)
     setQuoteResultKey('')
     setError('')
+    setLineErrors([])
     setDraftSaved('')
     setRequestId(newId())
   }
@@ -361,7 +380,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       setQuote(null)
       setQuoteResultKey('')
       setQuoteStatus('error')
-      setError(err.message)
+      applyLineErrors(err)
     }
     finally { setBusy(false) }
   }
@@ -469,17 +488,14 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
               const quoteLine = quoteReady
                 ? quote.lines.find(line => !line.gift && line.product_id === item.product_id)
                 : null
-              const price = quoteReady
-                ? quoteLine?.price_cents
-                : quoteStatus === 'waiting' || quoteStatus === 'loading' || item.fromSnapshot
-                  ? null : item.product.price_cents
-              // 价格来源徽标：客户专属价显示方案名与有效期，档案价显示回退原因。
-              const scheme = quoteLine?.price_source === 'scheme' ? quoteLine
-                : !quoteReady && !item.fromSnapshot && item.product.price_source === 'scheme' ? item.product : null
-              const priceNote = quoteLine?.price_note ?? (!quoteReady && !item.fromSnapshot ? item.product.price_note : null)
-              const schemeTitle = [scheme?.scheme_title, scheme?.effect_from && scheme?.effect_to
-                ? `有效期 ${scheme.effect_from} ~ ${scheme.effect_to}` : null].filter(Boolean).join(' · ')
-              return <tr key={item.product_id}>
+              // 成交价只认本次试算结果；失败或在途时显示「—」，不回退商品默认单位价。
+              const priceState = linePriceState({ quoteReady, quoteStatus, quoteLine })
+              // 价格来源只靠颜色区分，原因收进悬浮提示，不再占行位。
+              const sourceHint = quoteReady ? priceSourceHint(quoteLine) : ''
+              const sourceClass = priceState.cents == null ? '' : priceSourceClass(quoteLine)
+              const lineError = lineErrorsByProduct.get(item.product_id) ?? null
+              return <Fragment key={item.product_id}>
+              <tr>
               <td><strong>{item.product.name}</strong><small>{item.product.code}</small></td>
               <td>{item.product.model || '—'}</td><td>{(item.product.units?.length ?? 0) > 1
         ? <select aria-label={item.product.name + '单位'} disabled={busy} value={String(item.unit_id ?? '')}
@@ -493,11 +509,12 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
                   <small>{item.product.minimum_quantity} 起订 · {item.product.quantity_multiple} 的倍数</small>}
                 </div>
               </td>
-              <td className="numeric">{price == null ? '计算中…' : <>{yuan(price)}
-                {scheme && <span className="badge approved" title={schemeTitle}>客户专属价</span>}
-                {!scheme && priceNote && <span className="badge builtin">{priceNote}</span>}
-              </>}</td>
-              <td className="numeric">{price == null ? '—' : yuan(price * Number(item.quantity || 0))}</td>
+              <td className="numeric">{lineError
+                ? <span className="price-unavailable" title={lineError.message}>—</span>
+                : priceState.cents == null
+                  ? <span className="muted">{priceState.pending ? '计算中…' : '—'}</span>
+                  : <span className={'line-price ' + sourceClass} title={sourceHint || undefined}>{yuan(priceState.cents)}</span>}</td>
+              <td className="numeric">{priceState.cents == null ? '—' : yuan(priceState.cents * Number(item.quantity || 0))}</td>
               <td><input aria-label={item.product.name + '明细备注'} maxLength={200} value={item.note ?? ''} disabled={busy}
                 onChange={event => updateLine(item.product_id, { note: event.target.value })} /></td>
               <td><input aria-label={item.product.name + '积分'} type="number" min="0" step="1" value={item.points ?? 0} disabled={busy}
@@ -510,6 +527,10 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
                     ? { ...gift, source_product_id: null } : gift) })
                 })}><Icon name="close" /></button></td>
             </tr>
+            {lineError && <tr className="line-problem-row">
+              <td colSpan={9}><small className="line-problem" role="alert">{lineError.message}</small></td>
+            </tr>}
+            </Fragment>
             })}</tbody>
           </table></div>}
       </section>
@@ -602,13 +623,11 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         {quoteReady && quote.lines.filter(l => l.gift).map((line, idx) => <div key={idx} className="gift-note">
           <Icon name="gift" /><div>{line.name} × {line.quantity} {line.unit}<small>{line.policy}</small></div>
         </div>)}
-        {quoteReady && quote.lines.filter(l => !l.gift && l.price_note).map((line, idx) => <div key={'note-' + idx}
-          className="gift-note" role="status"><Icon name="refresh" />
-          <div>{line.name}<small>{line.price_note}，已回退档案价</small></div>
-        </div>)}
         <p className="muted" role="status">{quoteStatus === 'waiting' || quoteStatus === 'loading' ? '正在根据当前开单内容更新价格与搭赠…' :
-          quoteReady && !invoiceReady ? '价格与搭赠已实时更新，选择票据类型及税率后即可提交。' :
-            quoteReady ? '价格与搭赠已按当前内容实时更新。' : ''}</p>
+          lineErrorsByProduct.size
+            ? '商品明细中有 ' + lineErrorsByProduct.size + ' 行需要处理，请查看对应行下方的提示。'
+            : quoteReady && !invoiceReady ? '价格与搭赠已实时更新，选择票据类型及税率后即可提交。' :
+              quoteReady ? '价格与搭赠已按当前内容实时更新。' : ''}</p>
         {error && <p className="error" role="alert">{error}</p>}
         {draftSaved && <p className="muted" role="status">{draftSaved}</p>}
         {canDraft && <button className="button secondary" disabled={busy || (!canManual && !!previousTerms) || (!customer && !remark.trim())}
