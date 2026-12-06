@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
-import { catalogExcludeFor, contractDetailFields, duplicateSaleLineMessage, giftSwitchPlan, giftUnitHint,
-  giftUnitOf, manualPriceDecision, shouldRequestQuote, unitPriceOf } from './order-lines.js'
+import { catalogExcludeFor, contractDetailFields, duplicateSaleLineMessage, freightInputState, freightRequestValue,
+  giftSwitchPlan, giftUnitHint, giftUnitOf, lineFreightOf, manualPriceDecision, moneyText, shouldRequestQuote,
+  unitPriceOf } from './order-lines.js'
 
 // 添加商品改成弹窗（Issue #14 方案 A）：搜索 → 选商品 → 单位 → 数量 → 成交单价 → 赠品标记，
 // 右侧只读预览「这一行将写入智邦合同」的明细字段。预览值一律取 /api/quote 的试算结果，
@@ -31,6 +32,10 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   // 勾搭赠前用户选过的单位，切回正常销售时原样恢复，不能把用户的单位选择一起丢掉。
   const [unitBeforeGift, setUnitBeforeGift] = useState('')
   const [reason, setReason] = useState(defaultReason)
+  // 手动运费（Issue #25）：留空回落到规则值；ruleKnown 表示后端已按新契约返回运费来源。
+  const [freight, setFreight] = useState('')
+  const [ruleFreightCents, setRuleFreightCents] = useState(null)
+  const [ruleFreightKnown, setRuleFreightKnown] = useState(false)
   const [preview, setPreview] = useState({ status: 'idle' })
   const [error, setError] = useState('')
 
@@ -46,6 +51,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     if (open) return
     setChoice(null); setProduct(null); setUnitId(''); setQuantity(''); setPrice('')
     setGift(false); setUnitBeforeGift(''); setTouched(false); setBaselineCents(null); setReason(defaultReason)
+    setFreight(''); setRuleFreightCents(null); setRuleFreightKnown(false)
     setPreview({ status: 'idle' }); setError('')
   }, [open])
 
@@ -71,6 +77,9 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
       setTouched(false)
       setBaselineCents(null)
       setUnitBeforeGift('')
+      setFreight('')
+      setRuleFreightCents(null)
+      setRuleFreightKnown(false)
       setPrice(cents == null ? '' : (cents / 100).toFixed(2))
     }).catch(err => { if (active) setError(err.message) })
     return () => { active = false }
@@ -82,6 +91,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     const cents = unitPriceOf(product, nextUnitId)
     setTouched(false)
     setBaselineCents(null)
+    // 运费规则也是按销售单位配置的，换单位后手填值不再可信，回到该单位的规则值。
+    setFreight('')
     setPrice(cents == null ? '' : (cents / 100).toFixed(2))
   }
 
@@ -95,6 +106,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     setPrice(plan.priceText)
     setTouched(plan.touched)
     setBaselineCents(plan.baselineCents)
+    // 搭赠走 manual_terms.gifts，契约不带手动运费；切过去就清掉手填值，避免留着一个不会生效的数。
+    setFreight('')
     setPreview({ status: 'idle' })
     setError('')
   }
@@ -107,6 +120,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   const priceChanged = decision.changed
   const needsTerms = gift || priceChanged
   const quantityValue = Number(quantity)
+  const freightState = freightInputState({ ruleUnitCents: ruleFreightCents, ruleKnown: ruleFreightKnown, text: freight })
+  const sentFreight = gift ? undefined : freightRequestValue(freightState)
 
   // 试算预览：输入停顿 250ms 后按「当前明细 + 这一行」重新试算，右侧只读展示后端结果。
   // 只有判定为手改时才把 price_cents 传进去；否则请求这一行的默认价，顺便记下判定基准。
@@ -126,7 +141,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
       try {
         const line = await previewLine({
           product, quantity: quantityValue, unit_id: shownUnitId === '' ? null : Number(shownUnitId),
-          gift, price_cents: sentPrice, reason: reason.trim(),
+          gift, price_cents: sentPrice, freight_unit_cents: sentFreight, reason: reason.trim(),
         })
         if (!active) return
         setPreview({ status: 'ready', line })
@@ -141,12 +156,20 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
           const text = (quoted / 100).toFixed(2)
           setPrice(current => current === text ? current : text)
         }
+        // 没手填运费时，这一次试算用的就是规则值，留着给「命中规则」提示与清空回落用。
+        if (!gift && sentFreight == null) {
+          const detail = line?.contract_detail ?? null
+          const known = line?.freight_source !== undefined || line?.freight_unit_cents !== undefined
+            || (detail != null && ('freight_unit_cents' in detail || 'freight_total_cents' in detail))
+          setRuleFreightKnown(known)
+          setRuleFreightCents(lineFreightOf(line, quantityValue).unitCents)
+        }
       } catch (err) {
         if (active) setPreview({ status: 'error', message: err.message })
       }
     }, 250)
     return () => { active = false; window.clearTimeout(timer) }
-  }, [open, product, shownUnitId, quantity, price, gift, reason, canManual, touched, baselineCents])
+  }, [open, product, shownUnitId, quantity, price, gift, reason, canManual, touched, baselineCents, freight])
 
   function confirm() {
     if (!product) { setError('请先选择商品'); return }
@@ -166,7 +189,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     }
     onConfirm({
       product, quantity: quantityValue, unit_id: shownUnitId === '' ? null : Number(shownUnitId),
-      gift, price_cents: decision.cents, baseline_cents: gift ? null : baselineCents, reason: reason.trim(),
+      gift, price_cents: decision.cents, baseline_cents: gift ? null : baselineCents,
+      freight_unit_cents: sentFreight, reason: reason.trim(),
     })
     // 落行后立即关闭；onClose 由父级把 open 置回 false。
     ref.current?.close()
@@ -210,6 +234,18 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
           <small>{gift ? '搭赠只计数量与运费，单价与返利不写合同'
             : canManual ? '可手改；与该行试算默认价不同会作为手工调价，需填审批原因'
               : '当前账号无手工调价权限，按客户价成交'}</small>
+        </label>
+        <label>运费（元/单位）<input inputMode="decimal" maxLength={12} value={gift ? '' : freight}
+          className={freightState.conflict ? 'is-conflict' : undefined}
+          aria-invalid={freightState.invalid || freightState.conflict || undefined}
+          disabled={disabled || !product || gift}
+          placeholder={gift ? '按规则' : ruleFreightKnown && ruleFreightCents > 0 ? moneyText(ruleFreightCents)
+            : ruleFreightKnown ? '无规则，可填 0.00' : '留空按规则'}
+          onChange={event => setFreight(event.target.value)} />
+          <small className={freightState.conflict || freightState.invalid ? 'field-warning' : undefined}>
+            {gift ? '搭赠行运费按客户商品运费规则计算，不能单行手填'
+              : freightState.hint || '按客户商品运费规则自动计算，留空即按规则；手填会覆盖规则'}
+          </small>
         </label>
         <label>赠送标记<select value={gift ? 'yes' : 'no'} disabled={disabled || !canManual}
           onChange={event => selectGift(event.target.value === 'yes')}>

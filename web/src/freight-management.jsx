@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
+import { adoptConfirmText, customerDisplayName, manualRecordRow, productDisplayName } from './freight-records.js'
 
 const rulePath = '/admin/freight'
+const manualPath = '/admin/freight/manual'
 const price = cents => (cents / 100).toFixed(2)
 
 export function FreightManagement({ api, useResource }) {
@@ -10,12 +12,17 @@ export function FreightManagement({ api, useResource }) {
   const [amount, setAmount] = useState('')
   const [filters, setFilters] = useState({})
   const [offset, setOffset] = useState(0)
+  const [recordsOffset, setRecordsOffset] = useState(0)
   const [refresh, setRefresh] = useState(0)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const query = new URLSearchParams({ ...filters, offset })
   const { value: page, error: listError } = useResource(`${rulePath}?${query}`, refresh)
+  // 手动录入记录：开单时手填的每单位运费，可一键采纳成正式规则（Issue #25）。
+  const { value: manualPage, error: manualError } = useResource(`${manualPath}?offset=${recordsOffset}`, refresh)
+  // 后端字段是 entries；保留 records 兼容旧版本与测试替身。
+  const manualRecords = manualPage?.entries ?? manualPage?.records ?? []
 
   function filter(next) {
     setFilters(next)
@@ -56,6 +63,21 @@ export function FreightManagement({ api, useResource }) {
     finally { setBusy(false) }
   }
 
+  async function adopt(record) {
+    const row = manualRecordRow(record)
+    if (row.id == null) { setError('这条手动记录没有可采纳的编号，请刷新后重试。'); return }
+    if (!window.confirm(adoptConfirmText(record, cents => '¥' + price(cents)))) return
+    setBusy(true)
+    setNotice('')
+    setError('')
+    try {
+      await api(`${manualPath}/${row.id}/adopt`, undefined, 'POST')
+      setRefresh(value => value + 1)
+      setNotice('已按这条手动记录更新运费规则。')
+    } catch (err) { setError(err.message) }
+    finally { setBusy(false) }
+  }
+
   return <div className="column">
     <section className="card rule-form">
       <div className="card-title"><h2>设置客户商品运费</h2>
@@ -85,12 +107,14 @@ export function FreightManagement({ api, useResource }) {
     <section className="card">
       <div className="card-title"><h2>已配置的运费规则</h2></div>
       <div className="table-scroll" role="region" aria-label="客户商品运费规则" tabIndex={0}>
-        <table><thead><tr><th scope="col">客户 ID</th><th scope="col">商品 ID</th>
+        <table><thead><tr><th scope="col">客户名称</th><th scope="col">商品名称</th>
           <th scope="col" className="numeric">每单位运费（元）</th><th scope="col">操作</th></tr></thead>
         <tbody>{!page?.rates.length && <tr><td colSpan={4} className="report-empty">
           {listError || (page ? '没有符合条件的运费规则。' : '正在读取运费规则…')}
         </td></tr>}{page?.rates.map(row => <tr key={`${row.customer_id}/${row.product_id}`}>
-          <td>{row.customer_id}</td><td>{row.product_id}</td><td className="numeric">{price(row.unit_cents)}</td>
+          <td>{customerDisplayName(row)}</td>
+          <td>{productDisplayName(row)}</td>
+          <td className="numeric">{price(row.unit_cents)}</td>
           <td><div className="rule-row-actions"><button className="text-button" disabled={busy} onClick={() => {
             setCustomer(String(row.customer_id))
             setProduct(String(row.product_id))
@@ -104,6 +128,35 @@ export function FreightManagement({ api, useResource }) {
           onClick={() => setOffset(page.previous_offset)}>上一页</button>
         <button className="button secondary" type="button" disabled={page.next_offset == null}
           onClick={() => setOffset(page.next_offset)}>下一页</button>
+      </div>}
+    </section>
+    <section className="card">
+      <div className="card-title"><h2>手动录入记录</h2>
+        <p className="muted">开单时在添加商品弹窗里手填的每单位运费会记在这里，便于日后采纳成正式规则。采纳前请确认该客户此商品确实按这个价格计运费。</p></div>
+      <div className="table-scroll" role="region" aria-label="手动录入的运费记录" tabIndex={0}>
+        <table><thead><tr><th scope="col">时间</th><th scope="col">订单号</th><th scope="col">客户</th>
+          <th scope="col">商品</th><th scope="col" className="numeric">手填单价（元/单位）</th>
+          <th scope="col" className="numeric">数量</th><th scope="col">操作</th></tr></thead>
+        <tbody>{!manualRecords.length && <tr><td colSpan={7} className="report-empty">
+          {manualError || (manualPage ? '还没有手动录入的运费记录。' : '正在读取手动录入记录…')}
+        </td></tr>}{manualRecords.map((record, index) => {
+          const row = manualRecordRow(record)
+          return <tr key={row.id ?? 'manual-' + index}>
+            <td>{row.time}</td>
+            <td>{row.orderNumber}</td>
+            <td>{row.customer}</td>
+            <td>{row.product}</td>
+            <td className="numeric">{row.unitCents == null ? '—' : price(row.unitCents)}</td>
+            <td className="numeric">{row.quantity == null ? '—' : row.quantity}</td>
+            <td><button className="text-button" type="button" disabled={busy} onClick={() => adopt(record)}>设为规则</button></td>
+          </tr>
+        })}</tbody></table>
+      </div>
+      {manualPage && (manualPage.previous_offset != null || manualPage.next_offset != null) && <div className="filters rule-actions">
+        <button className="button secondary" type="button" disabled={manualPage.previous_offset == null}
+          onClick={() => setRecordsOffset(manualPage.previous_offset)}>上一页</button>
+        <button className="button secondary" type="button" disabled={manualPage.next_offset == null}
+          onClick={() => setRecordsOffset(manualPage.next_offset)}>下一页</button>
       </div>}
     </section>
   </div>
