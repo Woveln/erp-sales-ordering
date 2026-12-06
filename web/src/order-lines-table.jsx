@@ -1,6 +1,6 @@
 import { Fragment } from 'react'
 import { moneyText, contractDetailFields, contractDetailOf, lineContractTotals, linePriceState,
-  priceSourceClass, priceSourceHint } from './order-lines.js'
+  priceSourceClass, priceSourceHint, canRemoveGiftLine } from './order-lines.js'
 
 /** 主表「返利 / 运费」窄列：合计返利来自合同明细，运费非零才显示并标色。 */
 export function LineContractTotals({ totals, gift = false }) {
@@ -29,6 +29,7 @@ export function ContractDetailChips({ detail, gift = false }) {
 export function OrderLinesTable({
   items = [], quote = null, quoteReady = false, quoteStatus = null, busy = false,
   lineErrorsByProduct = new Map(), expandedLines = {}, onToggleDetail, onChangeLine, onRemove,
+  manualGiftIds = new Set(), onRemoveGift,
 }) {
   const giftLines = quoteReady && quote ? quote.lines.filter(line => line.gift) : []
   return <div className="table-scroll order-lines-scroll" role="region" aria-labelledby="product-lines" tabIndex={0}>
@@ -127,13 +128,17 @@ export function OrderLinesTable({
               <td className="line-totals"><LineContractTotals totals={totals} gift /></td>
               <td className="line-actions"><button type="button" className="text-button line-detail-toggle"
                 aria-expanded={open} aria-controls={detailId} onClick={() => onToggleDetail(key)}>
-                明细<span className="line-detail-caret" aria-hidden="true">{open ? '▴' : '▾'}</span></button></td>
+                明细<span className="line-detail-caret" aria-hidden="true">{open ? '▴' : '▾'}</span></button>
+                {/* 只有 manual_terms.gifts 里登记过的手工赠品才能撤；规则自动生成的搭赠不给入口。 */}
+                {canRemoveGiftLine(line, manualGiftIds) && <button className="icon-button" disabled={busy}
+                  aria-label={'移除赠品' + line.name} title="从本单移除这条手工搭赠"
+                  onClick={() => onRemoveGift?.(line)}><span aria-hidden="true">✕</span></button>}</td>
             </tr>
             {open && <tr className="line-detail-row">
               <td colSpan={7}><div className="line-detail" id={detailId}>
                 {quoteReady && <ContractDetailChips detail={detail} gift />}
-                <p className="muted">{line.policy ? '搭赠来源：' + line.policy
-                  : '搭赠行只按数量计运费，不计成交额与返利；手工调整请到「手工调价与搭赠」。'}</p>
+                <p className="muted">{line.policy ? '搭赠来源：' + line.policy + '（规则自动搭赠，随商品数量自动增减，不能再手工移除）'
+                  : '手工搭赠：只按数量计运费，不计成交额与返利；要撤销请点行尾的移除按钮。'}</p>
               </div></td>
             </tr>}
           </Fragment>

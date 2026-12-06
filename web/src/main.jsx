@@ -4,7 +4,7 @@ import './style.css'
 import './ui.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, lineContractTotals, linePriceState,
-  priceSourceClass, priceSourceHint, quoteErrorText } from './order-lines.js'
+  manualGiftIds, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
@@ -370,6 +370,11 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         gifts: manual.gifts.map(gift => gift.source_product_id === item.product_id ? { ...gift, source_product_id: null } : gift) })
     })
   }
+  // #21 回归：撤掉手工搭赠只从 manual_terms.gifts 删一行，change() 会触发重新试算，
+  // 金额、运费、返利与结算摘要随之更新；自动搭赠不在 gifts 里，所以点不到这里。
+  function removeGiftLine(line) {
+    change(() => setManual(previous => removeManualGift(previous, line.product_id)))
+  }
   async function submitOrder() {
     setBusy(true)
     setError('')
@@ -501,6 +506,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
             lineErrorsByProduct={lineErrorsByProduct} expandedLines={expandedLines}
+            manualGiftIds={manualGiftIds(manual)} onRemoveGift={removeGiftLine}
             onToggleDetail={toggleLineDetail} onChangeLine={updateLine}
             onRemove={removeLine} />}
       </section>

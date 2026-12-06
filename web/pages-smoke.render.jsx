@@ -105,6 +105,24 @@ export function renderOrderLinesQuoteFailed() {
     expandedLines={{ 1: true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
+// #21 回归：手工搭赠（在 manual_terms.gifts 里）有移除入口，规则自动搭赠没有。
+export function renderOrderLinesGiftRemoval() {
+  const quote = { lines: [
+    { product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 10,
+      price_cents: 12345, price_source: 'scheme', policy: null, contract_detail: lineDetail },
+    { product_id: 3, gift: true, name: '手工赠品勺', code: 'G001', unit: '个', quantity: 2, policy: null,
+      contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
+        rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 0 } },
+    { product_id: 4, gift: true, name: '自动赠品盘', code: 'G002', unit: '个', quantity: 1, policy: '满 10 箱赠 1 个',
+      contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
+        rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 0 } },
+  ] }
+  return renderToString(<OrderLinesTable items={lineItems} quote={quote} quoteReady quoteStatus="ready"
+    manualGiftIds={new Set([3])} onRemoveGift={() => {}}
+    expandedLines={{ 'gift-3--0': true, 'gift-4--1': true }}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
 export function renderOrderLinesUnconfigured() {
   const quote = { lines: [{ product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱',
     quantity: 10, price_cents: 12345, price_source: 'catalog', policy: null }] }

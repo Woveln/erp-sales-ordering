@@ -244,3 +244,33 @@ export function manualTermsSummary(manual = null) {
   if (gifts.length) parts.push('搭赠 ' + gifts.length + ' 行')
   return { priceLines: prices.length, giftLines: gifts.length, total: prices.length + gifts.length, text: parts.join(' · ') }
 }
+
+/**
+ * 手工赠品判定（#21 回归）：撤掉「手工调价与搭赠」面板后，单据里只剩表单自己的
+ * `manual_terms.gifts` 知道哪些搭赠是人工加的；规则算出来的自动搭赠只出现在试算
+ * 返回的 `lines` 里，从不写进 `manual_terms.gifts`。因此按商品 ID 集合对位：在集合
+ * 里的赠品行才能撤，自动赠品行一律不给入口，避免误删规则结果。
+ */
+export function manualGiftIds(manual = null) {
+  const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
+  return new Set(gifts.map(gift => gift?.product_id).filter(id => id != null))
+}
+
+export function canRemoveGiftLine(line, manualGiftIds = null) {
+  if (!line?.gift) return false
+  if (!(manualGiftIds instanceof Set)) return false
+  return manualGiftIds.has(line.product_id)
+}
+
+/**
+ * 撤掉一条手工赠品：只从 `manual_terms.gifts` 删除，试算由父组件的 change() 触发重算。
+ * 手改价与赠品都清空时把审批原因一起复位，摘要整块消失，不留没有作用的原因。
+ */
+export function removeManualGift(manual = null, productId = null) {
+  const gifts = (Array.isArray(manual?.gifts) ? manual.gifts : [])
+    .filter(gift => gift?.product_id !== productId)
+  const prices = manual?.prices ?? {}
+  const hasPrice = Object.values(prices).some(value => String(value ?? '').trim() !== '')
+  const reason = hasPrice || gifts.length ? (manual?.reason ?? '') : ''
+  return { ...manual, prices, gifts, reason }
+}

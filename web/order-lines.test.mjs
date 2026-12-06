@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { collectLineErrors, contractDetailFields, contractDetailOf, contractDetailValue, giftSwitchPlan,
-  giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualPriceDecision, manualTermsSummary, moneyText,
-  priceSourceClass, priceSourceHint, quoteErrorText, shouldRequestQuote, topLevelErrorText,
-  unitPriceOf } from './src/order-lines.js'
+import { canRemoveGiftLine, collectLineErrors, contractDetailFields, contractDetailOf, contractDetailValue,
+  giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualGiftIds, manualPriceDecision,
+  manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift,
+  shouldRequestQuote, topLevelErrorText, unitPriceOf } from './src/order-lines.js'
 
 const items = [
   { product_id: 11 },
@@ -228,4 +228,44 @@ test('#17 手工调整摘要：只数真正填了的行，空价与空搭赠都�
     { priceLines: 0, giftLines: 1, total: 1, text: '搭赠 1 行' })
   assert.deepEqual(manualTermsSummary({ prices: { 1: '92.00', 2: '0.01' }, gifts: [{ product_id: 3 }, { product_id: 4 }] }),
     { priceLines: 2, giftLines: 2, total: 4, text: '手改价 2 行 · 搭赠 2 行' })
+})
+
+test('#21 回归：只有手工赠品能移除，自动搭赠不给入口', () => {
+  const manual = { reason: '客户临时议价', prices: { 1: '92.00' },
+    gifts: [{ product_id: 3, quantity: 2, source_product_id: null }, { product_id: 4, quantity: 1, source_product_id: null }] }
+  const ids = manualGiftIds(manual)
+  assert.deepEqual([...ids], [3, 4])
+  assert.equal(canRemoveGiftLine({ product_id: 3, gift: true }, ids), true)
+  // 规则算出来的自动搭赠不在 manual_terms.gifts 里，永远没有移除入口。
+  assert.equal(canRemoveGiftLine({ product_id: 9, gift: true, policy: '满 10 箱赠 2 个' }, ids), false)
+  // 正常销售行也不是赠品行。
+  assert.equal(canRemoveGiftLine({ product_id: 3, gift: false }, ids), false)
+  assert.equal(canRemoveGiftLine({ product_id: 3, gift: true }, null), false)
+  assert.equal(manualGiftIds(null).size, 0)
+})
+
+test('#21 回归：移除手工赠品只删那一行，摘要与原因跟着收敛', () => {
+  const manual = { reason: '客户临时议价', prices: { 1: '92.00' },
+    gifts: [{ product_id: 3, quantity: 2, source_product_id: null }, { product_id: 4, quantity: 1, source_product_id: null }] }
+
+  const oneLeft = removeManualGift(manual, 3)
+  assert.deepEqual(oneLeft.gifts, [{ product_id: 4, quantity: 1, source_product_id: null }])
+  assert.deepEqual(oneLeft.prices, { 1: '92.00' })
+  assert.equal(oneLeft.reason, '客户临时议价')
+  assert.equal(manualTermsSummary(oneLeft).text, '手改价 1 行 · 搭赠 1 行')
+  // 原对象不被改写，React 才能判出变化。
+  assert.equal(manual.gifts.length, 2)
+
+  // 撤掉最后一条赠品、且没有手改价时，摘要整块消失，原因一起复位。
+  const onlyGift = { reason: '客户临时议价', prices: {}, gifts: [{ product_id: 4, quantity: 1, source_product_id: null }] }
+  const empty = removeManualGift(onlyGift, 4)
+  assert.deepEqual(empty.gifts, [])
+  assert.equal(empty.reason, '')
+  assert.equal(manualTermsSummary(empty).total, 0)
+
+  // 手改价还在时保留原因，别把审批留痕清掉。
+  const priceKept = removeManualGift({ reason: '客户临时议价', prices: { 1: '92.00' },
+    gifts: [{ product_id: 4, quantity: 1, source_product_id: null }] }, 4)
+  assert.equal(priceKept.reason, '客户临时议价')
+  assert.equal(manualTermsSummary(priceKept).text, '手改价 1 行')
 })

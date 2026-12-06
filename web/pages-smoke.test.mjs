@@ -114,6 +114,16 @@ test('OrderLinesTable 搭赠行显示赠送标记且返利不计', () => {
   assert.match(gift, /满 10 箱赠 2 个/)
 })
 
+test('#21 回归：手工赠品行有移除入口，自动搭赠行没有', () => {
+  const html = ui.renderOrderLinesGiftRemoval()
+  assert.match(html, /aria-label="移除赠品手工赠品勺"/)
+  assert.match(html, /手工赠品勺/)
+  assert.match(html, /自动赠品盘/)
+  assert.doesNotMatch(html, /aria-label="移除赠品自动赠品盘"/)
+  assert.match(html, /手工搭赠：只按数量计运费/)
+  assert.match(html, /规则自动搭赠/)
+})
+
 test('OrderLinesTable 未配置合同明细显示「未配置」而不是 0.00', () => {
   const html = ui.renderOrderLinesUnconfigured()
   assert.match(html, /未配置/)
