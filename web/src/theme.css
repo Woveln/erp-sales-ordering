@@ -7,7 +7,8 @@
  * v2 原则：先看得清，再谈留白。
  * - 内容块回到白面（1px 卡片边框 + 10px 圆角 + 极轻阴影），纸色只作页面底；
  * - 分区靠「卡片边框 + 标题下分隔线 + 组间虚线」，不靠留白硬撑；
- * - 线条分三档：hairline 行线 #e6e2d6、divider 分区 #bfb9a9、control 控件底线 #9a9282；
+ * - 线条分三档：row-line 表格行线 #cdc7b8（白底 1.69 / 纸底 1.53）、divider 表头与分区 #bfb9a9、
+ *   hairline 卡内细线 #e6e2d6；控件底线另用 #9a9282（3.08，满足非文本 3:1）；
  * - 弹窗、下拉、浮层仍是白面 + 轻阴影。
  */
 
@@ -28,6 +29,7 @@
 
   /* 线条三档 + 卡片边框 */
   --hairline: #e6e2d6;
+  --row-line: #cdc7b8;
   --divider: #bfb9a9;
   --group-divider: #ddd8cb;
   --card-title-divider: #d8d3c6;
@@ -119,8 +121,10 @@ table th {
 }
 table thead th { border-block-start: 0; border-block-end: 1px solid var(--divider); }
 th { padding: 10px 14px; }
-td { padding: 12px 14px; color: var(--ink); border-block-start: 1px solid var(--hairline); }
+td { padding: 12px 14px; color: var(--ink); border-block-start: 1px solid var(--row-line); }
 th, td { border-inline: 0; }
+/* 表头底部已有一条 divider，首行不再叠一条行线，避免看起来像两条线 */
+thead + tbody > tr:first-child > :where(td, th) { border-block-start: 0; }
 tbody tr:nth-child(even) { background: transparent; }
 tbody tr:hover { background: #f7f5ef; }
 tbody tr:focus-within { background: #eef4f1; }
