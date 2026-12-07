@@ -433,6 +433,23 @@ input.is-conflict:focus { outline-color: var(--error); }
 .badge.approved { background: #e6f4eb; color: #196143; }
 .badge.pending { background: #fbf1da; color: #725410; }
 .badge.returned { background: #fdeee6; color: #91451f; }
+.badge.freight-new { background: #e6f4eb; color: #196143; }
+.badge.freight-update { background: #e8f1f8; color: #245a7a; }
+.badge.freight-unchanged { background: #f1f0ec; color: #5a646e; }
+.badge.freight-conflict { background: #fbf1da; color: #725410; }
+.badge.freight-error { background: #fdeee6; color: #91451f; }
+.badge.freight-unknown { background: #f1f0ec; color: #5a646e; }
+
+/* 运费规则批量导入（Issue #30） */
+.freight-import { inline-size: min(64rem, 94vw); }
+.freight-import-body { display: grid; gap: 1.25rem; padding-block-end: 0.5rem; }
+.freight-import-step { display: grid; gap: 0.625rem; }
+.freight-import-step h2 { font-size: 0.9375rem; margin: 0; }
+.freight-import-inputs { display: grid; gap: 0.75rem; }
+.freight-import-inputs textarea { font-family: var(--mono, ui-monospace, monospace); min-block-size: 7rem; }
+.freight-import-overwrite { display: flex; align-items: center; gap: 0.5rem; }
+.freight-import-table table { min-inline-size: 42rem; }
+.freight-import-table tr.is-skipped { color: var(--muted); background: #fbfaf7; }
 
 .filters, .detail-actions, .details-meta, .inline-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.75rem; }
 .filters, .detail-actions, .details-meta { padding: 1rem var(--card-space); }

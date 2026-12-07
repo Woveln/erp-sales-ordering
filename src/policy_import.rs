@@ -168,18 +168,22 @@ async fn apply(
     Ok(count)
 }
 
-struct CsvRow {
+pub(super) struct CsvRow {
     line: u64,
     fields: StringRecord,
 }
 
 impl CsvRow {
-    fn error(&self, message: &str) -> Error {
+    pub(super) fn error(&self, message: &str) -> Error {
         line_error(self.line, message)
     }
 
-    fn text(&self, index: usize) -> &str {
+    pub(super) fn text(&self, index: usize) -> &str {
         &self.fields[index]
+    }
+
+    pub(super) fn line(&self) -> u64 {
+        self.line
     }
 
     fn quantity(&self, index: usize, label: &str) -> Result<i64> {
@@ -451,7 +455,7 @@ fn row_error(line: u64, error: Error) -> Error {
     }
 }
 
-fn parse(input: &str, columns: &[&str]) -> Result<Vec<CsvRow>> {
+pub(super) fn parse(input: &str, columns: &[&str]) -> Result<Vec<CsvRow>> {
     if input.len() > MAX_CSV_BYTES {
         return Err(Error::bad("CSV 文件最大 512 KB"));
     }
@@ -491,7 +495,7 @@ fn parse(input: &str, columns: &[&str]) -> Result<Vec<CsvRow>> {
     Ok(rows)
 }
 
-fn decimal_hundredths(value: &str) -> Option<i64> {
+pub(super) fn decimal_hundredths(value: &str) -> Option<i64> {
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
     if whole.is_empty()
         || !whole.bytes().all(|c| c.is_ascii_digit())

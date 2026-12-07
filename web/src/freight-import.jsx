@@ -1,0 +1,256 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  canPreviewImport, importLineNumber, importResultErrors, importResultText, importRowCustomer,
+  importRowPrice, importRowProduct, importRowSkipNote, importRowSkipped, importSkipNote,
+  importStatusClass, importStatusLabel, importSummaryText,
+} from './freight-import.js'
+
+const previewPath = '/admin/freight/import/preview'
+const confirmPath = '/admin/freight/import/confirm'
+const templatePath = '/admin/freight/import/template'
+const TEMPLATE_FILE = '客户商品运费规则模板.csv'
+
+/**
+ * 运费规则批量导入（Issue #30）：下载模板 → 选择文件或粘贴 CSV → 预览 → 勾选是否覆盖冲突 → 确认导入。
+ * 所有金额解析与档案匹配都在后端完成，这里只负责把 content 原样提交并展示结果。
+ */
+export function FreightImportDialog({ open, onClose, api, sessionFetch, onImported, disabled = false }) {
+  const ref = useRef(null)
+  const bodyRef = useRef(null)
+  const fileRef = useRef(null)
+  const previewRef = useRef(null)
+  const [fileName, setFileName] = useState('')
+  const [content, setContent] = useState('')
+  const [preview, setPreview] = useState(null)
+  const [overwrite, setOverwrite] = useState(false)
+  const [result, setResult] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [templateNote, setTemplateNote] = useState('')
+  // 每次预览请求领一张号；关闭弹窗或发起新请求都会作废旧号，
+  // 晚到的响应既不能写回预览，也不能把 busy 留在 true 上锁死控件。
+  const requestRef = useRef(0)
+
+  useEffect(() => {
+    const node = ref.current
+    if (!node) return
+    if (open && !node.open) node.showModal()
+    else if (!open && node.open) node.close()
+  }, [open])
+
+  // 预览出现在弹窗滚动区下方，出结果后把滚动区定位到预览段落，否则只能看到表头。
+  useEffect(() => {
+    const body = bodyRef.current
+    const node = previewRef.current
+    if (!preview || !body || !node) return
+    body.scrollTop = node.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop
+  }, [preview])
+
+  // 每次关闭都从干净状态开始：上次的预览和结果不能带到下一次导入。
+  // 同时作废在途请求并解锁——关窗时若正好有一次预览在飞，busy 会一直留着把控件禁用。
+  useEffect(() => {
+    if (open) return
+    requestRef.current += 1
+    setBusy(false)
+    setFileName(''); setContent(''); setPreview(null); setOverwrite(false)
+    setResult(null); setError(''); setTemplateNote('')
+  }, [open])
+
+  async function downloadTemplate() {
+    if (!sessionFetch) { setError('当前页面没有配置文件下载通道，请刷新后重试。'); return }
+    setBusy(true); setError(''); setTemplateNote('')
+    try {
+      const response = await sessionFetch(templatePath)
+      if (!response.ok) throw new Error('模板下载失败（' + response.status + '）')
+      const text = await response.text()
+      const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = TEMPLATE_FILE
+      link.click()
+      URL.revokeObjectURL(url)
+      setTemplateNote('模板已开始下载，可用 Excel 打开填写；单价按元填写，最多两位小数。')
+    } catch (err) { setError(err.message) }
+    finally { setBusy(false) }
+  }
+
+  async function pickFile(event) {
+    const file = event.target.files?.[0]
+    if (!file) return
+    setBusy(true); setError(''); setResult(null); setPreview(null)
+    try {
+      setFileName(file.name)
+      setContent(await file.text())
+    } catch (err) { setError('读取文件失败：' + err.message) }
+    finally { setBusy(false) }
+  }
+
+  async function fetchPreview() {
+    const ticket = ++requestRef.current
+    setBusy(true)
+    try {
+      const next = await api(previewPath, { content, overwrite })
+      if (ticket !== requestRef.current) return
+      setPreview(next); setError('')
+    } catch (err) {
+      if (ticket !== requestRef.current) return
+      setPreview(null); setError(err.message)
+    } finally {
+      if (ticket === requestRef.current) setBusy(false)
+    }
+  }
+
+  async function runPreview() {
+    if (!canPreviewImport(content)) { setError('请先选择 CSV 文件或粘贴内容'); return }
+    setError(''); setResult(null)
+    await fetchPreview()
+  }
+
+  async function runConfirm() {
+    if (!preview) { setError('请先预览，确认无误后再导入'); return }
+    const ticket = ++requestRef.current
+    setBusy(true); setError('')
+    try {
+      const done = await api(confirmPath, { content, overwrite })
+      if (ticket !== requestRef.current) return
+      setResult(done)
+      setPreview(null)
+      if (onImported) onImported()
+    } catch (err) {
+      if (ticket !== requestRef.current) return
+      setError(err.message)
+    } finally {
+      if (ticket === requestRef.current) setBusy(false)
+    }
+  }
+
+  function clearAll() {
+    setContent(''); setFileName(''); setPreview(null); setResult(null); setError(''); setTemplateNote('')
+    // 原生 file input 不会随受控 state 复位，不清掉会让人以为还在用上一份文件。
+    if (fileRef.current) fileRef.current.value = ''
+    // 「重新开始」回到默认口径：不能把上一次的覆盖选择带进下一次导入。
+    setOverwrite(false)
+  }
+
+  // 勾选/取消「覆盖已存在规则」会改变冲突行的判定，已有预览必须按新口径重算，
+  // 否则会出现「界面写更新 0、确认却更新 1」的错位。
+  useEffect(() => {
+    if (!open || !preview) return
+    fetchPreview()
+    // 只在覆盖开关变化时重算；content 变化本身会清掉预览。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [overwrite])
+
+  const rows = Array.isArray(preview?.rows) ? preview.rows : []
+  const summary = preview?.summary ?? null
+  const resultErrors = importResultErrors(result)
+
+  return <dialog className="order-dialog freight-import" ref={ref} aria-labelledby="freight-import-title"
+    closedby="any" onClose={onClose}>
+    <div className="order-dialog-head">
+      <div className="order-dialog-heading">
+        <h1 id="freight-import-title">批量导入运费规则</h1>
+        <span className="muted">CSV 表头 customer_code,customer_name,product_code,product_name,unit_price；编号与名称二选一</span>
+      </div>
+      <button type="button" className="icon-button order-dialog-close" aria-label="关闭批量导入"
+        onClick={() => ref.current?.close()}>
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.55"
+          strokeLinecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+      </button>
+    </div>
+    <div className="order-dialog-body freight-import-body" ref={bodyRef}>
+      <section className="freight-import-step">
+        <h2>1. 下载模板</h2>
+        <p className="muted">模板固定表头 <code>customer_code,customer_name,product_code,product_name,unit_price</code>，
+          客户与商品「编号」和「名称」二选一：只填编号、只填名称都可以，两列都填时必须指向同一条智邦档案；
+          单价按元填写（最多两位小数）。</p>
+        <div className="rule-actions">
+          <button className="button secondary" type="button" disabled={busy || disabled}
+            onClick={downloadTemplate}>下载 CSV 模板</button>
+        </div>
+        {templateNote && <p className="muted" role="status">{templateNote}</p>}
+      </section>
+
+      <section className="freight-import-step">
+        <h2>2. 选择文件或粘贴内容</h2>
+        <div className="freight-import-inputs">
+          <label>CSV 文件<input ref={fileRef} type="file" accept=".csv,text/csv" disabled={busy || disabled}
+            onChange={pickFile} /></label>
+          <label>或直接粘贴 CSV 内容<textarea rows={6} value={content} disabled={busy || disabled}
+            placeholder={'customer_code,customer_name,product_code,product_name,unit_price\nKH001,,DEMO-001,,1.20'}
+            onChange={event => { setContent(event.target.value); setPreview(null); setResult(null) }} /></label>
+        </div>
+        {fileName && <p className="muted" role="status">已读取文件：{fileName}</p>}
+        <div className="rule-actions">
+          <button className="button primary" type="button" disabled={busy || disabled || !canPreviewImport(content)}
+            onClick={runPreview}>预览</button>
+          <button className="button secondary" type="button" disabled={busy || disabled || !content}
+            onClick={clearAll}>清空</button>
+        </div>
+      </section>
+
+      {preview && <div ref={previewRef}>
+        <FreightImportPreview rows={rows} summary={summary} overwrite={overwrite}
+          busy={busy} disabled={disabled} onToggleOverwrite={setOverwrite} onConfirm={runConfirm} />
+      </div>}
+
+      {result && <section className="freight-import-step">
+        <h2>导入结果</h2>
+        <p role="status">{importResultText(result)}</p>
+        {resultErrors.length > 0 && <div className="table-scroll freight-import-table" role="region" aria-label="导入失败的行">
+          <table><thead><tr><th scope="col">行号</th><th scope="col">原因</th></tr></thead>
+            <tbody>{resultErrors.map((item, index) => <tr key={index}>
+              <td>{importLineNumber(item)}</td><td>{item.message || '—'}</td>
+            </tr>)}</tbody></table>
+        </div>}
+      </section>}
+
+      {error && <p className="error" role="alert">{error}</p>}
+    </div>
+    <div className="order-dialog-foot">
+      <button type="button" className="button secondary" onClick={() => ref.current?.close()}>关闭</button>
+      {!!content && <button type="button" className="button secondary" disabled={busy || disabled}
+        onClick={clearAll}>重新开始</button>}
+    </div>
+  </dialog>
+}
+
+/**
+ * 预览段落单独导出，SSR 冒烟可以直接渲染固定数据，不必驱动弹窗内部状态。
+ * 只做展示：勾选覆盖与确认导入通过回调交给 FreightImportDialog。
+ */
+export function FreightImportPreview({ rows = [], summary = null, overwrite = false, busy = false,
+  disabled = false, onToggleOverwrite = () => {}, onConfirm = () => {} }) {
+  return <section className="freight-import-step">
+    <h2>3. 预览与确认</h2>
+    <p className="muted" role="status">{importSummaryText(summary)}</p>
+    <label className="freight-import-overwrite">
+      <input type="checkbox" checked={overwrite} disabled={busy || disabled}
+        onChange={event => onToggleOverwrite(event.target.checked)} />
+      <span>覆盖已存在的规则（冲突行会被覆盖）</span>
+    </label>
+    <p className="muted">{importSkipNote(overwrite, summary)}</p>
+    <div className="table-scroll freight-import-table" role="region" aria-label="导入预览" tabIndex={0}>
+      <table><thead><tr>
+        <th scope="col">行号</th><th scope="col">客户</th><th scope="col">商品</th>
+        <th scope="col" className="numeric">单价（元）</th><th scope="col">状态</th><th scope="col">说明</th>
+      </tr></thead>
+      <tbody>{!rows.length && <tr><td colSpan={6} className="report-empty">这份 CSV 没有可预览的数据行。</td></tr>}
+        {rows.map((row, index) => {
+          const skipped = importRowSkipped(row, overwrite)
+          return <tr key={(row.line ?? 'row') + '-' + index} className={skipped ? 'is-skipped' : undefined}>
+            <td>{importLineNumber(row)}</td>
+            <td>{importRowCustomer(row)}</td>
+            <td>{importRowProduct(row)}</td>
+            <td className="numeric">{importRowPrice(row.unit_price_cents)}</td>
+            <td><span className={importStatusClass(row.status)}>{importStatusLabel(row.status)}</span></td>
+            <td>{row.message || (skipped ? importRowSkipNote() : '—')}</td>
+          </tr>
+        })}</tbody></table>
+    </div>
+    <div className="rule-actions">
+      <button className="button primary" type="button" disabled={busy || disabled || !rows.length}
+        onClick={() => onConfirm()}>确认导入</button>
+    </div>
+  </section>
+}

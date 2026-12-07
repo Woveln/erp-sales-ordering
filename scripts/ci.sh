@@ -45,8 +45,8 @@ step 'cd web && node build.mjs'
 ( cd web && node build.mjs ) || fail 'cd web && node build.mjs'
 ok 'cd web && node build.mjs'
 
-step 'node --test web/query.test.mjs web/pages-smoke.test.mjs web/order-lines.test.mjs web/sidebar-state.test.mjs web/freight-records.test.mjs'
-node --test web/query.test.mjs web/pages-smoke.test.mjs web/order-lines.test.mjs web/sidebar-state.test.mjs web/freight-records.test.mjs || fail '前端查询串、行级提示与页面 SSR 冒烟'
+step 'node --test web/query.test.mjs web/pages-smoke.test.mjs web/order-lines.test.mjs web/sidebar-state.test.mjs web/freight-records.test.mjs web/freight-import.test.mjs'
+node --test web/query.test.mjs web/pages-smoke.test.mjs web/order-lines.test.mjs web/sidebar-state.test.mjs web/freight-records.test.mjs web/freight-import.test.mjs || fail '前端查询串、行级提示与页面 SSR 冒烟'
 ok '前端查询串、行级提示与页面 SSR 冒烟'
 
 step 'node --test mock/zhibang.test.mjs'
