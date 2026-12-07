@@ -1282,6 +1282,56 @@ async fn products(
     ))
 }
 
+#[derive(Deserialize)]
+struct UnitQuery {
+    product_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct UnitOption {
+    unit_id: i64,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct ProductUnits {
+    product_id: i64,
+    units: Vec<UnitOption>,
+    default_unit_id: Option<i64>,
+}
+
+/// 商品销售单位字典：与客户无关（价格方案才按客户），规则编辑器要在没有客户上下文时也能列出单位。
+async fn product_units(
+    _identity: Identity,
+    State(state): State<AppState>,
+    Query(q): Query<UnitQuery>,
+) -> Result<Json<ProductUnits>> {
+    let product_id = q
+        .product_id
+        .filter(|id| rules::valid_id(*id))
+        .ok_or_else(|| Error::bad("商品 ID 无效"))?;
+    let rows = state
+        .catalog
+        .products(0, &[product_id], "", catalog::CatalogRead::Cached)
+        .await?;
+    let product = rows
+        .into_iter()
+        .find(|product| product.id == product_id)
+        .ok_or_else(|| Error::missing("智邦没有该商品或当前账号不可查看"))?;
+    Ok(Json(ProductUnits {
+        product_id,
+        default_unit_id: (product.unit_id > 0).then_some(product.unit_id),
+        units: product
+            .units
+            .into_iter()
+            .map(|unit| UnitOption {
+                unit_id: unit.unit_id,
+                name: unit.name,
+            })
+            .collect(),
+    }))
+}
+
 async fn quote(
     identity: Identity,
     State(state): State<AppState>,
@@ -2424,6 +2474,7 @@ fn app(state: AppState, web: PathBuf) -> Router {
         )
         .route("/api/customers", get(customers))
         .route("/api/products", get(products))
+        .route("/api/products/units", get(product_units))
         .route("/api/catalog", get(directory::search))
         .route("/api/quote", post(quote))
         .route("/api/invoice-options", get(invoice_options))

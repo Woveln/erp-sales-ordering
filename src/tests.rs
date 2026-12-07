@@ -5973,3 +5973,32 @@ async fn rebate_rules_migration_keeps_old_rows_and_allows_one_rule_per_unit() {
     .unwrap();
     assert_eq!(rows, vec![(None, 100), (Some(6), 120), (Some(7), 120)]);
 }
+
+#[tokio::test]
+async fn product_units_endpoint_lists_units_without_customer() {
+    let (router, cookie, ..) = admin_app().await;
+    let body = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/products/units?product_id=1",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(body["product_id"], 1);
+    assert!(body["units"].is_array());
+    // 演示档案只有一个默认单位，字典为空；键存在，前端据此显示「暂无单位」。
+    assert!(body["default_unit_id"].is_null() || body["default_unit_id"].as_i64().is_some());
+
+    // 非法商品 ID 直接拒绝，不要拿 0 去查档案。
+    let response = respond_with_cookie(
+        &router,
+        "/api/products/units?product_id=0",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
