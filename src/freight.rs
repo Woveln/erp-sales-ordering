@@ -1,13 +1,16 @@
 use super::catalog::{Catalog, CatalogRead};
-use super::{AppState, Error, Identity, Result, rules};
+use super::policy_import::{self, CsvRow};
+use super::{AppState, Error, Identity, Result, directory, rules};
 use axum::{
     Json,
+    body::Body,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{StatusCode, header},
+    response::Response,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// 客户商品运费规则（数据库行）。
 #[derive(Serialize, FromRow)]
@@ -409,4 +412,349 @@ pub(super) async fn adopt(
     .await?;
     let names = resolve_names(&state.catalog, [(customer_id, product_id)]).await;
     Ok(Json(rate_view(rate, names.get(&(customer_id, product_id)))))
+}
+
+// ---- 运费规则 CSV 批量导入 ----
+
+const IMPORT_COLUMNS: [&str; 3] = ["customer_code", "product_code", "unit_price"];
+/// 模板固定为「表头 + 一行示例」，示例用演示编号，不会被当成生产数据。
+const IMPORT_TEMPLATE: &str = "customer_code,product_code,unit_price\nC001,DEMO-001,12.50\n";
+const MAX_IMPORT_UNIT_CENTS: i64 = 1_000_000;
+
+/// 预览和确认共用的入参：`overwrite` 只在确认时生效，预览带上它可以把
+/// 冲突行提前显示成 `update`。
+#[derive(Deserialize)]
+pub(super) struct ImportInput {
+    content: String,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct PreviewRow {
+    line: u64,
+    customer_code: String,
+    customer_name: Option<String>,
+    product_code: String,
+    product_name: Option<String>,
+    unit_price_cents: Option<i64>,
+    status: &'static str,
+    message: Option<String>,
+}
+
+#[derive(Serialize, Default)]
+pub(super) struct PreviewSummary {
+    total: usize,
+    new: usize,
+    update: usize,
+    unchanged: usize,
+    conflict: usize,
+    error: usize,
+}
+
+#[derive(Serialize)]
+pub(super) struct Preview {
+    rows: Vec<PreviewRow>,
+    summary: PreviewSummary,
+}
+
+#[derive(Serialize)]
+pub(super) struct ImportError {
+    line: u64,
+    message: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct ConfirmResult {
+    created: usize,
+    updated: usize,
+    skipped: usize,
+    errors: Vec<ImportError>,
+}
+
+/// 智邦档案里按编号索引的客户/商品，用来把 CSV 编号换成 ID 和名称。
+struct ImportDirectory {
+    customers: HashMap<String, Vec<(i64, String)>>,
+    products: HashMap<String, Vec<(i64, String)>>,
+}
+
+impl ImportDirectory {
+    fn new(snapshot: &directory::Snapshot) -> Self {
+        let mut customers: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        for customer in &snapshot.customers {
+            if let Some(code) = customer.code.as_deref() {
+                let key = import_key(code);
+                if !key.is_empty() {
+                    customers
+                        .entry(key)
+                        .or_default()
+                        .push((customer.id, customer.name.clone()));
+                }
+            }
+        }
+        let mut products: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        for product in &snapshot.products {
+            let key = import_key(&product.code);
+            if !key.is_empty() {
+                products
+                    .entry(key)
+                    .or_default()
+                    .push((product.id, product.name.clone()));
+            }
+        }
+        Self {
+            customers,
+            products,
+        }
+    }
+
+    fn customer(&self, raw: &str) -> std::result::Result<(i64, &str), String> {
+        resolve_code(&self.customers, raw, "客户")
+    }
+
+    fn product(&self, raw: &str) -> std::result::Result<(i64, &str), String> {
+        resolve_code(&self.products, raw, "商品")
+    }
+}
+
+fn import_key(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
+fn resolve_code<'a>(
+    index: &'a HashMap<String, Vec<(i64, String)>>,
+    raw: &str,
+    label: &str,
+) -> std::result::Result<(i64, &'a str), String> {
+    let code = raw.trim();
+    if code.is_empty() {
+        return Err(format!("{label}编号不能为空"));
+    }
+    match index.get(&import_key(code)) {
+        None => Err(format!("{label}编号不存在「{code}」")),
+        Some(matches) if matches.len() > 1 => Err(format!(
+            "{label}编号「{code}」对应多个{label}，请核对智邦档案"
+        )),
+        Some(matches) => {
+            let (id, name) = &matches[0];
+            Ok((*id, name.as_str()))
+        }
+    }
+}
+
+/// 一行 CSV 解析后的中间结果：号码、能匹配到的档案，以及第一条错误。
+struct ImportEntry {
+    line: u64,
+    customer_code: String,
+    product_code: String,
+    customer: Option<(i64, String)>,
+    product: Option<(i64, String)>,
+    unit_cents: Option<i64>,
+    error: Option<String>,
+}
+
+async fn prepare_import(
+    state: &AppState,
+    identity: &Identity,
+    content: &str,
+) -> Result<Vec<ImportEntry>> {
+    let rows = policy_import::parse(content, &IMPORT_COLUMNS)?;
+    let snapshot = state
+        .catalog
+        .directory_snapshot(identity.token.as_deref())
+        .await?;
+    let directory = ImportDirectory::new(&snapshot);
+    Ok(read_import_rows(rows, &directory))
+}
+
+fn read_import_rows(rows: Vec<CsvRow>, directory: &ImportDirectory) -> Vec<ImportEntry> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let customer_code = row.text(0).trim().to_owned();
+        let product_code = row.text(1).trim().to_owned();
+        let mut entry = ImportEntry {
+            line: row.line(),
+            customer_code: customer_code.clone(),
+            product_code: product_code.clone(),
+            customer: None,
+            product: None,
+            unit_cents: None,
+            error: None,
+        };
+        if !seen.insert((import_key(&customer_code), import_key(&product_code))) {
+            entry.error = Some(format!(
+                "文件内重复：客户编号「{customer_code}」与商品编号「{product_code}」重复出现"
+            ));
+            entries.push(entry);
+            continue;
+        }
+        match directory.customer(&customer_code) {
+            Ok((id, name)) => entry.customer = Some((id, name.to_owned())),
+            Err(message) => entry.error = Some(message),
+        }
+        if entry.error.is_none() {
+            match directory.product(&product_code) {
+                Ok((id, name)) => entry.product = Some((id, name.to_owned())),
+                Err(message) => entry.error = Some(message),
+            }
+        }
+        if entry.error.is_none() {
+            match policy_import::decimal_hundredths(row.text(2)) {
+                Some(cents) if (0..=MAX_IMPORT_UNIT_CENTS).contains(&cents) => {
+                    entry.unit_cents = Some(cents);
+                }
+                _ => {
+                    entry.error = Some("每单位运费必须为 0 至 10000，最多两位小数".into());
+                }
+            }
+        }
+        entries.push(entry);
+    }
+    entries
+}
+
+fn money(cents: i64) -> String {
+    format!("{}.{:02} 元", cents / 100, cents % 100)
+}
+
+async fn existing_rules(db: &SqlitePool) -> Result<HashMap<(i64, i64), i64>> {
+    let rows: Vec<(i64, i64, i64)> =
+        sqlx::query_as("SELECT customer_id, product_id, unit_cents FROM customer_product_freight")
+            .fetch_all(db)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(customer_id, product_id, unit_cents)| ((customer_id, product_id), unit_cents))
+        .collect())
+}
+
+pub(super) async fn import_template(identity: Identity) -> Result<Response> {
+    rules::require_admin(identity)?;
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"freight-import-template.csv\"",
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(IMPORT_TEMPLATE))
+        .map_err(|_| Error(StatusCode::INTERNAL_SERVER_ERROR, "无法生成下载响应".into()))
+}
+
+pub(super) async fn import_preview(
+    identity: Identity,
+    State(state): State<AppState>,
+    Json(input): Json<ImportInput>,
+) -> Result<Json<Preview>> {
+    rules::require_admin(identity.clone())?;
+    let entries = prepare_import(&state, &identity, &input.content).await?;
+    let current = existing_rules(&state.db).await?;
+    let mut summary = PreviewSummary::default();
+    let mut rows = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (status, message) = match &entry.error {
+            Some(error) => ("error", Some(error.clone())),
+            None => {
+                let customer = entry.customer.as_ref().expect("已校验");
+                let product = entry.product.as_ref().expect("已校验");
+                let cents = entry.unit_cents.expect("已校验");
+                match current.get(&(customer.0, product.0)) {
+                    None => ("new", None),
+                    Some(&existing) if existing == cents => ("unchanged", None),
+                    Some(_) if input.overwrite => ("update", None),
+                    Some(&existing) => (
+                        "conflict",
+                        Some(format!(
+                            "已存在规则 {}，未勾选「覆盖已存在规则」将跳过",
+                            money(existing)
+                        )),
+                    ),
+                }
+            }
+        };
+        summary.total += 1;
+        match status {
+            "new" => summary.new += 1,
+            "update" => summary.update += 1,
+            "unchanged" => summary.unchanged += 1,
+            "conflict" => summary.conflict += 1,
+            _ => summary.error += 1,
+        }
+        rows.push(PreviewRow {
+            line: entry.line,
+            customer_code: entry.customer_code,
+            customer_name: entry.customer.map(|(_, name)| name),
+            product_code: entry.product_code,
+            product_name: entry.product.map(|(_, name)| name),
+            unit_price_cents: entry.unit_cents,
+            status,
+            message,
+        });
+    }
+    Ok(Json(Preview { rows, summary }))
+}
+
+pub(super) async fn import_confirm(
+    identity: Identity,
+    State(state): State<AppState>,
+    Json(input): Json<ImportInput>,
+) -> Result<Json<ConfirmResult>> {
+    rules::require_admin(identity.clone())?;
+    let entries = prepare_import(&state, &identity, &input.content).await?;
+    let mut transaction = state.db.begin().await?;
+    let mut result = ConfirmResult {
+        created: 0,
+        updated: 0,
+        skipped: 0,
+        errors: Vec::new(),
+    };
+    for entry in entries {
+        if let Some(message) = entry.error {
+            result.errors.push(ImportError {
+                line: entry.line,
+                message,
+            });
+            continue;
+        }
+        let customer_id = entry.customer.expect("已校验").0;
+        let product_id = entry.product.expect("已校验").0;
+        let cents = entry.unit_cents.expect("已校验");
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT unit_cents FROM customer_product_freight WHERE customer_id=? AND product_id=?",
+        )
+        .bind(customer_id)
+        .bind(product_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        match existing {
+            None => {
+                sqlx::query(
+                    "INSERT INTO customer_product_freight(customer_id, product_id, unit_cents) \
+                     VALUES(?, ?, ?)",
+                )
+                .bind(customer_id)
+                .bind(product_id)
+                .bind(cents)
+                .execute(&mut *transaction)
+                .await?;
+                result.created += 1;
+            }
+            Some(current) if current == cents => result.skipped += 1,
+            Some(_) if input.overwrite => {
+                sqlx::query(
+                    "UPDATE customer_product_freight SET unit_cents=? WHERE customer_id=? AND product_id=?",
+                )
+                .bind(cents)
+                .bind(customer_id)
+                .bind(product_id)
+                .execute(&mut *transaction)
+                .await?;
+                result.updated += 1;
+            }
+            Some(_) => result.skipped += 1,
+        }
+    }
+    transaction.commit().await?;
+    Ok(Json(result))
 }
