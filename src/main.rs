@@ -2428,6 +2428,18 @@ fn app(state: AppState, web: PathBuf) -> Router {
         .route("/api/admin/freight/manual", get(freight::list_manual))
         .route("/api/admin/freight/manual/{id}/adopt", post(freight::adopt))
         .route(
+            "/api/admin/freight/import/template",
+            get(freight::import_template),
+        )
+        .route(
+            "/api/admin/freight/import/preview",
+            post(freight::import_preview),
+        )
+        .route(
+            "/api/admin/freight/import/confirm",
+            post(freight::import_confirm),
+        )
+        .route(
             "/api/admin/freight/{customer_id}/{product_id}",
             axum::routing::put(freight::save).delete(freight::remove),
         )

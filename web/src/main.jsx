@@ -1504,7 +1504,7 @@ function Workspace({ identity, signOut, notice }) {
         {page === 'gift-rules' && identity.can_manage_rules && <GiftRulesPage
           useResource={useResource} api={api} sessionFetch={sessionFetch} identity={identity} />}
         {page === 'freight' && identity.can_manage_rules && <FreightManagement
-          useResource={useResource} api={api} />}
+          useResource={useResource} api={api} sessionFetch={sessionFetch} />}
         {page === 'price-schemes' && identity.staff && <PriceSchemes
           identity={identity} useResource={useResource} api={api} />}
         {page === 'personnel' && identity.can_manage_personnel && <PersonnelPage
