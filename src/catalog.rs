@@ -1963,8 +1963,15 @@ impl LiveCatalog {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
+            // 没有客户上下文（customer <= 0，例如规则编辑器取销售单位字典）时按
+            // 「全量」发送 company，与目录快照同一约定；不要发 "0"，那不是合法客户。
+            let company = if customer > 0 {
+                customer.to_string()
+            } else {
+                String::new()
+            };
             let filters = [
-                ("company", json!(customer.to_string())),
+                ("company", json!(company)),
                 ("ords", json!(ords)),
                 ("searchKey", json!(query)),
             ];
@@ -2009,9 +2016,18 @@ impl LiveCatalog {
         // 并发取价：每批上限 PRICE_LOOKUP_CONCURRENCY，结果按行下标回填。
         // 取价任务只持有商品 ID 与单位键，不借用档案表。
         let mut lookups: Vec<Option<Result<PriceLookup>>> = (0..rows.len()).map(|_| None).collect();
+        if customer <= 0 {
+            // 没有客户就没有客户专属价方案：直接按档案价，省掉每行一次 Bridge 往返。
+            for slot in lookups.iter_mut() {
+                *slot = Some(Ok(PriceLookup::Miss(PriceMiss::NoScheme)));
+            }
+        }
         for (chunk_index, chunk) in rows.chunks(PRICE_LOOKUP_CONCURRENCY).enumerate() {
             let mut tasks: tokio::task::JoinSet<(usize, Result<PriceLookup>)> =
                 tokio::task::JoinSet::new();
+            if customer <= 0 {
+                continue;
+            }
             for (offset, item) in chunk.iter().enumerate() {
                 let index = chunk_index * PRICE_LOOKUP_CONCURRENCY + offset;
                 let catalog = Arc::clone(&self);

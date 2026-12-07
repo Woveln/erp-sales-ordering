@@ -11,6 +11,8 @@ import { visibleNavigationGroups } from './src/navigation.js'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 import { ManualTermsSummary } from './src/manual-summary.jsx'
 import { FreightManagement } from './src/freight-management.jsx'
+import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog } from './src/rebate-gift-rules.jsx'
+import { UnitSelect } from './src/rule-units.jsx'
 import { FreightImportDialog, FreightImportPreview } from './src/freight-import.jsx'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
@@ -276,6 +278,50 @@ export function renderFreightManagementEmpty() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual') ? { records: [] }
     : String(path).startsWith('/admin/freight') ? { rates: [] } : [], error: null, refresh: () => {} })
   return renderToString(<FreightManagement api={api} useResource={useResource} />)
+}
+
+/* #59 规则单位与默认入口 */
+
+const giftRule = {
+  id: 4, customer_id: 1, customer_name: '禾川商贸（模拟）',
+  product_id: 2, product_name: '红糖馒头', enabled: true,
+  tiers: [{ buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_product_name: '模拟商品3',
+    gift_unit_id: 369, gift_quantity: 2, label: '满 10 箱送 2 包', repeat: false, max_uses: null }],
+}
+
+export function renderRebateRulesDefaultTab() {
+  return renderToString(<RebateRulesPage useResource={okResource([])} api={api}
+    sessionFetch={api} identity={identity} />)
+}
+
+export function renderGiftRulesDefaultTab() {
+  return renderToString(<GiftRulesPage useResource={okResource([])} api={api}
+    sessionFetch={api} identity={identity} />)
+}
+
+export function renderRebateCustomerDialogNew() {
+  return renderToString(<RebateCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} types={[]} rule={null} onClose={() => {}} onSaved={() => {}} />)
+}
+
+export function renderRebateCustomerDialogWithUnit() {
+  return renderToString(<RebateCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} types={[]} rule={{ id: 3, scope: 'customer_product', customer_id: 1,
+      customer_name: '禾川商贸（模拟）', product_id: 2, product_name: '红糖馒头',
+      type_id: 1, per_unit_cents: 500, unit_id: 369, enabled: true }}
+    onClose={() => {}} onSaved={() => {}} />)
+}
+
+export function renderGiftCustomerDialogWithUnits() {
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={giftRule} onClose={() => {}} onSaved={() => {}} />)
+}
+
+export function renderUnitSelect() {
+  return renderToString(<UnitSelect label="购买单位"
+    units={[{ unit_id: 368, name: '箱' }, { unit_id: 369, name: '包' }]}
+    value="368" onChange={() => {}} placeholder="任意单位"
+    hint="只在该单位的销售行上按数量判断，不做换算。" />)
 }
 
 // #30 批量导入：弹窗静态结构（模板下载 + 文件/粘贴 + 预览入口）。

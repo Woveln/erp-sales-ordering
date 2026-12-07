@@ -5770,3 +5770,632 @@ C001,,DEMO-002,,2.50\nC999,,DEMO-001,,1.00\n";
             .unwrap();
     assert_eq!(rows, vec![(1, 2)]);
 }
+
+/// 单位规则桩：商品 1（箱 7 / 件 6）与赠品商品 2（盒 8 / 包 9）。
+fn unit_rule_products_table(rows: &[Value]) -> Value {
+    let cols: Vec<Value> = [
+        "price",
+        "product_id",
+        "product_code",
+        "product_name",
+        "unit",
+        "unit_id",
+        "unit_names",
+        "unit_prices",
+    ]
+    .into_iter()
+    .map(|id| json!({"id": id}))
+    .collect();
+    json!({"header":{"status":0},"body":{"source":{"table":{
+        "cols": cols,
+        "rows": rows,
+        "page": {"recordcount": rows.len()},
+    }}}})
+}
+
+fn rule_units_catalog() -> Catalog {
+    catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((
+            StatusCode::OK,
+            unit_rule_products_table(&[
+                json!([
+                    12,
+                    1,
+                    "SKU-1",
+                    "测试商品",
+                    "箱",
+                    7,
+                    r#"{"6":"件","7":"箱"}"#,
+                    r#"{"6":"1","7":"12"}"#
+                ]),
+                json!([
+                    5,
+                    2,
+                    "SKU-2",
+                    "赠品商品",
+                    "盒",
+                    8,
+                    r#"{"8":"盒","9":"包"}"#,
+                    r#"{"8":"5","9":"0.5"}"#
+                ]),
+            ]),
+        ))
+    })
+}
+
+async fn rule_units_fixture() -> (AppState, Identity) {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    (
+        AppState {
+            db,
+            catalog: rule_units_catalog(),
+            auth: Auth::new(String::new(), false),
+            order_number_prefix: "SO-".into(),
+        },
+        Identity {
+            username: "fixture".into(),
+            token: Some("fixture".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        },
+    )
+}
+
+fn unit_rule_input(items: Vec<Item>) -> OrderInput {
+    OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: 7,
+        order_number: None,
+        header: ContractHeader {
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        },
+        items,
+        remark: String::new(),
+        address: String::new(),
+        delivery_method: Some(DeliveryMethod::Pickup),
+        freight_mode: None,
+        manual_terms: None,
+        draft: None,
+        expected: None,
+    }
+}
+
+fn unit_item(product_id: i64, unit_id: i64, quantity: i64) -> Item {
+    Item {
+        product_id,
+        quantity,
+        unit_id: Some(unit_id),
+        ..Default::default()
+    }
+}
+
+async fn save_unit_tiers(state: &AppState, tiers: Vec<rebate_gift_rules::Tier>) {
+    let mut conn = state.db.acquire().await.unwrap();
+    rebate_gift_rules::upsert_gift(
+        &mut conn,
+        rebate_gift_rules::GiftSave {
+            scope: "all".into(),
+            customer_id: None,
+            product_id: 1,
+            no_auto_gift: false,
+            enabled: true,
+            starts_on: None,
+            ends_on: None,
+            tiers,
+        },
+        "fixture",
+        "manual",
+    )
+    .await
+    .unwrap();
+}
+
+async fn save_unit_rebate(
+    state: &AppState,
+    unit_id: Option<i64>,
+    rate_bps: i64,
+    per_unit: Option<i64>,
+) {
+    let mut conn = state.db.acquire().await.unwrap();
+    rebate_gift_rules::upsert_rebate(
+        &mut conn,
+        rebate_gift_rules::RebateSave {
+            scope: "customer_product".into(),
+            category: None,
+            customer_id: Some(7),
+            product_id: Some(1),
+            unit_id,
+            type_id: rebate_types::NORMAL,
+            rate_bps,
+            per_unit_cents: per_unit,
+            enabled: true,
+            starts_on: None,
+            ends_on: None,
+        },
+        "fixture",
+        "manual",
+    )
+    .await
+    .unwrap();
+}
+
+fn tier(
+    buy_quantity: i64,
+    gift_quantity: i64,
+    buy_unit_id: Option<i64>,
+    gift_unit_id: Option<i64>,
+) -> rebate_gift_rules::Tier {
+    rebate_gift_rules::Tier {
+        buy_quantity,
+        gift_product_id: 2,
+        gift_quantity,
+        label: "测试档位".into(),
+        repeat: false,
+        max_uses: None,
+        buy_unit_id,
+        gift_unit_id,
+    }
+}
+
+#[tokio::test]
+async fn gift_tiers_match_their_buy_unit_and_use_the_gift_unit() {
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_tiers(&state, vec![tier(10, 2, Some(7), Some(9))]).await;
+    // 买 10 箱送 2 包：命中档位，赠品行用「包」，不跟随赠品商品默认单位「盒」。
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 7, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.lines.len(), 2);
+    let gift = &snapshot.lines[1];
+    assert!(gift.gift);
+    assert_eq!(gift.unit_id, 9);
+    assert_eq!(gift.unit, "包");
+    assert_eq!(gift.quantity, 2);
+    // 同一商品的「件」行数量不参与「箱」档位判断：买 10 件不送。
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 6, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.lines.len(), 1);
+    assert!(!snapshot.lines[0].gift);
+}
+
+#[tokio::test]
+async fn gift_tiers_without_unit_still_apply_to_every_unit() {
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_tiers(&state, vec![tier(10, 1, None, None)]).await;
+    for unit_id in [6, 7] {
+        let snapshot = calculate(
+            &state,
+            &identity,
+            &unit_rule_input(vec![unit_item(1, unit_id, 10)]),
+            catalog::CatalogRead::Cached,
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot.lines.len(), 2, "unit {unit_id}");
+        // 未指定赠品单位时继续跟随赠品商品的默认单位。
+        assert_eq!(snapshot.lines[1].unit_id, 8);
+    }
+}
+
+#[tokio::test]
+async fn box_and_piece_lines_are_judged_independently() {
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_tiers(&state, vec![tier(10, 2, Some(7), None)]).await;
+    // 同一商品一单只录一行，箱/包分两单验证：只有箱行触发档位，件行不触发。
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 7, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.lines.iter().filter(|line| line.gift).count(), 1);
+    assert_eq!(snapshot.lines.len(), 2);
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 6, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.lines.iter().filter(|line| line.gift).count(), 0);
+    assert_eq!(snapshot.lines.len(), 1);
+}
+
+#[tokio::test]
+async fn gift_tier_repeat_and_max_uses_apply_per_unit() {
+    let (state, identity) = rule_units_fixture().await;
+    let mut repeating = tier(3, 2, Some(6), None);
+    repeating.repeat = true;
+    repeating.max_uses = Some(2);
+    save_unit_tiers(&state, vec![repeating]).await;
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 6, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    // 10 件按 3 件一档可触发 3 次，受单订单上限 2 次约束 → 2 次 × 2 = 4 件赠品。
+    assert_eq!(snapshot.lines[1].quantity, 4);
+    // 换成箱行（另一个单位）不命中该档位。
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 7, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.lines.len(), 1);
+}
+
+#[tokio::test]
+async fn gift_tier_gift_unit_outside_product_units_is_rejected() {
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_tiers(&state, vec![tier(10, 2, None, Some(99))]).await;
+    let error = match calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 6, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    {
+        Ok(_) => panic!("赠品单位不属于赠品商品时必须拒绝"),
+        Err(error) => error,
+    };
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(error.1.line_errors[0].code, "gift_unit_invalid");
+    assert!(
+        error.1.message.contains("赠品") && error.1.message.contains("99"),
+        "{}",
+        error.1.message
+    );
+}
+
+#[tokio::test]
+async fn rebate_rules_match_only_their_unit_and_keep_per_unit_amounts() {
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_rebate(&state, Some(6), 0, Some(125)).await;
+    // 件行命中：125 分/件 × 10 件。
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 6, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.lines[0].rebate_cents, Some(1250));
+    assert_eq!(
+        snapshot.rebate_by_type.get(&rebate_types::NORMAL),
+        Some(&1250)
+    );
+    // 指定单位的规则不进「商品级」兜底表，避免被其它单位当成默认值。
+    assert!(snapshot.product_rebate_per_unit_cents.is_empty());
+    assert!(snapshot.product_rebate_bps.is_empty());
+    // 箱行不命中该规则：没有返利，也不会拿件价按箱数相乘。
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 7, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.lines[0].rebate_cents, None);
+    assert_eq!(snapshot.rebate_by_type.get(&rebate_types::NORMAL), Some(&0));
+    assert!(snapshot.product_rebate_per_unit_cents.is_empty());
+}
+
+#[tokio::test]
+async fn same_customer_product_can_carry_one_rule_per_unit() {
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_rebate(&state, Some(6), 0, Some(125)).await;
+    save_unit_rebate(&state, Some(7), 0, Some(1250)).await;
+    // 同一客户商品可以同时有「件」「箱」两条规则，各自命中自己的单位、互不覆盖。
+    let piece = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 6, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(piece.lines[0].rebate_cents, Some(1250));
+    let boxed = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 7, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(boxed.lines[0].rebate_cents, Some(12500));
+}
+
+#[tokio::test]
+async fn legacy_rebate_without_unit_applies_to_every_unit() {
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_rebate(&state, None, 200, None).await;
+    // 旧规则没有单位：件行 100×10×2% = 20；箱行 1200×10×2% = 240。
+    let piece = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 6, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(piece.lines[0].rebate_cents, Some(20));
+    assert_eq!(piece.rebate_by_type.get(&rebate_types::NORMAL), Some(&20));
+    let boxed = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 7, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(boxed.lines[0].rebate_cents, Some(240));
+    assert_eq!(boxed.rebate_by_type.get(&rebate_types::NORMAL), Some(&240));
+}
+
+#[tokio::test]
+async fn rule_units_reject_non_positive_ids() {
+    let (state, _) = rule_units_fixture().await;
+    let mut conn = state.db.acquire().await.unwrap();
+    let error = rebate_gift_rules::upsert_gift(
+        &mut conn,
+        rebate_gift_rules::GiftSave {
+            scope: "all".into(),
+            customer_id: None,
+            product_id: 1,
+            no_auto_gift: false,
+            enabled: true,
+            starts_on: None,
+            ends_on: None,
+            tiers: vec![tier(10, 2, Some(0), None)],
+        },
+        "fixture",
+        "manual",
+    )
+    .await
+    .unwrap_err();
+    assert!(error.1.message.contains("单位"), "{}", error.1.message);
+    let error = rebate_gift_rules::upsert_rebate(
+        &mut conn,
+        rebate_gift_rules::RebateSave {
+            scope: "customer_product".into(),
+            category: None,
+            customer_id: Some(7),
+            product_id: Some(1),
+            unit_id: Some(0),
+            type_id: rebate_types::NORMAL,
+            rate_bps: 100,
+            per_unit_cents: None,
+            enabled: true,
+            starts_on: None,
+            ends_on: None,
+        },
+        "fixture",
+        "manual",
+    )
+    .await
+    .unwrap_err();
+    assert!(error.1.message.contains("单位"), "{}", error.1.message);
+}
+
+#[tokio::test]
+async fn rebate_unit_only_allowed_for_customer_product() {
+    let (state, _) = rule_units_fixture().await;
+    let mut conn = state.db.acquire().await.unwrap();
+    for (scope, customer_id, product_id) in
+        [("customer_all", Some(7), None), ("category", None, None)]
+    {
+        let error = rebate_gift_rules::upsert_rebate(
+            &mut conn,
+            rebate_gift_rules::RebateSave {
+                scope: scope.into(),
+                category: (scope == "category").then(|| "重点客户".into()),
+                customer_id,
+                product_id,
+                unit_id: Some(6),
+                type_id: rebate_types::NORMAL,
+                rate_bps: 500,
+                per_unit_cents: None,
+                enabled: true,
+                starts_on: None,
+                ends_on: None,
+            },
+            "fixture",
+            "manual",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.1.message.contains("只有按客户指定商品"),
+            "{scope}: {}",
+            error.1.message
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_tier_json_without_units_still_deserializes() {
+    let tiers: Vec<rebate_gift_rules::Tier> = serde_json::from_str(
+        r#"[{"buy_quantity":10,"gift_product_id":2,"gift_quantity":1,"label":"旧档"}]"#,
+    )
+    .unwrap();
+    assert_eq!(tiers.len(), 1);
+    assert_eq!(tiers[0].buy_unit_id, None);
+    assert_eq!(tiers[0].gift_unit_id, None);
+    // 迁移后的旧库（tiers_json 无单位字段）读取不报错。
+    let (state, identity) = rule_units_fixture().await;
+    let mut conn = state.db.acquire().await.unwrap();
+    sqlx::query(
+        "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+         VALUES('all',NULL,1,0,?,1,1,'legacy','migrate','2026-01-01')",
+    )
+    .bind(r#"[{"buy_quantity":10,"gift_product_id":2,"gift_quantity":1,"label":"旧档"}]"#)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 7, 10)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.lines.len(), 2);
+    assert_eq!(snapshot.lines[1].unit_id, 8);
+}
+
+#[tokio::test]
+async fn rebate_rules_migration_keeps_old_rows_and_allows_one_rule_per_unit() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut files = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sql"))
+        .collect::<Vec<_>>();
+    files.sort();
+    for path in &files {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.starts_with("0021") {
+            continue;
+        }
+        sqlx::raw_sql(&std::fs::read_to_string(path).unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    // 旧库里的类别返利没有单位字段；迁移后按「全部单位」处理且原值不变。
+    sqlx::query(
+        "INSERT INTO rebate_rules(scope,category,customer_id,product_id,type_id,rate_bps,per_unit_cents,enabled,starts_on,ends_on,version,source,updated_by,updated_at)
+         VALUES('category','测试类别',NULL,NULL,1,100,NULL,1,NULL,NULL,1,'legacy','migrate','2026-01-01')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::raw_sql(&std::fs::read_to_string(dir.join("0021_rebate_rule_units.sql")).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let unit: Option<i64> =
+        sqlx::query_scalar("SELECT unit_id FROM rebate_rules WHERE scope='category'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(unit, None);
+    // 同一类别可以再给「件」「箱」各配一条，旧规则不冲突；同单位重复则被唯一索引拦下。
+    for unit in [6, 7] {
+        sqlx::query(
+            "INSERT INTO rebate_rules(scope,category,unit_id,type_id,rate_bps,enabled,version,source,updated_by,updated_at)
+             SELECT scope,category,?,type_id,120,enabled,1,source,updated_by,updated_at FROM rebate_rules WHERE scope='category' AND unit_id IS NULL",
+        )
+        .bind(unit)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let duplicate = sqlx::query(
+        "INSERT INTO rebate_rules(scope,category,unit_id,type_id,rate_bps,enabled,version,source,updated_by,updated_at)
+         SELECT scope,category,6,type_id,130,enabled,1,source,updated_by,updated_at FROM rebate_rules WHERE scope='category' AND unit_id IS NULL",
+    )
+    .execute(&db)
+    .await;
+    assert!(duplicate.is_err(), "同一类别同一单位只能保留一条规则");
+    let rows: Vec<(Option<i64>, i64)> = sqlx::query_as(
+        "SELECT unit_id,rate_bps FROM rebate_rules WHERE scope='category' ORDER BY COALESCE(unit_id,0)",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(rows, vec![(None, 100), (Some(6), 120), (Some(7), 120)]);
+}
+
+#[tokio::test]
+async fn product_units_endpoint_lists_units_without_customer() {
+    let (router, cookie, ..) = admin_app().await;
+    let body = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/products/units?product_id=1",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(body["product_id"], 1);
+    assert!(body["units"].is_array());
+    // 演示档案只有一个默认单位，字典为空；键存在，前端据此显示「暂无单位」。
+    assert!(body["default_unit_id"].is_null() || body["default_unit_id"].as_i64().is_some());
+
+    // 非法商品 ID 直接拒绝，不要拿 0 去查档案。
+    let response = respond_with_cookie(
+        &router,
+        "/api/products/units?product_id=0",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn gift_rule_listing_keeps_unit_ids_of_each_tier() {
+    let (router, cookie, ..) = admin_app().await;
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"customer","customer_id":1,"product_id":1,"tiers":[{
+            "buy_unit_id": 7, "buy_quantity": 10, "gift_product_id": 2, "gift_unit_id": 8,
+            "gift_quantity": 2, "label": "买 10 箱 送 2 包"
+        }]}),
+    )
+    .await;
+    let listed = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/gift-rules?search=禾川",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let tier = &listed[0]["tiers"][0];
+    // 列表要带回单位，否则前端编辑回显与摘要会丢「买 10 箱 送 2 包」。
+    assert_eq!(tier["buy_unit_id"], 7);
+    assert_eq!(tier["gift_unit_id"], 8);
+}

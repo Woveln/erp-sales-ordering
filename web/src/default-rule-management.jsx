@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { PolicyImport } from './policy-import.jsx'
+import { unitIdValue, unitNameOf } from './rule-units.js'
+import { UnitSelect, useUnitNames } from './rule-units.jsx'
 
 const windowDefaults = { enabled: true, starts_on: '', ends_on: '' }
-const newTier = { buy_quantity: '', gift_product_id: '', gift_quantity: '', label: '', repeat: false, max_uses: '' }
+const newTier = {
+  buy_quantity: '', buy_unit_id: '', gift_product_id: '', gift_unit_id: '',
+  gift_quantity: '', label: '', repeat: false, max_uses: '',
+}
 const emptyCategory = { category: '', rate: '0', ...windowDefaults }
 const emptyProduct = { product_id: '', tiers: [newTier], ...windowDefaults }
 const dateRange = row => (row.starts_on || '不限起日') + ' 至 ' + (row.ends_on || '不限截止日')
@@ -42,8 +47,25 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
     if (!dialogOpen && element.open) element.close()
   }, [dialogOpen])
   const change = (key, value) => setForm(previous => ({...previous, [key]:value}))
+  const unitNames = useUnitNames(api, [
+    form.product_id, ...(form.tiers ?? []).map(tier => tier.gift_product_id),
+  ])
+  const unitsOf = id => unitNames[id] ?? []
   const changeTier = (index, key, value) => setForm(previous => ({
     ...previous, tiers: previous.tiers.map((tier,i) => i === index ? {...tier,[key]:value} : tier),
+  }))
+  // 换赠品商品后赠品单位字典随之变化，必须重新选择。
+  const changeGift = (index, choice) => setForm(previous => ({
+    ...previous,
+    tiers: previous.tiers.map((tier, i) => i === index
+      ? {...tier, gift_product_id: choice?.id ?? '', gift_unit_id: ''}
+      : tier),
+  }))
+  // 换销售商品后购买单位字典随之变化，所有档位的购买单位都要重选。
+  const changeProduct = choice => setForm(previous => ({
+    ...previous,
+    product_id: choice?.id ?? '',
+    tiers: previous.tiers.map(tier => ({...tier, buy_unit_id: ''})),
   }))
   const addTier = () => setForm(previous => ({...previous, tiers:[...previous.tiers,newTier]}))
   const removeTier = index => setForm(previous => ({...previous, tiers:previous.tiers.filter((_,i) => i !== index)}))
@@ -54,7 +76,10 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
     setResult(null)
     setForm(category ? {...row,rate:String(row.rate_bps / 100),starts_on:row.starts_on ?? '',ends_on:row.ends_on ?? ''}
       : {...row,product_id:String(row.product_id),starts_on:row.starts_on ?? '',ends_on:row.ends_on ?? '',
-        tiers:row.tiers.map(tier => ({...tier,max_uses:tier.max_uses ?? ''}))})
+        tiers:row.tiers.map(tier => ({...tier,
+          buy_unit_id:tier.buy_unit_id ? String(tier.buy_unit_id) : '',
+          gift_unit_id:tier.gift_unit_id ? String(tier.gift_unit_id) : '',
+          max_uses:tier.max_uses ?? ''}))})
     if (!category) {
       setEditingProductId(row.product_id)
       setDialogOpen(true)
@@ -80,7 +105,8 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
         await api('/admin/default-rules/category', {...window,category:form.category,rate_bps:Math.round(Number(form.rate)*100)})
       } else {
         await api('/admin/default-rules/product/' + form.product_id, {...window,tiers:form.tiers.map(tier => ({
-          label:tier.label, buy_quantity:Number(tier.buy_quantity), gift_product_id:Number(tier.gift_product_id),
+          label:tier.label, buy_quantity:Number(tier.buy_quantity), buy_unit_id:unitIdValue(tier.buy_unit_id),
+          gift_product_id:Number(tier.gift_product_id), gift_unit_id:unitIdValue(tier.gift_unit_id),
           gift_quantity:Number(tier.gift_quantity),repeat:tier.repeat,max_uses:tier.repeat && tier.max_uses ? Number(tier.max_uses) : null,
         }))})
       }
@@ -153,7 +179,7 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
             onClick={() => setDialogOpen(false)}>×</button></div>
         <form onSubmit={save}><fieldset disabled={busy}>
           <CatalogSelect useResource={useResource} kind="products" label="销售商品" value={form.product_id}
-            disabled={editingProductId != null} onChange={choice => change('product_id', choice?.id ?? '')} />
+            disabled={editingProductId != null} onChange={changeProduct} />
           <WindowFields value={form} change={change} />
           <div className="rule-tiers">
             {form.tiers.map((tier,index) => <div className="rule-tier" key={index}>
@@ -163,9 +189,21 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
               </div>
               <div className="report-fields">
                 {numberField('买入门槛',tier.buy_quantity,v=>changeTier(index,'buy_quantity',v),100000)}
+                <UnitSelect label="购买单位" units={unitsOf(form.product_id)}
+                  value={tier.buy_unit_id} disabled={!form.product_id} placeholder="任意单位"
+                  error={tier.buy_unit_id && !unitNameOf(unitsOf(form.product_id), tier.buy_unit_id)
+                    ? '该购买单位已不在商品档案中，请重新选择。' : ''}
+                  hint="只在该单位的销售行上按数量判断，不做换算。"
+                  onChange={value => changeTier(index, 'buy_unit_id', value)} />
                 <CatalogSelect useResource={useResource} kind="products" label={`第 ${index + 1} 档赠品`}
                   value={String(tier.gift_product_id ?? '')}
-                  onChange={choice => changeTier(index, 'gift_product_id', choice?.id ?? '')} />
+                  onChange={choice => changeGift(index, choice)} />
+                <UnitSelect label="赠品单位" units={unitsOf(tier.gift_product_id)}
+                  value={tier.gift_unit_id} disabled={!tier.gift_product_id} placeholder="默认单位"
+                  error={tier.gift_unit_id && !unitNameOf(unitsOf(tier.gift_product_id), tier.gift_unit_id)
+                    ? '该赠品单位已不在商品档案中，请重新选择。' : ''}
+                  hint="赠品按该单位生成，不做换算。"
+                  onChange={value => changeTier(index, 'gift_unit_id', value)} />
                 {numberField('每档赠送数量',tier.gift_quantity,v=>changeTier(index,'gift_quantity',v),100000)}
                 <label>规则名称<input required maxLength={120} value={tier.label}
                   onChange={e => changeTier(index,'label',e.target.value)} /></label>

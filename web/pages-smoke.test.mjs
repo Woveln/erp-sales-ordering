@@ -372,3 +372,48 @@ test('#30 导入预览按五种状态显示标签、兜底名称与冲突灰显'
   assert.doesNotMatch(overwritten, /class="is-skipped"/)
   assert.match(overwritten, /checked=""/)
 })
+
+test('#59 返利与搭赠规则页默认进入「按客户设置」', () => {
+  const rebate = ui.renderRebateRulesDefaultTab()
+  assert.match(rebate, /id="rebate-tab-customer"[^>]*aria-selected="true"/)
+  assert.match(rebate, /id="rebate-tab-category"[^>]*aria-selected="false"/)
+  assert.match(rebate, /按客户设置返利/)
+  const gift = ui.renderGiftRulesDefaultTab()
+  assert.match(gift, /id="gift-tab-customer"[^>]*aria-selected="true"/)
+  assert.match(gift, /id="gift-tab-all"[^>]*aria-selected="false"/)
+})
+
+test('#59 新增客户返利默认选中「指定商品」且单位下拉可见', () => {
+  const html = ui.renderRebateCustomerDialogNew()
+  assert.match(html, /is-active"><input type="radio"[^>]*checked=""[^>]*\/><span><strong>指定商品/)
+  assert.doesNotMatch(html, /is-active"><input type="radio"[^>]*\/><span><strong>全部商品/)
+  assert.match(html, /<span>单位<\/span>|<label[^>]*>单位/)
+  assert.match(html, /<option value=""[^>]*>全部单位<\/option>/)
+  assert.match(html, /留空表示全部单位/)
+  // 打开页面不自动弹新增窗口：页面本身没有 dialog 表单。
+  assert.doesNotMatch(ui.renderRebateRulesDefaultTab(), /新增客户返利<\/h2>/)
+})
+
+test('#59 编辑客户返利回显单位；档案缺失时给出兜底而不空白', () => {
+  const html = ui.renderRebateCustomerDialogWithUnit()
+  assert.match(html, /单位 <!-- -->369<!-- -->（档案中已不存在）/)
+  assert.match(html, /value="5\.00"/)
+})
+
+test('#59 搭赠档位有购买单位与赠品单位两个下拉，默认任意/默认单位', () => {
+  const html = ui.renderGiftCustomerDialogWithUnits()
+  assert.match(html, /购买单位/)
+  assert.match(html, /赠品单位/)
+  assert.match(html, /<option value="">任意单位<\/option>/)
+  assert.match(html, /<option value="">默认单位<\/option>/)
+  assert.match(html, /单位 <!-- -->368<!-- -->（档案中已不存在）/)
+  assert.match(html, /单位 <!-- -->369<!-- -->（档案中已不存在）/)
+  assert.match(html, /不做换算/)
+})
+
+test('#59 UnitSelect 有单位字典时选中并展示名称', () => {
+  const html = ui.renderUnitSelect()
+  assert.match(html, /<option value="368" selected="">箱<\/option>/)
+  assert.match(html, /<option value="369">包<\/option>/)
+  assert.match(html, /只在该单位的销售行上按数量判断，不做换算。/)
+})

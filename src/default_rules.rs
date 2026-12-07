@@ -80,6 +80,7 @@ impl ProductDefaults {
         &self,
         day: NaiveDate,
         quantity: i64,
+        unit_id: i64,
     ) -> Result<Option<super::rebate_gift_rules::GiftHit>> {
         let day = day.to_string();
         if !self.window.enabled
@@ -99,8 +100,11 @@ impl ProductDefaults {
         Ok(self
             .tiers
             .iter()
-            .filter(|tier| tier.buy_quantity <= quantity)
-            .max_by_key(|tier| tier.buy_quantity)
+            .filter(|tier| {
+                tier.buy_unit_id.is_none_or(|buy_unit| buy_unit == unit_id)
+                    && tier.buy_quantity <= quantity
+            })
+            .max_by_key(|tier| (tier.buy_quantity, tier.buy_unit_id.is_some()))
             .map(|tier| super::rebate_gift_rules::GiftHit {
                 label: tier.label.clone(),
                 buy_quantity: tier.buy_quantity,
@@ -108,6 +112,7 @@ impl ProductDefaults {
                 gift_quantity: tier.gift_quantity,
                 repeat: tier.repeat,
                 max_uses: tier.max_uses,
+                gift_unit_id: tier.gift_unit_id,
                 source: rebate_gift_rules::SOURCE_GIFT_ALL.into(),
             }))
     }
@@ -185,6 +190,7 @@ pub(super) async fn upsert_category(
             category: Some(key.to_owned()),
             customer_id: None,
             product_id: None,
+            unit_id: None,
             type_id: super::rebate_types::NORMAL,
             rate_bps: input.rate_bps,
             per_unit_cents: None,
