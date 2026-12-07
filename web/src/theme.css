@@ -350,3 +350,19 @@ textarea { block-size: auto; }
 .order-number-value.is-placeholder { color: var(--muted); font-weight: 500; }
 .catalog-select { align-content: start; }
 .catalog-select-control { min-block-size: 2.25rem; }
+
+/* ---------- 添加商品：从标题下搬到明细表末尾，像在表尾「再加一行」 ---------- */
+.line-picker { display: grid; gap: 0.5rem; padding-block-start: 0.875rem; }
+.add-line-button {
+  inline-size: 100%;
+  justify-content: center;
+  min-block-size: 2.75rem;
+  border: 1px dashed var(--control-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+}
+.add-line-button:hover:not(:disabled) { background: rgb(0 0 0 / 3%); }
+.add-line-button:disabled { color: var(--muted); border-color: var(--border); }
+.line-picker .muted { font-size: 0.75rem; }
