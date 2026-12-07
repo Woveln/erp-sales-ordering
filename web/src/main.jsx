@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
 import './ui.css'
+import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, duplicateSaleLineMessage, lineContractTotals,
@@ -1351,6 +1352,7 @@ function SignIn({ onLogin, notice }) {
       {(error || notice) && <p className="error" role="alert">{error || notice}</p>}
       <button className="button primary" type="submit" disabled={busy}>{busy ? '登录中…' : '登录'}</button>
     </form>
+    <p className="app-version sign-in-version">版本 v{APP_VERSION}</p>
   </main>
 }
 
@@ -1503,6 +1505,10 @@ function Workspace({ identity, signOut, notice }) {
           useResource={useResource} api={api} />}
         {(page === 'rebates' || page === 'gifts') && <ReportPage key={page} page={page} onOpen={open}
           refreshKey={reportRefresh} canExportMonthEnd={identity.can_view_rebates} />}
+        <footer className="app-footer">
+          <span>原点销售开单</span>
+          <span className="app-version">版本 v{APP_VERSION}</span>
+        </footer>
       </main>
     </div>
   </div>

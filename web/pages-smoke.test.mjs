@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { APP_VERSION } from './src/version.js'
 import { buildPages } from './pages-smoke.helper.mjs'
 
 // SSR 渲染冒烟：页面模块必须在服务端可独立渲染，缺失 import（如 SearchField）
@@ -254,4 +255,13 @@ test('Issue #17 结算区只剩手工调整摘要，面板已从开单页移除'
   assert.ok(source.includes('<ManualTermsSummary'), '结算区应渲染手工调整摘要')
   assert.ok(source.includes('此单包含手工调价或搭赠，请由有权限的员工继续处理'), '无权限提示文案不能变')
   assert.ok(source.includes('source_product_id: null'), '手工赠品固定按整单赠送')
+})
+
+test('页脚展示产品名与构建版本号', () => {
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  assert.match(source, /className="app-footer"/)
+  assert.match(source, /版本 v\{APP_VERSION\}/)
+  // 构建时由 web/build.mjs 按 Cargo.toml 注入；直接跑源码时是 dev，不能是 undefined。
+  assert.equal(typeof APP_VERSION, 'string')
+  assert.ok(APP_VERSION.length > 0)
 })

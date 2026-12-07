@@ -2,6 +2,10 @@ import { build } from 'esbuild'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 
+// 页脚显示的版本号与 Cargo.toml 同源，避免两处手改不一致。
+const cargo = await readFile(new URL('../Cargo.toml', import.meta.url), 'utf8')
+const version = /^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1] ?? '0.0.0'
+
 // 产物名带内容哈希：入口 HTML 始终 no-cache，哈希资源可以长期缓存。
 // 否则客户浏览器会按启发式缓存复用旧 main.js（见 Issue #6）。
 const HASH_LENGTH = 12
@@ -12,6 +16,7 @@ await build({
   bundle: true,
   jsx: 'automatic',
   minify: true,
+  define: { __APP_VERSION__: JSON.stringify(version) },
   outfile: 'dist/main.js',
 })
 
