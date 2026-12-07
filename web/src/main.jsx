@@ -184,6 +184,8 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     // eslint 不启用；items 初次恢复后 product.units 缺失时才请求，setItems 内部再判一次避免覆盖用户后续编辑。
   }, [customerId, customer?.id, restoredKey])
   const [remark, setRemark] = useState(draft?.remark ?? copyFrom?.order.remark ?? '')
+  // 首次聚焦后保持展开，避免失焦收缩让下方按钮在点击过程中移位。
+  const [remarkExpanded, setRemarkExpanded] = useState(false)
   const priorHeader = draft?.header ?? copyFrom?.snapshot.header ?? {}
   const [header, setHeader] = useState(() => ({
     date: todayDate(), department: priorHeader.department ?? '',
@@ -540,6 +542,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       {!canManual && previousTerms && <p className="inline-alert" role="status">此单包含手工调价或搭赠，请由有权限的员工继续处理。</p>}
       <section className="card">
         <label className="note order-entry-remark"><span>合同备注</span><textarea aria-label="订单备注" maxLength={200} rows={1} disabled={busy}
+          className={remarkExpanded ? 'is-expanded' : undefined} onFocus={() => setRemarkExpanded(true)}
           placeholder="填写需要记录在合同中的内容" value={remark} onChange={e => change(() => setRemark(e.target.value))} /></label>
       </section>
       <details className="card order-entry-more">

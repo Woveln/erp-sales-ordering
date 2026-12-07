@@ -412,7 +412,7 @@ textarea { block-size: auto; }
 .order-entry-lite .order-entry-remark textarea {
   min-block-size: var(--control-height); resize: vertical;
 }
-.order-entry-lite .order-entry-remark textarea:focus { min-block-size: 6rem; }
+.order-entry-lite .order-entry-remark textarea.is-expanded { min-block-size: 6rem; }
 .order-entry-lite .editor-summary { max-block-size: none; overflow: visible; }
 .order-entry-lite .summary > .form-grid {
   padding-inline: 0; grid-template-columns: minmax(0, 1fr);
