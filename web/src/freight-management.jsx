@@ -1,12 +1,13 @@
 import { useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { adoptConfirmText, customerDisplayName, manualRecordRow, productDisplayName } from './freight-records.js'
+import { FreightImportDialog } from './freight-import.jsx'
 
 const rulePath = '/admin/freight'
 const manualPath = '/admin/freight/manual'
 const price = cents => (cents / 100).toFixed(2)
 
-export function FreightManagement({ api, useResource }) {
+export function FreightManagement({ api, useResource, sessionFetch }) {
   const [customer, setCustomer] = useState('')
   const [product, setProduct] = useState('')
   const [amount, setAmount] = useState('')
@@ -17,6 +18,7 @@ export function FreightManagement({ api, useResource }) {
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const [importOpen, setImportOpen] = useState(false)
   const query = new URLSearchParams({ ...filters, offset })
   const { value: page, error: listError } = useResource(`${rulePath}?${query}`, refresh)
   // 手动录入记录：开单时手填的每单位运费，可一键采纳成正式规则（Issue #25）。
@@ -94,6 +96,8 @@ export function FreightManagement({ api, useResource }) {
           </div>
           <div className="rule-actions">
             <button className="button primary" type="submit">保存运费规则</button>
+            <button className="button secondary" type="button" disabled={busy}
+              onClick={() => setImportOpen(true)}>批量导入</button>
             <button className="button secondary" type="button" disabled={!customer && !product}
               onClick={() => filter({ ...(customer && { customer_id: customer }), ...(product && { product_id: product }) })}>按所选档案筛选</button>
             {Object.keys(filters).length > 0 && <button className="button secondary" type="button"
@@ -159,5 +163,10 @@ export function FreightManagement({ api, useResource }) {
           onClick={() => setRecordsOffset(manualPage.next_offset)}>下一页</button>
       </div>}
     </section>
+    <FreightImportDialog open={importOpen} onClose={() => setImportOpen(false)} api={api}
+      sessionFetch={sessionFetch} disabled={busy} onImported={() => {
+        setRefresh(value => value + 1)
+        setNotice('批量导入完成，运费规则清单已刷新。')
+      }} />
   </div>
 }
