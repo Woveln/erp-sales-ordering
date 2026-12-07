@@ -2,6 +2,8 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { PolicyImport } from './policy-import.jsx'
 import { Chip, DateRange, Field, InfoTip, ResultSummary, SearchField, Tooltip } from './ui.jsx'
+import { giftTierBrief, giftTierLine, rebateRateText, unitDisplay, unitIdValue, unitNameOf } from './rule-units.js'
+import { UnitSelect, useProductUnits, useUnitNames } from './rule-units.jsx'
 
 /* ------------------------------------------------------------------ *
  * 返利 / 搭赠规则页
@@ -66,11 +68,7 @@ function percentInput(bps) {
 }
 
 function rateText(rule) {
-  if (!rule) return '—'
-  if (rule.per_unit_cents !== null && rule.per_unit_cents !== undefined) {
-    return '¥' + (Number(rule.per_unit_cents) / 100).toFixed(2) + ' / 销售单位'
-  }
-  return percentText(rule.rate_bps)
+  return rebateRateText(rule)
 }
 
 function dateInput(value) {
@@ -132,24 +130,21 @@ function sortedTiers(rule) {
   return [...(rule?.tiers ?? [])].sort((a, b) => Number(a.buy_quantity) - Number(b.buy_quantity))
 }
 
-function tierBrief(rule) {
-  const tiers = sortedTiers(rule)
-  if (rule?.no_auto_gift) return '不自动搭赠'
-  if (!tiers.length) return '未设置档位'
-  const parts = tiers.slice(0, 3).map(tier => '买 ' + tier.buy_quantity + ' 赠 ' + tier.gift_quantity)
-  return tiers.length + ' 档 · ' + parts.join('、') + (tiers.length > 3 ? ' 等' : '')
-}
-
 function blankTier() {
-  return { buy_quantity: '', gift_product: null, gift_quantity: '1', label: '', repeat: 'once', max_uses: '' }
+  return {
+    buy_quantity: '', buy_unit_id: '', gift_product: null, gift_unit_id: '',
+    gift_quantity: '1', label: '', repeat: 'once', max_uses: '',
+  }
 }
 
 function tierToForm(tier) {
   return {
     buy_quantity: tier?.buy_quantity === null || tier?.buy_quantity === undefined ? '' : String(tier.buy_quantity),
+    buy_unit_id: tier?.buy_unit_id ? String(tier.buy_unit_id) : '',
     gift_product: tier?.gift_product_id
       ? { id: String(tier.gift_product_id), label: tier.gift_product_name ?? String(tier.gift_product_id) }
       : null,
+    gift_unit_id: tier?.gift_unit_id ? String(tier.gift_unit_id) : '',
     gift_quantity: tier?.gift_quantity === null || tier?.gift_quantity === undefined ? '' : String(tier.gift_quantity),
     label: tier?.label ?? '',
     repeat: tier?.repeat ? 'repeat' : 'once',
@@ -162,7 +157,9 @@ function tierPayload(tier) {
   const maxUses = repeat && String(tier.max_uses ?? '').trim() !== '' ? parseInteger(tier.max_uses) : null
   return {
     buy_quantity: parseInteger(tier.buy_quantity),
+    buy_unit_id: unitIdValue(tier.buy_unit_id),
     gift_product_id: idValue(tier.gift_product?.id),
+    gift_unit_id: unitIdValue(tier.gift_unit_id),
     gift_quantity: parseInteger(tier.gift_quantity),
     label: String(tier.label ?? '').trim(),
     repeat,
@@ -311,10 +308,11 @@ export function validateGiftForm(form) {
   tiers.forEach((tier, index) => {
     const prefix = 'tier-' + index + '-'
     const buy = parseInteger(tier.buy_quantity)
+    const buyKey = (unitIdValue(tier.buy_unit_id) ?? 'any') + ':' + buy
     if (!String(tier.buy_quantity ?? '').trim()) errors[prefix + 'buy_quantity'] = '请填写买入门槛。'
     else if (!Number.isInteger(buy) || buy < 1 || buy > 100000) errors[prefix + 'buy_quantity'] = '买入门槛需为 1 到 100000 的整数。'
-    else if (seen.has(buy)) errors[prefix + 'buy_quantity'] = '买入门槛与档位 ' + (seen.get(buy) + 1) + ' 重复。'
-    else seen.set(buy, index)
+    else if (seen.has(buyKey)) errors[prefix + 'buy_quantity'] = '同一购买单位下，买入门槛与档位 ' + (seen.get(buyKey) + 1) + ' 重复。'
+    else seen.set(buyKey, index)
     if (!tier.gift_product?.id) errors[prefix + 'gift_product'] = '请选择赠品商品。'
     const gift = parseInteger(tier.gift_quantity)
     if (!String(tier.gift_quantity ?? '').trim()) errors[prefix + 'gift_quantity'] = '请填写每档赠送数量。'
@@ -615,7 +613,14 @@ export function RebateCategoryDialog({
     !options.some(choice => String(choice.id) === String(form.category))
 
   function change(key, value) {
-    setForm(current => ({ ...current, [key]: value }))
+    setForm(current => {
+      const next = { ...current, [key]: value }
+      // 销售商品变了，购买单位字典也变了，档位里的购买单位必须重新选择。
+      if (key === 'product') {
+        next.tiers = next.tiers.map(tier => ({ ...tier, buy_unit_id: '' }))
+      }
+      return next
+    })
     setErrors(current => {
       if (!current[key]) return current
       const next = { ...current }
@@ -828,13 +833,14 @@ export function RebateCustomerDialog({
   const endsId = useId()
   const editingId = rule?.id ?? null
   const [form, setForm] = useState(() => ({
-    scope: rule?.scope === 'customer_all' || rule?.scope === 'customer_product' ? rule.scope : '',
+    scope: rule?.scope === 'customer_all' || rule?.scope === 'customer_product' ? rule.scope : 'customer_product',
     customer: rule?.customer_id
       ? { id: String(rule.customer_id), label: rule.customer_name ?? String(rule.customer_id) }
       : null,
     product: rule?.product_id
       ? { id: String(rule.product_id), label: rule.product_name ?? String(rule.product_id) }
       : null,
+    unit_id: rule?.unit_id ? String(rule.unit_id) : '',
     type: String(rule?.type_id ?? 1),
     method: rule?.per_unit_cents !== null && rule?.per_unit_cents !== undefined ? 'unit' : 'rate',
     value: rule
@@ -849,6 +855,7 @@ export function RebateCustomerDialog({
   const [errors, setErrors] = useState(initialErrors)
   const [busy, setBusy] = useState(false)
   const [serverError, setServerError] = useState('')
+  const unitsState = useProductUnits(api, form.product?.id)
   const scope = form.scope
   const typeOptions = types.length ? types : [NORMAL_TYPE]
   const isProductScope = scope === 'customer_product'
@@ -870,11 +877,14 @@ export function RebateCustomerDialog({
         next.type = '1'
         next.method = 'rate'
       }
+      // 单位字典随商品变化，换商品后必须重新选单位，避免把旧商品的单位带过去。
+      if (key === 'product') next.unit_id = ''
       return next
     })
     setErrors(current => {
       const removed = [key]
-      if (key === 'scope') removed.push('product', 'type', 'method', 'value', 'duplicate')
+      if (key === 'scope') removed.push('product', 'unit_id', 'type', 'method', 'value', 'duplicate')
+      if (key === 'product') removed.push('unit_id')
       let changed = false
       const next = { ...current }
       removed.forEach(item => {
@@ -916,8 +926,10 @@ export function RebateCustomerDialog({
     if (form.scope === 'customer_product') {
       body.product_id = idValue(form.product.id)
       body.type_id = Number(form.type)
+      body.unit_id = unitIdValue(form.unit_id)
     } else {
       body.type_id = 1
+      body.unit_id = null
     }
     try {
       await api('/admin/rebate-rules', body)
@@ -969,6 +981,13 @@ export function RebateCustomerDialog({
             value={form.product?.id ?? ''} onChange={choice => change('product', choice)} />
           {errorFor('product')}
         </div>}
+        {isProductScope && <UnitSelect label="单位" value={form.unit_id}
+          units={unitsState.units} loading={unitsState.loading} error={unitsState.error}
+          disabled={!form.product?.id} placeholder="全部单位"
+          hint={method === 'unit'
+            ? '只按该单位的明细行判断，不做换算；留空表示全部单位。'
+            : '只在该单位的明细行上计算返利，不做换算；留空表示全部单位。'}
+          onChange={value => change('unit_id', value)} />}
         {isProductScope && <Field label="返利种类" htmlFor={typeId}>
           <select id={typeId} value={form.type} onChange={event => change('type', event.target.value)}>
             {typeOptions.map(type => <option key={type.id} value={String(type.id)}>{type.name}</option>)}
@@ -1023,7 +1042,7 @@ export function RebateCustomerDialog({
   </Modal>
 }
 
-function CustomerRebatePanel({ useResource, api, sessionFetch, types, setNotice }) {
+export function CustomerRebatePanel({ useResource, api, sessionFetch, types, setNotice }) {
   const allResource = useResource('/admin/rebate-rules?scope=customer_all')
   const productResource = useResource('/admin/rebate-rules?scope=customer_product')
   const rows = [
@@ -1036,6 +1055,7 @@ function CustomerRebatePanel({ useResource, api, sessionFetch, types, setNotice 
     if (a.scope !== b.scope) return a.scope === 'customer_all' ? -1 : 1
     return String(a.product_name ?? '').localeCompare(String(b.product_name ?? ''), 'zh-CN')
   })
+  const unitNames = useUnitNames(api, rows.map(rule => rule.product_id))
   const filters = useRuleFilters(rows, rule => [
     rule.customer_name, rule.customer_id, rule.product_name, rule.product_id,
     rule.category, rule.type_name, typeNameFor(rule, types),
@@ -1107,7 +1127,8 @@ function CustomerRebatePanel({ useResource, api, sessionFetch, types, setNotice 
                 : <><span>{rule.product_name ?? ('商品 ' + rule.product_id)}</span>
                   <small>商品 {rule.product_id}</small></>}</td>
               <td>{typeNameFor(rule, types)}</td>
-              <td className="numeric">{rateText(rule)}</td>
+              <td className="numeric">{rebateRateText(rule,
+                unitDisplay(unitNames[rule.product_id], rule.unit_id))}</td>
               <td><StatusBadge enabled={enabledOf(rule)} /></td>
               <td>{validityText(rule)}</td>
               <td className="rg-actions-cell">
@@ -1269,13 +1290,20 @@ function RebateTypesPanel({ useResource, api, typesResource, setNotice }) {
  * 搭赠档位编辑器（所有客户 / 按客户共用）
  * ------------------------------------------------------------------ */
 
-export function TierFields({ useResource, tiers, errors = {}, onChange }) {
+export function TierFields({ useResource, api, productId, tiers, errors = {}, onChange }) {
   const base = useId()
+  const unitNames = useUnitNames(api, [productId, ...tiers.map(tier => tier.gift_product?.id)])
   function update(index, key, value) {
     onChange(tiers.map((tier, position) => position === index ? { ...tier, [key]: value } : tier))
   }
   function remove(index) {
     onChange(tiers.filter((tier, position) => position !== index))
+  }
+  // 赠品商品变了，赠品单位字典也变了，必须重新选择。
+  function updateGift(index, choice) {
+    onChange(tiers.map((tier, position) => position === index
+      ? { ...tier, gift_product: choice, gift_unit_id: '' }
+      : tier))
   }
   return <div className="rg-tiers">
     <div className="rg-tier-head">
@@ -1291,6 +1319,12 @@ export function TierFields({ useResource, tiers, errors = {}, onChange }) {
       const labelError = errors[prefix + 'label']
       const repeatError = errors[prefix + 'repeat']
       const maxUsesError = errors[prefix + 'max_uses']
+      const buyUnits = unitNames[productId] ?? []
+      const giftUnits = unitNames[tier.gift_product?.id] ?? []
+      const buyUnitMissing = tier.buy_unit_id && buyUnits.length > 0 &&
+        !buyUnits.some(unit => String(unit.unit_id) === String(tier.buy_unit_id))
+      const giftUnitMissing = tier.gift_unit_id && giftUnits.length > 0 &&
+        !giftUnits.some(unit => String(unit.unit_id) === String(tier.gift_unit_id))
       return <div className="rg-tier" key={index}>
         <div className="rg-tier-head">
           <h3>档位 {index + 1}</h3>
@@ -1306,11 +1340,21 @@ export function TierFields({ useResource, tiers, errors = {}, onChange }) {
               onChange={event => update(index, 'buy_quantity', event.target.value)} />
             {buyError && <FieldError>{buyError}</FieldError>}
           </Field>
+          <UnitSelect label="购买单位" value={tier.buy_unit_id} units={buyUnits}
+            disabled={!productId} placeholder="任意单位"
+            error={buyUnitMissing ? '该购买单位已不在商品档案中，请重新选择。' : ''}
+            hint="只在该单位的销售行上按数量判断，不做换算。"
+            onChange={value => update(index, 'buy_unit_id', value)} />
           <div className="rg-field">
             <CatalogSelect useResource={useResource} kind="products" label="赠品商品" required
-              value={tier.gift_product?.id ?? ''} onChange={choice => update(index, 'gift_product', choice)} />
+              value={tier.gift_product?.id ?? ''} onChange={choice => updateGift(index, choice)} />
             {giftError && <FieldError>{giftError}</FieldError>}
           </div>
+          <UnitSelect label="赠品单位" value={tier.gift_unit_id} units={giftUnits}
+            disabled={!tier.gift_product?.id} placeholder="默认单位"
+            error={giftUnitMissing ? '该赠品单位已不在商品档案中，请重新选择。' : ''}
+            hint="赠品按该单位生成，不做换算。"
+            onChange={value => update(index, 'gift_unit_id', value)} />
           <Field label="每档赠送数量" htmlFor={base + '-' + index + '-quantity'}
             hint="1 到 100000 的整数。">
             <input id={base + '-' + index + '-quantity'} type="number" inputMode="numeric" min="1" max="100000"
@@ -1379,7 +1423,14 @@ export function GiftAllDialog({
   const [serverError, setServerError] = useState('')
 
   function change(key, value) {
-    setForm(current => ({ ...current, [key]: value }))
+    setForm(current => {
+      const next = { ...current, [key]: value }
+      // 销售商品变了，购买单位字典也变了，档位里的购买单位必须重新选择。
+      if (key === 'product') {
+        next.tiers = next.tiers.map(tier => ({ ...tier, buy_unit_id: '' }))
+      }
+      return next
+    })
     setErrors(current => {
       if (!current[key]) return current
       const next = { ...current }
@@ -1459,8 +1510,8 @@ export function GiftAllDialog({
           onChange={event => setForm(current => ({ ...current, enabled: event.target.checked }))} />
         启用规则
       </label>
-      <TierFields useResource={useResource} tiers={form.tiers} errors={errors}
-        onChange={updateTiers} />
+      <TierFields useResource={useResource} api={api} productId={form.product?.id}
+        tiers={form.tiers} errors={errors} onChange={updateTiers} />
       {errors.duplicate && <p className="field-error" role="alert">{errors.duplicate}</p>}
       {rule && <SystemFields rule={rule} />}
       {serverError && <p className="inline-alert error" role="alert">{serverError}</p>}
@@ -1471,6 +1522,9 @@ export function GiftAllDialog({
 function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustomer }) {
   const resource = useResource('/admin/gift-rules?scope=all')
   const rows = Array.isArray(resource.value) ? resource.value : []
+  const unitNames = useUnitNames(api, rows.flatMap(rule => [
+    rule.product_id, ...(rule.tiers ?? []).map(tier => tier.gift_product_id),
+  ]))
   const filters = useRuleFilters(rows, rule => [
     rule.product_name, rule.product_id,
     ...(rule.tiers ?? []).flatMap(tier => [tier.gift_product_name, tier.gift_product_id, tier.label]),
@@ -1534,11 +1588,12 @@ function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustome
               <td><span className="rg-name">{rule.product_name ?? ('商品 ' + rule.product_id)}</span>
                 <small>商品 {rule.product_id}</small></td>
               <td><Tooltip content={<span className="rg-tier-list">
-                {sortedTiers(rule).map(tier => <span key={tier.buy_quantity}>
-                  买 {tier.buy_quantity} 赠 {tier.gift_quantity}（{tier.label}）
+                {sortedTiers(rule).map(tier => <span key={(tier.buy_unit_id ?? 'any') + ':' + tier.buy_quantity}>
+                  {giftTierLine(tier, unitNames[rule.product_id] ?? [],
+                    unitNames[tier.gift_product_id] ?? [])}（{tier.label}）
                 </span>)}
               </span>} align="start">
-                <span className="rg-tier-brief">{tierBrief(rule)}</span>
+                <span className="rg-tier-brief">{giftTierBrief(rule, unitNames)}</span>
               </Tooltip></td>
               <td><StatusBadge enabled={enabledOf(rule)} /></td>
               <td>{validityText(rule)}</td>
@@ -1706,8 +1761,8 @@ export function GiftCustomerDialog({
 
       {form.no_auto_gift
         ? <p className="rg-guidance">保存后，该客户购买此商品时不会自动搭赠；停用或删除本规则后恢复通用商品搭赠。</p>
-        : <TierFields useResource={useResource} tiers={form.tiers} errors={errors}
-          onChange={updateTiers} />}
+        : <TierFields useResource={useResource} api={api} productId={form.product?.id}
+          tiers={form.tiers} errors={errors} onChange={updateTiers} />}
       {errors.duplicate && <p className="field-error" role="alert">{errors.duplicate}</p>}
       {rule && <SystemFields rule={rule} />}
       {serverError && <p className="inline-alert error" role="alert">{serverError}</p>}
@@ -1718,6 +1773,9 @@ export function GiftCustomerDialog({
 function GiftCustomerPanel({ useResource, api, sessionFetch, setNotice }) {
   const resource = useResource('/admin/gift-rules?scope=customer')
   const rows = Array.isArray(resource.value) ? resource.value : []
+  const unitNames = useUnitNames(api, rows.flatMap(rule => [
+    rule.product_id, ...(rule.tiers ?? []).map(tier => tier.gift_product_id),
+  ]))
   const filters = useRuleFilters(rows, rule => [
     rule.customer_name, rule.customer_id, rule.product_name, rule.product_id,
     ...(rule.tiers ?? []).flatMap(tier => [tier.gift_product_name, tier.gift_product_id, tier.label]),
@@ -1783,11 +1841,12 @@ function GiftCustomerPanel({ useResource, api, sessionFetch, setNotice }) {
               <td>{rule.no_auto_gift
                 ? <span className="badge cancelled">不自动搭赠</span>
                 : <Tooltip content={<span className="rg-tier-list">
-                  {sortedTiers(rule).map(tier => <span key={tier.buy_quantity}>
-                    买 {tier.buy_quantity} 赠 {tier.gift_quantity}（{tier.label}）
+                  {sortedTiers(rule).map(tier => <span key={(tier.buy_unit_id ?? 'any') + ':' + tier.buy_quantity}>
+                    {giftTierLine(tier, unitNames[rule.product_id] ?? [],
+                      unitNames[tier.gift_product_id] ?? [])}（{tier.label}）
                   </span>)}
                 </span>} align="start">
-                  <span className="rg-tier-brief">{tierBrief(rule)}</span>
+                  <span className="rg-tier-brief">{giftTierBrief(rule, unitNames)}</span>
                 </Tooltip>}</td>
               <td><StatusBadge enabled={enabledOf(rule)} /></td>
               <td>{validityText(rule)}</td>
@@ -1830,7 +1889,7 @@ const GIFT_TABS = [
 ]
 
 export function RebateRulesPage({
-  useResource, api, sessionFetch, identity, initialTab = 'category',
+  useResource, api, sessionFetch, identity, initialTab = 'customer',
 }) {
   const [tab, setTab] = useState(initialTab)
   const [notice, setNotice] = useState('')
@@ -1872,7 +1931,7 @@ export function RebateRulesPage({
 }
 
 export function GiftRulesPage({
-  useResource, api, sessionFetch, identity, initialTab = 'all',
+  useResource, api, sessionFetch, identity, initialTab = 'customer',
 }) {
   const [tab, setTab] = useState(initialTab)
   const [notice, setNotice] = useState('')
