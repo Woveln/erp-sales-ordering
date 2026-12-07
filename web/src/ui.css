@@ -319,7 +319,8 @@
   background: rgb(255 255 255 / 96%);
   backdrop-filter: blur(8px);
 }
-.order-dialog-foot .button-slot { display: inline-flex; }
+.order-dialog-foot .button.is-blocked { opacity: 0.55; }
+.order-dialog-foot .button.is-blocked:hover { background: inherit; }
 .order-dialog-foot .detail-actions { padding: 0; align-items: center; justify-content: flex-end; inline-size: 100%; }
 .order-dialog-foot .inline-alert { flex-basis: 100%; margin: 0; }
 .order-dialog-foot:empty { display: none; }

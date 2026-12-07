@@ -129,6 +129,9 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   const sentFreight = gift ? undefined : freightRequestValue(freightState)
   // B3：运费格式不对时不能「静默按规则价落行」，必须拦住确认，并把焦点送回运费输入框。
   const freightInvalid = !gift && freightState.invalid
+  // 不用原生 disabled：禁用元素收不到点击，焦点会掉到 body。用 aria-disabled + 守卫拦住，
+  // 这样点下去仍会把焦点和提示送到运费输入框。
+  const lineBlocked = disabled || !product || freightInvalid
   const commentOnFreight = freightInvalid ? '运费格式不对，改好之前不能加入明细' : ''
 
   // 试算预览：输入停顿 250ms 后按「当前明细 + 这一行」重新试算，右侧只读展示后端结果。
@@ -291,14 +294,10 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     </div>
     <div className="order-dialog-foot">
       <button type="button" className="button secondary" onClick={() => ref.current?.close()}>取消</button>
-      <span className="button-slot" onMouseDown={(event) => {
-        // 禁用的按钮收不到事件，点到它身上时把焦点送回运费输入，别落到 body。
-        if (freightInvalid) { event.preventDefault(); freightRef.current?.focus() }
-      }}>
-      <button type="button" className="button primary" disabled={disabled || !product || freightInvalid}
-        aria-disabled={disabled || !product || freightInvalid ? 'true' : undefined}
+      <button type="button"
+        className={`button primary${lineBlocked ? ' is-blocked' : ''}`}
+        aria-disabled={lineBlocked ? 'true' : undefined}
         title={commentOnFreight || undefined} onClick={confirm}>加入明细</button>
-      </span>
     </div>
   </dialog>
 }

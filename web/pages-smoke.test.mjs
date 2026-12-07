@@ -185,6 +185,9 @@ test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {
   // 还没选中商品、没有试算结果时不渲染字段表：那时每项都是「未配置」，会被读成已映射但留空。
   assert.doesNotMatch(html, /业务类型/)
   assert.doesNotMatch(html, /未配置/)
+  // 「加入明细」不能用原生 disabled：禁用元素收不到点击，焦点会掉到 body（PR #26 质检 N3）。
+  const foot = html.slice(html.indexOf('order-dialog-foot'))
+  assert.doesNotMatch(foot, /<button[^>]*\sdisabled/)
 })
 
 test('侧边栏默认渲染为收起态，分组标题、悬浮标签与无障碍属性正确', () => {
@@ -306,9 +309,12 @@ test('#25 添加商品弹窗有运费输入与手填说明', () => {
   assert.match(html, /运费（元\/单位）/)
   assert.match(html, /留空按规则/)
   assert.match(html, /按客户商品运费规则自动计算/)
-  // 质检 B3：运费格式非法时确认按钮禁用，且确认逻辑统一走 confirmLineGuard（不再各自漏校验）。
+  // 质检 B3/N3：运费非法时按钮呈禁用态，且确认逻辑统一走 confirmLineGuard；
+  // 不用原生 disabled（禁用元素收不到点击，焦点会掉到 body），改 aria-disabled + 守卫拦截。
   const dialogSource = readFileSync(new URL('./src/order-line-dialog.jsx', import.meta.url), 'utf8')
-  assert.match(dialogSource, /disabled=\{disabled \|\| !product \|\| freightInvalid\}/)
+  assert.match(dialogSource, /const lineBlocked = disabled \|\| !product \|\| freightInvalid/)
+  assert.match(dialogSource, /aria-disabled=\{lineBlocked \? 'true' : undefined\}/)
+  assert.doesNotMatch(dialogSource, /(?:^|[\s"'])disabled=\{lineBlocked/m)
   assert.match(dialogSource, /confirmLineGuard\(/)
   assert.match(dialogSource, /guard\.focus === 'freight'/)
   assert.match(dialogSource, /freightRef\.current\?\.focus\(\)/)
