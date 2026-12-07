@@ -12,6 +12,9 @@ import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 import { ManualTermsSummary } from './src/manual-summary.jsx'
 import { OrderEntryHelp } from './src/order-entry-help.jsx'
 
+import { OrderSnapshotLines } from './src/order-snapshot-lines.jsx'
+export const renderOrderSnapshotLines = snapshot => renderToString(<OrderSnapshotLines snapshot={snapshot} />)
+
 export const renderOrderEntryHelp = () => renderToString(<OrderEntryHelp onClose={() => {}} />)
 export const renderCompactManualSummary = () => renderToString(<ManualTermsSummary compact
   value={{ prices: [{ product_id: 1, price_cents: 100 }], gifts: [], reason: '演示调整' }} onChange={() => {}} />)
