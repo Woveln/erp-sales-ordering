@@ -16,6 +16,8 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
 COPY web/ ./
+# web/build.mjs 从 ../Cargo.toml 读版本号写入 __APP_VERSION__，这里必须先把清单带进构建上下文。
+COPY Cargo.toml /build/Cargo.toml
 RUN node build.mjs
 
 # 构建阶段 2：musl 静态二进制（x86_64-unknown-linux-musl）。

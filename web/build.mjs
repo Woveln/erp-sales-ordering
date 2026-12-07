@@ -3,8 +3,15 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 
 // 页脚显示的版本号与 Cargo.toml 同源，避免两处手改不一致。
-const cargo = await readFile(new URL('../Cargo.toml', import.meta.url), 'utf8')
-const version = /^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1] ?? '0.0.0'
+const cargoUrl = new URL('../Cargo.toml', import.meta.url)
+let cargo
+try {
+  cargo = await readFile(cargoUrl, 'utf8')
+} catch (error) {
+  throw new Error(`读不到 ${cargoUrl.pathname} 里的版本号（${error.code ?? error.message}）。构建上下文里必须有仓库根的 Cargo.toml，Dockerfile 的 web 阶段别忘了 COPY 它。`)
+}
+const version = /^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1]
+if (!version) throw new Error('Cargo.toml 里没有找到 version = "x.y.z"，无法写入页脚版本号。')
 
 // 产物名带内容哈希：入口 HTML 始终 no-cache，哈希资源可以长期缓存。
 // 否则客户浏览器会按启发式缓存复用旧 main.js（见 Issue #6）。
