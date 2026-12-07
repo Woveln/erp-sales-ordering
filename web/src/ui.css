@@ -320,7 +320,7 @@
   backdrop-filter: blur(8px);
 }
 .order-dialog-foot .button.is-blocked { opacity: 0.55; }
-.order-dialog-foot .button.is-blocked:hover { background: inherit; }
+/* 拦截态仍可点击，hover 沿用 .primary:hover 的深底，别再改背景，否则白底白字看不清。 */
 .order-dialog-foot .detail-actions { padding: 0; align-items: center; justify-content: flex-end; inline-size: 100%; }
 .order-dialog-foot .inline-alert { flex-basis: 100%; margin: 0; }
 .order-dialog-foot:empty { display: none; }
