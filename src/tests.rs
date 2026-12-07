@@ -6002,3 +6002,32 @@ async fn product_units_endpoint_lists_units_without_customer() {
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn gift_rule_listing_keeps_unit_ids_of_each_tier() {
+    let (router, cookie, ..) = admin_app().await;
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"customer","customer_id":1,"product_id":1,"tiers":[{
+            "buy_unit_id": 7, "buy_quantity": 10, "gift_product_id": 2, "gift_unit_id": 8,
+            "gift_quantity": 2, "label": "买 10 箱 送 2 包"
+        }]}),
+    )
+    .await;
+    let listed = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/gift-rules?search=禾川",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let tier = &listed[0]["tiers"][0];
+    // 列表要带回单位，否则前端编辑回显与摘要会丢「买 10 箱 送 2 包」。
+    assert_eq!(tier["buy_unit_id"], 7);
+    assert_eq!(tier["gift_unit_id"], 8);
+}

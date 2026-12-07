@@ -825,9 +825,11 @@ impl From<RebateRowRecord> for RebateRuleRow {
 
 #[derive(Serialize)]
 pub(super) struct GiftTierRow {
+    buy_unit_id: Option<i64>,
     buy_quantity: i64,
     gift_product_id: i64,
     gift_product_name: Option<String>,
+    gift_unit_id: Option<i64>,
     gift_quantity: i64,
     label: String,
     repeat: bool,
@@ -887,9 +889,11 @@ impl GiftRowRecord {
             tiers: tiers
                 .into_iter()
                 .map(|tier| GiftTierRow {
+                    buy_unit_id: tier.buy_unit_id,
                     buy_quantity: tier.buy_quantity,
                     gift_product_id: tier.gift_product_id,
                     gift_product_name: None,
+                    gift_unit_id: tier.gift_unit_id,
                     gift_quantity: tier.gift_quantity,
                     label: tier.label,
                     repeat: tier.repeat,
