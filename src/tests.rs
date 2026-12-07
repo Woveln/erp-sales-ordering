@@ -6211,6 +6211,41 @@ async fn rule_units_reject_non_positive_ids() {
 }
 
 #[tokio::test]
+async fn rebate_unit_only_allowed_for_customer_product() {
+    let (state, _) = rule_units_fixture().await;
+    let mut conn = state.db.acquire().await.unwrap();
+    for (scope, customer_id, product_id) in
+        [("customer_all", Some(7), None), ("category", None, None)]
+    {
+        let error = rebate_gift_rules::upsert_rebate(
+            &mut conn,
+            rebate_gift_rules::RebateSave {
+                scope: scope.into(),
+                category: (scope == "category").then(|| "重点客户".into()),
+                customer_id,
+                product_id,
+                unit_id: Some(6),
+                type_id: rebate_types::NORMAL,
+                rate_bps: 500,
+                per_unit_cents: None,
+                enabled: true,
+                starts_on: None,
+                ends_on: None,
+            },
+            "fixture",
+            "manual",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.1.message.contains("只有按客户指定商品"),
+            "{scope}: {}",
+            error.1.message
+        );
+    }
+}
+
+#[tokio::test]
 async fn legacy_tier_json_without_units_still_deserializes() {
     let tiers: Vec<rebate_gift_rules::Tier> = serde_json::from_str(
         r#"[{"buy_quantity":10,"gift_product_id":2,"gift_quantity":1,"label":"旧档"}]"#,

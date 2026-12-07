@@ -141,6 +141,11 @@ fn checked_rebate(input: &RebateSave) -> Result<()> {
     if input.unit_id.is_some_and(|unit_id| unit_id <= 0) {
         return Err(Error::bad("返利规则的单位无效"));
     }
+    // 只有「按客户指定商品」才有单位维度；客户全体/客户类别规则带单位会被忽略，
+    // 反而造成行级与整单返利口径不一致，这里直接拒绝，不给静默丢弃的机会。
+    if input.unit_id.is_some() && input.scope != "customer_product" {
+        return Err(Error::bad("只有按客户指定商品的返利规则可以绑定销售单位"));
+    }
     if !(0..=10_000).contains(&input.rate_bps) {
         return Err(Error::bad("返利比例应为 0% 至 100%"));
     }
