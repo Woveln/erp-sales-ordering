@@ -678,12 +678,18 @@ fn read_import_rows(rows: Vec<CsvRow>, directory: &ImportDirectory) -> Vec<Impor
             unit_cents: None,
             error: None,
         };
-        match directory.customers.resolve(&customer_code, &customer_name, "客户") {
+        match directory
+            .customers
+            .resolve(&customer_code, &customer_name, "客户")
+        {
             Ok(customer) => entry.customer = Some(customer),
             Err(message) => entry.error = Some(message),
         }
         if entry.error.is_none() {
-            match directory.products.resolve(&product_code, &product_name, "商品") {
+            match directory
+                .products
+                .resolve(&product_code, &product_name, "商品")
+            {
                 Ok(product) => entry.product = Some(product),
                 Err(message) => entry.error = Some(message),
             }
