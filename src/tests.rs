@@ -5486,8 +5486,14 @@ async fn freight_import_template_lists_columns_and_example() {
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(!text.starts_with('\u{feff}'), "模板不带 BOM");
     let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("customer_code,product_code,unit_price"));
-    assert_eq!(lines.next(), Some("C001,DEMO-001,12.50"));
+    assert_eq!(
+        lines.next(),
+        Some("customer_code,customer_name,product_code,product_name,unit_price")
+    );
+    assert_eq!(
+        lines.next(),
+        Some("C001,禾川商贸（模拟）,DEMO-001,荞麦窝窝头,12.50")
+    );
     assert_eq!(lines.next(), None);
 
     // 非管理员拿不到模板。
@@ -5507,7 +5513,8 @@ async fn freight_import_preview_classifies_rows_and_summarizes() {
     let (router, cookie, ..) = admin_app().await;
     seed_freight(&router, &cookie, 1, 1, 125).await;
     seed_freight(&router, &cookie, 1, 2, 200).await;
-    let csv = "customer_code,product_code,unit_price\nC001,DEMO-001,1.25\nC001,DEMO-002,2.50\nC001,DEMO-003,3.00\n";
+    let csv = "customer_code,customer_name,product_code,product_name,unit_price
+C001,,DEMO-001,,1.25\nC001,,DEMO-002,,2.50\nC001,,DEMO-003,,3.00\n";
     let preview = body_json(
         respond_with_cookie(
             &router,
@@ -5556,13 +5563,14 @@ async fn freight_import_preview_classifies_rows_and_summarizes() {
 async fn freight_import_preview_reports_unknown_codes_bad_prices_and_duplicates() {
     let (router, cookie, ..) = admin_app().await;
     let csv = concat!(
-        "customer_code,product_code,unit_price\n",
-        "C999,DEMO-001,1.00\n",
-        "C001,NOPE-001,1.00\n",
-        "C001,DEMO-002,abc\n",
-        "C001,DEMO-003,-1\n",
-        "C001,DEMO-001,1.00\n",
-        "C001,DEMO-001,2.00\n",
+        "customer_code,customer_name,product_code,product_name,unit_price
+",
+        "C999,,DEMO-001,,1.00\n",
+        "C001,,NOPE-001,,1.00\n",
+        "C001,,DEMO-002,,abc\n",
+        "C001,,DEMO-003,,-1\n",
+        "C001,,DEMO-001,,1.00\n",
+        "C001,,DEMO-001,,2.00\n",
     );
     let preview = body_json(
         respond_with_cookie(
@@ -5585,10 +5593,10 @@ async fn freight_import_preview_reports_unknown_codes_bad_prices_and_duplicates(
         .map(|row| row["message"].as_str().unwrap_or(""))
         .collect();
     assert!(
-        messages[0].contains("客户编号不存在「C999」"),
+        messages[0].contains("找不到客户编号「C999」"),
         "{messages:?}"
     );
-    assert!(messages[1].contains("商品编号不存在「NOPE-001」"));
+    assert!(messages[1].contains("找不到商品编号「NOPE-001」"));
     assert!(messages[2].contains("每单位运费必须为 0 至 10000"));
     assert!(messages[3].contains("每单位运费必须为 0 至 10000"));
     // 第一行 DEMO-001 正常，第二行同编号被判文件内重复。
@@ -5597,10 +5605,79 @@ async fn freight_import_preview_reports_unknown_codes_bad_prices_and_duplicates(
 }
 
 #[tokio::test]
+async fn freight_import_accepts_names_instead_of_codes() {
+    let (router, cookie, ..) = admin_app().await;
+    let csv = "customer_code,customer_name,product_code,product_name,unit_price
+,禾川商贸（演示）,,荞麦窝窝头,1.50
+";
+    let preview = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/freight/import/preview",
+            Some(json!({"content": csv})),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let row = &preview["rows"][0];
+    assert_eq!(row["status"], "new", "{preview}");
+    assert_eq!(row["unit_price_cents"], 150);
+    // 只填名称也要把匹配到的编号回显出来，便于人工核对。
+    assert_eq!(row["customer_code"], "C001");
+    assert_eq!(row["customer_name"], "禾川商贸（演示）");
+    assert_eq!(row["product_code"], "DEMO-001");
+    assert_eq!(row["product_name"], "荞麦窝窝头");
+}
+
+#[tokio::test]
+async fn freight_import_rejects_code_and_name_pointing_to_different_archives() {
+    let (router, cookie, ..) = admin_app().await;
+    let csv = "customer_code,customer_name,product_code,product_name,unit_price
+C002,禾川商贸（演示）,DEMO-001,,1.50
+";
+    let preview = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/freight/import/preview",
+            Some(json!({"content": csv})),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let message = preview["rows"][0]["message"].as_str().unwrap_or("");
+    assert_eq!(preview["rows"][0]["status"], "error");
+    assert!(message.contains("指向不同客户"), "{message}");
+}
+
+#[tokio::test]
+async fn freight_import_requires_code_or_name() {
+    let (router, cookie, ..) = admin_app().await;
+    let csv = "customer_code,customer_name,product_code,product_name,unit_price
+,,,,1.50
+";
+    let preview = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/freight/import/preview",
+            Some(json!({"content": csv})),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let message = preview["rows"][0]["message"].as_str().unwrap_or("");
+    assert_eq!(preview["rows"][0]["status"], "error");
+    assert!(message.contains("请填写客户编号或客户名称"), "{message}");
+}
+
+#[tokio::test]
 async fn freight_import_confirm_creates_updates_or_skips_by_overwrite() {
     let (router, cookie, db, _auth) = admin_app().await;
     seed_freight(&router, &cookie, 1, 1, 125).await;
-    let csv = "customer_code,product_code,unit_price\nC001,DEMO-001,1.25\nC001,DEMO-002,2.50\nC001,DEMO-003,3.00\n";
+    let csv = "customer_code,customer_name,product_code,product_name,unit_price
+C001,,DEMO-001,,1.25\nC001,,DEMO-002,,2.50\nC001,,DEMO-003,,3.00\n";
     let confirm = body_json(
         respond_with_cookie(
             &router,
@@ -5624,7 +5701,8 @@ async fn freight_import_confirm_creates_updates_or_skips_by_overwrite() {
     assert_eq!(rows, vec![(1, 1, 125), (1, 2, 250), (1, 3, 300)]);
 
     // 不覆盖：已存在的不同价格跳过，库里保持原值。
-    let csv = "customer_code,product_code,unit_price\nC001,DEMO-001,1.50\n";
+    let csv = "customer_code,customer_name,product_code,product_name,unit_price
+C001,,DEMO-001,,1.50\n";
     let confirm = body_json(
         respond_with_cookie(
             &router,
@@ -5665,7 +5743,8 @@ async fn freight_import_confirm_creates_updates_or_skips_by_overwrite() {
 #[tokio::test]
 async fn freight_import_confirm_writes_valid_rows_and_reports_bad_ones() {
     let (router, cookie, db, _auth) = admin_app().await;
-    let csv = "customer_code,product_code,unit_price\nC001,DEMO-002,2.50\nC999,DEMO-001,1.00\n";
+    let csv = "customer_code,customer_name,product_code,product_name,unit_price
+C001,,DEMO-002,,2.50\nC999,,DEMO-001,,1.00\n";
     let confirm = body_json(
         respond_with_cookie(
             &router,
@@ -5682,7 +5761,7 @@ async fn freight_import_confirm_writes_valid_rows_and_reports_bad_ones() {
         confirm["errors"][0]["message"]
             .as_str()
             .unwrap()
-            .contains("客户编号不存在")
+            .contains("找不到客户编号")
     );
     let rows: Vec<(i64, i64)> =
         sqlx::query_as("SELECT customer_id, product_id FROM customer_product_freight")

@@ -1,4 +1,5 @@
-// 运费规则批量导入（Issue #30）：CSV 表头 customer_code,product_code,unit_price。
+// 运费规则批量导入（Issue #30）：CSV 表头 customer_code,customer_name,product_code,product_name,unit_price，
+// 客户与商品各可用编号或名称定位（二选一）。
 // 前后端都按「客户编号 × 商品编号」匹配档案，这里只做状态映射、文案拼装与兜底名称，
 // 金额一律用后端给的整数分展示，前端不自己乘除。
 

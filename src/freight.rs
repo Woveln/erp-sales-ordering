@@ -10,7 +10,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// 客户商品运费规则（数据库行）。
 #[derive(Serialize, FromRow)]
@@ -416,9 +416,16 @@ pub(super) async fn adopt(
 
 // ---- 运费规则 CSV 批量导入 ----
 
-const IMPORT_COLUMNS: [&str; 3] = ["customer_code", "product_code", "unit_price"];
-/// 模板固定为「表头 + 一行示例」，示例用演示编号，不会被当成生产数据。
-const IMPORT_TEMPLATE: &str = "customer_code,product_code,unit_price\nC001,DEMO-001,12.50\n";
+const IMPORT_COLUMNS: [&str; 5] = [
+    "customer_code",
+    "customer_name",
+    "product_code",
+    "product_name",
+    "unit_price",
+];
+/// 模板固定为「表头 + 一行示例」；编号与名称二选一即可，示例两样都给，便于对照。
+const IMPORT_TEMPLATE: &str = "customer_code,customer_name,product_code,product_name,unit_price\n\
+C001,禾川商贸（模拟）,DEMO-001,荞麦窝窝头,12.50\n";
 const MAX_IMPORT_UNIT_CENTS: i64 = 1_000_000;
 
 /// 预览和确认共用的入参：`overwrite` 只在确认时生效，预览带上它可以把
@@ -472,48 +479,106 @@ pub(super) struct ConfirmResult {
     errors: Vec<ImportError>,
 }
 
-/// 智邦档案里按编号索引的客户/商品，用来把 CSV 编号换成 ID 和名称。
-struct ImportDirectory {
-    customers: HashMap<String, Vec<(i64, String)>>,
-    products: HashMap<String, Vec<(i64, String)>>,
+/// 智邦档案里的一条客户或商品，编号、名称与 ID 一起带出来，
+/// 预览时既能显示用户填的编号解释了哪条档案，也能回填名称。
+#[derive(Clone)]
+struct ArchiveRecord {
+    id: i64,
+    code: String,
+    name: String,
 }
 
-impl ImportDirectory {
-    fn new(snapshot: &directory::Snapshot) -> Self {
-        let mut customers: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-        for customer in &snapshot.customers {
-            if let Some(code) = customer.code.as_deref() {
-                let key = import_key(code);
-                if !key.is_empty() {
-                    customers
-                        .entry(key)
-                        .or_default()
-                        .push((customer.id, customer.name.clone()));
+/// 按编号与名称各建一份索引；编号不区分大小写，名称按去空格后的原文精确匹配
+/// （与 `policy_import` 的取法一致）。
+#[derive(Default)]
+struct ArchiveIndex {
+    by_code: HashMap<String, Vec<ArchiveRecord>>,
+    by_name: HashMap<String, Vec<ArchiveRecord>>,
+}
+
+enum Match<'a> {
+    None,
+    One(&'a ArchiveRecord),
+    Many,
+}
+
+impl ArchiveIndex {
+    fn insert(&mut self, record: ArchiveRecord) {
+        let name = record.name.trim().to_owned();
+        if !name.is_empty() {
+            self.by_name.entry(name).or_default().push(record.clone());
+        }
+        let code = import_key(&record.code);
+        if !code.is_empty() {
+            self.by_code.entry(code).or_default().push(record);
+        }
+    }
+
+    /// 编号与名称二选一：填哪列就核哪列，两列都填必须指向同一条档案。
+    fn resolve(
+        &self,
+        code: &str,
+        name: &str,
+        kind: &str,
+    ) -> std::result::Result<ArchiveRecord, String> {
+        let code = code.trim();
+        let name = name.trim();
+        if code.is_empty() && name.is_empty() {
+            return Err(format!("请填写{kind}编号或{kind}名称"));
+        }
+        let by_code = if code.is_empty() {
+            None
+        } else {
+            match pick(self.by_code.get(&import_key(code))) {
+                Match::None => {
+                    return Err(format!(
+                        "在智邦{kind}档案中找不到{kind}编号「{code}」，请核对编号"
+                    ));
                 }
+                Match::Many => {
+                    return Err(format!("{kind}编号「{code}」对应多个{kind}，请核对档案"));
+                }
+                Match::One(record) => Some(record),
             }
-        }
-        let mut products: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-        for product in &snapshot.products {
-            let key = import_key(&product.code);
-            if !key.is_empty() {
-                products
-                    .entry(key)
-                    .or_default()
-                    .push((product.id, product.name.clone()));
+        };
+        let by_name = if name.is_empty() {
+            None
+        } else {
+            match pick(self.by_name.get(name)) {
+                Match::None => {
+                    return Err(format!(
+                        "在智邦{kind}档案中找不到{kind}名称「{name}」，请核对名称"
+                    ));
+                }
+                Match::Many => {
+                    return Err(format!("{kind}名称「{name}」对应多个{kind}，请改填编号"));
+                }
+                Match::One(record) => Some(record),
             }
-        }
-        Self {
-            customers,
-            products,
+        };
+        match (by_code, by_name) {
+            (Some(by_code), Some(by_name)) if by_code.id != by_name.id => Err(format!(
+                "{kind}名称「{name}」与编号「{code}」指向不同{kind}，请核对档案"
+            )),
+            (Some(record), _) | (_, Some(record)) => Ok(record.clone()),
+            (None, None) => unreachable!("上面已拦截两列都为空"),
         }
     }
+}
 
-    fn customer(&self, raw: &str) -> std::result::Result<(i64, &str), String> {
-        resolve_code(&self.customers, raw, "客户")
+fn pick(records: Option<&Vec<ArchiveRecord>>) -> Match<'_> {
+    let records = records.map(Vec::as_slice).unwrap_or(&[]);
+    // 同一 id 在档案里重复出现时不算多义。
+    let mut unique: Vec<&ArchiveRecord> = Vec::with_capacity(records.len());
+    for record in records {
+        if !unique.iter().any(|existing| existing.id == record.id) {
+            unique.push(record);
+        }
     }
-
-    fn product(&self, raw: &str) -> std::result::Result<(i64, &str), String> {
-        resolve_code(&self.products, raw, "商品")
+    match (unique.first(), unique.get(1)) {
+        (None, _) => Match::None,
+        (Some(record), None) => Match::One(record),
+        _ => Match::Many,
     }
 }
 
@@ -521,36 +586,64 @@ fn import_key(raw: &str) -> String {
     raw.trim().to_lowercase()
 }
 
-fn resolve_code<'a>(
-    index: &'a HashMap<String, Vec<(i64, String)>>,
-    raw: &str,
-    label: &str,
-) -> std::result::Result<(i64, &'a str), String> {
-    let code = raw.trim();
-    if code.is_empty() {
-        return Err(format!("{label}编号不能为空"));
-    }
-    match index.get(&import_key(code)) {
-        None => Err(format!("{label}编号不存在「{code}」")),
-        Some(matches) if matches.len() > 1 => Err(format!(
-            "{label}编号「{code}」对应多个{label}，请核对智邦档案"
-        )),
-        Some(matches) => {
-            let (id, name) = &matches[0];
-            Ok((*id, name.as_str()))
+/// 智邦档案里按编号和名称索引的客户/商品，用来把 CSV 一行换成 ID 与名称。
+struct ImportDirectory {
+    customers: ArchiveIndex,
+    products: ArchiveIndex,
+}
+
+impl ImportDirectory {
+    fn new(snapshot: &directory::Snapshot) -> Self {
+        let mut customers = ArchiveIndex::default();
+        for customer in &snapshot.customers {
+            customers.insert(ArchiveRecord {
+                id: customer.id,
+                code: customer.code.clone().unwrap_or_default(),
+                name: customer.name.clone(),
+            });
+        }
+        let mut products = ArchiveIndex::default();
+        for product in &snapshot.products {
+            products.insert(ArchiveRecord {
+                id: product.id,
+                code: product.code.clone(),
+                name: product.name.clone(),
+            });
+        }
+        Self {
+            customers,
+            products,
         }
     }
 }
 
-/// 一行 CSV 解析后的中间结果：号码、能匹配到的档案，以及第一条错误。
+/// 一行 CSV 解析后的中间结果：填写的编号/名称、能匹配到的档案，以及第一条错误。
 struct ImportEntry {
     line: u64,
     customer_code: String,
+    customer_name: String,
     product_code: String,
-    customer: Option<(i64, String)>,
-    product: Option<(i64, String)>,
+    product_name: String,
+    customer: Option<ArchiveRecord>,
+    product: Option<ArchiveRecord>,
     unit_cents: Option<i64>,
     error: Option<String>,
+}
+
+impl ImportEntry {
+    /// 文件内查重用：能落到档案就按档案 ID，否则按用户填的原文。
+    fn dedup_key(&self) -> String {
+        match (&self.customer, &self.product) {
+            (Some(customer), Some(product)) => format!("id:{}|{}", customer.id, product.id),
+            _ => format!(
+                "raw:{}|{}|{}|{}",
+                import_key(&self.customer_code),
+                self.customer_name.trim(),
+                import_key(&self.product_code),
+                self.product_name.trim()
+            ),
+        }
+    }
 }
 
 async fn prepare_import(
@@ -568,39 +661,35 @@ async fn prepare_import(
 }
 
 fn read_import_rows(rows: Vec<CsvRow>, directory: &ImportDirectory) -> Vec<ImportEntry> {
-    let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let customer_code = row.text(0).trim().to_owned();
-        let product_code = row.text(1).trim().to_owned();
+        let customer_name = row.text(1).trim().to_owned();
+        let product_code = row.text(2).trim().to_owned();
+        let product_name = row.text(3).trim().to_owned();
         let mut entry = ImportEntry {
             line: row.line(),
             customer_code: customer_code.clone(),
+            customer_name: customer_name.clone(),
             product_code: product_code.clone(),
+            product_name: product_name.clone(),
             customer: None,
             product: None,
             unit_cents: None,
             error: None,
         };
-        if !seen.insert((import_key(&customer_code), import_key(&product_code))) {
-            entry.error = Some(format!(
-                "文件内重复：客户编号「{customer_code}」与商品编号「{product_code}」重复出现"
-            ));
-            entries.push(entry);
-            continue;
-        }
-        match directory.customer(&customer_code) {
-            Ok((id, name)) => entry.customer = Some((id, name.to_owned())),
+        match directory.customers.resolve(&customer_code, &customer_name, "客户") {
+            Ok(customer) => entry.customer = Some(customer),
             Err(message) => entry.error = Some(message),
         }
         if entry.error.is_none() {
-            match directory.product(&product_code) {
-                Ok((id, name)) => entry.product = Some((id, name.to_owned())),
+            match directory.products.resolve(&product_code, &product_name, "商品") {
+                Ok(product) => entry.product = Some(product),
                 Err(message) => entry.error = Some(message),
             }
         }
         if entry.error.is_none() {
-            match policy_import::decimal_hundredths(row.text(2)) {
+            match policy_import::decimal_hundredths(row.text(4)) {
                 Some(cents) if (0..=MAX_IMPORT_UNIT_CENTS).contains(&cents) => {
                     entry.unit_cents = Some(cents);
                 }
@@ -611,7 +700,29 @@ fn read_import_rows(rows: Vec<CsvRow>, directory: &ImportDirectory) -> Vec<Impor
         }
         entries.push(entry);
     }
+    mark_duplicates(&mut entries);
     entries
+}
+
+/// 同一份文件里重复指向同一条「客户 × 商品」时，后出现的行报错而不是静默覆盖。
+fn mark_duplicates(entries: &mut [ImportEntry]) {
+    let mut seen: HashMap<String, u64> = HashMap::new();
+    for entry in entries.iter_mut() {
+        if entry.error.is_some() {
+            continue;
+        }
+        let key = entry.dedup_key();
+        match seen.get(&key) {
+            Some(first) => {
+                entry.error = Some(format!(
+                    "文件内重复：与第 {first} 行指向同一条「客户 × 商品」，请删掉重复行"
+                ));
+            }
+            None => {
+                seen.insert(key, entry.line);
+            }
+        }
+    }
 }
 
 fn money(cents: i64) -> String {
@@ -659,7 +770,7 @@ pub(super) async fn import_preview(
                 let customer = entry.customer.as_ref().expect("已校验");
                 let product = entry.product.as_ref().expect("已校验");
                 let cents = entry.unit_cents.expect("已校验");
-                match current.get(&(customer.0, product.0)) {
+                match current.get(&(customer.id, product.id)) {
                     None => ("new", None),
                     Some(&existing) if existing == cents => ("unchanged", None),
                     Some(_) if input.overwrite => ("update", None),
@@ -683,10 +794,28 @@ pub(super) async fn import_preview(
         }
         rows.push(PreviewRow {
             line: entry.line,
-            customer_code: entry.customer_code,
-            customer_name: entry.customer.map(|(_, name)| name),
-            product_code: entry.product_code,
-            product_name: entry.product.map(|(_, name)| name),
+            customer_code: entry
+                .customer
+                .as_ref()
+                .map(|customer| customer.code.clone())
+                .filter(|code| !code.is_empty())
+                .unwrap_or(entry.customer_code),
+            customer_name: Some(match &entry.customer {
+                Some(customer) => customer.name.clone(),
+                None => entry.customer_name,
+            })
+            .filter(|name| !name.is_empty()),
+            product_code: entry
+                .product
+                .as_ref()
+                .map(|product| product.code.clone())
+                .filter(|code| !code.is_empty())
+                .unwrap_or(entry.product_code),
+            product_name: Some(match &entry.product {
+                Some(product) => product.name.clone(),
+                None => entry.product_name,
+            })
+            .filter(|name| !name.is_empty()),
             unit_price_cents: entry.unit_cents,
             status,
             message,
@@ -717,8 +846,8 @@ pub(super) async fn import_confirm(
             });
             continue;
         }
-        let customer_id = entry.customer.expect("已校验").0;
-        let product_id = entry.product.expect("已校验").0;
+        let customer_id = entry.customer.expect("已校验").id;
+        let product_id = entry.product.expect("已校验").id;
         let cents = entry.unit_cents.expect("已校验");
         let existing: Option<i64> = sqlx::query_scalar(
             "SELECT unit_cents FROM customer_product_freight WHERE customer_id=? AND product_id=?",

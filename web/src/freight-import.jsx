@@ -114,7 +114,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     <div className="order-dialog-head">
       <div className="order-dialog-heading">
         <h1 id="freight-import-title">批量导入运费规则</h1>
-        <span className="muted">CSV 表头 customer_code,product_code,unit_price，单价单位为元</span>
+        <span className="muted">CSV 表头 customer_code,customer_name,product_code,product_name,unit_price；编号与名称二选一</span>
       </div>
       <button type="button" className="icon-button order-dialog-close" aria-label="关闭批量导入"
         onClick={() => ref.current?.close()}>
@@ -125,8 +125,9 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     <div className="order-dialog-body freight-import-body" ref={bodyRef}>
       <section className="freight-import-step">
         <h2>1. 下载模板</h2>
-        <p className="muted">模板固定表头 <code>customer_code,product_code,unit_price</code>，
-          客户编号与商品编号填智邦档案编号，单价按元填写（最多两位小数）。</p>
+        <p className="muted">模板固定表头 <code>customer_code,customer_name,product_code,product_name,unit_price</code>，
+          客户与商品「编号」和「名称」二选一：只填编号、只填名称都可以，两列都填时必须指向同一条智邦档案；
+          单价按元填写（最多两位小数）。</p>
         <div className="rule-actions">
           <button className="button secondary" type="button" disabled={busy || disabled}
             onClick={downloadTemplate}>下载 CSV 模板</button>
@@ -140,7 +141,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
           <label>CSV 文件<input type="file" accept=".csv,text/csv" disabled={busy || disabled}
             onChange={pickFile} /></label>
           <label>或直接粘贴 CSV 内容<textarea rows={6} value={content} disabled={busy || disabled}
-            placeholder={'customer_code,product_code,unit_price\nKH001,DEMO-001,1.20'}
+            placeholder={'customer_code,customer_name,product_code,product_name,unit_price\nKH001,,DEMO-001,,1.20'}
             onChange={event => { setContent(event.target.value); setPreview(null); setResult(null) }} /></label>
         </div>
         {fileName && <p className="muted" role="status">已读取文件：{fileName}</p>}

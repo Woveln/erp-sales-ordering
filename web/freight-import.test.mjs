@@ -70,5 +70,5 @@ test('确认结果摘要与错误清单', () => {
 test('空白内容不能预览', () => {
   assert.equal(canPreviewImport(''), false)
   assert.equal(canPreviewImport('   \n '), false)
-  assert.equal(canPreviewImport('customer_code,product_code,unit_price'), true)
+  assert.equal(canPreviewImport('customer_code,customer_name,product_code,product_name,unit_price'), true)
 })

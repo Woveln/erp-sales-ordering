@@ -338,7 +338,7 @@ test('#30 运费清单有「批量导入」入口，弹窗含模板下载与文�
   assert.match(html, /下载 CSV 模板/)
   assert.match(html, /2\. 选择文件或粘贴内容/)
   assert.match(html, /type="file"/)
-  assert.match(html, /customer_code,product_code,unit_price/)
+  assert.match(html, /customer_code,customer_name,product_code,product_name,unit_price/)
   assert.match(html, />预览</)
   // 没有内容时预览按钮禁用，避免空提交。
   assert.match(html, /disabled=""[^>]*>预览</)
