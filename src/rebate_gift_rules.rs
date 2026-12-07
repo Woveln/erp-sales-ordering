@@ -25,6 +25,12 @@ pub(super) struct Tier {
     pub(super) repeat: bool,
     #[serde(default)]
     pub(super) max_uses: Option<i64>,
+    /// 买入数量的单位；为空表示任意单位（旧规则行为）。
+    #[serde(default)]
+    pub(super) buy_unit_id: Option<i64>,
+    /// 赠品行的单位；为空表示赠品商品的默认单位（旧规则行为）。
+    #[serde(default)]
+    pub(super) gift_unit_id: Option<i64>,
 }
 
 impl Tier {
@@ -38,8 +44,10 @@ impl Tier {
                 .is_some_and(|cap| !self.repeat || !(1..=100_000).contains(&cap))
             || !(1..=120).contains(&self.label.chars().count())
             || self.label.chars().any(char::is_control)
+            || self.buy_unit_id.is_some_and(|unit_id| unit_id <= 0)
+            || self.gift_unit_id.is_some_and(|unit_id| unit_id <= 0)
         {
-            return Err(Error::bad("档位数量、赠品、名称或上限无效"));
+            return Err(Error::bad("档位数量、赠品、单位、名称或上限无效"));
         }
         Ok(())
     }
@@ -49,14 +57,16 @@ pub(super) fn checked_tiers(tiers: &mut [Tier]) -> Result<()> {
     if tiers.len() > 25 {
         return Err(Error::bad("同一商品最多 25 个搭赠档位"));
     }
-    tiers.sort_by_key(|tier| tier.buy_quantity);
+    tiers.sort_by_key(|tier| (tier.buy_unit_id, tier.buy_quantity));
     let mut last = None;
     for tier in tiers.iter_mut() {
         tier.validate()?;
-        if last == Some(tier.buy_quantity) {
-            return Err(Error::bad("买入门槛不能重复"));
+        // 同一单位下门槛不能重复；不同单位各自的档位互不冲突。
+        let key = (tier.buy_unit_id, tier.buy_quantity);
+        if last == Some(key) {
+            return Err(Error::bad("同一单位下买入门槛不能重复"));
         }
-        last = Some(tier.buy_quantity);
+        last = Some(key);
     }
     Ok(())
 }
@@ -94,6 +104,7 @@ pub(super) struct RebateSave {
     pub(super) category: Option<String>,
     pub(super) customer_id: Option<i64>,
     pub(super) product_id: Option<i64>,
+    pub(super) unit_id: Option<i64>,
     pub(super) type_id: i64,
     pub(super) rate_bps: i64,
     pub(super) per_unit_cents: Option<i64>,
@@ -126,6 +137,9 @@ fn checked_rebate(input: &RebateSave) -> Result<()> {
     };
     if !coordinate_ok {
         return Err(Error::bad("返利规则的适用范围与客户/商品/类别不匹配"));
+    }
+    if input.unit_id.is_some_and(|unit_id| unit_id <= 0) {
+        return Err(Error::bad("返利规则的单位无效"));
     }
     if !(0..=10_000).contains(&input.rate_bps) {
         return Err(Error::bad("返利比例应为 0% 至 100%"));
@@ -165,29 +179,35 @@ pub(super) async fn upsert_rebate(
     let existing: Option<(i64, i64)> = match input.scope.as_str() {
         "category" => {
             sqlx::query_as(
-                "SELECT id,version FROM rebate_rules WHERE scope='category' AND category=? AND type_id=?",
+                "SELECT id,version FROM rebate_rules WHERE scope='category' AND category=? AND type_id=?
+                 AND COALESCE(unit_id,0)=COALESCE(?,0)",
             )
             .bind(category)
             .bind(input.type_id)
+            .bind(input.unit_id)
             .fetch_optional(&mut *conn)
             .await?
         }
         "customer_all" => {
             sqlx::query_as(
-                "SELECT id,version FROM rebate_rules WHERE scope='customer_all' AND customer_id=? AND type_id=?",
+                "SELECT id,version FROM rebate_rules WHERE scope='customer_all' AND customer_id=? AND type_id=?
+                 AND COALESCE(unit_id,0)=COALESCE(?,0)",
             )
             .bind(input.customer_id)
             .bind(input.type_id)
+            .bind(input.unit_id)
             .fetch_optional(&mut *conn)
             .await?
         }
         _ => {
             sqlx::query_as(
-                "SELECT id,version FROM rebate_rules WHERE scope='customer_product' AND customer_id=? AND product_id=? AND type_id=?",
+                "SELECT id,version FROM rebate_rules WHERE scope='customer_product' AND customer_id=? AND product_id=? AND type_id=?
+                 AND COALESCE(unit_id,0)=COALESCE(?,0)",
             )
             .bind(input.customer_id)
             .bind(input.product_id)
             .bind(input.type_id)
+            .bind(input.unit_id)
             .fetch_optional(&mut *conn)
             .await?
         }
@@ -198,12 +218,13 @@ pub(super) async fn upsert_rebate(
     let (id, version) = match existing {
         Some((id, version)) => {
             sqlx::query(
-                "UPDATE rebate_rules SET category=?,customer_id=?,product_id=?,rate_bps=?,per_unit_cents=?,
+                "UPDATE rebate_rules SET category=?,customer_id=?,product_id=?,unit_id=?,rate_bps=?,per_unit_cents=?,
                  enabled=?,starts_on=?,ends_on=?,version=?,source=?,updated_by=?,updated_at=? WHERE id=?",
             )
             .bind(category)
             .bind(input.customer_id)
             .bind(input.product_id)
+            .bind(input.unit_id)
             .bind(input.rate_bps)
             .bind(input.per_unit_cents)
             .bind(input.enabled)
@@ -220,14 +241,15 @@ pub(super) async fn upsert_rebate(
         }
         None => {
             let id: i64 = sqlx::query_scalar(
-                "INSERT INTO rebate_rules(scope,category,customer_id,product_id,type_id,rate_bps,per_unit_cents,
+                "INSERT INTO rebate_rules(scope,category,customer_id,product_id,unit_id,type_id,rate_bps,per_unit_cents,
                  enabled,starts_on,ends_on,version,source,updated_by,updated_at)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,?) RETURNING id",
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?,?) RETURNING id",
             )
             .bind(&input.scope)
             .bind(category)
             .bind(input.customer_id)
             .bind(input.product_id)
+            .bind(input.unit_id)
             .bind(input.type_id)
             .bind(input.rate_bps)
             .bind(input.per_unit_cents)
@@ -253,6 +275,7 @@ pub(super) async fn upsert_rebate(
             "category": category,
             "customer_id": input.customer_id,
             "product_id": input.product_id,
+            "unit_id": input.unit_id,
             "type_id": input.type_id,
             "rate_bps": input.rate_bps,
             "per_unit_cents": input.per_unit_cents,
@@ -484,10 +507,20 @@ pub(super) async fn remove_customer_product(
     Ok(())
 }
 
+#[derive(Clone)]
 pub(super) struct RebateHit {
     pub(super) rate_bps: i64,
     pub(super) per_unit_cents: Option<i64>,
+    /// 规则绑定的销售单位；为空表示全部单位。
+    pub(super) unit_id: Option<i64>,
     pub(super) source: String,
+}
+
+pub(super) struct RebateResolution {
+    /// 与传入的明细行一一对应：该行命中的 返利种类 → 返利规则。
+    pub(super) lines: Vec<HashMap<i64, RebateHit>>,
+    /// 客户全部/客户类别兜底比例，仅用于快照表头的整单返利比例。
+    pub(super) fallback_bps: i64,
 }
 
 #[derive(FromRow)]
@@ -495,6 +528,7 @@ struct RebateRecord {
     scope: String,
     rate_bps: i64,
     per_unit_cents: Option<i64>,
+    unit_id: Option<i64>,
     enabled: bool,
     starts_on: Option<String>,
     ends_on: Option<String>,
@@ -502,16 +536,18 @@ struct RebateRecord {
     type_id: i64,
 }
 
+/// 按明细行解析返利规则：规则绑定的单位必须与行的销售单位一致，
+/// 未绑定单位（旧规则）对任何单位都生效；匹配只看同单位数量，不做单位换算。
 pub(super) async fn resolve_rebates(
     conn: &mut SqliteConnection,
     customer_id: i64,
     category: Option<&str>,
-    products: &[i64],
+    items: &[(i64, i64)],
     day: NaiveDate,
-) -> Result<HashMap<i64, HashMap<i64, RebateHit>>> {
+) -> Result<RebateResolution> {
     let day = day.to_string();
     let rows = sqlx::query_as::<_, RebateRecord>(
-        "SELECT scope,rate_bps,per_unit_cents,enabled,starts_on,ends_on,product_id,type_id
+        "SELECT scope,rate_bps,per_unit_cents,unit_id,enabled,starts_on,ends_on,product_id,type_id
          FROM rebate_rules
          WHERE (scope='customer_product' AND customer_id=?)
              OR (scope='customer_all' AND customer_id=? AND type_id=1)
@@ -522,7 +558,7 @@ pub(super) async fn resolve_rebates(
     .bind(category)
     .fetch_all(&mut *conn)
     .await?;
-    let mut scoped: HashMap<i64, HashMap<i64, RebateHit>> = HashMap::new();
+    let mut scoped: HashMap<i64, Vec<&RebateRecord>> = HashMap::new();
     let mut customer_all = None;
     let mut category_rule = None;
     for row in &rows {
@@ -537,10 +573,7 @@ pub(super) async fn resolve_rebates(
         match row.scope.as_str() {
             "customer_product" => {
                 if let Some(product_id) = row.product_id {
-                    scoped
-                        .entry(product_id)
-                        .or_default()
-                        .insert(row.type_id, rebate_hit(row, SOURCE_CUSTOMER_PRODUCT));
+                    scoped.entry(product_id).or_default().push(row);
                 }
             }
             "customer_all" => customer_all = customer_all.or(Some(row)),
@@ -548,9 +581,27 @@ pub(super) async fn resolve_rebates(
         }
     }
     let fallback = customer_all.or(category_rule);
-    let mut result = HashMap::new();
-    for product_id in products {
-        let mut entries = scoped.remove(product_id).unwrap_or_default();
+    let fallback_bps = fallback.map_or(0, |row| row.rate_bps);
+    let mut lines = Vec::with_capacity(items.len());
+    for (product_id, unit_id) in items {
+        let mut entries: HashMap<i64, RebateHit> = HashMap::new();
+        for row in scoped
+            .get(product_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            if row.unit_id.is_some_and(|rule_unit| rule_unit != *unit_id) {
+                continue;
+            }
+            // 同一返利种类同时存在「指定单位」和「全部单位」两条规则时，指定单位优先。
+            let keep_specific = match entries.get(&row.type_id) {
+                Some(existing) => existing.unit_id.is_none() && row.unit_id.is_some(),
+                None => true,
+            };
+            if keep_specific {
+                entries.insert(row.type_id, rebate_hit(row, SOURCE_CUSTOMER_PRODUCT));
+            }
+        }
         if !entries.contains_key(&rebate_types::NORMAL)
             && let Some(row) = fallback
         {
@@ -566,21 +617,24 @@ pub(super) async fn resolve_rebates(
                 ),
             );
         }
-        if !entries.is_empty() {
-            result.insert(*product_id, entries);
-        }
+        lines.push(entries);
     }
-    Ok(result)
+    Ok(RebateResolution {
+        lines,
+        fallback_bps,
+    })
 }
 
 fn rebate_hit(row: &RebateRecord, source: &str) -> RebateHit {
     RebateHit {
         rate_bps: row.rate_bps,
         per_unit_cents: row.per_unit_cents,
+        unit_id: row.unit_id,
         source: source.into(),
     }
 }
 
+#[derive(Clone)]
 pub(super) struct GiftHit {
     pub(super) label: String,
     pub(super) buy_quantity: i64,
@@ -588,6 +642,8 @@ pub(super) struct GiftHit {
     pub(super) gift_quantity: i64,
     pub(super) repeat: bool,
     pub(super) max_uses: Option<i64>,
+    /// 赠品行使用的单位；为空表示赠品商品的默认单位。
+    pub(super) gift_unit_id: Option<i64>,
     pub(super) source: String,
 }
 
@@ -602,18 +658,20 @@ struct GiftRecord {
     ends_on: Option<String>,
 }
 
+/// 按明细行（商品、销售单位、数量）解析搭赠档位：绑定了买入单位的档位只在该单位的行上命中，
+/// 未绑定单位的旧档位仍然对任何单位生效；不做单位换算。
 pub(super) async fn resolve_gifts(
     conn: &mut SqliteConnection,
     customer_id: i64,
-    items: &[(i64, i64)],
+    items: &[(i64, i64, i64)],
     day: NaiveDate,
-) -> Result<HashMap<i64, GiftHit>> {
-    let mut result = HashMap::new();
+) -> Result<Vec<Option<GiftHit>>> {
+    let mut result = vec![None; items.len()];
     if items.is_empty() {
         return Ok(result);
     }
     let day = day.to_string();
-    let mut ids = items.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    let mut ids = items.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
     ids.sort_unstable();
     ids.dedup();
     let mut query = sqlx::QueryBuilder::new(
@@ -640,7 +698,7 @@ pub(super) async fn resolve_gifts(
             all.insert(row.product_id, row);
         }
     }
-    for (product_id, quantity) in items {
+    for (index, (product_id, unit_id, quantity)) in items.iter().enumerate() {
         if let Some(row) = customer.get(product_id)
             && active(
                 row.enabled,
@@ -649,9 +707,7 @@ pub(super) async fn resolve_gifts(
                 &day,
             )
         {
-            if let Some(hit) = select_tier(row, *quantity) {
-                result.insert(*product_id, hit);
-            }
+            result[index] = select_tier(row, *unit_id, *quantity);
             continue;
         }
         if let Some(row) = all.get(product_id)
@@ -661,23 +717,26 @@ pub(super) async fn resolve_gifts(
                 row.ends_on.as_deref(),
                 &day,
             )
-            && let Some(hit) = select_tier(row, *quantity)
         {
-            result.insert(*product_id, hit);
+            result[index] = select_tier(row, *unit_id, *quantity);
         }
     }
     Ok(result)
 }
 
-fn select_tier(row: &GiftRecord, quantity: i64) -> Option<GiftHit> {
+fn select_tier(row: &GiftRecord, unit_id: i64, quantity: i64) -> Option<GiftHit> {
     if row.no_auto_gift {
         return None;
     }
     let tiers: Vec<Tier> = serde_json::from_str(&row.tiers_json).ok()?;
     tiers
         .iter()
-        .filter(|tier| tier.buy_quantity <= quantity)
-        .max_by_key(|tier| tier.buy_quantity)
+        .filter(|tier| {
+            tier.buy_unit_id.is_none_or(|buy_unit| buy_unit == unit_id)
+                && tier.buy_quantity <= quantity
+        })
+        // 同一门槛下，指定单位的档位优先于「全部单位」的档位。
+        .max_by_key(|tier| (tier.buy_quantity, tier.buy_unit_id.is_some()))
         .map(|tier| GiftHit {
             label: tier.label.clone(),
             buy_quantity: tier.buy_quantity,
@@ -685,6 +744,7 @@ fn select_tier(row: &GiftRecord, quantity: i64) -> Option<GiftHit> {
             gift_quantity: tier.gift_quantity,
             repeat: tier.repeat,
             max_uses: tier.max_uses,
+            gift_unit_id: tier.gift_unit_id,
             source: if row.scope == "customer" {
                 SOURCE_GIFT_CUSTOMER.into()
             } else {
@@ -700,6 +760,7 @@ pub(super) struct RebateRuleRow {
     category: Option<String>,
     customer_id: Option<i64>,
     product_id: Option<i64>,
+    unit_id: Option<i64>,
     type_id: i64,
     type_name: Option<String>,
     rate_bps: i64,
@@ -722,6 +783,7 @@ struct RebateRowRecord {
     category: Option<String>,
     customer_id: Option<i64>,
     product_id: Option<i64>,
+    unit_id: Option<i64>,
     type_id: i64,
     type_name: Option<String>,
     rate_bps: i64,
@@ -743,6 +805,7 @@ impl From<RebateRowRecord> for RebateRuleRow {
             category: row.category,
             customer_id: row.customer_id,
             product_id: row.product_id,
+            unit_id: row.unit_id,
             type_id: row.type_id,
             type_name: row.type_name,
             rate_bps: row.rate_bps,
@@ -843,7 +906,7 @@ impl GiftRowRecord {
 
 async fn rebate_row(conn: &mut SqliteConnection, id: i64) -> Result<RebateRuleRow> {
     let row = sqlx::query_as::<_, RebateRowRecord>(
-        "SELECT r.id,r.scope,r.category,r.customer_id,r.product_id,r.type_id,t.name AS type_name,
+        "SELECT r.id,r.scope,r.category,r.customer_id,r.product_id,r.unit_id,r.type_id,t.name AS type_name,
          r.rate_bps,r.per_unit_cents,r.enabled,r.starts_on,r.ends_on,r.version,r.source,r.updated_by,r.updated_at
          FROM rebate_rules r LEFT JOIN rebate_types t ON t.id=r.type_id WHERE r.id=?",
     )
@@ -958,7 +1021,7 @@ pub(super) async fn list_rebates(
 ) -> Result<Json<Vec<RebateRuleRow>>> {
     rules::require_admin(user.clone())?;
     let records = sqlx::query_as::<_, RebateRowRecord>(
-        "SELECT r.id,r.scope,r.category,r.customer_id,r.product_id,r.type_id,t.name AS type_name,
+        "SELECT r.id,r.scope,r.category,r.customer_id,r.product_id,r.unit_id,r.type_id,t.name AS type_name,
          r.rate_bps,r.per_unit_cents,r.enabled,r.starts_on,r.ends_on,r.version,r.source,r.updated_by,r.updated_at
          FROM rebate_rules r LEFT JOIN rebate_types t ON t.id=r.type_id
          ORDER BY CASE r.scope WHEN 'category' THEN 0 WHEN 'customer_all' THEN 1 ELSE 2 END,
@@ -1061,6 +1124,7 @@ pub(super) struct RebateInput {
     category: Option<String>,
     customer_id: Option<i64>,
     product_id: Option<i64>,
+    unit_id: Option<i64>,
     type_id: i64,
     rate_bps: i64,
     per_unit_cents: Option<i64>,
@@ -1081,6 +1145,7 @@ pub(super) async fn save_rebate(
         category: input.category,
         customer_id: input.customer_id,
         product_id: input.product_id,
+        unit_id: input.unit_id,
         type_id: input.type_id,
         rate_bps: input.rate_bps,
         per_unit_cents: input.per_unit_cents,
@@ -1162,13 +1227,16 @@ pub(super) async fn remove_gift(
 }
 
 #[cfg(test)]
+type RebateRateRow = (i64, i64, i64, i64, Option<i64>, Option<i64>);
+
+#[cfg(test)]
 pub(super) async fn customer_product_rates(
     conn: &mut SqliteConnection,
     customer_id: i64,
 ) -> Result<Vec<rebate_types::Policy>> {
-    let rows: Vec<(i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT customer_id,product_id,type_id,rate_bps,per_unit_cents FROM rebate_rules
-         WHERE scope='customer_product' AND customer_id=? ORDER BY product_id,type_id",
+    let rows: Vec<RebateRateRow> = sqlx::query_as(
+        "SELECT customer_id,product_id,type_id,rate_bps,per_unit_cents,unit_id FROM rebate_rules
+         WHERE scope='customer_product' AND customer_id=? ORDER BY product_id,type_id,unit_id",
     )
     .bind(customer_id)
     .fetch_all(&mut *conn)
@@ -1176,14 +1244,17 @@ pub(super) async fn customer_product_rates(
     Ok(rows
         .into_iter()
         .map(
-            |(customer_id, product_id, type_id, rate_bps, per_unit_cents)| rebate_types::Policy {
-                customer_id,
-                product_id,
-                rate: rebate_types::Rate {
-                    type_id,
-                    rate_bps,
-                    per_unit_cents,
-                },
+            |(customer_id, product_id, type_id, rate_bps, per_unit_cents, unit_id)| {
+                rebate_types::Policy {
+                    customer_id,
+                    product_id,
+                    rate: rebate_types::Rate {
+                        type_id,
+                        rate_bps,
+                        per_unit_cents,
+                        unit_id,
+                    },
+                }
             },
         )
         .collect())
@@ -1209,6 +1280,7 @@ pub(super) async fn save_customer_rule(
             category: None,
             customer_id: Some(customer_id),
             product_id: Some(product_id),
+            unit_id: None,
             type_id: rebate_types::NORMAL,
             rate_bps: rebate_bps,
             per_unit_cents: rebate_per_unit_cents,

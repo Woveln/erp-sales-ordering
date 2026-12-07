@@ -417,6 +417,9 @@ struct Line {
     /// 该行运费来源：manual 手填 / rule 客户运费规则 / none 无运费（旧快照缺省为 none）。
     #[serde(default = "freight_source_none")]
     freight_source: String,
+    /// 行返利（分）：按快照时的返利规则计算并留档，合同明细按行取用；旧快照缺省为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebate_cents: Option<i64>,
     /// 开单页预览：这一行将写入智邦合同的明细字段值（派生值，不参与价格快照与比较）。
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     contract_detail: Option<contract_write::ContractDetail>,
@@ -462,6 +465,7 @@ impl Line {
             freight_cents: 0,
             freight_unit_cents: None,
             freight_source: "none".into(),
+            rebate_cents: None,
             contract_detail: None,
         }
     }
@@ -522,6 +526,7 @@ impl Snapshot {
             for line in &mut self.lines {
                 line.policy = None;
                 line.rule_source = None;
+                line.rebate_cents = None;
                 line.catalog_price_cents = None;
                 // 方案内部信息（名称与有效期窗口）只属员工视图；
                 // 客户保留 price_source/price_note/unit_name 用于徽标展示。
@@ -833,61 +838,71 @@ async fn calculate(
     if header.business_type.trim().is_empty() {
         header.business_type = "正常".into();
     }
-    let mut policy_read = state.db.begin().await?;
     let day = local_time().date_naive();
-    let products = input
+    // 返利和搭赠都按「行」判断：规则绑定的单位必须与这行的销售单位一致，同单位数量才可比，
+    // 不做单位换算。先取本次明细商品，未指定单位时按商品默认单位判断。
+    let input_ids = input
         .items
         .iter()
         .map(|item| item.product_id)
         .collect::<Vec<_>>();
+    let keyed = state
+        .catalog
+        .products(customer.id, &input_ids, "", read)
+        .await?
+        .into_iter()
+        .map(|product| (product.id, product))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut line_refs = Vec::with_capacity(input.items.len());
+    for item in &input.items {
+        let unit_id = item
+            .unit_id
+            .filter(|id| *id > 0)
+            .unwrap_or_else(|| keyed.get(&item.product_id).map_or(0, |p| p.unit_id));
+        line_refs.push((item.product_id, unit_id));
+    }
+    let gift_refs = input
+        .items
+        .iter()
+        .zip(&line_refs)
+        .map(|(item, (product_id, unit_id))| (*product_id, *unit_id, item.quantity))
+        .collect::<Vec<_>>();
+    let mut policy_read = state.db.begin().await?;
     let rebates = rebate_gift_rules::resolve_rebates(
         &mut policy_read,
         customer.id,
         customer.category.as_deref(),
-        &products,
+        &line_refs,
         day,
     )
     .await?;
-    let gifts = rebate_gift_rules::resolve_gifts(
-        &mut policy_read,
-        customer.id,
-        &input
-            .items
-            .iter()
-            .map(|item| (item.product_id, item.quantity))
-            .collect::<Vec<_>>(),
-        day,
-    )
-    .await?;
+    let gifts =
+        rebate_gift_rules::resolve_gifts(&mut policy_read, customer.id, &gift_refs, day).await?;
     let freight_rates = freight::for_customer(&mut policy_read, customer.id).await?;
     policy_read.commit().await?;
-    let rebate_bps = rebates
-        .values()
-        .filter_map(|entries| entries.get(&rebate_types::NORMAL))
-        .find(|hit| hit.source != rebate_gift_rules::SOURCE_CUSTOMER_PRODUCT)
-        .map_or(0, |hit| hit.rate_bps);
-    let mut ids = input
-        .items
-        .iter()
-        .map(|item| item.product_id)
-        .collect::<Vec<_>>();
-    for item in &input.items {
-        if let Some(rule) = gifts.get(&item.product_id) {
-            ids.push(rule.gift_product_id);
-        }
-    }
+    let rebate_bps = rebates.fallback_bps;
+    let mut ids = input_ids;
+    ids.extend(gifts.iter().flatten().map(|rule| rule.gift_product_id));
     if let Some(terms) = &input.manual_terms {
         ids.extend(terms.gifts.iter().map(|gift| gift.product_id));
     }
     ids.sort_unstable();
     ids.dedup();
-    let products = state
-        .catalog
-        .products(customer.id, &ids, "", read)
-        .await?
-        .into_iter()
-        .map(|p| (p.id, p))
-        .collect::<std::collections::HashMap<_, _>>();
+    let mut products = keyed;
+    let missing = ids
+        .iter()
+        .copied()
+        .filter(|id| !products.contains_key(id))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        for product in state
+            .catalog
+            .products(customer.id, &missing, "", read)
+            .await?
+        {
+            products.insert(product.id, product);
+        }
+    }
     if ids.iter().any(|id| !products.contains_key(id)) {
         return Err(Error::bad("存在智邦未返回的商品或赠品，请重新选择"));
     }
@@ -896,6 +911,8 @@ async fn calculate(
     let mut product_rebate_bps = std::collections::BTreeMap::new();
     let mut product_rebate_per_unit_cents = std::collections::BTreeMap::new();
     let mut lines = Vec::new();
+    // 与 lines 一一对应的返利命中，整单优惠分摊、成交价确定后再落行返利。
+    let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
     for (index, item) in input.items.iter().enumerate() {
         let p = &products[&item.product_id];
         // 行级拒绝都带明细行下标，前端可定位到具体行（index 为 items 数组下标，从 0 开始）。
@@ -1015,20 +1032,22 @@ async fn calculate(
         sale.freight_cents = unit_cents * item.quantity;
         freight_cents += sale.freight_cents;
         let amount = sale.price_cents * item.quantity;
-        let normal = rebates
-            .get(&item.product_id)
-            .and_then(|entries| entries.get(&rebate_types::NORMAL));
+        let normal = rebates.lines[index].get(&rebate_types::NORMAL);
         total += amount;
         if let Some(hit) = normal {
-            if let Some(per_unit) = hit.per_unit_cents {
-                product_rebate_per_unit_cents.insert(item.product_id, per_unit);
-            } else {
-                product_rebate_bps.insert(item.product_id, hit.rate_bps);
+            // 商品级兜底只由「全部单位」的规则写入：指定单位规则不能代表商品其它单位。
+            if hit.unit_id.is_none() {
+                if let Some(per_unit) = hit.per_unit_cents {
+                    product_rebate_per_unit_cents.insert(item.product_id, per_unit);
+                } else {
+                    product_rebate_bps.insert(item.product_id, hit.rate_bps);
+                }
             }
             sale.rule_source = Some(hit.source.clone());
         }
+        line_hits.push(normal.cloned());
         lines.push(sale);
-        if let Some(rule) = gifts.get(&item.product_id) {
+        if let Some(rule) = gifts[index].as_ref() {
             let uses = if rule.repeat {
                 (item.quantity / rule.buy_quantity).min(rule.max_uses.unwrap_or(i64::MAX))
             } else {
@@ -1038,9 +1057,28 @@ async fn calculate(
                 .checked_mul(rule.gift_quantity)
                 .filter(|n| *n <= 100_000)
                 .ok_or_else(|| line_error("gift_quantity", "搭赠数量超出上限"))?;
-            // 赠品行跟随赠品商品自身的默认单位，不沿用来源商品的单位。
             let gift_product = &products[&rule.gift_product_id];
-            let mut line = Line::new(gift_product, quantity, true, gift_product.unit_id);
+            // 赠品行用档位指定的礼品单位；没指定时跟随赠品商品自身的默认单位。
+            let gift_unit_id = match rule.gift_unit_id {
+                Some(unit_id) => {
+                    if !gift_product
+                        .units
+                        .iter()
+                        .any(|unit| unit.unit_id == unit_id)
+                    {
+                        return Err(line_error(
+                            "gift_unit_invalid",
+                            &format!(
+                                "搭赠规则指定的赠品单位（ID {}）不属于赠品「{}」的销售单位",
+                                unit_id, gift_product.name
+                            ),
+                        ));
+                    }
+                    unit_id
+                }
+                None => gift_product.unit_id,
+            };
+            let mut line = Line::new(gift_product, quantity, true, gift_unit_id);
             line.policy = Some(rule.label.clone());
             line.source_product_id = Some(item.product_id);
             line.rule_source = Some(rule.source.clone());
@@ -1059,6 +1097,7 @@ async fn calculate(
                 .unwrap_or(0)
                 * quantity;
             freight_cents += line.freight_cents;
+            line_hits.push(None);
             lines.push(line);
         }
     }
@@ -1076,6 +1115,7 @@ async fn calculate(
             line.freight_cents =
                 freight_rates.get(&gift.product_id).copied().unwrap_or(0) * gift.quantity;
             freight_cents += line.freight_cents;
+            line_hits.push(None);
             lines.push(line);
         }
     }
@@ -1098,17 +1138,33 @@ async fn calculate(
         return Err(Error::bad("整单优惠不可超过商品金额"));
     }
     allocate_discount(&mut lines, discount_cents, total);
+    // 行返利必须在整单优惠分摊之后算：返利口径是「成交价×数量 − 分摊优惠」。
+    for (line, hit) in lines.iter_mut().zip(line_hits) {
+        if let Some(hit) = hit {
+            line.rebate_cents = Some(match hit.per_unit_cents {
+                Some(amount) => amount * line.quantity,
+                None => {
+                    (line.price_cents * line.quantity - line.discount_cents) * hit.rate_bps / 10_000
+                }
+            });
+        }
+    }
     let mut rebate_policies = Vec::new();
-    for (product_id, entries) in &rebates {
+    // 同一商品同一种类同一单位只保留一条，避免重复行把返利算两遍。
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, entries) in rebates.lines.iter().enumerate() {
+        let product_id = line_refs[index].0;
         for (type_id, hit) in entries {
-            if *type_id != rebate_types::NORMAL {
+            // 正常返利也要作为行级策略传入：商品级兜底表没法表达「只对某个单位生效的规则」。
+            if seen.insert((product_id, *type_id, hit.unit_id)) {
                 rebate_policies.push(rebate_types::Policy {
                     customer_id: customer.id,
-                    product_id: *product_id,
+                    product_id,
                     rate: rebate_types::Rate {
                         type_id: *type_id,
                         rate_bps: hit.rate_bps,
                         per_unit_cents: hit.per_unit_cents,
+                        unit_id: hit.unit_id,
                     },
                 });
             }
@@ -2094,6 +2150,9 @@ fn line_rebate_cents(snapshot: &Snapshot, line: &Line) -> Option<i64> {
     }
     // 写与不写要分开：无规则返回 None（合同里不出现这一列），
     // 规则命中但算出来是零仍返回 Some(0)，按 0.00 落库。
+    if let Some(cents) = line.rebate_cents {
+        return Some(cents);
+    }
     if let Some(per_unit) = snapshot.product_rebate_per_unit_cents.get(&line.product_id) {
         return Some(per_unit * line.quantity);
     }

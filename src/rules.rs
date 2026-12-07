@@ -198,6 +198,8 @@ pub(super) async fn save(
                 label: rule.label.trim().to_owned(),
                 repeat: rule.repeat,
                 max_uses: rule.max_uses,
+                buy_unit_id: None,
+                gift_unit_id: None,
             })
         }
         Some(_) => return Err(Error::bad("赠品 ID、买赠数量或规则名称无效")),

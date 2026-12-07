@@ -563,6 +563,8 @@ async fn import_products(
             label: label.to_owned(),
             repeat,
             max_uses,
+            buy_unit_id: None,
+            gift_unit_id: None,
         };
         let (_, product) = match products.entry(id) {
             Entry::Vacant(entry) => entry.insert((
@@ -720,6 +722,7 @@ async fn import_rebate_rules(
                 category,
                 customer_id,
                 product_id,
+                unit_id: None,
                 type_id,
                 rate_bps,
                 per_unit_cents,
@@ -845,6 +848,8 @@ async fn import_gift_rules(
             label: label.to_owned(),
             repeat,
             max_uses,
+            buy_unit_id: None,
+            gift_unit_id: None,
         });
     }
     let count = groups.len();
@@ -975,11 +980,15 @@ mod tests {
             .unwrap();
         let policy = &products[&2528];
         assert_eq!(
-            policy.select_gift(day, 5).unwrap().unwrap().label,
+            policy.select_gift(day, 5, 0).unwrap().unwrap().label,
             "批量,买五赠一"
         );
         assert_eq!(
-            policy.select_gift(day, 10).unwrap().unwrap().gift_quantity,
+            policy
+                .select_gift(day, 10, 0)
+                .unwrap()
+                .unwrap()
+                .gift_quantity,
             3
         );
 
@@ -1474,7 +1483,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             products[&2528]
-                .select_gift(day, 5)
+                .select_gift(day, 5, 0)
                 .unwrap()
                 .unwrap()
                 .gift_product_id,
@@ -1496,7 +1505,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             products[&2529]
-                .select_gift(day, 3)
+                .select_gift(day, 3, 0)
                 .unwrap()
                 .unwrap()
                 .gift_product_id,

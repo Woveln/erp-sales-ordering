@@ -28,6 +28,9 @@ pub(super) struct Rate {
     pub type_id: i64,
     pub rate_bps: i64,
     pub per_unit_cents: Option<i64>,
+    /// 规则绑定的销售单位；为空表示全部单位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<i64>,
 }
 
 #[derive(FromRow, Serialize)]
@@ -124,6 +127,7 @@ pub(super) async fn put_rate(
             category: None,
             customer_id: Some(customer_id),
             product_id: Some(product_id),
+            unit_id: None,
             type_id,
             rate_bps,
             per_unit_cents,
@@ -146,27 +150,30 @@ pub(super) async fn for_customer(
     rebate_gift_rules::customer_product_rates(conn, customer_id).await
 }
 
+type RateRow = (i64, i64, i64, i64, Option<i64>, Option<i64>);
+
 pub(super) async fn policies(
     user: Identity,
     State(db): State<SqlitePool>,
 ) -> Result<Json<Vec<Policy>>> {
     rules::require_admin(user)?;
-    let rows: Vec<(i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT customer_id,product_id,type_id,rate_bps,per_unit_cents FROM rebate_rules
-         WHERE scope='customer_product' ORDER BY customer_id,product_id,type_id",
+    let rows: Vec<RateRow> = sqlx::query_as(
+        "SELECT customer_id,product_id,type_id,rate_bps,per_unit_cents,unit_id FROM rebate_rules
+         WHERE scope='customer_product' ORDER BY customer_id,product_id,type_id,unit_id",
     )
     .fetch_all(&db)
     .await?;
     Ok(Json(
         rows.into_iter()
             .map(
-                |(customer_id, product_id, type_id, rate_bps, per_unit_cents)| Policy {
+                |(customer_id, product_id, type_id, rate_bps, per_unit_cents, unit_id)| Policy {
                     customer_id,
                     product_id,
                     rate: Rate {
                         type_id,
                         rate_bps,
                         per_unit_cents,
+                        unit_id,
                     },
                 },
             )
@@ -243,21 +250,30 @@ pub(super) fn calculate(
     let mut totals = BTreeMap::from([(NORMAL, 0i128)]);
     for line in lines.iter().filter(|line| !line.gift) {
         if let Some(entries) = by_product.get(&line.product_id) {
-            for rate in entries {
-                *totals.entry(rate.type_id).or_default() +=
-                    numerator(line, rate.rate_bps, rate.per_unit_cents);
-                if rate.type_id == NORMAL {
-                    rates.remove(&line.product_id);
-                    amounts.remove(&line.product_id);
-                    if let Some(amount) = rate.per_unit_cents {
-                        amounts.insert(line.product_id, amount);
-                    } else {
-                        rates.insert(line.product_id, rate.rate_bps);
+            // 绑定了单位的规则只对该单位的行生效；同单位金额只按该行数量计算，不做换算。
+            let matching = entries
+                .iter()
+                .filter(|rate| rate.unit_id.is_none_or(|unit_id| unit_id == line.unit_id))
+                .copied()
+                .collect::<Vec<_>>();
+            if !matching.is_empty() {
+                for rate in &matching {
+                    *totals.entry(rate.type_id).or_default() +=
+                        numerator(line, rate.rate_bps, rate.per_unit_cents);
+                    if rate.type_id == NORMAL && rate.unit_id.is_none() {
+                        // 商品级的兜底只有「全部单位」规则能写，指定单位规则不能代表其它单位。
+                        rates.remove(&line.product_id);
+                        amounts.remove(&line.product_id);
+                        if let Some(amount) = rate.per_unit_cents {
+                            amounts.insert(line.product_id, amount);
+                        } else {
+                            rates.insert(line.product_id, rate.rate_bps);
+                        }
                     }
                 }
-            }
-            if entries.iter().any(|rate| rate.type_id == NORMAL) {
-                continue;
+                if matching.iter().any(|rate| rate.type_id == NORMAL) {
+                    continue;
+                }
             }
         }
         *totals.entry(NORMAL).or_default() += numerator(
