@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
 import './ui.css'
+import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, duplicateSaleLineMessage, lineContractTotals,
@@ -511,11 +512,6 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       <section className="card">
         <div className="card-title spread"><h2 id="product-lines">商品明细<span className="required-mark" aria-label="必填">*</span></h2>
           <span className="item-count">{items.length} 种商品</span></div>
-        <div className="picker line-picker">
-          <button type="button" className="button secondary add-line-button" disabled={!currentCustomer || busy}
-            onClick={() => setPickerOpen(true)}><Icon name="plus" />添加商品</button>
-          <p className="muted">选择商品后填单位、数量与单价，右侧只读预览将写入智邦合同的明细字段。</p>
-        </div>
         {unplacedLineErrors.length > 0 && <p className="error inline-line-error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
@@ -523,6 +519,11 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
             manualGiftIds={manualGiftIds(manual)} onRemoveGift={removeGiftLine}
             onToggleDetail={toggleLineDetail} onChangeLine={updateLine}
             onRemove={removeLine} />}
+        <div className="picker line-picker">
+          <button type="button" className="button add-line-button" disabled={!currentCustomer || busy}
+            onClick={() => setPickerOpen(true)}><Icon name="plus" />添加商品</button>
+          <p className="muted">选择商品后填单位、数量与单价，右侧只读预览将写入智邦合同的明细字段。</p>
+        </div>
       </section>
       <section className="card">
         <div className="card-title"><h2>金额与票据</h2></div>
@@ -1351,6 +1352,7 @@ function SignIn({ onLogin, notice }) {
       {(error || notice) && <p className="error" role="alert">{error || notice}</p>}
       <button className="button primary" type="submit" disabled={busy}>{busy ? '登录中…' : '登录'}</button>
     </form>
+    <p className="app-version sign-in-version">版本 v{APP_VERSION}</p>
   </main>
 }
 
@@ -1503,6 +1505,10 @@ function Workspace({ identity, signOut, notice }) {
           useResource={useResource} api={api} />}
         {(page === 'rebates' || page === 'gifts') && <ReportPage key={page} page={page} onOpen={open}
           refreshKey={reportRefresh} canExportMonthEnd={identity.can_view_rebates} />}
+        <footer className="app-footer">
+          <span>原点销售开单</span>
+          <span className="app-version">版本 v{APP_VERSION}</span>
+        </footer>
       </main>
     </div>
   </div>
