@@ -75,7 +75,8 @@ export function UnitSelect({
   const id = useId()
   const options = Array.isArray(units) ? units : []
   const text = value === null || value === undefined ? '' : String(value)
-  const missing = text !== '' && !options.some(unit => String(unit.unit_id) === text)
+  // 字典还在加载时不能把已配置的单位判成「档案中已不存在」，那是照成误报。
+  const missing = !loading && text !== '' && !options.some(unit => String(unit.unit_id) === text)
   return <Field label={label} htmlFor={id} hint={error || hint}>
     <select id={id} value={text} disabled={disabled || loading}
       onChange={event => onChange(event.target.value)}>

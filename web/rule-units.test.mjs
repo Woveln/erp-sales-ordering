@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { giftTierBrief, giftTierLine, rebateRateText, unitDisplay, unitIdValue, unitNameOf } from './src/rule-units.js'
+import {
+  clearTierBuyUnits, giftTierBrief, giftTierLine, rebateCoordKey, rebateFormKey, rebateRateText,
+  rebateRuleKey, unitDisplay, unitIdValue, unitNameOf,
+} from './src/rule-units.js'
 
 const buyUnits = [{ unit_id: 368, name: '箱' }, { unit_id: 369, name: '包' }]
 const giftUnits = [{ unit_id: 500, name: '包' }]
@@ -60,11 +63,38 @@ test('#59 规则摘要按档位排序、最多展示三档', () => {
   assert.equal(giftTierBrief({ product_id: 2, no_auto_gift: true }, {}), '不自动搭赠')
 })
 
-test('#59 返利展示：按件带单位，未指定单位写全部单位，比例沿用百分比', () => {
+test('#59 返利展示：按件带单位，比例也带单位，未指定单位写全部单位', () => {
   assert.equal(rebateRateText({ per_unit_cents: 500, rate_bps: null }, '件'), '¥5.00 / 件')
   assert.equal(rebateRateText({ per_unit_cents: 500, rate_bps: null }), '¥5.00 / 销售单位（全部单位）')
-  assert.equal(rebateRateText({ per_unit_cents: null, rate_bps: 500 }, '件'), '5%')
-  assert.equal(rebateRateText({ per_unit_cents: null, rate_bps: 550 }, '件'), '5.5%')
+  // 比例返利也要标单位，否则「只算件」和「全部单位」在列表里看不出区别。
+  assert.equal(rebateRateText({ per_unit_cents: null, rate_bps: 500 }, '件'), '5%（仅 件）')
+  assert.equal(rebateRateText({ per_unit_cents: null, rate_bps: 550 }, '件'), '5.5%（仅 件）')
+  assert.equal(rebateRateText({ per_unit_cents: null, rate_bps: 500 }), '5%')
   assert.equal(rebateRateText({ per_unit_cents: null, rate_bps: null }), '—')
   assert.equal(rebateRateText(null), '—')
+})
+
+test('#33 返利判重按单位区分：同客户同商品不同单位可各存一条', () => {
+  const base = { scope: 'customer_product', customerId: 1, productId: 1, typeId: 1 }
+  const pieceKey = rebateCoordKey('customer_product', { ...base, unitId: 7 })
+  const boxKey = rebateCoordKey('customer_product', { ...base, unitId: 8 })
+  const allKey = rebateCoordKey('customer_product', { ...base, unitId: 0 })
+  assert.notEqual(pieceKey, boxKey)
+  assert.notEqual(pieceKey, allKey)
+
+  // 已有「件」规则时，再建「箱」规则不能命中判重；同单位同门槛才判重。
+  const rows = [{ id: 1, scope: 'customer_product', customer_id: 1, product_id: 1, type_id: 1, unit_id: 7 }]
+  const asForm = unitId => ({ scope: 'customer_product', customer: { id: 1 }, product: { id: 1 }, type: 1, unit_id: unitId })
+  const duplicate = (form) => rows.find(rule => rebateRuleKey(rule) === rebateFormKey(form))
+  assert.equal(duplicate(asForm(7))?.id, 1)
+  assert.equal(duplicate(asForm(8)), undefined)
+  assert.equal(duplicate(asForm('')), undefined)
+})
+
+test('#33 换销售商品后档位购买单位必须清空', () => {
+  const tiers = [{ buy_unit_id: 7, buy_quantity: 10 }, { buy_unit_id: '368', buy_quantity: 20 }]
+  assert.deepEqual(clearTierBuyUnits(tiers).map(t => t.buy_unit_id), ['', ''])
+  // 不动数量，只清单位；空输入也要安全。
+  assert.deepEqual(clearTierBuyUnits(tiers)[0].buy_quantity, 10)
+  assert.deepEqual(clearTierBuyUnits(undefined), [])
 })

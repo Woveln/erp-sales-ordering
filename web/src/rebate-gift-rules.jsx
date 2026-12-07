@@ -2,7 +2,10 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { PolicyImport } from './policy-import.jsx'
 import { Chip, DateRange, Field, InfoTip, ResultSummary, SearchField, Tooltip } from './ui.jsx'
-import { giftTierBrief, giftTierLine, rebateRateText, unitDisplay, unitIdValue, unitNameOf } from './rule-units.js'
+import {
+  clearTierBuyUnits, giftTierBrief, giftTierLine, rebateRateText, rebateRuleKey, rebateFormKey,
+  unitDisplay, unitIdValue, unitNameOf,
+} from './rule-units.js'
 import { UnitSelect, useProductUnits, useUnitNames } from './rule-units.jsx'
 
 /* ------------------------------------------------------------------ *
@@ -197,40 +200,10 @@ function blankGiftForm(overrides) {
  * 业务坐标与重复校验
  * ------------------------------------------------------------------ */
 
-function rebateKey(scope, { category, customerId, productId, typeId }) {
-  return [
-    scope,
-    category ?? '',
-    customerId ?? '',
-    scope === 'category' ? '' : (productId ?? ''),
-    scope === 'customer_product' ? (typeId ?? 1) : 1,
-  ].join('|')
-}
-
-function ruleKey(rule) {
-  if (rule?.scope === 'category') return rebateKey('category', { category: rule.category })
-  if (rule?.scope === 'customer_all') return rebateKey('customer_all', { customerId: rule.customer_id })
-  return rebateKey('customer_product', {
-    customerId: rule?.customer_id,
-    productId: rule?.product_id,
-    typeId: rule?.type_id,
-  })
-}
-
-function formKey(form) {
-  if (form.scope === 'category') return rebateKey('category', { category: form.category })
-  if (form.scope === 'customer_all') return rebateKey('customer_all', { customerId: form.customer?.id })
-  return rebateKey('customer_product', {
-    customerId: form.customer?.id,
-    productId: form.product?.id,
-    typeId: form.type,
-  })
-}
-
 function findDuplicateRebate(form, rows, editingId) {
   if (!form.scope) return undefined
-  const key = formKey(form)
-  return (rows ?? []).find(rule => rule.id !== editingId && ruleKey(rule) === key)
+  const key = rebateFormKey(form)
+  return (rows ?? []).find(rule => rule.id !== editingId && rebateRuleKey(rule) === key)
 }
 
 function findDuplicateGift(form, rows, editingId) {
@@ -613,14 +586,7 @@ export function RebateCategoryDialog({
     !options.some(choice => String(choice.id) === String(form.category))
 
   function change(key, value) {
-    setForm(current => {
-      const next = { ...current, [key]: value }
-      // 销售商品变了，购买单位字典也变了，档位里的购买单位必须重新选择。
-      if (key === 'product') {
-        next.tiers = next.tiers.map(tier => ({ ...tier, buy_unit_id: '' }))
-      }
-      return next
-    })
+    setForm(current => ({ ...current, [key]: value }))
     setErrors(current => {
       if (!current[key]) return current
       const next = { ...current }
@@ -1427,7 +1393,7 @@ export function GiftAllDialog({
       const next = { ...current, [key]: value }
       // 销售商品变了，购买单位字典也变了，档位里的购买单位必须重新选择。
       if (key === 'product') {
-        next.tiers = next.tiers.map(tier => ({ ...tier, buy_unit_id: '' }))
+        next.tiers = clearTierBuyUnits(next.tiers)
       }
       return next
     })
@@ -1650,10 +1616,19 @@ export function GiftCustomerDialog({
   const arrangement = form.no_auto_gift ? ARRANGEMENT_NONE : ARRANGEMENT_TIERS
 
   function change(key, value) {
-    setForm(current => ({ ...current, [key]: value }))
+    setForm(current => {
+      const next = { ...current, [key]: value }
+      // 销售商品变了，购买单位字典也变了：档位里的购买单位必须重新选择，
+      // 否则会留下一份「单位不在新商品档案里」的规则，永远命中不了。
+      if (key === 'product') {
+        next.tiers = next.tiers.map(tier => ({ ...tier, buy_unit_id: '' }))
+      }
+      return next
+    })
     setErrors(current => {
       let next = current
       if (key === 'no_auto_gift') next = withoutTierErrors(next)
+      if (key === 'product') next = withoutTierErrors(next)
       if (!next[key]) return next
       const copy = { ...next }
       delete copy[key]

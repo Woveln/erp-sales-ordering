@@ -53,5 +53,50 @@ export function rebateRateText(rule, unitName = '') {
   }
   const bps = rule.rate_bps
   if (bps === null || bps === undefined || bps === '') return '—'
-  return (Number(bps) / 100).toFixed(2).replace(/\.?0+$/, '') + '%'
+  const percent = (Number(bps) / 100).toFixed(2).replace(/\.?0+$/, '') + '%'
+  // 比例返利也要带单位，否则「5%（只算件）」和「5%（全部单位）」在列表里长得一样。
+  return percent + (unitName ? '（仅 ' + unitName + '）' : '')
+}
+
+/**
+ * 返利规则的业务坐标：同客户同商品可以分别配「件」「箱」两套规则，
+ * 所以单位必须进 key，否则新增第二条会被前端判成重复。
+ */
+export function rebateCoordKey(scope, { category, customerId, productId, typeId, unitId }) {
+  return [
+    scope,
+    category ?? '',
+    customerId ?? '',
+    scope === 'category' ? '' : (productId ?? ''),
+    scope === 'customer_product' ? (typeId ?? 1) : 1,
+    scope === 'customer_product' ? (unitId ?? 0) : 0,
+  ].join('|')
+}
+
+export function rebateRuleKey(rule) {
+  if (rule?.scope === 'category') return rebateCoordKey('category', { category: rule.category })
+  if (rule?.scope === 'customer_all') return rebateCoordKey('customer_all', { customerId: rule.customer_id })
+  return rebateCoordKey('customer_product', {
+    customerId: rule?.customer_id,
+    productId: rule?.product_id,
+    typeId: rule?.type_id,
+    unitId: rule?.unit_id,
+  })
+}
+
+export function rebateFormKey(form) {
+  if (!form) return ''
+  if (form.scope === 'category') return rebateCoordKey('category', { category: form.category })
+  if (form.scope === 'customer_all') return rebateCoordKey('customer_all', { customerId: form.customer?.id })
+  return rebateCoordKey('customer_product', {
+    customerId: form.customer?.id,
+    productId: form.product?.id,
+    typeId: form.type,
+    unitId: unitIdValue(form.unit_id),
+  })
+}
+
+/** 换销售商品后档案单位字典就变了，档位里的购买单位必须重新选，不能沿用旧值。 */
+export function clearTierBuyUnits(tiers) {
+  return (Array.isArray(tiers) ? tiers : []).map(tier => ({ ...tier, buy_unit_id: '' }))
 }
