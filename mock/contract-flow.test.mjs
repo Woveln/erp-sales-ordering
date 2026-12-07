@@ -673,8 +673,15 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.equal((await writeRate(1, 125)).status, 200)
     assert.equal((await writeRate(2, 500)).status, 200)
     assert.equal((await writeRate(3, 101)).status, 200)
-    assert.deepEqual((await api('/admin/freight?customer_id=1&product_id=3')).rates,
-      [{ customer_id: 1, product_id: 3, unit_cents: 101 }])
+    const rates = (await api('/admin/freight?customer_id=1&product_id=3')).rates
+    assert.equal(rates.length, 1)
+    assert.equal(rates[0].customer_id, 1)
+    assert.equal(rates[0].product_id, 3)
+    assert.equal(rates[0].unit_cents, 101)
+    // 列表直接带客户和商品名称，前端不再按 ID 展示。
+    assert.equal(rates[0].customer_name, '禾川商贸（模拟）')
+    assert.equal(rates[0].product_name, '杂粮发糕')
+    assert.equal(rates[0].product_code, 'DEMO-003')
     const quote = await api('/quote', input)
     // 125×10（正品）+101×2（正品）+500（自动搭赠 1 件）。
     assert.equal(quote.freight_cents, 1952)
@@ -709,6 +716,44 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.equal((await http(sales, '/api' + giftRule, undefined, staff, 'DELETE')).status, 204)
   }
   assert.equal((await api('/quote', input)).freight_cents, 0)
+})
+
+// 手填明细运费：提交后留档，管理员清单带名称，可按需采纳为正式规则。
+test('manual line freight is recorded on submission and can be adopted as a rule', {
+  skip: skipCatalogRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const staff = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, staff).then(result => result.body)
+  const input = {
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 2, freight_unit_cents: 300 }],
+  }
+  const invalid = await http(sales, '/api/quote', {
+    ...input, items: [{ product_id: 1, quantity: 1, freight_unit_cents: 3.5 }],
+  }, staff)
+  assert.equal(invalid.status, 400)
+  assert.equal(invalid.body.line_errors[0].code, 'freight_unit_invalid')
+  const quote = await api('/quote', input)
+  // 手填 3 元/件覆盖档案默认 1.25 元/件，按 2 件合计 6 元。
+  assert.equal(quote.freight_cents, 600)
+  assert.equal(quote.lines[0].freight_source, 'manual')
+  assert.equal(quote.lines[0].freight_unit_cents, 300)
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const page = await api('/admin/freight/manual?customer_id=1')
+  const entry = page.entries.find(item => item.order_number === order.number)
+  assert(entry, 'submitted manual freight should be listed')
+  assert.equal(entry.unit_cents, 300)
+  assert.equal(entry.quantity, 2)
+  assert.equal(entry.customer_name, '禾川商贸（模拟）')
+  assert.equal(entry.product_name, '荞麦窝窝头')
+  assert.equal(entry.product_code, 'DEMO-001')
+  assert.equal((await http(sales, '/api/admin/freight/manual/999999/adopt', {}, staff)).status, 404)
+  const adopted = await api(`/admin/freight/manual/${entry.id}/adopt`, {})
+  assert.equal(adopted.unit_cents, 300)
+  assert.equal((await api('/admin/freight?customer_id=1&product_id=1')).rates[0].unit_cents, 300)
+  assert.equal((await http(sales, '/api/admin/freight/1/1', undefined, staff, 'DELETE')).status, 204)
 })
 
 // 三层链路：开单服务 → 临时 zhibang-bridge → mock/zhibang.mjs。

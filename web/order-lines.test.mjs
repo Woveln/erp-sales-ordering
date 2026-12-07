@@ -4,7 +4,9 @@ import { canRemoveGiftLine, catalogExcludeFor, collectLineErrors, contractDetail
   contractDetailValue, duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
   giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualGiftIds, manualPriceDecision,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift,
-  shouldRequestQuote, topLevelErrorText, unitPriceOf } from './src/order-lines.js'
+  shouldRequestQuote, topLevelErrorText, unitPriceOf, parseFreightInput, freightInputState, freightRequestValue,
+  confirmLineGuard,
+  lineFreightOf, freightSourceLabel, freightLineText } from './src/order-lines.js'
 
 const items = [
   { product_id: 11 },
@@ -315,4 +317,105 @@ test('用户要求：正常销售模式重复添加给出明确提示，不静�
   assert.match(DUPLICATE_SALE_LINE_MESSAGE, /已有销售行/)
   assert.match(DUPLICATE_SALE_LINE_MESSAGE, /修改原行数量/)
   assert.match(DUPLICATE_SALE_LINE_MESSAGE, /赠送标记/)
+})
+
+// ---------- Issue #25：手动行运费 ----------
+test('#25 运费输入：两位小数校验，非负，超精度直接判无效', () => {
+  assert.deepEqual(parseFreightInput(''), { empty: true, cents: null, invalid: false })
+  assert.deepEqual(parseFreightInput(' 2.5 '), { empty: false, cents: 250, invalid: false })
+  assert.deepEqual(parseFreightInput('0'), { empty: false, cents: 0, invalid: false })
+  assert.deepEqual(parseFreightInput('12.30'), { empty: false, cents: 1230, invalid: false })
+  // 超过两位小数、负数、带字母都拒绝，避免静默四舍五入。
+  assert.equal(parseFreightInput('1.234').invalid, true)
+  assert.equal(parseFreightInput('-1').invalid, true)
+  assert.equal(parseFreightInput('abc').invalid, true)
+})
+
+test('#25 命中规则时手填爆红态，且仍可提交', () => {
+  const hit = freightInputState({ ruleUnitCents: 120, ruleKnown: true, text: '2.00' })
+  assert.equal(hit.conflict, true)
+  assert.equal(hit.overridden, true)
+  assert.equal(hit.invalid, false)
+  assert.match(hit.hint, /已命中规则 ¥1\.20\/单位，手动值将覆盖/)
+  // 爆红态不阻止提交：请求值就是手填值。
+  assert.equal(freightRequestValue(hit), 200)
+  // 与规则一致时不算覆盖，也不爆红。
+  const same = freightInputState({ ruleUnitCents: 120, ruleKnown: true, text: '1.20' })
+  assert.equal(same.conflict, false)
+  assert.equal(freightRequestValue(same), 120)
+})
+
+test('#25 未命中规则给可手填提示，清空回落到规则值与 0', () => {
+  const miss = freightInputState({ ruleUnitCents: null, ruleKnown: true, text: '' })
+  assert.equal(miss.hint, '该客户此商品没有运费规则，可手动填写')
+  assert.equal(miss.overridden, false)
+  assert.equal(miss.cents, 0)
+  assert.equal(freightRequestValue(miss), undefined)
+  // 有规则时清空 = 回落到规则值，且不带 freight_unit_cents（没手填就不进请求）。
+  const empty = freightInputState({ ruleUnitCents: 120, ruleKnown: true, text: '' })
+  assert.equal(empty.cents, 120)
+  assert.equal(empty.overridden, false)
+  assert.match(empty.hint, /按规则 ¥1\.20\/单位/)
+  assert.equal(freightRequestValue(empty), undefined)
+  // 旧后端没有运费来源字段时不做命中判断，只按手动值算。
+  const legacy = freightInputState({ ruleUnitCents: null, ruleKnown: false, text: '0.60' })
+  assert.equal(legacy.conflict, false)
+  assert.equal(freightRequestValue(legacy), 60)
+  assert.equal(freightRequestValue(freightInputState({ ruleKnown: true, text: '1.234' })), undefined)
+})
+
+test('#25 B3 非法运费必须拦住「加入明细」，不能静默按规则价落行', () => {
+  const product = { id: 2 }
+  const invalid = freightInputState({ ruleUnitCents: 125, ruleKnown: true, ruleSource: 'rule', text: '1.234' })
+  assert.equal(invalid.invalid, true)
+  assert.equal(freightRequestValue(invalid), undefined)
+  const blocked = confirmLineGuard({ product, canManual: true, quantity: 10, priceCents: 9200,
+    freightState: invalid, needsTerms: false, reason: '' })
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.focus, 'freight')
+  assert.match(blocked.error, /运费格式不对/)
+  // 合法运费、其它条件齐全时才放行。
+  const okState = freightInputState({ ruleUnitCents: 125, ruleKnown: true, ruleSource: 'rule', text: '' })
+  assert.deepEqual(confirmLineGuard({ product, canManual: true, quantity: 10, priceCents: 9200,
+    freightState: okState, needsTerms: false, reason: '' }), { ok: true, error: '', focus: null })
+  // 搭赠行没有手填运费这回事，不因空值被拦。
+  assert.equal(confirmLineGuard({ product, gift: true, canManual: true, quantity: 2, priceCents: null,
+    freightState: { invalid: true }, needsTerms: true, reason: '送样' }).ok, true)
+})
+
+test('#25 N2 0 元规则算命中：提示按规则 ¥0.00，手填非 0 仍爆红覆盖', () => {
+  const zero = freightInputState({ ruleUnitCents: 0, ruleKnown: true, ruleSource: 'rule', text: '' })
+  assert.equal(zero.hasRule, true)
+  assert.equal(zero.tone, 'rule')
+  assert.equal(zero.hint, '按规则 ¥0.00/单位，留空即按规则计算')
+  assert.equal(freightRequestValue(zero), undefined)
+  // 手填非 0：0 元规则被覆盖，照样爆红并带手填值。
+  const override = freightInputState({ ruleUnitCents: 0, ruleKnown: true, ruleSource: 'rule', text: '0.80' })
+  assert.equal(override.conflict, true)
+  assert.equal(override.hint, '已命中规则 ¥0.00/单位，手动值将覆盖')
+  assert.equal(freightRequestValue(override), 80)
+  // 手填 0 与规则一致，不报覆盖。
+  const same = freightInputState({ ruleUnitCents: 0, ruleKnown: true, ruleSource: 'rule', text: '0' })
+  assert.equal(same.conflict, false)
+  assert.equal(same.hint, '与规则一致 ¥0.00/单位')
+  // 后端明确说没规则（source none）时，即使单价是 0 也还是「没有规则」。
+  const none = freightInputState({ ruleUnitCents: 0, ruleKnown: true, ruleSource: 'none', text: '' })
+  assert.equal(none.hasRule, false)
+  assert.equal(none.tone, 'none')
+  assert.equal(none.hint, '该客户此商品没有运费规则，可手动填写')
+})
+
+test('#25 行运费：来源与每单位金额优先取行级字段，旧后端回退合同明细', () => {
+  const manual = lineFreightOf({ freight_unit_cents: 60, freight_cents: 120, freight_source: 'manual' })
+  assert.deepEqual(manual, { unitCents: 60, totalCents: 120, source: 'manual' })
+  assert.equal(freightSourceLabel(manual.source), '手动')
+  const rule = lineFreightOf({ freight_unit_cents: 120, freight_cents: 1200, freight_source: 'rule' })
+  assert.equal(freightSourceLabel(rule.source), '规则')
+  // 旧后端：只有 contract_detail 映射值。
+  const legacy = lineFreightOf({ contract_detail: { configured: true, freight_unit_cents: 120, freight_total_cents: 240 } })
+  assert.deepEqual(legacy, { unitCents: 120, totalCents: 240, source: 'rule' })
+  assert.deepEqual(lineFreightOf(null), { unitCents: null, totalCents: null, source: 'none' })
+  assert.equal(freightLineText(manual, 2), '手动运费 ¥0.60/单位 × 2 = ¥1.20（覆盖规则运费）')
+  assert.equal(freightLineText(rule, 10), '规则运费 ¥1.20/单位 × 10 = ¥12.00')
+  assert.equal(freightLineText(null, 10), '')
 })

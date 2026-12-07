@@ -380,6 +380,17 @@ tbody tr:focus-within { background: #edf6f3; }
 .order-lines .line-rebate { color: var(--accent); font-weight: 650; font-variant-numeric: tabular-nums; }
 .order-lines .line-rebate.is-muted { color: var(--muted); font-weight: 500; }
 .order-lines .line-freight { color: var(--error); font-size: 0.6875rem; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* Issue #25：运费来源用文字标出（规则/手动），手动额外加下划线，不只靠颜色区分。 */
+.order-lines .line-freight-source { margin-inline-start: 0.3rem; font-size: 0.625rem; font-weight: 650; }
+.order-lines .line-freight-source.is-manual { text-decoration: underline; text-underline-offset: 0.15em; }
+.order-lines .line-freight-source.is-rule, .order-lines .line-freight-source.is-none { color: var(--muted); font-weight: 600; }
+.order-lines .line-freight-detail { margin-block: 0.35rem 0; font-size: 0.75rem; }
+/* 手填运费覆盖规则：输入框爆红提示仍可提交，只做视觉提醒。 */
+input.is-conflict { border-color: var(--error); border-block-end-width: 2px; background: color-mix(in srgb, var(--error) 8%, var(--surface)); }
+/* 运费格式非法：与覆盖规则同样标红，但状态说明由字段下方的 role="alert" 文案给出。 */
+input.is-invalid { border-color: var(--error); border-block-end-width: 2px; background: color-mix(in srgb, var(--error) 8%, var(--surface)); }
+input.is-conflict:focus { outline-color: var(--error); }
+.line-dialog-form .field-warning { color: var(--error); font-weight: 600; }
 .order-lines .gift-tag { display: inline-block; padding: 0.0625rem 0.375rem; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, var(--surface)); color: var(--accent-hover); font-size: 0.6875rem; font-weight: 700; }
 .order-lines tr.line-row.is-open td { background: var(--surface-subtle); }
 .order-lines tr.line-detail-row > td { padding: 0; background: var(--surface-subtle); border-block-start: 1px solid var(--border); }

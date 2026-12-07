@@ -26,6 +26,10 @@ struct Item {
     name: String,
     code: String,
     unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    freight_unit_cents: Option<i64>,
     #[serde(default)]
     auxiliary_quantity: String,
     #[serde(default)]
@@ -84,6 +88,10 @@ impl Draft {
             !rules::valid_id(item.product_id)
                 || !seen.insert(item.product_id)
                 || !(1..=100_000).contains(&item.quantity)
+                || item.unit_id.is_some_and(|id| !rules::valid_id(id))
+                || item
+                    .freight_unit_cents
+                    .is_some_and(|cents| !(0..=1_000_000).contains(&cents))
                 || item.name.chars().count() > 200
                 || item.code.chars().count() > 100
                 || item.unit.chars().count() > 50

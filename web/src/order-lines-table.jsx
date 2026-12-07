@@ -1,17 +1,29 @@
 import { Fragment } from 'react'
-import { moneyText, contractDetailFields, contractDetailOf, lineContractTotals, linePriceState,
-  priceSourceClass, priceSourceHint, canRemoveGiftLine } from './order-lines.js'
+import { moneyText, contractDetailFields, contractDetailOf, freightLineText, freightSourceLabel,
+  lineContractTotals, lineFreightOf, linePriceState, priceSourceClass, priceSourceHint,
+  canRemoveGiftLine } from './order-lines.js'
 
-/** 主表「返利 / 运费」窄列：合计返利来自合同明细，运费非零才显示并标色。 */
-export function LineContractTotals({ totals, gift = false }) {
+/**
+ * 主表「返利 / 运费」窄列：合计返利来自合同明细，运费非零才显示。
+ * 运费后跟「规则/手动 + 每单位金额」，来源用文字标出，不只靠颜色（Issue #25）。
+ */
+export function LineContractTotals({ totals, freight = null, gift = false }) {
+  const freightTotal = freight?.totalCents != null && freight.totalCents > 0 ? freight.totalCents : null
+  const freightUnit = freight?.unitCents
+  const freightLabel = freightSourceLabel(freight?.source)
   const rebate = gift ? '不计返利'
     : totals.rebateCents == null ? '—' : moneyText(totals.rebateCents)
   return <div className="line-totals-value">
     <span className={'line-rebate' + (gift || totals.rebateCents == null ? ' is-muted' : '')}
       title={gift ? '搭赠行不计返利' : totals.rebateCents == null
         ? '合同未映射合计返利字段，暂不显示' : '这一行将写入智邦合同的合计返利'}>{rebate}</span>
-    {totals.freightCents > 0 && <span className="line-freight"
-      title="按客户商品运费规则计算，写入合同运费参考，不计入合同金额">运费 {moneyText(totals.freightCents)}</span>}
+    {freightTotal != null && <span className="line-freight"
+      title={'运费来源：' + (freightLabel || '规则') + (freightUnit != null ? ' · 每单位 ' + moneyText(freightUnit) : '')
+        + ' · 写入合同运费参考，不计入合同金额'}>
+      运费 {moneyText(freightTotal)}
+      {!!freightLabel && <small className={'line-freight-source is-' + (freight?.source ?? 'rule')}>
+        {freightLabel}{freightUnit != null ? ' ' + moneyText(freightUnit) + '/单位' : ''}</small>}
+    </span>}
   </div>
 }
 
@@ -58,6 +70,7 @@ export function OrderLinesTable({
           const lineError = lineErrorsByProduct.get(item.product_id) ?? null
           const detail = contractDetailOf(quoteLine)
           const totals = lineContractTotals(detail)
+          const freight = lineFreightOf(quoteLine, item.quantity)
           // 行 key 不依赖 product_id 唯一：同一商品允许再有一条手工搭赠，
           // 行序或商品行自带的 row_key 才是明细行的身份。
           const rowKey = item.row_key ?? 'row-' + index
@@ -85,7 +98,7 @@ export function OrderLinesTable({
                   : <span className={'line-price ' + sourceClass} title={sourceHint || undefined}>{moneyText(priceState.cents)}</span>}</td>
               <td className="numeric">{lineError || priceState.cents == null
                 ? '—' : moneyText(priceState.cents * Number(item.quantity || 0))}</td>
-              <td className="line-totals"><LineContractTotals totals={totals} /></td>
+              <td className="line-totals"><LineContractTotals totals={totals} freight={freight} /></td>
               <td className="line-actions">
                 <button type="button" className="text-button line-detail-toggle" aria-expanded={open}
                   aria-controls={detailId} disabled={busy} onClick={() => onToggleDetail(rowKey)}>
@@ -109,6 +122,8 @@ export function OrderLinesTable({
                     value={item.points ?? 0} disabled={busy}
                     onChange={event => onChangeLine(item.product_id, { points: event.target.value })} /></label>
                 </div>
+                {quoteReady && <p className="muted line-freight-detail">运费口径：{
+                  freightLineText(freight, item.quantity) || '这一行没有运费'}</p>}
                 {quoteReady && !detail && <p className="muted">合同明细字段未配置：这一行只写商品、数量与单价；配置映射后这里会显示将写入智邦合同的值。</p>}
               </div></td>
             </tr>}
@@ -116,6 +131,7 @@ export function OrderLinesTable({
         })}
         {giftLines.map((line, index) => {
           const key = 'gift-' + line.product_id + '-' + (line.source_product_id ?? '') + '-' + index
+          const freight = lineFreightOf(line, line.quantity)
           const detail = contractDetailOf(line)
           const totals = lineContractTotals(detail)
           const open = !!expandedLines[key]
@@ -129,7 +145,7 @@ export function OrderLinesTable({
               <td className="numeric">{line.quantity}</td>
               <td className="numeric"><span className="gift-tag">搭赠</span></td>
               <td className="numeric muted">—</td>
-              <td className="line-totals"><LineContractTotals totals={totals} gift /></td>
+              <td className="line-totals"><LineContractTotals totals={totals} freight={freight} gift /></td>
               <td className="line-actions"><button type="button" className="text-button line-detail-toggle"
                 aria-expanded={open} aria-controls={detailId} onClick={() => onToggleDetail(key)}>
                 明细<span className="line-detail-caret" aria-hidden="true">{open ? '▴' : '▾'}</span></button>
@@ -141,6 +157,8 @@ export function OrderLinesTable({
             {open && <tr className="line-detail-row">
               <td colSpan={7}><div className="line-detail" id={detailId}>
                 {quoteReady && <ContractDetailChips detail={detail} gift />}
+                {quoteReady && <p className="muted line-freight-detail">运费口径：{
+                  freightLineText(freight, line.quantity) || '这一行没有运费'}</p>}
                 <p className="muted">{manualGift
                   ? '手工搭赠，可点行尾移除：只按数量计运费，不计成交额与返利。'
                   : line.policy ? '搭赠来源：' + line.policy + '（规则自动搭赠，随商品数量自动增减，不能再手工移除）'

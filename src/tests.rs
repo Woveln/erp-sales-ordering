@@ -4799,3 +4799,641 @@ async fn expired_scheme_falls_back_to_unit_price_with_distinct_note() {
         Some("客户专属价方案已过期，按档案价成交")
     );
 }
+
+fn manual_freight_input(product_id: i64, quantity: i64, freight: Value) -> Value {
+    json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 1,
+        "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+        "items": [{
+            "product_id": product_id, "quantity": quantity,
+            "freight_unit_cents": freight
+        }]
+    })
+}
+
+async fn staff_app() -> (Router, String) {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "sales".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let router = app(
+        AppState {
+            db,
+            catalog: Catalog::Demo,
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::from("web/dist"),
+    );
+    (router, format!("sales_session={token}"))
+}
+
+#[tokio::test]
+async fn manual_line_freight_overrides_rule_and_records_entry() {
+    let (router, cookie, db, _) = admin_app().await;
+    sqlx::query(
+        "INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(1,1,125)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let input = manual_freight_input(1, 2, json!(300));
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    // 商品应收只算货价，手填运费单独记在 freight_cents。
+    assert_eq!(quote["total_cents"], 18400);
+    assert_eq!(quote["freight_cents"], 600);
+    let line = &quote["lines"][0];
+    assert_eq!(line["freight_unit_cents"], 300);
+    assert_eq!(line["freight_source"], "manual");
+    assert_eq!(line["freight_cents"], 600);
+
+    let mut create = input;
+    create["expected"] = quote;
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let id = created["order"]["id"].as_str().unwrap();
+    let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT order_number,product_id,unit_cents,quantity FROM freight_manual_entries WHERE order_id=?",
+    )
+    .bind(id)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, 1);
+    assert_eq!(rows[0].2, 300);
+    assert_eq!(rows[0].3, 2);
+    assert!(rows[0].0.starts_with("SO-"));
+
+    let detail = body_json(
+        respond_with_cookie(&router, &format!("/api/orders/{id}"), None, Some(&cookie)).await,
+    )
+    .await;
+    let line = &detail["snapshot"]["lines"][0];
+    assert_eq!(line["freight_unit_cents"], 300);
+    assert_eq!(line["freight_source"], "manual");
+    assert_eq!(detail["snapshot"]["freight_cents"], 600);
+}
+
+#[tokio::test]
+async fn manual_line_freight_without_rule_is_accepted_and_recorded() {
+    let (router, cookie, db, _) = admin_app().await;
+    let input = manual_freight_input(1, 3, json!(250));
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    // 客户没有该商品的运费规则也能手填，规则表保持为空。
+    assert_eq!(quote["freight_cents"], 750);
+    assert_eq!(quote["lines"][0]["freight_source"], "manual");
+    let rules: i64 = sqlx::query_scalar("SELECT count(*) FROM customer_product_freight")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(rules, 0);
+    let mut create = input;
+    create["expected"] = quote;
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let id = created["order"]["id"].as_str().unwrap();
+    let (unit_cents, quantity): (i64, i64) =
+        sqlx::query_as("SELECT unit_cents,quantity FROM freight_manual_entries WHERE order_id=?")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!((unit_cents, quantity), (250, 3));
+}
+
+#[tokio::test]
+async fn manual_zero_freight_means_free_shipping() {
+    let (router, cookie, db, _) = admin_app().await;
+    sqlx::query(
+        "INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(1,1,125)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let input = manual_freight_input(1, 4, json!(0));
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    // 手填 0 覆盖规则价，按免运费成交，且留档为 manual 而不是 rule。
+    assert_eq!(quote["freight_cents"], 0);
+    assert_eq!(quote["lines"][0]["freight_unit_cents"], 0);
+    assert_eq!(quote["lines"][0]["freight_source"], "manual");
+    let mut create = input;
+    create["expected"] = quote;
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let id = created["order"]["id"].as_str().unwrap();
+    let unit_cents: i64 =
+        sqlx::query_scalar("SELECT unit_cents FROM freight_manual_entries WHERE order_id=?")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(unit_cents, 0);
+}
+
+#[tokio::test]
+async fn manual_line_freight_rejects_invalid_values() {
+    let (router, cookie, db, _) = admin_app().await;
+    let cases = [
+        (json!(-1), "每单位运费不可为负数"),
+        (json!(1_000_001), "每单位运费不可超过 10000 元"),
+        (json!(3.5), "每单位运费须为整数分"),
+        (json!("abc"), "每单位运费须为整数分"),
+    ];
+    for (value, message) in cases {
+        let response = respond_with_cookie(
+            &router,
+            "/api/quote",
+            Some(manual_freight_input(1, 1, value.clone())),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{value}");
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(
+            body["error"].as_str().unwrap().contains(message),
+            "{value}: {}",
+            body["error"]
+        );
+        assert_eq!(body["line_errors"][0]["code"], "freight_unit_invalid");
+        assert_eq!(body["line_errors"][0]["index"], 0);
+    }
+    let orders: i64 = sqlx::query_scalar("SELECT count(*) FROM orders")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(orders, 0);
+}
+
+#[tokio::test]
+async fn gift_lines_keep_their_own_rule_when_source_line_is_manual() {
+    let (router, cookie, db, _) = admin_app().await;
+    sqlx::query(
+        "INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(1,2,500)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({
+            "scope": "customer", "customer_id": 1, "product_id": 1, "no_auto_gift": false,
+            "enabled": true,
+            "tiers": [{
+                "buy_quantity": 10, "gift_product_id": 2, "gift_quantity": 1,
+                "label": "搭赠一箱", "repeat": false
+            }]
+        }),
+    )
+    .await;
+    let quote = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/quote",
+            Some(manual_freight_input(1, 10, json!(999))),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let lines = quote["lines"].as_array().unwrap();
+    let sale = lines.iter().find(|line| line["gift"] == false).unwrap();
+    let gift = lines.iter().find(|line| line["gift"] == true).unwrap();
+    assert_eq!(sale["freight_cents"], 9990);
+    assert_eq!(sale["freight_source"], "manual");
+    // 搭赠行按赠品商品自己的规则计费，不继承来源行手填值。
+    assert_eq!(gift["freight_cents"], 500);
+    assert_eq!(gift["freight_source"], "rule");
+    assert!(gift.get("freight_unit_cents").is_none());
+    assert_eq!(quote["freight_cents"], 10490);
+}
+
+#[tokio::test]
+async fn legacy_snapshot_without_freight_source_reads_as_none() {
+    let snapshot: Snapshot = serde_json::from_value(json!({
+        "customer_name": "旧客户", "zhibang_name": "旧客户", "address": "",
+        "rebate_bps": 0, "total_cents": 100, "lines": [{
+            "product_id": 1, "code": "P-1", "name": "旧商品", "unit": "件",
+            "quantity": 1, "price_cents": 100, "gift": false, "freight_cents": 0
+        }]
+    }))
+    .unwrap();
+    assert_eq!(snapshot.lines[0].freight_source, "none");
+    assert_eq!(snapshot.lines[0].freight_unit_cents, None);
+    // 回写时只补来源字段，手填值是空的，旧快照仍然可以原样读回和比较。
+    let value = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(value["lines"][0]["freight_source"], "none");
+    assert!(value["lines"][0].get("freight_unit_cents").is_none());
+}
+
+#[tokio::test]
+async fn manual_freight_list_returns_names_and_adopt_upserts_rule() {
+    let (router, cookie, db, _) = admin_app().await;
+    let input = manual_freight_input(1, 2, json!(300));
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    let mut create = input;
+    create["expected"] = quote;
+    body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await).await;
+
+    let page = body_json(
+        respond_with_cookie(&router, "/api/admin/freight/manual", None, Some(&cookie)).await,
+    )
+    .await;
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(entry["customer_name"], "禾川商贸（演示）");
+    assert_eq!(entry["product_name"], "荞麦窝窝头");
+    assert_eq!(entry["product_code"], "DEMO-001");
+    assert_eq!(entry["unit_cents"], 300);
+    assert_eq!(entry["quantity"], 2);
+    assert!(entry["order_number"].as_str().unwrap().starts_with("SO-"));
+
+    let id = entry["id"].as_i64().unwrap();
+    let adopted = body_json(
+        respond_with_cookie(
+            &router,
+            &format!("/api/admin/freight/manual/{id}/adopt"),
+            Some(json!({})),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(adopted["customer_id"], 1);
+    assert_eq!(adopted["product_id"], 1);
+    assert_eq!(adopted["unit_cents"], 300);
+    let rule: i64 = sqlx::query_scalar(
+        "SELECT unit_cents FROM customer_product_freight WHERE customer_id=1 AND product_id=1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(rule, 300);
+}
+
+#[tokio::test]
+async fn freight_rates_carry_names_and_stay_null_when_catalog_misses() {
+    let (router, cookie, db, _) = admin_app().await;
+    for (product_id, unit_cents) in [(1, 125), (99, 500)] {
+        sqlx::query(
+            "INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(1,?,?)",
+        )
+        .bind(product_id)
+        .bind(unit_cents)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let page =
+        body_json(respond_with_cookie(&router, "/api/admin/freight", None, Some(&cookie)).await)
+            .await;
+    let rates = page["rates"].as_array().unwrap();
+    let known = rates.iter().find(|rate| rate["product_id"] == 1).unwrap();
+    assert_eq!(known["customer_name"], "禾川商贸（演示）");
+    assert_eq!(known["product_name"], "荞麦窝窝头");
+    assert_eq!(known["product_code"], "DEMO-001");
+    // 商品档案查不到时名称留空，规则本身照常返回。
+    let missing = rates.iter().find(|rate| rate["product_id"] == 99).unwrap();
+    assert_eq!(missing["unit_cents"], 500);
+    assert_eq!(missing["customer_name"], "禾川商贸（演示）");
+    assert!(missing.get("product_name").is_none());
+    assert!(missing.get("product_code").is_none());
+}
+
+#[tokio::test]
+async fn manual_freight_endpoints_require_admin() {
+    let (router, cookie) = staff_app().await;
+    for (uri, payload) in [
+        ("/api/admin/freight/manual", None),
+        ("/api/admin/freight/manual/1/adopt", Some(json!({}))),
+    ] {
+        let response = respond_with_cookie(&router, uri, payload, Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn freight_manual_entries_migration_upgrades_existing_database() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let mut names = std::fs::read_dir(format!("{}/migrations", env!("CARGO_MANIFEST_DIR")))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".sql") && name.as_str() < "0020")
+        .collect::<Vec<_>>();
+    names.sort();
+    assert!(!names.is_empty());
+    for name in &names {
+        let sql =
+            std::fs::read_to_string(format!("{}/migrations/{name}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap();
+        sqlx::raw_sql(&sql).execute(&db).await.unwrap();
+    }
+    sqlx::raw_sql(
+        "INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(1,1,125)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let migration = std::fs::read_to_string(format!(
+        "{}/migrations/0020_freight_manual_entries.sql",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    // 旧库升级与新库建表共用同一份迁移，重复执行保持幂等。
+    for _ in 0..2 {
+        sqlx::raw_sql(&migration).execute(&db).await.unwrap();
+    }
+    let rate: i64 = sqlx::query_scalar(
+        "SELECT unit_cents FROM customer_product_freight WHERE customer_id=1 AND product_id=1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(rate, 125);
+    sqlx::query(
+        "INSERT INTO freight_manual_entries
+         (order_id,order_number,customer_id,product_id,unit_cents,quantity,created_at,created_by)
+         VALUES('o-1','SO-1',1,1,300,2,'2026-12-07T00:00:00+08:00','sales')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (unit_cents, quantity): (i64, i64) =
+        sqlx::query_as("SELECT unit_cents,quantity FROM freight_manual_entries")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!((unit_cents, quantity), (300, 2));
+}
+
+async fn put_with_cookie(app: &Router, uri: &str, body: Value, cookie: &str) -> Response {
+    let mut request = Request::put(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::COOKIE, cookie.parse().unwrap());
+    app.clone().oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn draft_round_trips_unit_and_manual_freight() {
+    let (router, cookie, _db, _auth) = admin_app().await;
+    let id = Uuid::new_v4().to_string();
+    let draft = json!({
+        "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+        "customer_id": 1, "customer_name": "禾川商贸（演示）", "address": "",
+        "delivery_method": null, "freight_mode": null, "remark": "",
+        "items": [
+            {"product_id": 1, "quantity": 2, "unit_id": 368, "freight_unit_cents": 300,
+             "name": "荞麦窝窝头", "code": "DEMO-001", "unit": "件"},
+            {"product_id": 2, "quantity": 1, "unit_id": null, "freight_unit_cents": null,
+             "name": "红糖馒头", "code": "DEMO-002", "unit": "件"}
+        ],
+        "manual_terms": null
+    });
+    let path = format!("/api/order-drafts/{id}");
+    let saved = body_json(
+        put_with_cookie(
+            &router,
+            &path,
+            json!({"revision": null, "draft": draft}),
+            &cookie,
+        )
+        .await,
+    )
+    .await;
+    // 前端保存草稿时带的销售单位和手填运费必须能被接受并原样返回。
+    assert_eq!(saved["draft"]["items"][0]["unit_id"], 368);
+    assert_eq!(saved["draft"]["items"][0]["freight_unit_cents"], 300);
+    // 没选的字段留空，不落成 0。
+    assert!(saved["draft"]["items"][1].get("unit_id").is_none());
+    assert!(
+        saved["draft"]["items"][1]
+            .get("freight_unit_cents")
+            .is_none()
+    );
+
+    let loaded = body_json(respond_with_cookie(&router, &path, None, Some(&cookie)).await).await;
+    assert_eq!(loaded["item_count"], 2);
+    assert_eq!(loaded["draft"]["items"][0]["unit_id"], 368);
+    assert_eq!(loaded["draft"]["items"][0]["freight_unit_cents"], 300);
+    assert_eq!(loaded["draft"]["items"][1]["quantity"], 1);
+}
+
+#[tokio::test]
+async fn legacy_draft_without_unit_and_freight_fields_still_loads() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    let id = Uuid::new_v4().to_string();
+    let body = json!({
+        "customer_id": 1, "customer_name": "旧客户", "address": "", "remark": "",
+        "items": [{"product_id": 1, "quantity": 1, "name": "荞麦窝窝头",
+                   "code": "DEMO-001", "unit": "件"}]
+    });
+    sqlx::query("INSERT INTO order_drafts(id,owner,revision,updated_at,body) VALUES(?,?,?,?,?)")
+        .bind(&id)
+        .bind("tester")
+        .bind(Uuid::new_v4().to_string())
+        .bind("2026-12-01T00:00:00+08:00")
+        .bind(body.to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+    let loaded = body_json(
+        respond_with_cookie(
+            &router,
+            &format!("/api/order-drafts/{id}"),
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(loaded["item_count"], 1);
+    assert!(loaded["draft"]["items"][0].get("unit_id").is_none());
+    assert!(
+        loaded["draft"]["items"][0]
+            .get("freight_unit_cents")
+            .is_none()
+    );
+    assert_eq!(loaded["draft"]["items"][0]["quantity"], 1);
+}
+
+#[tokio::test]
+async fn resubmitting_a_returned_order_records_manual_freight_once() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    let base = json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 1,
+        "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+        "items": [{"product_id": 1, "quantity": 20}]
+    });
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(base.clone()), Some(&cookie)).await,
+    )
+    .await;
+    let mut create = base.clone();
+    create["expected"] = quote;
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let id = created["order"]["id"].as_str().unwrap().to_string();
+    let order_path = format!("/api/orders/{id}");
+    let returned = body_json(
+        respond_with_cookie(
+            &router,
+            &format!("{order_path}/actions"),
+            Some(json!("return")),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let revision = returned["order"]["return_revision"].as_i64().unwrap();
+
+    let mut revise = base.clone();
+    revise["request_id"] = json!(Uuid::new_v4().to_string());
+    revise["items"] = json!([{"product_id": 1, "quantity": 20, "freight_unit_cents": 654}]);
+    let revise_quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(revise.clone()), Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(revise_quote["freight_cents"], 13080);
+    let mut payload = revise.clone();
+    payload["expected"] = revise_quote;
+    let body = json!({"return_revision": revision, "input": payload});
+    let resubmitted = body_json(
+        respond_with_cookie(
+            &router,
+            &format!("{order_path}/resubmit"),
+            Some(body.clone()),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(resubmitted["order"]["state"], "pending");
+    assert_eq!(resubmitted["snapshot"]["lines"][0]["freight_cents"], 13080);
+    let rows: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT unit_cents,quantity FROM freight_manual_entries WHERE order_id=?")
+            .bind(&id)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![(654, 20)]);
+
+    // 同一请求重放：幂等返回，不重复留档。
+    let replay = body_json(
+        respond_with_cookie(
+            &router,
+            &format!("{order_path}/resubmit"),
+            Some(body),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(replay["order"]["state"], "pending");
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM freight_manual_entries WHERE order_id=?")
+            .bind(&id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+
+    // 再退回一次并按新车填价重提：留档替换成最近一次提交，仍然只有一条。
+    let returned_again = body_json(
+        respond_with_cookie(
+            &router,
+            &format!("{order_path}/actions"),
+            Some(json!("return")),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let revision_again = returned_again["order"]["return_revision"].as_i64().unwrap();
+    let mut revise_again = revise.clone();
+    revise_again["request_id"] = json!(Uuid::new_v4().to_string());
+    revise_again["items"] = json!([{"product_id": 1, "quantity": 20, "freight_unit_cents": 700}]);
+    let revise_again_quote = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/quote",
+            Some(revise_again.clone()),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let mut payload_again = revise_again;
+    payload_again["expected"] = revise_again_quote;
+    let body_again = json!({"return_revision": revision_again, "input": payload_again});
+    body_json(
+        respond_with_cookie(
+            &router,
+            &format!("{order_path}/resubmit"),
+            Some(body_again),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let rows: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT unit_cents,quantity FROM freight_manual_entries WHERE order_id=?")
+            .bind(&id)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![(700, 20)]);
+}
+
+#[tokio::test]
+async fn adopt_rejects_non_numeric_and_overflowing_ids_as_missing() {
+    let (router, cookie, _db, _auth) = admin_app().await;
+    for raw in ["abc", "999999999999999999999999", "0", "-1"] {
+        let response = respond_with_cookie(
+            &router,
+            &format!("/api/admin/freight/manual/{raw}/adopt"),
+            Some(json!({})),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{raw}");
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["error"], "手填运费记录不存在", "{raw}");
+    }
+}

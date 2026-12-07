@@ -185,6 +185,9 @@ test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {
   // 还没选中商品、没有试算结果时不渲染字段表：那时每项都是「未配置」，会被读成已映射但留空。
   assert.doesNotMatch(html, /业务类型/)
   assert.doesNotMatch(html, /未配置/)
+  // 「加入明细」不能用原生 disabled：禁用元素收不到点击，焦点会掉到 body（PR #26 质检 N3）。
+  const foot = html.slice(html.indexOf('order-dialog-foot'))
+  assert.doesNotMatch(foot, /<button[^>]*\sdisabled/)
 })
 
 test('侧边栏默认渲染为收起态，分组标题、悬浮标签与无障碍属性正确', () => {
@@ -264,4 +267,62 @@ test('页脚展示产品名与构建版本号', () => {
   // 构建时由 web/build.mjs 按 Cargo.toml 注入；直接跑源码时是 dev，不能是 undefined。
   assert.equal(typeof APP_VERSION, 'string')
   assert.ok(APP_VERSION.length > 0)
+})
+
+// ---------- Issue #25：手动行运费与运费清单名称化 ----------
+test('#25 明细行显示实际采用的每单位运费与来源，展开区同步口径', () => {
+  const html = ui.renderOrderLinesManualFreight()
+  // JSX 在「运费」与金额之间会插 <!-- -->，断言按来源标记与展开区口径判。
+  assert.match(html, /手动<!-- --> ¥0\.60\/单位/)
+  assert.match(html, /运费口径：<!-- -->手动运费 ¥0\.60\/单位 × 2 = ¥1\.20（覆盖规则运费）/)
+  assert.match(html, /合计运费<\/dt><dd>¥1\.20/)
+  const rule = ui.renderOrderLinesRuleFreight()
+  assert.match(rule, /规则<!-- --> ¥1\.20\/单位/)
+  assert.match(rule, /运费 <!-- -->¥12\.00/)
+})
+
+test('#25 运费清单用名称显示，含未知回退与手动录入记录区块', () => {
+  const html = ui.renderFreightManagement()
+  assert.match(html, /客户名称/)
+  assert.match(html, /商品名称/)
+  assert.match(html, /禾川商贸（模拟）/)
+  assert.match(html, /荞麦窝窝头（DEMO-001）/)
+  assert.match(html, /未知客户（123）/)
+  assert.match(html, /未知商品（456）/)
+  // 手动录入记录：时间、订单号、客户、商品、手填单价、数量、设为规则。
+  assert.match(html, /手动录入记录/)
+  assert.match(html, /2026-12-07 06:30/)
+  assert.match(html, /SO-20261207-0001/)
+  assert.match(html, /红糖馒头（DEMO-002）/)
+  assert.match(html, /设为规则/)
+  // 「客户 ID / 商品 ID」这种裸 ID 表头不能再出现。
+  assert.doesNotMatch(html, /<th scope="col">客户 ID<\/th>/)
+  // 兼容旧字段名 records 的响应也要能列出记录。
+  assert.match(ui.renderFreightManagementLegacyRecords(), /SO-20261207-0001/)
+  const empty = ui.renderFreightManagementEmpty()
+  assert.match(empty, /没有符合条件的运费规则/)
+  assert.match(empty, /还没有手动录入的运费记录/)
+})
+
+test('#25 添加商品弹窗有运费输入与手填说明', () => {
+  const html = ui.renderAddLineDialog()
+  assert.match(html, /运费（元\/单位）/)
+  assert.match(html, /留空按规则/)
+  assert.match(html, /按客户商品运费规则自动计算/)
+  // 质检 B3/N3：运费非法时按钮呈禁用态，且确认逻辑统一走 confirmLineGuard；
+  // 不用原生 disabled（禁用元素收不到点击，焦点会掉到 body），改 aria-disabled + 守卫拦截。
+  const dialogSource = readFileSync(new URL('./src/order-line-dialog.jsx', import.meta.url), 'utf8')
+  assert.match(dialogSource, /const lineBlocked = disabled \|\| !product \|\| freightInvalid/)
+  assert.match(dialogSource, /aria-disabled=\{lineBlocked \? 'true' : undefined\}/)
+  assert.doesNotMatch(dialogSource, /(?:^|[\s"'])disabled=\{lineBlocked/m)
+  assert.match(dialogSource, /confirmLineGuard\(/)
+  assert.match(dialogSource, /guard\.focus === 'freight'/)
+  assert.match(dialogSource, /freightRef\.current\?\.focus\(\)/)
+})
+
+test('#25 开单页把 freight_unit_cents 带进 items 与草稿，且只在手填时发送', () => {
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  assert.match(source, /freight_unit_cents != null \? \{ freight_unit_cents: item\.freight_unit_cents \}/)
+  assert.match(source, /freight_unit_cents: item\.freight_unit_cents \?\? null/)
+  assert.match(source, /function addLineFromDialog\(\{ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents: freightUnitCents/)
 })

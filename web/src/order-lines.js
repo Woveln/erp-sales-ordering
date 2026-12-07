@@ -300,3 +300,136 @@ export function removeManualGift(manual = null, productId = null) {
   const reason = hasPrice || gifts.length ? (manual?.reason ?? '') : ''
   return { ...manual, prices, gifts, reason }
 }
+
+/**
+ * 手动行运费（Issue #25）：`items[].freight_unit_cents` 是「每单位多少分」，
+ * 与客户商品运费规则的 `unit_cents` 同一口径；合计金额一律以 /api/quote 的
+ * `freight_cents` 为准，前端只做输入校验与「有没有手填」的判定。
+ */
+export function parseFreightInput(text) {
+  const raw = String(text ?? '').trim()
+  if (raw === '') return { empty: true, cents: null, invalid: false }
+  // 非负、最多两位小数；不接受「1.234」这类超过分精度的输入，避免静默四舍五入。
+  if (!/^\d{1,6}(?:\.\d{1,2})?$/.test(raw)) return { empty: false, cents: null, invalid: true }
+  return { empty: false, cents: Math.round(Number(raw) * 100), invalid: false }
+}
+
+/**
+ * 运费输入框的状态机：
+ * - invalid：格式不对，提示改；
+ * - 空输入：回落到规则值（有规则）或 0，不算手填；
+ * - 有值：算手填；命中规则且与规则不同时 conflict 为真（输入框爆红，但仍可提交）。
+ * `ruleKnown` 表示后端已经按新契约返回了运费来源；旧后端没有这些字段时不做「命中/未命中」判断。
+ */
+export function freightInputState({ ruleUnitCents = null, ruleKnown = false, ruleSource = null, text = '' } = {}) {
+  const parsed = parseFreightInput(text)
+  // `freight_source` 是后端给的权威口径：'rule' 表示命中规则（0 元规则也算命中），'none' 表示查不到规则。
+  // 旧后端没有来源字段时退回「单价大于 0 才算命中」，与接口升级前的表现保持一致。
+  const hasRule = ruleKnown && ruleUnitCents != null
+    && (ruleSource != null ? ruleSource === 'rule' : ruleUnitCents > 0)
+  if (parsed.invalid) {
+    // 输入非法时也要保留「有没有命中规则」，否则提示会被误写成「没有规则」。
+    return { cents: null, overridden: false, conflict: false, invalid: true, hasRule, tone: 'invalid',
+      hint: '运费请填写非负数字，最多两位小数，改好之前不能加入明细' }
+  }
+  if (parsed.empty) {
+    if (!ruleKnown) {
+      return { cents: null, overridden: false, conflict: false, invalid: false, hasRule: false, tone: 'neutral', hint: '' }
+    }
+    if (!hasRule) {
+      return { cents: 0, overridden: false, conflict: false, invalid: false, hasRule: false, tone: 'none',
+        hint: '该客户此商品没有运费规则，可手动填写' }
+    }
+    return { cents: ruleUnitCents, overridden: false, conflict: false, invalid: false, hasRule: true, tone: 'rule',
+      hint: '按规则 ' + moneyText(ruleUnitCents) + '/单位，留空即按规则计算' }
+  }
+  const conflict = hasRule && parsed.cents !== ruleUnitCents
+  if (!ruleKnown) {
+    return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: false, tone: 'manual',
+      hint: '按手动值 ' + moneyText(parsed.cents) + '/单位计算' }
+  }
+  if (!hasRule) {
+    return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: false, tone: 'manual',
+      hint: '该客户此商品没有运费规则，将按手动值 ' + moneyText(parsed.cents) + '/单位计算' }
+  }
+  if (!conflict) {
+    return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: true, tone: 'rule',
+      hint: '与规则一致 ' + moneyText(ruleUnitCents) + '/单位' }
+  }
+  return { cents: parsed.cents, overridden: true, conflict: true, invalid: false, hasRule: true, tone: 'conflict',
+    hint: '已命中规则 ' + moneyText(ruleUnitCents) + '/单位，手动值将覆盖' }
+}
+
+/**
+ * 「加入明细」前的统一校验（Issue #25 B3）：按顺序给出第一条拦截原因和应该聚焦的输入。
+ * 运费格式不合法时绝不静默按规则价落行，必须先改好输入。
+ */
+export function confirmLineGuard({ product = null, gift = false, canManual = false, quantity = null,
+  priceCents = null, freightState = null, needsTerms = false, reason = '', duplicateMessage = '' } = {}) {
+  if (!product) return { ok: false, error: '请先选择商品', focus: null }
+  if (duplicateMessage) return { ok: false, error: duplicateMessage, focus: null }
+  if (!Number.isInteger(quantity) || quantity < 1) return { ok: false, error: '数量必须是大于 0 的整数', focus: 'quantity' }
+  if (gift && !canManual) return { ok: false, error: '当前账号没有手工搭赠权限', focus: null }
+  if (canManual && !gift && priceCents == null) return { ok: false, error: '请填写大于 0 的成交单价', focus: 'price' }
+  if (!gift && freightState?.invalid) {
+    return { ok: false, error: '运费格式不对：请填写非负数字，最多两位小数', focus: 'freight' }
+  }
+  if (needsTerms && !String(reason ?? '').trim()) {
+    return { ok: false, error: gift ? '请填写搭赠审批原因' : '手改单价需要填写审批原因', focus: 'reason' }
+  }
+  return { ok: true, error: '', focus: null }
+}
+
+/** 只有用户真的填了合法值才把运费带进请求；留空回落到规则值，不发送该字段。 */
+export function freightRequestValue(state) {
+  if (!state || state.invalid || !state.overridden) return undefined
+  return state.cents == null ? undefined : state.cents
+}
+
+/**
+ * 一行实际采用的运费：优先新契约的行级字段，旧后端回退到 `contract_detail` 里的映射值
+ * （那里本来就是写入合同的合计运费/单件运费），保证界面在接口未升级时仍能显示。
+ */
+export function lineFreightOf(quoteLine, quantity = null) {
+  const detail = quoteLine?.contract_detail ?? null
+  const pick = (value, fallback) => (typeof value === 'number' && Number.isFinite(value) ? value
+    : typeof fallback === 'number' && Number.isFinite(fallback) ? fallback : null)
+  const totalCents = pick(quoteLine?.freight_cents, detail?.freight_total_cents)
+  const quantityValue = Number.isInteger(quantity) ? quantity
+    : Number.isInteger(quoteLine?.quantity) ? quoteLine.quantity : null
+  // 后端只给手填行回填每单位值（规则行的 freight_unit_cents 省略），规则行用
+  // 「行合计 ÷ 数量」还原每单位价，避免把已生效的规则运费显示成「—」。
+  const declaredUnit = pick(quoteLine?.freight_unit_cents, detail?.freight_unit_cents)
+  const unitCents = declaredUnit != null ? declaredUnit
+    : totalCents != null && quantityValue != null && quantityValue > 0
+      ? Math.round(totalCents / quantityValue) : null
+  const declared = quoteLine?.freight_source
+  const source = declared === 'manual' || declared === 'rule' || declared === 'none'
+    ? declared
+    : (totalCents != null && totalCents > 0 ? 'rule' : 'none')
+  return { unitCents, totalCents, source }
+}
+
+export function freightSourceLabel(source) {
+  if (source === 'manual') return '手动'
+  if (source === 'rule') return '规则'
+  if (source === 'none') return '不收运费'
+  return ''
+}
+
+/**
+ * 明细展开区的运费口径说明：来源、每单位金额、数量与合计，手动运费额外标注「覆盖规则」。
+ * 只做文案拼装，数值来自试算结果。
+ */
+export function freightLineText(freight, quantity = null) {
+  if (!freight) return ''
+  const { unitCents, totalCents, source } = freight
+  if (totalCents == null) return ''
+  const label = freightSourceLabel(source)
+  const pieces = []
+  if (unitCents != null) pieces.push((label && source !== 'none' ? label + '运费 ' : '运费 ') + moneyText(unitCents) + '/单位')
+  if (quantity != null && Number(quantity) > 0) pieces.push('× ' + Number(quantity))
+  pieces.push('= ' + moneyText(totalCents))
+  const base = pieces.join(' ')
+  return source === 'manual' ? base + '（覆盖规则运费）' : base
+}
