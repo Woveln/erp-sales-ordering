@@ -27,6 +27,9 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [templateNote, setTemplateNote] = useState('')
+  // 每次预览请求领一张号；关闭弹窗或发起新请求都会作废旧号，
+  // 晚到的响应既不能写回预览，也不能把 busy 留在 true 上锁死控件。
+  const requestRef = useRef(0)
 
   useEffect(() => {
     const node = ref.current
@@ -43,9 +46,12 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     body.scrollTop = node.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop
   }, [preview])
 
-  // 每次打开都从干净状态开始：上次的预览和结果不能带到下一次导入。
+  // 每次关闭都从干净状态开始：上次的预览和结果不能带到下一次导入。
+  // 同时作废在途请求并解锁——关窗时若正好有一次预览在飞，busy 会一直留着把控件禁用。
   useEffect(() => {
     if (open) return
+    requestRef.current += 1
+    setBusy(false)
     setFileName(''); setContent(''); setPreview(null); setOverwrite(false)
     setResult(null); setError(''); setTemplateNote('')
   }, [open])
@@ -79,25 +85,43 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     finally { setBusy(false) }
   }
 
+  async function fetchPreview() {
+    const ticket = ++requestRef.current
+    setBusy(true)
+    try {
+      const next = await api(previewPath, { content, overwrite })
+      if (ticket !== requestRef.current) return
+      setPreview(next); setError('')
+    } catch (err) {
+      if (ticket !== requestRef.current) return
+      setPreview(null); setError(err.message)
+    } finally {
+      if (ticket === requestRef.current) setBusy(false)
+    }
+  }
+
   async function runPreview() {
     if (!canPreviewImport(content)) { setError('请先选择 CSV 文件或粘贴内容'); return }
-    setBusy(true); setError(''); setResult(null)
-    try {
-      setPreview(await api(previewPath, { content, overwrite }))
-    } catch (err) { setPreview(null); setError(err.message) }
-    finally { setBusy(false) }
+    setError(''); setResult(null)
+    await fetchPreview()
   }
 
   async function runConfirm() {
     if (!preview) { setError('请先预览，确认无误后再导入'); return }
+    const ticket = ++requestRef.current
     setBusy(true); setError('')
     try {
       const done = await api(confirmPath, { content, overwrite })
+      if (ticket !== requestRef.current) return
       setResult(done)
       setPreview(null)
       if (onImported) onImported()
-    } catch (err) { setError(err.message) }
-    finally { setBusy(false) }
+    } catch (err) {
+      if (ticket !== requestRef.current) return
+      setError(err.message)
+    } finally {
+      if (ticket === requestRef.current) setBusy(false)
+    }
   }
 
   function clearAll() {
@@ -111,14 +135,8 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
   // 勾选/取消「覆盖已存在规则」会改变冲突行的判定，已有预览必须按新口径重算，
   // 否则会出现「界面写更新 0、确认却更新 1」的错位。
   useEffect(() => {
-    if (!preview) return
-    let stale = false
-    setBusy(true)
-    api(previewPath, { content, overwrite })
-      .then(next => { if (!stale) { setPreview(next); setError('') } })
-      .catch(err => { if (!stale) { setPreview(null); setError(err.message) } })
-      .finally(() => { if (!stale) setBusy(false) })
-    return () => { stale = true }
+    if (!open || !preview) return
+    fetchPreview()
     // 只在覆盖开关变化时重算；content 变化本身会清掉预览。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [overwrite])
