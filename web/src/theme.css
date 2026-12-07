@@ -366,3 +366,11 @@ textarea { block-size: auto; }
 .add-line-button:hover:not(:disabled) { background: rgb(0 0 0 / 3%); }
 .add-line-button:disabled { color: var(--muted); border-color: var(--border); }
 .line-picker .muted { font-size: 0.75rem; }
+
+/* ---------- 订单详情：宽内容只在自身区域横向滚动，不让整个弹窗左右晃 ---------- */
+/* 字段预览里的 8 列明细表 + JSON 会把 dialog body 撑宽，横向滚动后左侧内容被推出可视区。 */
+.order-dialog-body { overflow-x: hidden; }
+.preview { overflow-x: auto; }
+.preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.detail-status { min-inline-size: 40rem; }
+.detail-status td:last-child { min-inline-size: 12rem; }
