@@ -71,6 +71,29 @@ pub(super) struct ManualFilter {
     offset: Option<i64>,
 }
 
+impl ManualFilter {
+    /// 从查询串解析筛选条件；非法值给中文错误，不要落到 axum 的英文 400。
+    pub(super) fn from_query(params: &HashMap<String, String>) -> Result<Self> {
+        fn number(name: &str, raw: Option<&String>) -> Result<Option<i64>> {
+            match raw
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+            {
+                None => Ok(None),
+                Some(value) => value
+                    .parse::<i64>()
+                    .map(Some)
+                    .map_err(|_| Error::bad(format!("{name}须为整数").as_str())),
+            }
+        }
+        Ok(Self {
+            customer_id: number("customer_id", params.get("customer_id"))?,
+            product_id: number("product_id", params.get("product_id"))?,
+            offset: number("offset", params.get("offset"))?,
+        })
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct ManualEntry {
     id: i64,
@@ -294,9 +317,10 @@ pub(super) async fn remove(
 pub(super) async fn list_manual(
     user: Identity,
     State(state): State<AppState>,
-    Query(filter): Query<ManualFilter>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<ManualPage>> {
     rules::require_admin(user)?;
+    let filter = ManualFilter::from_query(&params)?;
     let offset = filter.offset.unwrap_or(0);
     if !(0..=i64::MAX - PAGE_SIZE).contains(&offset) {
         return Err(Error::bad("手填运费分页参数无效"));

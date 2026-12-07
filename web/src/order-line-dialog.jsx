@@ -291,9 +291,14 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     </div>
     <div className="order-dialog-foot">
       <button type="button" className="button secondary" onClick={() => ref.current?.close()}>取消</button>
+      <span className="button-slot" onMouseDown={(event) => {
+        // 禁用的按钮收不到事件，点到它身上时把焦点送回运费输入，别落到 body。
+        if (freightInvalid) { event.preventDefault(); freightRef.current?.focus() }
+      }}>
       <button type="button" className="button primary" disabled={disabled || !product || freightInvalid}
         aria-disabled={disabled || !product || freightInvalid ? 'true' : undefined}
         title={commentOnFreight || undefined} onClick={confirm}>加入明细</button>
+      </span>
     </div>
   </dialog>
 }

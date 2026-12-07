@@ -132,7 +132,7 @@ export function FreightManagement({ api, useResource }) {
     </section>
     <section className="card">
       <div className="card-title"><h2>手动录入记录</h2>
-        <p className="muted">开单时在添加商品弹窗里手填的每单位运费会记在这里，便于日后采纳成正式规则。采纳前请确认该客户此商品确实按这个价格计运费。</p></div>
+        <p className="muted">开单时在添加商品弹窗里手填的每单位运费会记在这里，便于日后设为正式规则。每个订单只保留最近一次成功提交的手填值：退回重提会替换成最新值，取消手填会清空该订单的记录。设为规则前请确认该客户此商品确实按这个价格计运费。</p></div>
       <div className="table-scroll" role="region" aria-label="手动录入的运费记录" tabIndex={0}>
         <table><thead><tr><th scope="col">时间</th><th scope="col">订单号</th><th scope="col">客户</th>
           <th scope="col">商品</th><th scope="col" className="numeric">手填单价（元/单位）</th>
