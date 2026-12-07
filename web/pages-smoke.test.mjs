@@ -326,3 +326,49 @@ test('#25 开单页把 freight_unit_cents 带进 items 与草稿，且只在手�
   assert.match(source, /freight_unit_cents: item\.freight_unit_cents \?\? null/)
   assert.match(source, /function addLineFromDialog\(\{ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents: freightUnitCents/)
 })
+
+test('#30 运费清单有「批量导入」入口，弹窗含模板下载与文件/粘贴两步', () => {
+  const list = ui.renderFreightManagement()
+  assert.match(list, /批量导入/)
+  // 弹窗常挂在清单页里，SSR 能渲染出标题就说明 import 与结构都在。
+  assert.match(list, /批量导入运费规则/)
+  const html = ui.renderFreightImportDialog()
+  assert.match(html, /批量导入运费规则/)
+  assert.match(html, /1\. 下载模板/)
+  assert.match(html, /下载 CSV 模板/)
+  assert.match(html, /2\. 选择文件或粘贴内容/)
+  assert.match(html, /type="file"/)
+  assert.match(html, /customer_code,product_code,unit_price/)
+  assert.match(html, />预览</)
+  // 没有内容时预览按钮禁用，避免空提交。
+  assert.match(html, /disabled=""[^>]*>预览</)
+  // 初始不展示预览表与确认按钮。
+  assert.doesNotMatch(html, /3\. 预览与确认/)
+  assert.doesNotMatch(html, /覆盖已存在的规则/)
+})
+
+test('#30 导入预览按五种状态显示标签、兜底名称与冲突灰显', () => {
+  const html = ui.renderFreightImportPreview()
+  assert.match(html, /3\. 预览与确认/)
+  assert.match(html, /共 5 行：新增 1、更新 1、无变化 1、冲突 1、错误 1/)
+  // 状态用现有 badge 组件类，五种状态各有配色。
+  for (const tone of ['new', 'update', 'unchanged', 'conflict', 'error']) {
+    assert.match(html, new RegExp('badge freight-' + tone))
+  }
+  for (const label of ['新增', '更新', '无变化', '冲突', '错误']) assert.match(html, new RegExp('>' + label + '<'))
+  // 名称缺失时按编号兜底，单价按元展示，缺价为「—」。
+  assert.match(html, /未知客户（C003）/)
+  assert.match(html, /未知商品（NOPE）/)
+  assert.match(html, /¥1\.20/)
+  assert.match(html, /找不到客户编号 C999/)
+  // 未勾覆盖：冲突行灰显并注明会跳过，勾选框默认不勾。
+  assert.match(html, /class="is-skipped"/)
+  assert.match(html, /未勾选覆盖：冲突的 1 行会被跳过，现有规则不变。/)
+  assert.match(html, /覆盖已存在的规则（冲突行会被覆盖）/)
+  assert.doesNotMatch(html, /checked=""/)
+  // 勾上覆盖后冲突行不再灰显，说明改为覆盖口径。
+  const overwritten = ui.renderFreightImportPreviewOverwrite()
+  assert.match(overwritten, /已勾选覆盖：冲突的 1 行会覆盖现有规则。/)
+  assert.doesNotMatch(overwritten, /class="is-skipped"/)
+  assert.match(overwritten, /checked=""/)
+})

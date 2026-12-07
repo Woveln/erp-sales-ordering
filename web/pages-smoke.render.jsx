@@ -11,6 +11,7 @@ import { visibleNavigationGroups } from './src/navigation.js'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 import { ManualTermsSummary } from './src/manual-summary.jsx'
 import { FreightManagement } from './src/freight-management.jsx'
+import { FreightImportDialog, FreightImportPreview } from './src/freight-import.jsx'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
 const api = async () => ({})
@@ -275,4 +276,33 @@ export function renderFreightManagementEmpty() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual') ? { records: [] }
     : String(path).startsWith('/admin/freight') ? { rates: [] } : [], error: null, refresh: () => {} })
   return renderToString(<FreightManagement api={api} useResource={useResource} />)
+}
+
+// #30 批量导入：弹窗静态结构（模板下载 + 文件/粘贴 + 预览入口）。
+export function renderFreightImportDialog() {
+  return renderToString(<FreightImportDialog open api={api} onClose={() => {}} disabled={false} />)
+}
+
+// #30 批量导入：预览表固定五种状态各一行，含未勾覆盖时的灰显与错误说明。
+const freightImportRows = [
+  { line: 2, customer_code: 'C001', customer_name: '禾川商贸（模拟）', product_code: 'DEMO-001',
+    product_name: '荞麦窝窝头', unit_price_cents: 120, status: 'new' },
+  { line: 3, customer_code: 'C002', customer_name: '禾川商贸（模拟）', product_code: 'DEMO-002',
+    product_name: '红糖馒头', unit_price_cents: 85, status: 'update' },
+  { line: 4, customer_code: 'C003', customer_name: null, product_code: 'DEMO-001',
+    product_name: null, unit_price_cents: 100, status: 'unchanged' },
+  { line: 5, customer_code: 'C004', customer_name: '禾川商贸（模拟）', product_code: 'DEMO-002',
+    product_name: '红糖馒头', unit_price_cents: 60, status: 'conflict' },
+  { line: 6, customer_code: 'C999', customer_name: null, product_code: 'NOPE',
+    product_name: null, unit_price_cents: null, status: 'error', message: '找不到客户编号 C999' },
+]
+const freightImportSummary = { total: 5, new: 1, update: 1, unchanged: 1, conflict: 1, error: 1 }
+
+export function renderFreightImportPreview() {
+  return renderToString(<FreightImportPreview rows={freightImportRows} summary={freightImportSummary} />)
+}
+
+export function renderFreightImportPreviewOverwrite() {
+  return renderToString(<FreightImportPreview rows={freightImportRows} summary={freightImportSummary}
+    overwrite={true} />)
 }
