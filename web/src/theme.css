@@ -420,4 +420,8 @@ textarea { block-size: auto; }
 @media (max-width: 47.999rem) {
   .order-entry-lite .wide-field { grid-column: 1 / -1; }
   .order-entry-lite .editor-summary { position: static; }
+  /* 保持数量、完整金额与行操作的可读宽度；只在现有表格容器内横滚。 */
+  .order-entry-lite .order-lines-scroll { max-inline-size: 100%; overflow-x: auto; }
+  .order-entry-lite .order-lines { min-inline-size: 70rem; }
+  .order-entry-lite .order-lines .quantity input { min-inline-size: 7rem; }
 }

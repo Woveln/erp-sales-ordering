@@ -12,6 +12,7 @@ import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
 import { ManualTermsSummary } from './manual-summary.jsx'
 import { OrderEntryHelp } from './order-entry-help.jsx'
+import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
@@ -264,9 +265,10 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     unit_id: item.unit_id ?? null, note: item.note?.trim() ?? '', points: Number(item.points || 0),
     ...(item.freight_unit_cents != null ? { freight_unit_cents: item.freight_unit_cents } : {}) })
   const lineInput = itemInput
+  const discount = parseOrderDiscount(header.discount_value, header.discount_mode)
   const headerInput = () => ({
     ...header,
-    discount_value: moneyCents(header.discount_value || '0'),
+    discount_value: discount.value,
     invoice_type: header.invoice_type.trim() || null,
   })
   const input = () => ({
@@ -277,7 +279,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     items: items.map(itemInput), remark,
     manual_terms: manualInput(),
   })
-  const canQuote = !!currentCustomer && items.length > 0
+  const canQuote = !!currentCustomer && items.length > 0 && !discount.error
   const quoteInput = canQuote ? input() : null
   const quoteKey = quoteInput ? JSON.stringify(quoteInput) : ''
   const quoteTriggerKey = quoteInput ? quoteKey : JSON.stringify({
@@ -285,7 +287,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     product_ids: items.map(item => item.product_id),
     invoice_type: header.invoice_type,
   })
-  const quoteReady = !!quote && quoteStatus === 'ready' && quoteResultKey === quoteKey
+  const quoteReady = !discount.error && !!quote && quoteStatus === 'ready' && quoteResultKey === quoteKey
   const { byProduct: lineErrorsByProduct, unplaced: unplacedLineErrors } = collectLineErrors(lineErrors, items)
 
   // 行级错误就地展示：能落到行的错误不进顶部；定位不到行的才回退到顶层文案。
@@ -345,6 +347,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   // 弹窗预览：把「当前明细 + 待加入的一行」按同一套入参试算，右侧只读展示后端返回的合同明细字段。
   async function previewLine({ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents, reason }) {
     if (!currentCustomer) throw new Error('请先选择订货客户')
+    if (discount.error) throw new Error(discount.error)
     const id = Number(picked.id)
     const base = manualInput() ?? { prices: [], gifts: [], reason: manual.reason }
     const prices = base.prices.filter(entry => entry.product_id !== id)
@@ -418,6 +421,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     change(() => setManual(previous => removeManualGift(previous, line.product_id)))
   }
   async function submitOrder() {
+    if (discount.error) { setError(discount.error); return }
     setBusy(true)
     setError('')
     try {
@@ -456,6 +460,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     finally { setBusy(false) }
   }
   async function saveDraft() {
+    if (discount.error) { setError(discount.error); return }
     setBusy(true)
     setError('')
     setDraftSaved('')
@@ -576,8 +581,10 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
           </select></label>
           <label>{header.discount_mode === 'amount' ? '优惠金额（元）' : '折扣比例（%）'}
             <input inputMode="decimal" maxLength={12} value={header.discount_value} disabled={busy}
+              aria-invalid={!!discount.error} aria-describedby={discount.error ? 'order-discount-error' : undefined}
               placeholder={header.discount_mode === 'amount' ? '0.00' : '例如 95 表示 95%'}
               onChange={event => change(() => setHeader({ ...header, discount_value: event.target.value }))} />
+            {discount.error && <small id="order-discount-error" className="error" role="alert">{discount.error}</small>}
           </label>
           <label><span>本单票据类型<span className="required-mark" aria-label="必填">*</span></span>
             <select required value={invoiceOptions ? selectedInvoice?.name ?? '' :
@@ -644,7 +651,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         {quoteStatus === 'error' && canQuote && <button type="button" className="button secondary" disabled={busy}
           onClick={() => change(() => setQuoteRetry(value => value + 1))}>重新试算</button>}
         {draftSaved && <p className="muted" role="status">{draftSaved}</p>}
-        {canDraft && <button className="button secondary" disabled={busy || (!canManual && !!previousTerms) || (!customer && !remark.trim())}
+        {canDraft && <button className="button secondary" disabled={busy || !!discount.error || (!canManual && !!previousTerms) || (!customer && !remark.trim())}
           onClick={saveDraft}>保存草稿</button>}
         <button className="button primary" disabled={!quoteReady || !invoiceReady || busy || (delivery && loadingProfile) || (!canManual && !!previousTerms)}
           onClick={submitOrder}>
@@ -1503,7 +1510,9 @@ function Workspace({ identity, signOut, notice }) {
           onClose={() => { setOrderId(null); setReportRefresh(value => value + 1) }} />}
         {returned && <OrderEditor key={returned.order.return_revision} returned={returned} customerId={identity.customer_id}
           canManual={identity.can_use_manual_terms} canSubmitContract={identity.can_submit_contract} username={identity.username}
-          onCancel={() => setReturned(null)} onSaved={() => setReturned(null)} />}
+          onCancel={() => setReturned(null)} onSaved={() => {
+            setReturned(null); setReportRefresh(value => value + 1)
+          }} />}
         {repeated && <OrderEditor repeated={repeated} customerId={identity.customer_id} canDraft={canDraft}
           canManual={identity.can_use_manual_terms} canSubmitContract={identity.can_submit_contract} username={identity.username}
           onCancel={() => setRepeated(null)} onSaved={saved => {
