@@ -30,14 +30,24 @@ function fallbackName(kind, code) {
   return value ? '未知' + kind + '（' + value + '）' : '未知' + kind
 }
 
+/**
+ * 档案匹配上时名称与编号一起显示（名称 · 编号），只填名称也能看到对应编号；
+ * 名称缺失才用编号兜底，两者都缺才显示「未知客户/商品」。
+ */
+function importRowLabel(kind, name, code) {
+  const label = String(name ?? '').trim()
+  const value = String(code ?? '').trim()
+  if (label && value) return label + ' · ' + value
+  if (label) return label
+  return fallbackName(kind, value)
+}
+
 export function importRowCustomer(row) {
-  const name = String(row?.customer_name ?? '').trim()
-  return name || fallbackName('客户', row?.customer_code)
+  return importRowLabel('客户', row?.customer_name, row?.customer_code)
 }
 
 export function importRowProduct(row) {
-  const name = String(row?.product_name ?? '').trim()
-  return name || fallbackName('商品', row?.product_code)
+  return importRowLabel('商品', row?.product_name, row?.product_code)
 }
 
 /** 单价（元）：后端给整数分；缺值显示「—」，不显示 0.00 以免被读成免费。 */
@@ -64,7 +74,13 @@ export function importSummaryText(summary) {
 /** 勾选框下方的说明：冲突行到底会跳过还是覆盖。 */
 export function importSkipNote(overwrite, summary) {
   const conflicts = Number(summary?.conflict) || 0
-  if (overwrite) return '已勾选覆盖：冲突的 ' + conflicts + ' 行会覆盖现有规则。'
+  if (overwrite) {
+    // 勾选覆盖后后端会把冲突行直接算成「更新」，所以文案要看 update 而不是 conflict。
+    const updates = Number(summary?.update) || 0
+    return updates > 0
+      ? '已勾选覆盖：' + updates + ' 行会覆盖现有规则。'
+      : '已勾选覆盖：有冲突的行会被覆盖。'
+  }
   return conflicts > 0
     ? '未勾选覆盖：冲突的 ' + conflicts + ' 行会被跳过，现有规则不变。'
     : '未勾选覆盖：有冲突的行会被跳过。'

@@ -368,7 +368,7 @@ test('#30 导入预览按五种状态显示标签、兜底名称与冲突灰显'
   assert.doesNotMatch(html, /checked=""/)
   // 勾上覆盖后冲突行不再灰显，说明改为覆盖口径。
   const overwritten = ui.renderFreightImportPreviewOverwrite()
-  assert.match(overwritten, /已勾选覆盖：冲突的 1 行会覆盖现有规则。/)
+  assert.match(overwritten, /已勾选覆盖：1 行会覆盖现有规则。/)
   assert.doesNotMatch(overwritten, /class="is-skipped"/)
   assert.match(overwritten, /checked=""/)
 })

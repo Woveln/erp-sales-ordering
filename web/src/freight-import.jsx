@@ -17,6 +17,7 @@ const TEMPLATE_FILE = '客户商品运费规则模板.csv'
 export function FreightImportDialog({ open, onClose, api, sessionFetch, onImported, disabled = false }) {
   const ref = useRef(null)
   const bodyRef = useRef(null)
+  const fileRef = useRef(null)
   const previewRef = useRef(null)
   const [fileName, setFileName] = useState('')
   const [content, setContent] = useState('')
@@ -82,7 +83,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     if (!canPreviewImport(content)) { setError('请先选择 CSV 文件或粘贴内容'); return }
     setBusy(true); setError(''); setResult(null)
     try {
-      setPreview(await api(previewPath, { content }))
+      setPreview(await api(previewPath, { content, overwrite }))
     } catch (err) { setPreview(null); setError(err.message) }
     finally { setBusy(false) }
   }
@@ -101,9 +102,26 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
 
   function clearAll() {
     setContent(''); setFileName(''); setPreview(null); setResult(null); setError(''); setTemplateNote('')
+    // 原生 file input 不会随受控 state 复位，不清掉会让人以为还在用上一份文件。
+    if (fileRef.current) fileRef.current.value = ''
     // 「重新开始」回到默认口径：不能把上一次的覆盖选择带进下一次导入。
     setOverwrite(false)
   }
+
+  // 勾选/取消「覆盖已存在规则」会改变冲突行的判定，已有预览必须按新口径重算，
+  // 否则会出现「界面写更新 0、确认却更新 1」的错位。
+  useEffect(() => {
+    if (!preview) return
+    let stale = false
+    setBusy(true)
+    api(previewPath, { content, overwrite })
+      .then(next => { if (!stale) { setPreview(next); setError('') } })
+      .catch(err => { if (!stale) { setPreview(null); setError(err.message) } })
+      .finally(() => { if (!stale) setBusy(false) })
+    return () => { stale = true }
+    // 只在覆盖开关变化时重算；content 变化本身会清掉预览。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [overwrite])
 
   const rows = Array.isArray(preview?.rows) ? preview.rows : []
   const summary = preview?.summary ?? null
@@ -138,7 +156,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
       <section className="freight-import-step">
         <h2>2. 选择文件或粘贴内容</h2>
         <div className="freight-import-inputs">
-          <label>CSV 文件<input type="file" accept=".csv,text/csv" disabled={busy || disabled}
+          <label>CSV 文件<input ref={fileRef} type="file" accept=".csv,text/csv" disabled={busy || disabled}
             onChange={pickFile} /></label>
           <label>或直接粘贴 CSV 内容<textarea rows={6} value={content} disabled={busy || disabled}
             placeholder={'customer_code,customer_name,product_code,product_name,unit_price\nKH001,,DEMO-001,,1.20'}

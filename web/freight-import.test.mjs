@@ -18,11 +18,13 @@ test('导入状态映射：五种状态各有中文标签与 badge 类，未知�
 })
 
 test('客户/商品名称缺失时用编号兜底，读到空白也算缺失', () => {
-  assert.equal(importRowCustomer({ customer_code: 'KH001', customer_name: '禾川商贸（模拟）' }), '禾川商贸（模拟）')
+  assert.equal(importRowCustomer({ customer_code: 'KH001', customer_name: '禾川商贸（模拟）' }), '禾川商贸（模拟） · KH001')
   assert.equal(importRowCustomer({ customer_code: 'KH001', customer_name: null }), '未知客户（KH001）')
   assert.equal(importRowCustomer({ customer_code: 'KH001', customer_name: '   ' }), '未知客户（KH001）')
   assert.equal(importRowCustomer({}), '未知客户')
   assert.equal(importRowProduct({ product_code: 'DEMO-002', product_name: null }), '未知商品（DEMO-002）')
+  // 名称与编号都在时两者一起展示，只填名称的导入行也能看到对应编号。
+  assert.equal(importRowProduct({ product_code: 'DEMO-001', product_name: '荞麦窝窝头' }), '荞麦窝窝头 · DEMO-001')
   assert.equal(importRowProduct({ product_code: '' }), '未知商品')
 })
 
@@ -50,7 +52,10 @@ test('预览摘要把五种状态的计数都列出来', () => {
 test('未勾选覆盖时提示冲突行会跳过，勾选后提示会覆盖', () => {
   assert.match(importSkipNote(false, { conflict: 2 }), /会被跳过/)
   assert.match(importSkipNote(false, { conflict: 2 }), /冲突的 2 行/)
-  assert.match(importSkipNote(true, { conflict: 2 }), /会覆盖/)
+  assert.match(importSkipNote(true, { conflict: 1, update: 1 }), /1 行会覆盖/)
+  // 勾选后重算的预览把冲突行算成「更新」，文案必须跟着更新数走。
+  assert.match(importSkipNote(true, { conflict: 0, update: 2 }), /2 行会覆盖/)
+  assert.match(importSkipNote(true, { conflict: 0, update: 0 }), /有冲突的行会被覆盖/)
   assert.match(importSkipNote(false, { conflict: 0 }), /有冲突的行会被跳过/)
   assert.equal(importRowSkipNote(), '未勾选覆盖，确认时会跳过')
   assert.equal(importRowSkipped({ status: 'conflict' }, false), true)
