@@ -11,6 +11,8 @@ import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
 import { ManualTermsSummary } from './manual-summary.jsx'
+import { OrderEntryHelp } from './order-entry-help.jsx'
+import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
@@ -183,9 +185,11 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     // eslint 不启用；items 初次恢复后 product.units 缺失时才请求，setItems 内部再判一次避免覆盖用户后续编辑。
   }, [customerId, customer?.id, restoredKey])
   const [remark, setRemark] = useState(draft?.remark ?? copyFrom?.order.remark ?? '')
+  // 首次聚焦后保持展开，避免失焦收缩让下方按钮在点击过程中移位。
+  const [remarkExpanded, setRemarkExpanded] = useState(false)
   const priorHeader = draft?.header ?? copyFrom?.snapshot.header ?? {}
   const [header, setHeader] = useState(() => ({
-    date: priorHeader.date ?? todayDate(), department: priorHeader.department ?? '',
+    date: todayDate(), department: priorHeader.department ?? '',
     salesperson: priorHeader.salesperson ?? username, business_type: priorHeader.business_type ?? '正常',
     recipient: priorHeader.recipient ?? '', recipient_phone: priorHeader.recipient_phone ?? '',
     discount_mode: priorHeader.discount_mode ?? 'amount',
@@ -204,6 +208,8 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [quote, setQuote] = useState(null)
   const [quoteResultKey, setQuoteResultKey] = useState('')
   const [quoteStatus, setQuoteStatus] = useState('idle')
+  const [quoteRetry, setQuoteRetry] = useState(0)
+  const [helpOpen, setHelpOpen] = useState(false)
   // 最近一次试算/提交失败带回来的行级错误；能落到行的提示就地显示，不进顶部。
   const [lineErrors, setLineErrors] = useState([])
   // 添加入口改成弹窗；展开态按行记在本地，试算重算后不塌陷（Issue #14）。
@@ -216,6 +222,21 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [requestId, setRequestId] = useState(() => newId())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  // 新单、草稿、复制和退回重提均使用北京时间当日；跨日后重新试算。
+  useEffect(() => {
+    if (busy) return
+    const syncDate = () => {
+      const date = todayDate()
+      setHeader(previous => previous.date === date ? previous : { ...previous, date })
+    }
+    syncDate()
+    const timer = window.setInterval(syncDate, 30000)
+    window.addEventListener('focus', syncDate)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', syncDate)
+    }
+  }, [busy])
   const invoiceCatalog = useResource('/invoice-options')
   const invoiceOptions = invoiceCatalog.value?.options
   const selectedInvoice = findInvoiceOption(invoiceOptions, header.invoice_type, header.invoice_tax_rate)
@@ -244,9 +265,10 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     unit_id: item.unit_id ?? null, note: item.note?.trim() ?? '', points: Number(item.points || 0),
     ...(item.freight_unit_cents != null ? { freight_unit_cents: item.freight_unit_cents } : {}) })
   const lineInput = itemInput
+  const discount = parseOrderDiscount(header.discount_value, header.discount_mode)
   const headerInput = () => ({
     ...header,
-    discount_value: moneyCents(header.discount_value || '0'),
+    discount_value: discount.value,
     invoice_type: header.invoice_type.trim() || null,
   })
   const input = () => ({
@@ -257,7 +279,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     items: items.map(itemInput), remark,
     manual_terms: manualInput(),
   })
-  const canQuote = !!currentCustomer && items.length > 0
+  const canQuote = !!currentCustomer && items.length > 0 && !discount.error
   const quoteInput = canQuote ? input() : null
   const quoteKey = quoteInput ? JSON.stringify(quoteInput) : ''
   const quoteTriggerKey = quoteInput ? quoteKey : JSON.stringify({
@@ -265,7 +287,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     product_ids: items.map(item => item.product_id),
     invoice_type: header.invoice_type,
   })
-  const quoteReady = !!quote && quoteStatus === 'ready' && quoteResultKey === quoteKey
+  const quoteReady = !discount.error && !!quote && quoteStatus === 'ready' && quoteResultKey === quoteKey
   const { byProduct: lineErrorsByProduct, unplaced: unplacedLineErrors } = collectLineErrors(lineErrors, items)
 
   // 行级错误就地展示：能落到行的错误不进顶部；定位不到行的才回退到顶层文案。
@@ -311,7 +333,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       active = false
       window.clearTimeout(timer)
     }
-  }, [quoteTriggerKey])
+  }, [quoteTriggerKey, quoteRetry])
 
   function change(fn) {
     fn()
@@ -325,6 +347,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   // 弹窗预览：把「当前明细 + 待加入的一行」按同一套入参试算，右侧只读展示后端返回的合同明细字段。
   async function previewLine({ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents, reason }) {
     if (!currentCustomer) throw new Error('请先选择订货客户')
+    if (discount.error) throw new Error(discount.error)
     const id = Number(picked.id)
     const base = manualInput() ?? { prices: [], gifts: [], reason: manual.reason }
     const prices = base.prices.filter(entry => entry.product_id !== id)
@@ -398,9 +421,14 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     change(() => setManual(previous => removeManualGift(previous, line.product_id)))
   }
   async function submitOrder() {
+    if (discount.error) { setError(discount.error); return }
     setBusy(true)
     setError('')
     try {
+      if (header.date !== todayDate()) {
+        change(() => setHeader(previous => ({ ...previous, date: todayDate() })))
+        throw new Error('已进入新的开单日期，正在重新试算，请稍后提交')
+      }
       if (delivery && !address.trim()) throw new Error('请填写本次订单的收货地址')
       if (!quoteReady) throw new Error('正在更新订单试算，请稍候')
       const submission = { ...input(), expected: quote,
@@ -432,6 +460,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     finally { setBusy(false) }
   }
   async function saveDraft() {
+    if (discount.error) { setError(discount.error); return }
     setBusy(true)
     setError('')
     setDraftSaved('')
@@ -455,35 +484,18 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   function updateLine(productId, patch) {
     change(() => setItems(previous => previous.map(item => item.product_id === productId ? { ...item, ...patch } : item)))
   }
-  return <div className="editor-grid">
+  return <div className="order-entry-lite">
+    <div className="order-entry-meta">
+      <span>开单日期：{header.date}（北京时间）</span>
+      <span>{returned ? '原单号：' + carriedNumber + ' · 重提沿用原号'
+        : copiedNumber ? '复制自：' + copiedNumber + ' · 新单号提交后生成'
+          : carriedNumber ? '草稿历史编号：' + carriedNumber + ' · 提交后生成新编号'
+            : '单号：提交后生成'}</span>
+      <button type="button" className="button secondary order-entry-help-trigger" aria-haspopup="dialog"
+        onClick={() => setHelpOpen(true)}>开单说明</button>
+    </div>
+    <div className="editor-grid">
     <div className="column">
-      <section className="card">
-        <div className="card-title"><h2>开单信息</h2></div>
-        <div className="form-grid">
-          <div className="field order-number-field">
-            <span>开单编号</span>
-            <p className={'order-number-value' + (carriedNumber || copiedNumber ? '' : ' is-placeholder')}>
-              {carriedNumber || copiedNumber || '提交后由系统自动生成（如 SO-20261203-0001）'}
-            </p>
-            <span className="field-hint">{carriedNumber
-              ? (returned ? '原单编号，重新提交后保持不变' : '草稿中的历史编号，提交后由系统重新生成')
-              : copiedNumber ? '复制自该订单，提交后由系统生成新编号'
-                : '系统按提交日期与当日流水号生成，无需手工填写'}</span>
-          </div>
-          <label><span>开单日期<span className="required-mark" aria-label="必填">*</span></span>
-            <input type="date" required value={header.date} disabled={busy}
-            onChange={event => change(() => setHeader({ ...header, date: event.target.value }))} /></label>
-          <label>所属部门<input maxLength={100} value={header.department} disabled={busy}
-            onChange={event => change(() => setHeader({ ...header, department: event.target.value }))} /></label>
-          <label>销售人员<input maxLength={100} value={header.salesperson} disabled={busy}
-            onChange={event => change(() => setHeader({ ...header, salesperson: event.target.value }))} /></label>
-          <label>业务类型<select value={header.business_type} disabled={busy}
-            onChange={event => change(() => setHeader({ ...header, business_type: event.target.value }))}>
-            <option value="正常">正常</option><option value="促销">促销</option>
-            <option value="赠送">赠送</option><option value="样品">样品</option>
-          </select></label>
-        </div>
-      </section>
       <section className="card">
         <div className="card-title"><h2>客户与配送信息</h2></div>
         <div className="form-grid">
@@ -530,11 +542,38 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         <div className="picker line-picker">
           <button type="button" className="button add-line-button" disabled={!currentCustomer || busy}
             onClick={() => setPickerOpen(true)}><Icon name="plus" />添加商品</button>
-          <p className="muted">选择商品后填单位、数量与单价，右侧只读预览将写入智邦合同的明细字段。</p>
         </div>
       </section>
+      {!canManual && previousTerms && <p className="inline-alert" role="status">此单包含手工调价或搭赠，请由有权限的员工继续处理。</p>}
       <section className="card">
-        <div className="card-title"><h2>金额与票据</h2></div>
+        <label className="note order-entry-remark"><span>合同备注</span><textarea aria-label="订单备注" maxLength={200} rows={1} disabled={busy}
+          className={remarkExpanded ? 'is-expanded' : undefined} onFocus={() => setRemarkExpanded(true)}
+          placeholder="填写需要记录在合同中的内容" value={remark} onChange={e => change(() => setRemark(e.target.value))} /></label>
+      </section>
+      <details className="card order-entry-more">
+        <summary>更多信息
+          <span className="muted">{[
+            header.salesperson && '销售人员：' + header.salesperson,
+            header.department && '部门：' + header.department,
+            header.business_type !== '正常' && '业务类型：' + header.business_type,
+          ].filter(Boolean).join(' · ')}</span>
+        </summary>
+        <div className="form-grid">
+          <label>所属部门<input maxLength={100} value={header.department} disabled={busy}
+            onChange={event => change(() => setHeader({ ...header, department: event.target.value }))} /></label>
+          <label>销售人员<input maxLength={100} value={header.salesperson} disabled={busy}
+            onChange={event => change(() => setHeader({ ...header, salesperson: event.target.value }))} /></label>
+          <label>业务类型<select value={header.business_type} disabled={busy}
+            onChange={event => change(() => setHeader({ ...header, business_type: event.target.value }))}>
+            <option value="正常">正常</option><option value="促销">促销</option>
+            <option value="赠送">赠送</option><option value="样品">样品</option>
+          </select></label>
+        </div>
+      </details>
+    </div>
+    <aside className="editor-summary" aria-label="订单结算">
+      <section className="card summary">
+        <div className="card-title"><h2>订单结算</h2></div>
         <div className="form-grid">
           <label>整单优惠<select value={header.discount_mode} disabled={busy}
             onChange={event => change(() => setHeader({ ...header, discount_mode: event.target.value }))}>
@@ -542,8 +581,10 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
           </select></label>
           <label>{header.discount_mode === 'amount' ? '优惠金额（元）' : '折扣比例（%）'}
             <input inputMode="decimal" maxLength={12} value={header.discount_value} disabled={busy}
+              aria-invalid={!!discount.error} aria-describedby={discount.error ? 'order-discount-error' : undefined}
               placeholder={header.discount_mode === 'amount' ? '0.00' : '例如 95 表示 95%'}
               onChange={event => change(() => setHeader({ ...header, discount_value: event.target.value }))} />
+            {discount.error && <small id="order-discount-error" className="error" role="alert">{discount.error}</small>}
           </label>
           <label><span>本单票据类型<span className="required-mark" aria-label="必填">*</span></span>
             <select required value={invoiceOptions ? selectedInvoice?.name ?? '' :
@@ -590,43 +631,27 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
             onChange={event => change(() => setHeader({ ...header, invoice_plan: event.target.value }))}>
             <option value="immediate">开票</option><option value="deferred">延后开票</option>
           </select></label>
-          <div><span className="muted">币种</span><p>人民币（CNY）</p></div>
-          {quoteReady && <div><span className="muted">整单优惠核算</span><p>{yuan(quote.discount_cents)} · 商品应收 {yuan(quote.total_cents)}</p></div>}
         </div>
-      </section>
-      {!canManual && previousTerms && <p className="inline-alert" role="status">此单包含手工调价或搭赠，请由有权限的员工继续处理。</p>}
-      <section className="card">
-        <div className="card-title"><h2>合同备注</h2><p className="muted">保存到智邦合同原生“备注”字段。</p></div>
-        <label className="note"><textarea aria-label="订单备注" maxLength={200} rows={3} disabled={busy}
-          placeholder="填写需要记录在合同中的内容" value={remark} onChange={e => change(() => setRemark(e.target.value))} /></label>
-      </section>
-    </div>
-    <aside className="editor-summary" aria-label="订单结算">
-      <section className="card summary">
-        <div className="card-title"><h2>订单结算</h2></div>
         <dl><div><dt>计价商品</dt><dd>{totalQuantity}</dd></div>
           <div><dt>搭赠商品</dt><dd>{quoteReady ? quote.lines.filter(l => l.gift).reduce((sum, l) => sum + l.quantity, 0) : '—'}</dd></div></dl>
-        <div className="amount" role="status"><span className="amount-label">合同金额
-          <InfoTip label="合同金额口径说明">合同金额为商品应收金额，已扣除整单优惠与手工调整，不含运费参考。</InfoTip>
-        </span><strong>{quoteReady ? yuan(quote.total_cents) : '—'}</strong></div>
+        <div className="amount" role="status"><span className="amount-label">合同金额</span><strong>{quoteReady ? yuan(quote.total_cents) : '—'}</strong></div>
         {quoteReady && <dl><div><dt>商品总额</dt><dd>{yuan(quote.total_cents + quote.discount_cents)}</dd></div>
           <div><dt>整单优惠</dt><dd>{yuan(quote.discount_cents)}</dd></div>
-          <div><dt>运费参考
-            <InfoTip label="运费参考说明">仅作参考：按客户商品运费规则计算，写入智邦合同「运费参考」自定义字段，不计入合同金额，也不写入运杂费。</InfoTip>
-          </dt><dd>{yuan(quote.freight_cents ?? 0)}</dd></div>
+          <div><dt>运费参考</dt><dd>{yuan(quote.freight_cents ?? 0)}</dd></div>
           {!customerId && <div><dt>预计返利合计</dt><dd>{yuan(quote.rebate_cents ?? 0)}</dd></div>}
           {rebateTypes.filter(kind => quote.rebate_by_type?.[kind.id] != null).map(kind =>
             <div key={kind.id}><dt>{kind.name}</dt><dd>{yuan(quote.rebate_by_type[kind.id])}</dd></div>)}</dl>}
-        {canManual && <ManualTermsSummary value={manual} disabled={busy || !currentCustomer}
+        {canManual && <ManualTermsSummary compact value={manual} disabled={busy || !currentCustomer}
           onChange={next => change(() => setManual(next))} />}
-        <p className="muted" role="status">{quoteStatus === 'waiting' || quoteStatus === 'loading' ? '正在根据当前开单内容更新价格与搭赠…' :
-          lineErrorsByProduct.size
-            ? '商品明细中有 ' + lineErrorsByProduct.size + ' 行需要处理，请查看对应行下方的提示。'
-            : quoteReady && !invoiceReady ? '价格与搭赠已实时更新，选择票据类型及税率后即可提交。' :
-              quoteReady ? '价格与搭赠已按当前内容实时更新。' : ''}</p>
+        {(quoteStatus === 'waiting' || quoteStatus === 'loading') &&
+          <p className="muted" role="status">正在根据当前开单内容更新价格与搭赠…</p>}
+        {!!lineErrorsByProduct.size && <p className="error" role="status">商品明细中有 {lineErrorsByProduct.size} 行需要处理，请查看对应行下方的提示。</p>}
+        {quoteReady && !invoiceReady && <p className="error" role="status">请选择本单票据类型及税率。</p>}
         {error && <p className="error" role="alert">{error}</p>}
+        {quoteStatus === 'error' && canQuote && <button type="button" className="button secondary" disabled={busy}
+          onClick={() => change(() => setQuoteRetry(value => value + 1))}>重新试算</button>}
         {draftSaved && <p className="muted" role="status">{draftSaved}</p>}
-        {canDraft && <button className="button secondary" disabled={busy || (!canManual && !!previousTerms) || (!customer && !remark.trim())}
+        {canDraft && <button className="button secondary" disabled={busy || !!discount.error || (!canManual && !!previousTerms) || (!customer && !remark.trim())}
           onClick={saveDraft}>保存草稿</button>}
         <button className="button primary" disabled={!quoteReady || !invoiceReady || busy || (delivery && loadingProfile) || (!canManual && !!previousTerms)}
           onClick={submitOrder}>
@@ -635,11 +660,13 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
           {draftEntry ? '返回草稿列表' : '返回订单详情'}</button>}
       </section>
     </aside>
+    {helpOpen && <OrderEntryHelp onClose={() => setHelpOpen(false)} />}
     <AddLineDialog open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
       previewLine={previewLine} api={api} useResource={useResource} customerId={currentCustomer?.id}
       exclude={items.map(item => String(item.product_id))} canManual={canManual}
       giftExclude={manual.gifts.map(gift => String(gift.product_id))}
       defaultReason={manual.reason} disabled={busy || !currentCustomer} />
+    </div>
   </div>
 }
 
@@ -1483,7 +1510,9 @@ function Workspace({ identity, signOut, notice }) {
           onClose={() => { setOrderId(null); setReportRefresh(value => value + 1) }} />}
         {returned && <OrderEditor key={returned.order.return_revision} returned={returned} customerId={identity.customer_id}
           canManual={identity.can_use_manual_terms} canSubmitContract={identity.can_submit_contract} username={identity.username}
-          onCancel={() => setReturned(null)} onSaved={() => setReturned(null)} />}
+          onCancel={() => setReturned(null)} onSaved={() => {
+            setReturned(null); setReportRefresh(value => value + 1)
+          }} />}
         {repeated && <OrderEditor repeated={repeated} customerId={identity.customer_id} canDraft={canDraft}
           canManual={identity.can_use_manual_terms} canSubmitContract={identity.can_submit_contract} username={identity.username}
           onCancel={() => setRepeated(null)} onSaved={saved => {

@@ -9,6 +9,20 @@ import { buildPages } from './pages-smoke.helper.mjs'
 const [bundle] = await buildPages(['pages-smoke.render.jsx'])
 const ui = await import(bundle)
 
+test('开单说明使用可命名原生弹窗，手工调整收起说明后仍保留审批原因', () => {
+  const help = ui.renderOrderEntryHelp()
+  assert.match(help, /<dialog/)
+  assert.match(help, /aria-modal="true"/)
+  assert.match(help, /aria-labelledby=/)
+  assert.match(help, /开单说明/)
+  assert.match(help, /知道了/)
+  assert.match(help, /不含运费参考/)
+  const compact = ui.renderCompactManualSummary()
+  assert.match(compact, /审批原因/)
+  assert.match(compact, /演示调整/)
+  assert.doesNotMatch(compact, /要改价请移除该行后重新添加/)
+})
+
 test('PriceSchemes 渲染数据行、解析失败原因与同步入口', () => {
   const html = ui.renderPriceSchemesData()
   assert.match(html, /客户价格方案/)
