@@ -11,6 +11,8 @@ import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
 import { ManualTermsSummary } from './manual-summary.jsx'
+import { OrderSnapshotLines } from './order-snapshot-lines.jsx'
+import { snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orders-inline.js'
 import { OrderEntryHelp } from './order-entry-help.jsx'
 import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
@@ -731,6 +733,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
   const [moreOpen, setMoreOpen] = useState(false)
   const [exportError, setExportError] = useState('')
   const [exporting, setExporting] = useState(false)
+  const [expandedId, setExpandedId] = useState(null)
   const [reviewing, setReviewing] = useState({})
   const [reviewResult, setReviewResult] = useState(null)
   const dateInvalid = Boolean(dateRange.from && dateRange.to && dateRange.from > dateRange.to)
@@ -748,6 +751,8 @@ function OrderList({ onOpen, refreshKey, identity }) {
   if (customer) q.set('customer_id', customer)
   const resource = useResource('/orders?' + q, refreshKey)
   const rows = resource.value
+  useEffect(() => setExpandedId(null), [String(q), refreshKey, resource.value])
+  const toggleExpanded = id => setExpandedId(previous => previous === id ? null : id)
   const blocked = approvalBlock(identity)
   const totalCents = (rows ?? []).reduce((sum, row) => sum + row.snapshot.total_cents, 0)
   const moreActive = [month, contractStatus, hasGifts, customer, operator].filter(Boolean).length
@@ -810,10 +815,10 @@ function OrderList({ onOpen, refreshKey, identity }) {
       setReviewing(current => ({ ...current, [order.id]: false }))
     }
   }
-  return <section className="card filter-card">
+  return <section className="card filter-card orders-inline-view">
     <search className="filter-panel" aria-label="订单筛选">
       <div className="order-filter-grid">
-        <DateRange idPrefix="orders-date" className="filter-span-2" from={dateRange.from} to={dateRange.to}
+        <DateRange idPrefix="orders-date" className="filter-span-2 orders-date-compact" from={dateRange.from} to={dateRange.to}
           onChange={setDateRange} />
         <Field label="订单状态" htmlFor="orders-state">
           <select id="orders-state" value={state} onChange={e => setState(e.target.value)}>
@@ -897,21 +902,27 @@ function OrderList({ onOpen, refreshKey, identity }) {
     </div> :
       !rows?.length ? <Empty text={rows ? '暂无符合条件的记录，可调整日期区间或清空筛选条件' : '正在加载…'} /> :
       <div className="table-scroll orders-scroll" role="region" aria-label="订单查询结果" tabIndex={0}>
-        <table className="orders-table"><thead><tr><th scope="col">订单号</th><th scope="col">客户</th><th scope="col">日期</th>
-          <th scope="col" className="numeric">金额</th><th scope="col">搭赠</th><th scope="col">状态</th>{staff && <th scope="col">智邦合同</th>}
+        <table className="orders-table"><thead><tr><th scope="col" className="order-expand-cell" aria-label="展开商品"></th><th scope="col">订单号</th><th scope="col">客户</th><th scope="col">日期</th>
+          <th scope="col" className="numeric">金额</th>{staff && <th scope="col" className="numeric">总返利<InfoTip label="总返利口径">取订单快照：待审核为预计，已审核为确认，退回或取消仅留痕；不代表已付款。订单金额不含运费。</InfoTip></th>}<th scope="col">搭赠</th><th scope="col">状态</th>{staff && <th scope="col">智邦合同</th>}
           <th scope="col">操作</th></tr></thead>
-          <tbody>{rows.map(({ order, snapshot, can_review, can_delete }) => <tr key={order.id}>
+          <tbody>{rows.map(({ order, snapshot, can_review, can_delete }) => <Fragment key={order.id}>
+            <tr className="order-summary-row" onClick={event => { if (shouldToggleOrderRow(event.target)) toggleExpanded(order.id) }}>
+            <td className="order-expand-cell"><button type="button" className="icon-button order-expand-button"
+              aria-expanded={expandedId === order.id} aria-controls={'order-inline-' + order.id}
+              aria-label={(expandedId === order.id ? '收起' : '展开') + '订单 ' + order.number + ' 商品明细'}
+              onClick={() => toggleExpanded(order.id)}>{expandedId === order.id ? '▾' : '▸'}</button></td>
             <td><button className="text-button order-number-button" title={order.number}
               aria-label={'查看订单 ' + order.number} onClick={() => onOpen(order.id)}>{shortNumber(order.number)}</button></td>
-            <td>{snapshot.customer_name}</td><td>{date(order.created_at)}</td><td className="numeric">{yuan(snapshot.total_cents)}</td>
-            <td>{snapshot.lines.some(line => line.gift) ? '有' : '—'}</td>
+            <td>{snapshot.customer_name}</td><td>{date(order.created_at)}</td><td className="numeric">{snapshotMoney(snapshot.total_cents)}</td>
+            {staff && <td className="numeric" title={rebateSnapshotLabel(order.state)}>{snapshotMoney(snapshot.rebate_cents)}</td>}
+            <td>{snapshot.lines?.some(line => line.gift) ? '有' : '—'}</td>
             <td><Badge state={order.state} /></td>
             {staff && <td>{order.zhibang_number ?? (order.contract_submitted
               ? <Tooltip content="已提交智邦合同，回查结果暂未确认，可在订单详情中重新回查。" align="end">
                 <span className="contract-flag" tabIndex={0}>写入结果待确认</span>
               </Tooltip>
               : (order.state === 'approved' ? <span className="contract-flag muted-flag">待关联</span> : '—'))}</td>}
-            <td><div className="order-row-actions">
+            <td data-order-action><div className="order-row-actions">
               {staff && can_review && order.state === 'pending' &&
                 <button className="button primary" disabled={reviewing[order.id] || Boolean(blocked)}
                   onClick={() => act(order)}>{reviewing[order.id] ? '处理中…' : approvalLabel(order, identity)}</button>}
@@ -919,7 +930,10 @@ function OrderList({ onOpen, refreshKey, identity }) {
               {can_delete && <button className="text-button danger-text" disabled={reviewing[order.id]}
                 onClick={() => act(order, true)}>删除订单</button>}
             </div></td>
-          </tr>)}</tbody></table>
+          </tr>
+          <tr id={'order-inline-' + order.id} hidden={expandedId !== order.id} className="order-inline-row">
+            <td colSpan={staff ? 10 : 8}>{expandedId === order.id && <OrderSnapshotLines snapshot={snapshot} />}</td>
+          </tr></Fragment>)}</tbody></table>
       </div>}
   </section>
 }
@@ -1499,10 +1513,10 @@ function Workspace({ identity, signOut, notice }) {
           <span className="session-name" title={identity.username}>{identity.username}</span>
           <button className="button secondary" onClick={signOut}>退出登录</button></div>
       </header>
-      <main className="content">
+      <main className={"content" + (page === 'orders' ? ' orders-page' : '')}>
         {notice && <p className="inline-alert error" role="alert">{notice}</p>}
         <div className="page-header"><h1 ref={heading} id="page-title" tabIndex={-1}>{title}</h1>
-          {identity.can_open_order && page !== 'new' && <button className="button primary" onClick={() => go('new')}><Icon name="plus" />{labels.new ?? '开销售单'}</button>}
+          {identity.can_open_order && page !== 'new' && page !== 'orders' && <button className="button primary" onClick={() => go('new')}><Icon name="plus" />{labels.new ?? '开销售单'}</button>}
         </div>
         {orderId && !returned && !repeated && <OrderDialog key={orderId} id={orderId} identity={identity}
           onEditReturned={identity.can_open_order ? order => { setOrderId(null); setReturned(order) } : undefined}

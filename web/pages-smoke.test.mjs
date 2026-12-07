@@ -9,6 +9,21 @@ import { buildPages } from './pages-smoke.helper.mjs'
 const [bundle] = await buildPages(['pages-smoke.render.jsx'])
 const ui = await import(bundle)
 
+test('订单行内快照显示优惠后金额、零价赠品和缺失历史值', () => {
+  const html = ui.renderOrderSnapshotLines({ lines: [
+    { name: '模拟商品', code: 'MOCK', quantity: 10, unit: '箱', price_cents: 1234, discount_cents: 340 },
+    { name: '模拟赠品', gift: true, quantity: 1, unit: '袋', price_cents: 0, discount_cents: 0 },
+    { name: '历史商品', quantity: 2 },
+  ] })
+  assert.match(html, /¥120\.00/)
+  assert.match(html, /¥12\.34/)
+  assert.match(html, /赠品/)
+  assert.match(html, /¥0\.00/)
+  assert.match(html, /—/)
+  assert.match(html, /aria-label="订单快照商品明细" tabindex="0"/)
+  assert.match(ui.renderOrderSnapshotLines({}), /暂无历史商品快照/)
+})
+
 test('开单说明使用可命名原生弹窗，手工调整收起说明后仍保留审批原因', () => {
   const help = ui.renderOrderEntryHelp()
   assert.match(help, /<dialog/)
