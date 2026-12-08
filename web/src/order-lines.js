@@ -108,6 +108,30 @@ export function linePriceText({ quoteReady = false, quoteStatus = null, quoteLin
 }
 
 /**
+ * 赠品来源展示口径：快照/试算行的 `rule_source == "manual"` 是手工赠送，
+ * 其余赠品行来自搭赠规则（含旧快照没有来源字段的自动赠品）。
+ */
+export function isManualGift(line = null) {
+  return !!line?.gift && line?.rule_source === 'manual'
+}
+
+export function giftOriginLabel(line = null) {
+  return isManualGift(line) ? '手工赠送' : '搭赠'
+}
+
+/** 订单/试算摘要：手工赠送与规则搭赠分别按行计数，只有一类时另一类为 0。 */
+export function giftLineCounts(lines = []) {
+  let manual = 0
+  let rule = 0
+  for (const line of Array.isArray(lines) ? lines : []) {
+    if (!line?.gift) continue
+    if (isManualGift(line)) manual += 1
+    else rule += 1
+  }
+  return { manual, rule, total: manual + rule }
+}
+
+/**
  * 影响自动搭赠资格的输入上下文：客户、销售商品、数量与销售单位。
  * 整单优惠、地址、备注等不改变赠品资格，因此不进入上下文——只改这些时
  * 仍沿用上次成功试算的搭赠状态（#16 复审二）。
@@ -461,7 +485,7 @@ export function confirmLineGuard({ product = null, gift = false, businessType = 
   if (!product) return { ok: false, error: '请先选择商品', focus: null }
   if (duplicateMessage) return { ok: false, error: duplicateMessage, focus: null }
   if (!Number.isInteger(quantity) || quantity < 1) return { ok: false, error: '数量必须是大于 0 的整数', focus: 'quantity' }
-  if (gift && !canManual) return { ok: false, error: '当前账号没有手工搭赠权限', focus: null }
+  if (gift && !canManual) return { ok: false, error: '当前账号没有手工赠送权限', focus: null }
   if (canManual && !gift && priceCents == null) {
     return { ok: false, error: '请填写成交单价；0 元仅样品可提交', focus: 'price' }
   }
@@ -473,7 +497,7 @@ export function confirmLineGuard({ product = null, gift = false, businessType = 
     return { ok: false, error: '运费格式不对：请填写非负数字，最多两位小数', focus: 'freight' }
   }
   if (needsTerms && !String(reason ?? '').trim()) {
-    return { ok: false, error: gift ? '请填写搭赠审批原因' : '手改单价需要填写审批原因', focus: 'reason' }
+    return { ok: false, error: gift ? '请填写手工赠送审批原因' : '手改单价需要填写审批原因', focus: 'reason' }
   }
   return { ok: true, error: '', focus: null }
 }

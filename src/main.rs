@@ -565,6 +565,12 @@ struct Line {
 }
 
 impl Line {
+    /// 手工赠送：由「赠送」业务类型加入的赠品行，提交时写入 `rule_source = "manual"`；
+    /// 规则自动搭赠保留规则来源。界面和合同文案据此区分两类赠品，统计口径不变。
+    pub(crate) fn is_manual_gift(&self) -> bool {
+        self.gift && self.rule_source.as_deref() == Some("manual")
+    }
+
     fn new(product: &Product, quantity: i64, gift: bool, unit_id: i64) -> Self {
         let chosen = product
             .units
@@ -2742,11 +2748,22 @@ fn contract_payload(
         .and_then(|settings| settings.invoice_name(&snapshot.header))
         .or(snapshot.header.invoice_type.as_deref())
         .unwrap_or_default();
-    let gift_count = snapshot.lines.iter().filter(|line| line.gift).count();
-    let gift_summary = if gift_count == 0 {
-        "无搭赠".into()
-    } else {
-        format!("搭赠 {gift_count} 行，数量及政策见赠品明细")
+    let manual_gift_count = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.is_manual_gift())
+        .count();
+    let rule_gift_count = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.gift && !line.is_manual_gift())
+        .count();
+    let gift_count = manual_gift_count + rule_gift_count;
+    let gift_summary = match (manual_gift_count, rule_gift_count) {
+        (0, 0) => "无搭赠".into(),
+        (manual, 0) => format!("手工赠送 {manual} 行，数量及政策见赠品明细"),
+        (0, rule) => format!("搭赠 {rule} 行，数量及政策见赠品明细"),
+        (manual, rule) => format!("手工赠送 {manual} 行，搭赠 {rule} 行，数量及政策见赠品明细"),
     };
     let rebate_cents = snapshot.confirmed_rebate();
     let title = if order.number.starts_with("SO-") {
@@ -2762,10 +2779,14 @@ fn contract_payload(
             let intro = if !line.note.trim().is_empty() {
                 line.note.trim().to_owned()
             } else if line.gift {
-                let prefix = contract_settings
-                    .as_ref()
-                    .map(|settings| settings.gift_intro_prefix())
-                    .unwrap_or("搭赠");
+                let prefix = if line.is_manual_gift() {
+                    "手工赠送"
+                } else {
+                    contract_settings
+                        .as_ref()
+                        .map(|settings| settings.gift_intro_prefix())
+                        .unwrap_or("搭赠")
+                };
                 line.policy
                     .as_deref()
                     .map(|p| format!("{prefix}｜{p}"))
@@ -2894,6 +2915,13 @@ fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Val
                 "freight_cents": line.freight_cents,
                 "rebate_cents": rebate,
                 "gift": line.gift,
+                "gift_origin": if line.is_manual_gift() {
+                    "manual"
+                } else if line.gift {
+                    "rule"
+                } else {
+                    ""
+                },
                 "fields": fields,
             })
         })

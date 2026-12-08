@@ -156,10 +156,10 @@ test('OrderLinesTable 搭赠行显示业务类型「赠送」且返利不计', (
 test('items 赠品行在主表渲染为赠品：0 价、不计返利、可展开明细', () => {
   const html = ui.renderOrderLinesItemGift()
   assert.match(html, /line-row line-gift-row is-open/)
-  assert.match(html, /P001 · 搭赠/)
+  assert.match(html, /P001 · 手工赠送/)
   assert.match(html, /aria-label="餐盒 A业务类型"/)
   assert.match(html, /<option value="赠送" selected="">赠送<\/option>/)
-  assert.match(html, /class="gift-tag">搭赠/)
+  assert.match(html, /class="gift-tag">手工赠送/)
   assert.match(html, /不计返利/)
   assert.match(html, /aria-label="移除餐盒 A"/)
   assert.match(html, /aria-expanded="true"/)
@@ -305,6 +305,9 @@ test('质检 B1：同品自动搭赠与 items 手工搭赠并存时，只有 ite
   assert.equal((html.match(/aria-label="移除餐盒 A"/g) ?? []).length, 2)
   assert.doesNotMatch(html, /aria-label="移除自动赠品盘"/)
   assert.match(html, /搭赠来源：满 10 箱赠 2 箱（规则自动搭赠，随商品数量自动增减）/)
+  // 手工赠送行与规则搭赠行文案分开：items 那条是「手工赠送」，规则那条是「搭赠」。
+  assert.match(html, /class="gift-tag">手工赠送/)
+  assert.match(html, /class="gift-tag">搭赠/)
 })
 
 test('OrderLinesTable 未配置合同明细显示「未配置」而不是 0.00', () => {
@@ -345,8 +348,8 @@ test('第四轮复审：同商品一行错一行对，只错行显示错误', ()
   assert.equal((html.match(/class="line-problem"/g) ?? []).length, 1)
   assert.equal((html.match(/>待修复</g) ?? []).length, 1)
   assert.match(html, /class="line-problem" role="alert">数量须大于 0/)
-  // 同商品的合法赠品行仍按搭赠显示，并能展开合同明细。
-  assert.match(html, /class="gift-tag">搭赠/)
+  // 同商品的合法手工赠品行仍按「手工赠送」显示，并能展开合同明细。
+  assert.match(html, /class="gift-tag">手工赠送/)
   assert.match(html, /class="line-detail-row"/)
   assert.match(html, /合同明细|业务类型/)
 })

@@ -642,7 +642,7 @@ test('gift and rebate matrix preserves calculated snapshots through contract mid
       const detail = (await ok(mock, paths.contractDetail, { ord: Number(linked.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
       assert.equal(Math.round(detail.Money1 * 100), sample.total)
       assert.equal(Math.round(detail[mockContractFields.rebateAmount] * 100), sample.rebate)
-      assert.deepEqual(detail.contractlist.filter(line => line.Intro.startsWith('搭赠')).map(line => line.num1), sample.gifts)
+      assert.deepEqual(detail.contractlist.filter(line => /^(搭赠|手工赠送)/.test(line.Intro)).map(line => line.num1), sample.gifts)
       const saved = await api(root)
       assert.equal(saved.snapshot.rebate_cents, sample.rebate)
     }

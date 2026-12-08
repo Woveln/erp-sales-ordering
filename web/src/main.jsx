@@ -6,7 +6,7 @@ import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, contractFieldStatusClass,
-  duplicateSaleLineMessage, giftContextKey,
+  duplicateSaleLineMessage, giftContextKey, giftLineCounts, giftOriginLabel,
   lineContractTotals, linePriceState, priceSourceClass, priceSourceHint,
   quoteErrorText, rememberedGiftCount, submitBlockReason,
   manualPriceForGiftSwitch } from './order-lines.js'
@@ -328,9 +328,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const pricedQuantity = quoteReady
     ? quote.lines.filter(line => !line.gift).reduce((sum, line) => sum + Number(line.quantity || 0), 0)
     : totalQuantity
-  const giftQuantity = quoteReady
-    ? quote.lines.filter(line => line.gift).reduce((sum, line) => sum + Number(line.quantity || 0), 0)
-    : 0
+  const giftCounts = giftLineCounts(quoteReady ? quote.lines : [])
   // 自动搭赠资格只由客户 + 商品/数量/单位决定；只改整单优惠、地址等输入时上下文不变，
   // 保留上次成功试算的赠品记忆（#16 复审二）。
   const currentGiftContext = giftContextKey({ customerId: currentCustomer?.id ?? customerId, items })
@@ -704,7 +702,11 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           </select></label>
         </div>
         <dl><div><dt>计价商品</dt><dd>{pricedQuantity}</dd></div>
-          <div><dt>搭赠商品</dt><dd>{quoteComplete ? giftQuantity : '—'}</dd></div></dl>
+          {quoteComplete && giftCounts.manual > 0 &&
+            <div><dt>手工赠送</dt><dd>{giftCounts.manual} 行</dd></div>}
+          {quoteComplete && giftCounts.rule > 0 &&
+            <div><dt>搭赠</dt><dd>{giftCounts.rule} 行</dd></div>}
+          {quoteComplete && giftCounts.total === 0 && <div><dt>赠品</dt><dd>0 行</dd></div>}</dl>
         <div className="amount" role="status"><span className="amount-label">合同金额</span><strong>{quoteComplete ? yuan(quote.total_cents) : quoteReady ? '待补全' : '—'}</strong></div>
         {quoteReady && unpricedCount > 0 && <p className="error" role="status">
           未计价行不计入合计，合同金额待补全；修复后才能提交审核。</p>}
@@ -841,7 +843,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
   if (search.trim()) chips.push({ key: 'search', label: '搜索 ' + search.trim(), clear: () => setSearch('') })
   if (contractStatus) chips.push({ key: 'contract', label: '智邦合同 ' + contractLabels[contractStatus],
     clear: () => setContractStatus('') })
-  if (hasGifts) chips.push({ key: 'gift', label: hasGifts === 'true' ? '有搭赠' : '无搭赠',
+  if (hasGifts) chips.push({ key: 'gift', label: hasGifts === 'true' ? '有赠品' : '无赠品',
     clear: () => setHasGifts('') })
   if (customer) chips.push({ key: 'customer', label: '客户 ' + (customerName || customer),
     clear: () => { setCustomer(''); setCustomerName('') } })
@@ -932,9 +934,9 @@ function OrderList({ onOpen, refreshKey, identity }) {
             <option value="linked">已关联</option>
           </select>
         </Field>}
-        <Field label="搭赠" htmlFor="orders-gift" tip="按订单中是否包含赠品行筛选。">
+        <Field label="赠品" htmlFor="orders-gift" tip="按订单中是否包含赠品行（手工赠送或规则搭赠）筛选。">
           <select id="orders-gift" value={hasGifts} onChange={e => setHasGifts(e.target.value)}>
-            <option value="">全部</option><option value="true">有搭赠</option><option value="false">无搭赠</option>
+            <option value="">全部</option><option value="true">有赠品</option><option value="false">无赠品</option>
           </select>
         </Field>
         {staff && <CatalogSelect useResource={useResource} kind="customers" label="客户" value={customer}
@@ -1058,17 +1060,17 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
   ] : [
     { key: 'date', label: '下单日期', sortable: true, render: row => date(row.date) },
     { key: 'customer', label: '客户', sortable: true, render: row => row.customer },
-    { key: 'product', label: '赠品', sortable: true, render: row => <><strong>{row.line.name}</strong><small>{row.line.code}</small></> },
+    { key: 'product', label: '赠品', sortable: true, render: row => <><strong>{row.line.name}</strong><small>{row.line.code} · {giftOriginLabel(row.line)}</small></> },
     { key: 'quantity', label: '赠送数量', numeric: true, sortable: true, render: row => <>{row.line.quantity} {row.line.unit}</> },
     { key: 'source', label: '关联正品', sortable: true, render: row => <>{row.source_name || '—'}{row.source_code && <small>{row.source_code}</small>}</> },
-    { key: 'policy', label: '搭赠政策', sortable: true, render: row => row.line.policy ?? '—' },
+    { key: 'policy', label: '赠送政策', sortable: true, render: row => row.line.policy ?? '—' },
     { key: 'order', label: '订单编号', sortable: true, render: row => <>{orderLink(row.order_id, row.number)}{row.zhibang_number && <small>{row.zhibang_number}</small>}</> },
     { key: 'state', label: '订单状态', sortable: true, render: row => <Badge state={row.state} /> },
   ]
   const total = isRebate ? rows.reduce((sum, row) => sum + row.total_cents, 0) : 0
   return <section className="card report">
     <div className="report-toolbar">
-      <search className="report-fields" aria-label={isRebate ? '月度返利筛选' : '搭赠查询筛选'}>
+      <search className="report-fields" aria-label={isRebate ? '月度返利筛选' : '赠品查询筛选'}>
         {!isRebate && <DateRange idPrefix="gifts-date" from={filters.date_from ?? ''} to={filters.date_to ?? ''}
           onChange={({ from, to }) => { setFilters(f => ({ ...f, date_from: from, date_to: to })); setExportError('') }} />}
         <Field label={isRebate ? '统计月份' : '下单月份'} htmlFor={fieldId('month')}
@@ -1081,11 +1083,11 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
         {!isRebate && <>
           {textFilter('product', '赠品', '输入名称或编码')}
           {textFilter('source', '关联正品', '输入名称或编码')}
-          {textFilter('policy', '搭赠政策', '输入政策名称')}
-          <Field label="搭赠来源" htmlFor={fieldId('gift_origin')} tip="自动：按搭赠政策自动带出；手工：开单时人工添加。">
+          {textFilter('policy', '赠送政策', '输入政策名称')}
+          <Field label="赠送来源" htmlFor={fieldId('gift_origin')} tip="搭赠：按搭赠政策自动带出；手工赠送：开单时人工添加。">
             <select id={fieldId('gift_origin')} value={filters.gift_origin ?? ''}
               onChange={event => change('gift_origin', event.target.value)}>
-              <option value="">全部</option><option value="automatic">自动</option><option value="manual">手工</option>
+              <option value="">全部</option><option value="automatic">搭赠</option><option value="manual">手工赠送</option>
             </select>
           </Field>
           <Field label="订单状态" htmlFor={fieldId('state')}>
@@ -1109,7 +1111,7 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
       </div>
     </div>
     {(exportError || resource.error) && <p className="inline-alert error" role="alert">{exportError || resource.error}</p>}
-    <ReportTable key={queryString} label={isRebate ? '月度返利结果' : '搭赠查询结果'}
+    <ReportTable key={queryString} label={isRebate ? '月度返利结果' : '赠品查询结果'}
       rows={rows} columns={columns} sort={sort} onSort={sortBy}
       emptyMessage={resource.error ? '查询失败' : (resource.value ? '暂无符合条件的记录' : '正在加载…')}
       rowKey={(row, index) => isRebate ? row.customer_id : row.order_id + ':' + index}
@@ -1291,10 +1293,10 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
           <th scope="col" className="numeric">行应收</th>
           {(snapshot.freight_cents ?? 0) > 0 && <th scope="col" className="numeric">行运费</th>}
           <th scope="col">备注</th><th scope="col">积分</th>
-          {identity.staff && <th scope="col">搭赠规则</th>}</tr></thead>
+          {identity.staff && <th scope="col">赠送政策</th>}</tr></thead>
         <tbody>{snapshot.lines.map((line, index) => <tr key={index}><td><strong>{line.name}</strong><small>{line.code}</small></td>
           <td>{line.model || '—'}</td>
-          <td>{line.gift ? <span className="badge approved">搭赠</span> : '销售'}</td>
+          <td>{line.gift ? <span className="badge approved">{giftOriginLabel(line)}</span> : '销售'}</td>
           <td>{snapshotLineBusinessType(line)}</td>
           <td>{line.quantity} {line.unit}</td>
           <td className="numeric">{yuan(line.price_cents)}</td><td className="numeric">{yuan(line.discount_cents)}</td>
@@ -1309,7 +1311,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
           {event.time.slice(0, 19).replace('T', ' ')} · {event.actor} · {status[event.action]}
         </li>)}</ul>
       </details>}
-      {identity.staff && snapshot.manual_terms && <p className="inline-alert">手工调价／搭赠审批原因 · {snapshot.manual_terms.reason}</p>}
+      {identity.staff && snapshot.manual_terms && <p className="inline-alert">手工调价／手工赠送审批原因 · {snapshot.manual_terms.reason}</p>}
       {!dialog && actions}
       {!dialog && noticeLine}
     </section>
@@ -1349,7 +1351,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
         {Array.isArray(preview.detail_status) && preview.detail_status.length > 0 && <table className="detail-status">
           <thead><tr><th>商品</th><th>业务类型</th><th>数量</th><th>单价</th><th>金额</th><th>运费</th><th>返利</th><th>智邦明细字段</th></tr></thead>
           <tbody>{preview.detail_status.map((line, index) => <tr key={index}>
-            <td>{line.product}{line.gift ? <span className="badge pending">搭赠</span> : null}</td>
+            <td>{line.product}{line.gift ? <span className="badge pending">{line.gift_origin === 'manual' ? '手工赠送' : '搭赠'}</span> : null}</td>
             <td>{line.business_type}</td>
             <td className="numeric">{line.quantity}</td>
             <td className="numeric">{yuan(line.price_cents)}</td>

@@ -17,7 +17,7 @@ export function LineContractTotals({ totals, freight = null, gift = false }) {
     : totals.rebateCents == null ? '—' : moneyText(totals.rebateCents)
   return <div className="line-totals-value">
     <span className={'line-rebate' + (gift || totals.rebateCents == null ? ' is-muted' : '')}
-      title={gift ? '搭赠行不计返利' : totals.rebateCents == null
+      title={gift ? '赠送行不计返利' : totals.rebateCents == null
         ? '合同未映射合计返利字段，暂不显示' : '这一行将写入智邦合同的合计返利'}>{rebate}</span>
     {freightTotal != null && <span className="line-freight"
       title={'运费来源：' + (freightLabel || '规则') + (freightUnit != null ? ' · 每单位 ' + moneyText(freightUnit) : '')
@@ -68,7 +68,7 @@ export function OrderLinesTable({
   const businessNotice = businessTypeNotice(businessTypeStatus ?? {})
   // 选项为空时仍按兜底两项渲染，避免下拉变成只有一条不可选中的旧值。
   const typeOptions = businessTypeOptions?.length ? businessTypeOptions : FALLBACK_BUSINESS_TYPES
-  // 所有手工赠品（含旧 gifts 迁移行）都在 items 里；这里只列规则自动搭赠。
+  // 所有手工赠送（含旧 gifts 迁移行）都在 items 里；这里只列规则自动搭赠。
   // row_key 是 items 行身份，自动搭赠没有 row_key，不会重复。
   const itemRowKeys = new Set(items.map(item => item.row_key).filter(Boolean))
   const giftLines = quoteReady && quote
@@ -131,7 +131,7 @@ export function OrderLinesTable({
           return <Fragment key={rowKey}>
             <tr className={'line-row' + (giftItem ? ' line-gift-row' : '') + (open ? ' is-open' : '')}>
               <td className="line-product"><strong>{item.product.name}</strong><small>{[item.product.code,
-                giftItem ? '搭赠' : item.product.model].filter(Boolean).join(' · ') || '无型号'}</small></td>
+                giftItem ? '手工赠送' : item.product.model].filter(Boolean).join(' · ') || '无型号'}</small></td>
               <td>{(item.product.units?.length ?? 0) > 1
                 ? <select aria-label={item.product.name + '单位'} disabled={busy} value={String(item.unit_id ?? '')}
                   onChange={event => onChangeLine(rowKey, { unit_id: event.target.value ? Number(event.target.value) : null })}>
@@ -150,7 +150,7 @@ export function OrderLinesTable({
               <td className="numeric">{lineError
                 ? <span className="price-unavailable" title={lineError.message}>待修复</span>
                 : giftItem
-                  ? <span className="gift-tag">搭赠</span>
+                  ? <span className="gift-tag">手工赠送</span>
                   : priceState.cents == null
                     ? <span className="muted">{priceText}</span>
                     : <span className={'line-price ' + sourceClass} title={sourceHint || undefined}>{priceText}</span>}</td>

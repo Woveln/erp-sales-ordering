@@ -116,7 +116,7 @@ $contract = @{
   '!B__SysCusmf_0_11001_9002_0'='搭赠 1 行，数量及政策见赠品明细'
   contractList=@(
     @{ ProductCode='DEMO-001'; ProductName='荞麦窝窝头'; productUnitName='箱'; InvoiceTypeName='开单员填写的本单票据类型'; Num=10; Price=92; Discount=1; Concessions=0 },
-    @{ ProductCode='DEMO-001'; ProductName='荞麦窝窝头'; productUnitName='箱'; InvoiceTypeName='开单员填写的本单票据类型'; Num=2; Price=0; Discount=1; Concessions=0; Intro='搭赠' }
+    @{ ProductCode='DEMO-001'; ProductName='荞麦窝窝头'; productUnitName='箱'; InvoiceTypeName='开单员填写的本单票据类型'; Num=2; Price=0; Discount=1; Concessions=0; Intro='搭赠｜满10箱赠2箱' }
   )
 }
 $contract.contractList = ConvertTo-Json -InputObject $contract.contractList -Compress -Depth 10

@@ -255,7 +255,8 @@ pub(super) struct Settings {
     _legacy_carrier_field: Option<String>,
     #[serde(default)]
     contract_list_json_text: bool,
-    // 赠送行 Intro 前缀（R4-C）：默认「搭赠」，配置为空串时回退默认值。
+    // 规则搭赠行 Intro 前缀（R4-C）：默认「搭赠」，配置为空串时回退默认值；
+    // 手工赠送行固定写「手工赠送」，不使用该前缀。
     #[serde(default)]
     gift_intro_prefix: Option<String>,
     // 赠送行/正常行的业务类型写入值（R4-B）：默认「赠送」/「正常」。
@@ -488,7 +489,8 @@ impl Settings {
         Ok(())
     }
 
-    /// 赠送行 Intro 前缀：未配置或配置为空时回退默认「搭赠」。
+    /// 规则搭赠行 Intro 前缀：未配置或配置为空时回退默认「搭赠」。
+    /// 手工赠送行不使用该配置，固定以「手工赠送」开头。
     pub(super) fn gift_intro_prefix(&self) -> &str {
         let prefix = self.gift_intro_prefix.as_deref().unwrap_or("搭赠").trim();
         if prefix.is_empty() { "搭赠" } else { prefix }

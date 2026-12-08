@@ -3,7 +3,7 @@ import test from 'node:test'
 import { BRIDGED_DETAIL_STATUS, collectLineErrors,
   contractDetailFields, contractDetailOf, contractDetailValue, contractFieldStatusClass,
   duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
-  giftContextKey, giftPlaceholderText, giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals,
+  giftContextKey, giftLineCounts, giftOriginLabel, giftPlaceholderText, giftSwitchPlan, giftUnitHint, giftUnitOf, isManualGift, lineContractTotals,
   linePriceState, rememberedGiftCount,
   linePriceText, manualPriceDecision,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText,
@@ -858,4 +858,28 @@ test('只读快照：已存值优先，旧数据按搭赠/正常给默认', () =
   assert.equal(snapshotLineBusinessType({ gift: true }), '赠送')
   assert.equal(snapshotLineBusinessType({ gift: false }), '正常')
   assert.equal(snapshotLineBusinessType({}), '正常')
+})
+
+test('赠品来源：手工赠送与规则搭赠按 rule_source 区分', () => {
+  assert.equal(isManualGift({ gift: true, rule_source: 'manual' }), true)
+  assert.equal(isManualGift({ gift: true, rule_source: 'rule:1' }), false)
+  assert.equal(isManualGift({ gift: true }), false, '旧快照无来源时仍按规则搭赠展示')
+  assert.equal(isManualGift({ gift: false, rule_source: 'manual' }), false)
+  assert.equal(giftOriginLabel({ gift: true, rule_source: 'manual' }), '手工赠送')
+  assert.equal(giftOriginLabel({ gift: true, rule_source: 'rule:1' }), '搭赠')
+})
+
+test('订单/试算摘要：手工赠送与搭赠分开计数', () => {
+  const lines = [
+    { gift: false },
+    { gift: true, rule_source: 'manual' },
+    { gift: true, rule_source: 'manual' },
+    { gift: true, rule_source: 'rule:1' },
+  ]
+  assert.deepEqual(giftLineCounts(lines), { manual: 2, rule: 1, total: 3 })
+  assert.deepEqual(giftLineCounts([{ gift: true, rule_source: 'manual' }]),
+    { manual: 1, rule: 0, total: 1 })
+  assert.deepEqual(giftLineCounts([{ gift: true, rule_source: 'rule:1' }]),
+    { manual: 0, rule: 1, total: 1 })
+  assert.deepEqual(giftLineCounts([]), { manual: 0, rule: 0, total: 0 })
 })

@@ -402,7 +402,7 @@ pub(super) async fn export_orders(
             ("下单时间（北京时间）", 24.0),
             ("订单状态", 14.0),
             ("应付金额", 16.0),
-            ("搭赠", 11.0),
+            ("赠送", 11.0),
             ("智邦合同号", 44.0),
             ("合同状态", 18.0),
         ],
@@ -490,10 +490,10 @@ fn write_gift_details(
     month: &str,
     date_label: &str,
 ) -> Result<()> {
-    let caption = format!("{month}  |  当前筛选共 {} 条搭赠明细", rows.len());
+    let caption = format!("{month}  |  当前筛选共 {} 条赠送明细", rows.len());
     let sheet = style.sheet(
         workbook,
-        "搭赠明细",
+        "赠送明细",
         &caption,
         &[
             (date_label, 15.),
@@ -507,7 +507,7 @@ fn write_gift_details(
             ("单位", 10.),
             ("正品编码", 17.),
             ("关联正品", 24.),
-            ("搭赠政策", 28.),
+            ("赠送政策", 28.),
         ],
         rows.len(),
     )?;
@@ -697,8 +697,8 @@ pub(super) async fn export_month_end(
     }
     let summary = style.sheet(
         &mut workbook,
-        "搭赠数量汇总",
-        &format!("统计月份 {month}  |  按订单审核月份统计承诺搭赠数量"),
+        "赠送数量汇总",
+        &format!("统计月份 {month}  |  按订单审核月份统计承诺赠送数量"),
         &[
             ("统计月份", 15.),
             ("客户 ID", 19.),
@@ -706,7 +706,7 @@ pub(super) async fn export_month_end(
             ("赠品编码", 19.),
             ("赠品名称", 28.),
             ("单位", 10.),
-            ("搭赠数量", 16.),
+            ("赠送数量", 16.),
         ],
         grouped.len(),
     )?;

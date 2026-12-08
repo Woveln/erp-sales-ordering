@@ -2741,7 +2741,7 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
         .to_vec();
     let mut finance = ZipArchive::new(Cursor::new(bytes)).unwrap();
     let sheets = xml(&mut finance, "xl/workbook.xml");
-    for sheet in ["客户返利汇总", "返利明细", "搭赠数量汇总", "搭赠明细"] {
+    for sheet in ["客户返利汇总", "返利明细", "赠送数量汇总", "赠送明细"] {
         assert!(sheets.contains(sheet));
     }
     assert!(xml(&mut finance, "xl/worksheets/sheet1.xml").contains("<v>18.4</v>"));
@@ -5310,6 +5310,93 @@ async fn quote_contract_detail_reports_unconfigured_mapping() {
     assert!(detail["business_type"].is_null(), "{detail}");
     assert!(detail.get("gift_flag").is_none(), "{detail}");
     assert!(detail["rebate_unit_cents"].is_null(), "{detail}");
+}
+
+/// 手工赠送（`rule_source == "manual"`）与规则搭赠在合同摘要和明细 Intro 中分开表达，
+/// 两类明细的 4102 业务类型都仍是「赠送」。
+#[test]
+fn contract_payload_separates_manual_gift_from_rule_gift() {
+    let catalog = catalog::with_contract_write(
+        catalog::test_catalog(|_, _| Ok((StatusCode::OK, json!({})))),
+        json!({"business_type": "sysIcusIInheritIdIidI4102"}),
+    );
+    let order = Order {
+        return_revision: 0,
+        id: "gift-origin".into(),
+        number: "SO-GIFT-ORIGIN".into(),
+        customer_id: 1,
+        state: "approved".into(),
+        created_at: "2026-12-01T00:00:00+08:00".into(),
+        approved_at: None,
+        snapshot: String::new(),
+        total_cents: 0,
+        remark: String::new(),
+        zhibang_number: None,
+        zhibang_id: None,
+        contract_submitted: false,
+        created_by: None,
+        source: "manual".into(),
+    };
+    let payload = |lines: Value| {
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "",
+            "rebate_bps": 0, "total_cents": 0, "lines": lines
+        }))
+        .unwrap();
+        let (contract, count, summary) = contract_payload(&catalog, &order, &snapshot);
+        (contract, count, summary)
+    };
+    let manual_gift = json!({
+        "product_id": 2, "code": "G-MANUAL", "name": "手工赠品", "unit": "箱",
+        "quantity": 1, "price_cents": 0, "gift": true, "rule_source": "manual",
+        "policy": "0 元搭赠", "source_product_id": 1
+    });
+    let rule_gift = json!({
+        "product_id": 3, "code": "G-RULE", "name": "规则赠品", "unit": "箱",
+        "quantity": 2, "price_cents": 0, "gift": true, "rule_source": "rule:1",
+        "policy": "满10箱赠2箱", "source_product_id": 1
+    });
+    let sale = json!({
+        "product_id": 1, "code": "SALE", "name": "销售商品", "unit": "箱",
+        "quantity": 10, "price_cents": 1000, "gift": false
+    });
+
+    let (both, count, summary) = payload(json!([sale, manual_gift, rule_gift]));
+    assert_eq!(count, 2);
+    assert_eq!(summary, "手工赠送 1 行，搭赠 1 行，数量及政策见赠品明细");
+    let rows = both["contractList"].as_array().expect("报文明细必须是数组");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1]["Intro"], "手工赠送｜0 元搭赠");
+    assert_eq!(rows[2]["Intro"], "搭赠｜满10箱赠2箱");
+    assert_eq!(rows[1]["sysIcusIInheritIdIidI4102"], "赠送");
+    assert_eq!(rows[2]["sysIcusIInheritIdIidI4102"], "赠送");
+    assert_eq!(rows[0]["sysIcusIInheritIdIidI4102"], "正常");
+
+    let (manual_only, count, summary) = payload(json!([{
+        "product_id": 2, "code": "G-MANUAL", "name": "手工赠品", "unit": "箱",
+        "quantity": 3, "price_cents": 0, "gift": true, "rule_source": "manual"
+    }]));
+    assert_eq!(count, 1);
+    assert_eq!(summary, "手工赠送 1 行，数量及政策见赠品明细");
+    assert_eq!(manual_only["contractList"][0]["Intro"], "手工赠送");
+    assert_eq!(
+        manual_only["contractList"][0]["sysIcusIInheritIdIidI4102"],
+        "赠送"
+    );
+
+    let (rule_only, count, summary) = payload(json!([rule_gift]));
+    assert_eq!(count, 1);
+    assert_eq!(summary, "搭赠 1 行，数量及政策见赠品明细");
+    assert_eq!(rule_only["contractList"][0]["Intro"], "搭赠｜满10箱赠2箱");
+    assert_eq!(
+        rule_only["contractList"][0]["sysIcusIInheritIdIidI4102"],
+        "赠送"
+    );
+
+    let (none, count, summary) = payload(json!([]));
+    assert_eq!(count, 0);
+    assert_eq!(summary, "无搭赠");
+    assert!(none["contractList"].as_array().unwrap().is_empty());
 }
 
 /// `contract_detail` 是派生视图：回传的旧期望快照要忽略它，

@@ -118,7 +118,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 
 - `gift_business_type_value`：赠送行**未显式传行值**时写入 `business_type` 键的文本，默认「赠送」；自动搭赠行默认走它。新手工赠品行在 `items[].business_type` 显式带值；旧 `manual_terms.gifts[].business_type` 只在迁移旧数据时读取。
 - `normal_business_type_value`：非赠送行未显式传行值时写入文本，默认「正常」。
-- `gift_intro_prefix`：搭赠行 `Intro` 前缀，默认「搭赠」。
+- `gift_intro_prefix`：**规则搭赠行** `Intro` 前缀，默认「搭赠」；手工赠送行固定以「手工赠送」开头，不受该配置影响。
 
 注意：
 
@@ -150,9 +150,9 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 
 | 兜底位置 | 内容 | 键 |
 | --- | --- | --- |
-| 明细 `Intro` | 搭赠行前缀（`gift_intro_prefix` 默认「搭赠」）+ 政策文本 | 内置 |
+| 明细 `Intro` | 手工赠送行固定「手工赠送」；规则搭赠行前缀（`gift_intro_prefix` 默认「搭赠」）+ 政策文本 | 内置 |
 | 合同头 | 订单确认返利金额 | `!B__SysCusmf_0_11001_3972_0` |
-| 合同头 | 搭赠说明 | `!B__SysCusmf_0_11001_3973_0` |
+| 合同头 | 赠送说明（手工赠送/搭赠分别计数） | `!B__SysCusmf_0_11001_3973_0` |
 | 合同头 | 运费参考 | `!B__SysCusmf_0_11001_510_0` |
 | 合同头 | 运费承担方式 | `!B__SysCusmf_0_11001_3974_0` |
 | 合同头 | 备注（整单备注） | 原生 `Remark` |

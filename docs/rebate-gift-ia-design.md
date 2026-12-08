@@ -92,7 +92,7 @@
 
 #### 报表中的来源有两个含义
 
-`src/reports.rs` 中的 `source` 参数筛选关联正品的编码或名称。`gift_origin` 才区分自动搭赠与手工搭赠，依据为 `line.rule_source == "manual"`。
+`src/reports.rs` 中的 `source` 参数筛选关联正品的编码或名称。`gift_origin` 才区分规则搭赠与手工赠送，依据为 `line.rule_source == "manual"`；界面与导出分别显示「搭赠」「手工赠送」。
 
 当前报表没有按 `customer_product`、`product_default` 等全部规则层级提供独立筛选。后续增加"规则适用范围"筛选时，应新增参数。
 

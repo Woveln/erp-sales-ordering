@@ -17,7 +17,7 @@
 
 早期获准生产样例从开单、审核、提交合同到智邦详情回读，核对了客户、商品、单位、数量、价格、合同总额、返利和搭赠说明。该旧样例的票税字段不代表当前实现口径；业务确认智邦商品没有票税信息后，本版本改为由开单员在订单头填写单据票据类型，不读取或计算商品税率。历史测试主档见[一期验收清单](acceptance.md)。
 
-生产样例中的赠品作为零价商品行写入，明细备注和合同头搭赠摘要均可见。智邦详情返回的原生赠品标志为“否”，因此本次结果不能证明智邦打印、库存、出库和发货会按原生赠品处理。该样例没有执行生产、出库、发货、收款或开票操作。合同新增后智邦还生成了一笔未收款的收款计划。上线前必须由智邦管理员和业务负责人核实这些实例行为及适用状态。
+生产样例中的赠品作为零价商品行写入，明细备注和合同头赠送摘要均可见。智邦详情返回的原生赠品标志为“否”，因此本次结果不能证明智邦打印、库存、出库和发货会按原生赠品处理。该样例没有执行生产、出库、发货、收款或开票操作。合同新增后智邦还生成了一笔未收款的收款计划。上线前必须由智邦管理员和业务负责人核实这些实例行为及适用状态。
 
 ## 环境划分
 
@@ -147,13 +147,13 @@ node mock/e2e-stack.mjs stop <data_dir>
 合同写入只有在下列配置均已按目标实例验证后才会对相应员工显示：
 
 - `ZHIBANG_CONTRACT_LIST_FIELDS` 可按合同编号和客户读取合同列表，并能精确匹配唯一合同。
-- `ZHIBANG_CONTRACT_POLICY_FIELDS` 将本地计算的订单确认返利合计、搭赠摘要、运费参考和运费承担方式映射到智邦合同头的四个自定义字段（`rebate_amount`、`gift_summary`、`freight_amount`、`freight_mode`）；它不映射智邦界面里无计算功能的“政策”“单件返利金额”旧字段。未配置本映射时，返利、搭赠、运费和承担方式只保留在本系统，其中承担方式仍随订单保存和显示。
-- `ZHIBANG_CONTRACT_WRITE` 中的合同分类、状态、收款、开票、优惠以及 `header_fields`、`detail_fields` 都要按目标实例核实。合同备注使用智邦原生 `Remark` 字段；订单确认返利、搭赠摘要、运费参考和运费承担方式分别写入 `ZHIBANG_CONTRACT_POLICY_FIELDS` 映射的四个自定义字段（`rebate_amount`、`gift_summary`、`freight_amount`、`freight_mode`），不再写原生 `Extras`。物流公司由智邦物流单据维护。
+- `ZHIBANG_CONTRACT_POLICY_FIELDS` 将本地计算的订单确认返利合计、赠送摘要、运费参考和运费承担方式映射到智邦合同头的四个自定义字段（`rebate_amount`、`gift_summary`、`freight_amount`、`freight_mode`）；它不映射智邦界面里无计算功能的“政策”“单件返利金额”旧字段。未配置本映射时，返利、搭赠、运费和承担方式只保留在本系统，其中承担方式仍随订单保存和显示。
+- `ZHIBANG_CONTRACT_WRITE` 中的合同分类、状态、收款、开票、优惠以及 `header_fields`、`detail_fields` 都要按目标实例核实。合同备注使用智邦原生 `Remark` 字段；订单确认返利、赠送摘要、运费参考和运费承担方式分别写入 `ZHIBANG_CONTRACT_POLICY_FIELDS` 映射的四个自定义字段（`rebate_amount`、`gift_summary`、`freight_amount`、`freight_mode`），不再写原生 `Extras`。物流公司由智邦物流单据维护。
 - 员工使用具备相应权限的智邦会话。获授权员工确认新开单后可直接创建合同；既有已审核订单仍可在详情页提交。
 
-`ZHIBANG_CONTRACT_WRITE.detail_fields` 除六个严格键（辅助单位、辅助数量、仓库、库位、出库方式、积分）外，还支持八个建议性（advisory）键：`business_type`（业务类型，赠送行写 `gift_business_type_value` 默认「赠送」，非赠送行写 `normal_business_type_value` 默认「正常」）、`freight_unit`/`freight_total`（行运费除以数量与行运费，换算元两位小数）、`rebate_unit`/`rebate_total`（行返利，如有）、`discount_policy`（搭赠政策文本）、`freight_pay_mode`（运费承担方式）、`logistics_company`（本地快照暂无数据源，映射保留但不写值）。赠送标记 `gift_flag`（`IsGift`）已停用：旧配置仍可加载，但不再映射、不再写合同、也不再产生回读告警。建议性键写入合同报文，但回查不一致时**不拒绝关联**，只在订单上记录告警（`contract_write_notes` 表，kind=`detail_field`）。合同头业务类型已移除：`header_fields.business_type` 旧配置可加载，但不再校验、不写合同、不再告警。同一智邦键不得映射到两个逻辑键（严格键与建议性键之间也算重复），配置重复时保存 `ZHIBANG_CONTRACT_WRITE` 会被明确拒绝。详见[智邦合同明细字段适配](zhibang-contract-detail-fields.md)。
+`ZHIBANG_CONTRACT_WRITE.detail_fields` 除六个严格键（辅助单位、辅助数量、仓库、库位、出库方式、积分）外，还支持八个建议性（advisory）键：`business_type`（业务类型，赠送行写 `gift_business_type_value` 默认「赠送」，非赠送行写 `normal_business_type_value` 默认「正常」）、`freight_unit`/`freight_total`（行运费除以数量与行运费，换算元两位小数）、`rebate_unit`/`rebate_total`（行返利，如有）、`discount_policy`（赠送政策文本）、`freight_pay_mode`（运费承担方式）、`logistics_company`（本地快照暂无数据源，映射保留但不写值）。赠送标记 `gift_flag`（`IsGift`）已停用：旧配置仍可加载，但不再映射、不再写合同、也不再产生回读告警。建议性键写入合同报文，但回查不一致时**不拒绝关联**，只在订单上记录告警（`contract_write_notes` 表，kind=`detail_field`）。合同头业务类型已移除：`header_fields.business_type` 旧配置可加载，但不再校验、不写合同、不再告警。同一智邦键不得映射到两个逻辑键（严格键与建议性键之间也算重复），配置重复时保存 `ZHIBANG_CONTRACT_WRITE` 会被明确拒绝。详见[智邦合同明细字段适配](zhibang-contract-detail-fields.md)。
 
-开单表单包含智邦销售开单实际需要的头字段、收货地址和交付方式、商品明细、仓库库位、出库方式、优惠、单据票据类型、票据计划、合同备注及积分；库存来自智邦档案并以只读方式显示。合同备注使用原生 `Remark` 字段。系统创建合同后会回查同编号合同，并核对客户、商品金额、商品、数量、成交价、单据票据类型、行优惠、备注、映射字段、订单级返利合计、搭赠摘要和运费参考。订单详情显示智邦合同号及已核对的内部 ID 后，才算完成合同关联。
+开单表单包含智邦销售开单实际需要的头字段、收货地址和交付方式、商品明细、仓库库位、出库方式、优惠、单据票据类型、票据计划、合同备注及积分；库存来自智邦档案并以只读方式显示。合同备注使用原生 `Remark` 字段。系统创建合同后会回查同编号合同，并核对客户、商品金额、商品、数量、成交价、单据票据类型、行优惠、备注、映射字段、订单级返利合计、赠送摘要和运费参考。订单详情显示智邦合同号及已核对的内部 ID 后，才算完成合同关联。
 
 如提交后页面提示“写入结果待确认”，在订单详情点“核对写入结果”。系统会查询同一合同号。遇到多个同号合同、查询不完整、客户不一致或明细核对失败时，停止继续写入并交由实施人员与智邦管理员人工核实。
 
