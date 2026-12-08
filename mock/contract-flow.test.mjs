@@ -1149,3 +1149,87 @@ test('price scheme page lists mirrored rows, filters and gates refresh', {
   const after = await staffApi('/price-schemes')
   assert.equal(after.total, 2)
 })
+
+
+// 每行业务类型：选项接口（Bridge 的合同添加页实时解析）→ 开单选非默认值 →
+// 合同 4102 回读等于所选值。Bridge 新接口未合并时，选项接口按设计降级为
+// 正常/赠送两项且不挡开单；写路径不依赖选项接口，始终验证。
+test('per-line business type options feed ordering and round-trip through contract 4102', {
+  skip: skipFullRun,
+}, async (t) => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+
+  const fetched = await http(sales, '/api/business-type-options', undefined, browser)
+  assert.equal(fetched.status, 200, JSON.stringify(fetched.body))
+  const options = fetched.body
+  assert.ok(Array.isArray(options.options) && options.options.length > 0, JSON.stringify(options))
+  let bridgeOptionsLive = options.degraded !== true
+  if (bridgeOptionsLive) {
+    // Bridge 已合并 /v1/fields：选项实时来自智邦合同添加页，至少覆盖 8 个业务类型。
+    assert.equal(options.stale, false, JSON.stringify(options))
+    assert.ok(options.fetched_at, JSON.stringify(options))
+    assert.ok(options.options.length >= 8, JSON.stringify(options))
+    assert(options.options.some(option => option.value === '促销' && option.label === '促销'))
+  } else {
+    // 本地 Bridge 还没有 /v1/fields 路由（或页面解析失败）：固定兜底两项，HTTP 仍 200。
+    assert.deepEqual(options.options.map(option => option.value), ['正常', '赠送'])
+    assert.equal(options.fetched_at, undefined)
+    t.diagnostic('Bridge /v1/fields 尚未在本地二进制中：选项接口走降级，等 Bridge PR 合并后启用实时断言')
+  }
+
+  const input = {
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 10, business_type: '促销' }],
+    remark: '每行业务类型联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+  }
+  const quote = await api('/quote', input)
+  const sale = quote.lines.find(line => !line.gift)
+  assert.equal(sale.business_type, '促销')
+  assert.equal(sale.contract_detail.business_type, '促销')
+  const gift = quote.lines.find(line => line.gift)
+  assert(gift, '搭赠规则应生成赠品行')
+  assert.equal(gift.business_type, undefined)
+  assert.equal(gift.contract_detail.business_type, '赠送')
+
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const firstApprove = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  const linked = firstApprove.status === 409
+    ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+    : firstApprove.body.order
+  assert.equal(linked.state, 'approved')
+  assert.ok(linked.zhibang_id)
+  const saved = await api(`/orders/${order.id}`)
+  assert.equal(saved.snapshot.lines.find(line => !line.gift).business_type, '促销')
+
+  const auth = (await ok(mock, paths.login, { datas: [
+    { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+    { id: 'serialnum', val: 'txt:businesstype' },
+  ] })).body.header.session
+  const detail = (await ok(mock, paths.contractDetail,
+    { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+  const detailRow = detail.contractlist.find(row => row.Order1 === sale.code)
+  assert.equal(detailRow.sysIcusIInheritIdIidI4102, '促销')
+  assert.deepEqual(
+    detail.contractlist.filter(row => row.Intro?.startsWith('搭赠'))
+      .map(row => row.sysIcusIInheritIdIidI4102),
+    ['赠送'],
+  )
+
+  // Bridge 接口已上线时，再验证「成功过一次后上游页面结构变化」的降级：
+  // 打开失败页 → 管理员 refresh 透传 → 开单侧仍返回上次好值并标 stale，不 5xx。
+  if (bridgeOptionsLive) {
+    assert.equal((await ok(mock, '/__test/add-page-broken?on=1')).body.broken, true)
+    try {
+      const stale = await http(sales, '/api/business-type-options?refresh=1', undefined, browser)
+      assert.equal(stale.status, 200, JSON.stringify(stale.body))
+      assert.equal(stale.body.stale, true, JSON.stringify(stale.body))
+      assert.ok(stale.body.options.length >= 8, JSON.stringify(stale.body))
+      assert.ok(stale.body.fetched_at, JSON.stringify(stale.body))
+    } finally {
+      assert.equal((await ok(mock, '/__test/add-page-broken?on=0')).body.broken, false)
+    }
+  }
+})

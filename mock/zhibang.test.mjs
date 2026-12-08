@@ -124,3 +124,39 @@ test('legacy contract modify page saves detail business type by row id', () => {
     b_f_sv_contractlist: table,
   }).raw, /重复提交/)
 })
+
+// 合同新增页（view=Add）：Bridge 从这里实时解析业务类型下拉，选项不能写死在开单侧。
+test('contract add page exposes dropdown options and supports a broken-page mode', () => {
+  const handle = createMock({ log: () => {} })
+  const post = (path, body, headers) => handle({ path, body, headers, method: 'POST' })
+  const webLogin = post(paths.webLogin, { usname: 'mock', password: 'mock-password', __msgid: 'DoLogin' })
+  assert.equal(webLogin.body.result, 0)
+  const checkin = post(paths.webCheckin, { sign: webLogin.body.message })
+  const cookie = checkin.headers['Set-Cookie'].split(';')[0]
+  const openAddPage = () => handle({
+    method: 'GET', path: paths.contractAddPage, headers: { cookie },
+    query: new URLSearchParams({ view: 'Add' }),
+  })
+
+  const page = openAddPage()
+  assert.match(page.raw, /window\.PageInitParams\[0\]=/)
+  const marker = 'window.PageInitParams[0]='
+  const start = page.raw.indexOf(marker) + marker.length
+  const parsed = JSON.parse(page.raw.slice(start, page.raw.indexOf(';</script>', start)))
+  const business = parsed.contractlist.headers.find(row => row.dbname === 'sysIcusIInheritIdIidI4102')
+  assert.deepEqual(business.source.options.map(option => [option.v, option.n]),
+    [['正常', '正常'], ['赠送', '赠送'], ['样品', '样品'], ['促销', '促销'],
+      ['客情关系', '客情关系'], ['补损', '补损'], ['市场活动', '市场活动'], ['展会样品', '展会样品']])
+  const freightMode = parsed.groups[0].fields.find(row => row.dbname === '!B__SysCusmf_0_11001_3974_0')
+  assert.equal(freightMode.source.options.length, 4)
+  const policy = parsed.contractlist.headers.find(row => row.dbname === 'sysIcusIInheritIdIidI4089')
+  assert.deepEqual(policy.source.options.map(option => option.v), ['无'])
+
+  // 页面结构变化：没有 PageInitParams，Bridge 应报 upstream_error / 502。
+  handle.setAddPageBroken(true)
+  const broken = openAddPage()
+  assert.equal(broken.status, 200)
+  assert.doesNotMatch(broken.raw, /PageInitParams/)
+  handle.setAddPageBroken(false)
+  assert.match(openAddPage().raw, /window\.PageInitParams\[0\]=/)
+})
