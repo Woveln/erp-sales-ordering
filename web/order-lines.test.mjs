@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { canRemoveGiftLine, catalogExcludeFor, collectLineErrors, contractDetailFields, contractDetailOf,
-  contractDetailValue, duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
+import { BRIDGED_DETAIL_STATUS, canRemoveGiftLine, catalogExcludeFor, collectLineErrors,
+  contractDetailFields, contractDetailOf, contractDetailValue, contractFieldStatusClass,
+  duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
   giftContextKey, giftPlaceholderText, giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals,
   linePriceState, rememberedGiftCount,
   linePriceText, manualGiftIds, manualPriceDecision,
@@ -253,6 +254,14 @@ test('#14 合同明细：未配置的字段显示「未配置」而不是 0.00',
   const fields = contractDetailFields(null)
   assert.equal(fields.length, 8)
   assert.ok(fields.every(field => field.missing && field.value === '未配置'))
+})
+
+test('P2 合同明细状态：桥接列只标「已提交·待补写」，不冒充已写入', () => {
+  assert.equal(BRIDGED_DETAIL_STATUS, '已提交·待补写')
+  assert.equal(contractFieldStatusClass('已写入'), 'approved')
+  assert.equal(contractFieldStatusClass('未写入'), 'pending')
+  assert.equal(contractFieldStatusClass(BRIDGED_DETAIL_STATUS), 'pending')
+  assert.equal(contractFieldStatusClass('未映射'), 'cancelled')
 })
 
 test('#14 搭赠行：业务类型与赠送标记按合同值显示，返利显示「不计返利」', () => {

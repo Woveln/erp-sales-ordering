@@ -853,11 +853,12 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   assert(!notes.some(note => note.includes('单件返利（sysIcusIInheritIdIidI4092）')), JSON.stringify(notes))
   // 默认配置不再映射合同头业务类型：不应产生合同头告警，关联照常成功。
   assert(!notes.some(note => note.includes('未回写合同头字段')))
-  // 每行本地口径与映射状态：payload 已提交建议性键 → 状态为「已写入」。
+  // 每行本地口径与映射状态：payload 已提交桥接列 → 状态为「已提交·待补写」，
+  // 回读落库结果看 contract_write_notes，不再冒充「已写入」。
   const statusLine = preview.detail_status[0]
   assert.equal(statusLine.business_type, '正常')
   const businessType = statusLine.fields.find(field => field.label === '业务类型')
-  assert.equal(businessType.status, '已写入')
+  assert.equal(businessType.status, '已提交·待补写')
 })
 
 
@@ -907,7 +908,7 @@ test('bridged detail columns round-trip and drop detection', {
     assert(!notes.some(note => note.includes(label)), label + ' 不应告警：' + JSON.stringify(notes))
   }
   const rebateTotal = preview.detail_status[0].fields.find(field => field.label === '合计返利')
-  assert.equal(rebateTotal.status, '已写入')
+  assert.equal(rebateTotal.status, '已提交·待补写')
 
   // 负例：mock 详情整行缺 4092 键 → detail_field_missing（样本合同证明未填列是「键在、值为空串」，
   // 缺键只可能是该列不在详情模型里，因此单独告警）。

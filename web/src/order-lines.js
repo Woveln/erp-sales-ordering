@@ -239,6 +239,16 @@ export function lineContractTotals(detail) {
   }
 }
 
+/** 经 Bridge 补写的明细列只保证「报文已提交」，落库结果另见合同告警。 */
+export const BRIDGED_DETAIL_STATUS = '已提交·待补写'
+
+/** 合同预览里明细字段状态对应的徽标样式。 */
+export function contractFieldStatusClass(status) {
+  if (status === '已写入') return 'approved'
+  if (status === '未写入' || status === BRIDGED_DETAIL_STATUS) return 'pending'
+  return 'cancelled'
+}
+
 /**
  * 手改单价的判定基准（PR #15 阻断 2）：基准价必须是「这一行的试算默认价」——
  * 命中客户专属价方案时就是方案价，未命中才是所选单位的档案价。

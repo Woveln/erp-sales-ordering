@@ -4224,6 +4224,88 @@ async fn contract_preview_reports_detail_status_and_write_notes() {
 }
 
 #[tokio::test]
+async fn contract_preview_marks_bridged_detail_fields_as_pending_writeback() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let snapshot = json!({
+        "customer_name": "订单客户", "zhibang_name": "订单客户", "address": "",
+        "header": {"date": "2026-12-01", "invoice_type": "不开票", "invoice_tax_rate": 0},
+        "rebate_bps": 0, "rebate_cents": 0, "total_cents": 2400, "freight_cents": 500,
+        "freight_mode": "客户承担客户自付",
+        "lines": [
+            {"product_id": 1, "code": "SKU-1", "name": "测试商品", "unit": "箱",
+             "quantity": 2, "price_cents": 1200, "gift": false,
+             "policy": Value::Null, "source_product_id": Value::Null,
+             "freight_cents": 500, "rebate_cents": 100},
+            {"product_id": 2, "code": "SKU-2", "name": "搭赠商品", "unit": "箱",
+             "quantity": 1, "price_cents": 0, "gift": true,
+             "policy": "买10送1", "source_product_id": 1,
+             "freight_cents": 0}
+        ]
+    });
+    sqlx::query(
+        "INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body,created_by)
+         VALUES('bridged','SO-BRIDGED',1,'approved','2026-12-01',?,2400,'{}','owner')",
+    )
+    .bind(snapshot.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "owner".into(),
+            token: Some("owner-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let cookie = format!("sales_session={token}");
+    let app = app(
+        AppState {
+            db,
+            catalog: catalog::with_contract_write(
+                catalog::test_catalog(|_, _| Ok((StatusCode::OK, json!({})))),
+                json!({
+                    "business_type": "sysIcusIInheritIdIidI4102",
+                    "gift_flag": "IsGift",
+                    "freight_unit": "sysIcusIInheritIdIidI4090",
+                    "rebate_total": "sysIcusIInheritIdIidI4093"
+                }),
+            ),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let preview = body_json(
+        respond_with_cookie(
+            &app,
+            "/api/orders/bridged/contract-preview",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let fields = preview["detail_status"][0]["fields"].as_array().unwrap();
+    let status = |label: &str| {
+        fields
+            .iter()
+            .find(|field| field["label"] == label)
+            .and_then(|field| field["status"].as_str())
+            .unwrap_or_default()
+    };
+    // 经 Bridge 补写的三列只代表报文已提交，不能显示「已写入」。
+    assert_eq!(status("业务类型"), "已提交·待补写");
+    assert_eq!(status("单件运费"), "已提交·待补写");
+    assert_eq!(status("合计返利"), "已提交·待补写");
+    // 非桥接建议性列（内置 IsGift）保持旧语义。
+    assert_eq!(status("赠送标记"), "已写入");
+}
+
+#[tokio::test]
 async fn contract_preview_requires_freight_mapping_for_freight_orders() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();

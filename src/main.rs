@@ -2399,6 +2399,8 @@ fn line_rebate_cents(snapshot: &Snapshot, line: &Line) -> Option<i64> {
 
 /// 合同预览的「本地口径 + 智邦回写状态」：每行业务类型/数量/单价/金额/运费/返利，
 /// 以及每个已映射明细字段在本次报文中的写入状态（已写入/未写入/未映射）。
+/// 经 Bridge 补写的列（4102、4090–4093、4088）只代表报文已提交，回读结果另见
+/// `contract_write_notes`，因此文案是「已提交·待补写」而不是「已写入」。
 fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Value) -> Value {
     let settings = catalog.contract_write_settings();
     let mapped = settings.map(|settings| settings.mapped_detail_labels());
@@ -2422,8 +2424,14 @@ fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Val
                 .unwrap_or(&[])
                 .iter()
                 .map(|(label, field)| {
-                    let status = if sent.get(field).is_some() || bridged.contains_key(*field) {
-                        "已写入"
+                    let bridged_column =
+                        settings.is_some_and(|settings| settings.is_bridged_detail_field(field));
+                    let status = if bridged.contains_key(*field) || sent.get(field).is_some() {
+                        if bridged_column {
+                            "已提交·待补写"
+                        } else {
+                            "已写入"
+                        }
                     } else if contract_write::is_absent_sent_value(sent, field) {
                         "未写入"
                     } else {

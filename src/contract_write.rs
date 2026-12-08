@@ -515,6 +515,16 @@ impl Settings {
             || self.detail_fields.freight_pay_mode.is_some()
     }
 
+    /// 该智邦明细键是否经 Bridge 老版「合同修改」页补写。
+    /// 业务类型只有映射到 4102 时才走 Bridge；五个桥接专用列由
+    /// `BRIDGE_ONLY_DETAIL_KEYS` 统一识别，避免新增列时只改一处。
+    pub(super) fn is_bridged_detail_field(&self, field: &str) -> bool {
+        (self.bridges_business_type() && self.detail_fields.business_type.as_deref() == Some(field))
+            || BRIDGE_ONLY_DETAIL_KEYS
+                .iter()
+                .any(|key| self.detail_fields.bridge_only_field(key) == Some(field))
+    }
+
     /// 行级 Bridge 写入值：与 `detail_values` 同一口径的两位小数文本。
     /// 物流公司暂无数据源，映射保留但不写入值。
     ///
