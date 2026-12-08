@@ -1118,6 +1118,27 @@ async fn manual_zero_price_overrides_missing_catalog_price_as_gift() {
 /// items 赠品行保持在 items 里：快照行带 row_key/单位/手填运费/行字段，
 /// manual_terms 不变；复制/退回重提从 items 恢复后仍可再次试算。
 #[tokio::test]
+async fn legacy_gift_item_keeps_business_type_and_is_still_a_gift() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[0].legacy_gift = true;
+    input.items[0].business_type = Some("正常".into());
+    input.items[0].policy = Some("手工搭赠".into());
+    input.items[0].source_product_id = Some(2);
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("旧手工搭赠展开行应成功");
+    let gift = &snapshot.lines[0];
+    assert!(gift.gift);
+    assert!(gift.legacy_gift);
+    assert_eq!(gift.price_cents, 0);
+    assert_eq!(gift.business_type.as_deref(), Some("正常"));
+    assert_eq!(gift.policy.as_deref(), Some("手工搭赠"));
+    assert_eq!(gift.source_product_id, Some(2));
+    assert_eq!(gift.rule_source.as_deref(), Some("manual"));
+}
+
+#[tokio::test]
 async fn item_gift_stays_in_items_for_restore() {
     let (state, identity) = two_product_state(two_product_unit_catalog()).await;
     let mut input = two_line_input([Some(368), Some(368)]);

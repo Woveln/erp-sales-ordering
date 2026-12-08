@@ -77,8 +77,9 @@ const blankTerms = { reason: '', prices: {}, gifts: [] }
 const editTerms = terms => terms ? {
   reason: terms.reason,
   prices: Object.fromEntries(terms.prices.map(price => [price.product_id, (price.price_cents / 100).toFixed(2)])),
-  // Issue #17：手工赠品一律按整单赠送，不再提供「关联正品」，历史草稿里的关联也归一到 null。
-  gifts: terms.gifts.map(gift => ({ ...gift, source_product_id: null })),
+  // 旧 manual_terms.gifts 已在 restoredSalesItems 里单向展开成 items 赠品行。
+  // 这里不再保留 gifts，下一次暂存/提交就只剩 items 一种表示。
+  gifts: [],
 } : blankTerms
 
 async function sessionFetch(path, options) {
@@ -278,7 +279,10 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const address = addressEdit ?? record?.address ?? customer?.address ?? ''
   const totalQuantity = items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
   const manualInput = () => {
-    if (previousTerms && !canManual) return previousTerms
+    if (previousTerms && !canManual) {
+      // 旧 gifts 已迁移到 items；没有调价时不再返回空 gifts 的无效手工条款。
+      return previousTerms.prices.length ? { ...previousTerms, gifts: [] } : undefined
+    }
     if (!canManual) return undefined
     const prices = Object.entries(manual.prices).filter(([, value]) => value.trim() !== '')
       .map(([id, value]) => ({ product_id: Number(id), price_cents: moneyCents(value) }))

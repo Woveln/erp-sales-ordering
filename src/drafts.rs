@@ -48,6 +48,13 @@ struct Item {
     /// 草稿保留每行业务类型，恢复草稿后再提交仍按所选值写合同。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     business_type: Option<String>,
+    /// 旧 `manual_terms.gifts` 单向展开后的显式赠送标记。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_gift: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_product_id: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -137,7 +144,8 @@ impl Draft {
                     .iter()
                     .any(|price| price.product_id == item.product_id && price.price_cents == 0)
             });
-            if item.business_type.as_deref().map(str::trim) != Some("赠送")
+            if !item.legacy_gift
+                && item.business_type.as_deref().map(str::trim) != Some("赠送")
                 && !zero_price
                 && !normal_products.insert(item.product_id)
             {

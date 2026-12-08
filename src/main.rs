@@ -295,6 +295,15 @@ struct Item {
     /// 表格据此把每行与自己的试算结果对上，不按 product_id 猜测。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     row_key: Option<String>,
+    /// 旧 `manual_terms.gifts` 展开成 items 行时带上的显式赠送来源。
+    /// 旧手工搭赠的业务类型可能是「补损」等自定义值，不能只靠业务类型判断赠送。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_gift: bool,
+    /// 旧手工搭赠行保留的政策/来源商品；新行不写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_product_id: Option<i64>,
 }
 
 /// 手填运费的网络入参：JSON 整数是正常形态，小数/字符串留着在 `validate` 里
@@ -391,6 +400,10 @@ struct Line {
     #[serde(default)]
     discount_cents: i64,
     gift: bool,
+    /// 由旧 manual_terms.gifts 展开的赠品行；复制时要继续按赠品提交，
+    /// 即使它的业务类型是「促销」等自定义值。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_gift: bool,
     policy: Option<String>,
     source_product_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,6 +466,10 @@ struct Line {
     /// 前端行标识：同一商品多行时用于恢复和表格对位；旧快照没有该字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     row_key: Option<String>,
+    /// 快照行来源：items 输入行 / 规则自动搭赠 / 旧 manual_terms.gifts 序列化行。
+    /// 旧快照没有该字段，前端只能按 row_key 与字段特征做一次兼容识别。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line_origin: Option<String>,
     /// 开单页预览：这一行将写入智邦合同的明细字段值（派生值，不参与价格快照与比较）。
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     contract_detail: Option<contract_write::ContractDetail>,
@@ -475,6 +492,7 @@ impl Line {
             price_cents: if gift { 0 } else { product.price_cents },
             discount_cents: 0,
             gift,
+            legacy_gift: false,
             policy: None,
             source_product_id: None,
             rule_source: None,
@@ -502,6 +520,7 @@ impl Line {
             freight_source: "none".into(),
             rebate_cents: None,
             row_key: None,
+            line_origin: None,
             contract_detail: None,
         }
     }
@@ -680,6 +699,9 @@ fn validate(input: &OrderInput) -> Result<()> {
 /// 该行是否会在快照里成为赠品：显式业务类型「赠送」，或手改成交价为 0。
 /// 用于重复行校验：同一商品允许「A 正常销售 + A 赠送」，只拦两条正常销售行。
 fn line_becomes_gift(input: &OrderInput, item: &Item) -> bool {
+    if item.legacy_gift {
+        return true;
+    }
     if item
         .business_type
         .as_deref()
@@ -1271,8 +1293,9 @@ async fn calculate_with_history(
         let p = &products[&item.product_id];
         // 业务类型显式「赠送」的行是赠品，不需要商品价格；缺价只拦正常销售行。
         let declared_gift = identity.customer().is_none()
-            && normalized_business_type(item.business_type.as_deref()).as_deref()
-                == Some(gift_business_type.as_str());
+            && (item.legacy_gift
+                || normalized_business_type(item.business_type.as_deref()).as_deref()
+                    == Some(gift_business_type.as_str()));
         // 显式手填 0 价同样表示赠送，不受商品档案缺价影响。
         let manual_zero_price = input.manual_terms.as_ref().is_some_and(|terms| {
             terms
@@ -1373,6 +1396,14 @@ async fn calculate_with_history(
                 }
             },
         );
+        sale.line_origin = Some("items".into());
+        let legacy_gift = item.legacy_gift && identity.customer().is_none();
+        sale.legacy_gift = legacy_gift;
+        if legacy_gift {
+            // 旧手工搭赠迁移到 items：保留原业务类型/政策/来源，避免变成正常销售行。
+            sale.policy = item.policy.clone();
+            sale.source_product_id = item.source_product_id;
+        }
         if declared_gift {
             sale.price_cents = 0;
         }
@@ -1430,13 +1461,25 @@ async fn calculate_with_history(
         if declared_gift || sale.price_cents == 0 {
             sale.gift = true;
             sale.price_cents = 0;
-            sale.business_type = Some(gift_business_type.clone());
-            sale.business_type_verified = Some(gift_business_type.clone());
+            // 旧手工搭赠的自定义业务类型（如「补损」）保留；新赠品行统一写「赠送」。
+            let business_type = if item.legacy_gift {
+                sale.business_type
+                    .clone()
+                    .or_else(|| Some(gift_business_type.clone()))
+            } else {
+                Some(gift_business_type.clone())
+            };
+            sale.business_type = business_type.clone();
+            sale.business_type_verified = business_type;
             // 业务类型「赠送」或 0 元由员工手工决定，报表按人工搭赠归类；
             // 自动搭赠行在下面单独生成，仍保留规则来源。
             sale.rule_source = Some("manual".into());
             if sale.policy.is_none() {
-                sale.policy = Some("0 元搭赠".into());
+                sale.policy = Some(if item.legacy_gift {
+                    "手工搭赠".into()
+                } else {
+                    "0 元搭赠".into()
+                });
             }
         }
         sale.warehouse.clone_from(&item.warehouse);
@@ -1525,6 +1568,7 @@ async fn calculate_with_history(
             line.policy = Some(rule.label.clone());
             line.source_product_id = Some(item.product_id);
             line.rule_source = Some(rule.source.clone());
+            line.line_origin = Some("rule_gift".into());
             line.warehouse.clone_from(&item.warehouse);
             line.storage_location.clone_from(&item.storage_location);
             line.outbound_method.clone_from(&item.outbound_method);
@@ -1591,6 +1635,7 @@ async fn calculate_with_history(
             line.policy = gift.policy.clone().or_else(|| Some("手工搭赠".into()));
             line.source_product_id = gift.source_product_id;
             line.rule_source = Some("manual".into());
+            line.line_origin = Some("manual_gift".into());
             if identity.customer().is_none() {
                 let business_type = normalized_business_type(gift.business_type.as_deref());
                 line.business_type_verified = business_type.clone();

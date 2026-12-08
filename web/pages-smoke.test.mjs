@@ -186,16 +186,19 @@ test('草稿恢复 UI 入口保留每行业务类型与手工搭赠类型', () =
   assert.match(html, /草稿历史编号：SO-DRAFT-1/)
   // 草稿恢复的销售行按已存「促销」选中（SSR 尚未拉到选项，显示为保留的旧值）。
   assert.match(html, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
-  assert.match(html, /搭赠 1 行/)
-  assert.match(html, /搭赠业务类型：(<!-- -->)?补损/)
+  // 旧 manual_terms.gifts 已展开成独立 items 行，不再走手工调整摘要。
+  assert.match(html, /line-detail-legacy-gift-0/)
+  assert.match(html, /<option value="补损" disabled="" selected="">旧值：补损（不在当前选项）<\/option>/)
+  assert.doesNotMatch(html, /aria-label="手工调整摘要"/)
 })
 
 test('退回重提 UI 入口保留每行业务类型与手工搭赠类型', () => {
   const html = ui.renderOrderEditorReturnedRestore()
   assert.match(html, /原单号：SO-OLD-1 · 重提沿用原号/)
   assert.match(html, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
-  assert.match(html, /搭赠 1 行/)
-  assert.match(html, /搭赠业务类型：(<!-- -->)?补损/)
+  assert.match(html, /line-detail-legacy-gift-0/)
+  assert.match(html, /<option value="补损" disabled="" selected="">旧值：补损（不在当前选项）<\/option>/)
+  assert.doesNotMatch(html, /aria-label="手工调整摘要"/)
 })
 
 test('开单请求路径：恢复映射带 business_type，试算/提交/草稿都走同一构造', () => {
@@ -209,9 +212,9 @@ test('开单请求路径：恢复映射带 business_type，试算/提交/草稿�
   assert.match(source, /const itemInput = salesItemInput/)
   assert.match(source, /items: orderItemsInput\(items\)/)
   assert.match(source, /items: items\.map\(item => \(\{ \.\.\.salesItemInput\(item\)/)
-  // items 赠品行随行恢复；规则自动搭赠/旧手工搭赠仍由各自通道恢复。
-  assert.match(lineTypes, /if \(line\?\.row_key\) return true/)
-  assert.match(lineTypes, /return !takeLegacyGift\(line\)/)
+  // items 赠品行随行恢复；旧 manual_terms.gifts 单向展开成独立行。
+  assert.match(lineTypes, /if \(line\.line_origin === 'items'\) return true/)
+  assert.match(lineTypes, /return \[\.\.\.items, \.\.\.legacyItems\]/)
   assert.match(source, /\(item\.row_key \?\? item\.product_id\) === rowKey/)
   assert.match(source, /manualPriceForGiftSwitch\(previous, items, target\)/)
   assert.match(source, /items\.filter\(item => item\.business_type !== '赠送'\)/)
@@ -225,11 +228,10 @@ test('复制开单从 repeated 恢复销售行与手工搭赠及其业务类型'
   // 销售行按快照已存值选中。
   assert.match(html, /aria-label="餐盒 A业务类型"/)
   assert.match(html, /<option value="正常" selected="">正常<\/option>/)
-  // 手工搭赠行及业务类型一并恢复，并在手工调整摘要里标出非默认类型。
-  assert.match(html, /aria-label="手工调整摘要"/)
-  assert.match(html, /搭赠 1 行/)
-  assert.match(html, /搭赠业务类型：(<!-- -->)?促销/)
-  assert.match(html, /客户临时议价/)
+  // 旧 gifts 展开成独立 items 行，业务类型随行恢复，不再重复出现在手工调整摘要。
+  assert.match(html, /line-detail-legacy-gift-0/)
+  assert.match(html, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
+  assert.doesNotMatch(html, /aria-label="手工调整摘要"/)
 })
 
 test('明细业务类型：历史值不在当前选项里时保留原值并提示，不静默改值', () => {

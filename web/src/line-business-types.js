@@ -80,39 +80,105 @@ export function restoredBusinessType(line) {
 
 /**
  * 草稿/订单快照行 → 开单 items 的恢复映射。
- * 新设计把 items 产生的赠品保留在 items 里（gift=true + business_type=赠送），
- * 因此这里不能过滤所有 gift 行；只排除规则自动搭赠和旧手工搭赠——它们分别由
- * 规则重算、manual_terms.gifts 恢复，避免同一条赠品恢复两次。
- * row_key 缺失时由调用方补，保持行身份逻辑。
+ * 新快照只有 items 一种表示：gift 行靠 row_key / line_origin=items 保留，
+ * 规则自动搭赠由规则重算。旧快照额外带 manual_terms.gifts：每条 gift 单向展开成
+ * 独立 items 行，items 行原样保留，二者互不吞并。保存时由调用方清空 gifts，
+ * 下次读到的快照就只剩 items。
  */
-export function restoredSalesItems(lines, manual = null) {
-  // 旧快照的 items 赠品行可能没有 row_key。先按商品/数量/单位/运费消费掉
-  // manual_terms.gifts 里对应的旧手工搭赠，剩下的 gift 行才按 items 赠品恢复；
-  // 规则自动搭赠仍由规则重算，不能混进 items。
-  const legacyGifts = Array.isArray(manual?.gifts) ? manual.gifts.slice() : []
-  const takeLegacyGift = line => {
-    const index = legacyGifts.findIndex(gift =>
-      Number(gift?.product_id) === Number(line?.product_id)
-      && Number(gift?.quantity) === Number(line?.quantity)
-      // 旧 Gift 可能没有 unit_id/运费字段，不能拿缺失值当不匹配。
-      && (gift?.unit_id == null || line?.unit_id == null
-        || Number(gift.unit_id) === Number(line.unit_id))
-      && (gift?.freight_unit_cents == null || line?.freight_unit_cents == null
-        || Number(gift.freight_unit_cents) === Number(line.freight_unit_cents)))
-    if (index < 0) return false
-    legacyGifts.splice(index, 1)
-    return true
+function legacyGiftMatchesLine(gift, line) {
+  if (!line?.gift || line?.row_key) return false
+  if (Number(line.product_id) !== Number(gift?.product_id)) return false
+  if (Number(line.quantity) !== Number(gift?.quantity)) return false
+  // unit_id 在旧 Gift 里可能是缺省，line 会回退到商品默认单位，不能当不匹配。
+  if (gift?.unit_id != null && Number(line.unit_id) !== Number(gift.unit_id)) return false
+  // 运费、备注、仓库等必须一致：同商品同数量但带 125 分运费/备注的 items 行
+  // 不能因为商品和数量相同就被当成旧 gifts 的序列化行。
+  const numberOrNull = value => value == null || value === '' ? null : Number(value)
+  const sameText = (left, right) => String(left ?? '') === String(right ?? '')
+  if (numberOrNull(gift?.freight_unit_cents) !== numberOrNull(line.freight_unit_cents)) return false
+  if (!sameText(gift?.note, line.note)) return false
+  if (numberOrNull(gift?.points ?? 0) !== numberOrNull(line.points ?? 0)) return false
+  if (numberOrNull(gift?.source_product_id) !== numberOrNull(line.source_product_id)) return false
+  for (const field of ['warehouse', 'storage_location', 'outbound_method', 'auxiliary_quantity']) {
+    if (!sameText(gift?.[field], line[field])) return false
   }
-  return (Array.isArray(lines) ? lines : [])
+  // 旧快照行可能连 business_type/policy 都没写；有值时才比较，避免漏认序列化行。
+  if (gift?.business_type && line.business_type != null
+    && !sameText(gift.business_type, line.business_type)) return false
+  if (gift?.policy && line.policy != null && !sameText(gift.policy, line.policy)) return false
+  return true
+}
+
+function legacyGiftLineIndex(lines, gift, claimed) {
+  let fallback = -1
+  for (let index = 0; index < lines.length; index += 1) {
+    if (claimed.has(index)) continue
+    const line = lines[index]
+    // 明确标了 manual_gift 的序列化行只可能是旧 gifts，不会误伤 items 行。
+    if (line?.line_origin === 'manual_gift' && !line?.row_key
+      && Number(line.product_id) === Number(gift?.product_id)
+      && Number(line.quantity) === Number(gift?.quantity)) return index
+    if (!legacyGiftMatchesLine(gift, line)) continue
+    // 优先选旧手工搭赠的序列化行，而不是恰好字段相同的 items 行。
+    if (line.line_origin === 'manual_gift' || line.policy === '手工搭赠'
+      || line.source_product_id != null) return index
+    if (fallback < 0) fallback = index
+  }
+  return fallback
+}
+
+function legacyGiftItem(gift, index, template) {
+  const productId = Number(gift?.product_id)
+  const product = template
+    ? { ...template, id: productId }
+    : { id: productId, name: '赠品 #' + productId, code: '', unit: '', units: [] }
+  return {
+    product_id: productId,
+    product,
+    quantity: gift.quantity,
+    fromSnapshot: true,
+    unit_id: gift.unit_id ?? template?.unit_id ?? null,
+    business_type: effectiveBusinessType({ value: gift.business_type, gift: true }),
+    freight_unit_cents: gift.freight_unit_cents ?? null,
+    note: gift.note ?? '',
+    points: gift.points ?? 0,
+    warehouse: gift.warehouse ?? '',
+    storage_location: gift.storage_location ?? '',
+    outbound_method: gift.outbound_method ?? '',
+    auxiliary_quantity: gift.auxiliary_quantity ?? '',
+    row_key: 'legacy-gift-' + index,
+    from_legacy_gift: true,
+    legacy_gift: true,
+    legacy_gift_index: index,
+    policy: gift.policy ?? '手工搭赠',
+    source_product_id: gift.source_product_id ?? null,
+  }
+}
+
+export function restoredSalesItems(lines, manual = null) {
+  const sourceLines = Array.isArray(lines) ? lines : []
+  const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
+  const claimed = new Set()
+  const legacyItems = gifts.map((gift, index) => {
+    const lineIndex = legacyGiftLineIndex(sourceLines, gift, claimed)
+    if (lineIndex >= 0) claimed.add(lineIndex)
+    const template = lineIndex >= 0
+      ? sourceLines[lineIndex]
+      : sourceLines.find(line => Number(line?.product_id) === Number(gift?.product_id))
+    return legacyGiftItem(gift, index, template)
+  })
+  const items = sourceLines
+    .filter((line, index) => !claimed.has(index))
     .filter(line => {
       if (!line?.gift) return true
-      if (line?.row_key) return true
-      // 有其它 rule_source 的是规则自动搭赠，应由规则重算而不是恢复成 items。
-      if (line?.rule_source && line.rule_source !== 'manual') return false
-      // 更早的快照可能连 rule_source 都没有；只有 0 元搭赠的留档才按 items 赠品恢复，
-      // 避免把旧自动搭赠也恢复一遍。
-      if (!line?.rule_source && line?.policy !== '0 元搭赠') return false
-      return !takeLegacyGift(line)
+      // 新快照有明确来源：items 赠品保留，规则/旧手工序列化行由各自通道恢复。
+      if (line.line_origin === 'items') return true
+      if (line.line_origin === 'manual_gift' || line.line_origin === 'rule_gift') return false
+      // 兼容没有 line_origin 的旧快照。
+      if (line.row_key) return true
+      if (line.rule_source && line.rule_source !== 'manual') return false
+      if (!line.rule_source && line.policy !== '0 元搭赠') return false
+      return true
     })
     .map(line => ({
       product_id: line.product_id,
@@ -125,7 +191,11 @@ export function restoredSalesItems(lines, manual = null) {
       note: line.note ?? '',
       points: line.points ?? 0,
       row_key: line.row_key,
+      legacy_gift: !!line.legacy_gift,
+      policy: line.policy ?? null,
+      source_product_id: line.source_product_id ?? null,
     }))
+  return [...items, ...legacyItems]
 }
 
 /**
@@ -187,6 +257,13 @@ export function salesItemInput(item = {}) {
     business_type: effectiveBusinessType({ value: item.business_type, gift: false }),
     ...(item.row_key ? { row_key: String(item.row_key) } : {}),
     ...(item.freight_unit_cents != null ? { freight_unit_cents: item.freight_unit_cents } : {}),
+    ...(item.from_legacy_gift || item.legacy_gift
+      ? {
+        legacy_gift: true,
+        ...(item.policy ? { policy: String(item.policy) } : {}),
+        ...(item.source_product_id != null ? { source_product_id: item.source_product_id } : {}),
+      }
+      : {}),
   }
 }
 

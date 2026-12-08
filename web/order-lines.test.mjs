@@ -761,16 +761,20 @@ test('草稿恢复与退回重提的行值进入试算/提交 items[]', () => {
   const ruleGift = { product_id: 8, quantity: 1, gift: true, rule_source: 'rule' }
   const manualGift = { product_id: 7, quantity: 1, gift: true, rule_source: 'manual' }
   const legacyManual = { gifts: [{ product_id: 7, quantity: 1 }] }
-  assert.deepEqual(restoredSalesItems([draftLine, ruleGift, manualGift], legacyManual)
-    .map(item => item.product_id), [1])
+  const legacyExpanded = restoredSalesItems([draftLine, ruleGift, manualGift], legacyManual)
+  assert.deepEqual(legacyExpanded.map(item => item.product_id), [1, 7])
+  assert.equal(legacyExpanded[1].row_key, 'legacy-gift-0')
   // 旧快照没有 row_key 的 items 赠品仍要恢复；旧 manual_terms.gifts 对应的行不重复恢复。
   const legacyItemGift = { product_id: 2, quantity: 3, gift: true, rule_source: 'manual',
     business_type: '赠送', unit_id: 7, freight_unit_cents: 125 }
   const savedManualGift = { product_id: 3, quantity: 1, gift: true, rule_source: 'manual',
     business_type: '赠送' }
-  assert.deepEqual(restoredSalesItems([legacyItemGift, savedManualGift],
+  const expandedLegacy = restoredSalesItems([legacyItemGift, savedManualGift],
     { gifts: [{ product_id: 3, quantity: 1 }] })
-    .map(item => [item.product_id, item.quantity, item.business_type]), [[2, 3, '赠送']])
+  assert.deepEqual(expandedLegacy.map(item => [item.product_id, item.quantity, item.business_type]),
+    [[2, 3, '赠送'], [3, 1, '赠送']])
+  assert.equal(expandedLegacy[1].row_key, 'legacy-gift-0')
+  assert.equal(expandedLegacy[1].from_legacy_gift, true)
   // 更早的 items 赠品可能没有 rule_source，但 0 元搭赠留档能识别；旧自动搭赠仍不恢复。
   const olderItemGift = { ...legacyItemGift, rule_source: undefined, policy: '0 元搭赠' }
   const unknownAutoGift = { ...legacyItemGift, product_id: 4, quantity: 1,
@@ -785,6 +789,40 @@ test('草稿恢复与退回重提的行值进入试算/提交 items[]', () => {
   // 旧草稿/旧快照没有该字段时正常行按「正常」提交，不会被写成空。
   const legacyItems = restoredSalesItems([{ product_id: 1, quantity: 1 }])
   assert.equal(orderItemsInput(legacyItems)[0].business_type, '正常')
+})
+
+test('旧 gifts 单向展开：同商品同数量的 items 赠品运费和备注不丢', () => {
+  // 复审完整快照：items 赠品 2 箱（手填运费 125、备注）与同商品同数量旧 gift 并存。
+  const itemGift = { product_id: 1, quantity: 2, gift: true, row_key: 'item-gift',
+    business_type: '赠送', unit_id: 7, freight_unit_cents: 125, freight_cents: 250,
+    note: '赠品备注', rule_source: 'manual', policy: '0 元搭赠' }
+  // 旧快照里 manual_terms.gifts 同时序列化出的行：没有 row_key、没有运费和备注。
+  const serializedGift = { product_id: 1, quantity: 2, gift: true, business_type: '赠送',
+    unit_id: 7, rule_source: 'manual', policy: '手工搭赠' }
+  const manual = { gifts: [{ product_id: 1, quantity: 2, unit_id: 7, business_type: '赠送' }] }
+  const restored = restoredSalesItems([itemGift, serializedGift], manual)
+  assert.equal(restored.length, 2)
+  const kept = restored.find(item => item.row_key === 'item-gift')
+  const expanded = restored.find(item => item.row_key === 'legacy-gift-0')
+  assert.equal(kept.freight_unit_cents, 125)
+  assert.equal(kept.note, '赠品备注')
+  assert.equal(expanded.from_legacy_gift, true)
+  assert.equal(expanded.legacy_gift, true)
+  assert.equal(expanded.policy, '手工搭赠')
+  assert.equal(expanded.freight_unit_cents, null)
+  assert.equal(expanded.note, '')
+  const submitted = salesItemInput(expanded)
+  assert.equal(submitted.business_type, '赠送')
+  assert.equal(submitted.legacy_gift, true)
+  assert.equal(submitted.policy, '手工搭赠')
+  // 新快照带 line_origin：items 行保留，序列化旧 gifts 行被展开替代。
+  const withOrigin = restoredSalesItems([
+    { ...itemGift, line_origin: 'items' },
+    { ...serializedGift, line_origin: 'manual_gift' },
+  ], manual)
+  assert.deepEqual(withOrigin.map(item => item.row_key), ['item-gift', 'legacy-gift-0'])
+  assert.equal(withOrigin[0].freight_unit_cents, 125)
+  assert.equal(withOrigin[0].note, '赠品备注')
 })
 
 test('手工搭赠行只在有值时带 business_type，旧草稿请求形状不变', () => {
@@ -829,13 +867,13 @@ test('复制订单/退回重提恢复：items 赠品留 items，旧 manual_terms
       gifts: [{ product_id: 3, quantity: 3, source_product_id: null, business_type: '赠送' }],
     },
   }
-  // 新的 items 赠品行随行恢复；旧手工赠品仍从 manual_terms.gifts 恢复，二者不合并。
+  // items 赠品保留原行；旧 gifts 单向展开成另一条 items 行，二者不合并。
   const restored = restoredSalesItems(snapshot.lines, snapshot.manual_terms)
   assert.deepEqual(restored.map(item => [item.product_id, item.quantity, item.business_type]),
-    [[1, 1, '赠送'], [1, 2, '正常']])
-  assert.deepEqual(snapshot.manual_terms.gifts.map(giftInput), [{
-    product_id: 3, quantity: 3, source_product_id: null, business_type: '赠送',
-  }])
+    [[1, 1, '赠送'], [1, 2, '正常'], [3, 3, '赠送']])
+  assert.equal(restored[0].note, '新赠送行')
+  assert.equal(restored[2].row_key, 'legacy-gift-0')
+  assert.equal(restored[2].from_legacy_gift, true)
 })
 
 test('搭赠行展示：手工值优先，其次试算/合同明细，最后默认赠送', () => {
