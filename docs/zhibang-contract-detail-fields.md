@@ -31,10 +31,10 @@
 
 ## 每行业务类型：选项实时取智邦，写入/回读按行值
 
-业务类型是**行级**字段，不是整单字段：同一张合同里正常行可以是「促销」、赠品行可以是「样品」，也可以全部用默认值。实现分三部分：
+业务类型是**行级**字段，不是整单字段：同一张合同里正常行可以是「促销」、赠品行可以是「样品」，也可以全部用默认值。实现分五部分：
 
 1. **选项来源**：Bridge `GET {ZHIBANG_URL}/v1/fields/sysIcusIInheritIdIidI4102/options`（Bearer `ZHIBANG_BRIDGE_TOKEN`）返回 `{ok:true,label,options:[{value,label}],fetched_at,stale}`。Bridge 内部只 GET 智邦**合同添加页** `/SYSN/view/sales/contract/contract.ashx?view=Add`，解析 `window.PageInitParams[0]` 里的字段定义（`source.options` 的 `v`/`n`），TTL 300 秒、单飞、失败保留上次好值并标 `stale:true`。**绝不能用“合同修改”页代替添加页**：修改页只含已保存行的当前值，没有完整下拉定义。`field_not_found`（404）表示 dbname 不存在或不是下拉，`upstream_error`（502）表示添加页结构变化/会话失效，401 是 Bridge 令牌错误。
-2. **开单侧接口**：`GET /api/business-type-options`，员工与管理员可调（客户视图返回 403）。本进程内缓存 60 秒；`?refresh=1` 透传给 Bridge，供管理员手工刷新。降级规则（HTTP 一律 200，绝不用 5xx 挡开单）：
+2. **开单侧接口**：`GET /api/business-type-options`，员工与管理员可调（客户视图返回 403）。本进程内缓存成功值 60 秒、无成功值失败 15 秒；`?refresh=1` 透传给 Bridge，供管理员手工刷新；切换 Bridge 地址会清空缓存。降级规则（HTTP 一律 200，绝不用 5xx 挡开单）：
    - 有上次成功值：返回上次选项 + `fetched_at` + `stale:true`（Bridge 自己也返回 stale 时同样透出）；
    - 从没成功过（桥未部署、404、502、页面结构变化、鉴权失败等）：返回 `{"options":[{"value":"正常","label":"正常"},{"value":"赠送","label":"赠送"}],"degraded":true}`。
 3. **写入前校验**：试算/提交生成快照前，销售行 `items[].business_type` 与手工搭赠 `manual_terms.gifts[].business_type` 必须属于**最近一次成功的智邦选项列表**（Bridge 返回 `stale:true` 时仍按上次成功列表）；从没成功过（`degraded`）时只允许配置的正常/赠送默认值，其它值返回 400，提示「当前无法校验业务类型选项，请稍后重试或选择正常/赠送」并带出非法值。列表外的短文本同样 400，不能进入 add 报文或快照。客户身份传入的该字段一律忽略，客户快照与派生合同预览会裁掉它。
