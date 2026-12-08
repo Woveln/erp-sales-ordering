@@ -11,7 +11,8 @@ const ui = await import(bundle)
 
 test('订单行内快照显示优惠后金额、零价赠品和缺失历史值', () => {
   const html = ui.renderOrderSnapshotLines({ lines: [
-    { name: '模拟商品', code: 'MOCK', quantity: 10, unit: '箱', price_cents: 1234, discount_cents: 340 },
+    { name: '模拟商品', code: 'MOCK', quantity: 10, unit: '箱', price_cents: 1234, discount_cents: 340,
+      business_type: '促销' },
     { name: '模拟赠品', gift: true, quantity: 1, unit: '袋', price_cents: 0, discount_cents: 0 },
     { name: '历史商品', quantity: 2 },
   ] })
@@ -20,6 +21,11 @@ test('订单行内快照显示优惠后金额、零价赠品和缺失历史值',
   assert.match(html, /赠品/)
   assert.match(html, /¥0\.00/)
   assert.match(html, /—/)
+  assert.match(html, /<th scope="col">业务类型<\/th>/)
+  assert.match(html, /<td>促销<\/td>/)
+  // 旧快照没有业务类型时按搭赠/正常补默认，不显示空白。
+  assert.match(html, /<td>赠送<\/td>/)
+  assert.match(html, /<td>正常<\/td>/)
   assert.match(html, /aria-label="订单快照商品明细" tabindex="0"/)
   assert.match(ui.renderOrderSnapshotLines({}), /暂无历史商品快照/)
 })
@@ -95,9 +101,10 @@ test('ZhibangSettings 连接测试按 Bridge 三态提示', () => {
 })
 
 // Issue #14：主表精简、行内展开合同字段、搭赠行与行级错误的紧贴关系。
-test('OrderLinesTable 精简 7 列并展示返利/运费窄列', () => {
+test('OrderLinesTable 精简 8 列并展示业务类型与返利/运费窄列', () => {
   const html = ui.renderOrderLinesCompact()
-  assert.equal((html.match(/<th scope="col"/g) ?? []).length, 7)
+  assert.equal((html.match(/<th scope="col"/g) ?? []).length, 8)
+  assert.match(html, /<th scope="col">业务类型<\/th>/)
   assert.match(html, /返利 \/ 运费/)
   assert.match(html, /餐盒 A/)
   assert.match(html, /P001 · 500ml/)
@@ -143,6 +150,92 @@ test('OrderLinesTable 搭赠行显示赠送标记且返利不计', () => {
   assert.match(gift, /业务类型<\/dt><dd>赠送/)
   assert.match(gift, /不计返利/)
   assert.match(gift, /满 10 箱赠 2 个/)
+})
+
+test('明细业务类型：选项来自接口，正常行默认正常、手工搭赠可改，自动搭赠只读赠送', () => {
+  const html = ui.renderOrderLinesBusinessTypes()
+  // 表头多一列，正常行与手工搭赠行各有一个下拉，8 个智邦选项都在。
+  assert.match(html, /<th scope="col">业务类型<\/th>/)
+  for (const value of ['正常', '赠送', '样品', '促销', '客情关系', '补损', '市场活动', '展会样品'])
+    assert.match(html, new RegExp('<option value="' + value + '"(?: selected="")?>' + value))
+  assert.match(html, /aria-label="餐盒 A业务类型"/)
+  assert.match(html, /<option value="正常" selected="">正常<\/option>/)
+  assert.match(html, /aria-label="手工赠品勺业务类型"/)
+  assert.match(html, /<option value="促销" selected="">促销<\/option>/)
+  // 规则自动搭赠只读固定「赠送」，不提供可编辑下拉。
+  assert.match(html, /<span class="line-business-type-readonly"[^>]*>赠送<\/span>/)
+  assert.doesNotMatch(html, /aria-label="自动赠品盘业务类型"/)
+})
+
+test('草稿恢复 UI 入口保留每行业务类型与手工搭赠类型', () => {
+  const html = ui.renderOrderEditorDraftRestore()
+  assert.match(html, /草稿历史编号：SO-DRAFT-1/)
+  // 草稿恢复的销售行按已存「促销」选中（SSR 尚未拉到选项，显示为保留的旧值）。
+  assert.match(html, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
+  assert.match(html, /搭赠 1 行/)
+  assert.match(html, /搭赠业务类型：(<!-- -->)?补损/)
+})
+
+test('退回重提 UI 入口保留每行业务类型与手工搭赠类型', () => {
+  const html = ui.renderOrderEditorReturnedRestore()
+  assert.match(html, /原单号：SO-OLD-1 · 重提沿用原号/)
+  assert.match(html, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
+  assert.match(html, /搭赠 1 行/)
+  assert.match(html, /搭赠业务类型：(<!-- -->)?补损/)
+})
+
+test('开单请求路径：恢复映射带 business_type，试算/提交/草稿都走同一构造', () => {
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  const lineTypes = readFileSync(new URL('./src/line-business-types.js', import.meta.url), 'utf8')
+  // 草稿/退回重提/复制共用的恢复映射在模块里保留每行 business_type。
+  assert.match(lineTypes, /business_type: restoredBusinessType\(line\)/)
+  assert.match(source, /const \[items, setItems\] = useState\(\(\) => restoredSalesItems\(draft\?\.items \?\? copyFrom\?\.snapshot\.lines/)
+  // 试算与提交共用 input() 的 orderItemsInput(items)；草稿保存用同一行构造 salesItemInput。
+  assert.match(source, /const itemInput = salesItemInput/)
+  assert.match(source, /items: orderItemsInput\(items\)/)
+  assert.match(source, /items: items\.map\(item => \(\{ \.\.\.salesItemInput\(item\)/)
+})
+
+test('复制开单从 repeated 恢复销售行与手工搭赠及其业务类型', () => {
+  // 真正走 OrderEditor 的复制开单入口（repeated），不是只调 editTerms 纯函数：
+  // 修复前 previousTerms 只读 draft/returned，手工搭赠摘要与类型都不会出现。
+  const html = ui.renderOrderEditorCopy()
+  assert.match(html, /复制自：SO-20261208-0001/)
+  // 销售行按快照已存值选中。
+  assert.match(html, /aria-label="餐盒 A业务类型"/)
+  assert.match(html, /<option value="正常" selected="">正常<\/option>/)
+  // 手工搭赠行及业务类型一并恢复，并在手工调整摘要里标出非默认类型。
+  assert.match(html, /aria-label="手工调整摘要"/)
+  assert.match(html, /搭赠 1 行/)
+  assert.match(html, /搭赠业务类型：(<!-- -->)?促销/)
+  assert.match(html, /客户临时议价/)
+})
+
+test('明细业务类型：历史值不在当前选项里时保留原值并提示，不静默改值', () => {
+  const html = ui.renderOrderLinesBusinessTypeHistorical()
+  assert.match(html, /line-business-type-select is-historical/)
+  assert.match(html, /<option value="历史业务类型" disabled="" selected="">旧值：历史业务类型（不在当前选项）<\/option>/)
+  assert.match(html, /当前选项里没有「历史业务类型」，已保留原值提交；可改选其它业务类型/)
+})
+
+test('明细业务类型：degraded / stale / 请求失败都提示且不挡开单', () => {
+  const degraded = ui.renderOrderLinesBusinessTypesDegraded()
+  assert.match(degraded, /class="business-type-notice is-degraded" role="status"/)
+  assert.match(degraded, /暂时只能选择「正常 \/ 赠送」/)
+  assert.match(degraded, /重试/)
+  // 降级时下拉仍可操作，只有 正常/赠送。
+  assert.match(degraded, /aria-label="餐盒 A业务类型"/)
+  assert.doesNotMatch(degraded, /<option value="促销"/)
+
+  const stale = ui.renderOrderLinesBusinessTypesStale()
+  assert.match(stale, /class="business-type-notice is-stale" role="status"/)
+  assert.match(stale, /使用的是最近一次成功获取的业务类型选项/)
+  assert.doesNotMatch(stale, /business-type-notice is-degraded/)
+
+  const failed = ui.renderOrderLinesBusinessTypesFailed()
+  assert.match(failed, /class="business-type-notice is-error" role="alert"/)
+  assert.match(failed, /读取失败，已回退为「正常 \/ 赠送」：请求失败 \(500\)/)
+  assert.match(failed, /重试/)
 })
 
 test('#21 回归：手工赠品行有移除入口，自动搭赠行没有', () => {
@@ -379,7 +472,9 @@ test('#25 添加商品弹窗有运费输入与手填说明', () => {
 
 test('#25 开单页把 freight_unit_cents 带进 items 与草稿，且只在手填时发送', () => {
   const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
-  assert.match(source, /freight_unit_cents != null \? \{ freight_unit_cents: item\.freight_unit_cents \}/)
+  const lineTypes = readFileSync(new URL('./src/line-business-types.js', import.meta.url), 'utf8')
+  assert.match(lineTypes, /freight_unit_cents != null \? \{ freight_unit_cents: item\.freight_unit_cents \}/)
+  assert.match(source, /const itemInput = salesItemInput/)
   assert.match(source, /freight_unit_cents: item\.freight_unit_cents \?\? null/)
   assert.match(source, /function addLineFromDialog\(\{ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents: freightUnitCents/)
 })

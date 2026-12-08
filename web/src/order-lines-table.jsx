@@ -2,6 +2,8 @@ import { Fragment } from 'react'
 import { moneyText, contractDetailFields, contractDetailOf, freightLineText, freightSourceLabel,
   giftPlaceholderText, lineContractTotals, lineFreightOf, linePriceState, linePriceText,
   priceSourceClass, priceSourceHint, canRemoveGiftLine } from './order-lines.js'
+import { businessTypeChoices, businessTypeNotice, businessTypeSelection, effectiveBusinessType,
+  giftBusinessTypeOf, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
 
 /**
  * 主表「返利 / 运费」窄列：合计返利来自合同明细，运费非零才显示。
@@ -35,6 +37,24 @@ export function ContractDetailChips({ detail, gift = false }) {
 }
 
 /**
+ * 明细行「业务类型」下拉：选项来自智邦配置，历史值不在当前选项时保留为不可选中的旧值，
+ * 不静默改值。搭赠行的缺省值是「赠送」，正常行是「正常」。
+ */
+function LineBusinessTypeSelect({ label, busy = false, value = '', gift = false, options, onChange }) {
+  const selection = businessTypeSelection({ value, gift, options })
+  return <>
+    <select className={'line-business-type-select' + (selection.missing ? ' is-historical' : '')}
+      aria-label={label} title={selection.hint || '这一行写入智邦合同的业务类型'}
+      disabled={busy} value={selection.value}
+      onChange={event => onChange(event.target.value)}>
+      {businessTypeChoices(options, selection.value).map(option => <option key={option.value}
+        value={option.value} disabled={option.historical || undefined}>{option.label}</option>)}
+    </select>
+    {selection.missing && <small className="line-business-type-warning" role="status">{selection.hint}</small>}
+  </>
+}
+
+/**
  * 开单明细主表（Issue #14 方案 A）：主行精简，行内「明细」展开合同字段。
  * 成交价只认本次试算结果；展开态由父组件持有，试算重算后不塌陷。
  */
@@ -42,21 +62,40 @@ export function OrderLinesTable({
   items = [], quote = null, quoteReady = false, quoteStatus = null, busy = false,
   lineErrorsByProduct = new Map(), lastGiftCount = null, expandedLines = {}, onToggleDetail,
   onChangeLine, onRemove, manualGiftIds = new Set(), onRemoveGift,
+  businessTypeOptions = FALLBACK_BUSINESS_TYPES, businessTypeStatus = null,
+  onRetryBusinessTypes = null, onChangeGiftBusinessType = null, giftBusinessTypes = null,
 }) {
+  const businessNotice = businessTypeNotice(businessTypeStatus ?? {})
+  // 选项为空时仍按兜底两项渲染，避免下拉变成只有一条不可选中的旧值。
+  const typeOptions = businessTypeOptions?.length ? businessTypeOptions : FALLBACK_BUSINESS_TYPES
+  const giftTypeValue = line => {
+    if (!giftBusinessTypes) return undefined
+    if (giftBusinessTypes instanceof Map) return giftBusinessTypes.get(Number(line.product_id))
+    return giftBusinessTypes[line.product_id]
+  }
   const giftLines = quoteReady && quote ? quote.lines.filter(line => line.gift) : []
   // 试算没完成时搭赠区不能整块消失（Issue #16），算不出时给一行占位说明。
   // lastGiftCount 是最近一次成功试算的搭赠行数，整单失败时用于判断自动搭赠是否需要占位。
   const giftPlaceholder = giftPlaceholderText({ quoteReady, quoteStatus, giftLines, items,
     lineErrorsByProduct, manualGiftIds, lastGiftCount })
-  return <div className="table-scroll order-lines-scroll" role="region" aria-labelledby="product-lines" tabIndex={0}>
+  return <>
+    {businessNotice.text && <div className={'business-type-notice is-' + businessNotice.tone}
+      role={businessNotice.tone === 'error' ? 'alert' : 'status'}>
+      <span>{businessNotice.text}</span>
+      {businessNotice.retry && onRetryBusinessTypes && <button type="button" className="text-button"
+        disabled={!!businessTypeStatus?.loading} onClick={onRetryBusinessTypes}>
+        {businessTypeStatus?.loading ? '刷新中…' : '重试'}</button>}
+    </div>}
+    <div className="table-scroll order-lines-scroll" role="region" aria-labelledby="product-lines" tabIndex={0}>
     <table className="order-lines">
       <colgroup>
-        <col className="order-col-product" /><col className="order-col-unit" /><col className="order-col-quantity" />
-        <col className="order-col-price" /><col className="order-col-amount" /><col className="order-col-totals" />
-        <col className="order-col-actions" />
+        <col className="order-col-product" /><col className="order-col-unit" /><col className="order-col-business" />
+        <col className="order-col-quantity" /><col className="order-col-price" /><col className="order-col-amount" />
+        <col className="order-col-totals" /><col className="order-col-actions" />
       </colgroup>
       <thead><tr><th scope="col">商品<span className="required-mark" aria-label="必填">*</span></th>
         <th scope="col">单位</th>
+        <th scope="col">业务类型</th>
         <th scope="col">数量<span className="required-mark" aria-label="必填">*</span></th>
         <th scope="col" className="numeric">成交单价</th>
         <th scope="col" className="numeric">金额</th>
@@ -94,6 +133,10 @@ export function OrderLinesTable({
                   {item.product.units.map(unit => <option key={unit.unit_id} value={String(unit.unit_id)}>{unit.name}</option>)}
                 </select>
                 : item.product.unit}</td>
+              <td className="line-business-type"><LineBusinessTypeSelect
+                label={item.product.name + '业务类型'} busy={busy} options={typeOptions}
+                value={effectiveBusinessType({ value: item.business_type, gift: false })}
+                onChange={value => onChangeLine(item.product_id, { business_type: value })} /></td>
               <td><div className="quantity"><input aria-label={item.product.name + '数量'} type="number" min="1" max="100000" required
                 disabled={busy} value={item.quantity} onChange={event => onChangeLine(item.product_id, { quantity: event.target.value })} />
                 {(item.product.minimum_quantity > 1 || item.product.quantity_multiple > 1) &&
@@ -116,10 +159,10 @@ export function OrderLinesTable({
               </td>
             </tr>
             {lineError && <tr className="line-problem-row">
-              <td colSpan={7}><small className="line-problem" role="alert">{lineError.message}</small></td>
+              <td colSpan={8}><small className="line-problem" role="alert">{lineError.message}</small></td>
             </tr>}
             {open && <tr className="line-detail-row">
-              <td colSpan={7}><div className="line-detail" id={detailId}>
+              <td colSpan={8}><div className="line-detail" id={detailId}>
                 {quoted
                   ? <ContractDetailChips detail={detail} />
                   : <p className="muted" role="status">这一行还没通过试算：改正下方的提示后，这里会显示将写入智邦合同的明细字段。</p>}
@@ -138,7 +181,7 @@ export function OrderLinesTable({
           </Fragment>
         })}
         {giftPlaceholder && <tr className="line-row line-gift-row">
-          <td colSpan={7} className="muted" role="status">{giftPlaceholder}</td>
+          <td colSpan={8} className="muted" role="status">{giftPlaceholder}</td>
         </tr>}
         {giftLines.map((line, index) => {
           const key = 'gift-' + line.product_id + '-' + (line.source_product_id ?? '') + '-' + index
@@ -153,6 +196,13 @@ export function OrderLinesTable({
               <td className="line-product"><strong>{line.name}</strong><small>{[line.code, '搭赠']
                 .filter(Boolean).join(' · ')}</small></td>
               <td>{line.unit}</td>
+              <td className="line-business-type">{manualGift
+                ? <LineBusinessTypeSelect label={line.name + '业务类型'} busy={busy} gift
+                  options={typeOptions}
+                  value={giftBusinessTypeOf({ business_type: giftTypeValue(line) }, line)}
+                  onChange={value => onChangeGiftBusinessType?.(line.product_id, value)} />
+                : <span className="line-business-type-readonly"
+                  title="规则自动搭赠固定按「赠送」写入合同；如要其它类型，请修改规则或改为手工搭赠">赠送</span>}</td>
               <td className="numeric">{line.quantity}</td>
               <td className="numeric"><span className="gift-tag">搭赠</span></td>
               <td className="numeric muted">—</td>
@@ -166,7 +216,7 @@ export function OrderLinesTable({
                   onClick={() => onRemoveGift?.(line)}><span aria-hidden="true">✕</span></button>}</td>
             </tr>
             {open && <tr className="line-detail-row">
-              <td colSpan={7}><div className="line-detail" id={detailId}>
+              <td colSpan={8}><div className="line-detail" id={detailId}>
                 {quoteReady && <ContractDetailChips detail={detail} gift />}
                 {quoteReady && <p className="muted line-freight-detail">运费口径：{
                   freightLineText(freight, line.quantity) || '这一行没有运费'}</p>}
@@ -181,4 +231,5 @@ export function OrderLinesTable({
       </tbody>
     </table>
   </div>
+  </>
 }
