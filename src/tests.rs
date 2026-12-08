@@ -7259,6 +7259,24 @@ async fn degraded_business_type_options_only_allow_normal_and_gift_defaults() {
             .unwrap_or_else(|error| panic!("{allowed} 应被允许：{}", error.1));
         assert_eq!(snapshot.lines[0].business_type.as_deref(), Some(allowed));
     }
+
+    // 退回重提：原订单快照里记录过「促销」已通过校验，即使当前选项服务不可用，
+    // 原值也应原样通过（客户端新改的值仍走上面的严格校验）。
+    let historical = std::collections::BTreeSet::from(["促销".to_owned()]);
+    let snapshot = calculate_with_history(
+        &state,
+        &identity,
+        &rejected,
+        catalog::CatalogRead::Cached,
+        &historical,
+    )
+    .await
+    .expect("历史已校验值应在选项不可用时放行");
+    assert_eq!(snapshot.lines[0].business_type.as_deref(), Some("促销"));
+    assert_eq!(
+        snapshot.lines[0].business_type_verified.as_deref(),
+        Some("促销")
+    );
 }
 
 // P2：客户传入的业务类型被忽略；客户快照与派生合同预览都不暴露该字段。
@@ -7412,4 +7430,101 @@ async fn stale_business_type_options_still_validate_line_values() {
         .await
         .expect("stale 上次成功列表内的值应允许提交");
     assert_eq!(snapshot.lines[0].business_type.as_deref(), Some("促销"));
+}
+
+// P2：最近成功选项持久化到 system_settings；进程重启/换 Bridge 后缓存丢失，
+// 仍能用持久化列表做 stale 校验，历史合法「促销」不被拒。
+#[tokio::test]
+async fn successful_business_type_options_persist_across_restart() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let success = AppState {
+        db: db.clone(),
+        catalog: catalog::test_catalog(|path, _| {
+            assert!(path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options"));
+            Ok((StatusCode::OK, business_type_options_response()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let fresh = business_type_options_for_state(&success, false).await;
+    assert!(!fresh.degraded);
+    assert!(fresh.from_upstream);
+    assert!(fresh.options.iter().any(|option| option.value == "促销"));
+    assert!(
+        zhibang_settings::stored(&db, BUSINESS_TYPE_OPTIONS_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_some(),
+        "成功列表应写入 system_settings"
+    );
+
+    // 新的 Catalog 进程内缓存为空，且 Bridge 选项接口故障；持久化列表兜底。
+    let restarted = AppState {
+        db,
+        catalog: catalog::test_catalog(|_, _| {
+            Err(Error(StatusCode::BAD_GATEWAY, "Bridge 选项接口故障".into()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let stale = business_type_options_for_state(&restarted, false).await;
+    assert!(!stale.degraded);
+    assert!(stale.stale);
+    assert!(stale.options.iter().any(|option| option.value == "促销"));
+    assert!(stale.fetched_at.is_some());
+    validate_business_type_value_list(&restarted, &["促销".to_owned()], &Default::default())
+        .await
+        .expect("持久化的历史成功列表应允许促销");
+}
+
+// P1：审核/补建前校验实际快照；历史标记一致的值放行，被篡改成非法值的拒绝。
+#[tokio::test]
+async fn snapshot_business_type_validation_rejects_dirty_history_but_keeps_verified_values() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db,
+        catalog: catalog::test_catalog(|path, _| {
+            assert!(path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options"));
+            Ok((StatusCode::OK, business_type_options_response()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let snapshot = |value: &str, verified: Option<&str>| -> Snapshot {
+        let mut line = json!({
+            "product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "箱",
+            "quantity": 1, "price_cents": 1200, "gift": false,
+            "business_type": value
+        });
+        if let Some(verified) = verified {
+            line["business_type_verified"] = json!(verified);
+        }
+        serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 1200,
+            "lines": [line]
+        }))
+        .unwrap()
+    };
+    // 旧快照被改成列表外非法值：审核/补建前必须拒绝。
+    let dirty = snapshot("非法选项PROOF", None);
+    let error = match validate_snapshot_business_types(&state, &dirty).await {
+        Ok(_) => panic!("脏快照必须拒绝"),
+        Err(error) => error,
+    };
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(error.1.contains("非法选项PROOF"), "{}", error.1);
+    // 服务端记录过该值已通过校验：原样审核/补建放行。
+    validate_snapshot_business_types(&state, &snapshot("促销", Some("促销")))
+        .await
+        .expect("历史已校验值应放行");
+    // 标记与当前值不一致（被改过）仍按当前选项校验：列表外值拒绝。
+    let tampered = snapshot("非法选项PROOF", Some("促销"));
+    assert!(
+        validate_snapshot_business_types(&state, &tampered)
+            .await
+            .is_err()
+    );
 }

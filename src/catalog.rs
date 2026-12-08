@@ -856,7 +856,7 @@ struct PriceSchemeEnvelope {
 type ProductQuery = (String, i64, Vec<i64>, String);
 
 /// 一个业务类型下拉选项：`value` 写入智邦 4102，`label` 给界面展示。
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct BusinessTypeOption {
     pub(super) value: String,
     pub(super) label: String,
@@ -874,6 +874,10 @@ pub(super) struct BusinessTypeOptions {
     pub(super) stale: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub(super) degraded: bool,
+    /// 本次结果是否直接来自 Bridge（不是进程内缓存/负缓存）；用于只在真正
+    /// 抓取成功后持久化最近成功列表，避免每次试算都写设置表。
+    #[serde(skip)]
+    pub(super) from_upstream: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -894,6 +898,7 @@ impl BusinessTypeOptions {
             fetched_at: None,
             stale: false,
             degraded: true,
+            from_upstream: false,
         }
     }
 }
@@ -1537,6 +1542,7 @@ impl LiveCatalog {
                 fetched_at: cached.fetched_at.clone(),
                 stale: cached.stale,
                 degraded: false,
+                from_upstream: false,
             };
         }
         // 刚失败过且负缓存未过期：有成功值就给 stale 旧值，没有就直接 degraded，
@@ -1553,6 +1559,7 @@ impl LiveCatalog {
                     fetched_at: cached.fetched_at.clone(),
                     stale: true,
                     degraded: false,
+                    from_upstream: false,
                 };
             }
             return BusinessTypeOptions::degraded();
@@ -1576,6 +1583,7 @@ impl LiveCatalog {
                     fetched_at,
                     stale,
                     degraded: false,
+                    from_upstream: true,
                 }
             }
             Err(_) => {
@@ -1588,6 +1596,7 @@ impl LiveCatalog {
                         fetched_at: cached.fetched_at.clone(),
                         stale: true,
                         degraded: false,
+                        from_upstream: false,
                     };
                 }
                 BusinessTypeOptions::degraded()

@@ -289,6 +289,8 @@ pub(super) struct ContractDetail {
     pub configured: bool,
     /// 已配置智邦映射的逻辑键（值帧字段名）：前端据此区分「未映射」与「本行无值」。
     pub mapped: Vec<&'static str>,
+    /// 业务类型：未映射/客户视图裁剪时省略该键，不返回 null 暴露内部字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub business_type: Option<String>,
     pub gift_flag: Option<String>,
     pub rebate_unit_cents: Option<i64>,
@@ -1733,6 +1735,10 @@ async fn submit_order(
         .lookup_contract(token, &order.number, &snapshot.zhibang_name)
         .await?;
     if matches!(lookup, catalog::ContractLookup::NotFound) && saved_payload.is_none() {
+        // 审核/补建不经过 calculate()：首次 add 前对实际快照行做同一成员校验，
+        // 防止旧版本留下的脏快照把非法值写进智邦 4102。已发起写入的订单仍先
+        // 走上面的回查，只有校验通过才会 add。
+        super::validate_snapshot_business_types(&state, &snapshot).await?;
         let write_payload = settings.write_payload(payload.clone())?;
         let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
         let current = read_order(&mut tx, &id, &identity).await?;
@@ -1824,6 +1830,8 @@ async fn submit_order(
     // 需经 Bridge 按页面列名补写后再回读核对。
     let detail_rows = settings.detail_row_updates(&detail, &snapshot);
     if !detail_rows.is_empty() {
+        // Bridge 补写也是外部写入：合同已存在（无需 add）时同样在补写前校验快照。
+        super::validate_snapshot_business_types(&state, &snapshot).await?;
         match catalog
             .save_contract_detail_rows(&remote_id, &detail_rows)
             .await

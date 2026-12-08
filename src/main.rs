@@ -427,6 +427,11 @@ struct Line {
     /// 合同写入按正常/赠送默认值回退；旧快照没有该字段，读回仍走默认值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     business_type: Option<String>,
+    /// 服务端在生成快照时记录「该值已通过智邦选项校验」的原值。审核/补建与
+    /// 退回重提只对与它一致的历史值免于再次校验，改过的值仍要对照当前选项；
+    /// 旧快照没有该字段，按普通显式值处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    business_type_verified: Option<String>,
     #[serde(default)]
     freight_cents: i64,
     /// 手填运费留档：只有手填行才有值（整数分/单位）；规则价与无运费都是 null。
@@ -481,6 +486,7 @@ impl Line {
             note: String::new(),
             points: 0,
             business_type: None,
+            business_type_verified: None,
             freight_cents: 0,
             freight_unit_cents: None,
             freight_source: "none".into(),
@@ -553,6 +559,7 @@ impl Snapshot {
                 line.catalog_price_cents = None;
                 // 内部业务类型只用于员工写合同/预览，客户视图不暴露。
                 line.business_type = None;
+                line.business_type_verified = None;
                 line.contract_detail = None;
                 // 方案内部信息（名称与有效期窗口）只属员工视图；
                 // 客户保留 price_source/price_note/unit_name 用于徽标展示。
@@ -839,16 +846,66 @@ fn normalized_business_type(value: Option<&str>) -> Option<String> {
     })
 }
 
+/// 业务类型最近成功选项的持久化键：进程重启/切 Bridge 丢失内存缓存后，
+/// 仍能用服务端上次核验过的列表做 stale 校验，而不是直接信任客户端声明。
+const BUSINESS_TYPE_OPTIONS_SETTING_KEY: &str = "zhibang_business_type_options";
+
+#[derive(Deserialize, Serialize)]
+struct StoredBusinessTypeOptions {
+    options: Vec<catalog::BusinessTypeOption>,
+    #[serde(default)]
+    fetched_at: Option<String>,
+}
+
+/// 读选项：优先进程内缓存；成功抓取后把列表持久化到 system_settings。
+/// 没拿到成功值（degraded）时回退上次持久化的成功列表并标 stale，
+/// 这样重启/切换 Bridge 后历史合法值仍可校验。持久化失败不影响开单。
+async fn business_type_options_for_state(
+    state: &AppState,
+    refresh: bool,
+) -> catalog::BusinessTypeOptions {
+    let mut options = state.catalog.business_type_options(refresh).await;
+    if !options.degraded {
+        if options.from_upstream {
+            let stored = StoredBusinessTypeOptions {
+                options: options.options.clone(),
+                fetched_at: options.fetched_at.clone(),
+            };
+            if let Ok(raw) = serde_json::to_string(&stored) {
+                let _ =
+                    zhibang_settings::persist(&state.db, BUSINESS_TYPE_OPTIONS_SETTING_KEY, &raw)
+                        .await;
+            }
+        }
+        return options;
+    }
+    if let Ok(Some(raw)) =
+        zhibang_settings::stored(&state.db, BUSINESS_TYPE_OPTIONS_SETTING_KEY).await
+        && let Ok(stored) = serde_json::from_str::<StoredBusinessTypeOptions>(&raw)
+        && !stored.options.is_empty()
+    {
+        options.options = stored.options;
+        options.fetched_at = stored.fetched_at;
+        options.stale = true;
+        options.degraded = false;
+    }
+    options
+}
+
 /// 业务类型选项校验：只校验显式传入的行值（销售行与手工搭赠行）。
 ///
-/// 有最近一次成功的智邦选项列表（含 stale 旧值）时，值必须属于该列表；
-/// 从未成功（degraded）时只允许配置里的正常/赠送默认值，其它值直接 400，
-/// 避免把未经验证的文本写进智邦 4102 造成业务数据污染。客户身份传入的值
-/// 一律忽略（也不参与校验），由快照视图裁剪。
+/// - 与快照 `business_type_verified` 一致的**历史已校验值**直接放行（审核/
+///   补建/退回重提不因当前选项服务暂时不可用而改变业务语义）；
+/// - 其它值必须属于最近一次成功的智邦选项列表（含 stale/持久化旧值）；
+/// - 从未成功（degraded）时只允许配置里的正常/赠送默认值，其它值直接 400，
+///   避免把未经验证的文本写进智邦 4102 造成业务数据污染。
+///
+/// 客户身份传入的值一律忽略（也不参与校验），由快照视图裁剪。
 async fn validate_business_type_values(
     state: &AppState,
     identity: &Identity,
     input: &OrderInput,
+    historical: &std::collections::BTreeSet<String>,
 ) -> Result<()> {
     if identity.customer().is_some() {
         return Ok(());
@@ -865,18 +922,28 @@ async fn validate_business_type_values(
         }))
         .map(str::trim)
         .filter(|value| !value.is_empty())
+        .map(str::to_owned)
         .collect::<Vec<_>>();
+    validate_business_type_value_list(state, &requested, historical).await
+}
+
+/// 同一成员校验的共享实现：输入已去空白、只含显式值。
+async fn validate_business_type_value_list(
+    state: &AppState,
+    requested: &[String],
+    historical: &std::collections::BTreeSet<String>,
+) -> Result<()> {
     if requested.is_empty() {
         return Ok(());
     }
-    for value in &requested {
+    for value in requested {
         if value.chars().count() > 50 || value.chars().any(char::is_control) {
             return Err(Error::bad(&format!(
                 "业务类型「{value}」不合法，请重新选择"
             )));
         }
     }
-    let options = state.catalog.business_type_options(false).await;
+    let options = business_type_options_for_state(state, false).await;
     if options.degraded {
         let settings = state.catalog.contract_write_settings();
         let normal = settings
@@ -887,7 +954,7 @@ async fn validate_business_type_values(
             .unwrap_or_else(|| "赠送".into());
         if let Some(value) = requested
             .iter()
-            .find(|value| **value != normal && **value != gift)
+            .find(|value| **value != normal && **value != gift && !historical.contains(*value))
         {
             return Err(Error::bad(&format!(
                 "当前无法校验业务类型选项，业务类型「{value}」暂不可用，请稍后重试或选择{normal}/{gift}"
@@ -895,15 +962,39 @@ async fn validate_business_type_values(
         }
         return Ok(());
     }
-    if let Some(value) = requested
-        .iter()
-        .find(|value| !options.options.iter().any(|option| option.value == **value))
-    {
+    if let Some(value) = requested.iter().find(|value| {
+        !historical.contains(*value)
+            && !options.options.iter().any(|option| option.value == **value)
+    }) {
         return Err(Error::bad(&format!(
             "业务类型「{value}」不在智邦当前可选项内，请重新选择"
         )));
     }
     Ok(())
+}
+
+/// 审核/补建合同前校验**实际快照**里的显式行值：与快照记录的已校验原值一致
+/// 的历史值放行，其余按当前/持久化选项校验。返回 400 时不进入 add 或 Bridge 补写。
+pub(crate) async fn validate_snapshot_business_types(
+    state: &AppState,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    let mut requested = Vec::new();
+    for line in &snapshot.lines {
+        let Some(value) = line
+            .business_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if line.business_type_verified.as_deref() == Some(value) {
+            continue;
+        }
+        requested.push(value.to_owned());
+    }
+    validate_business_type_value_list(state, &requested, &Default::default()).await
 }
 
 fn order_number_prefix(value: Option<String>) -> Result<String> {
@@ -950,6 +1041,17 @@ async fn calculate(
     input: &OrderInput,
     read: catalog::CatalogRead,
 ) -> Result<Snapshot> {
+    let historical = std::collections::BTreeSet::new();
+    calculate_with_history(state, identity, input, read, &historical).await
+}
+
+async fn calculate_with_history(
+    state: &AppState,
+    identity: &Identity,
+    input: &OrderInput,
+    read: catalog::CatalogRead,
+    historical_business_types: &std::collections::BTreeSet<String>,
+) -> Result<Snapshot> {
     validate(input)?;
     identity.check_customer(input.customer_id)?;
     manual_terms::validate_order(identity, input)?;
@@ -969,7 +1071,7 @@ async fn calculate(
         return Err(Error::bad("送货订单须填写 1 至 200 字的收货地址"));
     }
     // 生成快照前先校验每行业务类型是否属于智邦最近成功的选项列表。
-    validate_business_type_values(state, identity, input).await?;
+    validate_business_type_values(state, identity, input, historical_business_types).await?;
     let mut header = input.header.clone();
     if header.date.trim().is_empty() {
         header.date = local_time().date_naive().to_string();
@@ -1239,7 +1341,9 @@ async fn calculate(
         sale.auxiliary_quantity.clone_from(&item.auxiliary_quantity);
         // 客户视图不暴露、也不接受内部业务类型配置；只由员工在行上指定。
         if identity.customer().is_none() {
-            sale.business_type = normalized_business_type(item.business_type.as_deref());
+            let business_type = normalized_business_type(item.business_type.as_deref());
+            sale.business_type_verified = business_type.clone();
+            sale.business_type = business_type;
         }
         sale.warehouse.clone_from(&item.warehouse);
         sale.storage_location.clone_from(&item.storage_location);
@@ -1371,7 +1475,9 @@ async fn calculate(
             line.source_product_id = gift.source_product_id;
             line.rule_source = Some("manual".into());
             if identity.customer().is_none() {
-                line.business_type = normalized_business_type(gift.business_type.as_deref());
+                let business_type = normalized_business_type(gift.business_type.as_deref());
+                line.business_type_verified = business_type.clone();
+                line.business_type = business_type;
             }
             line.freight_source = if freight_rates.contains_key(&gift.product_id) {
                 "rule".into()
@@ -1980,15 +2086,36 @@ async fn resubmit_order(
     require_invoice_type(&edit.input.header)?;
     let request_id = edit.input.request_id.to_string();
     let body = serde_json::to_string(&edit)?;
-    {
+    let historical_business_types = {
         let mut conn = state.db.acquire().await?;
         let order = read_order(&mut conn, &id, &identity).await?;
         auth::permitted(identity.can_access(order.created_by.as_deref()))?;
+        // 退回重提沿用原订单快照里「服务端当时已校验通过」的行值：只有原值与
+        // 校验标记一致的历史值可免于再次校验，客户端新改的值仍对照当前选项。
+        let previous: Snapshot = serde_json::from_str(&order.snapshot)?;
+        let historical = previous
+            .lines
+            .iter()
+            .filter_map(
+                |line| match (&line.business_type, &line.business_type_verified) {
+                    (Some(value), Some(verified)) if value == verified => Some(value.clone()),
+                    _ => None,
+                },
+            )
+            .collect::<std::collections::BTreeSet<_>>();
         if resubmission_exists(&mut conn, &order, &request_id, &body, edit.return_revision).await? {
             return Ok(Json(visible_order(order, &identity)?));
         }
-    }
-    let snapshot = calculate(&state, &identity, &edit.input, catalog::CatalogRead::Fresh).await?;
+        historical
+    };
+    let snapshot = calculate_with_history(
+        &state,
+        &identity,
+        &edit.input,
+        catalog::CatalogRead::Fresh,
+        &historical_business_types,
+    )
+    .await?;
     ensure_all_lines_priced(&snapshot)?;
     if edit.input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
         return Err(Error::conflict(
@@ -2418,10 +2545,7 @@ async fn business_type_options(
 ) -> Result<Json<catalog::BusinessTypeOptions>> {
     identity.require_staff()?;
     Ok(Json(
-        state
-            .catalog
-            .business_type_options(params.refresh == Some(1))
-            .await,
+        business_type_options_for_state(&state, params.refresh == Some(1)).await,
     ))
 }
 
