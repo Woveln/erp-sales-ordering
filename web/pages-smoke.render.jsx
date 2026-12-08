@@ -136,6 +136,12 @@ export function renderOrderLinesPartial() {
     onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
+// #16 复审 P2-1：自动搭赠先试算成功、再因整单优惠超限失败时，搭赠区保留占位。
+export function renderOrderLinesAutoGiftQuoteError() {
+  return renderToString(<OrderLinesTable items={partialItems} quote={null} quoteReady={false} quoteStatus="error"
+    lastGiftCount={2} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
 export function renderOrderLinesAllUnpriced() {
   const quote = {
     lines: [],

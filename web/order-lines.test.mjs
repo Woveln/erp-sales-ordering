@@ -85,13 +85,34 @@ test('#16 方案 B：全部行未计价时搭赠区给占位说明，不整块�
   // 有赠品行时永远不占位。
   assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready',
     giftLines: [{ product_id: 33, gift: true }], items, lineErrorsByProduct: allFailed }), '')
-  // 整单失败时只有已知手工赠品才提示，避免没赠品的单也出现占位。
+  // 整单失败时已知手工赠品会给占位；已知上一次试算没有赠品（lastGiftCount: 0）才不占位。
   assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
-    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]) }), '试算未完成，搭赠明细暂不显示。')
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]), lastGiftCount: 0 }),
+  '试算未完成，搭赠明细暂不显示。')
   assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
-    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set() }), '')
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set(), lastGiftCount: 0 }), '')
   assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'loading', giftLines: [],
-    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]) }), '')
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]), lastGiftCount: 0 }), '')
+})
+
+test('#16 P2-1：自动搭赠在整单错误时的占位与恢复', () => {
+  const autoGift = { product_id: 33, gift: true, rule_source: 'all' }
+  // 1) 试算成功且有自动搭赠：照常渲染赠品行，不占位。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [autoGift], items }), '')
+  // 2) 输入超过商品金额的整单优惠后后端整单 400：没有赠品行，但按上次成功试算的
+  //    搭赠行数给占位，纯自动搭赠也适用（复审 P2-1 的场景）。
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set(), lastGiftCount: 1 }),
+  '试算未完成，搭赠明细暂不显示。')
+  // 还没有任何成功试算结果时状态未知，自动搭赠无法排除，同样给通用占位。
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set() }),
+  '试算未完成，搭赠明细暂不显示。')
+  // 3) 改回合法优惠、重新试算成功：赠品行恢复，占位消失。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [autoGift], items }), '')
+  // 已知上一次试算确认没有赠品时，整单错误不再无端占位。
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set(), lastGiftCount: 0 }), '')
 })
 
 test('#16 方案 B：提交按钮在未计价时保持禁用并给出可读原因', () => {

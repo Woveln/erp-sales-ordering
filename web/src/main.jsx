@@ -211,6 +211,9 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [quote, setQuote] = useState(null)
   const [quoteResultKey, setQuoteResultKey] = useState('')
   const [quoteStatus, setQuoteStatus] = useState('idle')
+  // 最近一次成功试算里的搭赠行数：整单失败时搭赠区据此判断要不要给占位，
+  // 自动搭赠也适用（#16 复审 P2-1）。null 表示还没有成功试算结果。
+  const [lastGiftCount, setLastGiftCount] = useState(null)
   const [quoteRetry, setQuoteRetry] = useState(0)
   const [helpOpen, setHelpOpen] = useState(false)
   // 最近一次试算/提交失败带回来的行级错误；能落到行的提示就地显示，不进顶部。
@@ -340,6 +343,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         const result = await api('/quote', quoteInput)
         if (!active) return
         setQuote(result)
+        setLastGiftCount(result.lines.filter(line => line.gift).length)
         setQuoteResultKey(quoteKey)
         setQuoteStatus('ready')
       } catch (err) {
@@ -564,7 +568,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         {unplacedLineErrors.length > 0 && <p className="error inline-line-error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
-            lineErrorsByProduct={lineErrorsByProduct} expandedLines={expandedLines}
+            lineErrorsByProduct={lineErrorsByProduct} lastGiftCount={lastGiftCount} expandedLines={expandedLines}
             manualGiftIds={manualGiftIds(manual)} onRemoveGift={removeGiftLine}
             onToggleDetail={toggleLineDetail} onChangeLine={updateLine}
             onRemove={removeLine} />}

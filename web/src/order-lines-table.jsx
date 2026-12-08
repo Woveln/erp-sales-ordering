@@ -40,13 +40,14 @@ export function ContractDetailChips({ detail, gift = false }) {
  */
 export function OrderLinesTable({
   items = [], quote = null, quoteReady = false, quoteStatus = null, busy = false,
-  lineErrorsByProduct = new Map(), expandedLines = {}, onToggleDetail, onChangeLine, onRemove,
-  manualGiftIds = new Set(), onRemoveGift,
+  lineErrorsByProduct = new Map(), lastGiftCount = null, expandedLines = {}, onToggleDetail,
+  onChangeLine, onRemove, manualGiftIds = new Set(), onRemoveGift,
 }) {
   const giftLines = quoteReady && quote ? quote.lines.filter(line => line.gift) : []
   // 试算没完成时搭赠区不能整块消失（Issue #16），算不出时给一行占位说明。
+  // lastGiftCount 是最近一次成功试算的搭赠行数，整单失败时用于判断自动搭赠是否需要占位。
   const giftPlaceholder = giftPlaceholderText({ quoteReady, quoteStatus, giftLines, items,
-    lineErrorsByProduct, manualGiftIds })
+    lineErrorsByProduct, manualGiftIds, lastGiftCount })
   return <div className="table-scroll order-lines-scroll" role="region" aria-labelledby="product-lines" tabIndex={0}>
     <table className="order-lines">
       <colgroup>

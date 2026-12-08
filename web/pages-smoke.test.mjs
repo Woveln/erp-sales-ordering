@@ -216,6 +216,13 @@ test('#16 方案 B：一行未计价时合法行照常显示价格，失败行�
   assert.doesNotMatch(html, /搭赠明细暂不显示/)
 })
 
+test('#16 复审 P2-1：整单错误时自动搭赠也有占位，不是整块消失', () => {
+  const html = ui.renderOrderLinesAutoGiftQuoteError()
+  // 失败态每行给出「待试算」，同时搭赠区保留占位说明。
+  assert.equal((html.match(/>待试算</g) ?? []).length, 2)
+  assert.match(html, /试算未完成，搭赠明细暂不显示。/)
+})
+
 test('#16 方案 B：全部行未计价时搭赠区保留占位，不整块消失', () => {
   const html = ui.renderOrderLinesAllUnpriced()
   assert.equal((html.match(/>待修复</g) ?? []).length, 2)

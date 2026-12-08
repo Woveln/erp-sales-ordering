@@ -92,21 +92,26 @@ export function linePriceText({ quoteReady = false, quoteStatus = null, quoteLin
 /**
  * 搭赠区占位：试算没完成时不能整块消失（Issue #16 的原始现象）。
  * - 逐行降级且所有销售行都未计价：算不出搭赠，给一行说明；
- * - 整单失败时只有已知的手工搭赠能证明「本来有赠品」，同样给占位；
- * - 其余情况（本来就没有赠品 / 还在试算）不占位。
+ * - 整单失败：按「最近一次成功试算的搭赠行数」判断（自动搭赠也算），已知有赠品就给占位；
+ *   还没有任何成功试算结果（状态未知）时同样给通用占位，纯自动搭赠的单据不会整块消失；
+ * - 已知上一次试算没有赠品时不占位（避免无赠品的单据冒出空占位）；
+ * - 还在试算（waiting/loading）时不占位，避免闪一下。
  */
 export function giftPlaceholderText({ quoteReady = false, quoteStatus = null, giftLines = [],
-  items = [], lineErrorsByProduct = null, manualGiftIds = null } = {}) {
+  items = [], lineErrorsByProduct = null, manualGiftIds = null, lastGiftCount = null } = {}) {
   if (Array.isArray(giftLines) && giftLines.length) return ''
   const failed = lineErrorsByProduct instanceof Map ? lineErrorsByProduct : new Map()
   if (quoteReady) {
     const allFailed = items.length > 0 && items.every(item => failed.has(Number(item.product_id)))
     return allFailed ? '试算未完成，搭赠明细暂不显示。' : ''
   }
-  if (quoteStatus === 'error' && manualGiftIds instanceof Set && manualGiftIds.size > 0) {
-    return '试算未完成，搭赠明细暂不显示。'
+  if (quoteStatus !== 'error') return ''
+  if (manualGiftIds instanceof Set && manualGiftIds.size > 0) return '试算未完成，搭赠明细暂不显示。'
+  const remembered = Number.isFinite(lastGiftCount) ? lastGiftCount : null
+  if (remembered != null) {
+    return remembered > 0 ? '试算未完成，搭赠明细暂不显示。' : ''
   }
-  return ''
+  return items.length > 0 ? '试算未完成，搭赠明细暂不显示。' : ''
 }
 
 /**
