@@ -261,6 +261,7 @@ test('P2 合同明细状态：桥接列只标「已提交·待补写」，不冒
   assert.equal(contractFieldStatusClass('已写入'), 'approved')
   assert.equal(contractFieldStatusClass('未写入'), 'pending')
   assert.equal(contractFieldStatusClass(BRIDGED_DETAIL_STATUS), 'pending')
+  assert.equal(contractFieldStatusClass('未补写'), 'pending')
   assert.equal(contractFieldStatusClass('未映射'), 'cancelled')
 })
 

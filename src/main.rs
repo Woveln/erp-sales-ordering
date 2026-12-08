@@ -2404,6 +2404,9 @@ fn line_rebate_cents(snapshot: &Snapshot, line: &Line) -> Option<i64> {
 fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Value) -> Value {
     let settings = catalog.contract_write_settings();
     let mapped = settings.map(|settings| settings.mapped_detail_labels());
+    // 启动加载的旧配置缺少 4102 映射时会跳过 Bridge 补写，状态不能写成「已提交」。
+    let bridge_skipped =
+        settings.is_some_and(|settings| !settings.bridge_config_warnings().is_empty());
     let sent_rows = contract
         .get("contractList")
         .and_then(Value::as_array)
@@ -2428,7 +2431,11 @@ fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Val
                         settings.is_some_and(|settings| settings.is_bridged_detail_field(field));
                     let status = if bridged.contains_key(*field) || sent.get(field).is_some() {
                         if bridged_column {
-                            "已提交·待补写"
+                            if bridge_skipped {
+                                "未补写"
+                            } else {
+                                "已提交·待补写"
+                            }
                         } else {
                             "已写入"
                         }
@@ -2500,7 +2507,7 @@ async fn contract_preview(
             settings.fill(&mut contract, date, &snapshot.header);
         }
     }
-    let notes: Vec<String> = sqlx::query_scalar(
+    let mut notes: Vec<String> = sqlx::query_scalar(
         "SELECT detail FROM contract_write_notes WHERE order_id=? ORDER BY created_at, rowid",
     )
     .bind(&id)
@@ -2508,6 +2515,14 @@ async fn contract_preview(
     .await?
     .into_iter()
     .collect();
+    // 启动加载的旧配置缺少 Bridge 前置条件时，预览也要明确告警；保存新配置仍会被拒绝。
+    if let Some(settings) = state.catalog.contract_write_settings() {
+        for warning in settings.bridge_config_warnings() {
+            if !notes.contains(&warning) {
+                notes.push(warning);
+            }
+        }
+    }
     let detail_status = contract_detail_status(&state.catalog, &snapshot, &contract);
     Ok(Json(json!({
         "contract": contract,

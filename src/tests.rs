@@ -4305,6 +4305,45 @@ async fn contract_preview_marks_bridged_detail_fields_as_pending_writeback() {
     assert_eq!(status("赠送标记"), "已写入");
 }
 
+#[test]
+fn legacy_bridge_config_preview_marks_columns_as_not_written() {
+    let (catalog, warning) = catalog::with_legacy_contract_write(
+        catalog::test_catalog(|_, _| Ok((StatusCode::OK, json!({})))),
+        json!({
+            "points": "Points",
+            "freight_unit": "sysIcusIInheritIdIidI4090"
+        }),
+    );
+    assert!(warning.contains("4102"), "{warning}");
+    let snapshot: Snapshot = serde_json::from_value(json!({
+        "customer_name": "订单客户", "zhibang_name": "订单客户", "address": "",
+        "rebate_bps": 0, "total_cents": 2400,
+        "lines": [
+            {"product_id": 1, "code": "SKU-1", "name": "测试商品", "unit": "箱",
+             "quantity": 2, "price_cents": 1200, "gift": false,
+             "policy": Value::Null, "source_product_id": Value::Null,
+             "freight_cents": 500}
+        ]
+    }))
+    .unwrap();
+    let contract = json!({"contractList": [{"sysIcusIInheritIdIidI4090": "2.50"}]});
+    let status = contract_detail_status(&catalog, &snapshot, &contract);
+    let fields = status[0]["fields"].as_array().unwrap();
+    let freight = fields
+        .iter()
+        .find(|field| field["label"] == "单件运费")
+        .expect("单件运费应在已映射明细里");
+    // 旧配置会跳过 Bridge 补写，不能显示「已提交·待补写」。
+    assert_eq!(freight["status"], "未补写");
+    assert!(
+        !catalog
+            .contract_write_settings()
+            .unwrap()
+            .bridge_config_warnings()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn contract_preview_requires_freight_mapping_for_freight_orders() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();

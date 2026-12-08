@@ -31,6 +31,14 @@ const BRIDGE_ONLY_DETAIL_KEYS: [&str; 5] = [
     "freight_pay_mode",
 ];
 
+/// 保存新配置时的严格错误：Bridge 合同修改页要求每行业务类型非空。
+const BRIDGE_BUSINESS_TYPE_ERROR: &str = "配置了返利/运费等 Bridge 补写明细列，但明细业务类型未映射到 sysIcusIInheritIdIidI4102；\
+     请同时配置 detail_fields.business_type，否则 Bridge 会拒绝整批明细补写";
+
+/// 启动加载旧配置时的降级告警：先让服务起起来，跳过 Bridge 明细补写，等管理员修复。
+pub(super) const BRIDGE_BUSINESS_TYPE_WARNING: &str = "智邦合同明细配置不完整：已配置返利/运费等 Bridge 补写列，但业务类型未映射到 sysIcusIInheritIdIidI4102；\
+     当前配置下将跳过 Bridge 明细补写，请到「智邦高级设置」补配 detail_fields.business_type 后重启";
+
 const EMBEDDED_DEFAULTS_INVALID: &str =
     "内置合同默认配置无效：请检查 zhibang-contract-defaults.json 的必需字段与票种表";
 
@@ -92,17 +100,35 @@ pub(super) fn rebate_advisory_mismatch(unit_cents: i64, quantity: i64, total_cen
     (unit_cents * quantity - total_cents).abs() > quantity
 }
 
-/// 单件/合计两列都未映射：本单数据只在本系统与合同头留痕。
-fn unmapped_pair_warning(subject: &str, columns: &str, keys: &str) -> String {
+/// 合同头是否真的记录了返利/运费，取决于 `ZHIBANG_CONTRACT_POLICY_FIELDS`；
+/// 告警不能无条件保证「合同头已记录」。
+fn header_recorded_text(header_mapped: bool) -> &'static str {
+    if header_mapped {
+        "已写入智邦合同头并在本系统记录"
+    } else {
+        "仅在本系统记录，合同头是否记录取决于合同策略字段配置"
+    }
+}
+
+/// 单件/合计两列都未映射：明细不会写入，按实际合同头策略映射说明留痕位置。
+fn unmapped_pair_warning(subject: &str, columns: &str, keys: &str, header_mapped: bool) -> String {
     format!(
-        "智邦合同明细未映射{columns}列：本单{subject}仅在本系统与合同头记录，不会写入智邦明细；如需写入请配置 {keys}"
+        "智邦合同明细未映射{columns}列：该明细列不会写入智邦明细，本单{subject}{}；如需写入明细请配置 {keys}",
+        header_recorded_text(header_mapped)
     )
 }
 
-/// 只缺其中一列：另一列仍会写入，不能写成「本单数据只在本地」。
-fn unmapped_single_warning(column: &str, counterpart: &str, key: &str) -> String {
+/// 只缺其中一列：另一列虽已映射，但补写仍可能失败，不能保证它已落库。
+fn unmapped_single_warning(
+    subject: &str,
+    column: &str,
+    counterpart: &str,
+    key: &str,
+    header_mapped: bool,
+) -> String {
     format!(
-        "智邦合同明细未映射{column}列：该列不会写入智邦明细（本单{counterpart}仍按已映射列与合同头记录）；如需写入请配置 {key}"
+        "智邦合同明细未映射{column}列：该列不会写入智邦明细；本单{subject}{}，{counterpart}列已映射但补写/落库结果以订单回读告警为准；如需写入该列请配置 {key}",
+        header_recorded_text(header_mapped)
     )
 }
 
@@ -305,9 +331,25 @@ fn non_empty_text(value: &str) -> Option<String> {
 }
 
 impl Settings {
+    /// 保存新配置：严格校验，含「配了 Bridge 补写列必须映射 4102」。
     pub(super) fn configure(value: Option<String>) -> Result<Option<Self>> {
+        Self::parse(value, true).map(|(settings, _)| settings)
+    }
+
+    /// 启动加载：允许旧版本保存的「桥接列已配、business_type 未映射」配置先把服务
+    /// 起起来，返回中文告警；管理员可从设置页修复。新配置保存仍走 `configure` 拒绝。
+    pub(super) fn configure_for_startup(
+        value: Option<String>,
+    ) -> Result<(Option<Self>, Option<String>)> {
+        Self::parse(value, false)
+    }
+
+    fn parse(
+        value: Option<String>,
+        require_bridge_business_type: bool,
+    ) -> Result<(Option<Self>, Option<String>)> {
         let Some(value) = value else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let settings: Self = serde_json::from_str(&value)
             .map_err(|_| Error::bad("ZHIBANG_CONTRACT_WRITE 缺少写入参数或详情列映射"))?;
@@ -382,8 +424,16 @@ impl Settings {
             return Err(Error::bad("合同写入配置包含无效的计划、类别或字段"));
         }
         settings.check_duplicate_field_mappings()?;
-        settings.check_bridged_detail_fields()?;
-        Ok(Some(settings))
+        if settings.bridged_detail_fields() && !settings.bridges_business_type() {
+            if require_bridge_business_type {
+                settings.check_bridged_detail_fields()?;
+            }
+            return Ok((
+                Some(settings),
+                Some(BRIDGE_BUSINESS_TYPE_WARNING.to_owned()),
+            ));
+        }
+        Ok((Some(settings), None))
     }
 
     /// 配置了任一 Bridge 补写列时，业务类型必须映射到 4102：Bridge 合同修改页
@@ -391,10 +441,7 @@ impl Settings {
     /// 在保存配置时拦截，避免运行时才发现一列都写不进去。
     fn check_bridged_detail_fields(&self) -> Result<()> {
         if self.bridged_detail_fields() && !self.bridges_business_type() {
-            return Err(Error::bad(
-                "配置了返利/运费等 Bridge 补写明细列，但明细业务类型未映射到 sysIcusIInheritIdIidI4102；\
-                 请同时配置 detail_fields.business_type，否则 Bridge 会拒绝整批明细补写",
-            ));
+            return Err(Error::bad(BRIDGE_BUSINESS_TYPE_ERROR));
         }
         Ok(())
     }
@@ -542,6 +589,15 @@ impl Settings {
                 .any(|key| self.detail_fields.bridge_only_field(key) == Some(field))
     }
 
+    /// 启动加载的旧配置缺少 Bridge 补写前置条件时，需要在预览/订单上明确告警。
+    pub(super) fn bridge_config_warnings(&self) -> Vec<String> {
+        if self.bridged_detail_fields() && !self.bridges_business_type() {
+            vec![BRIDGE_BUSINESS_TYPE_WARNING.to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// 行级 Bridge 写入值：与 `detail_values` 同一口径的两位小数文本。
     /// 物流公司暂无数据源，映射保留但不写入值。
     ///
@@ -594,12 +650,17 @@ impl Settings {
     }
 
     /// 按合同详情行 Id 生成 Bridge 明细写入列表：业务类型沿用既有口径
-    /// （未映射业务类型时回传页面当前值，避免整列被清空），其余列按需补写。
+    /// （其它转换场景下未映射业务类型时回传页面当前值），其余列按需补写。
+    /// 启动加载的旧配置若缺少 4102 映射则整批跳过，避免 Bridge 拒绝。
     pub(super) fn detail_row_updates(
         &self,
         detail: &Value,
         snapshot: &Snapshot,
     ) -> Vec<DetailRowWrite> {
+        // 旧配置缺少 4102 映射：Bridge 会拒绝整批，直接跳过补写，等管理员修复配置。
+        if self.bridged_detail_fields() && !self.bridges_business_type() {
+            return Vec::new();
+        }
         if !self.bridges_business_type() && !self.bridged_detail_fields() {
             return Vec::new();
         }
@@ -1064,10 +1125,16 @@ impl Settings {
     }
 
     /// 本地有返利/运费、但对应明细列未映射时的不阻断告警：每单每列最多一条。
-    /// 合同头的返利合计/运费参考另有口径，这里只说明明细列没配映射，
-    /// 不写成数据丢失。
-    pub(super) fn unmapped_detail_warnings(&self, snapshot: &Snapshot) -> Vec<String> {
+    /// 合同头只会按 `ZHIBANG_CONTRACT_POLICY_FIELDS` 的实际映射写入，文案随
+    /// `policy_keys` 区分「已记录」与「取决于配置」，不写成数据丢失或无条件保证。
+    pub(super) fn unmapped_detail_warnings(
+        &self,
+        snapshot: &Snapshot,
+        policy_keys: Option<(&str, &str, Option<&str>, Option<&str>)>,
+    ) -> Vec<String> {
         let mut warnings = Vec::new();
+        let rebate_header = policy_keys.is_some();
+        let freight_header = policy_keys.is_some_and(|(_, _, freight, _)| freight.is_some());
         let has_rebate = snapshot
             .lines
             .iter()
@@ -1081,16 +1148,21 @@ impl Settings {
                     "返利",
                     "单件返利与合计返利",
                     "rebate_unit/rebate_total",
+                    rebate_header,
                 )),
                 (true, false) => warnings.push(unmapped_single_warning(
+                    "返利",
                     "单件返利",
                     "合计返利",
                     "rebate_unit",
+                    rebate_header,
                 )),
                 (false, true) => warnings.push(unmapped_single_warning(
+                    "返利",
                     "合计返利",
                     "单件返利",
                     "rebate_total",
+                    rebate_header,
                 )),
                 (false, false) => {}
             }
@@ -1105,16 +1177,21 @@ impl Settings {
                     "运费",
                     "单件运费与合计运费",
                     "freight_unit/freight_total",
+                    freight_header,
                 )),
                 (true, false) => warnings.push(unmapped_single_warning(
+                    "运费",
                     "单件运费",
                     "合计运费",
                     "freight_unit",
+                    freight_header,
                 )),
                 (false, true) => warnings.push(unmapped_single_warning(
+                    "运费",
                     "合计运费",
                     "单件运费",
                     "freight_total",
+                    freight_header,
                 )),
                 (false, false) => {}
             }
@@ -1738,9 +1815,10 @@ async fn submit_order(
     verified?;
     // 建议性明细字段回查不一致：只记录告警，不拒绝关联。
     let mut advisory = settings.advisory_conflicts(&detail, &payload);
-    // 未映射明细列的不阻断告警：本地有返利/运费但没配对应明细键时，
-    // 用户至少能在订单告警里看到「只在本系统与合同头记录」。
-    let mut detail_warnings: Vec<String> = settings.unmapped_detail_warnings(&snapshot);
+    // 未映射明细列/旧配置降级的不阻断告警：本地有返利/运费但没配对应明细键，
+    // 或启动加载的旧配置缺少 4102 映射时，用户至少能在订单告警里看到影响范围。
+    let mut detail_warnings: Vec<String> = settings.bridge_config_warnings();
+    detail_warnings.extend(settings.unmapped_detail_warnings(&snapshot, policy_keys));
     // 明细自定义列（业务类型、返利/运费、运费支付方式）：OpenAPI 静默忽略，
     // 需经 Bridge 按页面列名补写后再回读核对。
     let detail_rows = settings.detail_row_updates(&detail, &snapshot);
@@ -2641,16 +2719,28 @@ mod tests {
             ]
         }))
         .unwrap();
+        let policy = Some((
+            "!B__SysCusmf_0_11001_3972_0",
+            "!B__SysCusmf_0_11001_3973_0",
+            Some("!B__SysCusmf_0_11001_510_0"),
+            Some("!B__SysCusmf_0_11001_3974_0"),
+        ));
 
-        // 两列都没配：每类数据只落一条，按单按列去重，不按行刷屏。
+        // 两列都没配、合同头策略也未配置：不能保证「合同头已记录」。
         let unmapped = settings_with_detail_fields(json!({"points": "Points"}));
-        let warnings = unmapped.unmapped_detail_warnings(&snapshot);
+        let warnings = unmapped.unmapped_detail_warnings(&snapshot, None);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
+        for warning in &warnings {
+            assert!(
+                warning.contains("仅在本系统记录，合同头是否记录取决于合同策略字段配置"),
+                "{warning}"
+            );
+            assert!(!warning.contains("已写入智邦合同头"), "{warning}");
+        }
         assert!(
             warnings
                 .iter()
                 .any(|warning| warning.contains("未映射单件返利与合计返利列")
-                    && warning.contains("本单返利仅在本系统与合同头记录")
                     && warning.contains("rebate_unit/rebate_total")),
             "{warnings:?}"
         );
@@ -2658,24 +2748,35 @@ mod tests {
             warnings
                 .iter()
                 .any(|warning| warning.contains("未映射单件运费与合计运费列")
-                    && warning.contains("本单运费仅在本系统与合同头记录")
                     && warning.contains("freight_unit/freight_total")),
             "{warnings:?}"
         );
 
-        // 只缺单件列：另一列仍会写入，文案不能写成「只在本地」。
+        // 配了合同头策略：文案才可以说已写入合同头。
+        let policy_warnings = unmapped.unmapped_detail_warnings(&snapshot, policy);
+        assert_eq!(policy_warnings.len(), 2, "{policy_warnings:?}");
+        assert!(
+            policy_warnings
+                .iter()
+                .all(|warning| warning.contains("已写入智邦合同头并在本系统记录")),
+            "{policy_warnings:?}"
+        );
+
+        // 只缺单件列：另一列已映射，但补写仍可能失败，不能保证它已落库。
         let partial = settings_with_detail_fields(json!({
             "business_type": "sysIcusIInheritIdIidI4102",
             "rebate_total": "sysIcusIInheritIdIidI4093",
             "freight_total": "sysIcusIInheritIdIidI4091"
         }));
-        let warnings = partial.unmapped_detail_warnings(&snapshot);
+        let warnings = partial.unmapped_detail_warnings(&snapshot, None);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(
             warnings
                 .iter()
                 .any(|warning| warning.contains("未映射单件返利列")
-                    && warning.contains("合计返利仍按已映射列与合同头记录")
+                    && warning
+                        .contains("本单返利仅在本系统记录，合同头是否记录取决于合同策略字段配置")
+                    && warning.contains("合计返利列已映射但补写/落库结果以订单回读告警为准")
                     && warning.contains("rebate_unit")),
             "{warnings:?}"
         );
@@ -2683,15 +2784,47 @@ mod tests {
             warnings
                 .iter()
                 .any(|warning| warning.contains("未映射单件运费列")
-                    && warning.contains("合计运费仍按已映射列与合同头记录")
+                    && warning
+                        .contains("本单运费仅在本系统记录，合同头是否记录取决于合同策略字段配置")
+                    && warning.contains("合计运费列已映射但补写/落库结果以订单回读告警为准")
                     && warning.contains("freight_unit")),
             "{warnings:?}"
+        );
+        let policy_warnings = partial.unmapped_detail_warnings(&snapshot, policy);
+        assert!(
+            policy_warnings
+                .iter()
+                .all(|warning| warning.contains("已写入智邦合同头并在本系统记录")),
+            "{policy_warnings:?}"
+        );
+
+        // 只配了返利合同头、没配运费合同头：两类文案各按实际映射输出。
+        let rebate_policy_only = Some((
+            "!B__SysCusmf_0_11001_3972_0",
+            "!B__SysCusmf_0_11001_3973_0",
+            None,
+            None,
+        ));
+        let mixed = unmapped.unmapped_detail_warnings(&snapshot, rebate_policy_only);
+        assert!(
+            mixed
+                .iter()
+                .any(|warning| warning.contains("未映射单件返利与合计返利列")
+                    && warning.contains("已写入智邦合同头并在本系统记录")),
+            "{mixed:?}"
+        );
+        assert!(
+            mixed
+                .iter()
+                .any(|warning| warning.contains("未映射单件运费与合计运费列")
+                    && warning.contains("合同头是否记录取决于合同策略字段配置")),
+            "{mixed:?}"
         );
 
         // 六列都映射时不告警。
         assert!(
             advisory_settings()
-                .unmapped_detail_warnings(&snapshot)
+                .unmapped_detail_warnings(&snapshot, policy)
                 .is_empty()
         );
 
@@ -2705,7 +2838,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        assert!(unmapped.unmapped_detail_warnings(&no_data).is_empty());
+        assert!(unmapped.unmapped_detail_warnings(&no_data, None).is_empty());
     }
 
     #[test]
@@ -2857,6 +2990,52 @@ mod tests {
                 error.1
             );
         }
+    }
+
+    #[test]
+    fn startup_load_allows_legacy_bridge_columns_without_business_type_but_skips_bridge() {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"] = json!({
+            "points": "Points",
+            "freight_total": "sysIcusIInheritIdIidI4091",
+            "rebate_total": "sysIcusIInheritIdIidI4093"
+        });
+        let value = config.to_string();
+        // 保存新配置仍然严格拒绝。
+        assert!(Settings::configure(Some(value.clone())).is_err());
+
+        // 启动加载旧配置：允许启动，但返回明确告警。
+        let (settings, warning) = Settings::configure_for_startup(Some(value)).unwrap();
+        let settings = settings.expect("旧配置应能加载");
+        let warning = warning.expect("旧配置启动应带告警");
+        assert!(warning.contains("4102"), "{warning}");
+        assert!(warning.contains("跳过 Bridge 明细补写"), "{warning}");
+        assert_eq!(settings.bridge_config_warnings(), vec![warning]);
+
+        // 不满足前置条件时整批跳过 Bridge 补写，避免 Bridge 拒绝。
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 2400,
+            "lines": [
+                {"product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "箱",
+                 "quantity": 2, "price_cents": 1200, "gift": false, "freight_cents": 300}
+            ]
+        }))
+        .unwrap();
+        let detail = json!({"contractlist": [
+            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
+             "sysIcusIInheritIdIidI4102": "正常"}
+        ]});
+        assert!(settings.detail_row_updates(&detail, &snapshot).is_empty());
+
+        // 合规配置启动不产生降级告警。
+        let (valid, warning) = Settings::configure_for_startup(Some(
+            include_str!("../zhibang-contract-defaults.json").to_owned(),
+        ))
+        .unwrap();
+        assert!(valid.is_some());
+        assert!(warning.is_none());
     }
 
     #[test]

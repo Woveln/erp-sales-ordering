@@ -250,7 +250,7 @@ export const BRIDGED_DETAIL_STATUS = '已提交·待补写'
 /** 合同预览里明细字段状态对应的徽标样式。 */
 export function contractFieldStatusClass(status) {
   if (status === '已写入') return 'approved'
-  if (status === '未写入' || status === BRIDGED_DETAIL_STATUS) return 'pending'
+  if (status === '未写入' || status === BRIDGED_DETAIL_STATUS || status === '未补写') return 'pending'
   return 'cancelled'
 }
 

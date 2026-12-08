@@ -333,6 +333,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_bridge_config_starts_with_warning_but_save_is_rejected() {
+        let mut overrides = Overrides::new();
+        let mut config: serde_json::Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"] = serde_json::json!({
+            "points": "Points",
+            "freight_total": "sysIcusIInheritIdIidI4091"
+        });
+        overrides.insert("ZHIBANG_CONTRACT_WRITE".into(), Some(config.to_string()));
+        let settings = |name: &str| match name {
+            "SALES_CATALOG" => Some("zhibang".into()),
+            "ZHIBANG_URL" => Some(ORIGIN.into()),
+            _ => configured_with_fields(&overrides, name, None, Some(ORIGIN)),
+        };
+
+        // 启动加载旧配置：允许服务启动，但必须带降级告警。
+        let catalog = Catalog::configure(&settings, None).expect("旧配置不应阻止启动");
+        let write = catalog
+            .contract_write_settings()
+            .expect("旧配置的合同写入设置应保留");
+        let warnings = write.bridge_config_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("4102"), "{warnings:?}");
+        assert!(warnings[0].contains("跳过 Bridge 明细补写"), "{warnings:?}");
+
+        // 保存同一份配置仍然被拒绝，管理员必须补齐 business_type 才能保存。
+        let error = LiveCatalog::configure(&settings)
+            .err()
+            .expect("保存新配置必须拒绝");
+        assert!(error.1.contains("4102"), "{}", error.1);
+    }
+
     #[tokio::test]
     async fn missing_zhibang_url_refuses_to_start() {
         let error = Catalog::configure(
