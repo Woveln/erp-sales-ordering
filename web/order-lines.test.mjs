@@ -551,6 +551,31 @@ test('#25 B3 非法运费必须拦住「加入明细」，不能静默按规则�
     freightState: { invalid: true }, needsTerms: true, reason: '送样' }).ok, true)
 })
 
+test('成交价 0 元：样品/赠送允许，正常/促销给出可读提示', () => {
+  const product = { id: 2 }
+  const state = freightInputState({ ruleUnitCents: 0, ruleKnown: true, ruleSource: 'rule', text: '' })
+  // 样品可 0 元且不是赠品，仍走正常确认。
+  assert.deepEqual(confirmLineGuard({ product, businessType: '样品', canManual: true, quantity: 1,
+    priceCents: 0, freightState: state, needsTerms: true, reason: '0 元样品' }),
+  { ok: true, error: '', focus: null })
+  // 赠送由业务类型决定，价格天然为 0。
+  assert.equal(confirmLineGuard({ product, gift: true, canManual: true, quantity: 1,
+    priceCents: null, freightState: state, needsTerms: true, reason: '赠品' }).ok, true)
+  for (const businessType of ['正常', '促销']) {
+    const blocked = confirmLineGuard({ product, businessType, canManual: true, quantity: 1,
+      priceCents: 0, freightState: state, needsTerms: true, reason: '手改' })
+    assert.equal(blocked.ok, false)
+    assert.equal(blocked.focus, 'price')
+    assert.match(blocked.error, /成交价需大于 0/)
+    assert.match(blocked.error, /样品/)
+  }
+  // 空价仍要填写；0 元不再暗示自动赠送。
+  const blank = confirmLineGuard({ product, businessType: '正常', canManual: true, quantity: 1,
+    priceCents: null, freightState: state })
+  assert.match(blank.error, /0 元仅样品可提交/)
+  assert.doesNotMatch(blank.error, /赠送处理/)
+})
+
 test('#25 N2 0 元规则算命中：提示按规则 ¥0.00，手填非 0 仍爆红覆盖', () => {
   const zero = freightInputState({ ruleUnitCents: 0, ruleKnown: true, ruleSource: 'rule', text: '' })
   assert.equal(zero.hasRule, true)

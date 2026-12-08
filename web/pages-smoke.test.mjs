@@ -270,6 +270,15 @@ test('#21 回归：items 赠品行有移除入口，自动搭赠行没有', () =
   assert.match(html, /规则自动搭赠/)
 })
 
+test('0 元样品仍是正常行：不显示搭赠、成交价 0 元', () => {
+  const html = ui.renderOrderLinesZeroPriceSample()
+  assert.match(html, /aria-label="样品盒业务类型"/)
+  assert.match(html, /<option value="样品" disabled="" selected="">旧值：样品（不在当前选项）<\/option>/)
+  assert.doesNotMatch(html, /class="gift-tag">搭赠/)
+  assert.match(html, /¥0\.00/)
+  assert.doesNotMatch(html, /line-row line-gift-row/)
+})
+
 test('用户要求：同一商品可以同时有销售行和赠品行，两行都渲染且无 key 冲突', () => {
   const warnings = []
   const originalError = console.error
@@ -520,11 +529,14 @@ test('#25 添加商品弹窗有运费输入与手填说明', () => {
   assert.match(dialogSource, /confirmLineGuard\(/)
   assert.match(dialogSource, /guard\.focus === 'freight'/)
   assert.match(dialogSource, /freightRef\.current\?\.focus\(\)/)
-  // 业务类型驱动赠送：选「赠送」按手工搭赠提交，价格输入禁用；0 元自动切换并提示。
+  // 业务类型驱动赠送：选「赠送」作为 items 赠品行提交，价格输入禁用；0 元不改变业务类型。
   assert.match(dialogSource, /businessType === DEFAULT_GIFT_BUSINESS_TYPE/)
   assert.match(dialogSource, /enterGift\(/)
-  assert.match(dialogSource, /0 元视为赠送，已自动切换到「赠送」/)
+  assert.doesNotMatch(dialogSource, /0 元视为赠送|自动切换到「赠送」/)
+  assert.match(dialogSource, /样品可为 0 元/)
+  assert.match(dialogSource, /0 元仅样品可提交/)
   assert.match(dialogSource, /disabled=\{disabled \|\| !product \|\| !canManual \|\| gift\}/)
+  assert.match(dialogSource, /businessType/)
   assert.match(dialogSource, /business_type: gift \? DEFAULT_GIFT_BUSINESS_TYPE : businessType/)
   // 价格缺失（不是显式 0 价）不自动切赠送，避免把缺价商品当免费赠品。
   assert.match(dialogSource, /found\.price_missing \? null/)

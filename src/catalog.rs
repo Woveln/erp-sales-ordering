@@ -2349,7 +2349,7 @@ impl LiveCatalog {
             let row = &table.rows[item.row];
             let lookup = lookups[index].take().expect("取价结果已按行回填");
             // price_missing 区分「没有价格」与显式 0 价：缺键/解析失败/负数/超限
-            // 都是缺失，只有合法解析出的 0 才是可赠送的显式零价。
+            // 都是缺失；合法解析出的 0 交由订单层按业务类型判定（样品/赠送可 0）。
             let (price_cents, price_missing, scheme, price_note) = match lookup? {
                 PriceLookup::Hit(quote) => (quote.price_cents, false, Some(quote), None),
                 PriceLookup::Miss(reason) => {

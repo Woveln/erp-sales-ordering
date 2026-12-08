@@ -785,26 +785,16 @@ fn validate(input: &OrderInput) -> Result<()> {
     Ok(())
 }
 
-/// 该行是否会在快照里成为赠品：显式业务类型「赠送」，或手改成交价为 0。
-/// 用于重复行校验：同一商品允许「A 正常销售 + A 赠送」，只拦两条正常销售行。
-fn line_becomes_gift(input: &OrderInput, item: &Item) -> bool {
-    if item.legacy_gift {
-        return true;
-    }
-    if item
-        .business_type
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| value == "赠送")
-    {
-        return true;
-    }
-    input.manual_terms.as_ref().is_some_and(|terms| {
-        terms
-            .prices
-            .iter()
-            .any(|price| price.product_id == item.product_id && price.price_cents == 0)
-    })
+/// 该行是否会在快照里成为赠品：只由业务类型「赠送」或旧 gifts 迁移标记决定。
+/// 0 元不是赠送信号（样品也可以是 0 元）；用于重复行校验时，赠品行能与同商品
+/// 正常行并存，sample 等非赠送类型仍按正常销售行判重。
+fn line_becomes_gift(item: &Item) -> bool {
+    item.legacy_gift
+        || item
+            .business_type
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| value == "赠送")
 }
 
 /// 行级校验：只和某一条明细有关的输入错误降级为 `line_errors`，
@@ -824,9 +814,9 @@ fn validate_lines(input: &OrderInput) -> Vec<LineError> {
             ));
             continue;
         }
-        // 同一商品只允许一条正常销售行；赠品行（业务类型「赠送」或 0 元）
+        // 同一商品只允许一条正常销售行；赠品行（业务类型「赠送」或旧 gifts 迁移）
         // 走另一条通道，能与正常行并存。
-        if !line_becomes_gift(input, item) && !normal_ids.insert(item.product_id) {
+        if !line_becomes_gift(item) && !normal_ids.insert(item.product_id) {
             errors.push(LineError::new(
                 index,
                 item.product_id,
@@ -1336,7 +1326,7 @@ async fn calculate_with_history(
             continue;
         }
         // 已按赠送处理的行不会再套自动搭赠，自动赠品缺失不应把这一行降级。
-        if !line_becomes_gift(input, item)
+        if !line_becomes_gift(item)
             && let Some(rule) = gifts[index].as_ref()
             && !products.contains_key(&rule.gift_product_id)
         {
@@ -1375,14 +1365,8 @@ async fn calculate_with_history(
             && (item.legacy_gift
                 || normalized_business_type(item.business_type.as_deref()).as_deref()
                     == Some(gift_business_type.as_str()));
-        // 显式手填 0 价同样表示赠送，不受商品档案缺价影响。
-        let manual_zero_price = input.manual_terms.as_ref().is_some_and(|terms| {
-            terms
-                .prices
-                .iter()
-                .any(|price| price.product_id == item.product_id && price.price_cents == 0)
-        });
-        let gift_intent = declared_gift || manual_zero_price;
+        // 只有「赠送」业务类型/旧迁移行可以绕过商品缺价；0 元不代表赠送。
+        let gift_intent = declared_gift;
         // 按单位开单：行价格取所选单位的档案价；指定单位价缺失或为零时只降级该行。
         let chosen_unit_id = item.unit_id.filter(|id| *id > 0).unwrap_or(p.unit_id);
         let mut sale = if chosen_unit_id != p.unit_id {
@@ -1434,7 +1418,8 @@ async fn calculate_with_history(
                     // 档案单位价成交：该行并未按默认单位的方案价计价，
                     // 即使数值恰好相等也按档案价来源留档并清空方案元数据，
                     // 同时带上「未覆盖该单位/已过期」的可操作说明。
-                    // 单位档案价为 0 时按赠送处理（下方统一转换），不再拦截。
+                    // 单位档案价为 0 时先落 0，随后按业务类型判断：正常/促销 400，
+                    // 样品/赠送放行。
                     line.price_cents = unit.price_cents.unwrap_or(0);
                     line.price_source = Some("catalog".to_owned());
                     line.price_note = Some(catalog::scheme_note(&reason, other_unit_price));
@@ -1448,7 +1433,7 @@ async fn calculate_with_history(
             }
         } else {
             // 默认单位价格缺失/非法：正常销售行保持原来的拒绝，提示改选单位；
-            // 显式赠送行不需要价格，合法的显式 0 价才在下方按赠送兜底。
+            // 显式赠送行不需要价格，其它类型的 0 价在下方按业务类型判定。
             if p.price_missing && !gift_intent {
                 push_line_error(
                     &mut line_errors,
@@ -1525,9 +1510,16 @@ async fn calculate_with_history(
             sale.business_type_verified = business_type.clone();
             sale.business_type = business_type;
         }
-        // 「赠送」由业务类型表达，金额为 0 同样按赠送兜底。行保持在 items 里，
+        // 0 元只允许「样品」或「赠送」：赠品稍后归一到 0；样品保留 0 且不是 gift。
+        let sample_line = sale.business_type.as_deref() == Some("样品");
+        if sale.price_cents == 0 && !declared_gift && !sample_line {
+            return Err(Error::bad(
+                "成交价需大于 0；如需 0 元请选择业务类型「样品」或「赠送」",
+            ));
+        }
+        // 「赠送」由业务类型表达。行保持在 items 里，
         // 不再搬到 manual_terms.gifts：同一商品的正常行和赠品行各自独立。
-        if declared_gift || sale.price_cents == 0 {
+        if declared_gift {
             sale.gift = true;
             sale.price_cents = 0;
             // 旧手工搭赠的自定义业务类型（如「补损」）保留；新赠品行统一写「赠送」。
@@ -1540,7 +1532,7 @@ async fn calculate_with_history(
             };
             sale.business_type = business_type.clone();
             sale.business_type_verified = business_type;
-            // 业务类型「赠送」或 0 元由员工手工决定，报表按人工搭赠归类；
+            // 业务类型「赠送」由员工手工决定，报表按人工搭赠归类；
             // 自动搭赠行在下面单独生成，仍保留规则来源。
             sale.rule_source = Some("manual".into());
             if sale.policy.is_none() {
@@ -1655,7 +1647,7 @@ async fn calculate_with_history(
             gift_line = Some(line);
         }
         let amount = sale.price_cents * item.quantity;
-        // 赠品行（业务类型「赠送」或 0 元）不计金额与返利。
+        // 赠品行（业务类型「赠送」/旧 gifts 迁移）不计金额与返利；0 元样品照常计价。
         let normal = if sale.gift {
             None
         } else {

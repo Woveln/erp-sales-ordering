@@ -308,6 +308,18 @@ export function renderOrderLinesGiftRemoval() {
 }
 
 // 用户要求：同一商品既有销售行、又有一条手工搭赠（买了 A 再送几件 A），两行都要正常渲染。
+export function renderOrderLinesZeroPriceSample() {
+  const sampleProduct = { ...lineProduct, id: 5, name: '样品盒', code: 'S001' }
+  const items = [{ product_id: 5, product: sampleProduct, quantity: 1, unit_id: 1, note: '', points: 0,
+    row_key: 'sample-row', business_type: '样品' }]
+  const quote = { lines: [{ product_id: 5, gift: false, row_key: 'sample-row', name: '样品盒', code: 'S001',
+    unit: '箱', quantity: 1, price_cents: 0, price_source: 'catalog', policy: null,
+    contract_detail: { ...lineDetail, business_type: '样品', rebate_unit_cents: 0,
+      rebate_total_cents: 0, freight_total_cents: 0 } }] }
+  return renderToString(<OrderLinesTable items={items} quote={quote} quoteReady quoteStatus="ready"
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
 export function renderOrderLinesSameProductSoldAndGift() {
   const product = { id: 2, name: '红糖馒头', code: 'DEMO-002', model: '红糖', unit: '箱',
     units: [{ unit_id: 8, name: '箱', price_cents: 8600 }, { unit_id: 9, name: '件', price_cents: 860 }],

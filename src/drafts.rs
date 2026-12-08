@@ -95,17 +95,10 @@ impl Draft {
             if !row_identities.insert(identity) {
                 return Err(Error::bad("明细行标识无效或重复，请刷新后重试"));
             }
-            // 与订单层口径一致：业务类型「赠送」或调价为 0 都视为赠品，
-            // 赠品允许同商品多行，正常销售行每个商品只能一条。
-            let zero_price = self.manual_terms.as_ref().is_some_and(|terms| {
-                terms
-                    .prices
-                    .iter()
-                    .any(|price| price.product_id == item.product_id && price.price_cents == 0)
-            });
+            // 与订单层口径一致：只有业务类型「赠送」或旧 gifts 迁移行是赠品。
+            // 0 元样品仍是正常销售行；赠品允许同商品多行，正常销售行每个商品一条。
             if !item.legacy_gift
                 && item.business_type.as_deref().map(str::trim) != Some("赠送")
-                && !zero_price
                 && !normal_products.insert(item.product_id)
             {
                 return Err(Error::bad(

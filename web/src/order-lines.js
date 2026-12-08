@@ -455,14 +455,19 @@ export function freightInputState({ ruleUnitCents = null, ruleKnown = false, rul
  * 「加入明细」前的统一校验（Issue #25 B3）：按顺序给出第一条拦截原因和应该聚焦的输入。
  * 运费格式不合法时绝不静默按规则价落行，必须先改好输入。
  */
-export function confirmLineGuard({ product = null, gift = false, canManual = false, quantity = null,
-  priceCents = null, freightState = null, needsTerms = false, reason = '', duplicateMessage = '' } = {}) {
+export function confirmLineGuard({ product = null, gift = false, businessType = '', canManual = false,
+  quantity = null, priceCents = null, freightState = null, needsTerms = false, reason = '',
+  duplicateMessage = '' } = {}) {
   if (!product) return { ok: false, error: '请先选择商品', focus: null }
   if (duplicateMessage) return { ok: false, error: duplicateMessage, focus: null }
   if (!Number.isInteger(quantity) || quantity < 1) return { ok: false, error: '数量必须是大于 0 的整数', focus: 'quantity' }
   if (gift && !canManual) return { ok: false, error: '当前账号没有手工搭赠权限', focus: null }
   if (canManual && !gift && priceCents == null) {
-    return { ok: false, error: '请填写成交单价；填 0 将按赠送处理', focus: 'price' }
+    return { ok: false, error: '请填写成交单价；0 元仅样品可提交', focus: 'price' }
+  }
+  if (!gift && priceCents === 0 && String(businessType).trim() !== '样品') {
+    return { ok: false, error: '正常/促销行成交价需大于 0；如需 0 元请选择业务类型「样品」或「赠送」',
+      focus: 'price' }
   }
   if (!gift && freightState?.invalid) {
     return { ok: false, error: '运费格式不对：请填写非负数字，最多两位小数', focus: 'freight' }
