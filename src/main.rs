@@ -934,8 +934,26 @@ async fn calculate(
     let freight_rates = freight::for_customer(&mut policy_read, customer.id).await?;
     policy_read.commit().await?;
     let rebate_bps = rebates.fallback_bps;
-    let mut ids = input_ids;
-    ids.extend(gifts.iter().flatten().map(|rule| rule.gift_product_id));
+    // 先做输入行级校验：只有通过输入校验的行才需要加载商品档案与自动赠品，
+    // 失效的商品或赠品只降级所属行，不能把整单拖成 400（Issue #16 复审 P2-2）。
+    let mut line_errors = validate_lines(input);
+    let mut failed = line_errors
+        .iter()
+        .map(|error| error.index)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut ids = Vec::new();
+    for (index, item) in input.items.iter().enumerate() {
+        if !failed.contains(&index) {
+            ids.push(item.product_id);
+        }
+    }
+    ids.extend(
+        gifts
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !failed.contains(index))
+            .filter_map(|(_, rule)| rule.as_ref().map(|rule| rule.gift_product_id)),
+    );
     if let Some(terms) = &input.manual_terms {
         ids.extend(terms.gifts.iter().map(|gift| gift.product_id));
     }
@@ -956,8 +974,48 @@ async fn calculate(
             products.insert(product.id, product);
         }
     }
-    if ids.iter().any(|id| !products.contains_key(id)) {
-        return Err(Error::bad("存在智邦未返回的商品或赠品，请重新选择"));
+    // 缺失的销售商品 / 自动赠品按所属输入行降级；手工赠品没有行归属，单独给整单说明。
+    for (index, item) in input.items.iter().enumerate() {
+        if failed.contains(&index) {
+            continue;
+        }
+        if !products.contains_key(&item.product_id) {
+            push_line_error(
+                &mut line_errors,
+                &mut failed,
+                index,
+                item.product_id,
+                "product_missing",
+                "该商品在智邦档案中已下架或不可见，请移除或重新选择",
+            );
+            continue;
+        }
+        if let Some(rule) = gifts[index].as_ref()
+            && !products.contains_key(&rule.gift_product_id)
+        {
+            push_line_error(
+                &mut line_errors,
+                &mut failed,
+                index,
+                item.product_id,
+                "gift_product_missing",
+                &format!(
+                    "搭赠规则指定的赠品（ID {}）在智邦档案中已不存在，请调整搭赠规则或移除此行",
+                    rule.gift_product_id
+                ),
+            );
+        }
+    }
+    if let Some(gift) = input.manual_terms.as_ref().and_then(|terms| {
+        terms
+            .gifts
+            .iter()
+            .find(|gift| !products.contains_key(&gift.product_id))
+    }) {
+        return Err(Error::bad(&format!(
+            "手工搭赠的商品（ID {}）在智邦档案中已不存在，请移除后重试",
+            gift.product_id
+        )));
     }
     let mut total = 0;
     let mut freight_cents = 0;
@@ -966,12 +1024,6 @@ async fn calculate(
     let mut lines = Vec::new();
     // 与 lines 一一对应的返利命中，整单优惠分摊、成交价确定后再落行返利。
     let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
-    // 行级失败逐行降级：跳过该行的金额计算并记下原因，其余行照常计价。
-    let mut line_errors = validate_lines(input);
-    let mut failed = line_errors
-        .iter()
-        .map(|error| error.index)
-        .collect::<std::collections::BTreeSet<_>>();
     for (index, item) in input.items.iter().enumerate() {
         if failed.contains(&index) {
             continue;

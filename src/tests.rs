@@ -4796,6 +4796,133 @@ async fn quote_degrades_invalid_quantity_line() {
     assert_eq!(snapshot.line_errors[0].code, "quantity_invalid");
 }
 
+/// 失效的销售商品（智邦未返回档案）只降级所属行，合法行照常计价。
+#[tokio::test]
+async fn quote_degrades_missing_sale_product_line() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[1].product_id = 99999;
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("失效商品应逐行降级：{}", error.1));
+    assert_eq!(snapshot.lines.len(), 1);
+    assert_eq!(snapshot.lines[0].product_id, 1);
+    assert_eq!(snapshot.total_cents, 30000);
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].index, 1);
+    assert_eq!(snapshot.line_errors[0].product_id, 99999);
+    assert_eq!(snapshot.line_errors[0].code, "product_missing");
+}
+
+/// 失效的自动赠品只降级所属行；该行已因别的原因失败时，不能把整单拖成 400。
+#[tokio::test]
+async fn quote_skips_gift_product_of_already_failed_line() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    sqlx::query(
+        "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+         VALUES ('all', NULL, 2, 0, ?, 1, 1, 'manual', 'fixture', '2026-12-04T00:00:00+08:00')",
+    )
+    .bind(r#"[{"buy_quantity":2,"gift_product_id":99999,"gift_quantity":1,"label":"失效赠品"}]"#)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[1].quantity = 2;
+    // 第二行手填运费非法：只应降级这一行，它命中的失效赠品不能触发整单 400。
+    input.items[1].freight_unit_cents = Some(ManualCents::Int(-1));
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("失效赠品属于已失败行时不应整单拒绝：{}", error.1));
+    assert_eq!(snapshot.lines.len(), 1);
+    assert_eq!(snapshot.lines[0].product_id, 1);
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].index, 1);
+    assert_eq!(snapshot.line_errors[0].code, "freight_unit_invalid");
+}
+
+/// 合格行命中的自动赠品已下架：降级该行并说明是哪个赠品，不整单 400。
+#[tokio::test]
+async fn quote_degrades_line_with_missing_gift_product() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    sqlx::query(
+        "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+         VALUES ('all', NULL, 1, 0, ?, 1, 1, 'manual', 'fixture', '2026-12-04T00:00:00+08:00')",
+    )
+    .bind(r#"[{"buy_quantity":1,"gift_product_id":99999,"gift_quantity":1,"label":"失效赠品"}]"#)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items.truncate(1);
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("失效自动赠品应逐行降级：{}", error.1));
+    assert!(snapshot.lines.is_empty());
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].index, 0);
+    assert_eq!(snapshot.line_errors[0].code, "gift_product_missing");
+    let message = &snapshot.line_errors[0].message;
+    assert!(
+        message.contains("99999") && message.contains("赠品"),
+        "{message}"
+    );
+}
+
+/// 手工搭赠的商品已下架：没有所属输入行，给订单级明确说明。
+#[tokio::test]
+async fn quote_rejects_missing_manual_gift_with_explicit_reason() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "手工搭赠失效商品".into(),
+        prices: Vec::new(),
+        gifts: vec![manual_terms::Gift {
+            product_id: 99999,
+            quantity: 1,
+            source_product_id: None,
+        }],
+    });
+    let error = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("手工赠品失效必须拒绝"));
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(
+        error.1.message.contains("手工搭赠") && error.1.message.contains("99999"),
+        "{}",
+        error.1.message
+    );
+}
+
+/// HTTP 层同样逐行降级：合法行 200 + 价格，失效商品行只出现在 line_errors。
+#[tokio::test]
+async fn quote_over_http_degrades_missing_product_line() {
+    let (router, cookie) = two_product_router().await;
+    let response = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [
+                {"product_id": 1, "quantity": 2, "unit_id": 368},
+                {"product_id": 99999, "quantity": 1}
+            ]
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["lines"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["lines"][0]["product_id"], 1);
+    assert_eq!(body["lines"][0]["price_cents"], 15000);
+    assert_eq!(body["line_errors"][0]["index"], 1);
+    assert_eq!(body["line_errors"][0]["code"], "product_missing");
+}
+
 /// 只与整单有关的错误（整单优惠超过商品金额）仍是 400，不逐行降级。
 #[tokio::test]
 async fn quote_keeps_order_level_discount_error() {
