@@ -90,12 +90,39 @@ export function linePriceText({ quoteReady = false, quoteStatus = null, quoteLin
 }
 
 /**
+ * 影响自动搭赠资格的输入上下文：客户、销售商品、数量与销售单位。
+ * 整单优惠、地址、备注等不改变赠品资格，因此不进入上下文——只改这些时
+ * 仍沿用上次成功试算的搭赠状态（#16 复审二）。
+ */
+export function giftContextKey({ customerId = null, items = [] } = {}) {
+  const customer = customerId == null || customerId === '' ? '' : String(customerId)
+  const lines = (Array.isArray(items) ? items : []).map(item => [
+    Number(item?.product_id) || 0,
+    Number(item?.quantity) || 0,
+    item?.unit_id ?? '',
+  ].join(':'))
+  return customer + '|' + lines.join(',')
+}
+
+/**
+ * 把记忆的搭赠行数解析成三态：null = 当前上下文未知（不能沿用旧记忆），
+ * 0 = 当前上下文已知没有自动赠品，正数 = 当前上下文已知有自动赠品。
+ * 记忆值只有在上下文一致时才有效（#16 复审二）。
+ */
+export function rememberedGiftCount({ lastGiftCount = null, lastGiftContext = null,
+  currentGiftContext = null } = {}) {
+  if (lastGiftContext == null || currentGiftContext == null) return null
+  if (lastGiftContext !== currentGiftContext) return null
+  return Number.isFinite(lastGiftCount) && lastGiftCount >= 0 ? lastGiftCount : null
+}
+
+/**
  * 搭赠区占位：试算没完成时不能整块消失（Issue #16 的原始现象）。
  * - 逐行降级且所有销售行都未计价：算不出搭赠，给一行说明；
- * - 整单失败：按「最近一次成功试算的搭赠行数」判断（自动搭赠也算），已知有赠品就给占位；
- *   还没有任何成功试算结果（状态未知）时同样给通用占位，纯自动搭赠的单据不会整块消失；
- * - 已知上一次试算没有赠品时不占位（避免无赠品的单据冒出空占位）；
+ * - 整单失败：按三态 `lastGiftCount` 判断——null（未知）和正数给占位，
+ *   0（已知当前上下文没有自动赠品）不占位；
  * - 还在试算（waiting/loading）时不占位，避免闪一下。
+ * `lastGiftCount` 必须来自 `rememberedGiftCount`，不能直接用上一次成功试算的数字。
  */
 export function giftPlaceholderText({ quoteReady = false, quoteStatus = null, giftLines = [],
   items = [], lineErrorsByProduct = null, manualGiftIds = null, lastGiftCount = null } = {}) {

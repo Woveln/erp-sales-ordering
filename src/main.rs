@@ -934,8 +934,8 @@ async fn calculate(
     let freight_rates = freight::for_customer(&mut policy_read, customer.id).await?;
     policy_read.commit().await?;
     let rebate_bps = rebates.fallback_bps;
-    // 先做输入行级校验：只有通过输入校验的行才需要加载商品档案与自动赠品，
-    // 失效的商品或赠品只降级所属行，不能把整单拖成 400（Issue #16 复审 P2-2）。
+    // 先做输入行级校验：销售商品仍按输入批量读取，失败行不再追加加载它的自动赠品；
+    // 缺失的销售商品/赠品在下面按所属行降级，不能把整单拖成 400（Issue #16 复审 P2-2）。
     let mut line_errors = validate_lines(input);
     let mut failed = line_errors
         .iter()

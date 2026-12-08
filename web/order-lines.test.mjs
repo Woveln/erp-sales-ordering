@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { canRemoveGiftLine, catalogExcludeFor, collectLineErrors, contractDetailFields, contractDetailOf,
   contractDetailValue, duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
-  giftPlaceholderText, giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals, linePriceState,
+  giftContextKey, giftPlaceholderText, giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals,
+  linePriceState, rememberedGiftCount,
   linePriceText, manualGiftIds, manualPriceDecision,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift,
   shouldRequestQuote, submitBlockReason, topLevelErrorText, unitPriceOf, parseFreightInput,
@@ -93,6 +94,71 @@ test('#16 方案 B：全部行未计价时搭赠区给占位说明，不整块�
     items, lineErrorsByProduct: new Map(), manualGiftIds: new Set(), lastGiftCount: 0 }), '')
   assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'loading', giftLines: [],
     items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]), lastGiftCount: 0 }), '')
+})
+
+test('#16 复审二：搭赠记忆只对同一客户/商品/数量/单位上下文有效', () => {
+  const base = { customerId: 1, items: [{ product_id: 1, quantity: 1, unit_id: 7 }] }
+  const same = { customerId: 1, items: [{ product_id: 1, quantity: 1, unit_id: 7 }] }
+  // 只改整单优惠 / 地址等不影响赠品资格的输入：上下文相同，记忆保留。
+  assert.equal(giftContextKey(base), giftContextKey(same))
+  // 换客户、改数量、改单位、换商品：上下文不同，记忆必须失效为未知。
+  assert.notEqual(giftContextKey(base), giftContextKey({ customerId: 2, items: base.items }))
+  assert.notEqual(giftContextKey(base),
+    giftContextKey({ customerId: 1, items: [{ product_id: 1, quantity: 10, unit_id: 7 }] }))
+  assert.notEqual(giftContextKey(base),
+    giftContextKey({ customerId: 1, items: [{ product_id: 1, quantity: 1, unit_id: 8 }] }))
+  assert.notEqual(giftContextKey(base),
+    giftContextKey({ customerId: 1, items: [{ product_id: 2, quantity: 1, unit_id: 7 }] }))
+
+  // 三态：未知 null / 已知 0 / 已知正数；上下文不一致一律回到未知。
+  assert.equal(rememberedGiftCount({}), null)
+  assert.equal(rememberedGiftCount({ lastGiftCount: 0 }), null)
+  assert.equal(rememberedGiftCount({ lastGiftCount: 0, lastGiftContext: 'a', currentGiftContext: 'b' }), null)
+  assert.equal(rememberedGiftCount({ lastGiftCount: 0, lastGiftContext: 'a', currentGiftContext: 'a' }), 0)
+  assert.equal(rememberedGiftCount({ lastGiftCount: 2, lastGiftContext: 'a', currentGiftContext: 'a' }), 2)
+  assert.equal(rememberedGiftCount({ lastGiftCount: Number.NaN, lastGiftContext: 'a', currentGiftContext: 'a' }), null)
+})
+
+test('#16 复审二：先无赠品成功 → 改数量且试算失败 → 未知态占位 → 修复恢复', () => {
+  const before = { customerId: 1, items: [{ product_id: 1, quantity: 1, unit_id: 7 }] }
+  const after = { customerId: 1, items: [{ product_id: 1, quantity: 10, unit_id: 7 }] }
+  // 旧上下文成功试算出 0 个自动赠品：同一上下文下整单错误不占位。
+  const knownNone = rememberedGiftCount({ lastGiftCount: 0, lastGiftContext: giftContextKey(before),
+    currentGiftContext: giftContextKey(before) })
+  assert.equal(giftPlaceholderText({ quoteStatus: 'error', items: before.items, lastGiftCount: knownNone }), '')
+  // 改数量后赠品资格可能变化：旧记忆失效为未知，试算失败时必须占位。
+  const unknown = rememberedGiftCount({ lastGiftCount: 0, lastGiftContext: giftContextKey(before),
+    currentGiftContext: giftContextKey(after) })
+  assert.equal(unknown, null)
+  assert.equal(giftPlaceholderText({ quoteStatus: 'error', items: after.items, lastGiftCount: unknown }),
+    '试算未完成，搭赠明细暂不显示。')
+  // 修复优惠并重新试算成功、有自动赠品：赠品行照常渲染，占位消失。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready',
+    giftLines: [{ product_id: 9, gift: true, rule_source: 'all' }], items: after.items }), '')
+})
+
+test('#16 复审二：有赠品客户切到无赠品客户不显示过期占位', () => {
+  const withGifts = { customerId: 1, items: [{ product_id: 1, quantity: 10, unit_id: 7 }] }
+  const noGifts = { customerId: 2, items: [{ product_id: 3, quantity: 1, unit_id: 7 }] }
+  // 旧客户记忆 2 条赠品，切到新客户后上下文不符：不会沿用旧记忆。
+  const carried = rememberedGiftCount({ lastGiftCount: 2, lastGiftContext: giftContextKey(withGifts),
+    currentGiftContext: giftContextKey(noGifts) })
+  assert.equal(carried, null)
+  // 新客户试算成功且确认 0 条自动赠品后，再整单报错不占位。
+  const fresh = rememberedGiftCount({ lastGiftCount: 0, lastGiftContext: giftContextKey(noGifts),
+    currentGiftContext: giftContextKey(noGifts) })
+  assert.equal(giftPlaceholderText({ quoteStatus: 'error', items: noGifts.items, lastGiftCount: fresh }), '')
+})
+
+test('#16 复审二：只改整单优惠不影响赠品记忆', () => {
+  // 客户与明细不变、只有整单优惠变成超额：上下文一致，保留上次「有自动赠品」并继续占位。
+  const context = giftContextKey({ customerId: 1, items: [{ product_id: 1, quantity: 10, unit_id: 7 }] })
+  const remembered = rememberedGiftCount({ lastGiftCount: 2, lastGiftContext: context,
+    currentGiftContext: context })
+  assert.equal(remembered, 2)
+  assert.equal(giftPlaceholderText({ quoteStatus: 'error',
+    items: [{ product_id: 1, quantity: 10, unit_id: 7 }], lastGiftCount: remembered }),
+  '试算未完成，搭赠明细暂不显示。')
 })
 
 test('#16 P2-1：自动搭赠在整单错误时的占位与恢复', () => {

@@ -5,9 +5,9 @@ import './ui.css'
 import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
-import { collectLineErrors, contractDetailFields, contractDetailOf, duplicateSaleLineMessage, lineContractTotals,
-  linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint, quoteErrorText,
-  removeManualGift, submitBlockReason } from './order-lines.js'
+import { collectLineErrors, contractDetailFields, contractDetailOf, duplicateSaleLineMessage, giftContextKey,
+  lineContractTotals, linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint,
+  quoteErrorText, rememberedGiftCount, removeManualGift, submitBlockReason } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
@@ -211,9 +211,11 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [quote, setQuote] = useState(null)
   const [quoteResultKey, setQuoteResultKey] = useState('')
   const [quoteStatus, setQuoteStatus] = useState('idle')
-  // 最近一次成功试算里的搭赠行数：整单失败时搭赠区据此判断要不要给占位，
-  // 自动搭赠也适用（#16 复审 P2-1）。null 表示还没有成功试算结果。
+  // 最近一次成功试算里的自动搭赠行数，以及产生它的输入上下文（客户 + 商品/数量/单位）。
+  // 整单失败时搭赠区据此判断要不要给占位；上下文一变记忆就失效为「未知」，
+  // 不会把上一个客户或数量下的赠品状态带过来（#16 复审二）。
   const [lastGiftCount, setLastGiftCount] = useState(null)
+  const [lastGiftContext, setLastGiftContext] = useState(null)
   const [quoteRetry, setQuoteRetry] = useState(0)
   const [helpOpen, setHelpOpen] = useState(false)
   // 最近一次试算/提交失败带回来的行级错误；能落到行的提示就地显示，不进顶部。
@@ -308,6 +310,10 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const giftQuantity = quoteReady
     ? quote.lines.filter(line => line.gift).reduce((sum, line) => sum + Number(line.quantity || 0), 0)
     : 0
+  // 自动搭赠资格只由客户 + 商品/数量/单位决定；只改整单优惠、地址等输入时上下文不变，
+  // 保留上次成功试算的赠品记忆（#16 复审二）。
+  const currentGiftContext = giftContextKey({ customerId: currentCustomer?.id ?? customerId, items })
+  const rememberedGifts = rememberedGiftCount({ lastGiftCount, lastGiftContext, currentGiftContext })
   const submitReason = submitBlockReason({
     quoteReady, quoteStatus, unpricedCount, unplacedCount: unplacedLineErrors.length,
     invoiceReady, busy, needsAddress: delivery && !address.trim(), loadingProfile,
@@ -343,7 +349,9 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         const result = await api('/quote', quoteInput)
         if (!active) return
         setQuote(result)
-        setLastGiftCount(result.lines.filter(line => line.gift).length)
+        // 只记自动搭赠：手工搭赠由 manualGiftIds 单独判断，不受这里的上下文影响。
+        setLastGiftCount(result.lines.filter(line => line.gift && line.rule_source !== 'manual').length)
+        setLastGiftContext(currentGiftContext)
         setQuoteResultKey(quoteKey)
         setQuoteStatus('ready')
       } catch (err) {
@@ -568,7 +576,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         {unplacedLineErrors.length > 0 && <p className="error inline-line-error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
-            lineErrorsByProduct={lineErrorsByProduct} lastGiftCount={lastGiftCount} expandedLines={expandedLines}
+            lineErrorsByProduct={lineErrorsByProduct} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
             manualGiftIds={manualGiftIds(manual)} onRemoveGift={removeGiftLine}
             onToggleDetail={toggleLineDetail} onChangeLine={updateLine}
             onRemove={removeLine} />}
