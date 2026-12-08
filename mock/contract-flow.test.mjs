@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { request } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, test } from 'node:test'
@@ -1276,5 +1277,56 @@ test('per-line business type options feed ordering and round-trip through contra
     } finally {
       assert.equal((await ok(mock, '/__test/add-page-broken?on=0')).body.broken, false)
     }
+  }
+
+  // P1：模拟上一版留下的脏快照（仅改快照行值，删除校验标记），审核与补建
+  // 都必须在首次外部写入前 400，且 mock 的 last-contract-add 不变。
+  if (stackDir) {
+    const dirtyInput = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+      items: [{ product_id: 1, quantity: 10, business_type: '促销' }],
+      remark: '历史脏快照审核拒绝联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+    }
+    const dirtyQuote = await api('/quote', dirtyInput)
+    const dirtyOrder = (await api('/orders', { ...dirtyInput, expected: dirtyQuote })).order
+    assert.equal(dirtyOrder.state, 'pending')
+    const db = new DatabaseSync(join(stackDir, 'sales.sqlite'))
+    try {
+      db.exec('PRAGMA busy_timeout=5000')
+      // P2：成功选项列表已持久化，进程重启/选项接口故障时可作 stale 校验依据。
+      const storedOptions = db.prepare(
+        "SELECT value FROM system_settings WHERE key='zhibang_business_type_options'").get()
+      assert.ok(storedOptions, '成功选项列表应持久化到 system_settings')
+      assert(JSON.parse(storedOptions.value).options.some(option => option.value === '促销'))
+      const row = db.prepare('SELECT snapshot FROM orders WHERE id=?').get(dirtyOrder.id)
+      const snapshot = JSON.parse(row.snapshot)
+      const line = snapshot.lines.find(item => !item.gift)
+      line.business_type = '非法选项PROOF'
+      delete line.business_type_verified
+      db.prepare('UPDATE orders SET snapshot=? WHERE id=?').run(JSON.stringify(snapshot), dirtyOrder.id)
+    } finally {
+      db.close()
+    }
+    const beforeDirtyAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    const rejectedApprove = await http(sales, `/api/orders/${dirtyOrder.id}/actions`, 'approve', browser)
+    assert.equal(rejectedApprove.status, 400, JSON.stringify(rejectedApprove.body))
+    assert.match(String(rejectedApprove.body.error), /非法选项PROOF/)
+    // 补建合同走已审核订单路径：直接把本地状态置为 approved，再触发 contract-submit。
+    const db2 = new DatabaseSync(join(stackDir, 'sales.sqlite'))
+    try {
+      db2.exec('PRAGMA busy_timeout=5000')
+      db2.prepare("UPDATE orders SET state='approved',approved_at=? WHERE id=?")
+        .run(new Date().toISOString(), dirtyOrder.id)
+    } finally {
+      db2.close()
+    }
+    const rejectedSubmit = await http(sales, `/api/orders/${dirtyOrder.id}/contract-submit`, {}, browser)
+    assert.equal(rejectedSubmit.status, 400, JSON.stringify(rejectedSubmit.body))
+    assert.match(String(rejectedSubmit.body.error), /非法选项PROOF/)
+    const afterDirtyAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    assert.deepEqual(afterDirtyAdd, beforeDirtyAdd, '脏快照不得进入 contract/add')
+  } else {
+    t.diagnostic('未托管 sales DB（外部 MOCK_TEST_* 环境），跳过历史脏快照审核/补建回归')
   }
 })
