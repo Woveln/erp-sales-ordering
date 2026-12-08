@@ -18,6 +18,8 @@ import { snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orde
 import { OrderEntryHelp } from './order-entry-help.jsx'
 import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
+import { businessTypeOptionsState, effectiveBusinessType, giftInput, restoredBusinessType,
+  salesItemInput, snapshotLineBusinessType, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
@@ -164,6 +166,8 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     .filter(line => !line.gift).map(line => ({
       product_id: line.product_id, product: line, quantity: line.quantity, fromSnapshot: true,
       unit_id: line.unit_id ?? null,
+      // 草稿/复制/退回重提沿用已存业务类型；旧数据没有该字段时正常行按「正常」。
+      business_type: restoredBusinessType(line),
       // 草稿/复制开单保留手填的每单位运费；快照里没有这个字段时按规则计算（null）。
       freight_unit_cents: line.freight_unit_cents ?? null,
       note: line.note ?? '', points: line.points ?? 0,
@@ -231,6 +235,24 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [requestId, setRequestId] = useState(() => newId())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  // 明细行业务类型选项：页面加载拉一次；失败/为空回退「正常 / 赠送」，不挡开单。
+  // 重试带 refresh=1 让后端跳过 60 秒缓存，重新向智邦取一次。
+  const [businessTypes, setBusinessTypes] = useState(() => ({
+    options: FALLBACK_BUSINESS_TYPES, loading: true, degraded: false, stale: false, error: '',
+  }))
+  const [businessTypeRefresh, setBusinessTypeRefresh] = useState(0)
+  useEffect(() => {
+    let active = true
+    setBusinessTypes(previous => ({ ...previous, loading: true, error: '' }))
+    api('/business-type-options' + (businessTypeRefresh > 0 ? '?refresh=1' : ''))
+      .then(data => {
+        if (active) setBusinessTypes({ ...businessTypeOptionsState(data), loading: false })
+      })
+      .catch(err => {
+        if (active) setBusinessTypes({ ...businessTypeOptionsState(null, { error: err.message }), loading: false })
+      })
+    return () => { active = false }
+  }, [businessTypeRefresh])
   // 新单、草稿、复制和退回重提均使用北京时间当日；跨日后重新试算。
   useEffect(() => {
     if (busy) return
@@ -264,15 +286,14 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     if (!canManual) return undefined
     const prices = Object.entries(manual.prices).filter(([, value]) => value.trim() !== '')
       .map(([id, value]) => ({ product_id: Number(id), price_cents: moneyCents(value) }))
-    const gifts = manual.gifts.map(gift => ({ ...gift, quantity: Number(gift.quantity) }))
+    const gifts = manual.gifts.map(giftInput)
     if (!prices.length && !gifts.length) return undefined
     return { prices, gifts, reason: manual.reason }
   }
   // items[] 只在用户真的手填了每单位运费时才带 freight_unit_cents，留空按规则计算。
+  // business_type 始终带上：正常行缺省「正常」，与试算/提交共用同一份入参。
   // 必须定义在 input() 之前：input() 在渲染期就会被调用，晚于它的 const 会触发 TDZ。
-  const itemInput = item => ({ product_id: item.product_id, quantity: Number(item.quantity),
-    unit_id: item.unit_id ?? null, note: item.note?.trim() ?? '', points: Number(item.points || 0),
-    ...(item.freight_unit_cents != null ? { freight_unit_cents: item.freight_unit_cents } : {}) })
+  const itemInput = salesItemInput
   const lineInput = itemInput
   const discount = parseOrderDiscount(header.discount_value, header.discount_mode)
   const headerInput = () => ({
@@ -512,10 +533,9 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         customer_id: customer ? Number(customer.id) : null, customer_name: customer?.label ?? '',
         address: delivery ? address : '', delivery_method: deliveryMethod || null,
         freight_mode: freightMode || null, remark,
-          items: items.map(item => ({ product_id: item.product_id, quantity: Number(item.quantity), unit_id: item.unit_id ?? null,
-          freight_unit_cents: item.freight_unit_cents ?? null,
-          name: item.product.name, code: item.product.code, unit: item.product.unit,
-          note: item.note ?? '', points: Number(item.points || 0) })),
+          items: items.map(item => ({ ...salesItemInput(item),
+            freight_unit_cents: item.freight_unit_cents ?? null,
+            name: item.product.name, code: item.product.code, unit: item.product.unit })),
         manual_terms: manualInput(),
       } }, 'PUT')
       setDraftRef({ id: saved.id, revision: saved.revision })
@@ -526,6 +546,18 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   function updateLine(productId, patch) {
     change(() => setItems(previous => previous.map(item => item.product_id === productId ? { ...item, ...patch } : item)))
   }
+  // 手工搭赠行的业务类型存在 manual_terms.gifts[] 里，随试算/提交一起带上；
+  // 没改过的行没有该字段，保持旧请求形状（后端按「赠送」处理）。
+  function updateGiftBusinessType(productId, value) {
+    change(() => setManual(previous => ({
+      ...previous,
+      gifts: previous.gifts.map(gift => Number(gift.product_id) === Number(productId)
+        ? { ...gift, business_type: value } : gift),
+    })))
+  }
+  const manualGiftBusinessTypes = new Map(manual.gifts
+    .filter(gift => String(gift.business_type ?? '').trim())
+    .map(gift => [Number(gift.product_id), String(gift.business_type).trim()]))
   return <div className="order-entry-lite">
     <div className="order-entry-meta">
       <span>开单日期：{header.date}（北京时间）</span>
@@ -579,6 +611,12 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
           <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
             lineErrorsByProduct={lineErrorsByProduct} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
             manualGiftIds={manualGiftIds(manual)} onRemoveGift={removeGiftLine}
+            businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
+            giftBusinessTypes={manualGiftBusinessTypes} onChangeGiftBusinessType={updateGiftBusinessType}
+            onRetryBusinessTypes={() => {
+              setBusinessTypes(previous => ({ ...previous, loading: true }))
+              setBusinessTypeRefresh(value => value + 1)
+            }}
             onToggleDetail={toggleLineDetail} onChangeLine={updateLine}
             onRemove={removeLine} />}
         <div className="picker line-picker">
@@ -1256,6 +1294,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
       </div>
       <div className="table-scroll" role="region" aria-label="订单商品明细" tabIndex={0}>
         <table><thead><tr><th scope="col">商品</th><th scope="col">型号</th><th scope="col">类型</th>
+          <th scope="col">业务类型</th>
           <th scope="col">数量</th>
           <th scope="col" className="numeric">成交单价</th><th scope="col" className="numeric">整单优惠</th>
           <th scope="col" className="numeric">行应收</th>
@@ -1265,6 +1304,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
         <tbody>{snapshot.lines.map((line, index) => <tr key={index}><td><strong>{line.name}</strong><small>{line.code}</small></td>
           <td>{line.model || '—'}</td>
           <td>{line.gift ? <span className="badge approved">搭赠</span> : '销售'}</td>
+          <td>{snapshotLineBusinessType(line)}</td>
           <td>{line.quantity} {line.unit}</td>
           <td className="numeric">{yuan(line.price_cents)}</td><td className="numeric">{yuan(line.discount_cents)}</td>
           <td className="numeric">{yuan(line.price_cents * line.quantity - line.discount_cents)}</td>

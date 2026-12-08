@@ -11,6 +11,10 @@ import { BRIDGED_DETAIL_STATUS, canRemoveGiftLine, catalogExcludeFor, collectLin
   freightInputState, freightRequestValue,
   confirmLineGuard,
   lineFreightOf, freightSourceLabel, freightLineText } from './src/order-lines.js'
+import { FALLBACK_BUSINESS_TYPES, businessTypeChoices, businessTypeNotice,
+  businessTypeOptionsState, businessTypeSelection, effectiveBusinessType, giftBusinessTypeOf, giftInput,
+  normalizeBusinessTypeOptions, restoredBusinessType, salesItemInput, snapshotLineBusinessType
+} from './src/line-business-types.js'
 
 const items = [
   { product_id: 11 },
@@ -585,4 +589,155 @@ test('#25 行运费：来源与每单位金额优先取行级字段，旧后端�
   assert.equal(freightLineText(manual, 2), '手动运费 ¥0.60/单位 × 2 = ¥1.20（覆盖规则运费）')
   assert.equal(freightLineText(rule, 10), '规则运费 ¥1.20/单位 × 10 = ¥12.00')
   assert.equal(freightLineText(null, 10), '')
+})
+
+// ---------- 明细行「业务类型」：选项状态、默认值、历史值与请求口径 ----------
+
+const configured = ['正常', '赠送', '样品', '促销', '客情关系', '补损', '市场活动', '展会样品']
+  .map(value => ({ value, label: value }))
+
+test('选项接口：规整、去空、去重、label 缺省用 value', () => {
+  assert.deepEqual(normalizeBusinessTypeOptions([
+    { value: ' 正常 ', label: ' 正常 ' },
+    { value: '正常', label: '重复值' },
+    { value: '' },
+    { label: '没有 value' },
+    '促销',
+  ]), [
+    { value: '正常', label: '正常' },
+    { value: '促销', label: '促销' },
+  ])
+})
+
+test('选项接口：正常返回、stale 与 degraded 都保留后端标记', () => {
+  const normal = businessTypeOptionsState({ options: configured, fetched_at: '2026-12-08T10:00:00+08:00' })
+  assert.equal(normal.options.length, 8)
+  assert.equal(normal.degraded, false)
+  assert.equal(normal.stale, false)
+  assert.equal(normal.fetchedAt, '2026-12-08T10:00:00+08:00')
+
+  const stale = businessTypeOptionsState({ options: configured, stale: true, fetched_at: null })
+  assert.equal(stale.stale, true)
+  assert.equal(stale.fetchedAt, null)
+
+  const degraded = businessTypeOptionsState({ options: FALLBACK_BUSINESS_TYPES, degraded: true })
+  assert.equal(degraded.degraded, true)
+  assert.deepEqual(degraded.options.map(option => option.value), ['正常', '赠送'])
+})
+
+test('选项接口：请求失败或 options 为空时回退 正常/赠送，不挡开单', () => {
+  const failure = businessTypeOptionsState(null, { error: '请求失败 (404)' })
+  assert.deepEqual(failure.options, FALLBACK_BUSINESS_TYPES)
+  assert.equal(failure.degraded, true)
+  assert.equal(failure.usingFallback, true)
+  assert.equal(failure.error, '请求失败 (404)')
+
+  const empty = businessTypeOptionsState({ options: [] })
+  assert.deepEqual(empty.options, FALLBACK_BUSINESS_TYPES)
+  assert.equal(empty.degraded, true)
+  assert.equal(empty.usingFallback, true)
+})
+
+test('默认值：正常行「正常」、搭赠行「赠送」，历史已存值优先', () => {
+  assert.equal(effectiveBusinessType({ gift: false }), '正常')
+  assert.equal(effectiveBusinessType({ gift: true }), '赠送')
+  assert.equal(effectiveBusinessType({ value: '促销' }), '促销')
+  assert.equal(effectiveBusinessType({ value: '  ', gift: true }), '赠送')
+  // 旧草稿/复制订单没有字段时按正常行恢复，不被静默改成空值。
+  assert.equal(restoredBusinessType({}), '正常')
+  assert.equal(restoredBusinessType({ business_type: '补损' }), '补损')
+})
+
+test('历史值不在当前选项里：保留原值、标为不可选中的旧值并提示', () => {
+  const selection = businessTypeSelection({ value: '旧业务类型', options: configured })
+  assert.equal(selection.value, '旧业务类型')
+  assert.equal(selection.missing, true)
+  assert.match(selection.hint, /当前选项里没有「旧业务类型」/)
+  const choices = businessTypeChoices(configured, '旧业务类型')
+  assert.equal(choices[0].value, '旧业务类型')
+  assert.equal(choices[0].historical, true)
+  assert.match(choices[0].label, /旧值：旧业务类型（不在当前选项）/)
+  assert.equal(choices.length, configured.length + 1)
+  // 命中当前选项时不补旧值。
+  assert.equal(businessTypeChoices(configured, '促销').length, configured.length)
+  assert.equal(businessTypeSelection({ value: '补损', options: configured }).missing, false)
+})
+
+test('提示文案：加载中、请求失败、degraded、stale 各有一条可读说明', () => {
+  assert.match(businessTypeNotice({ loading: true }).text, /正在读取业务类型选项/)
+
+  const failure = businessTypeNotice({ error: '请求失败 (500)' })
+  assert.equal(failure.tone, 'error')
+  assert.match(failure.text, /读取失败，已回退为「正常 \/ 赠送」/)
+  assert.match(failure.text, /请求失败 \(500\)/)
+  assert.equal(failure.retry, true)
+
+  const degraded = businessTypeNotice({ degraded: true })
+  assert.equal(degraded.tone, 'degraded')
+  assert.match(degraded.text, /暂时只能选择「正常 \/ 赠送」/)
+  assert.match(degraded.text, /重试/)
+  assert.equal(degraded.retry, true)
+
+  const stale = businessTypeNotice({ stale: true })
+  assert.equal(stale.tone, 'stale')
+  assert.match(stale.text, /最近一次成功获取的业务类型选项/)
+  assert.equal(stale.retry, false)
+
+  assert.equal(businessTypeNotice({}).text, '')
+})
+
+test('切换到「促销」后请求体 items[] 带 business_type:促销', () => {
+  const input = salesItemInput({ product_id: 7, quantity: 2, unit_id: 9, note: ' 备注 ', points: '3',
+    business_type: '促销' })
+  assert.equal(input.business_type, '促销')
+  assert.equal(input.product_id, 7)
+  assert.equal(input.quantity, 2)
+  assert.equal(input.unit_id, 9)
+  assert.equal(input.note, '备注')
+  assert.equal(input.points, 3)
+  assert.equal('freight_unit_cents' in input, false)
+  // 已选业务类型随 JSON 请求体一起发送（报价与提交共用同一份入参）。
+  assert.equal(JSON.parse(JSON.stringify(input)).business_type, '促销')
+  // 没有显式选择时正常行按「正常」提交。
+  assert.equal(salesItemInput({ product_id: 7, quantity: 1 }).business_type, '正常')
+  // 手填运费只在有值时出现。
+  assert.equal(salesItemInput({ product_id: 7, quantity: 1, freight_unit_cents: 60 }).freight_unit_cents, 60)
+})
+
+test('草稿/复制订单恢复的行值随试算与提交入参带上', () => {
+  // 草稿/复制快照里的 business_type 先按已存值恢复，再原样进 items[]。
+  const restored = { product_id: 1, quantity: 2, unit_id: 9,
+    business_type: restoredBusinessType({ product_id: 1, business_type: '补损' }) }
+  assert.equal(salesItemInput(restored).business_type, '补损')
+  // 旧草稿没有该字段时按「正常」，不会因为恢复而丢成空字符串。
+  const legacy = { product_id: 1, quantity: 2,
+    business_type: restoredBusinessType({ product_id: 1 }) }
+  assert.equal(salesItemInput(legacy).business_type, '正常')
+})
+
+test('手工搭赠行只在有值时带 business_type，旧草稿请求形状不变', () => {
+  const untouched = giftInput({ product_id: 3, quantity: 2, source_product_id: null })
+  assert.deepEqual(untouched, { product_id: 3, quantity: 2, source_product_id: null })
+  assert.equal('business_type' in untouched, false)
+
+  const changed = giftInput({ product_id: 3, quantity: 2, source_product_id: null, business_type: '促销' })
+  assert.equal(changed.business_type, '促销')
+  assert.equal(JSON.parse(JSON.stringify(changed)).business_type, '促销')
+
+  const blank = giftInput({ product_id: 3, quantity: 2, source_product_id: null, business_type: '  ' })
+  assert.equal('business_type' in blank, false)
+})
+
+test('搭赠行展示：手工值优先，其次试算/合同明细，最后默认赠送', () => {
+  assert.equal(giftBusinessTypeOf({ business_type: '促销' }, { contract_detail: { business_type: '赠送' } }), '促销')
+  assert.equal(giftBusinessTypeOf({}, { business_type: '样品' }), '样品')
+  assert.equal(giftBusinessTypeOf({}, { contract_detail: { business_type: '赠送' } }), '赠送')
+  assert.equal(giftBusinessTypeOf({}, null), '赠送')
+})
+
+test('只读快照：已存值优先，旧数据按搭赠/正常给默认', () => {
+  assert.equal(snapshotLineBusinessType({ business_type: '市场活动' }), '市场活动')
+  assert.equal(snapshotLineBusinessType({ gift: true }), '赠送')
+  assert.equal(snapshotLineBusinessType({ gift: false }), '正常')
+  assert.equal(snapshotLineBusinessType({}), '正常')
 })
