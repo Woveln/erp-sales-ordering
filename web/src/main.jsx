@@ -9,7 +9,7 @@ import { collectLineErrors, contractDetailFields, contractDetailOf, contractFiel
   duplicateSaleLineMessage, giftContextKey,
   lineContractTotals, linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint,
   quoteErrorText, rememberedGiftCount, removeManualGift, submitBlockReason,
-  canConvertNormalLineToGift, manualTermsAfterLineToGift, LAST_NORMAL_LINE_GIFT_MESSAGE } from './order-lines.js'
+  manualPriceForGiftSwitch } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
@@ -394,31 +394,36 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     setRequestId(newId())
   }
   // 弹窗预览：把「当前明细 + 待加入的一行」按同一套入参试算，右侧只读展示后端返回的合同明细字段。
-  // 业务类型随行进入 items[]（正常销售）或 manual_terms.gifts[]（赠送），试算/提交同一口径。
+  // 新产生的赠品也留在 items[]（business_type=赠送），manual_terms 只保留旧手工搭赠与手改价。
   async function previewLine({ product: picked, quantity, unit_id, gift, business_type, price_cents,
     freight_unit_cents, reason }) {
     if (!currentCustomer) throw new Error('请先选择订货客户')
     if (discount.error) throw new Error(discount.error)
     const id = Number(picked.id)
+    const previewKey = newRowKey()
     const base = manualInput() ?? { prices: [], gifts: [], reason: manual.reason }
-    const prices = base.prices.filter(entry => entry.product_id !== id)
-    const gifts = base.gifts.filter(entry => entry.product_id !== id)
+    // 赠品行不新增/不改手工调价；正常行手改价仍按商品覆盖，和提交口径一致。
+    const prices = gift || price_cents == null
+      ? base.prices
+      : [...base.prices.filter(entry => entry.product_id !== id), { product_id: id, price_cents }]
     const manualTerms = {
       reason: reason || base.reason || '',
-      prices: gift ? prices : [...prices, ...(price_cents == null ? [] : [{ product_id: id, price_cents }])],
-      gifts: gift ? [...gifts, { product_id: id, quantity, source_product_id: null,
-        business_type: business_type || '赠送' }] : gifts,
+      prices,
+      gifts: base.gifts,
     }
-    const nextItems = gift ? items : [...items.filter(item => Number(item.product_id) !== id),
-      { product_id: id, product: picked, quantity, unit_id, business_type: business_type || '正常',
-        freight_unit_cents: freight_unit_cents ?? null, note: '', points: 0 }]
-    // 搭赠行不占 items：试算入参只带正常行，搭赠走 manual_terms.gifts，和提交时一致。
+    const nextItems = [...items, {
+      product_id: id, product: picked, quantity, unit_id,
+      business_type: business_type || (gift ? '赠送' : '正常'),
+      freight_unit_cents: freight_unit_cents ?? null, note: '', points: 0, row_key: previewKey,
+    }]
     const result = await api('/quote', {
       ...input(), request_id: newId(), items: nextItems.map(lineInput),
       manual_terms: manualTerms.prices.length || manualTerms.gifts.length ? manualTerms : undefined,
     })
-    const preview = result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift
-      && (!gift || line.rule_source === 'manual')) ?? null
+    // row_key 是行的稳定身份：同一商品可同时有正常行和多条赠品行，不能按 product_id 猜。
+    const preview = result.lines.find(line => line.row_key === previewKey)
+      ?? result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift)
+      ?? null
     // 试算逐行降级后，这一行不合法时不会再整单 400：把它的行级原因交给弹窗显示，
     // 避免把「未计价」误读成「后端没有返回合同明细字段」。
     if (!preview) {
@@ -432,25 +437,25 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     price_cents, freight_unit_cents: freightUnitCents, baseline_cents: baselineCents, reason }) {
     const id = Number(picked.id)
     // 兜底：正常销售行已经在明细里就不再追加，避免绕过弹窗时静默替换成一行。
-    // 赠送分支不拦：同一商品可以既有销售行又有一条手工搭赠，重复搭赠只替换那一条。
+    // 赠品行是独立 items 行，可与同商品正常行并存，不按 product_id 覆盖。
     if (!gift) {
-      const duplicate = duplicateSaleLineMessage(id, items.map(item => item.product_id))
+      // 只看正常销售行：同商品已有一条赠品行时仍允许再补正常行。
+      const duplicate = duplicateSaleLineMessage(
+        id, items.filter(item => item.business_type !== '赠送').map(item => item.product_id))
       if (duplicate) { setError(duplicate); return }
     }
     // 手改价按弹窗给的「该行试算默认价」基准判定（方案命中即方案价），不再拿所选单位档案价当基准：
     // 客户有方案价时把价格改回档案价，早先会被判成没改，调价被静默丢掉。
     const manualCents = price_cents != null && price_cents !== baselineCents ? price_cents : null
+    const rowKey = newRowKey()
     change(() => {
-      if (gift) {
-        setManual(previous => ({ ...previous, reason: reason || previous.reason,
-          gifts: [...previous.gifts.filter(entry => Number(entry.product_id) !== id),
-            { product_id: id, quantity, source_product_id: null,
-              business_type: businessType || '赠送' }] }))
-        return
-      }
-      setItems(previous => [...previous.filter(item => Number(item.product_id) !== id),
-        { product_id: id, product: picked, quantity, unit_id, business_type: businessType || '正常',
-          freight_unit_cents: freightUnitCents ?? null, note: '', points: 0, row_key: newRowKey() }])
+      setItems(previous => [...previous, {
+        product_id: id, product: picked, quantity, unit_id,
+        business_type: businessType || (gift ? '赠送' : '正常'),
+        freight_unit_cents: freightUnitCents ?? null, note: '', points: 0, row_key: rowKey,
+      }])
+      // 赠品行不写 manual_terms，也不动同商品正常行已有的手改价。
+      if (gift) return
       // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就清掉旧的调价记录，避免沿用上一行的手改价。
       if (manualCents != null) {
         setManual(previous => ({ ...previous, reason: reason || previous.reason,
@@ -468,9 +473,13 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     setExpandedLines(previous => ({ ...previous, [key]: !previous[key] }))
   }
   function removeLine(item) {
+    // 同一商品还有其它正常行时保留调价；删掉的只是赠品行不能把正常行价格一起清掉。
+    const keepPrice = items.some(entry => entry !== item
+      && Number(entry.product_id) === Number(item.product_id) && entry.business_type !== '赠送')
     change(() => {
       setItems(previous => previous.filter(entry => entry !== item))
-      const { [item.product_id]: removed, ...prices } = manual.prices
+      const prices = { ...manual.prices }
+      if (!keepPrice) delete prices[item.product_id]
       setManual({ ...manual, prices,
         gifts: manual.gifts.map(gift => gift.source_product_id === item.product_id ? { ...gift, source_product_id: null } : gift) })
     })
@@ -542,29 +551,20 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     } catch (err) { setError(err.message) }
     finally { setBusy(false) }
   }
-  function updateLine(productId, patch) {
-    // 明细表把业务类型改成「赠送」时，这一行要从正常销售行转成手工搭赠行：
-    // 继续留在 items[] 会让后端按赠送写入 4102、却仍计入金额与返利。
-    if (patch.business_type === '赠送') {
-      const item = items.find(entry => Number(entry.product_id) === Number(productId))
-      if (item) {
-        // 选方案 (a)：最后一条正常行不转换。空 items 会被后端拒绝，且表格里没有
-        // 回改入口；提示用户先添加其它商品，或从添加商品弹窗另建赠送行。
-        if (!canConvertNormalLineToGift(items.length)) {
-          setError(LAST_NORMAL_LINE_GIFT_MESSAGE)
-          return
-        }
-        change(() => {
-          setItems(previous => previous.filter(entry => entry !== item))
-          // 同步清掉该商品残留的手工调价，并把原行字段带入 gifts，避免两套互相矛盾的输入。
-          setManual(previous => manualTermsAfterLineToGift(previous, item))
-        })
-        return
+  function updateLine(rowKey, patch) {
+    // 业务类型改成「赠送」行内就地更新：该行仍留在 items[]，后端按赠送处理，
+    // 同一商品可以同时有正常行和赠品行；按 row_key 定位，不能按 product_id 一次改多行。
+    const target = items.find(item => (item.row_key ?? item.product_id) === rowKey)
+    change(() => {
+      setItems(previous =>
+        previous.map(item => (item.row_key ?? item.product_id) === rowKey ? { ...item, ...patch } : item))
+      // 同商品还有正常行时保留调价；只有全切成赠送后才清掉这条已无正常行承载的覆盖。
+      if (target && patch.business_type === '赠送') {
+        setManual(previous => manualPriceForGiftSwitch(previous, items, target))
       }
-    }
-    change(() => setItems(previous => previous.map(item => item.product_id === productId ? { ...item, ...patch } : item)))
+    })
   }
-  // 手工搭赠行的业务类型存在 manual_terms.gifts[] 里，随试算/提交一起带上；
+  // 旧快照里的手工搭赠业务类型存在 manual_terms.gifts[] 里，随试算/提交一起带上；
   // 没改过的行没有该字段，保持旧请求形状（后端按「赠送」处理）。
   function updateGiftBusinessType(productId, value) {
     change(() => setManual(previous => ({
@@ -757,7 +757,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     {helpOpen && <OrderEntryHelp onClose={() => setHelpOpen(false)} />}
     <AddLineDialog open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
       previewLine={previewLine} api={api} useResource={useResource} customerId={currentCustomer?.id}
-      exclude={items.map(item => String(item.product_id))} canManual={canManual}
+      exclude={items.filter(item => item.business_type !== '赠送').map(item => String(item.product_id))}
+      canManual={canManual}
       businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
       defaultReason={manual.reason} disabled={busy || !currentCustomer} />
     </div>

@@ -153,6 +153,19 @@ test('OrderLinesTable 搭赠行显示业务类型「赠送」且返利不计', (
   assert.match(gift, /满 10 箱赠 2 个/)
 })
 
+test('items 赠品行在主表渲染为赠品：0 价、不计返利、可展开明细', () => {
+  const html = ui.renderOrderLinesItemGift()
+  assert.match(html, /line-row line-gift-row is-open/)
+  assert.match(html, /P001 · 搭赠/)
+  assert.match(html, /aria-label="餐盒 A业务类型"/)
+  assert.match(html, /<option value="赠送" selected="">赠送<\/option>/)
+  assert.match(html, /class="gift-tag">搭赠/)
+  assert.match(html, /不计返利/)
+  assert.match(html, /aria-label="移除餐盒 A"/)
+  assert.match(html, /aria-expanded="true"/)
+  assert.doesNotMatch(html, /¥1,234\.50/)
+})
+
 test('明细业务类型：选项来自接口，正常行默认正常、手工搭赠可改，自动搭赠只读赠送', () => {
   const html = ui.renderOrderLinesBusinessTypes()
   // 表头多一列，正常行与手工搭赠行各有一个下拉，8 个智邦选项都在。
@@ -189,15 +202,17 @@ test('开单请求路径：恢复映射带 business_type，试算/提交/草稿�
   const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
   const lineTypes = readFileSync(new URL('./src/line-business-types.js', import.meta.url), 'utf8')
   // 草稿/退回重提/复制共用的恢复映射在模块里保留每行 business_type。
-  assert.match(lineTypes, /business_type: restoredBusinessType\(line\)/)
+  assert.match(lineTypes, /business_type: effectiveBusinessType\(\{ value: line\.business_type, gift: !!line\.gift \}\)/)
   assert.match(source, /const \[items, setItems\] = useState\(\(\) => restoredSalesItems\(draft\?\.items \?\? copyFrom\?\.snapshot\.lines/)
   // 试算与提交共用 input() 的 orderItemsInput(items)；草稿保存用同一行构造 salesItemInput。
   assert.match(source, /const itemInput = salesItemInput/)
   assert.match(source, /items: orderItemsInput\(items\)/)
   assert.match(source, /items: items\.map\(item => \(\{ \.\.\.salesItemInput\(item\)/)
-  // 明细表切赠送：最后一条正常行要阻止；转换时同步清调价并把行字段带入 gifts。
-  assert.match(source, /canConvertNormalLineToGift\(items\.length\)/)
-  assert.match(source, /manualTermsAfterLineToGift\(previous, item\)/)
+  // items 赠品行随行恢复；规则自动搭赠/旧手工搭赠仍由各自通道恢复。
+  assert.match(lineTypes, /filter\(line => !line\?\.gift \|\| !line\?\.rule_source\)/)
+  assert.match(source, /\(item\.row_key \?\? item\.product_id\) === rowKey/)
+  assert.match(source, /manualPriceForGiftSwitch\(previous, items, target\)/)
+  assert.match(source, /items\.filter\(item => item\.business_type !== '赠送'\)/)
 })
 
 test('复制开单从 repeated 恢复销售行与手工搭赠及其业务类型', () => {

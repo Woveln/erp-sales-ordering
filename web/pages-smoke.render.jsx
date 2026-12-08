@@ -107,6 +107,15 @@ export function renderOrderLinesError() {
     onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
+export function renderOrderLinesItemGift() {
+  const giftItem = { ...lineItems[0], business_type: '赠送', row_key: 'gift-row' }
+  const giftQuote = { lines: [{ product_id: 1, row_key: 'gift-row', gift: true, name: '餐盒 A',
+    code: 'P001', unit: '箱', quantity: 10, price_cents: 0, policy: null,
+    contract_detail: { ...lineDetail, business_type: '赠送', freight_total_cents: 1200 } }] }
+  return renderToString(<OrderLinesTable items={[giftItem]} quote={giftQuote} quoteReady quoteStatus="ready"
+    expandedLines={{ 'gift-row': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
 export function renderOrderLinesGiftDetail() {
   return renderToString(<OrderLinesTable items={lineItems} quote={lineQuote} quoteReady quoteStatus="ready"
     expandedLines={{ 'gift-2--0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
@@ -171,7 +180,7 @@ export function renderOrderEditorCopy() {
         { product_id: 1, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 10,
           price_cents: 12345, unit_id: 1, business_type: '正常', gift: false, note: '', points: 0,
           units: [{ unit_id: 1, name: '箱', price_cents: 12345 }] },
-        { product_id: 3, name: '赠品勺', code: 'G001', unit: '个', quantity: 2, gift: true },
+        { product_id: 3, name: '赠品勺', code: 'G001', unit: '个', quantity: 2, gift: true, rule_source: 'manual' },
       ],
       manual_terms: { reason: '客户临时议价', prices: [], gifts: [
         { product_id: 3, quantity: 2, source_product_id: null, business_type: '促销' },

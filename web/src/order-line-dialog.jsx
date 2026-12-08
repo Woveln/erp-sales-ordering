@@ -10,9 +10,9 @@ import { businessTypeChoices, businessTypeNotice, DEFAULT_GIFT_BUSINESS_TYPE,
 // 右侧只读预览「这一行将写入智邦合同」的明细字段。预览值一律取 /api/quote 的试算结果，
 // 前端不自己乘除、不自己算返利与运费。
 //
-// 业务类型决定这一行是不是赠品（不再有独立的「赠送标记」）：选「赠送」按手工搭赠
-// 提交（manual_terms.gifts，成交价 0、不计返利）；选其它类型按正常销售行，成交价
-// 必须大于 0；用户把成交价填成 0 时自动切到「赠送」并提示。
+// 业务类型决定这一行是不是赠品（不再有独立的「赠送标记」）：选「赠送」仍作为
+// items 行提交（服务端标 gift=true、成交价 0、不计返利）；选其它类型按正常销售行，
+// 成交价必须大于 0；用户把成交价填成 0 时自动切到「赠送」并提示。
 const PREVIEW_KEYS = ['business_type', 'rebate_unit_cents', 'rebate_total_cents',
   'freight_unit_cents', 'freight_total_cents']
 
@@ -40,7 +40,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   const [touched, setTouched] = useState(false)
   // 这一行的试算默认价（方案命中即方案价），手改单价的判定基准；不再拿档案价当基准。
   const [baselineCents, setBaselineCents] = useState(null)
-  // 业务类型是这一行唯一的「是否赠品」入口：选「赠送」即按手工搭赠提交。
+  // 业务类型是这一行唯一的「是否赠品」入口：选「赠送」即按赠品行加入 items。
   const [businessType, setBusinessType] = useState(DEFAULT_NORMAL_BUSINESS_TYPE)
   // 切到赠送前用户选过的单位，切回正常销售时原样恢复，不能把用户的单位选择一起丢掉。
   const [unitBeforeGift, setUnitBeforeGift] = useState('')
@@ -149,7 +149,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     setPrice(plan.priceText)
     setTouched(plan.touched)
     setBaselineCents(plan.baselineCents)
-    // 搭赠走 manual_terms.gifts，契约不带手动运费；切过去就清掉手填值，避免留着一个不会生效的数。
+    // 赠品行不写 manual_terms，也不带手动运费；切过去就清掉手填值，避免留着一个不会生效的数。
     setFreight('')
     setPreview({ status: 'idle' })
     setError('')
@@ -199,7 +199,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   const priceCents = parsePriceCents(price)
   const decision = manualPriceDecision({ canManual, touched, priceCents, baselineCents })
   const priceChanged = decision.changed
-  const needsTerms = gift || priceChanged
+  // 赠品现在是 items 里的业务类型行，不再写 manual_terms；审批原因只服务手改价。
+  const needsTerms = priceChanged
   const quantityValue = Number(quantity)
   const freightState = freightInputState({ ruleUnitCents: ruleFreightCents, ruleKnown: ruleFreightKnown,
     ruleSource: ruleFreightSource, text: freight })
@@ -217,9 +218,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     if (!open || !product || !Number.isInteger(quantityValue) || quantityValue < 1) return
     if (!shouldRequestQuote({ gift, touched, priceCents })) return
     if (needsTerms && !reason.trim()) {
-      setPreview({ status: 'blocked', message: gift
-        ? '赠送需要填写审批原因，填好后这里显示将写入合同的明细。'
-        : '手改单价需要填写审批原因，填好后这里显示将写入合同的明细。' })
+      setPreview({ status: 'blocked', message: '手改单价需要填写审批原因，填好后这里显示将写入合同的明细。' })
       return
     }
     const sentPrice = gift ? null : decision.cents
@@ -316,7 +315,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
         </select>
           <small className={typeNotice.tone === 'error' ? 'field-warning' : undefined}
             role={typeNotice.tone === 'error' ? 'alert' : 'status'}>
-            {typeNotice.text || (gift ? '赠送按手工搭赠提交：成交价 0、不计返利，运费按赠品商品规则' :
+            {typeNotice.text || (gift ? '赠送按 items 赠品行提交：成交价 0、不计返利，运费按赠品商品规则' :
               '选「赠送」按搭赠提交；其它类型按正常销售行，成交价需大于 0')}
           </small>
         </label>
@@ -355,7 +354,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
           </small>
         </label>
         <label>审批原因<input maxLength={200} value={reason} disabled={disabled || !canManual}
-          placeholder={needsTerms ? '手改单价或搭赠时必填' : '留空沿用现有原因'}
+          placeholder={needsTerms ? '手改单价时必填' : '留空沿用现有原因'}
           onChange={event => setReason(event.target.value)} />
         </label>
       </div>

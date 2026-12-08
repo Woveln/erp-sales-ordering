@@ -9,8 +9,8 @@
 // - 请求失败或 options 为空时前端同样回退到 正常 / 赠送 并提示。
 //
 // 提交口径：
-// - 正常销售行：items[].business_type；
-// - 手工搭赠行：manual_terms.gifts[].business_type（只在有值时带，兼容旧请求形状）；
+// - 正常行与新的赠品行都走 items[].business_type，赠品行不写 manual_terms.gifts；
+// - manual_terms.gifts 只用于兼容旧手工搭赠数据；
 // - 规则自动搭赠行：只读固定「赠送」，不提交该字段（规则重算会重新生成，改了会静默丢失）。
 
 export const FALLBACK_BUSINESS_TYPES = [
@@ -79,22 +79,27 @@ export function restoredBusinessType(line) {
 }
 
 /**
- * 草稿/订单快照行 → 开单 items 的恢复映射（正常行）。
- * 每行 business_type 必须随行恢复；row_key 缺失时由调用方补，保持既有行身份逻辑。
+ * 草稿/订单快照行 → 开单 items 的恢复映射。
+ * 新设计把 items 产生的赠品保留在 items 里（gift=true + business_type=赠送），
+ * 因此这里不能过滤所有 gift 行；只排除规则自动搭赠和旧手工搭赠——它们分别由
+ * 规则重算、manual_terms.gifts 恢复，避免同一条赠品恢复两次。
+ * row_key 缺失时由调用方补，保持行身份逻辑。
  */
 export function restoredSalesItems(lines) {
-  return (Array.isArray(lines) ? lines : []).filter(line => !line?.gift).map(line => ({
-    product_id: line.product_id,
-    product: line,
-    quantity: line.quantity,
-    fromSnapshot: true,
-    unit_id: line.unit_id ?? null,
-    business_type: restoredBusinessType(line),
-    freight_unit_cents: line.freight_unit_cents ?? null,
-    note: line.note ?? '',
-    points: line.points ?? 0,
-    row_key: line.row_key,
-  }))
+  return (Array.isArray(lines) ? lines : [])
+    .filter(line => !line?.gift || !line?.rule_source)
+    .map(line => ({
+      product_id: line.product_id,
+      product: line,
+      quantity: line.quantity,
+      fromSnapshot: true,
+      unit_id: line.unit_id ?? null,
+      business_type: effectiveBusinessType({ value: line.business_type, gift: !!line.gift }),
+      freight_unit_cents: line.freight_unit_cents ?? null,
+      note: line.note ?? '',
+      points: line.points ?? 0,
+      row_key: line.row_key,
+    }))
 }
 
 /**
@@ -154,12 +159,13 @@ export function salesItemInput(item = {}) {
     note: item.note?.trim() ?? '',
     points: Number(item.points || 0),
     business_type: effectiveBusinessType({ value: item.business_type, gift: false }),
+    ...(item.row_key ? { row_key: String(item.row_key) } : {}),
     ...(item.freight_unit_cents != null ? { freight_unit_cents: item.freight_unit_cents } : {}),
   }
 }
 
 /**
- * 手工搭赠行提交/试算的 manual_terms.gifts[] 元素。
+ * 旧手工搭赠行提交/试算的 manual_terms.gifts[] 元素（新赠品行走 items）。
  * business_type 只在有值时带（旧草稿的请求形状保持不变），缺省由后端按「赠送」处理。
  */
 export function giftInput(gift = {}) {
@@ -170,7 +176,7 @@ export function giftInput(gift = {}) {
     source_product_id: gift.source_product_id ?? null,
     ...(stored ? { business_type: stored } : {}),
   }
-  // items 转成的赠品在快照里带了原行口径；恢复/复制后原样带回，不能静默丢单位或手填运费。
+  // 旧快照的 manual_terms.gifts 可能带单位/手填运费/行字段；恢复时原样带回。
   if (gift.unit_id != null && Number(gift.unit_id) > 0) input.unit_id = Number(gift.unit_id)
   if (gift.freight_unit_cents != null) input.freight_unit_cents = Number(gift.freight_unit_cents)
   if (String(gift.note ?? '').trim()) input.note = String(gift.note).trim()

@@ -7,7 +7,7 @@ import { BRIDGED_DETAIL_STATUS, canRemoveGiftLine, collectLineErrors,
   linePriceState, rememberedGiftCount,
   linePriceText, manualGiftIds, manualPriceDecision,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift,
-  canConvertNormalLineToGift, manualTermsAfterLineToGift, LAST_NORMAL_LINE_GIFT_MESSAGE,
+  manualPriceForGiftSwitch,
   shouldRequestQuote, submitBlockReason, topLevelErrorText, unitPriceOf, parseFreightInput,
   freightInputState, freightRequestValue,
   confirmLineGuard,
@@ -473,6 +473,20 @@ test('#21 回归：移除手工赠品只删那一行，摘要与原因跟着收�
   assert.equal(manualTermsSummary(priceKept).text, '手改价 1 行')
 })
 
+test('明细表切赠送的调价清理：同商品还有正常行时保留，没有正常行才删除', () => {
+  const normal = { product_id: 1, business_type: '正常', row_key: 'sale' }
+  const gift = { product_id: 1, business_type: '赠送', row_key: 'gift' }
+  const manual = { reason: '调价', prices: { 1: '80.00', 2: '99.00' }, gifts: [] }
+  // 商品 1 仍有正常行：必须保留 8000 分调价。
+  assert.deepEqual(manualPriceForGiftSwitch(manual, [normal, gift], gift).prices,
+    { 1: '80.00', 2: '99.00' })
+  // 商品 1 只剩赠品行：清掉已无正常行承载的调价，其它商品不动。
+  assert.deepEqual(manualPriceForGiftSwitch(manual, [gift], gift).prices, { 2: '99.00' })
+  // 没有该商品调价时原样返回。
+  assert.equal(manualPriceForGiftSwitch(manual, [gift], { product_id: 3 }), manual)
+  assert.equal(manualPriceForGiftSwitch(null, [gift], gift), null)
+})
+
 test('用户要求：正常销售模式重复添加给出明确提示，不静默合并', () => {
   assert.equal(duplicateSaleLineMessage(1, ['1', '2']), DUPLICATE_SALE_LINE_MESSAGE)
   assert.equal(duplicateSaleLineMessage('2', [1, 2]), DUPLICATE_SALE_LINE_MESSAGE)
@@ -482,31 +496,6 @@ test('用户要求：正常销售模式重复添加给出明确提示，不静�
   assert.match(DUPLICATE_SALE_LINE_MESSAGE, /只能有一条正常销售行/)
   assert.match(DUPLICATE_SALE_LINE_MESSAGE, /业务类型/)
   assert.match(DUPLICATE_SALE_LINE_MESSAGE, /赠送/)
-})
-
-test('P2-3/P2-4 明细表切赠送：清掉该商品调价、保留行字段，最后一条正常行禁止转换', () => {
-  assert.equal(canConvertNormalLineToGift(1), false)
-  assert.equal(canConvertNormalLineToGift(2), true)
-  assert.match(LAST_NORMAL_LINE_GIFT_MESSAGE, /至少保留一条正常销售行/)
-
-  const item = { product_id: 1, quantity: 2, unit_id: 368, freight_unit_cents: 125,
-    note: '赠品备注', points: 2, warehouse: '一号仓', storage_location: 'A-01',
-    outbound_method: '正常出库', auxiliary_quantity: '1.5' }
-  const manual = { reason: '原调价原因', prices: { 1: '88.00', 2: '99.00' }, gifts: [] }
-  const next = manualTermsAfterLineToGift(manual, item)
-  // 商品 1 已不在 items[]，必须先删掉它的价格覆盖，否则 Terms::validate 会 400。
-  assert.equal('1' in next.prices, false)
-  assert.equal(next.prices[2], '99.00')
-  assert.equal(next.reason, '原调价原因')
-  assert.deepEqual(next.gifts[0], {
-    product_id: 1, quantity: 2, source_product_id: null, business_type: '赠送',
-    unit_id: 368, freight_unit_cents: 125, note: '赠品备注', points: 2,
-    warehouse: '一号仓', storage_location: 'A-01', outbound_method: '正常出库',
-    auxiliary_quantity: '1.5',
-  })
-  // 没有审批原因时补一个可读的默认原因，转换后仍能继续试算。
-  const empty = manualTermsAfterLineToGift({ reason: '', prices: { 1: '1.00' }, gifts: [] }, item)
-  assert.match(empty.reason, /业务类型改为赠送/)
 })
 
 // ---------- Issue #25：手动行运费 ----------
@@ -736,12 +725,22 @@ test('草稿/复制订单恢复的行值随试算与提交入参带上', () => {
 
 test('草稿恢复与退回重提的行值进入试算/提交 items[]', () => {
   // 与 OrderEditor 相同的生产链：restoredSalesItems（UI 恢复映射）→ orderItemsInput
-  // （/api/quote 与 /api/orders 共用的 items[]）。
+  // （/api/quote 与 /api/orders 共用的 items[]）。items 赠品行也留在 items 里。
   const draftLine = { product_id: 1, quantity: 10, business_type: '促销', row_key: 'draft-row' }
-  const draftItems = restoredSalesItems([draftLine, { product_id: 9, quantity: 1, gift: true }])
-  assert.equal(draftItems.length, 1, '搭赠行不占 items')
+  const draftGift = { product_id: 9, quantity: 1, gift: true, business_type: '赠送', row_key: 'gift-row' }
+  const draftItems = restoredSalesItems([draftLine, draftGift])
+  assert.equal(draftItems.length, 2, 'items 赠品行随行恢复')
   assert.equal(draftItems[0].row_key, 'draft-row')
-  assert.equal(JSON.parse(JSON.stringify(orderItemsInput(draftItems)))[0].business_type, '促销')
+  assert.equal(draftItems[1].row_key, 'gift-row')
+  assert.equal(draftItems[1].business_type, '赠送')
+  const draftInput = JSON.parse(JSON.stringify(orderItemsInput(draftItems)))
+  assert.equal(draftInput[0].business_type, '促销')
+  assert.equal(draftInput[1].business_type, '赠送')
+  assert.equal(draftInput[1].row_key, 'gift-row')
+  // 规则自动搭赠/旧手工搭赠不占 items，分别由规则重算与 manual_terms.gifts 恢复。
+  const ruleGift = { product_id: 8, quantity: 1, gift: true, rule_source: 'rule' }
+  const manualGift = { product_id: 7, quantity: 1, gift: true, rule_source: 'manual' }
+  assert.deepEqual(restoredSalesItems([draftLine, ruleGift, manualGift]).map(item => item.product_id), [1])
 
   const returnedLine = { product_id: 1, quantity: 10, business_type: '补损' }
   const returnedItems = restoredSalesItems([returnedLine])
@@ -777,30 +776,28 @@ test('手工搭赠行只在有值时带 business_type，旧草稿请求形状不
   assert.equal(giftInput({ product_id: 3, quantity: 1, freight_unit_cents: 0 }).freight_unit_cents, 0)
 })
 
-test('复制订单/退回重提恢复：items 转成的赠品从 manual_terms.gifts 回到请求体', () => {
+test('复制订单/退回重提恢复：items 赠品留 items，旧 manual_terms.gifts 独立恢复', () => {
   const snapshot = {
     lines: [
-      { product_id: 1, name: '赠品', quantity: 2, unit: '件', unit_id: 368, gift: true,
-        business_type: '赠送', price_cents: 0, note: '赠品备注', points: 2 },
-      { product_id: 3, name: '正常商品', quantity: 1, unit: '件', unit_id: 368, gift: false,
-        business_type: '正常' },
+      { product_id: 1, name: '同商品赠送', quantity: 1, unit: '件', unit_id: 368, gift: true,
+        business_type: '赠送', price_cents: 0, note: '新赠送行', row_key: 'gift-item' },
+      { product_id: 1, name: '正常商品', quantity: 2, unit: '件', unit_id: 368, gift: false,
+        business_type: '正常', price_cents: 8000, row_key: 'sale-item' },
+      { product_id: 3, name: '旧手工赠品', quantity: 3, unit: '箱', gift: true,
+        business_type: '赠送', price_cents: 0, rule_source: 'manual' },
     ],
     manual_terms: {
-      reason: '0 元赠送（系统自动）',
-      prices: [],
-      gifts: [{ product_id: 1, quantity: 2, source_product_id: null, business_type: '赠送',
-        unit_id: 368, freight_unit_cents: 125, note: '赠品备注', points: 2,
-        warehouse: '一号仓', storage_location: 'A-01', outbound_method: '正常出库',
-        auxiliary_quantity: '1.5', policy: '0 元搭赠' }],
+      reason: '旧手工赠品保留',
+      prices: [{ product_id: 1, price_cents: 8000 }],
+      gifts: [{ product_id: 3, quantity: 3, source_product_id: null, business_type: '赠送' }],
     },
   }
-  // restoredSalesItems 只收正常行；赠品由 snapshot.manual_terms.gifts 恢复，不会丢。
-  assert.deepEqual(restoredSalesItems(snapshot.lines).map(item => item.product_id), [3])
+  // 新的 items 赠品行随行恢复；旧手工赠品仍从 manual_terms.gifts 恢复，二者不合并。
+  const restored = restoredSalesItems(snapshot.lines)
+  assert.deepEqual(restored.map(item => [item.product_id, item.quantity, item.business_type]),
+    [[1, 1, '赠送'], [1, 2, '正常']])
   assert.deepEqual(snapshot.manual_terms.gifts.map(giftInput), [{
-    product_id: 1, quantity: 2, source_product_id: null, business_type: '赠送',
-    unit_id: 368, freight_unit_cents: 125, note: '赠品备注', points: 2,
-    warehouse: '一号仓', storage_location: 'A-01', outbound_method: '正常出库',
-    auxiliary_quantity: '1.5', policy: '0 元搭赠',
+    product_id: 3, quantity: 3, source_product_id: null, business_type: '赠送',
   }])
 })
 

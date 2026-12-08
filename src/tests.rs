@@ -1043,16 +1043,86 @@ async fn explicit_default_unit_zero_price_is_treated_as_gift() {
     assert!(snapshot.lines[0].gift);
     assert_eq!(snapshot.lines[0].price_cents, 0);
     assert_eq!(snapshot.lines[0].business_type.as_deref(), Some("赠送"));
-    assert!(snapshot.manual_terms.is_some());
+    // 新设计：赠品留在 items，不再写 manual_terms.gifts。
+    assert!(snapshot.manual_terms.is_none());
 }
 
-/// items 转成的赠品要写进快照 manual_terms.gifts：复制/退回重提恢复后仍在，
-/// 并保留单位、手填运费和行字段。
+/// 业务类型显式「赠送」不需要商品价格：默认单位缺价也能作为赠品行提交。
 #[tokio::test]
-async fn converted_item_gift_is_recorded_for_restore() {
+async fn declared_gift_allows_missing_unit_price() {
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, unit_row("0", r#"{"6":"1"}"#)))
+    });
+    let (state, identity) = two_product_state(catalog).await;
+    let mut input = two_line_input([None, Some(368)]);
+    input.items.truncate(1);
+    input.items[0].business_type = Some("赠送".into());
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("显式赠送不依赖商品价格");
+    assert!(
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
+    );
+    assert_eq!(snapshot.lines.len(), 1);
+    assert!(snapshot.lines[0].gift);
+    assert_eq!(snapshot.lines[0].price_cents, 0);
+    assert_eq!(snapshot.total_cents, 0);
+}
+
+/// 默认单位缺价 + 用户显式手填 0 价：属于赠送意图，可以按赠品提交；
+/// 缺价但既不是赠送业务类型也没有 0 价时仍拒绝（见上一个用例）。
+#[tokio::test]
+async fn manual_zero_price_overrides_missing_catalog_price_as_gift() {
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, unit_row("0", r#"{"6":"1"}"#)))
+    });
+    let (state, identity) = two_product_state(catalog).await;
+    let mut input = two_line_input([None, Some(368)]);
+    input.items.truncate(1);
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "缺价商品按 0 元赠送".into(),
+        prices: vec![manual_terms::Price {
+            product_id: 1,
+            price_cents: 0,
+        }],
+        gifts: Vec::new(),
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("显式 0 价应允许按赠送处理");
+    assert!(
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
+    );
+    assert_eq!(snapshot.lines.len(), 1);
+    assert!(snapshot.lines[0].gift);
+    assert_eq!(snapshot.lines[0].price_cents, 0);
+    assert_eq!(snapshot.total_cents, 0);
+}
+
+/// items 赠品行保持在 items 里：快照行带 row_key/单位/手填运费/行字段，
+/// manual_terms 不变；复制/退回重提从 items 恢复后仍可再次试算。
+#[tokio::test]
+async fn item_gift_stays_in_items_for_restore() {
     let (state, identity) = two_product_state(two_product_unit_catalog()).await;
     let mut input = two_line_input([Some(368), Some(368)]);
     input.items[0].business_type = Some("赠送".into());
+    input.items[0].row_key = Some("gift-row".into());
     input.items[0].note = "赠品备注".into();
     input.items[0].points = 2;
     input.items[0].warehouse = "一号仓".into();
@@ -1060,44 +1130,39 @@ async fn converted_item_gift_is_recorded_for_restore() {
     input.items[0].outbound_method = "正常出库".into();
     input.items[0].auxiliary_quantity = "1.5".into();
     input.items[0].freight_unit_cents = Some(ManualCents::Int(125));
+    input.items[1].row_key = Some("sale-row".into());
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
         .await
         .expect("items 赠送行应成功");
-    let terms = snapshot
-        .manual_terms
-        .clone()
-        .expect("转换赠品要写进 manual_terms");
-    assert!(terms.prices.is_empty());
-    let gift = terms
-        .gifts
-        .iter()
-        .find(|gift| gift.product_id == 1)
-        .expect("应记录商品 1 的赠品");
+    assert!(snapshot.manual_terms.is_none());
+    assert_eq!(snapshot.lines.len(), 2);
+    let gift = &snapshot.lines[0];
+    assert!(gift.gift);
+    assert_eq!(gift.row_key.as_deref(), Some("gift-row"));
+    assert_eq!(gift.product_id, 1);
     assert_eq!(gift.quantity, 2);
-    assert_eq!(gift.business_type.as_deref(), Some("赠送"));
-    assert_eq!(gift.unit_id, Some(368));
+    assert_eq!(gift.unit_id, 368);
     assert_eq!(gift.freight_unit_cents, Some(125));
+    assert_eq!(gift.freight_source, "manual");
+    assert_eq!(gift.freight_cents, 250);
     assert_eq!(gift.note, "赠品备注");
     assert_eq!(gift.points, 2);
     assert_eq!(gift.warehouse, "一号仓");
-    assert_eq!(gift.storage_location, "A-01");
-    assert_eq!(gift.outbound_method, "正常出库");
-    assert_eq!(gift.auxiliary_quantity, "1.5");
-    assert_eq!(gift.policy.as_deref(), Some("0 元搭赠"));
+    assert_eq!(gift.business_type.as_deref(), Some("赠送"));
 
-    // 模拟复制订单/退回重提：items 只剩正常行，赠品从快照 manual_terms.gifts 恢复。
+    // 复制订单/退回重提：items 原样恢复（含赠品行），不需要 manual_terms。
     let restored = OrderInput {
         request_id: Uuid::new_v4(),
         customer_id: input.customer_id,
         order_number: None,
         header: input.header.clone(),
-        items: vec![input.items[1].clone()],
+        items: input.items.clone(),
         remark: input.remark.clone(),
         address: input.address.clone(),
         delivery_method: input.delivery_method,
         freight_mode: input.freight_mode.clone(),
         draft: None,
-        manual_terms: Some(terms),
+        manual_terms: None,
         expected: None,
     };
     let again = calculate(&state, &identity, &restored, catalog::CatalogRead::Cached)
@@ -1110,6 +1175,7 @@ async fn converted_item_gift_is_recorded_for_restore() {
         .find(|line| line.gift && line.product_id == 1)
         .expect("恢复后赠品仍在");
     assert_eq!(gift.quantity, 2);
+    assert_eq!(gift.row_key.as_deref(), Some("gift-row"));
     assert_eq!(gift.unit_id, 368);
     assert_eq!(gift.freight_unit_cents, Some(125));
     assert_eq!(gift.freight_source, "manual");
@@ -5272,20 +5338,35 @@ async fn manual_zero_price_normal_line_is_converted_to_gift() {
     assert_eq!(line.catalog_price_cents, Some(15000));
     assert_eq!(snapshot.total_cents, 0);
     assert_eq!(snapshot.rebate_cents, Some(0));
-    // 0 价手改记录要从快照 manual_terms.prices 清掉，并转成可恢复的 gifts 行。
+    // 新设计：行留在 items，manual_terms 原样保留（0 价覆盖仍属于该商品），不写 gifts。
     let terms = snapshot
         .manual_terms
         .as_ref()
-        .expect("0 价赠品要写进 manual_terms");
-    assert!(terms.prices.is_empty());
-    let gift = terms
-        .gifts
-        .iter()
-        .find(|gift| gift.product_id == 1)
-        .expect("应记录商品 1 的赠品");
-    assert_eq!(gift.quantity, 2);
-    assert_eq!(gift.unit_id, Some(368));
-    assert_eq!(gift.business_type.as_deref(), Some("赠送"));
+        .expect("输入 manual_terms 应保留");
+    assert_eq!(terms.prices.len(), 1);
+    assert_eq!(terms.prices[0].price_cents, 0);
+    assert!(terms.gifts.is_empty());
+    // 恢复时 items 里仍是这条赠品行，继续提交不会丢。
+    let restored = OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: input.customer_id,
+        order_number: None,
+        header: input.header.clone(),
+        items: input.items.clone(),
+        remark: input.remark.clone(),
+        address: input.address.clone(),
+        delivery_method: input.delivery_method,
+        freight_mode: input.freight_mode.clone(),
+        draft: None,
+        manual_terms: snapshot.manual_terms.clone(),
+        expected: None,
+    };
+    let again = calculate(&state, &identity, &restored, catalog::CatalogRead::Cached)
+        .await
+        .expect("恢复后的 0 价赠品应能再次试算");
+    assert_eq!(again.lines.len(), 1);
+    assert!(again.lines[0].gift);
+    assert_eq!(again.lines[0].price_cents, 0);
 }
 
 /// 业务类型选「赠送」的 items[] 行也按赠品处理（不依赖 manual_terms.gifts）。
@@ -5364,6 +5445,202 @@ async fn same_product_sale_and_manual_gift_can_coexist() {
     assert_eq!(gift.price_cents, 0);
     assert_eq!(gift.business_type.as_deref(), Some("赠送"));
     assert_eq!(snapshot.total_cents, 30000);
+}
+
+/// 复审场景①：同商品正常行 + items 赠品行 + 手工调价 8000 分。
+/// 赠品留在 items，正常行的 price 覆盖必须保留，复制后应收不变。
+#[tokio::test]
+async fn same_product_sale_and_item_gift_keep_manual_price_on_restore() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[1].product_id = 1;
+    input.items[1].quantity = 1;
+    input.items[1].business_type = Some("赠送".into());
+    input.items[0].business_type = Some("正常".into());
+    input.items[0].row_key = Some("sale-row".into());
+    input.items[1].row_key = Some("gift-row".into());
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "同商品正常行调价".into(),
+        prices: vec![manual_terms::Price {
+            product_id: 1,
+            price_cents: 8000,
+        }],
+        gifts: Vec::new(),
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    assert!(
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
+    );
+    assert_eq!(snapshot.lines.len(), 2);
+    assert_eq!(snapshot.total_cents, 16000);
+    let sale = snapshot.lines.iter().find(|line| !line.gift).unwrap();
+    assert_eq!(sale.row_key.as_deref(), Some("sale-row"));
+    assert_eq!(sale.price_cents, 8000);
+    let gift = snapshot.lines.iter().find(|line| line.gift).unwrap();
+    assert_eq!(gift.row_key.as_deref(), Some("gift-row"));
+    assert_eq!(gift.price_cents, 0);
+    // 正常行仍在 items，调价不能因同商品赠品行被删。
+    let terms = snapshot.manual_terms.as_ref().expect("manual_terms 应保留");
+    assert_eq!(terms.prices.len(), 1);
+    assert_eq!(terms.prices[0].price_cents, 8000);
+    assert!(terms.gifts.is_empty());
+
+    let restored = OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: input.customer_id,
+        order_number: None,
+        header: input.header.clone(),
+        items: input.items.clone(),
+        remark: input.remark.clone(),
+        address: input.address.clone(),
+        delivery_method: input.delivery_method,
+        freight_mode: input.freight_mode.clone(),
+        draft: None,
+        manual_terms: snapshot.manual_terms.clone(),
+        expected: None,
+    };
+    let again = calculate(&state, &identity, &restored, catalog::CatalogRead::Cached)
+        .await
+        .expect("复制恢复后应能再次试算");
+    assert_eq!(again.total_cents, 16000);
+    assert_eq!(again.lines.len(), 2);
+    assert_eq!(
+        again
+            .lines
+            .iter()
+            .find(|line| !line.gift)
+            .unwrap()
+            .price_cents,
+        8000
+    );
+}
+
+/// 复审场景②：同商品已有旧手工赠品 3 箱 + 新的 items 赠品行 2 箱（手填运费 125）。
+/// 两条赠品各自保留数量与运费归属，不按 product_id 合并。
+#[tokio::test]
+async fn existing_manual_gift_and_item_gift_stay_independent() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[0].business_type = Some("赠送".into());
+    input.items[0].row_key = Some("gift-row".into());
+    input.items[0].freight_unit_cents = Some(ManualCents::Int(125));
+    input.items[1].row_key = Some("sale-row".into());
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "旧手工赠品".into(),
+        prices: Vec::new(),
+        gifts: vec![manual_terms::Gift {
+            product_id: 1,
+            quantity: 3,
+            source_product_id: None,
+            business_type: Some("赠送".into()),
+            ..Default::default()
+        }],
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    assert!(
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
+    );
+    assert_eq!(snapshot.lines.len(), 3);
+    let item_gift = snapshot
+        .lines
+        .iter()
+        .find(|line| line.gift && line.row_key.as_deref() == Some("gift-row"))
+        .expect("items 赠品行");
+    assert_eq!(item_gift.quantity, 2);
+    assert_eq!(item_gift.freight_unit_cents, Some(125));
+    assert_eq!(item_gift.freight_cents, 250);
+    let manual_gift = snapshot
+        .lines
+        .iter()
+        .find(|line| line.gift && line.rule_source.as_deref() == Some("manual"))
+        .expect("旧手工赠品行");
+    assert_eq!(manual_gift.quantity, 3);
+    assert_eq!(manual_gift.freight_unit_cents, None);
+    assert_eq!(manual_gift.freight_cents, 0);
+    // 快照 manual_terms 仍是原来的手工赠品，不混入 items 赠品。
+    let terms = snapshot.manual_terms.as_ref().expect("旧手工赠品应保留");
+    assert_eq!(terms.gifts.len(), 1);
+    assert_eq!(terms.gifts[0].quantity, 3);
+    assert_eq!(terms.gifts[0].freight_unit_cents, None);
+
+    let restored = OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: input.customer_id,
+        order_number: None,
+        header: input.header.clone(),
+        items: input.items.clone(),
+        remark: input.remark.clone(),
+        address: input.address.clone(),
+        delivery_method: input.delivery_method,
+        freight_mode: input.freight_mode.clone(),
+        draft: None,
+        manual_terms: snapshot.manual_terms.clone(),
+        expected: None,
+    };
+    let again = calculate(&state, &identity, &restored, catalog::CatalogRead::Cached)
+        .await
+        .expect("恢复后应能再次试算");
+    assert_eq!(again.lines.len(), 3);
+    assert_eq!(
+        again
+            .lines
+            .iter()
+            .filter(|line| line.gift)
+            .map(|line| (line.quantity, line.freight_cents))
+            .collect::<Vec<_>>(),
+        vec![(2, 250), (3, 0)]
+    );
+}
+
+/// 复审场景③：全单赠送时 items 仍有赠品行，复制/退回重提不会变成空 items。
+#[tokio::test]
+async fn all_gift_order_stays_in_items_and_can_restore() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items.truncate(1);
+    input.items[0].business_type = Some("赠送".into());
+    input.items[0].row_key = Some("gift-row".into());
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    assert!(
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
+    );
+    assert_eq!(snapshot.lines.len(), 1);
+    assert!(snapshot.lines[0].gift);
+    assert!(snapshot.manual_terms.is_none());
+
+    // 恢复时 items 里仍有这条赠品行，不是空 items。
+    let restored = OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: input.customer_id,
+        order_number: None,
+        header: input.header.clone(),
+        items: input.items.clone(),
+        remark: input.remark.clone(),
+        address: input.address.clone(),
+        delivery_method: input.delivery_method,
+        freight_mode: input.freight_mode.clone(),
+        draft: None,
+        manual_terms: None,
+        expected: None,
+    };
+    let again = calculate(&state, &identity, &restored, catalog::CatalogRead::Cached)
+        .await
+        .expect("全单赠送应能恢复试算");
+    assert_eq!(again.lines.len(), 1);
+    assert!(again.lines[0].gift);
+    assert_eq!(again.total_cents, 0);
 }
 
 /// 数量非法的行同样降级：合法行照常计价，非法行带行号原因。

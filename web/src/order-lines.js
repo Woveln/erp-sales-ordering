@@ -385,45 +385,19 @@ export function duplicateSaleLineMessage(productId, itemIds = []) {
   return hit ? DUPLICATE_SALE_LINE_MESSAGE : ''
 }
 
-/** 明细表把最后一条正常销售行改成赠送时的可读提示；订单必须至少保留一条正常行。 */
-export const LAST_NORMAL_LINE_GIFT_MESSAGE = '至少保留一条正常销售行；如需赠送请先添加其它商品，或在添加商品弹窗里把这一行拆成正常行 + 赠送行。'
-
-export function canConvertNormalLineToGift(itemCount) {
-  return Number(itemCount) > 1
-}
-
 /**
- * 正常销售行在明细表切成「赠送」：从 items 移走由调用方处理，这里只整理 manual_terms：
- * 删除该商品残留的手工调价（商品已不在 items，留着会导致 Terms::validate 400），
- * 把原行的单位、手填运费、备注、积分、仓库等字段带进 gifts，保持复制/退回重提可恢复。
+ * 明细表把某行切成「赠送」时，手工调价只在同一商品已没有其它正常销售行时才清理；
+ * 有正常行共存时必须保留它的成交价。赠品行仍留在 items，所以普通情况下 prices 可以保留。
  */
-export function manualTermsAfterLineToGift(manual = null, item = null, reason = '') {
-  const productId = Number(item?.product_id)
-  const prices = { ...(manual?.prices ?? {}) }
+export function manualPriceForGiftSwitch(manual = null, items = [], target = null) {
+  const productId = Number(target?.product_id)
+  if (!target || !manual?.prices || !(String(productId) in manual.prices)) return manual
+  const otherNormal = (Array.isArray(items) ? items : []).some(item =>
+    item !== target && Number(item.product_id) === productId && item.business_type !== '赠送')
+  if (otherNormal) return manual
+  const prices = { ...manual.prices }
   delete prices[productId]
-  const gifts = (Array.isArray(manual?.gifts) ? manual.gifts : [])
-    .filter(gift => Number(gift?.product_id) !== productId)
-  const gift = {
-    product_id: productId,
-    quantity: Number(item?.quantity),
-    source_product_id: null,
-    business_type: '赠送',
-  }
-  if (item?.unit_id != null && Number(item.unit_id) > 0) gift.unit_id = Number(item.unit_id)
-  if (item?.freight_unit_cents != null) gift.freight_unit_cents = Number(item.freight_unit_cents)
-  if (item?.note) gift.note = String(item.note)
-  if (Number(item?.points)) gift.points = Number(item.points)
-  if (item?.warehouse) gift.warehouse = String(item.warehouse)
-  if (item?.storage_location) gift.storage_location = String(item.storage_location)
-  if (item?.outbound_method) gift.outbound_method = String(item.outbound_method)
-  if (item?.auxiliary_quantity) gift.auxiliary_quantity = String(item.auxiliary_quantity)
-  gifts.push(gift)
-  return {
-    ...(manual ?? {}),
-    prices,
-    gifts,
-    reason: String(reason || manual?.reason || '').trim() || '业务类型改为赠送',
-  }
+  return { ...manual, prices }
 }
 
 /**
