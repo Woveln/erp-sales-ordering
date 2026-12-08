@@ -107,9 +107,11 @@ export function restoredSalesItems(lines, manual = null) {
     .filter(line => {
       if (!line?.gift) return true
       if (line?.row_key) return true
-      // 没有 rule_source 的旧赠品可能是新表示的 items 行；有其它 rule_source 的
-      // 才是规则自动搭赠，应由规则重算而不是恢复成 items。
+      // 有其它 rule_source 的是规则自动搭赠，应由规则重算而不是恢复成 items。
       if (line?.rule_source && line.rule_source !== 'manual') return false
+      // 更早的快照可能连 rule_source 都没有；只有 0 元搭赠的留档才按 items 赠品恢复，
+      // 避免把旧自动搭赠也恢复一遍。
+      if (!line?.rule_source && line?.policy !== '0 元搭赠') return false
       return !takeLegacyGift(line)
     })
     .map(line => ({

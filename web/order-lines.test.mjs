@@ -771,6 +771,12 @@ test('草稿恢复与退回重提的行值进入试算/提交 items[]', () => {
   assert.deepEqual(restoredSalesItems([legacyItemGift, savedManualGift],
     { gifts: [{ product_id: 3, quantity: 1 }] })
     .map(item => [item.product_id, item.quantity, item.business_type]), [[2, 3, '赠送']])
+  // 更早的 items 赠品可能没有 rule_source，但 0 元搭赠留档能识别；旧自动搭赠仍不恢复。
+  const olderItemGift = { ...legacyItemGift, rule_source: undefined, policy: '0 元搭赠' }
+  const unknownAutoGift = { ...legacyItemGift, product_id: 4, quantity: 1,
+    rule_source: undefined, policy: '满 10 箱赠 1 箱' }
+  assert.deepEqual(restoredSalesItems([olderItemGift, unknownAutoGift])
+    .map(item => item.product_id), [2])
 
   const returnedLine = { product_id: 1, quantity: 10, business_type: '补损' }
   const returnedItems = restoredSalesItems([returnedLine])
