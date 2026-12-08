@@ -1,15 +1,47 @@
 # AGENTS.md
 
-本文件面向在本仓库工作的自动化代理和开发者。先读本文件和 [README.md](README.md)，再按任务查阅 `docs/`。
+本文件是人和任意 agent 进入本仓库的入口，也说明 Orca worktree 编排在本仓库怎么用。先读本文件、[README.md](README.md) 和 [CONTRIBUTING.md](CONTRIBUTING.md)，再按任务查阅 `docs/`。
 
 ## 项目概览
 
 原点销售开单：Rust / Axum 后端 + React（无构建框架，`node build.mjs` 打包）前端，为智邦 ERP 提供销售开单、搭赠/返利试算、审核和合同写入。生产环境通过本地 SQLite 保存订单快照、规则和账号，客户/商品等主数据来自智邦。
 
+## 工作区与编排
+
+任务由 Orca worker 在独立 worktree 里完成：**一个任务 = 一个 worktree + 一个分支 + 一个 PR**。
+
+- 新建 worktree 用 Orca（`orca worktree create`，或由调度方/主理创建），工作区路径由 Orca 管理，通常在仓库目录之外。**不要**在主仓库里自己 `git worktree add` —— 旧的 `target/agent-worktrees/<名字>` 约定已废弃，不要再新增或往里面提交。
+- 主工作区保持 `main`、干净：不在主工作区里开发、不提交、不跑会写文件或改数据库的脚本。
+- 只写自己的 worktree 和分支。不动别人的工作区：不 `pull`/`reset`/`clean`/`stash` 别人的改动，不覆盖未提交内容，不在别人的分支上提交。
+- 每个 worktree 用自己的端口、数据库和 `target/` 构建产物，互不共享：`SALES_PORT` 换空闲端口，`SALES_DB_PATH` 指向本 worktree 内的独立 SQLite 文件，Cargo 构建产物落在本 worktree 的 `target/`。不要连别人的库、也不要共用同一个 `data/`。
+- 开工前先用 `git status --short` 只读核对当前 worktree 状态，再动手。
+- 分支从最新 `main` 切出，命名与提交规则见 [CONTRIBUTING.md](CONTRIBUTING.md)；改动只通过 PR 合入，合并由用户本人操作。
+
+## 新建 worktree 的自动初始化
+
+仓库根目录的 [`orca.yaml`](orca.yaml) 定义了新 worktree 的初始化脚本，Orca 每次新建 worktree 时自动执行（仓库设置 `setupRunPolicy=run-by-default`）。
+
+- `scripts.setup` 只做「环境自检 + 装依赖 + 预热」：设定 `set -euo pipefail`、幂等可重复，**不**启动服务、**不**跑完整构建、**不**跑 `cargo test`，通常几分钟内完成。
+- 环境自检项：`node`（要求 Node.js 22+）、`npm`、`rustc` ≥ 1.85（edition 2024）与 `cargo`、`curl`。缺哪个就打印中文提示（缺什么、装什么版本）并非零退出，不会在环境不全时继续装依赖。
+- 依赖准备：`cd web` 后按 lockfile 执行 `npm ci --no-audit --no-fund`（无 `web/package-lock.json` 时 `npm install --no-audit --no-fund`）；在根目录执行 `cargo fetch --locked`（无 `Cargo.lock` 时 `cargo fetch`），不修改 `Cargo.lock`。
+- 脚本在**新 worktree 根目录**用 shell 执行，可用 `ORCA_ROOT_PATH`（主仓库路径）、`ORCA_WORKTREE_PATH`（新 worktree 绝对路径）、`ORCA_WORKSPACE_NAME`。脚本里不写本机绝对路径，macOS / Linux 的 bash 都要能跑。
+- `setupAgentStartupPolicy: wait-for-setup`：agent 等初始化结束（成功或失败）后再启动，避免依赖还没装好就开始跑命令；初始化失败时 Orca 不会启动 agent，先看 Setup 终端的报错。
+- 三层 e2e 需要的 zhibang-bridge 二进制不在自动安装范围内：脚本只检查 `MOCK_TEST_BRIDGE_BIN` 或 `<主仓库>/../zhibang-bridge/target/debug/zhibang-bridge` 并打印提示，缺失不会让初始化失败。
+
+初始化失败（或想手动确认）时，按脚本打印的提示补齐缺的工具，然后在 worktree 根目录重跑等价命令：
+
+```text
+cd web && npm ci --no-audit --no-fund
+cargo fetch --locked
+```
+
+没有 `web/package-lock.json` 时用 `npm install --no-audit --no-fund`；没有 `Cargo.lock` 时用 `cargo fetch`。Orca 里也可以对这个仓库/worktree 重新执行 setup（等同于重跑 `orca.yaml` 的 `scripts.setup`）。
+
 ## 常用命令
 
-在项目根目录运行：
+在 worktree 根目录运行：
 
+- 初始化（等价于 `orca.yaml` 的 `scripts.setup`）：`cd web && npm ci --no-audit --no-fund`，然后回到根目录 `cargo fetch --locked`。
 - `cargo xtask run`：构建前端并以 debug 启动本地演示，默认 <http://127.0.0.1:3000>，账号 `admin` / `demo-sales-admin`。
 - `cargo xtask build`：构建前后端，产物 ZIP 输出到 `dist/`。
 - `cargo fmt --check`：格式检查。
@@ -22,7 +54,7 @@
 - `scripts/ci.sh`：本地强制检查，依次跑格式、clippy（warning 数不得超过 4 条既有基线）、Rust 测试、前端构建与 SSR 冒烟、mock 单测、强制三层 e2e；任一步失败立即非零退出并打印失败步骤。
 - Windows 本地联调：`./mock/start-local.ps1`，同时启动开单页和模拟智邦。
 
-提交前在仓库根目录运行 `scripts/ci.sh`。该脚本覆盖 `cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`、前端构建、前端 SSR 冒烟、mock 单测和 `MOCK_TEST_REQUIRE_BRIDGE=1` 的三层 e2e；不能运行全量脚本时，至少跑 `cargo fmt --check`、`cargo test` 和前端构建，改动涉及模拟接口或页面组件时再补对应 Node 测试。
+提交前在 worktree 根目录运行 `scripts/ci.sh`。该脚本覆盖 `cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`、前端构建、前端 SSR 冒烟、mock 单测和 `MOCK_TEST_REQUIRE_BRIDGE=1` 的三层 e2e；不能运行全量脚本时，至少跑 `cargo fmt --check`、`cargo test` 和前端构建，改动涉及模拟接口或页面组件时再补对应 Node 测试，并把没跑的原因写进 PR。
 
 ## 代码地图
 
@@ -64,7 +96,9 @@
 
 ## 修改约定
 
-- 用户未明确要求时不要 `git commit`、不要改写历史提交。
+- 只能在 PR 里改：分支推自己的 worktree 分支，不直接推 `main`。作者不得自审、自 Approve，合并只能由用户本人操作。
+- 除任务明确要求提交或开 PR 外，不要自行 `git commit`，不要改写历史提交。
+- 提交前按 [CONTRIBUTING.md](CONTRIBUTING.md) 在 worktree 根目录跑 `scripts/ci.sh`；跑不了全量的按该文件列出的最小集合执行，并在 PR 的「测试记录」里写明原因，不得把未跑的检查写成已通过。
 - 不把智邦凭据、生产客户数据、数据库文件或导出的业务数据写进代码、测试、日志或文档。
 - 改后端接口时同步检查前端调用、mock、测试和 `docs/user-guide.md` / `docs/deployment.md` 等相关说明。
 - 改前端交互时复用 `web/src/ui.jsx` 的现有组件和 `ui.css` 的样式变量/类，保持现有中文文案风格。

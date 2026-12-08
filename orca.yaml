@@ -1,0 +1,208 @@
+# Orca 仓库配置。
+#
+# scripts.setup 在 Orca 每次新建本仓库的 worktree 时自动执行（仓库设置
+# setupRunPolicy=run-by-default）：只做「环境自检 + 装依赖 + 预热」，不启动服务、
+# 不跑完整构建、不跑测试，可重复执行。
+#
+# 执行环境：在新 worktree 根目录、用 shell 执行；可用变量
+#   ORCA_ROOT_PATH       主仓库路径
+#   ORCA_WORKTREE_PATH   新 worktree 绝对路径
+#   ORCA_WORKSPACE_NAME  worktree 名称
+#
+# setupAgentStartupPolicy: wait-for-setup 表示 agent 等初始化结束（成功或失败）
+# 后再启动，避免依赖没装好就开始跑命令。
+
+scripts:
+  setup: |
+    set -euo pipefail
+
+    # 失败时把出错命令和手工重跑方式打出来，便于在 Setup 终端里定位。
+    on_error() {
+      printf '!! 初始化失败（退出码 %s）：%s\n' "$?" "${BASH_COMMAND}" >&2
+      printf '   按上面的提示补齐环境后重跑；等价的手工命令见 AGENTS.md「自动初始化」。\n' >&2
+    }
+    trap on_error ERR
+
+    worktree_root="${ORCA_WORKTREE_PATH:-$PWD}"
+    if [ ! -d "$worktree_root" ]; then
+      printf '!! 初始化失败：worktree 目录不存在：%s\n' "${worktree_root}" >&2
+      exit 1
+    fi
+    cd "$worktree_root"
+
+    if [ -n "${ORCA_ROOT_PATH:-}" ]; then
+      repo_root="${ORCA_ROOT_PATH}"
+    elif [ -e .git ]; then
+      repo_root="$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "${worktree_root}")"
+    else
+      repo_root="${worktree_root}"
+    fi
+
+    note() { printf '!! %s\n' "$*" >&2; }
+
+    # 版本比较：$1 >= $2 返回 0，只比较点分数字的前三段。
+    version_ge() {
+      local i a b
+      local -a cur need
+      IFS=. read -r -a cur <<<"$1"
+      IFS=. read -r -a need <<<"$2"
+      for i in 0 1 2; do
+        a=${cur[i]:-0}
+        b=${need[i]:-0}
+        a=${a%%[!0-9]*}
+        b=${b%%[!0-9]*}
+        a=${a:-0}
+        b=${b:-0}
+        if ((10#$a > 10#$b)); then return 0; fi
+        if ((10#$a < 10#$b)); then return 1; fi
+      done
+      return 0
+    }
+
+    printf '== Orca worktree 初始化\n'
+    printf -- '-- worktree：%s\n' "${worktree_root}"
+    if [ -n "${ORCA_WORKSPACE_NAME:-}" ]; then
+      printf -- '-- 名称：%s\n' "${ORCA_WORKSPACE_NAME}"
+    fi
+    printf -- '-- 主仓库：%s\n' "${repo_root}"
+
+    # ---------- 环境自检 ----------
+    printf '== 环境自检\n'
+    missing=0
+
+    node_version=""
+    if command -v node >/dev/null 2>&1; then
+      node_version="$(node -p 'process.versions.node' 2>/dev/null || true)"
+    fi
+    if [ -z "${node_version}" ]; then
+      note '缺少 node：未在 PATH 中找到可用的 Node.js。'
+      note '  需要 Node.js 22 或更高版本（前端用 web/build.mjs 打包）。'
+      note '  安装：https://nodejs.org/ 下载 22 LTS；macOS 也可 brew install node@22。'
+      note '  CentOS 7 等 glibc 2.17 系统请用 unofficial-builds 的 glibc-217 构建（见 README）。'
+      missing=1
+    elif ! version_ge "${node_version}" 22; then
+      note "Node.js 版本过低：当前 ${node_version}，需要 22 或更高版本。"
+      note '  升级：https://nodejs.org/ 下载 22 LTS，或用 nvm install 22 && nvm use 22。'
+      missing=1
+    fi
+
+    npm_version=""
+    if command -v npm >/dev/null 2>&1; then
+      npm_version="$(npm -v 2>/dev/null || true)"
+    fi
+    if [ -z "${npm_version}" ]; then
+      note '缺少 npm：未在 PATH 中找到 npm（Node.js 通常随包提供）。'
+      note '  安装：装好 Node.js 22 后 npm 一并可用；单独装需要 npm 10 或更高版本。'
+      missing=1
+    fi
+
+    cargo_version=""
+    if command -v cargo >/dev/null 2>&1; then
+      cargo_version="$(cargo --version 2>/dev/null | awk '{print $2}')"
+    fi
+    rustc_version=""
+    if command -v rustc >/dev/null 2>&1; then
+      rustc_version="$(rustc --version 2>/dev/null | awk '{print $2}')"
+    fi
+    if [ -z "${cargo_version}" ] || [ -z "${rustc_version}" ]; then
+      note '缺少 Rust 工具链：未在 PATH 中找到 cargo/rustc。'
+      note '  需要 rustc 1.85 或更高版本 + cargo（本项目用 Rust 2024 edition）。'
+      note '  安装：curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh 后 source "$HOME/.cargo/env"。'
+      missing=1
+    elif ! version_ge "${rustc_version}" 1.85; then
+      note "rustc 版本过低：当前 ${rustc_version}，需要 1.85 或更高版本（Rust 2024 edition）。"
+      note '  升级：rustup update stable（或 rustup toolchain install 1.85 && rustup default 1.85）。'
+      missing=1
+    fi
+
+    curl_version=""
+    if command -v curl >/dev/null 2>&1; then
+      curl_version="$(curl --version 2>/dev/null | awk 'NR==1 {print $2}')"
+    fi
+    if [ -z "${curl_version}" ]; then
+      note '缺少 curl：智邦接口经 curl 调用，zhibang-bridge 也依赖它。'
+      note '  安装：macOS 自带或 brew install curl；Debian/Ubuntu apt-get install -y curl；CentOS yum install -y curl。'
+      missing=1
+    fi
+
+    if [ "${missing}" -ne 0 ]; then
+      note '环境自检未通过：请先按上面的提示补齐工具，再重跑初始化。'
+      note "  手工重跑：cd ${worktree_root}/web && npm ci --no-audit --no-fund"
+      note "             cd ${worktree_root} && cargo fetch --locked"
+      exit 1
+    fi
+    printf -- '-- 通过：node %s / npm %s / rustc %s / cargo %s / curl %s\n' \
+      "${node_version}" "${npm_version}" "${rustc_version}" "${cargo_version}" "${curl_version}"
+
+    # ---------- 前端依赖 ----------
+    printf '== 安装前端依赖（web/）\n'
+    (
+      cd web
+      if [ -f package-lock.json ]; then
+        npm ci --no-audit --no-fund
+      else
+        npm install --no-audit --no-fund
+      fi
+    )
+
+    # ---------- Rust 依赖 ----------
+    printf '== 预热 Rust 依赖（cargo fetch）\n'
+    lock_before=""
+    if [ -f Cargo.lock ]; then
+      lock_before="$(git hash-object Cargo.lock 2>/dev/null || cksum Cargo.lock | awk '{print $1}')"
+      cargo fetch --locked || {
+        note 'cargo fetch --locked 失败：Cargo.lock 可能已过期（例如改了依赖没同步 lockfile）。'
+        note '  先在 worktree 根目录执行 cargo fetch 更新并提交 Cargo.lock，再重试 --locked。'
+        exit 1
+      }
+    else
+      cargo fetch
+    fi
+    if [ -n "${lock_before}" ]; then
+      lock_after="$(git hash-object Cargo.lock 2>/dev/null || cksum Cargo.lock | awk '{print $1}')"
+      if [ "${lock_before}" != "${lock_after}" ]; then
+        note '注意：cargo fetch 改动了 Cargo.lock，请检查后随本次改动一起提交。'
+      fi
+    fi
+
+    # ---------- 三层 e2e 的 bridge 二进制（只提示，不失败） ----------
+    printf '== 检查三层 e2e 的 zhibang-bridge 二进制\n'
+    bridge_bin=""
+    if [ -n "${MOCK_TEST_BRIDGE_BIN:-}" ]; then
+      if [ -f "${MOCK_TEST_BRIDGE_BIN}" ]; then
+        bridge_bin="${MOCK_TEST_BRIDGE_BIN}"
+      else
+        note "MOCK_TEST_BRIDGE_BIN 指向的文件不存在：${MOCK_TEST_BRIDGE_BIN}"
+      fi
+    fi
+    if [ -z "${bridge_bin}" ]; then
+      for cand in \
+        "${repo_root}/../zhibang-bridge/target/debug/zhibang-bridge" \
+        "${repo_root}/../zhibang-bridge/target/debug/zhibang-bridge.exe"; do
+        if [ -f "${cand}" ]; then
+          bridge_bin="${cand}"
+          break
+        fi
+      done
+    fi
+    if [ -n "${bridge_bin}" ]; then
+      printf -- '-- 已找到 bridge：%s\n' "${bridge_bin}"
+    else
+      note '提示：三层 e2e 需要 MOCK_TEST_BRIDGE_BIN，未配置则 scripts/ci.sh 的 e2e 步骤会失败。'
+      note "  期望位置：\$MOCK_TEST_BRIDGE_BIN，或 ${repo_root}/../zhibang-bridge/target/debug/zhibang-bridge。"
+      note '  需要时先在 ../zhibang-bridge 执行 cargo build --locked 构建 Bridge。'
+      note '  本提示不影响依赖安装，也不让初始化失败。'
+    fi
+
+    # ---------- 摘要 ----------
+    printf '== 初始化完成\n'
+    printf -- '-- 版本：node %s / npm %s / rustc %s / cargo %s / curl %s\n' \
+      "${node_version}" "${npm_version}" "${rustc_version}" "${cargo_version}" "${curl_version}"
+    if [ -f web/package-lock.json ]; then
+      printf -- '-- 已执行：环境自检、web/ 的 npm ci --no-audit --no-fund、cargo fetch --locked\n'
+    else
+      printf -- '-- 已执行：环境自检、web/ 的 npm install --no-audit --no-fund、cargo fetch --locked\n'
+    fi
+    printf -- '-- 未执行：前端构建、Rust 构建、任何测试、服务启动（按 AGENTS.md「常用命令」单独运行）\n'
+
+setupAgentStartupPolicy: wait-for-setup
