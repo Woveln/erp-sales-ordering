@@ -131,6 +131,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   const saveTimestamps = new Map()
   let nextId = 1
   let nextLineId = 1
+  // 三层 e2e 用：记录最后一次 contract/add 的原始报文，供测试直接断言
+  // 桥接专用明细列没有进 add（mock 会静默丢弃这些键，不能只看回读）。
+  let lastContractAdd = null
 
   function legacyPage(contract, timestamp) {
     const page = {
@@ -362,6 +365,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
 
     if (!sessions.has(token)) return reply(200, { Code: 400, Msg: 'Invalid mock ZBAPI-Token' })
     if (path === paths.contractAdd) {
+      lastContractAdd = body
       const number = text(body.HTId)
       const customer = text(body.CompanyName)
       const title = text(body.Title)
@@ -442,6 +446,8 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       },
     })
   }
+  // e2e 测试钩子：返回最后一次 contract/add 收到的原始报文。
+  handle.lastContractAdd = () => lastContractAdd
   return handle
 }
 
@@ -479,6 +485,13 @@ function serve() {
           if (!record(body)) throw new Error('Expected object')
         } catch { invalid = 400; body = {} }
       }
+    }
+    // e2e 测试钩子：直接查最后一次 contract/add 的原始报文。mock 会静默丢弃
+    // 明细自定义列，所以「add 报文里没有桥接列」只能靠这份记录断言。
+    if (req.method === 'GET' && url.pathname === '/__test/last-contract-add') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ body: mock.lastContractAdd() }))
+      return
     }
     const result = mock({
       method: req.method, path: url.pathname,
