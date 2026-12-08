@@ -40,7 +40,7 @@
 3. **写入与回读**：开单输入 `Item.business_type` 随快照写入 `Line.business_type`（缺省不落字段，兼容老快照）；合同 `contract/add` 的 4102 与 Bridge 补写都取**行值**，未传时正常行回退 `normal_business_type_value`（默认「正常」）、搭赠行回退 `gift_business_type_value`（默认「赠送」）。草稿、退回重提、复制订单都沿用同一输入结构，因此行值不会在二次提交时丢失。回读核对按合同详情行 `Id` 匹配快照行，4102 与行值不一致仍记 `detail_field` 告警（不阻断关联）；Bridge 补写失败则记「明细自定义列写入失败」并提示人工补填。
 4. **搭赠行手工改**：自动搭赠行的业务类型默认「赠送」，需要改时由手工搭赠输入 `manual_terms.gifts[].business_type` 指定（行值优先于默认值）；自动搭赠仍保留「赠送」默认，避免被来源行的业务类型污染。
 
-本地 mock 智邦的 `contract.ashx?view=Add` 已返回同构的 `PageInitParams[0]`（4102 8 个选项、4089 单选项、合同头 `…3974_0` 4 个选项），并支持 `GET /__test/add-page-broken?on=1` 切到无 `PageInitParams` 的失败页，供 Bridge 502 与开单侧降级用例使用。若部署的 Bridge 二进制还没有 `/v1/fields` 路由，开单侧会按上面的 `degraded` 路径工作，三层 e2e 里实时选项断言标记为「等 Bridge PR 合并后启用」，不影响写路径验证。
+本地 mock 智邦的 `contract.ashx?view=Add` 已返回同构的 `PageInitParams[0]`（4102 8 个选项、4089 单选项、合同头 `…3974_0` 4 个选项），并支持 `GET /__test/add-page-broken?on=1` 切到无 `PageInitParams` 的失败页，供 Bridge 502 与开单侧降级用例使用。开单侧按设计兼容两种 Bridge：`feat/field-options` 及之后的 Bridge 提供 `/v1/fields` 时，三层 e2e 会实测 8 个选项、404 `field_not_found`、502 `upstream_error` 与 stale 回退；更旧的 Bridge 没有该路由时，开单侧退回上面的 `degraded` 两项兜底，仍不影响开单与写路径。部署前建议用 `GET {Bridge}/v1/fields/sysIcusIInheritIdIidI4102/options` 确认该路由可用。
 
 
 ## 实测结论：4102/IsGift 被静默忽略，五个桥接列会让智邦 NRE 拒单
