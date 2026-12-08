@@ -85,11 +85,33 @@ export function restoredBusinessType(line) {
  * 规则重算、manual_terms.gifts 恢复，避免同一条赠品恢复两次。
  * row_key 缺失时由调用方补，保持行身份逻辑。
  */
-export function restoredSalesItems(lines) {
+export function restoredSalesItems(lines, manual = null) {
+  // 旧快照的 items 赠品行可能没有 row_key。先按商品/数量/单位/运费消费掉
+  // manual_terms.gifts 里对应的旧手工搭赠，剩下的 gift 行才按 items 赠品恢复；
+  // 规则自动搭赠仍由规则重算，不能混进 items。
+  const legacyGifts = Array.isArray(manual?.gifts) ? manual.gifts.slice() : []
+  const takeLegacyGift = line => {
+    const index = legacyGifts.findIndex(gift =>
+      Number(gift?.product_id) === Number(line?.product_id)
+      && Number(gift?.quantity) === Number(line?.quantity)
+      // 旧 Gift 可能没有 unit_id/运费字段，不能拿缺失值当不匹配。
+      && (gift?.unit_id == null || line?.unit_id == null
+        || Number(gift.unit_id) === Number(line.unit_id))
+      && (gift?.freight_unit_cents == null || line?.freight_unit_cents == null
+        || Number(gift.freight_unit_cents) === Number(line.freight_unit_cents)))
+    if (index < 0) return false
+    legacyGifts.splice(index, 1)
+    return true
+  }
   return (Array.isArray(lines) ? lines : [])
-    // 新表示的手工赠品留在 items 并带 row_key；规则自动搭赠/旧 manual_terms 赠品
-    // 没有 row_key，分别由规则重算和 manual_terms.gifts 恢复。
-    .filter(line => !line?.gift || line?.row_key)
+    .filter(line => {
+      if (!line?.gift) return true
+      if (line?.row_key) return true
+      // 没有 rule_source 的旧赠品可能是新表示的 items 行；有其它 rule_source 的
+      // 才是规则自动搭赠，应由规则重算而不是恢复成 items。
+      if (line?.rule_source && line.rule_source !== 'manual') return false
+      return !takeLegacyGift(line)
+    })
     .map(line => ({
       product_id: line.product_id,
       product: line,

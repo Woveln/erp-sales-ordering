@@ -24,35 +24,54 @@ const items = [
 ]
 
 test('collectLineErrors 优先按 index 定位，并用 product_id 核对', () => {
-  const { byProduct, unplaced } = collectLineErrors([
+  const { byRow, unplaced } = collectLineErrors([
     { index: 1, product_id: 22, code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' },
     { index: 0, product_id: 11, code: 'zero_price', message: '零价商品只能作为搭赠' },
   ], items)
   assert.deepEqual(unplaced, [])
-  assert.equal(byProduct.get(22).message, '该单位暂无价格，请改选单位')
-  assert.equal(byProduct.get(11).code, 'zero_price')
+  assert.equal(byRow.get('row-1').message, '该单位暂无价格，请改选单位')
+  assert.equal(byRow.get('row-0').code, 'zero_price')
 })
 
 test('collectLineErrors 的 index 与 product_id 对不上时按 product_id 回退', () => {
-  const { byProduct, unplaced } = collectLineErrors([
+  const { byRow, unplaced } = collectLineErrors([
     { index: 0, product_id: 22, message: '该单位暂无价格，请改选单位' },
   ], items)
   assert.deepEqual(unplaced, [])
-  assert.equal(byProduct.get(22).message, '该单位暂无价格，请改选单位')
+  assert.equal(byRow.get('row-1').message, '该单位暂无价格，请改选单位')
+})
+
+test('collectLineErrors 按行身份定位，同商品一条错行不连带有效行', () => {
+  const sameProduct = [
+    { product_id: 1, row_key: 'bad-normal', quantity: 0 },
+    { product_id: 1, row_key: 'good-gift', business_type: '赠送', quantity: 3 },
+  ]
+  const { byRow, unplaced } = collectLineErrors([
+    { index: 0, product_id: 1, code: 'quantity_invalid', message: '数量须大于 0' },
+  ], sameProduct)
+  assert.deepEqual(unplaced, [])
+  assert.deepEqual([...byRow.keys()], ['bad-normal'])
+  assert.equal(byRow.has('good-gift'), false)
+  // 旧响应没有可用 index 时才按 product_id 回退到第一条，不扩散到同商品另一行。
+  const legacy = collectLineErrors([{ product_id: 1, message: '数量须大于 0' }], sameProduct)
+  assert.deepEqual([...legacy.byRow.keys()], ['bad-normal'])
+  // 只有一条失败行时不能判成「全部未计价」，否则有效赠品行会被搭赠占位隐藏。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [],
+    items: sameProduct, lineErrorsByRow: byRow }), '')
 })
 
 test('collectLineErrors 把定位不到行的错误留给整单提示', () => {
-  const { byProduct, unplaced } = collectLineErrors([
+  const { byRow, unplaced } = collectLineErrors([
     { index: 9, product_id: 99, message: '订单不可为空' },
     { product_id: 11, message: '   ' },
   ], items)
-  assert.equal(byProduct.size, 0)
+  assert.equal(byRow.size, 0)
   assert.deepEqual(unplaced, [{ code: null, message: '订单不可为空' }])
 })
 
 test('collectLineErrors 容忍缺失的 line_errors（旧后端契约）', () => {
-  assert.deepEqual(collectLineErrors(undefined, items), { byProduct: new Map(), unplaced: [] })
-  assert.deepEqual(collectLineErrors(null, []), { byProduct: new Map(), unplaced: [] })
+  assert.deepEqual(collectLineErrors(undefined, items), { byRow: new Map(), unplaced: [] })
+  assert.deepEqual(collectLineErrors(null, []), { byRow: new Map(), unplaced: [] })
 })
 
 test('linePriceState 只认本次试算结果，试算失败不回退默认单位价', () => {
@@ -83,24 +102,24 @@ test('#16 方案 B：失败行显示「待修复」，合法行不因别的行�
 })
 
 test('#16 方案 B：全部行未计价时搭赠区给占位说明，不整块消失', () => {
-  const allFailed = new Map([[11, { message: '该单位暂无价格，请改选单位' }], [22, { message: '数量非法' }]])
-  const partial = new Map([[22, { message: '数量非法' }]])
+  const allFailed = new Map([['row-0', { message: '该单位暂无价格，请改选单位' }], ['row-1', { message: '数量非法' }]])
+  const partial = new Map([['row-1', { message: '数量非法' }]])
   assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [],
-    items, lineErrorsByProduct: allFailed }), '试算未完成，搭赠明细暂不显示。')
+    items, lineErrorsByRow: allFailed }), '试算未完成，搭赠明细暂不显示。')
   // 还有合法行时自动搭赠照常渲染，不占位。
   assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [],
-    items, lineErrorsByProduct: partial }), '')
+    items, lineErrorsByRow: partial }), '')
   // 有赠品行时永远不占位。
   assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready',
-    giftLines: [{ product_id: 33, gift: true }], items, lineErrorsByProduct: allFailed }), '')
+    giftLines: [{ product_id: 33, gift: true }], items, lineErrorsByRow: allFailed }), '')
   // 整单失败时已知手工赠品会给占位；已知上一次试算没有赠品（lastGiftCount: 0）才不占位。
   assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
-    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]), lastGiftCount: 0 }),
+    items, lineErrorsByRow: new Map(), manualGiftIds: new Set([33]), lastGiftCount: 0 }),
   '试算未完成，搭赠明细暂不显示。')
   assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
-    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set(), lastGiftCount: 0 }), '')
+    items, lineErrorsByRow: new Map(), manualGiftIds: new Set(), lastGiftCount: 0 }), '')
   assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'loading', giftLines: [],
-    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]), lastGiftCount: 0 }), '')
+    items, lineErrorsByRow: new Map(), manualGiftIds: new Set([33]), lastGiftCount: 0 }), '')
 })
 
 test('#16 复审二：搭赠记忆只对同一客户/商品/数量/单位上下文有效', () => {
@@ -175,17 +194,17 @@ test('#16 P2-1：自动搭赠在整单错误时的占位与恢复', () => {
   // 2) 输入超过商品金额的整单优惠后后端整单 400：没有赠品行，但按上次成功试算的
   //    搭赠行数给占位，纯自动搭赠也适用（复审 P2-1 的场景）。
   assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
-    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set(), lastGiftCount: 1 }),
+    items, lineErrorsByRow: new Map(), manualGiftIds: new Set(), lastGiftCount: 1 }),
   '试算未完成，搭赠明细暂不显示。')
   // 还没有任何成功试算结果时状态未知，自动搭赠无法排除，同样给通用占位。
   assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
-    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set() }),
+    items, lineErrorsByRow: new Map(), manualGiftIds: new Set() }),
   '试算未完成，搭赠明细暂不显示。')
   // 3) 改回合法优惠、重新试算成功：赠品行恢复，占位消失。
   assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [autoGift], items }), '')
   // 已知上一次试算确认没有赠品时，整单错误不再无端占位。
   assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
-    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set(), lastGiftCount: 0 }), '')
+    items, lineErrorsByRow: new Map(), manualGiftIds: new Set(), lastGiftCount: 0 }), '')
 })
 
 test('#16 方案 B：提交按钮在未计价时保持禁用并给出可读原因', () => {
@@ -741,7 +760,17 @@ test('草稿恢复与退回重提的行值进入试算/提交 items[]', () => {
   // 规则自动搭赠/旧手工搭赠不占 items，分别由规则重算与 manual_terms.gifts 恢复。
   const ruleGift = { product_id: 8, quantity: 1, gift: true, rule_source: 'rule' }
   const manualGift = { product_id: 7, quantity: 1, gift: true, rule_source: 'manual' }
-  assert.deepEqual(restoredSalesItems([draftLine, ruleGift, manualGift]).map(item => item.product_id), [1])
+  const legacyManual = { gifts: [{ product_id: 7, quantity: 1 }] }
+  assert.deepEqual(restoredSalesItems([draftLine, ruleGift, manualGift], legacyManual)
+    .map(item => item.product_id), [1])
+  // 旧快照没有 row_key 的 items 赠品仍要恢复；旧 manual_terms.gifts 对应的行不重复恢复。
+  const legacyItemGift = { product_id: 2, quantity: 3, gift: true, rule_source: 'manual',
+    business_type: '赠送', unit_id: 7, freight_unit_cents: 125 }
+  const savedManualGift = { product_id: 3, quantity: 1, gift: true, rule_source: 'manual',
+    business_type: '赠送' }
+  assert.deepEqual(restoredSalesItems([legacyItemGift, savedManualGift],
+    { gifts: [{ product_id: 3, quantity: 1 }] })
+    .map(item => [item.product_id, item.quantity, item.business_type]), [[2, 3, '赠送']])
 
   const returnedLine = { product_id: 1, quantity: 10, business_type: '补损' }
   const returnedItems = restoredSalesItems([returnedLine])
@@ -795,7 +824,7 @@ test('复制订单/退回重提恢复：items 赠品留 items，旧 manual_terms
     },
   }
   // 新的 items 赠品行随行恢复；旧手工赠品仍从 manual_terms.gifts 恢复，二者不合并。
-  const restored = restoredSalesItems(snapshot.lines)
+  const restored = restoredSalesItems(snapshot.lines, snapshot.manual_terms)
   assert.deepEqual(restored.map(item => [item.product_id, item.quantity, item.business_type]),
     [[1, 1, '赠送'], [1, 2, '正常']])
   assert.deepEqual(snapshot.manual_terms.gifts.map(giftInput), [{

@@ -1,6 +1,6 @@
 import { Fragment } from 'react'
 import { moneyText, contractDetailFields, contractDetailOf, freightLineText, freightSourceLabel,
-  giftPlaceholderText, lineContractTotals, lineFreightOf, linePriceState, linePriceText,
+  giftPlaceholderText, lineContractTotals, lineFreightOf, linePriceState, linePriceText, lineRowKey,
   priceSourceClass, priceSourceHint, canRemoveGiftLine } from './order-lines.js'
 import { businessTypeChoices, businessTypeNotice, businessTypeSelection, effectiveBusinessType,
   DEFAULT_GIFT_BUSINESS_TYPE, giftBusinessTypeOf, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
@@ -60,7 +60,7 @@ function LineBusinessTypeSelect({ label, busy = false, value = '', gift = false,
  */
 export function OrderLinesTable({
   items = [], quote = null, quoteReady = false, quoteStatus = null, busy = false,
-  lineErrorsByProduct = new Map(), lastGiftCount = null, expandedLines = {}, onToggleDetail,
+  lineErrorsByRow = new Map(), lastGiftCount = null, expandedLines = {}, onToggleDetail,
   onChangeLine, onRemove, manualGiftIds = new Set(), onRemoveGift,
   businessTypeOptions = FALLBACK_BUSINESS_TYPES, businessTypeStatus = null,
   onRetryBusinessTypes = null, onChangeGiftBusinessType = null, giftBusinessTypes = null,
@@ -82,7 +82,7 @@ export function OrderLinesTable({
   // 试算没完成时搭赠区不能整块消失（Issue #16），算不出时给一行占位说明。
   // lastGiftCount 是最近一次成功试算的搭赠行数，整单失败时用于判断自动搭赠是否需要占位。
   const giftPlaceholder = giftPlaceholderText({ quoteReady, quoteStatus, giftLines, items,
-    lineErrorsByProduct, manualGiftIds, lastGiftCount })
+    lineErrorsByRow, manualGiftIds, lastGiftCount })
   return <>
     {businessNotice.text && <div className={'business-type-notice is-' + businessNotice.tone}
       role={businessNotice.tone === 'error' ? 'alert' : 'status'}>
@@ -110,7 +110,7 @@ export function OrderLinesTable({
         {items.map((item, index) => {
           // 行 key 不依赖 product_id 唯一：同一商品允许正常行 + 多条赠品行，
           // row_key 才是明细行的身份；旧数据没有时退回 index 占位。
-          const rowKey = item.row_key ?? 'row-' + index
+          const rowKey = lineRowKey(item, index)
           const declaredGift = effectiveBusinessType({ value: item.business_type, gift: false })
             === DEFAULT_GIFT_BUSINESS_TYPE
           const quoteLine = quoteReady && quote
@@ -121,7 +121,7 @@ export function OrderLinesTable({
           const giftItem = declaredGift || !!quoteLine?.gift
           const priceState = linePriceState({ quoteReady, quoteStatus, quoteLine })
           // 逐行降级：合法行照常给价，失败行给「待修复」而不是裸「—」。
-          const lineError = lineErrorsByProduct.get(item.product_id) ?? null
+          const lineError = lineErrorsByRow.get(rowKey) ?? null
           const priceText = linePriceText({ quoteReady, quoteStatus, quoteLine, lineError })
           // 价格来源只靠颜色区分，原因收进悬浮提示，不再占行位。
           const sourceHint = quoteReady && !lineError ? priceSourceHint(quoteLine) : ''

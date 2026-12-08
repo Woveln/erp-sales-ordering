@@ -1068,7 +1068,7 @@ function restoredOrderInput(snapshot, base) {
   const restored = {
     ...base,
     request_id: randomUUID(),
-    items: orderItemsInput(restoredSalesItems(snapshot.lines)),
+    items: orderItemsInput(restoredSalesItems(snapshot.lines, snapshot.manual_terms)),
   }
   if (snapshot.manual_terms) {
     restored.manual_terms = {

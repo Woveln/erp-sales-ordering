@@ -6628,6 +6628,164 @@ async fn item_gift_reports_as_manual_and_does_not_duplicate_on_copy() {
     );
 }
 
+/// 第四轮复审：旧请求形状不带 row_key 时，快照必须补发身份，复制/退回重提才能
+/// 按行恢复赠品的数量、单位和手填运费，且不与 manual_terms.gifts 重复。
+#[tokio::test]
+async fn item_gift_without_row_key_keeps_identity_through_copy_and_resubmit() {
+    let (router, cookie, _db, _auth) = admin_app().await;
+    let base = json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 1,
+        "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+        "items": [
+            {"product_id": 1, "quantity": 2},
+            {"product_id": 1, "quantity": 2, "business_type": "赠送", "freight_unit_cents": 125}
+        ]
+    });
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(base.clone()), Some(&cookie)).await,
+    )
+    .await;
+    let gift_key = quote["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["gift"] == true)
+        .and_then(|line| line["row_key"].as_str())
+        .expect("缺 row_key 的赠送行也应在试算结果里补发身份")
+        .to_owned();
+    let mut create = base;
+    create["expected"] = quote;
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let id = created["order"]["id"].as_str().unwrap().to_string();
+    let root = format!("/api/orders/{id}");
+
+    let detail = body_json(respond_with_cookie(&router, &root, None, Some(&cookie)).await).await;
+    let snapshot = &detail["snapshot"];
+    let gift_line = snapshot["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["gift"] == true)
+        .expect("成单快照应保留赠品行");
+    assert_eq!(gift_line["row_key"], gift_key);
+    assert_eq!(gift_line["quantity"], 2);
+    assert_eq!(gift_line["freight_unit_cents"], 125);
+    assert_eq!(gift_line["freight_cents"], 250);
+
+    let item_from_line = |line: &Value| {
+        json!({
+            "product_id": line["product_id"],
+            "quantity": line["quantity"],
+            "row_key": line["row_key"],
+            "unit_id": line["unit_id"],
+            "business_type": line["business_type"],
+            "note": line["note"],
+            "points": line["points"],
+            "freight_unit_cents": line["freight_unit_cents"],
+        })
+    };
+    let copied_items: Vec<Value> = snapshot["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(item_from_line)
+        .collect();
+    let copied = json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 1,
+        "header": snapshot["header"],
+        "items": copied_items,
+        "manual_terms": snapshot["manual_terms"],
+    });
+    let copied_quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(copied.clone()), Some(&cookie)).await,
+    )
+    .await;
+    let copied_gift = copied_quote["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["gift"] == true)
+        .expect("复制后仍应保留赠品行");
+    assert_eq!(copied_gift["row_key"], gift_key);
+    assert_eq!(copied_gift["quantity"], 2);
+    assert_eq!(copied_gift["freight_cents"], 250);
+    assert_eq!(
+        copied_quote["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|line| line["gift"] == true)
+            .count(),
+        1,
+        "复制不能把同一赠品恢复两次"
+    );
+
+    // 全单赠送复制：只带快照里的赠品行，也应保留身份、数量、单位与运费。
+    let all_gift = json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 1,
+        "header": snapshot["header"],
+        "items": [item_from_line(gift_line)],
+        "manual_terms": snapshot["manual_terms"],
+    });
+    let all_gift_quote =
+        body_json(respond_with_cookie(&router, "/api/quote", Some(all_gift), Some(&cookie)).await)
+            .await;
+    assert_eq!(all_gift_quote["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(all_gift_quote["lines"][0]["row_key"], gift_key);
+    assert_eq!(all_gift_quote["lines"][0]["gift"], true);
+    assert_eq!(all_gift_quote["lines"][0]["quantity"], 2);
+    assert_eq!(all_gift_quote["lines"][0]["freight_cents"], 250);
+
+    // 退回重提：仍然从同一份快照身份恢复，不新增第二条赠品。
+    let returned = body_json(
+        respond_with_cookie(
+            &router,
+            &format!("{root}/actions"),
+            Some(json!("return")),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let revision = returned["order"]["return_revision"].as_i64().unwrap();
+    let mut revise = copied;
+    revise["request_id"] = json!(Uuid::new_v4().to_string());
+    revise["expected"] = copied_quote;
+    let resubmitted = body_json(
+        respond_with_cookie(
+            &router,
+            &format!("{root}/resubmit"),
+            Some(json!({"return_revision": revision, "input": revise})),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let resubmitted_gift = resubmitted["snapshot"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["gift"] == true)
+        .expect("退回重提后赠品行不能丢");
+    assert_eq!(resubmitted_gift["row_key"], gift_key);
+    assert_eq!(resubmitted_gift["quantity"], 2);
+    assert_eq!(resubmitted_gift["freight_cents"], 250);
+    assert_eq!(
+        resubmitted["snapshot"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|line| line["gift"] == true)
+            .count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn resubmitting_a_returned_order_records_manual_freight_once() {
     let (router, cookie, db, _auth) = admin_app().await;

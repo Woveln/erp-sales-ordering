@@ -4,13 +4,20 @@
 // 后端契约：试算/提交失败可带 `line_errors: [{ index, product_id, code, message }]`。
 // 该字段是可选增强，缺失时前端回退到顶层 `error` 字符串，两种响应都要能跑。
 
+/** 明细行的稳定身份：新行带 row_key，旧行沿用主表相同的 row-序号 回退。 */
+export function lineRowKey(item, index) {
+  const key = item?.row_key
+  return key == null || String(key).trim() === '' ? 'row-' + index : String(key)
+}
+
 /**
  * 把行级错误匹配到明细行。
- * 优先用 `index`（提交的 items 顺序）定位，并核对 product_id；
- * 对不上再按 product_id 查找；都定位不到才算整单错误。
+ * 优先用 `index`（提交的 items 顺序）定位并核对 product_id，再按该行的 row_key
+ * 落到唯一一行；同一商品多行时不能按 product_id 汇总，否则一条错行会连带另一条。
+ * 只有旧响应无法按 index 定位时才回退 product_id 的第一条。
  */
 export function collectLineErrors(lineErrors, items) {
-  const byProduct = new Map()
+  const byRow = new Map()
   const unplaced = []
   const errors = Array.isArray(lineErrors) ? lineErrors : []
   for (const raw of errors) {
@@ -19,17 +26,20 @@ export function collectLineErrors(lineErrors, items) {
     const productId = Number(raw?.product_id)
     const index = Number(raw?.index)
     const indexed = Number.isInteger(index) && index >= 0 && index < items.length ? items[index] : null
-    const item = indexed && Number(indexed.product_id) === productId
-      ? indexed
-      : items.find(entry => Number(entry.product_id) === productId)
+    let item = indexed && Number(indexed.product_id) === productId ? indexed : null
+    let rowIndex = item ? index : -1
+    if (!item) {
+      rowIndex = items.findIndex(entry => Number(entry.product_id) === productId)
+      if (rowIndex >= 0) item = items[rowIndex]
+    }
     if (!item) {
       unplaced.push({ code: raw?.code ?? null, message })
       continue
     }
-    const id = Number(item.product_id)
-    if (!byProduct.has(id)) byProduct.set(id, { code: raw?.code ?? null, message })
+    const key = lineRowKey(item, rowIndex)
+    if (!byRow.has(key)) byRow.set(key, { code: raw?.code ?? null, message })
   }
-  return { byProduct, unplaced }
+  return { byRow, unplaced }
 }
 
 /**
@@ -42,7 +52,7 @@ export function topLevelErrorText(message, lineErrors, items = null) {
   const entries = Array.isArray(lineErrors) ? lineErrors : []
   // 与任一行级提示相同原因的顶层文案不再重复；items 传入时只排除「已落到行」的提示。
   // items 必须是数组：早期误把数量传进来会抛 TypeError，整块结算区提示一起消失。
-  const shown = Array.isArray(items) ? collectLineErrors(entries, items).byProduct : entries
+  const shown = Array.isArray(items) ? collectLineErrors(entries, items).byRow : entries
   const lineMessages = [...shown.values()].map(entry => entry.message)
   return summary && !lineMessages.includes(summary) ? summary : ''
 }
@@ -125,11 +135,11 @@ export function rememberedGiftCount({ lastGiftCount = null, lastGiftContext = nu
  * `lastGiftCount` 必须来自 `rememberedGiftCount`，不能直接用上一次成功试算的数字。
  */
 export function giftPlaceholderText({ quoteReady = false, quoteStatus = null, giftLines = [],
-  items = [], lineErrorsByProduct = null, manualGiftIds = null, lastGiftCount = null } = {}) {
+  items = [], lineErrorsByRow = null, manualGiftIds = null, lastGiftCount = null } = {}) {
   if (Array.isArray(giftLines) && giftLines.length) return ''
-  const failed = lineErrorsByProduct instanceof Map ? lineErrorsByProduct : new Map()
+  const failed = lineErrorsByRow instanceof Map ? lineErrorsByRow : new Map()
   if (quoteReady) {
-    const allFailed = items.length > 0 && items.every(item => failed.has(Number(item.product_id)))
+    const allFailed = items.length > 0 && items.every((item, index) => failed.has(lineRowKey(item, index)))
     return allFailed ? '试算未完成，搭赠明细暂不显示。' : ''
   }
   if (quoteStatus !== 'error') return ''

@@ -203,13 +203,15 @@ test('开单请求路径：恢复映射带 business_type，试算/提交/草稿�
   const lineTypes = readFileSync(new URL('./src/line-business-types.js', import.meta.url), 'utf8')
   // 草稿/退回重提/复制共用的恢复映射在模块里保留每行 business_type。
   assert.match(lineTypes, /business_type: effectiveBusinessType\(\{ value: line\.business_type, gift: !!line\.gift \}\)/)
-  assert.match(source, /const \[items, setItems\] = useState\(\(\) => restoredSalesItems\(draft\?\.items \?\? copyFrom\?\.snapshot\.lines/)
+  assert.match(source, /const \[items, setItems\] = useState\(\(\) => restoredSalesItems\(\s*draft\?\.items \?\? copyFrom\?\.snapshot\.lines \?\? \[\],/)
+  assert.match(source, /draft\?\.manual_terms \?\? copyFrom\?\.snapshot\.manual_terms/)
   // 试算与提交共用 input() 的 orderItemsInput(items)；草稿保存用同一行构造 salesItemInput。
   assert.match(source, /const itemInput = salesItemInput/)
   assert.match(source, /items: orderItemsInput\(items\)/)
   assert.match(source, /items: items\.map\(item => \(\{ \.\.\.salesItemInput\(item\)/)
   // items 赠品行随行恢复；规则自动搭赠/旧手工搭赠仍由各自通道恢复。
-  assert.match(lineTypes, /filter\(line => !line\?\.gift \|\| line\?\.row_key\)/)
+  assert.match(lineTypes, /if \(line\?\.row_key\) return true/)
+  assert.match(lineTypes, /return !takeLegacyGift\(line\)/)
   assert.match(source, /\(item\.row_key \?\? item\.product_id\) === rowKey/)
   assert.match(source, /manualPriceForGiftSwitch\(previous, items, target\)/)
   assert.match(source, /items\.filter\(item => item\.business_type !== '赠送'\)/)
@@ -326,6 +328,18 @@ test('#16 方案 B：一行未计价时合法行照常显示价格，失败行�
   assert.match(html, /class="line-problem" role="alert">该单位暂无价格，请改选单位/)
   // 还有合法行时不出现搭赠占位（本来就没有赠品）。
   assert.doesNotMatch(html, /搭赠明细暂不显示/)
+})
+
+test('第四轮复审：同商品一行错一行对，只错行显示错误', () => {
+  const html = ui.renderOrderLinesSameProductPartialError()
+  // 只有数量非法的正常行有错误提示与「待修复」。
+  assert.equal((html.match(/class="line-problem"/g) ?? []).length, 1)
+  assert.equal((html.match(/>待修复</g) ?? []).length, 1)
+  assert.match(html, /class="line-problem" role="alert">数量须大于 0/)
+  // 同商品的合法赠品行仍按搭赠显示，并能展开合同明细。
+  assert.match(html, /class="gift-tag">搭赠/)
+  assert.match(html, /class="line-detail-row"/)
+  assert.match(html, /合同明细|业务类型/)
 })
 
 test('#16 复审 P2-1：整单错误时自动搭赠也有占位，不是整块消失', () => {

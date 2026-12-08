@@ -165,7 +165,9 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [freightMode, setFreightMode] = useState(draft?.freight_mode ?? copyFrom?.snapshot.freight_mode ?? '')
   // 草稿恢复/复制/退回重提共用同一映射：每行 business_type 与手填运费原样恢复，
   // 旧数据没有业务类型时正常行按「正常」。row_key 缺失时补发，保证行身份稳定。
-  const [items, setItems] = useState(() => restoredSalesItems(draft?.items ?? copyFrom?.snapshot.lines ?? [])
+  const [items, setItems] = useState(() => restoredSalesItems(
+    draft?.items ?? copyFrom?.snapshot.lines ?? [],
+    draft?.manual_terms ?? copyFrom?.snapshot.manual_terms)
     .map(item => ({ ...item, row_key: item.row_key ?? newRowKey() })))
   const restoredKey = items.map(item => item.product_id).join(',')
   // 草稿恢复/复制开单时快照行不含销售单位字典，按商品重新拉取详情补全，
@@ -316,8 +318,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   // 请求失败时的行级错误仍走 state；两种来源都落到同一套行级显示。
   const quoteLineErrors = quoteReady && Array.isArray(quote?.line_errors) ? quote.line_errors : []
   const activeLineErrors = quoteReady ? quoteLineErrors : lineErrors
-  const { byProduct: lineErrorsByProduct, unplaced: unplacedLineErrors } = collectLineErrors(activeLineErrors, items)
-  const unpricedCount = lineErrorsByProduct.size
+  const { byRow: lineErrorsByRow, unplaced: unplacedLineErrors } = collectLineErrors(activeLineErrors, items)
+  const unpricedCount = lineErrorsByRow.size
   // 合计只累计可计价的行：还有未计价行时金额一律显示「待补全」，不给看似确定的合计。
   const quoteComplete = quoteReady && unpricedCount === 0 && unplacedLineErrors.length === 0
   const pricedQuantity = quoteReady
@@ -627,7 +629,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         {unplacedLineErrors.length > 0 && <p className="error inline-line-error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
-            lineErrorsByProduct={lineErrorsByProduct} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
+            lineErrorsByRow={lineErrorsByRow} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
             manualGiftIds={manualGiftIds(manual)} onRemoveGift={removeGiftLine}
             businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
             giftBusinessTypes={manualGiftBusinessTypes} onChangeGiftBusinessType={updateGiftBusinessType}
@@ -739,7 +741,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           onChange={next => change(() => setManual(next))} />}
         {(quoteStatus === 'waiting' || quoteStatus === 'loading') &&
           <p className="muted" role="status">正在根据当前开单内容更新价格与搭赠…</p>}
-        {!!lineErrorsByProduct.size && <p className="error" role="status">商品明细中有 {lineErrorsByProduct.size} 行需要处理，请查看对应行下方的提示。</p>}
+        {!!lineErrorsByRow.size && <p className="error" role="status">商品明细中有 {lineErrorsByRow.size} 行需要处理，请查看对应行下方的提示。</p>}
         {quoteReady && !invoiceReady && <p className="error" role="status">请选择本单票据类型及税率。</p>}
         {error && <p className="error" role="alert">{error}</p>}
         {quoteStatus === 'error' && canQuote && <button type="button" className="button secondary" disabled={busy}

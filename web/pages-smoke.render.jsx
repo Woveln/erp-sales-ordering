@@ -103,7 +103,7 @@ export function renderOrderLinesCompact() {
 
 export function renderOrderLinesError() {
   return renderToString(<OrderLinesTable items={lineItems} quote={lineQuote} quoteReady quoteStatus="ready"
-    lineErrorsByProduct={new Map([[1, { index: 0, code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }]])}
+    lineErrorsByRow={new Map([['row-0', { index: 0, code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }]])}
     onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
@@ -124,7 +124,7 @@ export function renderOrderLinesGiftDetail() {
 // 试算失败（quoteReady=false 且该行有 line_error）：展开区不能逐项显示「未配置」。
 export function renderOrderLinesQuoteFailed() {
   return renderToString(<OrderLinesTable items={lineItems} quote={null} quoteReady={false} quoteStatus="error"
-    lineErrorsByProduct={new Map([[1, { index: 0, code: 'quantity_rule', message: '餐盒 A 起订 2 箱，订购数量须为 2 的倍数' }]])}
+    lineErrorsByRow={new Map([['row-0', { index: 0, code: 'quantity_rule', message: '餐盒 A 起订 2 箱，订购数量须为 2 的倍数' }]])}
     expandedLines={{ 'row-0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
@@ -143,7 +143,7 @@ export function renderOrderLinesPartial() {
     line_errors: [{ index: 1, product_id: 2, code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }],
   }
   return renderToString(<OrderLinesTable items={partialItems} quote={quote} quoteReady quoteStatus="ready"
-    lineErrorsByProduct={new Map([[2, { index: 1, code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }]])}
+    lineErrorsByRow={new Map([['row-b', { index: 1, code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }]])}
     onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
@@ -161,9 +161,31 @@ export function renderOrderLinesAllUnpriced() {
       code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' })),
   }
   return renderToString(<OrderLinesTable items={partialItems} quote={quote} quoteReady quoteStatus="ready"
-    lineErrorsByProduct={new Map(partialItems.map(item => [item.product_id,
+    lineErrorsByRow={new Map(partialItems.map((item, index) => [item.row_key ?? 'row-' + index,
       { code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }]))}
     onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+// 第四轮复审 P2：同商品一行数量非法、另一条赠品合法，错误只能贴到失败行，
+// 有效赠品行仍显示搭赠和合同明细。
+export function renderOrderLinesSameProductPartialError() {
+  const sameItems = [
+    { product_id: 1, product: lineProduct, quantity: 0, unit_id: 1, note: '', points: 0,
+      row_key: 'bad-normal' },
+    { product_id: 1, product: lineProduct, quantity: 3, unit_id: 1, note: '', points: 0,
+      row_key: 'good-gift', business_type: '赠送' },
+  ]
+  const quote = {
+    lines: [{ product_id: 1, row_key: 'good-gift', gift: true, name: '餐盒 A', code: 'P001',
+      unit: '箱', quantity: 3, price_cents: 0, policy: null,
+      contract_detail: { ...lineDetail, business_type: '赠送', rebate_unit_cents: null,
+        rebate_total_cents: null, freight_unit_cents: 120, freight_total_cents: 360 } }],
+    total_cents: 0,
+    line_errors: [{ index: 0, product_id: 1, code: 'quantity_invalid', message: '数量须大于 0' }],
+  }
+  return renderToString(<OrderLinesTable items={sameItems} quote={quote} quoteReady quoteStatus="ready"
+    lineErrorsByRow={new Map([['bad-normal', { code: 'quantity_invalid', message: '数量须大于 0' }]])}
+    expandedLines={{ 'good-gift': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
 // 复制开单：真正从 OrderEditor 的 repeated 入口恢复快照行与手工搭赠（含业务类型）。

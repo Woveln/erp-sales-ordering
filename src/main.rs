@@ -1255,6 +1255,15 @@ async fn calculate_with_history(
     let mut lines = Vec::new();
     // 与 lines 一一对应的返利命中，整单优惠分摊、成交价确定后再落行返利。
     let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
+    // 旧请求/旧页面可能不带 row_key；快照必须给每行留下身份，复制和退回重提才能
+    // 把赠品行与正常行分开恢复。显式值优先，缺省按行序号补，并避让显式值。
+    let mut snapshot_row_keys: std::collections::HashSet<String> = input
+        .items
+        .iter()
+        .filter_map(|item| item.row_key.as_deref())
+        .filter(|key| !key.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
     for (index, item) in input.items.iter().enumerate() {
         if failed.contains(&index) {
             continue;
@@ -1351,7 +1360,19 @@ async fn calculate_with_history(
             }
             Line::new(p, item.quantity, false, chosen_unit_id)
         };
-        sale.row_key = item.row_key.clone();
+        sale.row_key = Some(
+            match item.row_key.as_deref().filter(|key| !key.trim().is_empty()) {
+                Some(key) => key.to_owned(),
+                None => {
+                    let mut key = format!("item-{index}");
+                    while snapshot_row_keys.contains(&key) {
+                        key.push('_');
+                    }
+                    snapshot_row_keys.insert(key.clone());
+                    key
+                }
+            },
+        );
         if declared_gift {
             sale.price_cents = 0;
         }
