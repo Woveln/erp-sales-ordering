@@ -286,7 +286,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
         {preview.status === 'blocked' && <p className="muted" role="status">{preview.message}</p>}
         {preview.status === 'error' && <p className="error" role="alert">{preview.message}</p>}
         {preview.status === 'ready' && detail && <p className="muted">
-          金额与返利由后端试算返回，这里只读展示；未映射的合同字段显示「未配置」。</p>}
+          金额与返利由后端试算返回，这里只读展示；未映射的合同字段显示「未配置」，已映射但本行没有值时显示「无值」。</p>}
         {preview.status === 'ready' && !detail && <p className="muted">
           后端没有返回合同明细字段（接口未启用或未映射），此单暂不预览合同值。</p>}
         {error && <p className="error" role="alert">{error}</p>}

@@ -92,6 +92,20 @@ pub(super) fn rebate_advisory_mismatch(unit_cents: i64, quantity: i64, total_cen
     (unit_cents * quantity - total_cents).abs() > quantity
 }
 
+/// 单件/合计两列都未映射：本单数据只在本系统与合同头留痕。
+fn unmapped_pair_warning(subject: &str, columns: &str, keys: &str) -> String {
+    format!(
+        "智邦合同明细未映射{columns}列：本单{subject}仅在本系统与合同头记录，不会写入智邦明细；如需写入请配置 {keys}"
+    )
+}
+
+/// 只缺其中一列：另一列仍会写入，不能写成「本单数据只在本地」。
+fn unmapped_single_warning(column: &str, counterpart: &str, key: &str) -> String {
+    format!(
+        "智邦合同明细未映射{column}列：该列不会写入智邦明细（本单{counterpart}仍按已映射列与合同头记录）；如需写入请配置 {key}"
+    )
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct DetailFields {
@@ -247,6 +261,8 @@ pub(super) struct DetailValues {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(super) struct ContractDetail {
     pub configured: bool,
+    /// 已配置智邦映射的逻辑键（值帧字段名）：前端据此区分「未映射」与「本行无值」。
+    pub mapped: Vec<&'static str>,
     pub business_type: Option<String>,
     pub gift_flag: Option<String>,
     pub rebate_unit_cents: Option<i64>,
@@ -269,6 +285,7 @@ impl ContractDetail {
         let values = settings.detail_values(line, context);
         Self {
             configured: settings.detail_fields.configured(),
+            mapped: settings.contract_detail_mapped_keys(),
             business_type: values.business_type,
             gift_flag: values.gift_flag.map(str::to_owned),
             rebate_unit_cents: values.rebate_unit_cents,
@@ -662,6 +679,25 @@ impl Settings {
         .collect()
     }
 
+    /// 开单页合同明细预览的已映射逻辑键（字段名与 `ContractDetail` 一致）：
+    /// 前端据此区分「这一列没配映射」和「配了但本行没值」。
+    pub(super) fn contract_detail_mapped_keys(&self) -> Vec<&'static str> {
+        let fields = &self.detail_fields;
+        [
+            ("business_type", fields.business_type.as_ref()),
+            ("gift_flag", fields.gift_flag.as_ref()),
+            ("rebate_unit_cents", fields.rebate_unit.as_ref()),
+            ("rebate_total_cents", fields.rebate_total.as_ref()),
+            ("freight_unit_cents", fields.freight_unit.as_ref()),
+            ("freight_total_cents", fields.freight_total.as_ref()),
+            ("freight_pay_mode", fields.freight_pay_mode.as_ref()),
+            ("logistics_company", fields.logistics_company.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(key, field)| field.map(|_| key))
+        .collect()
+    }
+
     /// 建议性明细字段回查核对：与严格键不同，不一致只返回告警（标签+键），不拒绝关联。
     pub(super) fn advisory_conflicts(
         &self,
@@ -1025,6 +1061,65 @@ impl Settings {
                 }
             }
         }
+    }
+
+    /// 本地有返利/运费、但对应明细列未映射时的不阻断告警：每单每列最多一条。
+    /// 合同头的返利合计/运费参考另有口径，这里只说明明细列没配映射，
+    /// 不写成数据丢失。
+    pub(super) fn unmapped_detail_warnings(&self, snapshot: &Snapshot) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let has_rebate = snapshot
+            .lines
+            .iter()
+            .any(|line| super::line_rebate_cents(snapshot, line).is_some());
+        if has_rebate {
+            match (
+                self.detail_fields.rebate_unit.is_none(),
+                self.detail_fields.rebate_total.is_none(),
+            ) {
+                (true, true) => warnings.push(unmapped_pair_warning(
+                    "返利",
+                    "单件返利与合计返利",
+                    "rebate_unit/rebate_total",
+                )),
+                (true, false) => warnings.push(unmapped_single_warning(
+                    "单件返利",
+                    "合计返利",
+                    "rebate_unit",
+                )),
+                (false, true) => warnings.push(unmapped_single_warning(
+                    "合计返利",
+                    "单件返利",
+                    "rebate_total",
+                )),
+                (false, false) => {}
+            }
+        }
+        let has_freight = snapshot.lines.iter().any(|line| line.freight_cents > 0);
+        if has_freight {
+            match (
+                self.detail_fields.freight_unit.is_none(),
+                self.detail_fields.freight_total.is_none(),
+            ) {
+                (true, true) => warnings.push(unmapped_pair_warning(
+                    "运费",
+                    "单件运费与合计运费",
+                    "freight_unit/freight_total",
+                )),
+                (true, false) => warnings.push(unmapped_single_warning(
+                    "单件运费",
+                    "合计运费",
+                    "freight_unit",
+                )),
+                (false, true) => warnings.push(unmapped_single_warning(
+                    "合计运费",
+                    "单件运费",
+                    "freight_total",
+                )),
+                (false, false) => {}
+            }
+        }
+        warnings
     }
 
     pub(super) fn validate_order_mappings(&self, snapshot: &Snapshot) -> Result<()> {
@@ -1643,7 +1738,9 @@ async fn submit_order(
     verified?;
     // 建议性明细字段回查不一致：只记录告警，不拒绝关联。
     let mut advisory = settings.advisory_conflicts(&detail, &payload);
-    let mut detail_warnings: Vec<String> = Vec::new();
+    // 未映射明细列的不阻断告警：本地有返利/运费但没配对应明细键时，
+    // 用户至少能在订单告警里看到「只在本系统与合同头记录」。
+    let mut detail_warnings: Vec<String> = settings.unmapped_detail_warnings(&snapshot);
     // 明细自定义列（业务类型、返利/运费、运费支付方式）：OpenAPI 静默忽略，
     // 需经 Bridge 按页面列名补写后再回读核对。
     let detail_rows = settings.detail_row_updates(&detail, &snapshot);
@@ -2000,6 +2097,7 @@ mod tests {
         let serialized = serde_json::to_value(&detail).unwrap();
         for key in [
             "configured",
+            "mapped",
             "business_type",
             "gift_flag",
             "rebate_unit_cents",
@@ -2118,6 +2216,30 @@ mod tests {
         assert_eq!(detail.freight_unit_cents, Some(400));
         assert_eq!(detail.freight_total_cents, None);
         assert_eq!(detail.freight_pay_mode, None);
+    }
+
+    #[test]
+    fn contract_detail_mapped_keys_list_only_configured_fields() {
+        let line = detail_line(3, 1200, false);
+        let context = super::DetailContext {
+            freight_mode: Some("公司承担公司自付"),
+            line_rebate_cents: Some(100),
+        };
+        let partial = settings_with_detail_fields(json!({
+            "business_type": "sysIcusIInheritIdIidI4102",
+            "rebate_total": "sysIcusIInheritIdIidI4093",
+            "freight_unit": "sysIcusIInheritIdIidI4090"
+        }));
+        let detail = super::ContractDetail::derive(Some(&partial), &line, &context);
+        assert_eq!(
+            detail.mapped,
+            vec!["business_type", "rebate_total_cents", "freight_unit_cents"]
+        );
+        assert!(
+            super::ContractDetail::derive(None, &line, &context)
+                .mapped
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2500,6 +2622,90 @@ mod tests {
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4091"], "1.00");
         assert!(!rows[1].fields.contains_key("sysIcusIInheritIdIidI4092"));
         assert!(!rows[1].fields.contains_key("sysIcusIInheritIdIidI4093"));
+    }
+
+    #[test]
+    fn unmapped_rebate_and_freight_columns_warn_once_per_column() {
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 12000,
+            "lines": [
+                {"product_id": 1, "code": "TEST-A", "name": "销售商品", "unit": "箱",
+                 "quantity": 2, "price_cents": 1200, "gift": false,
+                 "freight_cents": 300, "rebate_cents": 100},
+                {"product_id": 2, "code": "TEST-B", "name": "另一销售商品", "unit": "箱",
+                 "quantity": 1, "price_cents": 800, "gift": false,
+                 "freight_cents": 200, "rebate_cents": 0},
+                {"product_id": 3, "code": "TEST-C", "name": "搭赠商品", "unit": "箱",
+                 "quantity": 1, "price_cents": 0, "gift": true, "freight_cents": 100}
+            ]
+        }))
+        .unwrap();
+
+        // 两列都没配：每类数据只落一条，按单按列去重，不按行刷屏。
+        let unmapped = settings_with_detail_fields(json!({"points": "Points"}));
+        let warnings = unmapped.unmapped_detail_warnings(&snapshot);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("未映射单件返利与合计返利列")
+                    && warning.contains("本单返利仅在本系统与合同头记录")
+                    && warning.contains("rebate_unit/rebate_total")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("未映射单件运费与合计运费列")
+                    && warning.contains("本单运费仅在本系统与合同头记录")
+                    && warning.contains("freight_unit/freight_total")),
+            "{warnings:?}"
+        );
+
+        // 只缺单件列：另一列仍会写入，文案不能写成「只在本地」。
+        let partial = settings_with_detail_fields(json!({
+            "business_type": "sysIcusIInheritIdIidI4102",
+            "rebate_total": "sysIcusIInheritIdIidI4093",
+            "freight_total": "sysIcusIInheritIdIidI4091"
+        }));
+        let warnings = partial.unmapped_detail_warnings(&snapshot);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("未映射单件返利列")
+                    && warning.contains("合计返利仍按已映射列与合同头记录")
+                    && warning.contains("rebate_unit")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("未映射单件运费列")
+                    && warning.contains("合计运费仍按已映射列与合同头记录")
+                    && warning.contains("freight_unit")),
+            "{warnings:?}"
+        );
+
+        // 六列都映射时不告警。
+        assert!(
+            advisory_settings()
+                .unmapped_detail_warnings(&snapshot)
+                .is_empty()
+        );
+
+        // 本单没有返利规则、没有运费，也不该提示未映射。
+        let no_data: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 1200,
+            "lines": [
+                {"product_id": 1, "code": "TEST-A", "name": "销售商品", "unit": "箱",
+                 "quantity": 1, "price_cents": 1200, "gift": false, "freight_cents": 0}
+            ]
+        }))
+        .unwrap();
+        assert!(unmapped.unmapped_detail_warnings(&no_data).is_empty());
     }
 
     #[test]

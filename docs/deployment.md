@@ -124,9 +124,11 @@ sudo journalctl -u sales-ordering -n 80 --no-pager
 curl -fsS http://127.0.0.1:3000/api/health
 curl -fsSI http://127.0.0.1:3000/
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/api/customers
+# 合同明细补写通道前置条件：必须为 true
+curl -fsS http://<bridge 主机>:<端口>/healthz
 ```
 
-最后一个命令在未登录时应返回 401。随后通过 HTTPS 页面用获授权的智邦测试账号登录并选品，核对返回的客户价、单位、订单金额和月度返利，并验证开单员填写的单据票据类型进入合同明细。健康检查只表示应用存活，需通过客户查询和商品试算验证智邦实际连通。
+访问 `/api/customers` 的命令在未登录时应返回 401。`/healthz` 的 `contract_save.configured` 必须为 `true`，它等价于 Bridge 已同时配置 `ZB_SAVE_USER` 和 `ZB_SAVE_PASSWORD`（或 `ZB_SAVE_PASSWORD_FILE`）；为 `false` 时 `POST /v1/contracts/{ord}/detail-fields` 会返回 `config_error`，六列（4102 业务类型、4090/4091 单件/合计运费、4092/4093 单件/合计返利、4088 运费支付方式）都不会写入智邦明细，订单只会留下「明细自定义列写入失败」告警；此时先补 Bridge 凭据并重启，再提交测试合同。该端点免鉴权，只用于确认凭据已配置，不校验令牌或账号是否真有合同修改权限。随后通过 HTTPS 页面用获授权的智邦测试账号登录并选品，核对返回的客户价、单位、订单金额和月度返利，并验证开单员填写的单据票据类型进入合同明细。健康检查只表示应用存活，需通过客户查询和商品试算验证智邦实际连通。
 
 ## 4. 给内部用户访问
 
@@ -193,7 +195,7 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 连接原点智邦 `http://erp.example.invalid:8080` 时，程序内置合同回查和写入配置。合同默认使用产品销售、生效执行中、人民币、自动生成汇总收款计划、明细开票和出库自动开票。原点只支持明细开票和不开票，已有的汇总开票配置会按明细开票提交。原点票据下拉显示票据名称和税率，合同明细传智邦发票类型接口的名称，税率使用独立字段。智邦还会校验销售商品和赠品各自的「可开票据类型」。收到产品不支持的错误时，请在智邦核对报错行的商品档案。选延后开票时改用手动开票计划。其他智邦实例需设置 `ZHIBANG_CONTRACT_LIST_FIELDS` 和 `ZHIBANG_CONTRACT_WRITE`。管理员可在高级设置覆盖内置值或清除合同写入配置，保存后重启服务。除合同分类、状态、币种、收款和开票参数外，`ZHIBANG_CONTRACT_WRITE` 还可配置：
 
 - `header_fields`：部门、销售人员、收货人和收货电话对应的合同头字段键，回查不一致会拒绝关联；`business_type` 为建议性键，写入后回查不一致只产生「智邦未回写合同头字段」告警，不拒绝关联——原点实例实测合同头业务类型（`…506_0`）不回写，内置默认配置已不再发送该键。
-- `detail_fields`：辅助单位、辅助数量、仓库、库位、出库方式和积分对应的合同明细字段键；另支持九个建议性（advisory）键 `business_type`、`gift_flag`、`freight_unit`、`freight_total`、`rebate_unit`、`rebate_total`、`discount_policy`、`freight_pay_mode`、`logistics_company`。建议性键不参与关联前的严格核对，回读时整行没有该键记 `detail_field_missing`（「智邦合同明细回读缺键…」）、键在但回读为空串记 `detail_field`（「…回读为空串…不算缺键」）、键在但值不一致记 `detail_field`；三类都只告警、不拒绝关联，未配置或本次没写值的键不参与判断。**关键限制：`freight_unit`/`freight_total`/`rebate_unit`/`rebate_total`/`freight_pay_mode` 这五个桥接专用列绝不能出现在 `contract/add`**——生产实测带上它们（原点实例 4090/4091/4092/4093/4088）会让智邦当场返回 `Code 500`「未将对象引用设置到对象的实例。」（NRE，78 字节/23ms），去掉后同一 payload 返回 `Code 200` 成功；代码在 `fill_detail_fields` 末尾按 `BRIDGE_ONLY_DETAIL_KEYS` 统一剔除。`business_type`（4102）与 `gift_flag`（IsGift）可以进 add，但智邦会静默忽略，仍保留既有行为。这五列在合同新增回查成功后由 Bridge 老版「合同修改」页按页面 dbname 一次批量补写（搭赠行「赠送」、正常行「正常」），再按详情行 `Id` 回读核对——**Bridge 须 ≥ 2.0.2**，2.0.1 只支持业务类型一列。4091/4093 在原点实例**不是公式列**（实测写入 999/777 回读仍是 999/777），合计必须由主系统按快照算好写入：4091 = 数量 × 单件运费，4093 = 行返利合计。`number_fields` 仅为旧配置兼容保留，唯一用到它的 4090–4093 已不进 add，因此不再产生可观察效果；真正落库的明细自定义列由 Bridge 按字符串 patch。建议售价、建议总价（智邦原生只读）和实收金额（口径未定，由智邦计算/财务回填）不在配置项内；其它自定义明细键是否真被实例接受，以生产探测矩阵为准，未被接受的键不要配置。出厂默认只配置 `points` 与 `business_type`（4102），五列桥接明细不会默认开启：要写必须在 `ZHIBANG_CONTRACT_WRITE.detail_fields` 里显式加上（示例见下），升级不会自动开始写。写入失败或三态不一致只告警并提示人工补填，不阻断关联。物流公司 4023 暂无数据源不写。详见[智邦合同明细字段适配](zhibang-contract-detail-fields.md)。
+- `detail_fields`：辅助单位、辅助数量、仓库、库位、出库方式和积分对应的合同明细字段键；另支持九个建议性（advisory）键 `business_type`、`gift_flag`、`freight_unit`、`freight_total`、`rebate_unit`、`rebate_total`、`discount_policy`、`freight_pay_mode`、`logistics_company`。建议性键不参与关联前的严格核对，回读时整行没有该键记 `detail_field_missing`（「智邦合同明细回读缺键…」）、键在但回读为空串记 `detail_field`（「…回读为空串…不算缺键」）、键在但值不一致记 `detail_field`；三类都只告警、不拒绝关联，未配置或本次没写值的键不参与判断。**关键限制：`freight_unit`/`freight_total`/`rebate_unit`/`rebate_total`/`freight_pay_mode` 这五个桥接专用列绝不能出现在 `contract/add`**——生产实测带上它们（原点实例 4090/4091/4092/4093/4088）会让智邦当场返回 `Code 500`「未将对象引用设置到对象的实例。」（NRE，78 字节/23ms），去掉后同一 payload 返回 `Code 200` 成功；代码在 `fill_detail_fields` 末尾按 `BRIDGE_ONLY_DETAIL_KEYS` 统一剔除。`business_type`（4102）与 `gift_flag`（IsGift）可以进 add，但智邦会静默忽略，仍保留既有行为。这五列在合同新增回查成功后由 Bridge 老版「合同修改」页按页面 dbname 一次批量补写（搭赠行「赠送」、正常行「正常」），再按详情行 `Id` 回读核对——**Bridge 须 ≥ 2.0.2**，2.0.1 只支持业务类型一列。4091/4093 在原点实例**不是公式列**（实测写入 999/777 回读仍是 999/777），合计必须由主系统按快照算好写入：4091 = 数量 × 单件运费，4093 = 行返利合计。`number_fields` 仅为旧配置兼容保留，唯一用到它的 4090–4093 已不进 add，因此不再产生可观察效果；真正落库的明细自定义列由 Bridge 按字符串 patch。建议售价、建议总价（智邦原生只读）和实收金额（口径未定，由智邦计算/财务回填）不在配置项内；其它自定义明细键是否真被实例接受，以生产探测矩阵为准，未被接受的键不要配置。出厂默认只配置 `points` 与 `business_type`（4102），五列桥接明细不会默认开启：要写必须在 `ZHIBANG_CONTRACT_WRITE.detail_fields` 里显式加上（示例见下），升级不会自动开始写。写入失败或三态不一致只告警并提示人工补填，不阻断关联。配置了任一 Bridge 补写列（`freight_unit`/`freight_total`/`rebate_unit`/`rebate_total`/`freight_pay_mode`）却未把 `business_type` 映射到 4102 时，保存高级设置会直接报中文配置错误，环境变量配置也会在启动时失败，避免运行时整批补写被 Bridge 拒绝。本地有返利或运费而对应明细列未映射时，提交只落不阻断的 `detail_field` 告警（按单按列去重，说明仅在本系统与合同头记录），不会拒绝提交。合同预览里桥接列的状态显示「已提交·待补写」而不是「已写入」，是否落库以订单告警为准；非桥接列保持原语义。物流公司 4023 暂无数据源不写。详见[智邦合同明细字段适配](zhibang-contract-detail-fields.md)。
 - `detail_discount`：合同详情返回的明细优惠字段；有整单优惠时必须配置，以便写入并读回核对。
 - `deferred_invoice_status`：延后开票时使用的开票计划。`deferred_invoice_mode` 可单独覆盖延后时的开票类型。
 - `detail_total`、`detail_price`、可选 `detail_unit`、`contract_list_json_text`：详情响应字段及明细传输格式。旧配置中的 `detail_tax_rate` 被忽略，不再用于写入或回读。
@@ -292,7 +294,7 @@ ZB_SAVE_PASSWORD=<密码>
 # 或用 ZB_SAVE_PASSWORD_FILE 指向仅服务账号可读的密码文件
 ```
 
-未配置这两个值时，Bridge 的 `POST /v1/contracts/{ord}/detail-fields` 返回 `config_error`，开单侧把「合同明细业务类型写入失败」写入订单告警，合同仍可正常关联；配置后该写入以 `ZB_SAVE_USER` 身份审计，合同新增仍由开单员工身份完成。
+未配置这两个值时，Bridge 的 `POST /v1/contracts/{ord}/detail-fields` 返回 `config_error`，开单侧把「合同明细业务类型写入失败」写入订单告警，合同仍可正常关联；配置后该写入以 `ZB_SAVE_USER` 身份审计，合同新增仍由开单员工身份完成。上线核对时用 `GET {Bridge}/healthz` 断言 `contract_save.configured=true`：为 `false` 时六列（4102、4090–4093、4088）都不会写入智邦明细，只留订单告警。
 
 `ZHIBANG_BRIDGE_TOKEN` 用于以 Bridge 网关身份发起读取，必须与 Bridge 的 `ZB_ACCESS_TOKEN` 相同；Bridge 未启用访问令牌时留空。未配置 `ZHIBANG_URL` 且数据库中没有已保存地址时，服务启动会直接报中文错误，不会探测网络。
 

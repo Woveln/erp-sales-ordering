@@ -187,8 +187,9 @@ export function priceSourceClass(quoteLine) {
 
 /**
  * 合同明细预览（Issue #14 后端契约）：`Line.contract_detail`。
- * 该字段缺失、`configured === false`、或单个键为 null，都表示「这一列没有映射」，
- * 界面必须显示「未配置」——合同里 0 与「没填」是两回事，不能把缺省渲染成 0.00。
+ * `configured === false` 表示整块未配置；`mapped` 是后端回传的已映射逻辑键。
+ * 「没配映射」与「配了但本行没值」必须分开：前者显示「未配置」，后者显示「无值」。
+ * 合同里 0 与「没填」是两回事，不能把缺省渲染成 0.00。
  */
 export const CONTRACT_DETAIL_FIELDS = [
   ['business_type', '业务类型'],
@@ -213,11 +214,15 @@ export function contractDetailOf(line) {
 
 export function contractDetailValue(detail, key) {
   if (!detail || detail.configured === false) return '未配置'
+  // 旧后端没有 mapped：退回旧语义（null 一律视为未配置）。
+  const mapped = Array.isArray(detail.mapped) ? detail.mapped.includes(key) : null
+  if (mapped === false) return '未配置'
+  const absent = mapped === true ? '无值' : '未配置'
   const value = detail[key]
-  if (value == null) return '未配置'
-  if (typeof value === 'number') return Number.isFinite(value) ? moneyText(value) : '未配置'
+  if (value == null) return absent
+  if (typeof value === 'number') return Number.isFinite(value) ? moneyText(value) : absent
   const text = String(value).trim()
-  return text || '未配置'
+  return text || absent
 }
 
 /** 展开区与弹窗共用的一行字段表；搭赠行返利按「不计返利」表达。 */
@@ -226,7 +231,7 @@ export function contractDetailFields(detail, { gift = false } = {}) {
     const value = gift && (key === 'rebate_unit_cents' || key === 'rebate_total_cents')
       ? '不计返利'
       : contractDetailValue(detail, key)
-    return { key, label, value, missing: value === '未配置' }
+    return { key, label, value, missing: value === '未配置' || value === '无值' }
   })
 }
 

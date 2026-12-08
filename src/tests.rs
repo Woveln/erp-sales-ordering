@@ -4735,8 +4735,20 @@ async fn quote_exposes_contract_detail_preview_per_line() {
     assert!(detail["logistics_company"].is_null(), "{detail}");
     assert_eq!(
         detail.as_object().map(|object| object.len()),
-        Some(9),
+        Some(10),
         "预览键必须固定齐全：{detail}"
+    );
+    assert_eq!(
+        detail["mapped"],
+        json!([
+            "business_type",
+            "gift_flag",
+            "rebate_unit_cents",
+            "rebate_total_cents",
+            "freight_unit_cents",
+            "freight_total_cents"
+        ]),
+        "已映射与未映射的键要能区分：{detail}"
     );
 }
 

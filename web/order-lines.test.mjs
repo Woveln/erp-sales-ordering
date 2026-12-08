@@ -274,6 +274,23 @@ test('#14 搭赠行：业务类型与赠送标记按合同值显示，返利显�
   assert.equal(fields.freight_total_cents, '¥12.00')
 })
 
+test('#14 合同明细：未映射显示「未配置」，已映射但本行无值显示「无值」', () => {
+  const mappedDetail = {
+    ...configuredDetail,
+    rebate_unit_cents: null,
+    mapped: ['business_type', 'rebate_unit_cents', 'rebate_total_cents'],
+  }
+  assert.equal(contractDetailValue(mappedDetail, 'rebate_unit_cents'), '无值')
+  assert.equal(contractDetailValue(mappedDetail, 'logistics_company'), '未配置')
+  const fields = Object.fromEntries(contractDetailFields(mappedDetail).map(({ key, value }) => [key, value]))
+  assert.equal(fields.rebate_unit_cents, '无值')
+  assert.equal(fields.logistics_company, '未配置')
+  const rebateUnit = contractDetailFields(mappedDetail).find(field => field.key === 'rebate_unit_cents')
+  assert.equal(rebateUnit.missing, true)
+  // 旧后端没有 mapped 时保持旧语义：null 视为未配置。
+  assert.equal(contractDetailValue({ configured: true, rebate_unit_cents: null }, 'rebate_unit_cents'), '未配置')
+})
+
 test('#14 窄列合计：未配置返回 null（界面显示「—」），零值仍显示 0', () => {
   assert.deepEqual(lineContractTotals(configuredDetail), { rebateCents: 18400, freightCents: 1200 })
   assert.deepEqual(lineContractTotals({ configured: true, rebate_total_cents: 0, freight_total_cents: 0 }),
