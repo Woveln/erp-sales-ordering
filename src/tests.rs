@@ -5455,10 +5455,76 @@ fn contract_payload_separates_manual_gift_from_rule_gift() {
         "赠送"
     );
 
+    // 生产实际形态（calculate 生成的规则赠品行）：note 已经是「搭赠｜政策」，
+    // 合同 Intro 不能把它再拼一遍。
+    let (rule_real, _, _) = payload(json!([{
+        "product_id": 3, "code": "G-RULE", "name": "规则赠品", "unit": "箱",
+        "quantity": 2, "price_cents": 0, "gift": true, "rule_source": "customer_product",
+        "policy": "满10箱赠2箱", "source_product_id": 1, "note": "搭赠｜满10箱赠2箱"
+    }]));
+    assert_eq!(rule_real["contractList"][0]["Intro"], "搭赠｜满10箱赠2箱");
+    let (rule_real_note, _, _) = payload(json!([{
+        "product_id": 3, "code": "G-RULE", "name": "规则赠品", "unit": "箱",
+        "quantity": 2, "price_cents": 0, "gift": true, "rule_source": "customer_product",
+        "policy": "满10箱赠2箱", "source_product_id": 1,
+        "note": "搭赠｜满10箱赠2箱；按活动装袋"
+    }]));
+    assert_eq!(
+        rule_real_note["contractList"][0]["Intro"],
+        "搭赠｜满10箱赠2箱；按活动装袋"
+    );
+
     let (none, count, summary) = payload(json!([]));
     assert_eq!(count, 0);
     assert_eq!(summary, "无搭赠");
     assert!(none["contractList"].as_array().unwrap().is_empty());
+}
+
+/// 规则搭赠行/手工赠送行的合同 Intro：来源前缀与政策只出现一次。
+///
+/// 回归 PR #47 生产验证发现的问题：规则搭赠行的快照 note 固定是
+/// 「搭赠｜<政策>」，旧实现把它整段追加在「搭赠｜<政策>」后面，落库成
+/// 「搭赠｜X；搭赠｜X」。
+#[test]
+fn gift_intro_keeps_source_prefix_once() {
+    // 生产实际形态：note 已带「搭赠｜政策」。
+    assert_eq!(
+        gift_intro("搭赠", Some("满5箱赠1箱"), "搭赠｜满5箱赠1箱"),
+        "搭赠｜满5箱赠1箱"
+    );
+    // 前缀 + 政策 + 真实备注：前缀不重复，备注保留。
+    assert_eq!(
+        gift_intro("搭赠", Some("满5箱赠1箱"), "搭赠｜满5箱赠1箱；按活动装袋"),
+        "搭赠｜满5箱赠1箱；按活动装袋"
+    );
+    // note 恰好等于前缀：不重复追加。
+    assert_eq!(gift_intro("搭赠", None, "搭赠"), "搭赠");
+    // 行上没政策、备注里自带政策：沿用备注的政策，只写一次。
+    assert_eq!(
+        gift_intro("搭赠", None, "搭赠｜满5箱赠1箱"),
+        "搭赠｜满5箱赠1箱"
+    );
+    // 手工赠送：备注自带「手工赠送｜政策」时不重复前缀。
+    assert_eq!(
+        gift_intro("手工赠送", None, "手工赠送｜0 元搭赠"),
+        "手工赠送｜0 元搭赠"
+    );
+    // 手工赠送：行上有政策、备注只带前缀和真实备注。
+    assert_eq!(
+        gift_intro("手工赠送", Some("0 元搭赠"), "手工赠送；客户要求印字"),
+        "手工赠送｜0 元搭赠；客户要求印字"
+    );
+    // 手工赠送：备注就是前缀本身。
+    assert_eq!(gift_intro("手工赠送", None, "手工赠送"), "手工赠送");
+    // 普通备注照旧以「；」追加；备注里的政策与行上不一致时保留原文。
+    assert_eq!(
+        gift_intro("手工赠送", None, "客户要求印字"),
+        "手工赠送；客户要求印字"
+    );
+    assert_eq!(
+        gift_intro("搭赠", Some("满5箱赠1箱"), "搭赠｜旧政策；按活动装袋"),
+        "搭赠｜满5箱赠1箱；旧政策；按活动装袋"
+    );
 }
 
 /// `contract_detail` 是派生视图：回传的旧期望快照要忽略它，

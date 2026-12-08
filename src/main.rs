@@ -2754,6 +2754,55 @@ async fn business_type_options(
     ))
 }
 
+/// 合同明细 Intro：来源前缀（「手工赠送」/「搭赠」）+ 政策只出现一次，用户
+/// 的真实备注接在后面。
+///
+/// 规则搭赠行的快照 `note` 固定是「搭赠｜<政策>」（见 `calculate()`），整段
+/// 塞进 Intro 会把前缀和政策写两遍；手工赠送行的备注也可能被用户写成
+/// 「手工赠送…」。两种情况都先剥掉备注里自带的来源前缀。行上没有政策、
+/// 备注里却写了「前缀｜政策」时沿用备注的政策。
+fn gift_intro(prefix: &str, policy: Option<&str>, note: &str) -> String {
+    let note = note.trim();
+    let (note_policy, note_tail) = split_source_prefix(prefix, note);
+    let policy = policy
+        .map(str::trim)
+        .filter(|policy| !policy.is_empty())
+        .or(note_policy);
+    let mut intro = match policy {
+        Some(policy) => format!("{prefix}｜{policy}"),
+        None => prefix.to_owned(),
+    };
+    let mut extra = String::new();
+    // 备注里的政策与行上的政策不一致时保留备注原文，不丢信息。
+    if let Some(note_policy) = note_policy.filter(|note_policy| Some(*note_policy) != policy) {
+        extra.push_str(note_policy);
+        if !note_tail.is_empty() {
+            extra.push('；');
+        }
+    }
+    extra.push_str(note_tail);
+    if !extra.is_empty() {
+        intro.push('；');
+        intro.push_str(&extra);
+    }
+    intro
+}
+
+/// 从备注里剥掉「前缀」或「前缀｜政策」，返回（备注里的政策, 其余备注）。
+fn split_source_prefix<'a>(prefix: &str, note: &'a str) -> (Option<&'a str>, &'a str) {
+    let Some(rest) = note.strip_prefix(prefix) else {
+        return (None, note);
+    };
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix('｜') else {
+        return (None, rest.trim_start_matches('；').trim());
+    };
+    match rest.split_once('；') {
+        Some((policy, tail)) => (Some(policy.trim()), tail.trim()),
+        None => (Some(rest.trim()), ""),
+    }
+}
+
 fn contract_payload(
     catalog: &Catalog,
     order: &Order,
@@ -2803,19 +2852,7 @@ fn contract_payload(
                 };
                 // 来源前缀和 policy 始终保留，用户备注只追加在后面，
                 // 不能因为填了备注就丢掉「手工赠送」/「搭赠｜policy」。
-                let mut intro = line
-                    .policy
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|policy| !policy.is_empty())
-                    .map(|policy| format!("{prefix}｜{policy}"))
-                    .unwrap_or_else(|| prefix.to_owned());
-                let note = line.note.trim();
-                if !note.is_empty() {
-                    intro.push('；');
-                    intro.push_str(note);
-                }
-                intro
+                gift_intro(prefix, line.policy.as_deref(), &line.note)
             } else {
                 line.note.trim().to_owned()
             };
