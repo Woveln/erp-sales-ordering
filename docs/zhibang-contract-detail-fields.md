@@ -37,8 +37,9 @@
 2. **开单侧接口**：`GET /api/business-type-options`，员工与管理员可调（客户视图返回 403）。本进程内缓存 60 秒；`?refresh=1` 透传给 Bridge，供管理员手工刷新。降级规则（HTTP 一律 200，绝不用 5xx 挡开单）：
    - 有上次成功值：返回上次选项 + `fetched_at` + `stale:true`（Bridge 自己也返回 stale 时同样透出）；
    - 从没成功过（桥未部署、404、502、页面结构变化、鉴权失败等）：返回 `{"options":[{"value":"正常","label":"正常"},{"value":"赠送","label":"赠送"}],"degraded":true}`。
-3. **写入与回读**：开单输入 `Item.business_type` 随快照写入 `Line.business_type`（缺省不落字段，兼容老快照）；合同 `contract/add` 的 4102 与 Bridge 补写都取**行值**，未传时正常行回退 `normal_business_type_value`（默认「正常」）、搭赠行回退 `gift_business_type_value`（默认「赠送」）。草稿、退回重提、复制订单都沿用同一输入结构，因此行值不会在二次提交时丢失。回读核对按合同详情行 `Id` 匹配快照行，4102 与行值不一致仍记 `detail_field` 告警（不阻断关联）；Bridge 补写失败则记「明细自定义列写入失败」并提示人工补填。
-4. **搭赠行手工改**：自动搭赠行的业务类型默认「赠送」，需要改时由手工搭赠输入 `manual_terms.gifts[].business_type` 指定（行值优先于默认值）；自动搭赠仍保留「赠送」默认，避免被来源行的业务类型污染。
+3. **写入前校验**：试算/提交生成快照前，销售行 `items[].business_type` 与手工搭赠 `manual_terms.gifts[].business_type` 必须属于**最近一次成功的智邦选项列表**（Bridge 返回 `stale:true` 时仍按上次成功列表）；从没成功过（`degraded`）时只允许配置的正常/赠送默认值，其它值返回 400，提示「当前无法校验业务类型选项，请稍后重试或选择正常/赠送」并带出非法值。列表外的短文本同样 400，不能进入 add 报文或快照。客户身份传入的该字段一律忽略，客户快照与派生合同预览会裁掉它。
+4. **写入与回读**：开单输入 `Item.business_type` 随快照写入 `Line.business_type`（缺省不落字段，兼容老快照）；合同 `contract/add` 的 4102 与 Bridge 补写都取**行值**，未传时正常行回退 `normal_business_type_value`（默认「正常」）、搭赠行回退 `gift_business_type_value`（默认「赠送」）。后端草稿、退回重提、复制订单的输入结构都接受并保留该字段，但当前 `web/src/main.jsx` 的草稿恢复/复制/退回重提尚未透传 `business_type`，需等前端 PR #43 接线后页面恢复才保留行值；接口层本身不会丢字段。回读核对按合同详情行 `Id` 匹配快照行，4102 与行值不一致仍记 `detail_field` 告警（不阻断关联）；Bridge 补写失败则记「明细自定义列写入失败」并提示人工补填。
+5. **搭赠行手工改**：自动搭赠行的业务类型默认「赠送」，需要改时由手工搭赠输入 `manual_terms.gifts[].business_type` 指定（行值优先于默认值）；自动搭赠仍保留「赠送」默认，避免被来源行的业务类型污染。
 
 本地 mock 智邦的 `contract.ashx?view=Add` 已返回同构的 `PageInitParams[0]`（4102 8 个选项、4089 单选项、合同头 `…3974_0` 4 个选项），并支持 `GET /__test/add-page-broken?on=1` 切到无 `PageInitParams` 的失败页，供 Bridge 502 与开单侧降级用例使用。开单侧按设计兼容两种 Bridge：`feat/field-options` 及之后的 Bridge 提供 `/v1/fields` 时，三层 e2e 会实测 8 个选项、404 `field_not_found`、502 `upstream_error` 与 stale 回退；更旧的 Bridge 没有该路由时，开单侧退回上面的 `degraded` 两项兜底，仍不影响开单与写路径。部署前建议用 `GET {Bridge}/v1/fields/sysIcusIInheritIdIidI4102/options` 确认该路由可用。
 

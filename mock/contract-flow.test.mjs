@@ -1206,6 +1206,24 @@ test('per-line business type options feed ordering and round-trip through contra
     }
   }
 
+  if (bridgeOptionsLive) {
+    // P1：不在智邦选项内的行值必须在试算/提交前 400，且不能进入 contract/add 报文。
+    const beforeAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    const invalid = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+      items: [{ product_id: 1, quantity: 10, business_type: '非法选项PROOF' }],
+      remark: '非法业务类型拒绝联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+    }
+    const invalidQuote = await http(sales, '/api/quote', invalid, browser)
+    assert.equal(invalidQuote.status, 400, JSON.stringify(invalidQuote.body))
+    assert.match(String(invalidQuote.body.error), /非法选项PROOF/)
+    const invalidOrder = await http(sales, '/api/orders', invalid, browser)
+    assert.equal(invalidOrder.status, 400, JSON.stringify(invalidOrder.body))
+    const afterAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    assert.deepEqual(afterAdd, beforeAdd, '非法业务类型不得触达 contract/add')
+  }
+
   const input = {
     request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
