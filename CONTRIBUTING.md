@@ -8,18 +8,12 @@
 - 先读 [AGENTS.md](AGENTS.md) 与相关文档，再动代码。
 - 不要直接在主工作区开发，也不要在别人的 worktree 或分支上写入。
 
-## 一人一个 worktree
+## 任务与 worktree（Orca 编排）
 
-每名实施者使用自己的 worktree 与独立分支，测试库、端口和构建产物也相互隔离：
+任务从 Issue 开始，在 Orca 新建的 worktree 里完成：由调度方创建，或自己执行 `orca worktree create --name <任务简称>`。一个任务 = 一个 worktree + 一个分支 + 一个 PR；工作区路径由 Orca 管理，通常在仓库目录之外，不再使用主仓库里的 `target/agent-worktrees/<名字>`（该约定已废弃）。
 
-```bash
-git fetch origin
-git worktree add -b feat/<任务简称> ../erp-sales-ordering-<名字> origin/main
-cd ../erp-sales-ordering-<名字>
-```
-
-- 团队内约定放在主仓库的 `target/agent-worktrees/<名字>`（`target/` 已在 `.gitignore`），以主理分配为准。
-- 只写自己的目录；不同成员不共用可写目录并发改文件。
+- 新 worktree 的依赖由仓库根目录 `orca.yaml` 的 `scripts.setup` 自动安装（web 依赖 + `cargo fetch`）；缺工具时按 [AGENTS.md](AGENTS.md) 的环境自检提示补齐，初始化失败可在 worktree 根目录重跑等价的 `npm ci` / `cargo fetch`。
+- 只写自己的 worktree 和分支；不同成员不共用可写目录并发改文件。每个 worktree 用自己的端口、数据库和 `target/` 构建产物。
 - 不动别人的工作区：不 `pull`/`reset`/`clean`/`stash` 他人改动，不覆盖未提交内容。
 - 开工前用 `git status --short` 只读核对；rebase/合并到最新 `main` 由本人或主理协调。
 
@@ -32,7 +26,7 @@ cd ../erp-sales-ordering-<名字>
 
 ## 分支与提交
 
-- 分支名：`feat/...`、`fix/...`、`chore/...`、`docs/...`、`test/...`，从 `origin/main` 切出。
+- 分支名：`feat/...`、`fix/...`、`chore/...`、`docs/...`、`test/...`，从最新的 `main` 切出（Orca 新建 worktree 默认基于 `main`）。
 - 提交信息使用中文简述，加类型前缀，例如 `fix: 报价失效时拒绝旧试算提交`；一次提交只做一件事。
 - 不直接推 `main`，不改写已共享历史，不强推他人分支。
 - 只有用户明确要求时才对客户环境、生产服务或远端做写操作。
@@ -48,6 +42,7 @@ cd ../erp-sales-ordering-<名字>
 
 提交前在仓库根目录运行 `scripts/ci.sh`，它依次执行格式检查、clippy（warning 不得超过 4 条既有基线）、Rust 测试、前端构建、前端查询串与页面 SSR 冒烟、mock 单测和强制三层 e2e。
 
+- 本机若装有 kache（见 [AGENTS.md](AGENTS.md) 的「构建缓存（kache）」），`scripts/ci.sh` 里的 Rust 编译会走缓存：首次跑在填充缓存，之后的 worktree 更容易命中；首次慢不等于门禁变严，缓存未命中也不影响检查结果。
 - 只改前端时至少运行：`cd web && npm ci && node build.mjs` 与 `cd web && node --test query.test.mjs pages-smoke.test.mjs`。
 - 三层 e2e 需要 `../zhibang-bridge` 的二进制，或用 `MOCK_TEST_BRIDGE_BIN` 指定；缺环境时 CI 直接失败，不用跳过代替通过。
 - 跑不了的检查如实写进 PR 的“未跑及原因”，不要宣称未执行的验收通过。
