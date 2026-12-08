@@ -792,8 +792,7 @@ fn validate(input: &OrderInput) -> Result<()> {
 }
 
 /// 该行是否会在快照里成为赠品：只由业务类型「赠送」或旧 gifts 迁移标记决定。
-/// 0 元不是赠送信号（样品也可以是 0 元）；用于重复行校验时，赠品行能与同商品
-/// 正常行并存，sample 等非赠送类型仍按正常销售行判重。
+/// 0 元不是赠送信号（样品也可以是 0 元）；用于跳过已赠送行的自动搭赠校验。
 fn line_becomes_gift(item: &Item) -> bool {
     item.legacy_gift
         || item
@@ -808,7 +807,6 @@ fn line_becomes_gift(item: &Item) -> bool {
 /// 每条明细只取第一个问题，提示保持可操作。
 fn validate_lines(input: &OrderInput) -> Vec<LineError> {
     let mut errors = Vec::new();
-    let mut normal_ids = std::collections::HashSet::new();
     for (index, item) in input.items.iter().enumerate() {
         // 明细级校验同样带行号，前端可定位到具体行。
         if item.quantity < 1 || item.quantity > 100_000 {
@@ -820,17 +818,8 @@ fn validate_lines(input: &OrderInput) -> Vec<LineError> {
             ));
             continue;
         }
-        // 同一商品只允许一条正常销售行；赠品行（业务类型「赠送」或旧 gifts 迁移）
-        // 走另一条通道，能与正常行并存。
-        if !line_becomes_gift(item) && !normal_ids.insert(item.product_id) {
-            errors.push(LineError::new(
-                index,
-                item.product_id,
-                "duplicate_sale_line",
-                "同一商品只能有一条正常销售行；赠品请选择业务类型「赠送」",
-            ));
-            continue;
-        }
+        // 同一商品可以出现任意多行，业务类型各行独立；数量、文本、价格、
+        // 业务类型成员和 row_key 唯一性仍逐行校验。
         let mut text_problem = None;
         for (value, limit, label) in [
             (&item.warehouse, 100, "仓库"),

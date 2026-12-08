@@ -6,7 +6,7 @@ import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, contractFieldStatusClass,
-  duplicateSaleLineMessage, giftContextKey, giftLineCounts, giftOriginLabel,
+  giftContextKey, giftLineCounts, giftOriginLabel,
   lineContractTotals, linePriceState, priceSourceClass, priceSourceHint,
   quoteErrorText, rememberedGiftCount, submitBlockReason,
   manualPriceForGiftSwitch } from './order-lines.js'
@@ -435,14 +435,6 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   function addLineFromDialog({ product: picked, quantity, unit_id, gift, business_type: businessType,
     price_cents, freight_unit_cents: freightUnitCents, baseline_cents: baselineCents, reason }) {
     const id = Number(picked.id)
-    // 兜底：正常销售行已经在明细里就不再追加，避免绕过弹窗时静默替换成一行。
-    // 赠品行是独立 items 行，可与同商品正常行并存，不按 product_id 覆盖。
-    if (!gift) {
-      // 只看正常销售行：同商品已有一条赠品行时仍允许再补正常行。
-      const duplicate = duplicateSaleLineMessage(
-        id, items.filter(item => item.business_type !== '赠送').map(item => item.product_id))
-      if (duplicate) { setError(duplicate); return }
-    }
     // 手改价按弹窗给的「该行试算默认价」基准判定（方案命中即方案价），不再拿所选单位档案价当基准：
     // 客户有方案价时把价格改回档案价，早先会被判成没改，调价被静默丢掉。
     const manualCents = price_cents != null && price_cents !== baselineCents ? price_cents : null
@@ -738,7 +730,6 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     {helpOpen && <OrderEntryHelp onClose={() => setHelpOpen(false)} />}
     <AddLineDialog open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
       previewLine={previewLine} api={api} useResource={useResource} customerId={currentCustomer?.id}
-      exclude={items.filter(item => item.business_type !== '赠送').map(item => String(item.product_id))}
       canManual={canManual}
       businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
       defaultReason={manual.reason} disabled={busy || !currentCustomer} />

@@ -57,7 +57,6 @@ impl Draft {
         {
             return Err(Error::bad("运费承担方式无效，请重新选择"));
         }
-        let mut normal_products = HashSet::new();
         let mut row_identities = HashSet::new();
         for (index, item) in self.items.iter().enumerate() {
             if !rules::valid_id(item.product_id)
@@ -94,16 +93,6 @@ impl Draft {
                 .unwrap_or_else(|| format!("legacy:{index}"));
             if !row_identities.insert(identity) {
                 return Err(Error::bad("明细行标识无效或重复，请刷新后重试"));
-            }
-            // 与订单层口径一致：只有业务类型「赠送」或旧 gifts 迁移行是赠品。
-            // 0 元样品仍是正常销售行；赠品允许同商品多行，正常销售行每个商品一条。
-            if !item.legacy_gift
-                && item.business_type.as_deref().map(str::trim) != Some("赠送")
-                && !normal_products.insert(item.product_id)
-            {
-                return Err(Error::bad(
-                    "同一商品只能有一条正常销售行；赠品请选择业务类型「赠送」",
-                ));
             }
         }
         Ok(())

@@ -5464,27 +5464,102 @@ async fn normal_item_with_gift_business_type_is_treated_as_gift() {
     assert_eq!(snapshot.total_cents, 0);
 }
 
-/// 同一商品只允许一条正常销售行：第二条正常行拒绝并给可读提示。
+/// 同一商品允许任意多行：正常 + 促销两行分别计价，4102 各按自身业务类型。
 #[tokio::test]
-async fn duplicate_normal_sale_lines_are_rejected_with_clear_message() {
-    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+async fn same_product_normal_and_promotion_lines_are_allowed() {
+    let catalog = catalog::with_contract_write(
+        two_product_unit_catalog(),
+        json!({"business_type": "sysIcusIInheritIdIidI4102"}),
+    );
+    let (state, identity) = two_product_state(catalog).await;
     let mut input = two_line_input([Some(368), Some(368)]);
-    input.items[1].product_id = 1;
-    input.items[1].unit_id = Some(368);
+    input.items.truncate(1);
+    input.items[0].business_type = Some("正常".into());
+    input.items.push(Item {
+        product_id: 1,
+        quantity: 1,
+        unit_id: Some(368),
+        business_type: Some("促销".into()),
+        row_key: Some("promotion".into()),
+        ..Default::default()
+    });
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
         .await
-        .unwrap_or_else(|error| panic!("重复正常行应逐行降级：{}", error.1));
-    assert_eq!(snapshot.lines.len(), 1);
-    assert_eq!(snapshot.lines[0].product_id, 1);
-    assert_eq!(snapshot.line_errors.len(), 1);
-    let error = &snapshot.line_errors[0];
-    assert_eq!(error.code, "duplicate_sale_line");
+        .expect("同商品正常 + 促销应允许");
+    assert_eq!(snapshot.lines.len(), 2);
     assert!(
-        error.message.contains("同一商品只能有一条正常销售行"),
-        "{}",
-        error.message
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
     );
-    assert!(error.message.contains("赠送"), "{}", error.message);
+    assert_eq!(
+        snapshot
+            .lines
+            .iter()
+            .map(|line| line.business_type.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("正常"), Some("促销")]
+    );
+    assert_eq!(snapshot.lines[0].price_cents, 15_000);
+    assert_eq!(snapshot.lines[1].price_cents, 15_000);
+    assert_eq!(snapshot.total_cents, 45_000);
+
+    let order = Order {
+        return_revision: 0,
+        id: "same-product-normal-promotion".into(),
+        number: "SO-SAME-PRODUCT".into(),
+        customer_id: 7,
+        state: "approved".into(),
+        created_at: "2026-12-09T10:00:00+08:00".into(),
+        approved_at: None,
+        snapshot: String::new(),
+        total_cents: snapshot.total_cents,
+        remark: String::new(),
+        zhibang_number: None,
+        zhibang_id: None,
+        contract_submitted: false,
+        created_by: None,
+        source: "manual".into(),
+    };
+    let (contract, gift_count, gift_summary) = contract_payload(&state.catalog, &order, &snapshot);
+    assert_eq!(gift_count, 0);
+    assert_eq!(gift_summary, "无搭赠");
+    let rows = contract["contractList"].as_array().expect("合同明细");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["sysIcusIInheritIdIidI4102"], "正常");
+    assert_eq!(rows[1]["sysIcusIInheritIdIidI4102"], "促销");
+    assert_eq!(rows[0]["Num"], 2);
+    assert_eq!(rows[1]["Num"], 1);
+    assert_eq!(rows[0]["Price"], 150.0);
+    assert_eq!(rows[1]["Price"], 150.0);
+
+    // HTTP 入口同样接受同商品多行：quote 与 create 都成功，快照保留两行业务类型。
+    let token = state.auth.issue(identity).await;
+    let router = app(state, PathBuf::from("web/dist"));
+    let cookie = format!("sales_session={token}");
+    let payload = serde_json::to_value(&input).unwrap();
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(payload.clone()), Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 2, "{quote}");
+    assert_eq!(quote["total_cents"], 45_000);
+    let mut create = payload;
+    create["expected"] = quote;
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let saved = &created["snapshot"];
+    assert_eq!(
+        saved["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["business_type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["正常", "促销"]
+    );
+    assert_eq!(saved["total_cents"], 45_000);
 }
 
 /// A 正常销售 + A 手工搭赠可以并存：一条计金额与返利，一条 0 元赠品。
@@ -5748,9 +5823,9 @@ async fn legacy_gifts_expand_once_and_stay_idempotent() {
     }
 }
 
-/// 同一商品允许一条正常行 + 多条赠品行；正常行重复仍拒绝。
+/// 同一商品允许任意多条正常行和赠品行，业务类型各行独立。
 #[tokio::test]
-async fn same_product_allows_one_normal_and_multiple_gift_lines() {
+async fn same_product_allows_multiple_normal_and_gift_lines() {
     let (state, identity) = two_product_state(two_product_unit_catalog()).await;
     let mut input = two_line_input([Some(368), Some(368)]);
     input.items = vec![
@@ -5797,21 +5872,21 @@ async fn same_product_allows_one_normal_and_multiple_gift_lines() {
         quantity: 1,
         unit_id: Some(368),
         row_key: Some("sale-2".into()),
+        business_type: Some("促销".into()),
         ..Default::default()
     });
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
         .await
-        .expect("重复正常行逐行降级");
-    let duplicate = snapshot
-        .line_errors
-        .iter()
-        .find(|error| error.code == "duplicate_sale_line")
-        .expect("第二条正常行应报重复");
+        .expect("同商品多条正常行 + 赠品应允许");
+    assert_eq!(snapshot.lines.len(), 4);
     assert!(
-        duplicate.message.contains("同一商品只能有一条正常销售行"),
-        "{}",
-        duplicate.message
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
     );
+    assert_eq!(snapshot.lines.iter().filter(|line| !line.gift).count(), 2);
+    assert_eq!(snapshot.lines.iter().filter(|line| line.gift).count(), 2);
+    assert_eq!(snapshot.total_cents, 30_000);
 }
 
 /// HTTP 入口同样把旧 gifts 归一化为 items，并返回可复制的 row_key。
@@ -6667,7 +6742,7 @@ async fn legacy_draft_without_unit_and_freight_fields_still_loads() {
 }
 
 #[tokio::test]
-async fn draft_round_trips_row_key_and_allows_same_product_gift() {
+async fn draft_round_trips_row_key_and_allows_same_product_multiple_types() {
     let (router, cookie, _db, _auth) = admin_app().await;
     let header = json!({"invoice_type": "模拟票据", "invoice_tax_rate": 13});
     let item = |row_key: &str, business_type: &str, quantity: i64| {
@@ -6711,31 +6786,27 @@ async fn draft_round_trips_row_key_and_allows_same_product_gift() {
     assert_eq!(loaded["draft"]["items"][1]["business_type"], "赠送");
     assert_eq!(loaded["draft"]["items"][2]["row_key"], "gift-row-2");
 
-    // 同一商品两条正常销售行仍按订单层口径拒绝，并给出可读提示。
-    let duplicate = json!({
+    // 同一商品两条正常销售行也能保存：业务类型各行独立，不再按 product_id 去重。
+    let multiple = json!({
         "header": header,
         "customer_id": 1, "customer_name": "禾川商贸（演示）", "address": "",
         "delivery_method": null, "freight_mode": null, "remark": "",
-        "items": [item("sale-row-1", "正常", 2), item("sale-row-2", "正常", 1)],
+        "items": [item("sale-row-1", "正常", 2), item("promotion-row", "促销", 1)],
         "manual_terms": null
     });
     let response = put_with_cookie(
         &router,
         &format!("/api/order-drafts/{}", Uuid::new_v4()),
-        json!({"revision": null, "draft": duplicate}),
+        json!({"revision": null, "draft": multiple}),
         &cookie,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let error: Value =
-        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert!(
-        error["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("同一商品只能有一条正常销售行"),
-        "{error}"
-    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = body_json(response).await;
+    assert_eq!(saved["draft"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["draft"]["items"][0]["business_type"], "正常");
+    assert_eq!(saved["draft"]["items"][1]["business_type"], "促销");
+    assert_eq!(saved["draft"]["items"][1]["row_key"], "promotion-row");
 }
 
 #[tokio::test]

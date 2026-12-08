@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
-import { confirmLineGuard, contractDetailFields, duplicateSaleLineMessage, freightInputState,
+import { confirmLineGuard, contractDetailFields, freightInputState,
   freightRequestValue, giftSwitchPlan, giftUnitHint, giftUnitOf, lineFreightOf, manualPriceDecision, moneyText, shouldRequestQuote,
   unitPriceOf } from './order-lines.js'
 import { businessTypeChoices, businessTypeNotice, DEFAULT_GIFT_BUSINESS_TYPE,
@@ -26,7 +26,7 @@ const parsePriceCents = text => {
 }
 
 export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useResource, customerId,
-  exclude = [], canManual = false, defaultReason = '', disabled = false,
+  canManual = false, defaultReason = '', disabled = false,
   businessTypeOptions = FALLBACK_BUSINESS_TYPES, businessTypeStatus = null }) {
   const ref = useRef(null)
   const [choice, setChoice] = useState(null)
@@ -238,10 +238,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   }, [freightInvalid])
 
   function confirm() {
-    // 同一商品只拦第二条正常销售行；赠品行由业务类型「赠送」表达，可与正常行并存。
-    const duplicateMessage = !gift && product ? duplicateSaleLineMessage(product.id, exclude) : ''
     const guard = confirmLineGuard({ product, gift, businessType, canManual, quantity: quantityValue, priceCents,
-      freightState, needsTerms, reason, duplicateMessage })
+      freightState, needsTerms, reason })
     if (!guard.ok) {
       setError(guard.error)
       if (guard.focus === 'freight') freightRef.current?.focus()
@@ -274,9 +272,9 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     </div>
     <div className="order-dialog-body line-dialog-body">
       <div className="line-dialog-form">
-        {/* 不再排除明细里已有的商品：同一商品允许再送一份，能否落行交给业务类型与确认提示。 */}
+        {/* 不再排除明细里已有的商品：同一商品可以添加任意多行，业务类型按行选择。 */}
         <CatalogSelect useResource={useResource} kind="products" label="搜索商品" required
-          disabled={disabled} exclude={[]}
+          disabled={disabled}
           value={choice?.id ?? ''} onChange={setChoice} />
         <label>业务类型<select value={businessType} disabled={disabled}
           onChange={event => selectBusinessType(event.target.value)}>

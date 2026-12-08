@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { BRIDGED_DETAIL_STATUS, collectLineErrors,
   contractDetailFields, contractDetailOf, contractDetailValue, contractFieldStatusClass,
-  duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
   giftContextKey, giftLineCounts, giftOriginLabel, giftPlaceholderText, giftSwitchPlan, giftUnitHint, giftUnitOf, isManualGift, lineContractTotals,
   linePriceState, rememberedGiftCount,
   linePriceText, manualPriceDecision,
@@ -476,15 +476,21 @@ test('明细表切赠送的调价清理：同商品还有正常行时保留，�
   assert.equal(manualPriceForGiftSwitch(null, [gift], gift), null)
 })
 
-test('用户要求：正常销售模式重复添加给出明确提示，不静默合并', () => {
-  assert.equal(duplicateSaleLineMessage(1, ['1', '2']), DUPLICATE_SALE_LINE_MESSAGE)
-  assert.equal(duplicateSaleLineMessage('2', [1, 2]), DUPLICATE_SALE_LINE_MESSAGE)
-  assert.equal(duplicateSaleLineMessage(3, ['1', '2']), '')
-  assert.equal(duplicateSaleLineMessage(1, []), '')
-  // 提示要说明同一商品只能有一条正常销售行，并指出赠品改选业务类型「赠送」。
-  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /只能有一条正常销售行/)
-  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /业务类型/)
-  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /赠送/)
+test('同一商品可连续添加多行，正常/促销不再被重复行拦截', () => {
+  const product = { id: 1, name: '原点荠菜卷' }
+  const state = freightInputState({ ruleUnitCents: 0, ruleKnown: true, ruleSource: 'rule', text: '' })
+  // 同一商品先加正常行，再加促销、样品行都应放行；业务类型各行独立。
+  for (const businessType of ['正常', '促销', '样品']) {
+    const result = confirmLineGuard({ product, businessType, canManual: true, quantity: 1,
+      priceCents: businessType === '样品' ? 0 : 9200, freightState: state })
+    assert.equal(result.ok, true, businessType + ' 应允许再次添加')
+  }
+  // 前端不再保留任何重复正常行拦截和文案。
+  for (const file of ['./src/order-lines.js', './src/main.jsx', './src/order-line-dialog.jsx']) {
+    const source = readFileSync(new URL(file, import.meta.url), 'utf8')
+    assert.doesNotMatch(source, /同一商品只能有一条正常销售行/, file)
+    assert.doesNotMatch(source, /duplicateSaleLineMessage/, file)
+  }
 })
 
 // ---------- Issue #25：手动行运费 ----------
@@ -844,6 +850,18 @@ test('复制订单/退回重提恢复：items 赠品留 items，旧 manual_terms
   assert.equal(restored[0].note, '新赠送行')
   assert.equal(restored[2].row_key, 'legacy-gift-0')
   assert.equal(restored[2].from_legacy_gift, true)
+})
+
+test('复制/退回重提保留同商品多条正常与促销行', () => {
+  const lines = [
+    { product_id: 7, name: '同商品正常', quantity: 2, unit: '件', unit_id: 368, gift: false,
+      business_type: '正常', price_cents: 8000, row_key: 'sale-normal' },
+    { product_id: 7, name: '同商品促销', quantity: 1, unit: '件', unit_id: 368, gift: false,
+      business_type: '促销', price_cents: 6000, row_key: 'sale-promotion' },
+  ]
+  const restored = restoredSalesItems(lines)
+  assert.deepEqual(restored.map(item => [item.product_id, item.business_type, item.row_key]),
+    [[7, '正常', 'sale-normal'], [7, '促销', 'sale-promotion']])
 })
 
 test('搭赠行展示：手工值优先，其次试算/合同明细，最后默认赠送', () => {

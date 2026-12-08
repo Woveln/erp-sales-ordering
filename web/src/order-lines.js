@@ -390,18 +390,6 @@ export function manualTermsSummary(manual = null) {
 }
 
 /**
- * 正常销售模式下重复添加已在明细里的商品：不静默合并，直接告诉用户
- * 同一商品只能有一条正常销售行；想再送这个商品请选业务类型「赠送」。
- */
-export const DUPLICATE_SALE_LINE_MESSAGE = '同一商品只能有一条正常销售行；赠品请把业务类型改为「赠送」后再添加。'
-
-export function duplicateSaleLineMessage(productId, itemIds = []) {
-  const id = Number(productId)
-  const hit = (Array.isArray(itemIds) ? itemIds : []).some(itemId => Number(itemId) === id)
-  return hit ? DUPLICATE_SALE_LINE_MESSAGE : ''
-}
-
-/**
  * 明细表把某行切成「赠送」时，手工调价只在同一商品已没有其它正常销售行时才清理；
  * 有正常行共存时必须保留它的成交价。赠品行仍留在 items，所以普通情况下 prices 可以保留。
  */
@@ -480,10 +468,8 @@ export function freightInputState({ ruleUnitCents = null, ruleKnown = false, rul
  * 运费格式不合法时绝不静默按规则价落行，必须先改好输入。
  */
 export function confirmLineGuard({ product = null, gift = false, businessType = '', canManual = false,
-  quantity = null, priceCents = null, freightState = null, needsTerms = false, reason = '',
-  duplicateMessage = '' } = {}) {
+  quantity = null, priceCents = null, freightState = null, needsTerms = false, reason = '' } = {}) {
   if (!product) return { ok: false, error: '请先选择商品', focus: null }
-  if (duplicateMessage) return { ok: false, error: duplicateMessage, focus: null }
   if (!Number.isInteger(quantity) || quantity < 1) return { ok: false, error: '数量必须是大于 0 的整数', focus: 'quantity' }
   if (gift && !canManual) return { ok: false, error: '当前账号没有手工赠送权限', focus: null }
   if (canManual && !gift && priceCents == null) {

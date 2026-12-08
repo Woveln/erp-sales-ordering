@@ -215,7 +215,9 @@ test('开单请求路径：恢复映射带 business_type，试算/提交/草稿�
   assert.match(lineTypes, /return \[\.\.\.items, \.\.\.legacyItems\]/)
   assert.match(source, /\(item\.row_key \?\? item\.product_id\) === rowKey/)
   assert.match(source, /manualPriceForGiftSwitch\(previous, items, target\)/)
-  assert.match(source, /items\.filter\(item => item\.business_type !== '赠送'\)/)
+  // 同一商品允许任意多行，添加路径不再按商品过滤或拦截。
+  assert.doesNotMatch(source, /duplicateSaleLineMessage/)
+  assert.doesNotMatch(source, /items\.filter\(item => item\.business_type !== '赠送'\)/)
 })
 
 test('复制开单从 repeated 恢复销售行与手工搭赠及其业务类型', () => {
@@ -543,8 +545,9 @@ test('#25 添加商品弹窗有运费输入与手填说明', () => {
   assert.match(dialogSource, /business_type: gift \? DEFAULT_GIFT_BUSINESS_TYPE : businessType/)
   // 价格缺失（不是显式 0 价）不自动切赠送，避免把缺价商品当免费赠品。
   assert.match(dialogSource, /found\.price_missing \? null/)
-  // 选品阶段不排除已在明细中的商品。
-  assert.match(dialogSource, /exclude=\{\[\]\}/)
+  // 选品阶段不排除已在明细中的商品，也不再拦截同商品再次添加。
+  assert.doesNotMatch(dialogSource, /exclude=/)
+  assert.doesNotMatch(dialogSource, /duplicateSaleLineMessage/)
 })
 
 test('#25 开单页把 freight_unit_cents 带进 items 与草稿，且只在手填时发送', () => {
