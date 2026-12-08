@@ -122,8 +122,9 @@ test('OrderLinesTable 行内展开合同明细并保留行级错误紧贴', () =
 test('OrderLinesTable 行级错误紧贴对应行，且失败行价格不回退', () => {
   const html = ui.renderOrderLinesError()
   assert.match(html, /该单位暂无价格，请改选单位/)
-  assert.match(html, /class="price-unavailable" title="该单位暂无价格，请改选单位">—/)
-  // 失败行金额同样显示「—」，不回退商品默认单位价。
+  // 失败行价格给可读的「待修复」（Issue #16 方案 B），不是裸「—」。
+  assert.match(html, /class="price-unavailable" title="该单位暂无价格，请改选单位">待修复/)
+  // 失败行金额仍是「—」，不回退商品默认单位价。
   assert.doesNotMatch(html, /¥1,234\.50/)
   const main = html.indexOf('line-row')
   const problem = html.indexOf('line-problem-row')
@@ -194,13 +195,33 @@ test('试算失败时展开区不冒充「未配置」，行级错误仍紧贴�
   const html = ui.renderOrderLinesQuoteFailed()
   assert.match(html, /这一行还没通过试算/)
   assert.doesNotMatch(html, /业务类型.{0,40}未配置/s)
-  // 失败行价格显示「—」，不回退档案价
-  assert.match(html, /class="price-unavailable" title="[^"]+">—</)
+  // 失败行价格显示可读的「待修复」，不回退档案价，也不再是裸「—」。
+  assert.match(html, /class="price-unavailable" title="[^"]+">待修复</)
   // 行顺序：主行 → 行级错误 → 展开行
   const main = html.indexOf('class="line-row is-open"')
   const problem = html.indexOf('class="line-problem-row"')
   const detail = html.indexOf('class="line-detail-row"')
   assert.ok(main > -1 && problem > main && detail > problem, '错误行与展开行都应紧跟所属主行')
+})
+
+test('#16 方案 B：一行未计价时合法行照常显示价格，失败行待修复', () => {
+  const html = ui.renderOrderLinesPartial()
+  // 合法行照常显示本次试算价与合同明细，不因为另一行失败变「—」。
+  assert.match(html, /¥123\.45/)
+  assert.match(html, /客户专属价/)
+  // 失败行有可读状态和紧贴该行的原因。
+  assert.match(html, /class="price-unavailable" title="该单位暂无价格，请改选单位">待修复</)
+  assert.match(html, /class="line-problem" role="alert">该单位暂无价格，请改选单位/)
+  // 还有合法行时不出现搭赠占位（本来就没有赠品）。
+  assert.doesNotMatch(html, /搭赠明细暂不显示/)
+})
+
+test('#16 方案 B：全部行未计价时搭赠区保留占位，不整块消失', () => {
+  const html = ui.renderOrderLinesAllUnpriced()
+  assert.equal((html.match(/>待修复</g) ?? []).length, 2)
+  assert.match(html, /试算未完成，搭赠明细暂不显示。/)
+  // 两行都未计价时不渲染任何成交价。
+  assert.doesNotMatch(html, /¥123\.45/)
 })
 
 test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {

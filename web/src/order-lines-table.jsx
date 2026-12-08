@@ -1,7 +1,7 @@
 import { Fragment } from 'react'
 import { moneyText, contractDetailFields, contractDetailOf, freightLineText, freightSourceLabel,
-  lineContractTotals, lineFreightOf, linePriceState, priceSourceClass, priceSourceHint,
-  canRemoveGiftLine } from './order-lines.js'
+  giftPlaceholderText, lineContractTotals, lineFreightOf, linePriceState, linePriceText,
+  priceSourceClass, priceSourceHint, canRemoveGiftLine } from './order-lines.js'
 
 /**
  * 主表「返利 / 运费」窄列：合计返利来自合同明细，运费非零才显示。
@@ -44,6 +44,9 @@ export function OrderLinesTable({
   manualGiftIds = new Set(), onRemoveGift,
 }) {
   const giftLines = quoteReady && quote ? quote.lines.filter(line => line.gift) : []
+  // 试算没完成时搭赠区不能整块消失（Issue #16），算不出时给一行占位说明。
+  const giftPlaceholder = giftPlaceholderText({ quoteReady, quoteStatus, giftLines, items,
+    lineErrorsByProduct, manualGiftIds })
   return <div className="table-scroll order-lines-scroll" role="region" aria-labelledby="product-lines" tabIndex={0}>
     <table className="order-lines">
       <colgroup>
@@ -64,10 +67,14 @@ export function OrderLinesTable({
             ? quote.lines.find(line => !line.gift && line.product_id === item.product_id)
             : null
           const priceState = linePriceState({ quoteReady, quoteStatus, quoteLine })
-          // 价格来源只靠颜色区分，原因收进悬浮提示，不再占行位。
-          const sourceHint = quoteReady ? priceSourceHint(quoteLine) : ''
-          const sourceClass = priceState.cents == null ? '' : priceSourceClass(quoteLine)
+          // 逐行降级：合法行照常给价，失败行给「待修复」而不是裸「—」。
           const lineError = lineErrorsByProduct.get(item.product_id) ?? null
+          const priceText = linePriceText({ quoteReady, quoteStatus, quoteLine, lineError })
+          // 价格来源只靠颜色区分，原因收进悬浮提示，不再占行位。
+          const sourceHint = quoteReady && !lineError ? priceSourceHint(quoteLine) : ''
+          const sourceClass = priceState.cents == null || lineError ? '' : priceSourceClass(quoteLine)
+          // 这一行有没有通过本次试算：行级失败行不展示合同明细与运费口径。
+          const quoted = quoteReady && !!quoteLine && !lineError
           const detail = contractDetailOf(quoteLine)
           const totals = lineContractTotals(detail)
           const freight = lineFreightOf(quoteLine, item.quantity)
@@ -92,10 +99,10 @@ export function OrderLinesTable({
                   <small>{item.product.minimum_quantity} 起订 · {item.product.quantity_multiple} 的倍数</small>}
               </div></td>
               <td className="numeric">{lineError
-                ? <span className="price-unavailable" title={lineError.message}>—</span>
+                ? <span className="price-unavailable" title={lineError.message}>待修复</span>
                 : priceState.cents == null
-                  ? <span className="muted">{priceState.pending ? '计算中…' : '—'}</span>
-                  : <span className={'line-price ' + sourceClass} title={sourceHint || undefined}>{moneyText(priceState.cents)}</span>}</td>
+                  ? <span className="muted">{priceText}</span>
+                  : <span className={'line-price ' + sourceClass} title={sourceHint || undefined}>{priceText}</span>}</td>
               <td className="numeric">{lineError || priceState.cents == null
                 ? '—' : moneyText(priceState.cents * Number(item.quantity || 0))}</td>
               <td className="line-totals"><LineContractTotals totals={totals} freight={freight} /></td>
@@ -112,7 +119,7 @@ export function OrderLinesTable({
             </tr>}
             {open && <tr className="line-detail-row">
               <td colSpan={7}><div className="line-detail" id={detailId}>
-                {quoteReady
+                {quoted
                   ? <ContractDetailChips detail={detail} />
                   : <p className="muted" role="status">这一行还没通过试算：改正下方的提示后，这里会显示将写入智邦合同的明细字段。</p>}
                 <div className="line-fields">
@@ -122,13 +129,16 @@ export function OrderLinesTable({
                     value={item.points ?? 0} disabled={busy}
                     onChange={event => onChangeLine(item.product_id, { points: event.target.value })} /></label>
                 </div>
-                {quoteReady && <p className="muted line-freight-detail">运费口径：{
+                {quoted && <p className="muted line-freight-detail">运费口径：{
                   freightLineText(freight, item.quantity) || '这一行没有运费'}</p>}
-                {quoteReady && !detail && <p className="muted">合同明细字段未配置：这一行只写商品、数量与单价；配置映射后这里会显示将写入智邦合同的值。</p>}
+                {quoted && !detail && <p className="muted">合同明细字段未配置：这一行只写商品、数量与单价；配置映射后这里会显示将写入智邦合同的值。</p>}
               </div></td>
             </tr>}
           </Fragment>
         })}
+        {giftPlaceholder && <tr className="line-row line-gift-row">
+          <td colSpan={7} className="muted" role="status">{giftPlaceholder}</td>
+        </tr>}
         {giftLines.map((line, index) => {
           const key = 'gift-' + line.product_id + '-' + (line.source_product_id ?? '') + '-' + index
           const freight = lineFreightOf(line, line.quantity)

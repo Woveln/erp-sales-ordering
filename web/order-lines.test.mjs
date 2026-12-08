@@ -2,9 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { canRemoveGiftLine, catalogExcludeFor, collectLineErrors, contractDetailFields, contractDetailOf,
   contractDetailValue, duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
-  giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualGiftIds, manualPriceDecision,
+  giftPlaceholderText, giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals, linePriceState,
+  linePriceText, manualGiftIds, manualPriceDecision,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift,
-  shouldRequestQuote, topLevelErrorText, unitPriceOf, parseFreightInput, freightInputState, freightRequestValue,
+  shouldRequestQuote, submitBlockReason, topLevelErrorText, unitPriceOf, parseFreightInput,
+  freightInputState, freightRequestValue,
   confirmLineGuard,
   lineFreightOf, freightSourceLabel, freightLineText } from './src/order-lines.js'
 
@@ -56,6 +58,57 @@ test('linePriceState 只认本次试算结果，试算失败不回退默认单�
     { pending: true, cents: null })
   assert.deepEqual(linePriceState({ quoteReady: true, quoteStatus: 'ready', quoteLine: { price_cents: null } }),
     { pending: false, cents: null })
+})
+
+test('#16 方案 B：失败行显示「待修复」，合法行不因别的行失败而变「—」', () => {
+  const failed = { code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }
+  const priced = { product_id: 11, price_cents: 5300 }
+  // 非法行：可读文案 + 原因在行下方，不再是裸「—」。
+  assert.equal(linePriceText({ quoteReady: true, quoteStatus: 'ready', quoteLine: null, lineError: failed }), '待修复')
+  // 合法行：同一个降级响应里照常显示成交单价。
+  assert.equal(linePriceText({ quoteReady: true, quoteStatus: 'ready', quoteLine: priced }), '¥53.00')
+  assert.equal(linePriceText({ quoteReady: true, quoteStatus: 'ready', quoteLine: { price_cents: 0 } }), '¥0.00')
+  // 合法行即使产品带默认单位价也不会凭空显示价格。
+  assert.equal(linePriceText({ quoteReady: false, quoteStatus: 'error', quoteLine: null }), '待试算')
+  assert.equal(linePriceText({ quoteReady: false, quoteStatus: 'loading', quoteLine: null }), '计算中…')
+  assert.equal(linePriceText({ quoteReady: false, quoteStatus: null, quoteLine: null }), '—')
+})
+
+test('#16 方案 B：全部行未计价时搭赠区给占位说明，不整块消失', () => {
+  const allFailed = new Map([[11, { message: '该单位暂无价格，请改选单位' }], [22, { message: '数量非法' }]])
+  const partial = new Map([[22, { message: '数量非法' }]])
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [],
+    items, lineErrorsByProduct: allFailed }), '试算未完成，搭赠明细暂不显示。')
+  // 还有合法行时自动搭赠照常渲染，不占位。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [],
+    items, lineErrorsByProduct: partial }), '')
+  // 有赠品行时永远不占位。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready',
+    giftLines: [{ product_id: 33, gift: true }], items, lineErrorsByProduct: allFailed }), '')
+  // 整单失败时只有已知手工赠品才提示，避免没赠品的单也出现占位。
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]) }), '试算未完成，搭赠明细暂不显示。')
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set() }), '')
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'loading', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]) }), '')
+})
+
+test('#16 方案 B：提交按钮在未计价时保持禁用并给出可读原因', () => {
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', unpricedCount: 1 }),
+    '商品明细中有 1 行未计价，请先修复后再提交')
+  // 未计价优先于其它禁用原因：先让用户修明细。
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', unpricedCount: 1, invoiceReady: false }),
+    '商品明细中有 1 行未计价，请先修复后再提交')
+  // 全部合法时只剩已知原因。
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', invoiceReady: false }),
+    '请选择本单票据类型及税率')
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', needsAddress: true }),
+    '请填写本次订单的收货地址')
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready' }), '')
+  assert.equal(submitBlockReason({ quoteReady: false, quoteStatus: 'error' }), '试算未完成，请先重新试算')
+  assert.equal(submitBlockReason({ quoteReady: false, quoteStatus: 'loading' }), '正在更新订单试算，请稍候')
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', busy: true }), '正在处理，请稍候')
 })
 
 test('priceSourceHint 把方案名/有效期与回退原因收进悬浮提示', () => {
