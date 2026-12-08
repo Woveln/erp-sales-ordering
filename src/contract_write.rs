@@ -365,7 +365,21 @@ impl Settings {
             return Err(Error::bad("合同写入配置包含无效的计划、类别或字段"));
         }
         settings.check_duplicate_field_mappings()?;
+        settings.check_bridged_detail_fields()?;
         Ok(Some(settings))
+    }
+
+    /// 配置了任一 Bridge 补写列时，业务类型必须映射到 4102：Bridge 合同修改页
+    /// 要求每行业务类型非空，未映射时主系统只能回传页面值，页面为空就整批被拒。
+    /// 在保存配置时拦截，避免运行时才发现一列都写不进去。
+    fn check_bridged_detail_fields(&self) -> Result<()> {
+        if self.bridged_detail_fields() && !self.bridges_business_type() {
+            return Err(Error::bad(
+                "配置了返利/运费等 Bridge 补写明细列，但明细业务类型未映射到 sysIcusIInheritIdIidI4102；\
+                 请同时配置 detail_fields.business_type，否则 Bridge 会拒绝整批明细补写",
+            ));
+        }
+        Ok(())
     }
 
     /// 同一个智邦键不得映射到两个逻辑键；建议性键也不得与严格键重复。
@@ -2081,12 +2095,13 @@ mod tests {
         assert_eq!(detail.business_type, None);
 
         let partial = settings_with_detail_fields(json!({
+            "business_type": "sysIcusIInheritIdIidI4102",
             "rebate_total": "sysIcusIInheritIdIidI4093",
             "freight_unit": "sysIcusIInheritIdIidI4090"
         }));
         let detail = super::ContractDetail::derive(Some(&partial), &line, &context);
         assert!(detail.configured);
-        assert_eq!(detail.business_type, None);
+        assert_eq!(detail.business_type.as_deref(), Some("正常"));
         assert_eq!(detail.gift_flag, None);
         assert_eq!(detail.rebate_unit_cents, None);
         assert_eq!(detail.rebate_total_cents, Some(100));
@@ -2233,6 +2248,7 @@ mod tests {
         let mut config: Value =
             serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
         config["detail_fields"] = json!({
+            "business_type": "sysIcusIInheritIdIidI4102",
             "freight_unit": "sysIcusIInheritIdIidI4090",
             "freight_total": "sysIcusIInheritIdIidI4091",
             "rebate_unit": "sysIcusIInheritIdIidI4092",
@@ -2568,37 +2584,63 @@ mod tests {
     }
 
     #[test]
-    fn detail_row_updates_keep_page_business_type_when_not_mapped() {
+    fn contract_write_config_requires_business_type_for_bridged_columns() {
         let mut config: Value =
             serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        // 两者都不配：允许（出厂默认只有业务类型，没有 Bridge 补写列）。
+        config["detail_fields"] = json!({"points": "Points"});
+        assert!(Settings::configure(Some(config.to_string())).is_ok());
+
+        // 两者都配：允许。
         config["detail_fields"] = json!({
-            "freight_total": "sysIcusIInheritIdIidI4091",
-            "rebate_total": "sysIcusIInheritIdIidI4093"
+            "points": "Points",
+            "business_type": "sysIcusIInheritIdIidI4102",
+            "freight_unit": "sysIcusIInheritIdIidI4090",
+            "rebate_total": "sysIcusIInheritIdIidI4093",
+            "freight_pay_mode": "sysIcusIInheritIdIidI4088"
         });
-        let settings = Settings::configure(Some(config.to_string()))
-            .unwrap()
-            .unwrap();
-        let snapshot: super::Snapshot = serde_json::from_value(json!({
-            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
-            "rebate_bps": 0, "total_cents": 2400,
-            "lines": [
-                {"product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "箱",
-                 "quantity": 2, "price_cents": 1200, "gift": false, "freight_cents": 300}
-            ]
-        }))
-        .unwrap();
-        let detail = json!({"contractlist": [
-            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
-             "sysIcusIInheritIdIidI4102": "正常"}
-        ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
-        assert_eq!(rows.len(), 1);
-        // 未映射业务类型：回传页面当前值，避免整列被清空。
-        assert_eq!(rows[0].business_type, "正常");
-        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4091"], "3.00");
-        // 映射了合计返利但本单没有返利规则：不写 4093，也不拿 0.00 占位。
-        assert!(!rows[0].fields.contains_key("sysIcusIInheritIdIidI4093"));
-        assert_eq!(rows[0].fields.len(), 1);
+        assert!(Settings::configure(Some(config.to_string())).is_ok());
+
+        // 只配桥接列、不配业务类型：保存配置即拒绝，避免运行时整批补写失败。
+        for (label, detail_fields) in [
+            (
+                "单件运费",
+                json!({"freight_unit": "sysIcusIInheritIdIidI4090"}),
+            ),
+            (
+                "合计运费",
+                json!({"freight_total": "sysIcusIInheritIdIidI4091"}),
+            ),
+            (
+                "单件返利",
+                json!({"rebate_unit": "sysIcusIInheritIdIidI4092"}),
+            ),
+            (
+                "合计返利",
+                json!({"rebate_total": "sysIcusIInheritIdIidI4093"}),
+            ),
+            (
+                "运费支付方式",
+                json!({"freight_pay_mode": "sysIcusIInheritIdIidI4088"}),
+            ),
+            (
+                "业务类型映射到别的键",
+                json!({
+                    "business_type": "!B__SysCusmf_0_11001_506_0",
+                    "freight_unit": "sysIcusIInheritIdIidI4090"
+                }),
+            ),
+        ] {
+            config["detail_fields"] = detail_fields;
+            let error = Settings::configure(Some(config.to_string()))
+                .err()
+                .unwrap_or_else(|| panic!("配置 {label} 但未映射 4102 时应拒绝"));
+            assert!(
+                error.1.contains("业务类型") && error.1.contains("4102"),
+                "错误文案应指明业务类型与 4102：{}",
+                error.1
+            );
+        }
     }
 
     #[test]

@@ -111,6 +111,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 
 - `number_fields` 仅为旧配置兼容而保留：它历史上只影响合同新增报文里的 JSON 类型，而唯一用到它的 4090–4093 金额列现在只走 Bridge、不再进 add，因此该配置已不产生可观察效果。真正落库的明细自定义列由 Bridge 按字符串 patch，**不经过 number_fields**；原点实例实测 moneybox 列原样提交字符串，因此默认配置也不声明 `number_fields`。
 - 建议性键与严格键**不得使用同一个智邦键**，同一智邦键也不得映射到两个逻辑键；保存配置时重复会被明确拒绝（错误信息指明冲突的两个逻辑键）。
+- **配置 Bridge 补写列的前置条件**：只要 `detail_fields` 里出现 `freight_unit`、`freight_total`、`rebate_unit`、`rebate_total`、`freight_pay_mode` 中任意一个，`business_type` 就必须映射到 `sysIcusIInheritIdIidI4102`（映射到别的键也算未映射）。缺失时保存高级设置会直接失败，环境变量配置在服务启动时失败，错误文案会指出需要补 `detail_fields.business_type`。这是有意收紧：Bridge 合同修改页要求每行业务类型非空，缺它时整批补写会被拒绝，六列一列都写不进去。两者都不配置则仍然允许（只写报文原生列）。
 - 明细映射的值必须是 `sysIcusIInheritIdIidI<id>` 形态（`gift_flag` 用内置 `IsGift`）；合同头形态的 `!B__SysCusmf_…` 键属于 `header_fields` 与 `ZHIBANG_CONTRACT_POLICY_FIELDS`，不要混用。
 - 内置默认配置（`zhibang-contract-defaults.json`）只配置 `points` 与业务类型（4102）。单件/合计返利（4092/4093）、单件/合计运费（4090/4091）、运费支付方式（4088）和物流公司（4023）要写必须显式配置：出厂默认不开，升级不会自动开始往客户 ERP 写。无返利规则的行不写 4092/4093，无运费的行不写 4090/4091，未选承担方式不写 4088（都不拿 `0.00` 占位）；规则命中但算出 0 时仍写 `0.00`。
 - 内置默认配置的 `header_fields` 只映射销售人员（`SeleManName`）：原点实例合同头业务类型（`…506_0`）实测不回写，默认配置已不再发送该键；若其他实例确认支持，可配置 `header_fields.business_type`，本系统仅做建议性核对与告警。
