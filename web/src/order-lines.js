@@ -25,10 +25,18 @@ export function collectLineErrors(lineErrors, items) {
     if (!message) continue
     const productId = Number(raw?.product_id)
     const index = Number(raw?.index)
-    const indexed = Number.isInteger(index) && index >= 0 && index < items.length ? items[index] : null
-    let item = indexed && Number(indexed.product_id) === productId ? indexed : null
-    let rowIndex = item ? index : -1
-    if (!item) {
+    const hasIndex = raw?.index != null && raw.index !== '' && Number.isInteger(index)
+    let item = null
+    let rowIndex = -1
+    if (hasIndex) {
+      // 只要响应带了整数 index，就按服务端行位置处理：越界或 product_id
+      // 不一致都说明响应与当前明细已错位，不能拿 product_id 猜到另一条行。
+      if (index >= 0 && index < items.length && Number(items[index].product_id) === productId) {
+        item = items[index]
+        rowIndex = index
+      }
+    } else {
+      // 只有旧响应没有 index 时才按 product_id 回退，且只取第一条同商品行。
       rowIndex = items.findIndex(entry => Number(entry.product_id) === productId)
       if (rowIndex >= 0) item = items[rowIndex]
     }

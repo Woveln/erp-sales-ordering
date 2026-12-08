@@ -33,12 +33,39 @@ test('collectLineErrors 优先按 index 定位，并用 product_id 核对', () =
   assert.equal(byRow.get('row-0').code, 'zero_price')
 })
 
-test('collectLineErrors 的 index 与 product_id 对不上时按 product_id 回退', () => {
+test('collectLineErrors 有效 index 但 product_id 不符时不贴到同商品其它行', () => {
   const { byRow, unplaced } = collectLineErrors([
     { index: 0, product_id: 22, message: '该单位暂无价格，请改选单位' },
   ], items)
+  assert.equal(byRow.size, 0)
+  assert.deepEqual(unplaced, [{ code: null, message: '该单位暂无价格，请改选单位' }])
+})
+
+test('collectLineErrors 有效 index 与 product_id 一致时映射该行', () => {
+  const { byRow, unplaced } = collectLineErrors([
+    { index: 1, product_id: 22, message: '数量须大于 0' },
+  ], items)
   assert.deepEqual(unplaced, [])
-  assert.equal(byRow.get('row-1').message, '该单位暂无价格，请改选单位')
+  assert.deepEqual([...byRow.keys()], ['row-1'])
+})
+
+test('collectLineErrors 无 index 时按 product_id 回退第一条', () => {
+  const sameProduct = [{ product_id: 1, row_key: 'first' }, { product_id: 1, row_key: 'second' }]
+  const { byRow, unplaced } = collectLineErrors([{ product_id: 1, message: '旧响应' }], sameProduct)
+  assert.deepEqual(unplaced, [])
+  assert.deepEqual([...byRow.keys()], ['first'])
+})
+
+test('collectLineErrors 无 index 且 product_id 无匹配时留给整单提示', () => {
+  const { byRow, unplaced } = collectLineErrors([{ product_id: 99, message: '找不到商品' }], items)
+  assert.equal(byRow.size, 0)
+  assert.deepEqual(unplaced, [{ code: null, message: '找不到商品' }])
+})
+
+test('collectLineErrors index 越界时即使商品存在也留给整单提示', () => {
+  const { byRow, unplaced } = collectLineErrors([{ index: 9, product_id: 22, message: '越界' }], items)
+  assert.equal(byRow.size, 0)
+  assert.deepEqual(unplaced, [{ code: null, message: '越界' }])
 })
 
 test('collectLineErrors 按行身份定位，同商品一条错行不连带有效行', () => {
