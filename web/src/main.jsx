@@ -149,7 +149,7 @@ function useResource(path, refreshKey = 0) {
   return { value: resolvedKey === requestKey ? value : null, error, refresh: () => setVersion(v => v + 1) }
 }
 
-function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftEntry, canDraft, canManual,
+export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftEntry, canDraft, canManual,
   canSubmitContract = false, username = '' }) {
   const rebateTypes = useResource(customerId ? null : '/rebate-types').value ?? []
   const copyFrom = returned ?? repeated
@@ -211,7 +211,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   // 开单编号由后端按日生成（如 SO-20261203-0001），前端不再预生成或编辑；已有编号只读展示。
   const carriedNumber = returned?.order.number ?? draft?.order_number ?? ''
   const copiedNumber = repeated?.order.number ?? ''
-  const previousTerms = draft?.manual_terms ?? returned?.snapshot.manual_terms
+  const previousTerms = draft?.manual_terms ?? copyFrom?.snapshot.manual_terms
   const [manual, setManual] = useState(() => editTerms(previousTerms))
   const [quote, setQuote] = useState(null)
   const [quoteResultKey, setQuoteResultKey] = useState('')
@@ -1647,4 +1647,7 @@ function Workspace({ identity, signOut, notice }) {
   </div>
 }
 
-createRoot(document.getElementById('root')).render(<App />)
+// 浏览器入口；单测/SSR 直接 import 本模块时不挂载，只取导出的组件。
+if (typeof document !== 'undefined' && document.getElementById('root')) {
+  createRoot(document.getElementById('root')).render(<App />)
+}

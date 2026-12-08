@@ -239,6 +239,7 @@ body:has(.mobile-menu[open]) { overflow: hidden; }
   white-space: nowrap;
 }
 .manual-summary p { margin: 0; }
+.manual-summary-gift-types { color: var(--muted); font-size: 0.75rem; }
 .manual-summary input { min-block-size: 2.25rem; }
 
 label, .field { display: grid; gap: 0.375rem; min-inline-size: 0; }

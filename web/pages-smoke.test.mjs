@@ -167,6 +167,21 @@ test('明细业务类型：选项来自接口，正常行默认正常、手工�
   assert.doesNotMatch(html, /aria-label="自动赠品盘业务类型"/)
 })
 
+test('复制开单从 repeated 恢复销售行与手工搭赠及其业务类型', () => {
+  // 真正走 OrderEditor 的复制开单入口（repeated），不是只调 editTerms 纯函数：
+  // 修复前 previousTerms 只读 draft/returned，手工搭赠摘要与类型都不会出现。
+  const html = ui.renderOrderEditorCopy()
+  assert.match(html, /复制自：SO-20261208-0001/)
+  // 销售行按快照已存值选中。
+  assert.match(html, /aria-label="餐盒 A业务类型"/)
+  assert.match(html, /<option value="正常" selected="">正常<\/option>/)
+  // 手工搭赠行及业务类型一并恢复，并在手工调整摘要里标出非默认类型。
+  assert.match(html, /aria-label="手工调整摘要"/)
+  assert.match(html, /搭赠 1 行/)
+  assert.match(html, /搭赠业务类型：(<!-- -->)?促销/)
+  assert.match(html, /客户临时议价/)
+})
+
 test('明细业务类型：历史值不在当前选项里时保留原值并提示，不静默改值', () => {
   const html = ui.renderOrderLinesBusinessTypeHistorical()
   assert.match(html, /line-business-type-select is-historical/)
