@@ -16,7 +16,7 @@ pub(super) const BUSINESS_TYPE_DBNAME: &str = "sysIcusIInheritIdIidI4102";
 
 /// 只经 Bridge 补写、绝不能进入 `contract/add` 报文明细的逻辑键。
 ///
-/// 智邦 OpenAPI 对 4102（业务类型）和 `IsGift` 是静默忽略；但对单件/合计运费、
+/// 智邦 OpenAPI 对 4102（业务类型）是静默忽略；但对单件/合计运费、
 /// 单件/合计返利和运费支付方式不是忽略，而是直接抛 NRE（生产实测 `Code 500`
 /// 「未将对象引用设置到对象的实例。」，78 字节，23ms）。因此这五列只能由
 /// Bridge 老版「合同修改」页按 dbname 补写，add 报文中一律剔除。
@@ -47,7 +47,10 @@ const EMBEDDED_DEFAULTS_INVALID: &str =
 struct HeaderFields {
     department: Option<String>,
     salesperson: Option<String>,
-    business_type: Option<String>,
+    /// 合同头业务类型已从产品口径移除：保留字段只为旧配置可反序列化，
+    /// 不再写入合同、不再做回读告警。
+    #[serde(default, rename = "business_type")]
+    _business_type: Option<String>,
     recipient: Option<String>,
     recipient_phone: Option<String>,
 }
@@ -143,7 +146,10 @@ struct DetailFields {
     points: Option<String>,
     // 建议性（advisory）键：写入但不参与严格核对；回查不一致只产生告警，不拒绝关联。
     business_type: Option<String>,
-    gift_flag: Option<String>,
+    /// 赠送标记已不再上传（智邦没有可用落点，业务类型即表达赠送）：
+    /// 保留字段只为旧配置可反序列化，不再映射、不再写入或告警。
+    #[serde(default, rename = "gift_flag")]
+    _gift_flag: Option<String>,
     freight_unit: Option<String>,
     freight_total: Option<String>,
     rebate_unit: Option<String>,
@@ -181,7 +187,6 @@ impl DetailFields {
             self.outbound_method.as_deref(),
             self.points.as_deref(),
             self.business_type.as_deref(),
-            self.gift_flag.as_deref(),
             self.freight_unit.as_deref(),
             self.freight_total.as_deref(),
             self.rebate_unit.as_deref(),
@@ -195,10 +200,9 @@ impl DetailFields {
     }
 
     /// 建议性明细键列表：写入合同报文但不参与严格核对。
-    fn advisory_keys(&self) -> [Option<&str>; 9] {
+    fn advisory_keys(&self) -> [Option<&str>; 8] {
         [
             self.business_type.as_deref(),
-            self.gift_flag.as_deref(),
             self.freight_unit.as_deref(),
             self.freight_total.as_deref(),
             self.rebate_unit.as_deref(),
@@ -272,7 +276,6 @@ pub(super) struct DetailValues {
     outbound_method: Option<String>,
     points: Option<i64>,
     business_type: Option<String>,
-    gift_flag: Option<&'static str>,
     freight_unit_cents: Option<i64>,
     freight_total_cents: Option<i64>,
     rebate_unit_cents: Option<i64>,
@@ -292,7 +295,6 @@ pub(super) struct ContractDetail {
     /// 业务类型：未映射/客户视图裁剪时省略该键，不返回 null 暴露内部字段。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub business_type: Option<String>,
-    pub gift_flag: Option<String>,
     pub rebate_unit_cents: Option<i64>,
     pub rebate_total_cents: Option<i64>,
     pub freight_unit_cents: Option<i64>,
@@ -315,7 +317,6 @@ impl ContractDetail {
             configured: settings.detail_fields.configured(),
             mapped: settings.contract_detail_mapped_keys(),
             business_type: values.business_type,
-            gift_flag: values.gift_flag.map(str::to_owned),
             rebate_unit_cents: values.rebate_unit_cents,
             rebate_total_cents: values.rebate_total_cents,
             freight_unit_cents: values.freight_unit_cents,
@@ -403,7 +404,6 @@ impl Settings {
                 settings.detail_discount.as_deref(),
                 settings.header_fields.department.as_deref(),
                 settings.header_fields.salesperson.as_deref(),
-                settings.header_fields.business_type.as_deref(),
                 settings.header_fields.recipient.as_deref(),
                 settings.header_fields.recipient_phone.as_deref(),
                 settings.detail_fields.auxiliary_unit.as_deref(),
@@ -472,7 +472,6 @@ impl Settings {
             (self.detail_fields.outbound_method.as_deref(), "出库方式"),
             (self.detail_fields.points.as_deref(), "积分"),
             (self.detail_fields.business_type.as_deref(), "业务类型"),
-            (self.detail_fields.gift_flag.as_deref(), "赠送标记"),
             (self.detail_fields.freight_unit.as_deref(), "单件运费"),
             (self.detail_fields.freight_total.as_deref(), "合计运费"),
             (self.detail_fields.rebate_unit.as_deref(), "单件返利"),
@@ -730,7 +729,6 @@ impl Settings {
     pub(super) fn mapped_detail_labels(&self) -> Vec<(&'static str, &str)> {
         [
             ("业务类型", self.detail_fields.business_type.as_deref()),
-            ("赠送标记", self.detail_fields.gift_flag.as_deref()),
             ("单件运费", self.detail_fields.freight_unit.as_deref()),
             ("合计运费", self.detail_fields.freight_total.as_deref()),
             ("单件返利", self.detail_fields.rebate_unit.as_deref()),
@@ -753,7 +751,6 @@ impl Settings {
         let fields = &self.detail_fields;
         [
             ("business_type", fields.business_type.as_ref()),
-            ("gift_flag", fields.gift_flag.as_ref()),
             ("rebate_unit_cents", fields.rebate_unit.as_ref()),
             ("rebate_total_cents", fields.rebate_total.as_ref()),
             ("freight_unit_cents", fields.freight_unit.as_ref()),
@@ -773,15 +770,7 @@ impl Settings {
         sent: &Value,
     ) -> Vec<(&'static str, &'static str, &str)> {
         let mut conflicts = Vec::new();
-        // 合同头业务类型：实测原点实例不回写，缺失或不一致只告警，不阻断关联。
-        if let Some(field) = self.header_fields.business_type.as_deref()
-            && let Some(expected) = sent.get(field)
-            && !is_absent_value(expected)
-            && contract_detail_value(saved, field)
-                .is_none_or(|actual| !equivalent_value(actual, expected))
-        {
-            conflicts.push(("header_field", "业务类型", field));
-        }
+        // 合同头业务类型已从产品口径移除，不再写入也不做回读告警。
         let Some(sent_rows) = sent.get("contractList").and_then(Value::as_array) else {
             return conflicts;
         };
@@ -971,10 +960,6 @@ impl Settings {
         for (field, value) in [
             (self.header_fields.department.as_ref(), &header.department),
             (self.header_fields.salesperson.as_ref(), &header.salesperson),
-            (
-                self.header_fields.business_type.as_ref(),
-                &header.business_type,
-            ),
             (self.header_fields.recipient.as_ref(), &header.recipient),
             (
                 self.header_fields.recipient_phone.as_ref(),
@@ -1021,10 +1006,6 @@ impl Settings {
                 .business_type
                 .as_ref()
                 .map(|_| self.line_business_type(line)),
-            gift_flag: fields
-                .gift_flag
-                .as_ref()
-                .map(|_| if line.gift { "是" } else { "否" }),
             freight_unit_cents: fields.freight_unit.as_ref().and_then(|_| {
                 (line.quantity > 0 && line.freight_cents > 0)
                     .then(|| unit_cents(line.freight_cents, line.quantity))
@@ -1094,9 +1075,7 @@ impl Settings {
         {
             payload[field] = json!(value);
         }
-        if let (Some(field), Some(flag)) = (&fields.gift_flag, values.gift_flag) {
-            payload[field] = json!(flag);
-        }
+        // 赠送标记（IsGift）不再上传：智邦没有可用落点，赠送由业务类型表达。
         // 单件/合计运费、单件/合计返利、运费支付方式只经 Bridge 补写，不能进入
         // contract/add：生产实测智邦会对这些明细列抛 NRE（Code 500），不是静默忽略。
         // 下方统一剔除按 BRIDGE_ONLY_DETAIL_KEYS 配置的键，作为新增同类列时的兜底。
@@ -2153,7 +2132,6 @@ mod tests {
         let detail = super::ContractDetail::derive(Some(&settings), &line, &context);
         assert!(detail.configured, "已配置映射时必须标记 configured");
         assert_eq!(detail.business_type.as_deref(), Some("正常"));
-        assert_eq!(detail.gift_flag.as_deref(), Some("否"));
         // 100 分 3 件：单件按分四舍五入 33，合计保留快照原值 100。
         assert_eq!(detail.rebate_unit_cents, Some(33));
         assert_eq!(detail.rebate_total_cents, Some(100));
@@ -2164,9 +2142,9 @@ mod tests {
 
         let mut payload = json!({});
         settings.fill_detail_fields(&mut payload, &line, &context);
-        // 预览仍显示返利/运费，但 add 报文只保留非桥接键（4102、IsGift 等）。
+        // 预览仍显示返利/运费，但 add 报文只保留非桥接键（4102 等）；IsGift 不再上传。
         assert_eq!(payload["sysIcusIInheritIdIidI4102"], "正常");
-        assert_eq!(payload["IsGift"], "否");
+        assert!(payload.get("IsGift").is_none());
         for field in [
             "sysIcusIInheritIdIidI4090",
             "sysIcusIInheritIdIidI4091",
@@ -2186,7 +2164,6 @@ mod tests {
             "configured",
             "mapped",
             "business_type",
-            "gift_flag",
             "rebate_unit_cents",
             "rebate_total_cents",
             "freight_unit_cents",
@@ -2213,7 +2190,6 @@ mod tests {
             },
         );
         assert_eq!(detail.business_type.as_deref(), Some("赠送"));
-        assert_eq!(detail.gift_flag.as_deref(), Some("是"));
         assert_eq!(detail.rebate_unit_cents, None);
         assert_eq!(detail.rebate_total_cents, None);
         assert_eq!(detail.freight_unit_cents, None);
@@ -2277,7 +2253,6 @@ mod tests {
         let unset = super::ContractDetail::derive(None, &line, &context);
         assert!(!unset.configured);
         assert_eq!(unset.business_type, None);
-        assert_eq!(unset.gift_flag, None);
         assert_eq!(unset.rebate_unit_cents, None);
         assert_eq!(unset.rebate_total_cents, None);
         assert_eq!(unset.freight_unit_cents, None);
@@ -2297,7 +2272,6 @@ mod tests {
         let detail = super::ContractDetail::derive(Some(&partial), &line, &context);
         assert!(detail.configured);
         assert_eq!(detail.business_type.as_deref(), Some("正常"));
-        assert_eq!(detail.gift_flag, None);
         assert_eq!(detail.rebate_unit_cents, None);
         assert_eq!(detail.rebate_total_cents, Some(100));
         assert_eq!(detail.freight_unit_cents, Some(400));
@@ -2349,7 +2323,7 @@ mod tests {
         let mut payload = json!({});
         settings.fill_detail_fields(&mut payload, &sale_line, &context);
         assert_eq!(payload["sysIcusIInheritIdIidI4102"], "正常");
-        assert_eq!(payload["IsGift"], "否");
+        assert!(payload.get("IsGift").is_none());
         // 运费/返利/运费支付方式只走 Bridge，不在 add 报文里。
         for field in [
             "sysIcusIInheritIdIidI4090",
@@ -2375,7 +2349,7 @@ mod tests {
         let mut gift_payload = json!({});
         settings.fill_detail_fields(&mut gift_payload, &gift_line, &gift_context);
         assert_eq!(gift_payload["sysIcusIInheritIdIidI4102"], "赠送");
-        assert_eq!(gift_payload["IsGift"], "是");
+        assert!(gift_payload.get("IsGift").is_none());
         assert_eq!(gift_payload["sysIcusIInheritIdIidI4089"], "买10送1");
         assert!(gift_payload.get("sysIcusIInheritIdIidI4090").is_none());
         assert!(gift_payload.get("sysIcusIInheritIdIidI4091").is_none());
@@ -2391,13 +2365,14 @@ mod tests {
             "业务类型",
             "sysIcusIInheritIdIidI4102"
         )));
-        assert!(conflicts.contains(&("detail_field_missing", "赠送标记", "IsGift")));
+        // 赠送标记不再映射、不再写入，因此也不产生回读告警。
+        assert!(!conflicts.iter().any(|(_, label, _)| *label == "赠送标记"));
         let saved_written = json!({"contractlist": [
-            {"sysIcusIInheritIdIidI4102": "正常", "IsGift": "否",
+            {"sysIcusIInheritIdIidI4102": "正常",
              "sysIcusIInheritIdIidI4090": "2.50", "sysIcusIInheritIdIidI4091": "5.00",
              "sysIcusIInheritIdIidI4092": "1.20", "sysIcusIInheritIdIidI4093": "2.40",
              "sysIcusIInheritIdIidI4088": "客户承担客户自付"},
-            {"sysIcusIInheritIdIidI4102": "赠送", "IsGift": "是",
+            {"sysIcusIInheritIdIidI4102": "赠送",
              "sysIcusIInheritIdIidI4090": "3.00", "sysIcusIInheritIdIidI4091": "9.00",
              "sysIcusIInheritIdIidI4089": "买10送1"}
         ]});
@@ -3170,30 +3145,52 @@ mod tests {
     }
 
     #[test]
-    fn advisory_header_business_type_warns_but_never_rejects() {
+    fn legacy_header_business_type_is_accepted_but_never_written_or_flagged() {
         let mut config: Value =
             serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
         config["header_fields"]["business_type"] = json!("!B__SysCusmf_0_11001_506_0");
         let settings = Settings::configure(Some(config.to_string()))
             .unwrap()
             .unwrap();
+        let header = super::ContractHeader {
+            business_type: "促销".into(),
+            ..Default::default()
+        };
+        let mut payload = json!({});
+        settings.fill_header_fields(&mut payload, &header);
+        assert!(payload.get("!B__SysCusmf_0_11001_506_0").is_none());
+        // 旧配置仍可加载，但不再产生合同头回读告警。
         let mut request = contract_request();
-        request["!B__SysCusmf_0_11001_506_0"] = json!("正常");
+        request["!B__SysCusmf_0_11001_506_0"] = json!("促销");
         let detail = contract_detail("12.000000000000");
-        // 回查缺失该键：不再严格拒绝，仅产出建议性告警。
         assert!(settings.verify(&detail, &request, 1200, None).is_ok());
-        assert_eq!(
-            settings.advisory_conflicts(&detail, &request),
-            vec![("header_field", "业务类型", "!B__SysCusmf_0_11001_506_0")]
-        );
-        // 回查一致时不告警；sent 未携带该键时也不告警。
-        let mut written = detail.clone();
-        written["!B__SysCusmf_0_11001_506_0"] = json!("正常");
-        assert!(settings.advisory_conflicts(&written, &request).is_empty());
+        assert!(settings.advisory_conflicts(&detail, &request).is_empty());
+    }
+
+    #[test]
+    fn legacy_gift_flag_mapping_is_accepted_but_never_written_or_flagged() {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"]["gift_flag"] = json!("IsGift");
+        let settings = Settings::configure(Some(config.to_string()))
+            .unwrap()
+            .unwrap();
+        let line = detail_line(2, 0, true);
+        let context = super::DetailContext {
+            freight_mode: None,
+            line_rebate_cents: None,
+        };
+        let mut payload = json!({});
+        settings.fill_detail_fields(&mut payload, &line, &context);
+        assert!(payload.get("IsGift").is_none());
+        // 预览与已映射键都不再暴露赠送标记。
+        let detail = super::ContractDetail::derive(Some(&settings), &line, &context);
+        assert!(!detail.mapped.contains(&"gift_flag"));
         assert!(
-            settings
-                .advisory_conflicts(&detail, &contract_request())
-                .is_empty()
+            !settings
+                .mapped_detail_labels()
+                .iter()
+                .any(|(label, _)| *label == "赠送标记")
         );
     }
 
@@ -3201,11 +3198,11 @@ mod tests {
     fn contract_write_config_rejects_duplicate_detail_field_mappings() {
         let mut config: Value =
             serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
-        config["detail_fields"] = json!({"points": "Points", "gift_flag": "Points"});
+        config["detail_fields"] = json!({"points": "Points", "warehouse": "Points"});
         let error = Settings::configure(Some(config.to_string()))
             .err()
             .expect("重复映射应被拒绝");
-        assert!(error.1.contains("同时映射到 积分 与 赠送标记"));
+        assert!(error.1.contains("同时映射到 仓库 与 积分"));
 
         config["detail_fields"] = json!({
             "business_type": "sysIcusIInheritIdIidI4102",
@@ -3410,7 +3407,7 @@ mod tests {
         assert_eq!(settings.invoice_mode, 2);
         assert_eq!(settings.deferred_invoice_mode, None);
         // 实测 506_0 不回写：内置默认不再映射合同头业务类型。
-        assert_eq!(settings.header_fields.business_type, None);
+        assert_eq!(settings.header_fields._business_type, None);
         // 明细业务类型（4102）走 Bridge 老版修改页补写，内置默认开启。
         assert_eq!(
             settings.detail_fields.business_type.as_deref(),

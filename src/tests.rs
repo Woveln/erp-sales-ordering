@@ -1055,7 +1055,7 @@ async fn unit_pricing_branches_honor_selected_units() {
     assert_eq!(line.price_source.as_deref(), Some("catalog"));
     assert_eq!(snapshot.total_cents, 300);
 
-    // 分支二：指定单位价缺失或为零 → 该行降级为行级错误，整体仍返回试算。
+    // 分支二：指定单位档案价为 0 → 按赠送处理，不再降级或 400。
     let no_price_catalog = catalog::test_catalog_unit_fields(|path, _| {
         if path.starts_with("/v1/price-schemes/lookup") {
             return Ok((StatusCode::OK, miss_lookup_response()));
@@ -1076,16 +1076,18 @@ async fn unit_pricing_branches_honor_selected_units() {
         catalog::CatalogRead::Cached,
     )
     .await
-    .unwrap_or_else(|error| panic!("零价单位应逐行降级而不是整单失败：{}", error.1));
-    assert!(snapshot.lines.is_empty());
-    assert_eq!(snapshot.line_errors.len(), 1);
+    .unwrap_or_else(|error| panic!("零价单位应按赠送处理而不是整单失败：{}", error.1));
+    assert_eq!(snapshot.lines.len(), 1);
     assert!(
-        snapshot.line_errors[0]
-            .message
-            .contains("该单位暂无价格，请改选单位"),
-        "{}",
-        snapshot.line_errors[0].message
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
     );
+    let gift_line = &snapshot.lines[0];
+    assert!(gift_line.gift);
+    assert_eq!(gift_line.price_cents, 0);
+    assert_eq!(gift_line.business_type.as_deref(), Some("赠送"));
+    assert_eq!(snapshot.total_cents, 0);
 
     // 分支三：未在销售单位字典中的单位 → 同样只降级该行。
     let snapshot = calculate(
@@ -4301,8 +4303,11 @@ async fn contract_preview_marks_bridged_detail_fields_as_pending_writeback() {
     assert_eq!(status("业务类型"), "已提交·待补写");
     assert_eq!(status("单件运费"), "已提交·待补写");
     assert_eq!(status("合计返利"), "已提交·待补写");
-    // 非桥接建议性列（内置 IsGift）保持旧语义。
-    assert_eq!(status("赠送标记"), "已写入");
+    // 赠送标记不再映射/上传，也不出现在明细字段状态里。
+    assert!(
+        fields.iter().all(|field| field["label"] != "赠送标记"),
+        "{fields:?}"
+    );
 }
 
 #[test]
@@ -4786,7 +4791,7 @@ async fn quote_exposes_contract_detail_preview_per_line() {
     let detail = &quote["lines"][0]["contract_detail"];
     assert_eq!(detail["configured"], true, "{quote}");
     assert_eq!(detail["business_type"], "正常");
-    assert_eq!(detail["gift_flag"], "否");
+    assert!(detail.get("gift_flag").is_none(), "{detail}");
     // 该夹具没有返利规则、也没有运费：不写合同就不显示。
     assert!(detail["rebate_unit_cents"].is_null(), "{detail}");
     assert!(detail["rebate_total_cents"].is_null(), "{detail}");
@@ -4797,14 +4802,13 @@ async fn quote_exposes_contract_detail_preview_per_line() {
     assert!(detail["logistics_company"].is_null(), "{detail}");
     assert_eq!(
         detail.as_object().map(|object| object.len()),
-        Some(10),
+        Some(9),
         "预览键必须固定齐全：{detail}"
     );
     assert_eq!(
         detail["mapped"],
         json!([
             "business_type",
-            "gift_flag",
             "rebate_unit_cents",
             "rebate_total_cents",
             "freight_unit_cents",
@@ -4814,7 +4818,7 @@ async fn quote_exposes_contract_detail_preview_per_line() {
     );
 }
 
-/// 七个 detail 键全配时：contract/add 报文明细只保留 4102/IsGift 等非桥接键，
+/// 七个 detail 键全配时：contract/add 报文明细只保留 4102 等非桥接键，
 /// -five 个桥接专用列一个都不能出现（生产实测会让智邦当场 NRE 拒单）；
 /// 同一份数据走 Bridge 补写请求时，五列的值仍按数量×单件/行合计正确给出。
 #[test]
@@ -4884,11 +4888,11 @@ fn contract_payload_keeps_bridge_only_detail_columns_out_of_add() {
             );
         }
     }
-    // 既有行为保留：业务类型/赠送标记/积分仍随 add 报文提交。
+    // 业务类型/积分仍随 add 报文提交；赠送标记 IsGift 不再上传。
     assert_eq!(rows[0]["sysIcusIInheritIdIidI4102"], "正常");
     assert_eq!(rows[1]["sysIcusIInheritIdIidI4102"], "赠送");
-    assert_eq!(rows[0]["IsGift"], "否");
-    assert_eq!(rows[1]["IsGift"], "是");
+    assert!(rows[0].get("IsGift").is_none(), "{}", rows[0]);
+    assert!(rows[1].get("IsGift").is_none(), "{}", rows[1]);
     assert_eq!(rows[0]["Points"], 3);
 
     // Bridge 补写请求：按合同详情行 Id 匹配快照行后，五列仍全部有值。
@@ -4937,7 +4941,7 @@ async fn quote_contract_detail_reports_unconfigured_mapping() {
     let detail = &quote["lines"][0]["contract_detail"];
     assert_eq!(detail["configured"], false, "{detail}");
     assert!(detail["business_type"].is_null(), "{detail}");
-    assert!(detail["gift_flag"].is_null(), "{detail}");
+    assert!(detail.get("gift_flag").is_none(), "{detail}");
     assert!(detail["rebate_unit_cents"].is_null(), "{detail}");
 }
 
@@ -4966,10 +4970,10 @@ async fn two_product_router() -> (Router, String) {
     (router, format!("sales_session={token}"))
 }
 
-/// 试算逐行降级：一行合法 + 一行零价时返回 200，合法行照常给价，
-/// line_errors 只指向失败行；整单提交仍被 400 拦下（见下方提交测试）。
+/// 0 元即赠送：一行合法 + 一行零价时返回 200，零价行自动按赠品处理，
+/// 不再产生 line_errors，也不计入成交金额。
 #[tokio::test]
-async fn quote_degrades_zero_price_line_and_keeps_priced_rows() {
+async fn quote_treats_zero_price_line_as_gift_and_keeps_priced_rows() {
     let (router, cookie) = two_product_router().await;
     let response = respond_with_cookie(
         &router,
@@ -4995,25 +4999,22 @@ async fn quote_degrades_zero_price_line_and_keeps_priced_rows() {
         "试算降级不应再返回顶层错误：{body}"
     );
     let lines = body["lines"].as_array().unwrap();
-    assert_eq!(lines.len(), 1, "只有合法行参与计价：{body}");
+    assert_eq!(lines.len(), 2, "零价行按赠品保留：{body}");
     assert_eq!(lines[0]["product_id"], 1);
     assert_eq!(lines[0]["price_cents"], 15000);
     assert_eq!(lines[0]["unit"], "件");
     assert!(lines[0]["contract_detail"].is_object(), "{body}");
+    assert_eq!(lines[1]["product_id"], 2);
+    assert_eq!(lines[1]["gift"], true);
+    assert_eq!(lines[1]["price_cents"], 0);
+    assert_eq!(lines[1]["business_type"], "赠送");
     assert_eq!(body["total_cents"], 30000);
-    let line_errors = body["line_errors"]
-        .as_array()
-        .unwrap_or_else(|| panic!("缺少 line_errors：{body}"));
-    assert_eq!(line_errors.len(), 1, "{body}");
-    assert_eq!(line_errors[0]["index"], 1);
-    assert_eq!(line_errors[0]["product_id"], 2);
-    assert_eq!(line_errors[0]["code"], "unit_price_missing");
-    assert_eq!(line_errors[0]["message"], "该单位暂无价格，请改选单位");
+    assert!(body.get("line_errors").is_none(), "{body}");
 }
 
-/// 所有行都非法时返回 200 + 空 lines + line_errors，而不是 500/整单 400。
+/// 只有零价行时也按赠送返回 200，lines 保留赠品行且不产生 line_errors。
 #[tokio::test]
-async fn quote_all_lines_unpriced_returns_empty_lines_with_errors() {
+async fn quote_all_zero_price_lines_are_gifts_without_errors() {
     let (router, cookie) = two_product_router().await;
     let response = respond_with_cookie(
         &router,
@@ -5030,9 +5031,123 @@ async fn quote_all_lines_unpriced_returns_empty_lines_with_errors() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["lines"].as_array().unwrap().len(), 0, "{body}");
-    assert_eq!(body["line_errors"][0]["code"], "unit_price_missing");
+    let lines = body["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "{body}");
+    assert_eq!(lines[0]["gift"], true);
+    assert_eq!(lines[0]["business_type"], "赠送");
+    assert_eq!(lines[0]["price_cents"], 0);
+    assert!(body.get("line_errors").is_none(), "{body}");
     assert_eq!(body["total_cents"], 0);
+}
+
+/// 后端兜底：客户端仍以「正常行 + 手工价 0」提交时，不再 400，
+/// 而是把该行按赠品处理，并在快照里标 business_type=赠送。
+#[tokio::test]
+async fn manual_zero_price_normal_line_is_converted_to_gift() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items.truncate(1);
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "成交价 0 按赠送处理".into(),
+        prices: vec![manual_terms::Price {
+            product_id: 1,
+            price_cents: 0,
+        }],
+        gifts: Vec::new(),
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("0 价正常行应按赠送处理：{}", error.1));
+    assert!(
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
+    );
+    assert_eq!(snapshot.lines.len(), 1);
+    let line = &snapshot.lines[0];
+    assert!(line.gift);
+    assert_eq!(line.price_cents, 0);
+    assert_eq!(line.business_type.as_deref(), Some("赠送"));
+    assert_eq!(line.catalog_price_cents, Some(15000));
+    assert_eq!(snapshot.total_cents, 0);
+    assert_eq!(snapshot.rebate_cents, Some(0));
+}
+
+/// 业务类型选「赠送」的 items[] 行也按赠品处理（不依赖 manual_terms.gifts）。
+#[tokio::test]
+async fn normal_item_with_gift_business_type_is_treated_as_gift() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items.truncate(1);
+    input.items[0].business_type = Some("赠送".into());
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("业务类型赠送应按赠品处理：{}", error.1));
+    assert_eq!(snapshot.lines.len(), 1);
+    let line = &snapshot.lines[0];
+    assert!(line.gift);
+    assert_eq!(line.price_cents, 0);
+    assert_eq!(line.business_type.as_deref(), Some("赠送"));
+    assert_eq!(snapshot.total_cents, 0);
+}
+
+/// 同一商品只允许一条正常销售行：第二条正常行拒绝并给可读提示。
+#[tokio::test]
+async fn duplicate_normal_sale_lines_are_rejected_with_clear_message() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[1].product_id = 1;
+    input.items[1].unit_id = Some(368);
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("重复正常行应逐行降级：{}", error.1));
+    assert_eq!(snapshot.lines.len(), 1);
+    assert_eq!(snapshot.lines[0].product_id, 1);
+    assert_eq!(snapshot.line_errors.len(), 1);
+    let error = &snapshot.line_errors[0];
+    assert_eq!(error.code, "duplicate_sale_line");
+    assert!(
+        error.message.contains("同一商品只能有一条正常销售行"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("赠送"), "{}", error.message);
+}
+
+/// A 正常销售 + A 手工搭赠可以并存：一条计金额与返利，一条 0 元赠品。
+#[tokio::test]
+async fn same_product_sale_and_manual_gift_can_coexist() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items.truncate(1);
+    input.items[0].business_type = Some("正常".into());
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "同商品再加一条搭赠".into(),
+        prices: Vec::new(),
+        gifts: vec![manual_terms::Gift {
+            product_id: 1,
+            quantity: 1,
+            source_product_id: None,
+            business_type: Some("赠送".into()),
+        }],
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    assert!(
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
+    );
+    assert_eq!(snapshot.lines.len(), 2);
+    let sale = snapshot.lines.iter().find(|line| !line.gift).unwrap();
+    let gift = snapshot.lines.iter().find(|line| line.gift).unwrap();
+    assert_eq!(sale.product_id, 1);
+    assert_eq!(sale.business_type.as_deref(), Some("正常"));
+    assert_eq!(gift.product_id, 1);
+    assert_eq!(gift.price_cents, 0);
+    assert_eq!(gift.business_type.as_deref(), Some("赠送"));
+    assert_eq!(snapshot.total_cents, 30000);
 }
 
 /// 数量非法的行同样降级：合法行照常计价，非法行带行号原因。
@@ -5207,7 +5322,7 @@ async fn quote_keeps_order_level_discount_error() {
     assert!(body.get("line_errors").is_none(), "{body}");
 }
 
-/// 提交路径语义不变：存在未计价行时 400 + line_errors，不写订单。
+/// 提交路径语义不变：存在真正未计价的行（未知单位）时 400 + line_errors，不写订单。
 #[tokio::test]
 async fn order_submit_still_rejects_unpriced_lines() {
     let (state, identity) = two_product_state(two_product_unit_catalog()).await;
@@ -5223,7 +5338,7 @@ async fn order_submit_still_rejects_unpriced_lines() {
             "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
             "items": [
                 {"product_id": 1, "quantity": 2, "unit_id": 368},
-                {"product_id": 2, "quantity": 1, "unit_id": 369}
+                {"product_id": 2, "quantity": 1, "unit_id": 999999}
             ]
         })),
         Some(&format!("sales_session={token}")),
@@ -5232,7 +5347,7 @@ async fn order_submit_still_rejects_unpriced_lines() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["line_errors"][0]["code"], "unit_price_missing");
+    assert_eq!(body["line_errors"][0]["code"], "unit_unknown");
     assert_eq!(body["line_errors"][0]["index"], 1);
     let orders: i64 = sqlx::query_scalar("SELECT count(*) FROM orders")
         .fetch_one(&db)
@@ -7146,6 +7261,19 @@ async fn business_type_options_are_refetched_after_cache_ttl_expires() {
     .await;
     assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     assert_ne!(first["fetched_at"], second["fetched_at"]);
+}
+
+// 合同头业务类型已从产品口径移除：旧值可反序列化，但不再走白名单校验。
+#[tokio::test]
+async fn header_business_type_is_not_validated_anymore() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items.truncate(1);
+    input.header.business_type = "历史头业务类型".into();
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("合同头业务类型不再校验，不应拒绝");
+    assert_eq!(snapshot.header.business_type, "历史头业务类型");
 }
 
 // 每行业务类型：输入行值进快照并按行保留；未显式传值时不写字段，读取时回退默认值。

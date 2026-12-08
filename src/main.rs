@@ -638,10 +638,11 @@ fn validate(input: &OrderInput) -> Result<()> {
     }
     // 订单编号由系统按日生成，客户端传入的 order_number 仅为旧请求体兼容而保留。
     let header = &input.header;
+    // 合同头业务类型已从产品口径移除：字段保留只为旧快照/旧草稿反序列化，
+    // 不再校验、不写合同；这里也不再检查它的长度或白名单。
     for (value, limit, label) in [
         (&header.department, 100, "所属部门"),
         (&header.salesperson, 100, "销售人员"),
-        (&header.business_type, 40, "业务类型"),
         (&header.recipient, 100, "收货人"),
         (&header.recipient_phone, 50, "收货电话"),
     ] {
@@ -656,14 +657,6 @@ fn validate(input: &OrderInput) -> Result<()> {
     {
         return Err(Error::bad("开单日期格式须为 YYYY-MM-DD"));
     }
-    if !header.business_type.is_empty()
-        && !matches!(
-            header.business_type.as_str(),
-            "正常" | "促销" | "赠送" | "样品"
-        )
-    {
-        return Err(Error::bad("请选择有效的业务类型"));
-    }
     if header.discount_value < 0
         || (header.discount_mode == DiscountMode::Rate && header.discount_value > 10_000)
         || (header.discount_mode == DiscountMode::Amount && header.discount_value > 100_000_000_000)
@@ -673,21 +666,50 @@ fn validate(input: &OrderInput) -> Result<()> {
     Ok(())
 }
 
+/// 该行是否会在快照里成为赠品：显式业务类型「赠送」，或手改成交价为 0。
+/// 用于重复行校验：同一商品允许「A 正常销售 + A 赠送」，只拦两条正常销售行。
+fn line_becomes_gift(input: &OrderInput, item: &Item) -> bool {
+    if item
+        .business_type
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| value == "赠送")
+    {
+        return true;
+    }
+    input.manual_terms.as_ref().is_some_and(|terms| {
+        terms
+            .prices
+            .iter()
+            .any(|price| price.product_id == item.product_id && price.price_cents == 0)
+    })
+}
+
 /// 行级校验：只和某一条明细有关的输入错误降级为 `line_errors`，
 /// 由试算跳过该行、其余行照常计价；提交路径再用这些错误整体拦截。
 /// 每条明细只取第一个问题，提示保持可操作。
 fn validate_lines(input: &OrderInput) -> Vec<LineError> {
     let mut errors = Vec::new();
-    let mut ids = std::collections::HashSet::new();
+    let mut normal_ids = std::collections::HashSet::new();
     for (index, item) in input.items.iter().enumerate() {
         // 明细级校验同样带行号，前端可定位到具体行。
-        let first_time = ids.insert(item.product_id);
-        if item.quantity < 1 || item.quantity > 100_000 || !first_time {
+        if item.quantity < 1 || item.quantity > 100_000 {
             errors.push(LineError::new(
                 index,
                 item.product_id,
                 "quantity_invalid",
-                "每个商品只录一次，数量须为 1 至 100000 的整数",
+                "数量须为 1 至 100000 的整数",
+            ));
+            continue;
+        }
+        // 同一商品只允许一条正常销售行；赠品行（业务类型「赠送」或 0 元）
+        // 走另一条通道，能与正常行并存。
+        if !line_becomes_gift(input, item) && !normal_ids.insert(item.product_id) {
+            errors.push(LineError::new(
+                index,
+                item.product_id,
+                "duplicate_sale_line",
+                "同一商品只能有一条正常销售行；赠品请选择业务类型「赠送」",
             ));
             continue;
         }
@@ -1181,7 +1203,9 @@ async fn calculate_with_history(
             );
             continue;
         }
-        if let Some(rule) = gifts[index].as_ref()
+        // 已按赠送处理的行不会再套自动搭赠，自动赠品缺失不应把这一行降级。
+        if !line_becomes_gift(input, item)
+            && let Some(rule) = gifts[index].as_ref()
             && !products.contains_key(&rule.gift_product_id)
         {
             push_line_error(
@@ -1256,7 +1280,7 @@ async fn calculate_with_history(
                     line
                 }
                 catalog::UnitSchemeLookup::Miss(reason) => {
-                    if unit.price_cents.is_none_or(|cents| cents <= 0) {
+                    if unit.price_cents.is_none() {
                         push_line_error(
                             &mut line_errors,
                             &mut failed,
@@ -1271,6 +1295,7 @@ async fn calculate_with_history(
                     // 档案单位价成交：该行并未按默认单位的方案价计价，
                     // 即使数值恰好相等也按档案价来源留档并清空方案元数据，
                     // 同时带上「未覆盖该单位/已过期」的可操作说明。
+                    // 单位档案价为 0 时按赠送处理（下方统一转换），不再拦截。
                     line.price_cents = unit.price_cents.unwrap_or(0);
                     line.price_source = Some("catalog".to_owned());
                     line.price_note = Some(catalog::scheme_note(&reason, other_unit_price));
@@ -1283,27 +1308,17 @@ async fn calculate_with_history(
                 }
             }
         } else {
-            if p.price_cents == 0 {
-                push_line_error(
-                    &mut line_errors,
-                    &mut failed,
-                    index,
-                    item.product_id,
-                    "unit_price_missing",
-                    "该单位暂无价格，请改选单位；零价商品只能作为搭赠",
-                );
-                continue;
-            }
+            // 默认单位档案价为 0 时同样按赠送处理，由下方统一加赠品标记。
             Line::new(p, item.quantity, false, chosen_unit_id)
         };
-        if sale.price_cents <= 0 {
+        if sale.price_cents < 0 {
             push_line_error(
                 &mut line_errors,
                 &mut failed,
                 index,
                 item.product_id,
-                "unit_price_missing",
-                "销售商品缺少有效成交价，零价商品只能作为搭赠",
+                "unit_price_invalid",
+                "销售商品成交价不能为负数",
             );
             continue;
         }
@@ -1345,6 +1360,27 @@ async fn calculate_with_history(
             sale.business_type_verified = business_type.clone();
             sale.business_type = business_type;
         }
+        // 「赠送」由业务类型表达，金额为 0 也按赠送兜底：
+        // 0 价正常行不再 400/行级降级，而是转成赠品行并在快照标 business_type=赠送。
+        let gift_business_type = state
+            .catalog
+            .contract_write_settings()
+            .map(|settings| settings.gift_business_type_value().to_owned())
+            .unwrap_or_else(|| "赠送".into());
+        let explicit_gift = sale
+            .business_type
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| value == gift_business_type.as_str());
+        if explicit_gift || sale.price_cents == 0 {
+            sale.gift = true;
+            sale.price_cents = 0;
+            sale.business_type = Some(gift_business_type.clone());
+            sale.business_type_verified = Some(gift_business_type);
+            if sale.policy.is_none() {
+                sale.policy = Some("0 元搭赠".into());
+            }
+        }
         sale.warehouse.clone_from(&item.warehouse);
         sale.storage_location.clone_from(&item.storage_location);
         sale.outbound_method.clone_from(&item.outbound_method);
@@ -1377,9 +1413,11 @@ async fn calculate_with_history(
         sale.freight_source = freight_source.into();
         sale.freight_cents = unit_cents * item.quantity;
         // 搭赠行先算好再和销售行一起提交：搭赠规则本身不合法时整行降级，
-        // 不能留下「有金额、没赠品」的半行结果。
+        // 不能留下「有金额、没赠品」的半行结果。已经是赠品的行不再套自动搭赠。
         let mut gift_line = None;
-        if let Some(rule) = gifts[index].as_ref() {
+        if !sale.gift
+            && let Some(rule) = gifts[index].as_ref()
+        {
             let uses = if rule.repeat {
                 (item.quantity / rule.buy_quantity).min(rule.max_uses.unwrap_or(i64::MAX))
             } else {
@@ -1446,7 +1484,12 @@ async fn calculate_with_history(
             gift_line = Some(line);
         }
         let amount = sale.price_cents * item.quantity;
-        let normal = rebates.lines[index].get(&rebate_types::NORMAL);
+        // 赠品行（业务类型「赠送」或 0 元）不计金额与返利。
+        let normal = if sale.gift {
+            None
+        } else {
+            rebates.lines[index].get(&rebate_types::NORMAL)
+        };
         total += amount;
         if let Some(hit) = normal {
             // 商品级兜底只由「全部单位」的规则写入：指定单位规则不能代表商品其它单位。

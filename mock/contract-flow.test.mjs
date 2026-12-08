@@ -846,11 +846,11 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   assert.ok(linked.zhibang_id)
 
   // 3) 回查告警：明细业务类型（4102）由 Bridge 老版保存页补写成功，不再告警；
-  //    其余明细自定义字段仍被 OpenAPI 静默忽略，保留告警记录。
+  //    赠送标记已停传，不再产生 IsGift 告警；其余未映射明细自定义字段仍保留告警。
   const preview = await api(`/orders/${order.id}/contract-preview`)
   const notes = preview.contract_write_notes
   assert.ok(Array.isArray(notes) && notes.length >= 1, JSON.stringify(notes))
-  assert(notes.some(note => note.includes('赠送标记（IsGift）')))
+  assert(!notes.some(note => note.includes('赠送标记') || note.includes('IsGift')), JSON.stringify(notes))
   assert(!notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')), JSON.stringify(notes))
   // 返利/运费/运费支付方式经 Bridge 2.0.2 按列补写后回读一致，不再落告警。
   assert(!notes.some(note => note.includes('合计运费（sysIcusIInheritIdIidI4091）')), JSON.stringify(notes))
@@ -990,9 +990,78 @@ test('contract add payload drops bridge-only detail columns while bridge keeps w
 })
 
 
-// 三层链路补充用例：header_fields.business_type=506_0 时（生产实测不回写）
-// mock 静默忽略该头字段 → 回查告警落库 kind=header_field，且订单仍成功关联。
-test('header business_type advisory warns on reconciliation without blocking linking', {
+// 同一商品 A 正常销售 + A 手工搭赠：两条明细并存，4102 回读「正常 / 赠送」，
+// 搭赠行 0 元；contract/add 报文不再带 IsGift，订单详情与合同预览也不再出现赠送标记。
+test('same product sale plus manual gift round-trips normal and gift business types', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const input = {
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 2, business_type: '正常' }],
+    manual_terms: {
+      reason: '同一商品正常销售再加一条赠送',
+      prices: [],
+      gifts: [{ product_id: 1, quantity: 1, source_product_id: null, business_type: '赠送' }],
+    },
+    remark: '同商品正常+赠送联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+  }
+  const quote = await api('/quote', input)
+  const sameProduct = quote.lines.filter(line => line.product_id === 1)
+  assert.equal(sameProduct.length, 2, JSON.stringify(quote.lines))
+  assert.equal(sameProduct.filter(line => line.gift).length, 1)
+  assert.equal(sameProduct.find(line => line.gift).price_cents, 0)
+  assert.equal(quote.total_cents, 18400)
+
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const firstApprove = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  const linked = firstApprove.status === 409
+    ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+    : firstApprove.body.order
+  assert.equal(linked.state, 'approved')
+  assert.ok(linked.zhibang_id)
+
+  // contract/add 报文：业务类型正常/赠送都在，IsGift 不再出现。
+  const recorded = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+  const sent = typeof recorded.contractList === 'string'
+    ? JSON.parse(recorded.contractList) : recorded.contractList
+  assert.equal(sent.length, 2, JSON.stringify(sent))
+  assert(sent.every(row => !Object.hasOwn(row, 'IsGift')), JSON.stringify(sent))
+  assert.deepEqual(sent.map(row => row.sysIcusIInheritIdIidI4102), ['正常', '赠送'])
+
+  // 合同 4102 回读：同商品两行仍按各自业务类型落库，搭赠行 0 元。
+  const auth = (await ok(mock, paths.login, { datas: [
+    { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+    { id: 'serialnum', val: 'txt:sameproduct' },
+  ] })).body.header.session
+  const detail = (await ok(mock, paths.contractDetail,
+    { ord: Number(linked.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
+  const sale = quote.lines.find(line => !line.gift)
+  const rows = detail.contractlist.filter(row => row.Order1 === sale.code)
+  assert.equal(rows.length, 2, JSON.stringify(detail.contractlist))
+  const normalRow = rows.find(row => Number(row.num1) === 2)
+  const giftRow = rows.find(row => Number(row.num1) === 1)
+  assert.equal(normalRow.sysIcusIInheritIdIidI4102, '正常')
+  assert.equal(giftRow.sysIcusIInheritIdIidI4102, '赠送')
+  assert.equal(Number(giftRow.priceAfterTax), 0)
+
+  // 刷新订单与合同预览：快照两行业务类型保留，详情不再显示赠送标记。
+  const saved = await api(`/orders/${order.id}`)
+  assert.deepEqual(saved.snapshot.lines.map(line => [line.product_id, line.gift, line.business_type]),
+    [[1, false, '正常'], [1, true, '赠送']])
+  const preview = await api(`/orders/${order.id}/contract-preview`)
+  const fields = preview.detail_status.flatMap(line => line.fields)
+  assert(!fields.some(field => field.label === '赠送标记'), JSON.stringify(fields))
+  assert(!preview.contract_write_notes.some(note => note.includes('IsGift')), JSON.stringify(preview.contract_write_notes))
+})
+
+
+// 三层链路补充用例：旧配置仍映射 header_fields.business_type=506_0 时，
+// 合同头业务类型已从产品口径移除——配置可加载，但不再写入、不再校验、不再告警。
+test('legacy header business_type config is accepted but never written or warned', {
   skip: skipFullRun,
 }, async () => {
   const signIn = await ok(headerTypeSales, '/api/auth/login',
@@ -1000,12 +1069,11 @@ test('header business_type advisory warns on reconciliation without blocking lin
   const browser = { Cookie: signIn.headers['set-cookie'][0].split(';')[0] }
   const api = (path, data) => ok(headerTypeSales, '/api' + path, data, browser).then(result => result.body)
   const input = { request_id: randomUUID(), customer_id: 1,
-    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13, business_type: '促销' },
     items: [{ product_id: 1, quantity: 2 }],
-    remark: '头业务类型建议性告警', delivery_method: 'delivery', address: '苏州模拟收货点' }
+    remark: '头业务类型已移除', delivery_method: 'delivery', address: '苏州模拟收货点' }
   const quote = await api('/quote', input)
   const { order } = await api('/orders', { ...input, expected: quote })
-  // 首个 add 响应被栈断开时，approve 返回 409 并提示回查；再次操作即成功关联。
   const firstApprove = await http(headerTypeSales, `/api/orders/${order.id}/actions`, 'approve', browser)
   const linked = firstApprove.status === 409
     ? (await api(`/orders/${order.id}/actions`, 'approve')).order
@@ -1013,13 +1081,11 @@ test('header business_type advisory warns on reconciliation without blocking lin
   assert.equal(linked.state, 'approved')
   assert.ok(linked.zhibang_id)
 
-  // 告警落库：kind=header_field、文案含「未回写合同头字段：业务类型」。
   const preview = await api(`/orders/${order.id}/contract-preview`)
   const notes = preview.contract_write_notes
   assert.ok(Array.isArray(notes), JSON.stringify(notes))
-  assert(notes.some(note => note.includes('智邦未回写合同头字段：业务类型（!B__SysCusmf_0_11001_506_0）')),
-    JSON.stringify(notes))
-  // 明细业务类型由 Bridge 补写成功；该实例未映射其它明细建议字段，关联不被拒绝。
+  assert(!notes.some(note => note.includes('未回写合同头字段')), JSON.stringify(notes))
+  assert.equal(preview.contract['!B__SysCusmf_0_11001_506_0'], undefined)
   assert(!notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')), JSON.stringify(notes))
   assert.equal(linked.state, 'approved')
 })

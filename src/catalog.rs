@@ -2354,8 +2354,8 @@ impl LiveCatalog {
                         match self.unit_value(table, row, "unit_prices") {
                             Ok(value) => value,
                             Err(_) => {
-                                // 单位价字典缺当前单位键时按零价处理，
-                                // 由开单校验拒绝零价并提示改选单位。
+                                // 单位价字典缺当前单位键时按零价处理；开单侧
+                                // 会把 0 元行按赠送兜底（不再 400）。
                                 serde_json::Value::String("0".into())
                             }
                         }

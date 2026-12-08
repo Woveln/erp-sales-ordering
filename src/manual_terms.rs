@@ -46,7 +46,7 @@ impl Terms {
             || self.prices.iter().any(|price| {
                 !sale_ids.contains(&price.product_id)
                     || !repriced.insert(price.product_id)
-                    || !(1..=100_000_000).contains(&price.price_cents)
+                    || !(0..=100_000_000).contains(&price.price_cents)
             })
             || self.gifts.iter().any(|gift| {
                 !rules::valid_id(gift.product_id)
