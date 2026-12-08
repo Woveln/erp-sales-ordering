@@ -281,6 +281,10 @@ struct Item {
     outbound_method: String,
     note: String,
     points: i64,
+    /// 本行业务类型（智邦明细 4102 的文本值）；未传时正常行回退「正常」。
+    /// 选项由 `GET /api/business-type-options` 实时从智邦读取，这里只留行值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    business_type: Option<String>,
     /// 手填明细运费（整数分/单位，0 表示免运费）；未传时按客户运费规则。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     freight_unit_cents: Option<ManualCents>,
@@ -419,6 +423,10 @@ struct Line {
     note: String,
     #[serde(default)]
     points: i64,
+    /// 本行业务类型（智邦明细 4102 的文本值）：优先用输入行值，未传时由
+    /// 合同写入按正常/赠送默认值回退；旧快照没有该字段，读回仍走默认值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    business_type: Option<String>,
     #[serde(default)]
     freight_cents: i64,
     /// 手填运费留档：只有手填行才有值（整数分/单位）；规则价与无运费都是 null。
@@ -472,6 +480,7 @@ impl Line {
             outbound_method: String::new(),
             note: String::new(),
             points: 0,
+            business_type: None,
             freight_cents: 0,
             freight_unit_cents: None,
             freight_source: "none".into(),
@@ -673,12 +682,20 @@ fn validate_lines(input: &OrderInput) -> Vec<LineError> {
             continue;
         }
         let mut text_problem = None;
+        if item.business_type.as_deref().is_some_and(|value| {
+            value.trim().chars().count() > 50 || value.chars().any(char::is_control)
+        }) {
+            text_problem = Some("业务类型不可超过 50 字或包含控制字符".to_owned());
+        }
         for (value, limit, label) in [
             (&item.warehouse, 100, "仓库"),
             (&item.storage_location, 100, "库位"),
             (&item.outbound_method, 100, "出库方式"),
             (&item.note, 200, "商品备注"),
         ] {
+            if text_problem.is_some() {
+                break;
+            }
             if value.chars().count() > limit || value.chars().any(char::is_control) {
                 text_problem = Some(format!("{label}不可超过 {limit} 字或包含控制字符"));
                 break;
@@ -817,6 +834,14 @@ fn is_zero_unit_id(unit_id: &i64) -> bool {
 /// 旧快照没有 `freight_source` 字段，读回后按「无运费」处理。
 fn freight_source_none() -> String {
     "none".into()
+}
+
+/// 规范化业务类型：去掉首尾空白后为空按「未指定」处理，写入时回退正常/赠送默认值。
+fn normalized_business_type(value: Option<&str>) -> Option<String> {
+    value.and_then(|value| {
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    })
 }
 
 fn order_number_prefix(value: Option<String>) -> Result<String> {
@@ -1148,6 +1173,7 @@ async fn calculate(
             sale.refreshed_at = None;
         }
         sale.auxiliary_quantity.clone_from(&item.auxiliary_quantity);
+        sale.business_type = normalized_business_type(item.business_type.as_deref());
         sale.warehouse.clone_from(&item.warehouse);
         sale.storage_location.clone_from(&item.storage_location);
         sale.outbound_method.clone_from(&item.outbound_method);
@@ -1277,6 +1303,7 @@ async fn calculate(
             line.policy = Some("手工搭赠".into());
             line.source_product_id = gift.source_product_id;
             line.rule_source = Some("manual".into());
+            line.business_type = normalized_business_type(gift.business_type.as_deref());
             line.freight_source = if freight_rates.contains_key(&gift.product_id) {
                 "rule".into()
             } else {
@@ -2298,6 +2325,29 @@ async fn invoice_options(_identity: Identity, State(state): State<AppState>) -> 
     }))
 }
 
+#[derive(Deserialize)]
+struct BusinessTypeOptionsQuery {
+    /// `?refresh=1`：管理员手工刷新时透传 Bridge，绕过双方缓存。
+    #[serde(default)]
+    refresh: Option<u8>,
+}
+
+/// 智邦合同明细「业务类型」下拉选项：员工/管理员可调，客户视图不暴露。
+/// 选项实时来自 Bridge 的合同添加页解析，Bridge 失败时降级而不返回 5xx。
+async fn business_type_options(
+    identity: Identity,
+    State(state): State<AppState>,
+    Query(params): Query<BusinessTypeOptionsQuery>,
+) -> Result<Json<catalog::BusinessTypeOptions>> {
+    identity.require_staff()?;
+    Ok(Json(
+        state
+            .catalog
+            .business_type_options(params.refresh == Some(1))
+            .await,
+    ))
+}
+
 fn contract_payload(
     catalog: &Catalog,
     order: &Order,
@@ -2451,15 +2501,9 @@ fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Val
             json!({
                 "product": line.name,
                 "code": line.code,
-                "business_type": if line.gift {
-                    settings
-                        .map(|settings| settings.gift_business_type_value().to_owned())
-                        .unwrap_or_else(|| "赠送".into())
-                } else {
-                    settings
-                        .map(|settings| settings.normal_business_type_value().to_owned())
-                        .unwrap_or_else(|| "正常".into())
-                },
+                "business_type": settings
+                    .map(|settings| settings.line_business_type(line))
+                    .unwrap_or_else(|| if line.gift { "赠送".into() } else { "正常".into() }),
                 "quantity": line.quantity,
                 "price_cents": line.price_cents,
                 "amount_cents": line.price_cents * line.quantity,
@@ -2705,6 +2749,7 @@ fn app(state: AppState, web: PathBuf) -> Router {
         .route("/api/catalog", get(directory::search))
         .route("/api/quote", post(quote))
         .route("/api/invoice-options", get(invoice_options))
+        .route("/api/business-type-options", get(business_type_options))
         .route("/api/rebate-types", get(rebate_types::staff_list))
         .route("/api/sales-contracts", post(create_contract_order))
         .route("/api/order-drafts", get(drafts::list))

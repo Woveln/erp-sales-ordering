@@ -23,6 +23,9 @@ pub(super) struct Gift {
     pub(super) product_id: i64,
     pub(super) quantity: i64,
     pub(super) source_product_id: Option<i64>,
+    /// 手工搭赠行的业务类型；未传时按搭赠默认「赠送」，允许手工改成其它智邦选项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) business_type: Option<String>,
 }
 
 impl Terms {
@@ -52,6 +55,9 @@ impl Terms {
                     || gift
                         .source_product_id
                         .is_some_and(|id| !sale_ids.contains(&id))
+                    || gift.business_type.as_deref().is_some_and(|value| {
+                        value.trim().chars().count() > 50 || value.chars().any(char::is_control)
+                    })
             })
         {
             return Err(Error::bad("手工调价或搭赠明细无效，请填写原因、商品与数量"));

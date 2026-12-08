@@ -5114,6 +5114,7 @@ async fn quote_rejects_missing_manual_gift_with_explicit_reason() {
             product_id: 99999,
             quantity: 1,
             source_product_id: None,
+            business_type: None,
         }],
     });
     let error = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
@@ -6882,4 +6883,305 @@ async fn gift_rule_listing_keeps_unit_ids_of_each_tier() {
     // 列表要带回单位，否则前端编辑回显与摘要会丢「买 10 箱 送 2 包」。
     assert_eq!(tier["buy_unit_id"], 7);
     assert_eq!(tier["gift_unit_id"], 8);
+}
+
+// 业务类型下拉：Bridge 选项接口的进程内 60 秒缓存、refresh 透传与失败降级。
+// 传输桩用静态计数/开关模拟 Bridge 的正常应答与故障。
+static BUSINESS_TYPE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BUSINESS_TYPE_REFRESH_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static BUSINESS_TYPE_BRIDGE_DOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn business_type_transport(path: &str, _: Value) -> Result<(StatusCode, Value)> {
+    use std::sync::atomic::Ordering;
+    assert!(
+        path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options"),
+        "意外的 Bridge 路径：{path}"
+    );
+    if BUSINESS_TYPE_BRIDGE_DOWN.load(Ordering::SeqCst) {
+        return Err(Error(
+            StatusCode::BAD_GATEWAY,
+            "Bridge 合同添加页结构变化".into(),
+        ));
+    }
+    if path.ends_with("refresh=1") {
+        BUSINESS_TYPE_REFRESH_CALLS.fetch_add(1, Ordering::SeqCst);
+    } else {
+        BUSINESS_TYPE_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok((
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "dbname": "sysIcusIInheritIdIidI4102",
+            "label": "业务类型",
+            "options": [
+                {"value": "正常", "label": "正常"},
+                {"value": "赠送", "label": "赠送"},
+                {"value": "促销", "label": "促销"}
+            ],
+            "fetched_at": if path.ends_with("refresh=1") { "2026-12-08T22:00:00+08:00" } else { "2026-12-08T21:30:00+08:00" },
+            "stale": false
+        }),
+    ))
+}
+
+#[tokio::test]
+async fn business_type_options_cache_degrades_and_passes_refresh_through() {
+    use std::sync::atomic::Ordering;
+    BUSINESS_TYPE_CALLS.store(0, Ordering::SeqCst);
+    BUSINESS_TYPE_REFRESH_CALLS.store(0, Ordering::SeqCst);
+    BUSINESS_TYPE_BRIDGE_DOWN.store(false, Ordering::SeqCst);
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: Some("zb-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let customer = auth
+        .issue(Identity {
+            username: "shop-1".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: auth::AccountAccess {
+                customer_id: Some(1),
+            },
+        })
+        .await;
+    let router = app(
+        AppState {
+            db,
+            catalog: catalog::test_catalog(business_type_transport),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let cookie = format!("sales_session={token}");
+    let customer_cookie = format!("sales_session={customer}");
+
+    // 首次请求打 Bridge；60 秒内第二次直接命中进程内缓存。
+    let first = body_json(
+        respond_with_cookie(&router, "/api/business-type-options", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(first["options"].as_array().unwrap().len(), 3);
+    assert_eq!(first["fetched_at"], "2026-12-08T21:30:00+08:00");
+    assert_eq!(first.get("stale"), None);
+    assert_eq!(first.get("degraded"), None);
+    let second = body_json(
+        respond_with_cookie(&router, "/api/business-type-options", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(second, first);
+    assert_eq!(BUSINESS_TYPE_CALLS.load(Ordering::SeqCst), 1);
+
+    // refresh=1 绕过缓存并透传 Bridge：拿到新的 fetched_at。
+    let refreshed = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/business-type-options?refresh=1",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(refreshed["fetched_at"], "2026-12-08T22:00:00+08:00");
+    assert_eq!(BUSINESS_TYPE_REFRESH_CALLS.load(Ordering::SeqCst), 1);
+
+    // Bridge 故障：保留上次成功值并标 stale:true，HTTP 仍 200。
+    BUSINESS_TYPE_BRIDGE_DOWN.store(true, Ordering::SeqCst);
+    let stale = respond_with_cookie(
+        &router,
+        "/api/business-type-options?refresh=1",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::OK);
+    let stale = body_json(stale).await;
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["fetched_at"], "2026-12-08T22:00:00+08:00");
+    assert_eq!(stale["options"].as_array().unwrap().len(), 3);
+    assert_eq!(stale.get("degraded"), None);
+
+    // 客户视图不暴露该接口。
+    let denied = respond_with_cookie(
+        &router,
+        "/api/business-type-options",
+        None,
+        Some(&customer_cookie),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn business_type_options_fall_back_to_normal_and_gift_when_bridge_never_succeeded() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: Some("zb-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let router = app(
+        AppState {
+            db,
+            catalog: catalog::test_catalog(|_, _| {
+                Err(Error(
+                    StatusCode::BAD_GATEWAY,
+                    "Bridge 合同添加页结构变化".into(),
+                ))
+            }),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let cookie = format!("sales_session={token}");
+    let response =
+        respond_with_cookie(&router, "/api/business-type-options", None, Some(&cookie)).await;
+    // 从没成功过也不能 5xx 挡开单：固定兜底正常/赠送，并标 degraded。
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body.get("stale"), None);
+    assert_eq!(
+        body["options"],
+        json!([
+            {"value": "正常", "label": "正常"},
+            {"value": "赠送", "label": "赠送"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn business_type_options_are_refetched_after_cache_ttl_expires() {
+    use std::sync::atomic::Ordering;
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn transport(path: &str, _: Value) -> Result<(StatusCode, Value)> {
+        assert!(path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options"));
+        let call = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok((
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "options": [{"value": "正常", "label": "正常"}],
+                "fetched_at": format!("2026-12-08T21:3{call}:00+08:00"),
+                "stale": false
+            }),
+        ))
+    }
+    CALLS.store(0, Ordering::SeqCst);
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: Some("zb-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let catalog = catalog::test_catalog(transport);
+    // 生产 TTL 固定 60 秒；单测把 TTL 调成 0，验证过期后会重新向 Bridge 取值。
+    catalog.set_business_type_options_ttl(0);
+    let router = app(
+        AppState {
+            db,
+            catalog,
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let cookie = format!("sales_session={token}");
+    let first = body_json(
+        respond_with_cookie(&router, "/api/business-type-options", None, Some(&cookie)).await,
+    )
+    .await;
+    let second = body_json(
+        respond_with_cookie(&router, "/api/business-type-options", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    assert_ne!(first["fetched_at"], second["fetched_at"]);
+}
+
+// 每行业务类型：输入行值进快照并按行保留；未显式传值时不写字段，读取时回退默认值。
+#[tokio::test]
+async fn order_snapshot_keeps_per_line_business_type_and_omits_absent_values() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([None, None]);
+    input.items[0].business_type = Some(" 促销 ".into());
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("试算应成功");
+    assert_eq!(snapshot.lines[0].business_type.as_deref(), Some("促销"));
+    assert_eq!(snapshot.lines[1].business_type, None);
+
+    let text = serde_json::to_string(&snapshot).unwrap();
+    let restored: Snapshot = serde_json::from_str(&text).unwrap();
+    assert_eq!(restored.lines[0].business_type.as_deref(), Some("促销"));
+    assert_eq!(restored.lines[1].business_type, None);
+}
+
+// 业务类型文本非法只降级该行，错误定位到输入行号。
+#[tokio::test]
+async fn invalid_line_business_type_degrades_only_that_line() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([None, None]);
+    input.items[0].business_type = Some("促销\u{0}".into());
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("试算接口本身仍应返回");
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].index, 0);
+    assert_eq!(snapshot.line_errors[0].code, "item_text_invalid");
+    assert!(snapshot.line_errors[0].message.contains("业务类型"));
+    assert_eq!(snapshot.lines.len(), 1);
+}
+
+// 手工搭赠行可以显式改业务类型：行值进快照，未传时保持 None（写入回退「赠送」）。
+#[tokio::test]
+async fn manual_gift_business_type_is_kept_on_the_gift_line() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([None, None]);
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "搭赠行业务类型手工调整".into(),
+        prices: Vec::new(),
+        gifts: vec![manual_terms::Gift {
+            product_id: 2,
+            quantity: 1,
+            source_product_id: Some(1),
+            business_type: Some("样品".into()),
+        }],
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("试算应成功");
+    let manual = snapshot
+        .lines
+        .iter()
+        .find(|line| line.rule_source.as_deref() == Some("manual"))
+        .expect("应生成手工搭赠行");
+    assert!(manual.gift);
+    assert_eq!(manual.business_type.as_deref(), Some("样品"));
 }
