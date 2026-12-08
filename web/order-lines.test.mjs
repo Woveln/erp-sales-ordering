@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { BRIDGED_DETAIL_STATUS, canRemoveGiftLine, catalogExcludeFor, collectLineErrors,
+import { BRIDGED_DETAIL_STATUS, canRemoveGiftLine, collectLineErrors,
   contractDetailFields, contractDetailOf, contractDetailValue, contractFieldStatusClass,
   duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
   giftContextKey, giftPlaceholderText, giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals,
@@ -234,7 +234,7 @@ test('topLevelErrorText 不重复行级提示，但保留不同原因的订单�
 })
 
 const configuredDetail = {
-  configured: true, business_type: '正常', gift_flag: '否',
+  configured: true, business_type: '正常',
   rebate_unit_cents: 1840, rebate_total_cents: 18400,
   freight_unit_cents: 120, freight_total_cents: 1200,
   freight_pay_mode: '公司承担公司自付', logistics_company: '顺丰',
@@ -257,7 +257,7 @@ test('#14 合同明细：未配置的字段显示「未配置」而不是 0.00',
   assert.equal(contractDetailValue({ configured: true, freight_pay_mode: '  ' }, 'freight_pay_mode'), '未配置')
   assert.equal(contractDetailValue({ configured: true, rebate_total_cents: 0 }, 'rebate_total_cents'), '¥0.00')
   const fields = contractDetailFields(null)
-  assert.equal(fields.length, 8)
+  assert.equal(fields.length, 7)
   assert.ok(fields.every(field => field.missing && field.value === '未配置'))
 })
 
@@ -270,11 +270,11 @@ test('P2 合同明细状态：桥接列只标「已提交·待补写」，不冒
   assert.equal(contractFieldStatusClass('未映射'), 'cancelled')
 })
 
-test('#14 搭赠行：业务类型与赠送标记按合同值显示，返利显示「不计返利」', () => {
-  const giftDetail = { ...configuredDetail, business_type: '赠送', gift_flag: '是' }
+test('#14 搭赠行：业务类型按合同值显示，返利显示「不计返利」，不再有赠送标记', () => {
+  const giftDetail = { ...configuredDetail, business_type: '赠送' }
   const fields = Object.fromEntries(contractDetailFields(giftDetail, { gift: true }).map(({ key, value }) => [key, value]))
   assert.equal(fields.business_type, '赠送')
-  assert.equal(fields.gift_flag, '是')
+  assert.equal('gift_flag' in fields, false)
   assert.equal(fields.rebate_unit_cents, '不计返利')
   assert.equal(fields.rebate_total_cents, '不计返利')
   assert.equal(fields.freight_total_cents, '¥12.00')
@@ -463,32 +463,15 @@ test('#21 回归：移除手工赠品只删那一行，摘要与原因跟着收�
   assert.equal(manualTermsSummary(priceKept).text, '手改价 1 行')
 })
 
-test('用户要求：买了 A 还想送几件 A —— 搭赠模式下已购商品仍能选', () => {
-  const itemIds = ['1', '2']
-  const giftIds = ['3']
-
-  // 正常销售模式照旧排除已有销售行，避免出现两条销售行。
-  assert.deepEqual(catalogExcludeFor({ gift: false, itemIds, giftIds }), ['1', '2'])
-  // 搭赠模式只排除已登记的手工搭赠：商品 1 虽在销售行里，也能被选来当赠品。
-  assert.deepEqual(catalogExcludeFor({ gift: true, itemIds, giftIds }), ['3'])
-  assert.ok(!catalogExcludeFor({ gift: true, itemIds, giftIds }).includes('1'))
-  // 同一商品重复加赠品时靠排除集 + 替换语义收敛成一条。
-  assert.ok(catalogExcludeFor({ gift: true, itemIds, giftIds }).includes('3'))
-  // 数字 id 统一成字符串，CatalogSelect 的 id 比较才一致。
-  assert.deepEqual(catalogExcludeFor({ gift: false, itemIds: [1, 2], giftIds: [] }), ['1', '2'])
-  assert.deepEqual(catalogExcludeFor(), [])
-  assert.deepEqual(catalogExcludeFor({ gift: true }), [])
-})
-
 test('用户要求：正常销售模式重复添加给出明确提示，不静默合并', () => {
   assert.equal(duplicateSaleLineMessage(1, ['1', '2']), DUPLICATE_SALE_LINE_MESSAGE)
   assert.equal(duplicateSaleLineMessage('2', [1, 2]), DUPLICATE_SALE_LINE_MESSAGE)
   assert.equal(duplicateSaleLineMessage(3, ['1', '2']), '')
   assert.equal(duplicateSaleLineMessage(1, []), '')
-  // 提示要同时给两条出路：改原行数量，或改用搭赠。
-  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /已有销售行/)
-  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /修改原行数量/)
-  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /赠送标记/)
+  // 提示要说明同一商品只能有一条正常销售行，并指出赠品改选业务类型「赠送」。
+  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /只能有一条正常销售行/)
+  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /业务类型/)
+  assert.match(DUPLICATE_SALE_LINE_MESSAGE, /赠送/)
 })
 
 // ---------- Issue #25：手动行运费 ----------

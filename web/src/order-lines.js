@@ -193,7 +193,6 @@ export function priceSourceClass(quoteLine) {
  */
 export const CONTRACT_DETAIL_FIELDS = [
   ['business_type', '业务类型'],
-  ['gift_flag', '赠送标记'],
   ['rebate_unit_cents', '单件返利'],
   ['rebate_total_cents', '合计返利'],
   ['freight_unit_cents', '单件运费'],
@@ -316,7 +315,7 @@ export function shouldRequestQuote({ gift = false, touched = false, priceCents =
 }
 
 /**
- * 赠送标记切换后的价格状态（PR #15 B4）：切到搭赠按商品默认单位、单价清空；
+ * 业务类型切到「赠送」后的价格状态（PR #15 B4）：按商品默认单位、单价清空；
  * 切回正常销售要恢复用户原先选的单位、单价回到该单位档案价，并清空手改判定与试算基准，
  * 让接下来那次正常试算重新按方案价/档案价报价。预览与错误由调用方一并重置。
  */
@@ -372,20 +371,10 @@ export function canRemoveGiftLine(line, manualGiftIds = null) {
 }
 
 /**
- * 添加商品弹窗的检索排除集（用户要求「买了 A 还想再送几件 A」）：
- * - 正常销售模式：排除已有销售行的商品，避免同一商品出现两条销售行；
- * - 搭赠模式：只排除已登记的手工搭赠，已购商品照样能搜到、能选，重复加同一赠品时由
- *   addLineFromDialog 替换那一条。
+ * 正常销售模式下重复添加已在明细里的商品：不静默合并，直接告诉用户
+ * 同一商品只能有一条正常销售行；想再送这个商品请选业务类型「赠送」。
  */
-export function catalogExcludeFor({ gift = false, itemIds = [], giftIds = [] } = {}) {
-  const ids = gift ? giftIds : itemIds
-  return (Array.isArray(ids) ? ids : []).map(id => String(id))
-}
-
-/**
- * 正常销售模式下重复添加已在明细里的商品：不静默合并，直接告诉用户改原行数量或改用搭赠。
- */
-export const DUPLICATE_SALE_LINE_MESSAGE = '该商品已有销售行，请直接修改原行数量；如果想再送几件，请把「赠送标记」改为「是（搭赠）」再添加。'
+export const DUPLICATE_SALE_LINE_MESSAGE = '同一商品只能有一条正常销售行；赠品请把业务类型改为「赠送」后再添加。'
 
 export function duplicateSaleLineMessage(productId, itemIds = []) {
   const id = Number(productId)
@@ -475,7 +464,9 @@ export function confirmLineGuard({ product = null, gift = false, canManual = fal
   if (duplicateMessage) return { ok: false, error: duplicateMessage, focus: null }
   if (!Number.isInteger(quantity) || quantity < 1) return { ok: false, error: '数量必须是大于 0 的整数', focus: 'quantity' }
   if (gift && !canManual) return { ok: false, error: '当前账号没有手工搭赠权限', focus: null }
-  if (canManual && !gift && priceCents == null) return { ok: false, error: '请填写大于 0 的成交单价', focus: 'price' }
+  if (canManual && !gift && priceCents == null) {
+    return { ok: false, error: '请填写成交单价；填 0 将按赠送处理', focus: 'price' }
+  }
   if (!gift && freightState?.invalid) {
     return { ok: false, error: '运费格式不对：请填写非负数字，最多两位小数', focus: 'freight' }
   }

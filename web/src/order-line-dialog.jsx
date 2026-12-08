@@ -1,23 +1,35 @@
 import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
-import { catalogExcludeFor, confirmLineGuard, contractDetailFields, duplicateSaleLineMessage, freightInputState,
+import { confirmLineGuard, contractDetailFields, duplicateSaleLineMessage, freightInputState,
   freightRequestValue, giftSwitchPlan, giftUnitHint, giftUnitOf, lineFreightOf, manualPriceDecision, moneyText, shouldRequestQuote,
   unitPriceOf } from './order-lines.js'
+import { businessTypeChoices, businessTypeNotice, DEFAULT_GIFT_BUSINESS_TYPE,
+  DEFAULT_NORMAL_BUSINESS_TYPE, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
 
-// 添加商品改成弹窗（Issue #14 方案 A）：搜索 → 选商品 → 单位 → 数量 → 成交单价 → 赠品标记，
+// 添加商品改成弹窗（Issue #14 方案 A）：搜索 → 选商品 → 业务类型 → 单位 → 数量 → 成交单价，
 // 右侧只读预览「这一行将写入智邦合同」的明细字段。预览值一律取 /api/quote 的试算结果，
 // 前端不自己乘除、不自己算返利与运费。
-const PREVIEW_KEYS = ['business_type', 'gift_flag', 'rebate_unit_cents', 'rebate_total_cents',
+//
+// 业务类型决定这一行是不是赠品（不再有独立的「赠送标记」）：选「赠送」按手工搭赠
+// 提交（manual_terms.gifts，成交价 0、不计返利）；选其它类型按正常销售行，成交价
+// 必须大于 0；用户把成交价填成 0 时自动切到「赠送」并提示。
+const PREVIEW_KEYS = ['business_type', 'rebate_unit_cents', 'rebate_total_cents',
   'freight_unit_cents', 'freight_total_cents']
 
+const ZERO_PRICE_NOTICE = '0 元视为赠送，已自动切换到「赠送」'
+
+// 0 元不是非法输入：它表示这一行按赠送处理。空串、负数和非数字仍然是无效值。
 const parsePriceCents = text => {
-  const value = Number(String(text).trim())
-  if (!Number.isFinite(value) || value <= 0) return null
+  const raw = String(text).trim()
+  if (raw === '') return null
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value < 0) return null
   return Math.round(value * 100)
 }
 
-export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useResource, customerId, exclude = [],
-  giftExclude = [], canManual = false, defaultReason = '', disabled = false }) {
+export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useResource, customerId,
+  exclude = [], canManual = false, defaultReason = '', disabled = false,
+  businessTypeOptions = FALLBACK_BUSINESS_TYPES, businessTypeStatus = null }) {
   const ref = useRef(null)
   const [choice, setChoice] = useState(null)
   const [product, setProduct] = useState(null)
@@ -28,9 +40,12 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   const [touched, setTouched] = useState(false)
   // 这一行的试算默认价（方案命中即方案价），手改单价的判定基准；不再拿档案价当基准。
   const [baselineCents, setBaselineCents] = useState(null)
-  const [gift, setGift] = useState(false)
-  // 勾搭赠前用户选过的单位，切回正常销售时原样恢复，不能把用户的单位选择一起丢掉。
+  // 业务类型是这一行唯一的「是否赠品」入口：选「赠送」即按手工搭赠提交。
+  const [businessType, setBusinessType] = useState(DEFAULT_NORMAL_BUSINESS_TYPE)
+  // 切到赠送前用户选过的单位，切回正常销售时原样恢复，不能把用户的单位选择一起丢掉。
   const [unitBeforeGift, setUnitBeforeGift] = useState('')
+  // 0 元自动切赠送的提示；用户改回正常或重新开弹窗时清掉。
+  const [autoGiftNotice, setAutoGiftNotice] = useState('')
   const [reason, setReason] = useState(defaultReason)
   // 手动运费（Issue #25）：留空回落到规则值；ruleKnown 表示后端已按新契约返回运费来源。
   const [freight, setFreight] = useState('')
@@ -41,6 +56,10 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   const freightRef = useRef(null)
   const [preview, setPreview] = useState({ status: 'idle' })
   const [error, setError] = useState('')
+
+  const gift = businessType === DEFAULT_GIFT_BUSINESS_TYPE
+  const typeOptions = businessTypeOptions?.length ? businessTypeOptions : FALLBACK_BUSINESS_TYPES
+  const typeNotice = businessTypeNotice(businessTypeStatus ?? {})
 
   useEffect(() => {
     const node = ref.current
@@ -53,7 +72,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   useEffect(() => {
     if (open) return
     setChoice(null); setProduct(null); setUnitId(''); setQuantity(''); setPrice('')
-    setGift(false); setUnitBeforeGift(''); setTouched(false); setBaselineCents(null); setReason(defaultReason)
+    setBusinessType(DEFAULT_NORMAL_BUSINESS_TYPE); setUnitBeforeGift('')
+    setTouched(false); setBaselineCents(null); setAutoGiftNotice(''); setReason(defaultReason)
     setFreight(''); setRuleFreightCents(null); setRuleFreightKnown(false); setRuleFreightSource(null)
     setPreview({ status: 'idle' }); setError('')
   }, [open])
@@ -63,6 +83,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     setProduct(null)
     setPreview({ status: 'idle' })
     setError('')
+    setAutoGiftNotice('')
     if (!open || !choice || !customerId) return
     const query = new URLSearchParams({ customer_id: String(customerId), product_id: String(choice.id) })
     api('/products?' + query).then(([found]) => {
@@ -84,7 +105,14 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
       setRuleFreightCents(null)
       setRuleFreightKnown(false)
       setRuleFreightSource(null)
-      setPrice(cents == null ? '' : (cents / 100).toFixed(2))
+      if (cents === 0) {
+        // 商品档案/方案价就是 0：这一行按赠送处理，避免用户以为还在正常销售。
+        setBusinessType(DEFAULT_GIFT_BUSINESS_TYPE)
+        setPrice('')
+        setAutoGiftNotice(ZERO_PRICE_NOTICE)
+      } else {
+        setPrice(cents == null ? '' : (cents / 100).toFixed(2))
+      }
     }).catch(err => { if (active) setError(err.message) })
     return () => { active = false }
   }, [open, choice, customerId])
@@ -97,15 +125,25 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     setBaselineCents(null)
     // 运费规则也是按销售单位配置的，换单位后手填值不再可信，回到该单位的规则值。
     setFreight('')
+    setAutoGiftNotice('')
+    if (cents === 0) {
+      enterGift(ZERO_PRICE_NOTICE, nextUnitId)
+      return
+    }
     setPrice(cents == null ? '' : (cents / 100).toFixed(2))
   }
 
-  // 赠送标记切换：切到搭赠按商品默认单位成交并清空单价；切回正常销售必须把单价、手改判定、
-  // 试算基准和预览一起重置，再按恢复后的单位重新报一次正常价（B4：否则会留下 0.00 与「赠送/是」）。
-  function selectGift(next) {
-    const plan = giftSwitchPlan({ next, product, unitId, unitBeforeGift })
-    if (next) setUnitBeforeGift(unitId)
-    setGift(next)
+  // 切到「赠送」：按商品默认单位成交并清空单价；切回正常销售必须把单价、手改判定、
+  // 试算基准和预览一起重置，再按恢复后的单位重新报一次正常价。
+  function enterGift(notice = '', fromUnit = null) {
+    if (gift) {
+      if (notice) setAutoGiftNotice(notice)
+      return
+    }
+    const beforeUnit = fromUnit ?? unitId
+    const plan = giftSwitchPlan({ next: true, product, unitId: beforeUnit, unitBeforeGift })
+    setUnitBeforeGift(beforeUnit)
+    setBusinessType(DEFAULT_GIFT_BUSINESS_TYPE)
     setUnitId(plan.unitId)
     setPrice(plan.priceText)
     setTouched(plan.touched)
@@ -114,6 +152,44 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     setFreight('')
     setPreview({ status: 'idle' })
     setError('')
+    setAutoGiftNotice(notice)
+  }
+
+  function exitGift() {
+    const plan = giftSwitchPlan({ next: false, product, unitId, unitBeforeGift })
+    setUnitId(plan.unitId)
+    setPrice(plan.priceText)
+    setTouched(plan.touched)
+    setBaselineCents(plan.baselineCents)
+    setFreight('')
+    setPreview({ status: 'idle' })
+    setError('')
+    setAutoGiftNotice('')
+  }
+
+  function selectBusinessType(next) {
+    if (next === businessType) return
+    if (next === DEFAULT_GIFT_BUSINESS_TYPE) {
+      enterGift()
+      return
+    }
+    if (gift) {
+      // 商品本身是 0 元时不存在正常销售行：留在「赠送」并提示，不能切回正常却让后端再转成赠送。
+      const restoredUnit = unitBeforeGift === '' ? giftUnit.unitId : unitBeforeGift
+      if (unitPriceOf(product, restoredUnit) === 0) {
+        setAutoGiftNotice(ZERO_PRICE_NOTICE)
+        return
+      }
+      exitGift()
+    }
+    setBusinessType(next)
+  }
+
+  function changePrice(text) {
+    setTouched(true)
+    setPrice(text)
+    // 0 元不是报错，而是「赠送」：立刻切换，且不让用户继续填一个不会被采用的成交价。
+    if (parsePriceCents(text) === 0 && !gift) enterGift(ZERO_PRICE_NOTICE)
   }
 
   const giftUnit = giftUnitOf(product)
@@ -141,7 +217,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     if (!shouldRequestQuote({ gift, touched, priceCents })) return
     if (needsTerms && !reason.trim()) {
       setPreview({ status: 'blocked', message: gift
-        ? '搭赠需要填写审批原因，填好后这里显示将写入合同的明细。'
+        ? '赠送需要填写审批原因，填好后这里显示将写入合同的明细。'
         : '手改单价需要填写审批原因，填好后这里显示将写入合同的明细。' })
       return
     }
@@ -152,7 +228,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
       try {
         const line = await previewLine({
           product, quantity: quantityValue, unit_id: shownUnitId === '' ? null : Number(shownUnitId),
-          gift, price_cents: sentPrice, freight_unit_cents: sentFreight, reason: reason.trim(),
+          gift, business_type: gift ? DEFAULT_GIFT_BUSINESS_TYPE : businessType,
+          price_cents: sentPrice, freight_unit_cents: sentFreight, reason: reason.trim(),
         })
         if (!active) return
         setPreview({ status: 'ready', line })
@@ -182,7 +259,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
       }
     }, 250)
     return () => { active = false; window.clearTimeout(timer) }
-  }, [open, product, shownUnitId, quantity, price, gift, reason, canManual, touched, baselineCents, freight])
+  }, [open, product, shownUnitId, quantity, price, gift, businessType, reason, canManual, touched, baselineCents, freight])
 
   useEffect(() => {
     if (!freightInvalid) return
@@ -191,7 +268,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   }, [freightInvalid])
 
   function confirm() {
-    // 正常销售模式不允许把同一商品再加成第二条销售行；想送这个商品请把赠送标记改为「是」。
+    // 同一商品只拦第二条正常销售行；赠品行由业务类型「赠送」表达，可与正常行并存。
     const duplicateMessage = !gift && product ? duplicateSaleLineMessage(product.id, exclude) : ''
     const guard = confirmLineGuard({ product, gift, canManual, quantity: quantityValue, priceCents,
       freightState, needsTerms, reason, duplicateMessage })
@@ -202,7 +279,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     }
     onConfirm({
       product, quantity: quantityValue, unit_id: shownUnitId === '' ? null : Number(shownUnitId),
-      gift, price_cents: decision.cents, baseline_cents: gift ? null : baselineCents,
+      gift, business_type: gift ? DEFAULT_GIFT_BUSINESS_TYPE : businessType,
+      price_cents: decision.cents, baseline_cents: gift ? null : baselineCents,
       freight_unit_cents: sentFreight, reason: reason.trim(),
     })
     // 落行后立即关闭；onClose 由父级把 open 置回 false。
@@ -226,10 +304,21 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     </div>
     <div className="order-dialog-body line-dialog-body">
       <div className="line-dialog-form">
-        {/* 排除集随「赠送标记」切换：搭赠模式下已在销售行里的商品也要能搜到，才能买了再送。 */}
+        {/* 不再排除明细里已有的商品：同一商品允许再送一份，能否落行交给业务类型与确认提示。 */}
         <CatalogSelect useResource={useResource} kind="products" label="搜索商品" required
-          disabled={disabled} exclude={catalogExcludeFor({ gift, itemIds: exclude, giftIds: giftExclude })}
+          disabled={disabled} exclude={[]}
           value={choice?.id ?? ''} onChange={setChoice} />
+        <label>业务类型<select value={businessType} disabled={disabled}
+          onChange={event => selectBusinessType(event.target.value)}>
+          {businessTypeChoices(typeOptions, businessType).map(option => <option key={option.value}
+            value={option.value} disabled={option.historical || undefined}>{option.label}</option>)}
+        </select>
+          <small className={typeNotice.tone === 'error' ? 'field-warning' : undefined}
+            role={typeNotice.tone === 'error' ? 'alert' : 'status'}>
+            {typeNotice.text || (gift ? '赠送按手工搭赠提交：成交价 0、不计返利，运费按赠品商品规则' :
+              '选「赠送」按搭赠提交；其它类型按正常销售行，成交价需大于 0')}
+          </small>
+        </label>
         <label>销售单位<select value={shownUnitId} disabled={disabled || !product || gift} onChange={event => selectUnit(event.target.value)}>
           {(product?.units ?? []).map(unit => <option key={unit.unit_id} value={String(unit.unit_id)}>{unit.name}</option>)}
           {!product?.units?.length && <option value={shownUnitId}>{product?.unit ?? '先选择商品'}</option>}
@@ -243,10 +332,12 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
         </label>
         <label>成交单价（元）<input inputMode="decimal" maxLength={12} value={gift ? '' : price}
           disabled={disabled || !product || !canManual || gift} placeholder={gift ? '搭赠不计价' : '按试算结果'}
-          onChange={event => { setTouched(true); setPrice(event.target.value) }} />
-          <small>{gift ? '搭赠只计数量与运费，单价与返利不写合同'
-            : canManual ? '可手改；与该行试算默认价不同会作为手工调价，需填审批原因'
-              : '当前账号无手工调价权限，按客户价成交'}</small>
+          onChange={event => changePrice(event.target.value)} />
+          <small className={autoGiftNotice ? 'field-warning' : undefined} role={autoGiftNotice ? 'status' : undefined}>
+            {autoGiftNotice || (gift ? '搭赠只计数量与运费，单价与返利不写合同'
+              : canManual ? '可手改；填 0 自动按赠送处理，与该行试算默认价不同会作为手工调价'
+                : '当前账号无手工调价权限，按客户价成交')}
+          </small>
         </label>
         <label>运费（元/单位）<input ref={freightRef} inputMode="decimal" maxLength={12} value={gift ? '' : freight}
           className={[freightState.conflict ? 'is-conflict' : '', freightState.invalid ? 'is-invalid' : '']
@@ -261,12 +352,6 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
             {gift ? '搭赠行运费按客户商品运费规则计算，不能单行手填'
               : freightState.hint || '按客户商品运费规则自动计算，留空即按规则；手填会覆盖规则'}
           </small>
-        </label>
-        <label>赠送标记<select value={gift ? 'yes' : 'no'} disabled={disabled || !canManual}
-          onChange={event => selectGift(event.target.value === 'yes')}>
-          <option value="no">否（正常销售）</option><option value="yes">是（搭赠）</option>
-        </select>
-          <small>搭赠行只计数量与运费，不计成交额与返利</small>
         </label>
         <label>审批原因<input maxLength={200} value={reason} disabled={disabled || !canManual}
           placeholder={needsTerms ? '手改单价或搭赠时必填' : '留空沿用现有原因'}

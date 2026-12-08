@@ -29,7 +29,7 @@ export function LineContractTotals({ totals, freight = null, gift = false }) {
   </div>
 }
 
-/** 合同明细展开区：业务类型、赠送标记、单件/合计返利、单件/合计运费、运费支付方式、物流公司。 */
+/** 合同明细展开区：业务类型、单件/合计返利、单件/合计运费、运费支付方式、物流公司。 */
 export function ContractDetailChips({ detail, gift = false }) {
   return <dl className="contract-chips">{contractDetailFields(detail, { gift }).map(field =>
     <div key={field.key} className={field.missing ? 'is-missing' : undefined}>

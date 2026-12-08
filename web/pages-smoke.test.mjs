@@ -121,8 +121,9 @@ test('OrderLinesTable 行内展开合同明细并保留行级错误紧贴', () =
   const html = ui.renderOrderLinesCompact()
   assert.match(html, /aria-expanded="true"/)
   assert.match(html, /id="line-detail-row-0"/)
-  for (const label of ['业务类型', '赠送标记', '单件返利', '合计返利', '单件运费', '合计运费', '运费支付方式', '物流公司'])
+  for (const label of ['业务类型', '单件返利', '合计返利', '单件运费', '合计运费', '运费支付方式', '物流公司'])
     assert.match(html, new RegExp(label))
+  assert.doesNotMatch(html, /赠送标记/)
   assert.match(html, /客户承担客户自付/)
 })
 
@@ -139,15 +140,15 @@ test('OrderLinesTable 行级错误紧贴对应行，且失败行价格不回退'
   assert.ok(main > -1 && problem > main && detail > problem, '行级错误必须紧跟主行，不能跑到明细区之外')
 })
 
-test('OrderLinesTable 搭赠行显示赠送标记且返利不计', () => {
+test('OrderLinesTable 搭赠行显示业务类型「赠送」且返利不计', () => {
   const html = ui.renderOrderLinesCompact()
   assert.match(html, /赠品勺/)
   assert.match(html, /class="gift-tag">搭赠/)
   assert.match(html, /不计返利/)
   assert.match(html, /G001 · 搭赠/)
   const gift = ui.renderOrderLinesGiftDetail()
-  assert.match(gift, /赠送标记<\/dt><dd>是/)
   assert.match(gift, /业务类型<\/dt><dd>赠送/)
+  assert.doesNotMatch(gift, /赠送标记/)
   assert.match(gift, /不计返利/)
   assert.match(gift, /满 10 箱赠 2 个/)
 })
@@ -332,8 +333,11 @@ test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {
   // 单价框说明：手改的判定基准是「这一行试算默认价」，不是档案价（PR #15 阻断 2）。
   assert.match(html, /按试算结果/)
   assert.match(html, /与该行试算默认价不同会作为手工调价/)
-  // 还没选中商品、没有试算结果时不渲染字段表：那时每项都是「未配置」，会被读成已映射但留空。
-  assert.doesNotMatch(html, /业务类型/)
+  // 业务类型下拉常驻（默认正常）；还没选中商品、没有试算结果时不渲染字段表。
+  assert.match(html, /<label>业务类型<select>/)
+  assert.match(html, /<option value="正常" selected="">正常<\/option>/)
+  assert.match(html, /<option value="赠送">赠送<\/option>/)
+  assert.doesNotMatch(html, /赠送标记/)
   assert.doesNotMatch(html, /未配置/)
   // 「加入明细」不能用原生 disabled：禁用元素收不到点击，焦点会掉到 body（PR #26 质检 N3）。
   const foot = html.slice(html.indexOf('order-dialog-foot'))
@@ -454,6 +458,21 @@ test('#25 运费清单用名称显示，含未知回退与手动录入记录区�
   assert.match(empty, /还没有手动录入的运费记录/)
 })
 
+test('合同头业务类型已移除：更多信息无下拉，订单详情不显示', () => {
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  // 只保留逐行业务类型；合同头字段不再进入 header 状态、更多信息与订单详情。
+  assert.doesNotMatch(source, /header\.business_type/)
+  assert.doesNotMatch(source, /snapshot\.header\.business_type/)
+  assert.doesNotMatch(source, /<label>业务类型<select value=\{header\.business_type\}/)
+})
+
+test('添加商品弹窗：业务类型加载中回退正常/赠送并给提示', () => {
+  const html = ui.renderAddLineDialogTypesLoading()
+  assert.match(html, /正在读取业务类型选项/)
+  assert.match(html, /<option value="正常" selected="">正常<\/option>/)
+  assert.match(html, /<option value="赠送">赠送<\/option>/)
+})
+
 test('#25 添加商品弹窗有运费输入与手填说明', () => {
   const html = ui.renderAddLineDialog()
   assert.match(html, /运费（元\/单位）/)
@@ -468,6 +487,14 @@ test('#25 添加商品弹窗有运费输入与手填说明', () => {
   assert.match(dialogSource, /confirmLineGuard\(/)
   assert.match(dialogSource, /guard\.focus === 'freight'/)
   assert.match(dialogSource, /freightRef\.current\?\.focus\(\)/)
+  // 业务类型驱动赠送：选「赠送」按手工搭赠提交，价格输入禁用；0 元自动切换并提示。
+  assert.match(dialogSource, /businessType === DEFAULT_GIFT_BUSINESS_TYPE/)
+  assert.match(dialogSource, /enterGift\(/)
+  assert.match(dialogSource, /0 元视为赠送，已自动切换到「赠送」/)
+  assert.match(dialogSource, /disabled=\{disabled \|\| !product \|\| !canManual \|\| gift\}/)
+  assert.match(dialogSource, /business_type: gift \? DEFAULT_GIFT_BUSINESS_TYPE : businessType/)
+  // 选品阶段不排除已在明细中的商品。
+  assert.match(dialogSource, /exclude=\{\[\]\}/)
 })
 
 test('#25 开单页把 freight_unit_cents 带进 items 与草稿，且只在手填时发送', () => {
@@ -476,7 +503,8 @@ test('#25 开单页把 freight_unit_cents 带进 items 与草稿，且只在手�
   assert.match(lineTypes, /freight_unit_cents != null \? \{ freight_unit_cents: item\.freight_unit_cents \}/)
   assert.match(source, /const itemInput = salesItemInput/)
   assert.match(source, /freight_unit_cents: item\.freight_unit_cents \?\? null/)
-  assert.match(source, /function addLineFromDialog\(\{ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents: freightUnitCents/)
+  assert.match(source, /function addLineFromDialog\(\{ product: picked, quantity, unit_id, gift, business_type: businessType,/)
+  assert.match(source, /function previewLine\(\{ product: picked, quantity, unit_id, gift, business_type,/)
 })
 
 test('#30 运费清单有「批量导入」入口，弹窗含模板下载与文件/粘贴两步', () => {

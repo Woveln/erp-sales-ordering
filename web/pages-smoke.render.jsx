@@ -325,6 +325,13 @@ export function renderAddLineDialog() {
     previewLine={async () => null} api={async () => []} useResource={okResource([])} customerId={1} canManual />)
 }
 
+export function renderAddLineDialogTypesLoading() {
+  return renderToString(<AddLineDialog open onClose={() => {}} onConfirm={() => {}}
+    previewLine={async () => null} api={async () => []} useResource={okResource([])} customerId={1} canManual
+    businessTypeOptions={FALLBACK_BUSINESS_TYPES}
+    businessTypeStatus={{ options: FALLBACK_BUSINESS_TYPES, loading: true, degraded: false, stale: false, error: '' }} />)
+}
+
 const staffIdentity = { staff: true, can_open_order: true, can_manage_rules: true,
   can_view_rebates: true, can_manage_personnel: true, can_manage_settings: true }
 const customerIdentity = { staff: false, can_open_order: true }

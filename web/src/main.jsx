@@ -191,7 +191,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const priorHeader = draft?.header ?? copyFrom?.snapshot.header ?? {}
   const [header, setHeader] = useState(() => ({
     date: todayDate(), department: priorHeader.department ?? '',
-    salesperson: priorHeader.salesperson ?? username, business_type: priorHeader.business_type ?? '正常',
+    salesperson: priorHeader.salesperson ?? username,
     recipient: priorHeader.recipient ?? '', recipient_phone: priorHeader.recipient_phone ?? '',
     discount_mode: priorHeader.discount_mode ?? 'amount',
     discount_value: priorHeader.discount_value == null ? '' : (Number(priorHeader.discount_value) / 100).toFixed(2),
@@ -393,7 +393,9 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     setRequestId(newId())
   }
   // 弹窗预览：把「当前明细 + 待加入的一行」按同一套入参试算，右侧只读展示后端返回的合同明细字段。
-  async function previewLine({ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents, reason }) {
+  // 业务类型随行进入 items[]（正常销售）或 manual_terms.gifts[]（赠送），试算/提交同一口径。
+  async function previewLine({ product: picked, quantity, unit_id, gift, business_type, price_cents,
+    freight_unit_cents, reason }) {
     if (!currentCustomer) throw new Error('请先选择订货客户')
     if (discount.error) throw new Error(discount.error)
     const id = Number(picked.id)
@@ -403,10 +405,12 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     const manualTerms = {
       reason: reason || base.reason || '',
       prices: gift ? prices : [...prices, ...(price_cents == null ? [] : [{ product_id: id, price_cents }])],
-      gifts: gift ? [...gifts, { product_id: id, quantity, source_product_id: null }] : gifts,
+      gifts: gift ? [...gifts, { product_id: id, quantity, source_product_id: null,
+        business_type: business_type || '赠送' }] : gifts,
     }
     const nextItems = gift ? items : [...items.filter(item => Number(item.product_id) !== id),
-      { product_id: id, product: picked, quantity, unit_id, freight_unit_cents: freight_unit_cents ?? null, note: '', points: 0 }]
+      { product_id: id, product: picked, quantity, unit_id, business_type: business_type || '正常',
+        freight_unit_cents: freight_unit_cents ?? null, note: '', points: 0 }]
     // 搭赠行不占 items：试算入参只带正常行，搭赠走 manual_terms.gifts，和提交时一致。
     const result = await api('/quote', {
       ...input(), request_id: newId(), items: nextItems.map(lineInput),
@@ -423,11 +427,11 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     }
     return preview
   }
-  function addLineFromDialog({ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents: freightUnitCents,
-  baseline_cents: baselineCents, reason }) {
+  function addLineFromDialog({ product: picked, quantity, unit_id, gift, business_type: businessType,
+    price_cents, freight_unit_cents: freightUnitCents, baseline_cents: baselineCents, reason }) {
     const id = Number(picked.id)
     // 兜底：正常销售行已经在明细里就不再追加，避免绕过弹窗时静默替换成一行。
-    // 搭赠分支不拦：同一商品可以既有销售行又有一条手工搭赠，重复搭赠只替换那一条。
+    // 赠送分支不拦：同一商品可以既有销售行又有一条手工搭赠，重复搭赠只替换那一条。
     if (!gift) {
       const duplicate = duplicateSaleLineMessage(id, items.map(item => item.product_id))
       if (duplicate) { setError(duplicate); return }
@@ -439,12 +443,13 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       if (gift) {
         setManual(previous => ({ ...previous, reason: reason || previous.reason,
           gifts: [...previous.gifts.filter(entry => Number(entry.product_id) !== id),
-            { product_id: id, quantity, source_product_id: null }] }))
+            { product_id: id, quantity, source_product_id: null,
+              business_type: businessType || '赠送' }] }))
         return
       }
       setItems(previous => [...previous.filter(item => Number(item.product_id) !== id),
-        { product_id: id, product: picked, quantity, unit_id, freight_unit_cents: freightUnitCents ?? null,
-          note: '', points: 0, row_key: newRowKey() }])
+        { product_id: id, product: picked, quantity, unit_id, business_type: businessType || '正常',
+          freight_unit_cents: freightUnitCents ?? null, note: '', points: 0, row_key: newRowKey() }])
       // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就清掉旧的调价记录，避免沿用上一行的手改价。
       if (manualCents != null) {
         setManual(previous => ({ ...previous, reason: reason || previous.reason,
@@ -537,6 +542,21 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     finally { setBusy(false) }
   }
   function updateLine(productId, patch) {
+    // 明细表把业务类型改成「赠送」时，这一行要从正常销售行转成手工搭赠行：
+    // 继续留在 items[] 会让后端按赠送写入 4102、却仍计入金额与返利。
+    if (patch.business_type === '赠送') {
+      const item = items.find(entry => Number(entry.product_id) === Number(productId))
+      if (item) {
+        const quantity = Number(patch.quantity ?? item.quantity)
+        change(() => {
+          setItems(previous => previous.filter(entry => entry !== item))
+          setManual(previous => ({ ...previous,
+            gifts: [...previous.gifts.filter(gift => Number(gift.product_id) !== Number(productId)),
+              { product_id: Number(productId), quantity, source_product_id: null, business_type: '赠送' }] }))
+        })
+        return
+      }
+    }
     change(() => setItems(previous => previous.map(item => item.product_id === productId ? { ...item, ...patch } : item)))
   }
   // 手工搭赠行的业务类型存在 manual_terms.gifts[] 里，随试算/提交一起带上；
@@ -628,7 +648,6 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           <span className="muted">{[
             header.salesperson && '销售人员：' + header.salesperson,
             header.department && '部门：' + header.department,
-            header.business_type !== '正常' && '业务类型：' + header.business_type,
           ].filter(Boolean).join(' · ')}</span>
         </summary>
         <div className="form-grid">
@@ -636,11 +655,6 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
             onChange={event => change(() => setHeader({ ...header, department: event.target.value }))} /></label>
           <label>销售人员<input maxLength={100} value={header.salesperson} disabled={busy}
             onChange={event => change(() => setHeader({ ...header, salesperson: event.target.value }))} /></label>
-          <label>业务类型<select value={header.business_type} disabled={busy}
-            onChange={event => change(() => setHeader({ ...header, business_type: event.target.value }))}>
-            <option value="正常">正常</option><option value="促销">促销</option>
-            <option value="赠送">赠送</option><option value="样品">样品</option>
-          </select></label>
         </div>
       </details>
     </div>
@@ -739,7 +753,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     <AddLineDialog open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
       previewLine={previewLine} api={api} useResource={useResource} customerId={currentCustomer?.id}
       exclude={items.map(item => String(item.product_id))} canManual={canManual}
-      giftExclude={manual.gifts.map(gift => String(gift.product_id))}
+      businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
       defaultReason={manual.reason} disabled={busy || !currentCustomer} />
     </div>
   </div>
@@ -1238,7 +1252,6 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
             <div className="detail-field"><dt>币种</dt><dd>人民币（CNY）</dd></div>
             {snapshot.header.department && <div className="detail-field"><dt>所属部门</dt><dd>{snapshot.header.department}</dd></div>}
             {snapshot.header.salesperson && <div className="detail-field"><dt>销售人员</dt><dd>{snapshot.header.salesperson}</dd></div>}
-            {snapshot.header.business_type && <div className="detail-field"><dt>业务类型</dt><dd>{snapshot.header.business_type}</dd></div>}
             {identity.staff && <div className="detail-field"><dt>开单人</dt>
               <dd>{order.source === 'customer' ? '客户自助' : '业务开单'}{order.created_by && ` · ${order.created_by}`}</dd></div>}
           </dl>
