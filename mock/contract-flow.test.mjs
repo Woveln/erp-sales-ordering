@@ -38,6 +38,7 @@ const env = {
   bridge: process.env.MOCK_TEST_BRIDGE_URL,
   mirror: process.env.MOCK_TEST_MIRROR_SALES_URL,
   headerTypeSales: process.env.MOCK_TEST_HEADER_TYPE_SALES_URL,
+  coldBridge: process.env.MOCK_TEST_COLD_BRIDGE_URL,
 }
 let stackSkip = ''
 if (!env.sales) {
@@ -51,7 +52,7 @@ if (!env.sales) {
     Object.assign(env, {
       sales: manifest.sales, mock: manifest.mock, log: manifest.log,
       bridge: manifest.bridge, mirror: manifest.mirror,
-      headerTypeSales: manifest.header_type_sales,
+      headerTypeSales: manifest.header_type_sales, coldBridge: manifest.cold_bridge,
     })
   } else {
     stackSkip = (started.stderr || started.stdout || '未知错误').trim()
@@ -76,6 +77,8 @@ const mock = env.mock
 const log = env.log
 // 三层链路的其余两层：临时 zhibang-bridge 与其后映射了整数单位键的取价镜像实例。
 const bridge = env.bridge
+// 冷启动 Bridge：没有字段选项成功缓存，用于验证页面结构变化且无上次好值时返回 502。
+const coldBridge = env.coldBridge
 const mirrorSales = env.mirror
 // 头业务类型实例：ZHIBANG_CONTRACT_WRITE.header_fields 显式映射 506_0 的独立 sales 实例。
 const headerTypeSales = env.headerTypeSales
@@ -1167,16 +1170,40 @@ test('per-line business type options feed ordering and round-trip through contra
   assert.ok(Array.isArray(options.options) && options.options.length > 0, JSON.stringify(options))
   let bridgeOptionsLive = options.degraded !== true
   if (bridgeOptionsLive) {
-    // Bridge 已合并 /v1/fields：选项实时来自智邦合同添加页，至少覆盖 8 个业务类型。
-    assert.equal(options.stale, false, JSON.stringify(options))
+    // Bridge 已提供 /v1/fields：选项实时来自智邦合同添加页，8 个业务类型顺序一致。
+    assert.notEqual(options.stale, true, JSON.stringify(options))
     assert.ok(options.fetched_at, JSON.stringify(options))
-    assert.ok(options.options.length >= 8, JSON.stringify(options))
-    assert(options.options.some(option => option.value === '促销' && option.label === '促销'))
+    assert.deepEqual(options.options.map(option => [option.value, option.label]), [
+      ['正常', '正常'], ['赠送', '赠送'], ['样品', '样品'], ['促销', '促销'],
+      ['客情关系', '客情关系'], ['补损', '补损'], ['市场活动', '市场活动'], ['展会样品', '展会样品'],
+    ])
   } else {
     // 本地 Bridge 还没有 /v1/fields 路由（或页面解析失败）：固定兜底两项，HTTP 仍 200。
     assert.deepEqual(options.options.map(option => option.value), ['正常', '赠送'])
     assert.equal(options.fetched_at, undefined)
-    t.diagnostic('Bridge /v1/fields 尚未在本地二进制中：选项接口走降级，等 Bridge PR 合并后启用实时断言')
+    t.diagnostic('Bridge /v1/fields 未就绪：选项接口走降级；本机应使用 zhibang-bridge feat/field-options 二进制')
+  }
+
+  if (bridgeOptionsLive) {
+    const bearer = { Authorization: 'Bearer mock-bridge-token' }
+    // 字段不存在（或存在但没有 source.options）→ Bridge 404 field_not_found。
+    const unknown = await http(bridge, '/v1/fields/noSuchField/options', undefined, bearer)
+    assert.equal(unknown.status, 404, JSON.stringify(unknown.body))
+    assert.equal(unknown.body.error.code, 'field_not_found')
+    // 页面结构变化且 Bridge 没有任何上次好值 → 502 upstream_error（冷启动实例）。
+    if (coldBridge) {
+      assert.equal((await ok(mock, '/__test/add-page-broken?on=1')).body.broken, true)
+      try {
+        const broken = await http(coldBridge, '/v1/fields/sysIcusIInheritIdIidI4102/options', undefined, bearer)
+        assert.equal(broken.status, 502, JSON.stringify(broken.body))
+        assert.equal(broken.body.error.code, 'upstream_error')
+        assert.match(String(broken.body.error.message), /PageInitParams/)
+      } finally {
+        assert.equal((await ok(mock, '/__test/add-page-broken?on=0')).body.broken, false)
+      }
+    } else {
+      t.diagnostic('未提供冷启动 Bridge 地址，跳过 502 无上次好值断言')
+    }
   }
 
   const input = {

@@ -174,7 +174,7 @@ function startMock(port, log, errorLog, dropFirstResponse) {
   return child.pid
 }
 
-function startBridge(bin, port, mockBase, stateDir, log, errorLog) {
+function startBridge(bin, port, mockBase, stateDir, log, errorLog, extraEnv = {}) {
   const env = {
     ...process.env,
     ZB_BIND: '127.0.0.1:' + port, ZB_BASE_URL: mockBase, ZB_STATE_DIR: stateDir,
@@ -183,6 +183,7 @@ function startBridge(bin, port, mockBase, stateDir, log, errorLog) {
     // 合同明细业务类型（4102）只能走老版「合同修改」页保存，Bridge 需独立 UI 写入账号。
     ZB_SAVE_USER: MOCK_USER, ZB_SAVE_PASSWORD: MOCK_PASSWORD,
     ZB_ACCESS_TOKEN: BRIDGE_TOKEN, ZB_SCHEME_SYNC_SECONDS: '3600',
+    ...extraEnv,
   }
   const child = spawn(bin, [], {
     cwd: root, env, detached: true, stdio: ['ignore', openFd(log), openFd(errorLog)], windowsHide: true,
@@ -258,6 +259,16 @@ async function start(options) {
     started.bridge = startBridge(bridgeBin, bridgePort, mockBase, stateDir, log('bridge'), errorLog('bridge'))
     await waitFor('bridge', async () => (await healthy(bridgeBase, '/healthz')))
 
+    // 冷启动 Bridge：不预置任何字段选项成功值，用于验证「合同添加页结构变化且
+    // 没有上次好值」时 Bridge 返回 502 upstream_error（主 Bridge 已有缓存只能测 stale）。
+    const coldBridgePort = await freePort()
+    const coldBridgeBase = 'http://127.0.0.1:' + coldBridgePort
+    const coldStateDir = join(runDir, 'cold-bridge-state')
+    mkdirSync(coldStateDir, { recursive: true })
+    started.coldBridge = startBridge(bridgeBin, coldBridgePort, mockBase, coldStateDir,
+      log('cold-bridge'), errorLog('cold-bridge'), { ZB_FIELD_OPTIONS_TTL_SECONDS: '0' })
+    await waitFor('cold bridge', async () => (await healthy(coldBridgeBase, '/healthz')))
+
     const salesDb = join(runDir, 'sales.sqlite')
     const mirrorDb = join(runDir, 'mirror.sqlite')
     const salesOptions = (label, db, catalogFields) => ({
@@ -306,8 +317,8 @@ async function start(options) {
     const manifest = {
       data_dir: runDir, sales: salesBase, mirror: mirrorBase,
       header_type_sales: headerTypeBase,
-      mock: mockBase, bridge: bridgeBase,
-      log: log('mock'), bridge_log: log('bridge'),
+      mock: mockBase, bridge: bridgeBase, cold_bridge: coldBridgeBase,
+      log: log('mock'), bridge_log: log('bridge'), cold_bridge_log: log('cold-bridge'),
       sales_log: log('sales'), mirror_log: log('mirror'),
       pids: started,
     }
