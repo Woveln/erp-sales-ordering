@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { paths, mockContractFields } from './zhibang.mjs'
+import { giftInput, orderItemsInput, restoredSalesItems } from '../web/src/line-business-types.js'
 
 const repo = fileURLToPath(new URL('..', import.meta.url))
 const stackScript = join(repo, 'mock/e2e-stack.mjs')
@@ -1056,6 +1057,72 @@ test('same product sale plus manual gift round-trips normal and gift business ty
   const fields = preview.detail_status.flatMap(line => line.fields)
   assert(!fields.some(field => field.label === '赠送标记'), JSON.stringify(fields))
   assert(!preview.contract_write_notes.some(note => note.includes('IsGift')), JSON.stringify(preview.contract_write_notes))
+})
+
+
+// items 转成的赠品必须在复制订单/退回重提时能通过快照 manual_terms 恢复，
+// 并使用真实前端恢复函数（restoredSalesItems / giftInput / orderItemsInput）构造请求。
+test('converted item gift survives copy and returned-resubmit restore', {
+  skip: skipCatalogRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const base = {
+    customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    remark: 'items 赠品恢复联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+  }
+  const input = {
+    ...base, request_id: randomUUID(),
+    items: [
+      { product_id: 1, quantity: 2, business_type: '赠送' },
+      { product_id: 3, quantity: 1, business_type: '正常' },
+    ],
+  }
+  const quote = await api('/quote', input)
+  assert.equal(quote.lines.filter(line => line.gift && line.product_id === 1).length, 1)
+  const { order } = await api('/orders', { ...input, expected: quote })
+  assert.equal(order.state, 'pending')
+  const detail = await api(`/orders/${order.id}`)
+  const snapshot = detail.snapshot
+  assert(snapshot.manual_terms?.gifts.some(gift => gift.product_id === 1),
+    JSON.stringify(snapshot.manual_terms))
+
+  // 与复制开单/退回重提相同的恢复链：items 只收正常行，赠品从 manual_terms.gifts 带回。
+  const restoredItems = orderItemsInput(restoredSalesItems(snapshot.lines))
+  assert.deepEqual(restoredItems.map(item => item.product_id), [3])
+  const restoredGifts = snapshot.manual_terms.gifts.map(giftInput)
+  assert.equal(restoredGifts[0].product_id, 1)
+  assert.equal(restoredGifts[0].business_type, '赠送')
+  const restored = {
+    ...base, request_id: randomUUID(), items: restoredItems,
+    manual_terms: {
+      reason: snapshot.manual_terms.reason,
+      prices: snapshot.manual_terms.prices ?? [],
+      gifts: restoredGifts,
+    },
+  }
+  const restoredQuote = await api('/quote', restored)
+  assert.equal(restoredQuote.lines.filter(line => line.gift && line.product_id === 1).length, 1,
+    JSON.stringify(restoredQuote.lines))
+  assert.equal(restoredQuote.total_cents, quote.total_cents)
+
+  // 复制订单：用恢复出的入参重新提交，赠品仍在。
+  const copied = await api('/orders', { ...restored, request_id: randomUUID(), expected: restoredQuote })
+  const copiedDetail = await api(`/orders/${copied.order.id}`)
+  assert(copiedDetail.snapshot.lines.some(line => line.gift && line.product_id === 1))
+
+  // 退回重提：原单退回后用同一恢复入参重新提交。
+  const returned = (await api(`/orders/${order.id}/actions`, 'return')).order
+  assert.equal(returned.state, 'returned')
+  const resubmitted = await api(`/orders/${order.id}/resubmit`, {
+    return_revision: returned.return_revision,
+    input: { ...restored, request_id: randomUUID(), expected: restoredQuote },
+  })
+  assert.equal(resubmitted.order.state, 'pending')
+  assert(resubmitted.snapshot.lines.some(line => line.gift && line.product_id === 1),
+    JSON.stringify(resubmitted.snapshot.lines))
 })
 
 

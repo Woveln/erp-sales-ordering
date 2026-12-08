@@ -615,6 +615,7 @@ fn demo_product(id: i64, code: &str, name: &str, price_cents: i64) -> Product {
         unit_id: 0,
         units: Vec::new(),
         price_cents,
+        price_missing: false,
         price_source: Some("catalog"),
         scheme: None,
         price_note: None,
@@ -2347,30 +2348,33 @@ impl LiveCatalog {
             let table = &tables[item.table];
             let row = &table.rows[item.row];
             let lookup = lookups[index].take().expect("取价结果已按行回填");
-            let (price_cents, scheme, price_note) = match lookup? {
-                PriceLookup::Hit(quote) => (quote.price_cents, Some(quote), None),
+            // price_missing 区分「没有价格」与显式 0 价：缺键/解析失败/负数/超限
+            // 都是缺失，只有合法解析出的 0 才是可赠送的显式零价。
+            let (price_cents, price_missing, scheme, price_note) = match lookup? {
+                PriceLookup::Hit(quote) => (quote.price_cents, false, Some(quote), None),
                 PriceLookup::Miss(reason) => {
-                    let price = if self.fields.contains_key("unit_prices") {
-                        match self.unit_value(table, row, "unit_prices") {
-                            Ok(value) => value,
-                            Err(_) => {
-                                // 单位价字典缺当前单位键时按零价处理；开单侧
-                                // 会把 0 元行按赠送兜底（不再 400）。
-                                serde_json::Value::String("0".into())
-                            }
-                        }
+                    let raw_price = if self.fields.contains_key("unit_prices") {
+                        self.unit_value(table, row, "unit_prices").ok()
                     } else {
-                        self.field(table, row, "price")?.clone()
+                        Some(self.field(table, row, "price")?.clone())
                     };
-                    let price_cents = hundredths(&price)
-                        .filter(|n| (0..=100_000_000).contains(n))
-                        .unwrap_or(0);
+                    let parsed = raw_price
+                        .as_ref()
+                        .and_then(hundredths)
+                        .filter(|n| (0..=100_000_000).contains(n));
+                    let price_missing = parsed.is_none();
+                    let price_cents = parsed.unwrap_or(0);
                     let hint = price_cents == 0
                         && item.units.iter().any(|unit| {
                             unit.unit_id != item.unit_id
                                 && unit.price_cents.is_some_and(|cents| cents > 0)
                         });
-                    (price_cents, None, Some(scheme_note(&reason, hint)))
+                    (
+                        price_cents,
+                        price_missing,
+                        None,
+                        Some(scheme_note(&reason, hint)),
+                    )
                 }
             };
             products.push(Product {
@@ -2378,6 +2382,7 @@ impl LiveCatalog {
                 unit_id: item.unit_id,
                 units: item.units,
                 price_cents,
+                price_missing,
                 price_source: if scheme.is_some() {
                     Some("scheme")
                 } else {

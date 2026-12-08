@@ -199,6 +199,9 @@ struct Product {
     /// 可选销售单位与按单位档案价；未配置单位字典时为空。
     units: Vec<catalog::ProductUnit>,
     price_cents: i64,
+    /// 默认单位价格缺失或非法（缺键/解析失败/负数/超限）。这不是显式的 0 价：
+    /// 开单必须按「没有价格」拒绝并提示改选单位，不能按 0 元赠送兜底。
+    price_missing: bool,
     /// 价格来源："scheme"（客户专属价方案）或 "catalog"（档案价）。
     #[serde(skip_serializing_if = "Option::is_none")]
     price_source: Option<&'static str>,
@@ -1237,6 +1240,8 @@ async fn calculate_with_history(
     let mut product_rebate_bps = std::collections::BTreeMap::new();
     let mut product_rebate_per_unit_cents = std::collections::BTreeMap::new();
     let mut lines = Vec::new();
+    // 由 items[] 转成赠品的行：写入快照 manual_terms.gifts，复制/退回重提时可恢复。
+    let mut converted_gifts: Vec<manual_terms::Gift> = Vec::new();
     // 与 lines 一一对应的返利命中，整单优惠分摊、成交价确定后再落行返利。
     let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
     for (index, item) in input.items.iter().enumerate() {
@@ -1308,7 +1313,19 @@ async fn calculate_with_history(
                 }
             }
         } else {
-            // 默认单位档案价为 0 时同样按赠送处理，由下方统一加赠品标记。
+            // 默认单位价格缺失/非法：保持原来的拒绝，提示改选单位；
+            // 只有合法的显式 0 价才在下方按赠送兜底。
+            if p.price_missing {
+                push_line_error(
+                    &mut line_errors,
+                    &mut failed,
+                    index,
+                    item.product_id,
+                    "unit_price_missing",
+                    "该单位暂无价格，请改选单位",
+                );
+                continue;
+            }
             Line::new(p, item.quantity, false, chosen_unit_id)
         };
         if sale.price_cents < 0 {
@@ -1372,11 +1389,12 @@ async fn calculate_with_history(
             .as_deref()
             .map(str::trim)
             .is_some_and(|value| value == gift_business_type.as_str());
-        if explicit_gift || sale.price_cents == 0 {
+        let converted_from_item = explicit_gift || sale.price_cents == 0;
+        if converted_from_item {
             sale.gift = true;
             sale.price_cents = 0;
             sale.business_type = Some(gift_business_type.clone());
-            sale.business_type_verified = Some(gift_business_type);
+            sale.business_type_verified = Some(gift_business_type.clone());
             if sale.policy.is_none() {
                 sale.policy = Some("0 元搭赠".into());
             }
@@ -1412,6 +1430,25 @@ async fn calculate_with_history(
         sale.freight_unit_cents = manual_unit;
         sale.freight_source = freight_source.into();
         sale.freight_cents = unit_cents * item.quantity;
+        if converted_from_item {
+            // 恢复用快照：单位、数量、业务类型、手填运费和行字段都要带上，
+            // 否则复制订单/退回重提时这条赠品会丢失。
+            converted_gifts.push(manual_terms::Gift {
+                product_id: item.product_id,
+                quantity: item.quantity,
+                source_product_id: None,
+                business_type: Some(gift_business_type),
+                unit_id: (chosen_unit_id > 0).then_some(chosen_unit_id),
+                freight_unit_cents: manual_unit,
+                note: item.note.clone(),
+                points: item.points,
+                warehouse: item.warehouse.clone(),
+                storage_location: item.storage_location.clone(),
+                outbound_method: item.outbound_method.clone(),
+                auxiliary_quantity: item.auxiliary_quantity.clone(),
+                policy: sale.policy.clone(),
+            });
+        }
         // 搭赠行先算好再和销售行一起提交：搭赠规则本身不合法时整行降级，
         // 不能留下「有金额、没赠品」的半行结果。已经是赠品的行不再套自动搭赠。
         let mut gift_line = None;
@@ -1513,8 +1550,24 @@ async fn calculate_with_history(
     }
     if let Some(terms) = &input.manual_terms {
         for gift in &terms.gifts {
-            let mut line = Line::new(&products[&gift.product_id], gift.quantity, true, 0);
-            line.policy = Some("手工搭赠".into());
+            let product = &products[&gift.product_id];
+            let unit_id = match gift.unit_id {
+                Some(unit_id)
+                    if unit_id == product.unit_id
+                        || product.units.iter().any(|unit| unit.unit_id == unit_id) =>
+                {
+                    unit_id
+                }
+                Some(unit_id) => {
+                    return Err(Error::bad(&format!(
+                        "手工搭赠行「{}」的单位（ID {}）不属于该商品的销售单位",
+                        product.name, unit_id
+                    )));
+                }
+                None => 0,
+            };
+            let mut line = Line::new(product, gift.quantity, true, unit_id);
+            line.policy = gift.policy.clone().or_else(|| Some("手工搭赠".into()));
             line.source_product_id = gift.source_product_id;
             line.rule_source = Some("manual".into());
             if identity.customer().is_none() {
@@ -1522,13 +1575,23 @@ async fn calculate_with_history(
                 line.business_type_verified = business_type.clone();
                 line.business_type = business_type;
             }
-            line.freight_source = if freight_rates.contains_key(&gift.product_id) {
+            line.warehouse.clone_from(&gift.warehouse);
+            line.storage_location.clone_from(&gift.storage_location);
+            line.outbound_method.clone_from(&gift.outbound_method);
+            line.note.clone_from(&gift.note);
+            line.points = gift.points;
+            line.auxiliary_quantity.clone_from(&gift.auxiliary_quantity);
+            let rule_unit = freight_rates.get(&gift.product_id).copied();
+            line.freight_unit_cents = gift.freight_unit_cents;
+            let unit_cents = gift.freight_unit_cents.or(rule_unit).unwrap_or(0);
+            line.freight_source = if gift.freight_unit_cents.is_some() {
+                "manual".into()
+            } else if rule_unit.is_some() {
                 "rule".into()
             } else {
                 "none".into()
             };
-            line.freight_cents =
-                freight_rates.get(&gift.product_id).copied().unwrap_or(0) * gift.quantity;
+            line.freight_cents = unit_cents * gift.quantity;
             freight_cents += line.freight_cents;
             line_hits.push(None);
             lines.push(line);
@@ -1602,6 +1665,62 @@ async fn calculate_with_history(
         &mut product_rebate_per_unit_cents,
     );
     line_errors.sort_by_key(|error| error.index);
+    // 把 items 转成的赠品写进快照 manual_terms.gifts，并清掉这些商品的
+    // 手工调价记录（该商品已不在 items[]，残留 price 会让恢复后的请求 400）。
+    let mut snapshot_manual_terms = input.manual_terms.clone();
+    if !converted_gifts.is_empty() {
+        let terms = snapshot_manual_terms.get_or_insert_with(|| manual_terms::Terms {
+            reason: String::new(),
+            prices: Vec::new(),
+            gifts: Vec::new(),
+        });
+        terms.prices.retain(|price| {
+            !converted_gifts
+                .iter()
+                .any(|gift| gift.product_id == price.product_id)
+        });
+        for converted in converted_gifts {
+            if let Some(existing) = terms
+                .gifts
+                .iter_mut()
+                .find(|gift| gift.product_id == converted.product_id)
+            {
+                // 同一商品已有手工赠品时以原手工行为准，只补上空缺的恢复字段。
+                existing.unit_id = existing.unit_id.or(converted.unit_id);
+                existing.freight_unit_cents =
+                    existing.freight_unit_cents.or(converted.freight_unit_cents);
+                if existing.business_type.is_none() {
+                    existing.business_type = converted.business_type;
+                }
+                if existing.policy.is_none() {
+                    existing.policy = converted.policy;
+                }
+                if existing.note.is_empty() {
+                    existing.note = converted.note;
+                }
+                if existing.points == 0 {
+                    existing.points = converted.points;
+                }
+                if existing.warehouse.is_empty() {
+                    existing.warehouse = converted.warehouse;
+                }
+                if existing.storage_location.is_empty() {
+                    existing.storage_location = converted.storage_location;
+                }
+                if existing.outbound_method.is_empty() {
+                    existing.outbound_method = converted.outbound_method;
+                }
+                if existing.auxiliary_quantity.is_empty() {
+                    existing.auxiliary_quantity = converted.auxiliary_quantity;
+                }
+            } else {
+                terms.gifts.push(converted);
+            }
+        }
+        if terms.reason.trim().is_empty() {
+            terms.reason = "0 元赠送（系统自动）".into();
+        }
+    }
     Ok(Snapshot {
         customer_name: customer.name.clone(),
         zhibang_name: customer.name,
@@ -1609,7 +1728,7 @@ async fn calculate_with_history(
         address,
         delivery_method: input.delivery_method,
         freight_mode: input.freight_mode.clone(),
-        manual_terms: input.manual_terms.clone(),
+        manual_terms: snapshot_manual_terms,
         rebate_bps,
         header,
         discount_cents,

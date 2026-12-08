@@ -899,10 +899,13 @@ async fn products_expose_units_and_unit_prices_for_ordering() {
 }
 
 #[tokio::test]
-async fn default_unit_zero_price_with_priced_alternative_hints_unit_switch() {
+async fn default_unit_missing_price_with_priced_alternative_hints_unit_switch() {
     let catalog = catalog::test_catalog_unit_fields(|path, _| {
         if path.starts_with("/v1/price-schemes/lookup") {
             return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
         }
         // 默认单位 7 缺价（不在 unitPrices 字典），单位 6 有价。
         Ok((StatusCode::OK, unit_row("0", r#"{"6":"1"}"#)))
@@ -912,11 +915,209 @@ async fn default_unit_zero_price_with_priced_alternative_hints_unit_switch() {
         .await
         .unwrap()
         .remove(0);
-    // 默认单位价 0 → price_cents=0 且提示改选其它销售单位（不写死单位名）。
+    // 默认单位缺价 → price_missing=true、price_cents=0，并提示改选其它销售单位（不写死单位名）。
+    assert!(product.price_missing);
     assert_eq!(product.price_cents, 0);
     let note = product.price_note.as_deref().unwrap();
     assert!(note.contains("可改选其它销售单位"), "{note}");
     assert!(!note.contains("件"));
+}
+
+/// 默认单位缺价（不是显式 0 价）必须保持拒绝，不能按免费赠品提交。
+#[tokio::test]
+async fn default_unit_missing_price_is_rejected_not_turned_into_gift() {
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        // 默认单位 7 缺价（不在 unitPrices 字典），单位 6 有价。
+        Ok((StatusCode::OK, unit_row("0", r#"{"6":"1"}"#)))
+    });
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db,
+        catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let identity = Identity {
+        username: "fixture".into(),
+        token: Some("fixture".into()),
+        admin: false,
+        review_finance: false,
+        access: Default::default(),
+    };
+    let input = OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: 7,
+        order_number: None,
+        header: ContractHeader {
+            invoice_type: Some("自定义单据票种".into()),
+            invoice_tax_rate: Some(13),
+            ..Default::default()
+        },
+        items: vec![Item {
+            product_id: 1,
+            quantity: 3,
+            ..Default::default()
+        }],
+        remark: String::new(),
+        address: String::new(),
+        delivery_method: Some(DeliveryMethod::Pickup),
+        freight_mode: None,
+        draft: None,
+        manual_terms: None,
+        expected: None,
+    };
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("缺价应逐行降级而不是整单失败：{}", error.1));
+    assert!(snapshot.lines.is_empty());
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].code, "unit_price_missing");
+    assert_eq!(
+        snapshot.line_errors[0].message,
+        "该单位暂无价格，请改选单位"
+    );
+    let error = ensure_all_lines_priced(&snapshot).expect_err("缺价行提交必须被拒绝");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(
+        error.1.contains("该单位暂无价格，请改选单位"),
+        "{}",
+        error.1
+    );
+
+    // HTTP 提交同样 400，不能把缺价哨兵值提交成免费赠品。
+    let token = state.auth.issue(identity.clone()).await;
+    let router = app(state, PathBuf::from("web/dist"));
+    let response = respond_with_cookie(
+        &router,
+        "/api/orders",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [{"product_id": 1, "quantity": 3}]
+        })),
+        Some(&format!("sales_session={token}")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["line_errors"][0]["code"], "unit_price_missing");
+    assert_eq!(
+        body["line_errors"][0]["message"],
+        "该单位暂无价格，请改选单位"
+    );
+}
+
+/// 默认单位显式配置 0 价时仍按赠送兜底（与缺价区分）。
+#[tokio::test]
+async fn explicit_default_unit_zero_price_is_treated_as_gift() {
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, unit_row("0", r#"{"6":"0","7":"0"}"#)))
+    });
+    let (state, identity) = two_product_state(catalog).await;
+    let mut input = two_line_input([None, Some(368)]);
+    input.items.truncate(1);
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    assert!(
+        snapshot.line_errors.is_empty(),
+        "{:?}",
+        snapshot.line_errors
+    );
+    assert_eq!(snapshot.lines.len(), 1);
+    assert!(snapshot.lines[0].gift);
+    assert_eq!(snapshot.lines[0].price_cents, 0);
+    assert_eq!(snapshot.lines[0].business_type.as_deref(), Some("赠送"));
+    assert!(snapshot.manual_terms.is_some());
+}
+
+/// items 转成的赠品要写进快照 manual_terms.gifts：复制/退回重提恢复后仍在，
+/// 并保留单位、手填运费和行字段。
+#[tokio::test]
+async fn converted_item_gift_is_recorded_for_restore() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[0].business_type = Some("赠送".into());
+    input.items[0].note = "赠品备注".into();
+    input.items[0].points = 2;
+    input.items[0].warehouse = "一号仓".into();
+    input.items[0].storage_location = "A-01".into();
+    input.items[0].outbound_method = "正常出库".into();
+    input.items[0].auxiliary_quantity = "1.5".into();
+    input.items[0].freight_unit_cents = Some(ManualCents::Int(125));
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("items 赠送行应成功");
+    let terms = snapshot
+        .manual_terms
+        .clone()
+        .expect("转换赠品要写进 manual_terms");
+    assert!(terms.prices.is_empty());
+    let gift = terms
+        .gifts
+        .iter()
+        .find(|gift| gift.product_id == 1)
+        .expect("应记录商品 1 的赠品");
+    assert_eq!(gift.quantity, 2);
+    assert_eq!(gift.business_type.as_deref(), Some("赠送"));
+    assert_eq!(gift.unit_id, Some(368));
+    assert_eq!(gift.freight_unit_cents, Some(125));
+    assert_eq!(gift.note, "赠品备注");
+    assert_eq!(gift.points, 2);
+    assert_eq!(gift.warehouse, "一号仓");
+    assert_eq!(gift.storage_location, "A-01");
+    assert_eq!(gift.outbound_method, "正常出库");
+    assert_eq!(gift.auxiliary_quantity, "1.5");
+    assert_eq!(gift.policy.as_deref(), Some("0 元搭赠"));
+
+    // 模拟复制订单/退回重提：items 只剩正常行，赠品从快照 manual_terms.gifts 恢复。
+    let restored = OrderInput {
+        request_id: Uuid::new_v4(),
+        customer_id: input.customer_id,
+        order_number: None,
+        header: input.header.clone(),
+        items: vec![input.items[1].clone()],
+        remark: input.remark.clone(),
+        address: input.address.clone(),
+        delivery_method: input.delivery_method,
+        freight_mode: input.freight_mode.clone(),
+        draft: None,
+        manual_terms: Some(terms),
+        expected: None,
+    };
+    let again = calculate(&state, &identity, &restored, catalog::CatalogRead::Cached)
+        .await
+        .expect("恢复后的请求应能再次试算");
+    assert!(again.line_errors.is_empty(), "{:?}", again.line_errors);
+    let gift = again
+        .lines
+        .iter()
+        .find(|line| line.gift && line.product_id == 1)
+        .expect("恢复后赠品仍在");
+    assert_eq!(gift.quantity, 2);
+    assert_eq!(gift.unit_id, 368);
+    assert_eq!(gift.freight_unit_cents, Some(125));
+    assert_eq!(gift.freight_source, "manual");
+    assert_eq!(gift.freight_cents, 250);
+    assert_eq!(gift.note, "赠品备注");
+    assert_eq!(gift.points, 2);
+    assert_eq!(gift.warehouse, "一号仓");
+    assert_eq!(gift.business_type.as_deref(), Some("赠送"));
 }
 
 #[tokio::test]
@@ -5071,6 +5272,20 @@ async fn manual_zero_price_normal_line_is_converted_to_gift() {
     assert_eq!(line.catalog_price_cents, Some(15000));
     assert_eq!(snapshot.total_cents, 0);
     assert_eq!(snapshot.rebate_cents, Some(0));
+    // 0 价手改记录要从快照 manual_terms.prices 清掉，并转成可恢复的 gifts 行。
+    let terms = snapshot
+        .manual_terms
+        .as_ref()
+        .expect("0 价赠品要写进 manual_terms");
+    assert!(terms.prices.is_empty());
+    let gift = terms
+        .gifts
+        .iter()
+        .find(|gift| gift.product_id == 1)
+        .expect("应记录商品 1 的赠品");
+    assert_eq!(gift.quantity, 2);
+    assert_eq!(gift.unit_id, Some(368));
+    assert_eq!(gift.business_type.as_deref(), Some("赠送"));
 }
 
 /// 业务类型选「赠送」的 items[] 行也按赠品处理（不依赖 manual_terms.gifts）。
@@ -5129,6 +5344,7 @@ async fn same_product_sale_and_manual_gift_can_coexist() {
             quantity: 1,
             source_product_id: None,
             business_type: Some("赠送".into()),
+            ..Default::default()
         }],
     });
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
@@ -5253,6 +5469,7 @@ async fn quote_rejects_missing_manual_gift_with_explicit_reason() {
             quantity: 1,
             source_product_id: None,
             business_type: None,
+            ..Default::default()
         }],
     });
     let error = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
@@ -7321,6 +7538,7 @@ async fn manual_gift_business_type_is_kept_on_the_gift_line() {
             quantity: 1,
             source_product_id: Some(1),
             business_type: Some("样品".into()),
+            ..Default::default()
         }],
     });
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
