@@ -55,9 +55,6 @@ impl Terms {
                     || gift
                         .source_product_id
                         .is_some_and(|id| !sale_ids.contains(&id))
-                    || gift.business_type.as_deref().is_some_and(|value| {
-                        value.trim().chars().count() > 50 || value.chars().any(char::is_control)
-                    })
             })
         {
             return Err(Error::bad("手工调价或搭赠明细无效，请填写原因、商品与数量"));

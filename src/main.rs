@@ -551,6 +551,9 @@ impl Snapshot {
                 line.rule_source = None;
                 line.rebate_cents = None;
                 line.catalog_price_cents = None;
+                // 内部业务类型只用于员工写合同/预览，客户视图不暴露。
+                line.business_type = None;
+                line.contract_detail = None;
                 // 方案内部信息（名称与有效期窗口）只属员工视图；
                 // 客户保留 price_source/price_note/unit_name 用于徽标展示。
                 line.scheme_title = None;
@@ -682,20 +685,12 @@ fn validate_lines(input: &OrderInput) -> Vec<LineError> {
             continue;
         }
         let mut text_problem = None;
-        if item.business_type.as_deref().is_some_and(|value| {
-            value.trim().chars().count() > 50 || value.chars().any(char::is_control)
-        }) {
-            text_problem = Some("业务类型不可超过 50 字或包含控制字符".to_owned());
-        }
         for (value, limit, label) in [
             (&item.warehouse, 100, "仓库"),
             (&item.storage_location, 100, "库位"),
             (&item.outbound_method, 100, "出库方式"),
             (&item.note, 200, "商品备注"),
         ] {
-            if text_problem.is_some() {
-                break;
-            }
             if value.chars().count() > limit || value.chars().any(char::is_control) {
                 text_problem = Some(format!("{label}不可超过 {limit} 字或包含控制字符"));
                 break;
@@ -844,6 +839,73 @@ fn normalized_business_type(value: Option<&str>) -> Option<String> {
     })
 }
 
+/// 业务类型选项校验：只校验显式传入的行值（销售行与手工搭赠行）。
+///
+/// 有最近一次成功的智邦选项列表（含 stale 旧值）时，值必须属于该列表；
+/// 从未成功（degraded）时只允许配置里的正常/赠送默认值，其它值直接 400，
+/// 避免把未经验证的文本写进智邦 4102 造成业务数据污染。客户身份传入的值
+/// 一律忽略（也不参与校验），由快照视图裁剪。
+async fn validate_business_type_values(
+    state: &AppState,
+    identity: &Identity,
+    input: &OrderInput,
+) -> Result<()> {
+    if identity.customer().is_some() {
+        return Ok(());
+    }
+    let requested = input
+        .items
+        .iter()
+        .filter_map(|item| item.business_type.as_deref())
+        .chain(input.manual_terms.iter().flat_map(|terms| {
+            terms
+                .gifts
+                .iter()
+                .filter_map(|gift| gift.business_type.as_deref())
+        }))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    for value in &requested {
+        if value.chars().count() > 50 || value.chars().any(char::is_control) {
+            return Err(Error::bad(&format!(
+                "业务类型「{value}」不合法，请重新选择"
+            )));
+        }
+    }
+    let options = state.catalog.business_type_options(false).await;
+    if options.degraded {
+        let settings = state.catalog.contract_write_settings();
+        let normal = settings
+            .map(|settings| settings.normal_business_type_value().to_owned())
+            .unwrap_or_else(|| "正常".into());
+        let gift = settings
+            .map(|settings| settings.gift_business_type_value().to_owned())
+            .unwrap_or_else(|| "赠送".into());
+        if let Some(value) = requested
+            .iter()
+            .find(|value| **value != normal && **value != gift)
+        {
+            return Err(Error::bad(&format!(
+                "当前无法校验业务类型选项，业务类型「{value}」暂不可用，请稍后重试或选择{normal}/{gift}"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(value) = requested
+        .iter()
+        .find(|value| !options.options.iter().any(|option| option.value == **value))
+    {
+        return Err(Error::bad(&format!(
+            "业务类型「{value}」不在智邦当前可选项内，请重新选择"
+        )));
+    }
+    Ok(())
+}
+
 fn order_number_prefix(value: Option<String>) -> Result<String> {
     let prefix = value.unwrap_or_else(|| "SO-".into());
     let label = prefix.strip_suffix('-').unwrap_or("");
@@ -906,6 +968,8 @@ async fn calculate(
     {
         return Err(Error::bad("送货订单须填写 1 至 200 字的收货地址"));
     }
+    // 生成快照前先校验每行业务类型是否属于智邦最近成功的选项列表。
+    validate_business_type_values(state, identity, input).await?;
     let mut header = input.header.clone();
     if header.date.trim().is_empty() {
         header.date = local_time().date_naive().to_string();
@@ -1173,7 +1237,10 @@ async fn calculate(
             sale.refreshed_at = None;
         }
         sale.auxiliary_quantity.clone_from(&item.auxiliary_quantity);
-        sale.business_type = normalized_business_type(item.business_type.as_deref());
+        // 客户视图不暴露、也不接受内部业务类型配置；只由员工在行上指定。
+        if identity.customer().is_none() {
+            sale.business_type = normalized_business_type(item.business_type.as_deref());
+        }
         sale.warehouse.clone_from(&item.warehouse);
         sale.storage_location.clone_from(&item.storage_location);
         sale.outbound_method.clone_from(&item.outbound_method);
@@ -1303,7 +1370,9 @@ async fn calculate(
             line.policy = Some("手工搭赠".into());
             line.source_product_id = gift.source_product_id;
             line.rule_source = Some("manual".into());
-            line.business_type = normalized_business_type(gift.business_type.as_deref());
+            if identity.customer().is_none() {
+                line.business_type = normalized_business_type(gift.business_type.as_deref());
+            }
             line.freight_source = if freight_rates.contains_key(&gift.product_id) {
                 "rule".into()
             } else {
@@ -1550,6 +1619,14 @@ async fn quote(
         .await?
         .for_viewer(&identity);
     snapshot.attach_contract_detail(state.catalog.contract_write_settings());
+    if identity.customer().is_some() {
+        // 派生预览也会按行值回填业务类型；客户视图同样裁掉，避免绕过快照裁剪。
+        for line in &mut snapshot.lines {
+            if let Some(detail) = &mut line.contract_detail {
+                detail.business_type = None;
+            }
+        }
+    }
     Ok(Json(snapshot))
 }
 
