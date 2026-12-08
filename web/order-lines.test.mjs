@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { canRemoveGiftLine, catalogExcludeFor, collectLineErrors, contractDetailFields, contractDetailOf,
-  contractDetailValue, duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
+import { BRIDGED_DETAIL_STATUS, canRemoveGiftLine, catalogExcludeFor, collectLineErrors,
+  contractDetailFields, contractDetailOf, contractDetailValue, contractFieldStatusClass,
+  duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
   giftContextKey, giftPlaceholderText, giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals,
   linePriceState, rememberedGiftCount,
   linePriceText, manualGiftIds, manualPriceDecision,
@@ -255,6 +256,15 @@ test('#14 合同明细：未配置的字段显示「未配置」而不是 0.00',
   assert.ok(fields.every(field => field.missing && field.value === '未配置'))
 })
 
+test('P2 合同明细状态：桥接列只标「已提交·待补写」，不冒充已写入', () => {
+  assert.equal(BRIDGED_DETAIL_STATUS, '已提交·待补写')
+  assert.equal(contractFieldStatusClass('已写入'), 'approved')
+  assert.equal(contractFieldStatusClass('未写入'), 'pending')
+  assert.equal(contractFieldStatusClass(BRIDGED_DETAIL_STATUS), 'pending')
+  assert.equal(contractFieldStatusClass('未补写'), 'pending')
+  assert.equal(contractFieldStatusClass('未映射'), 'cancelled')
+})
+
 test('#14 搭赠行：业务类型与赠送标记按合同值显示，返利显示「不计返利」', () => {
   const giftDetail = { ...configuredDetail, business_type: '赠送', gift_flag: '是' }
   const fields = Object.fromEntries(contractDetailFields(giftDetail, { gift: true }).map(({ key, value }) => [key, value]))
@@ -263,6 +273,23 @@ test('#14 搭赠行：业务类型与赠送标记按合同值显示，返利显�
   assert.equal(fields.rebate_unit_cents, '不计返利')
   assert.equal(fields.rebate_total_cents, '不计返利')
   assert.equal(fields.freight_total_cents, '¥12.00')
+})
+
+test('#14 合同明细：未映射显示「未配置」，已映射但本行无值显示「无值」', () => {
+  const mappedDetail = {
+    ...configuredDetail,
+    rebate_unit_cents: null,
+    mapped: ['business_type', 'rebate_unit_cents', 'rebate_total_cents'],
+  }
+  assert.equal(contractDetailValue(mappedDetail, 'rebate_unit_cents'), '无值')
+  assert.equal(contractDetailValue(mappedDetail, 'logistics_company'), '未配置')
+  const fields = Object.fromEntries(contractDetailFields(mappedDetail).map(({ key, value }) => [key, value]))
+  assert.equal(fields.rebate_unit_cents, '无值')
+  assert.equal(fields.logistics_company, '未配置')
+  const rebateUnit = contractDetailFields(mappedDetail).find(field => field.key === 'rebate_unit_cents')
+  assert.equal(rebateUnit.missing, true)
+  // 旧后端没有 mapped 时保持旧语义：null 视为未配置。
+  assert.equal(contractDetailValue({ configured: true, rebate_unit_cents: null }, 'rebate_unit_cents'), '未配置')
 })
 
 test('#14 窄列合计：未配置返回 null（界面显示「—」），零值仍显示 0', () => {

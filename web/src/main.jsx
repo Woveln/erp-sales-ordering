@@ -5,7 +5,8 @@ import './ui.css'
 import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
-import { collectLineErrors, contractDetailFields, contractDetailOf, duplicateSaleLineMessage, giftContextKey,
+import { collectLineErrors, contractDetailFields, contractDetailOf, contractFieldStatusClass,
+  duplicateSaleLineMessage, giftContextKey,
   lineContractTotals, linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint,
   quoteErrorText, rememberedGiftCount, removeManualGift, submitBlockReason } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
@@ -1325,7 +1326,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
             <td className="numeric">{yuan(line.freight_cents)}</td>
             <td className="numeric">{line.rebate_cents == null ? '—' : yuan(line.rebate_cents)}</td>
             <td>{line.fields.map((field, fieldIndex) => <span key={fieldIndex}
-              className={`badge ${field.status === '已写入' ? 'approved' : field.status === '未写入' ? 'pending' : 'cancelled'}`}
+              className={`badge ${contractFieldStatusClass(field.status)}`}
               title={field.field}>{field.label} {field.status}</span>)}</td>
           </tr>)}</tbody>
         </table>}

@@ -398,7 +398,7 @@ impl Catalog {
         match settings("SALES_CATALOG").as_deref() {
             Some("demo") => Ok(Self::Demo),
             Some("zhibang") => {
-                let mut live = LiveCatalog::configure(settings)?;
+                let mut live = LiveCatalog::configure_for_startup(settings)?;
                 live.launch_catalog_fields = launch_catalog_fields;
                 Ok(Self::Live(Arc::new(live)))
             }
@@ -806,6 +806,28 @@ pub(super) fn with_contract_write(mut catalog: Catalog, detail_fields: Value) ->
 }
 
 #[cfg(test)]
+pub(super) fn with_legacy_contract_write(
+    mut catalog: Catalog,
+    detail_fields: Value,
+) -> (Catalog, String) {
+    let Catalog::Live(live) = &mut catalog else {
+        unreachable!("测试目录固定为 Live");
+    };
+    let live = std::sync::Arc::get_mut(live).expect("测试目录刚构造，只有一份引用");
+    let origin = "http://mock.invalid";
+    live.base = std::sync::RwLock::new(origin.to_owned());
+    live.contract_write_origin = Some(origin.to_owned());
+    let mut config: Value = serde_json::from_str(include_str!("../zhibang-contract-defaults.json"))
+        .expect("内置合同默认配置");
+    config["detail_fields"] = detail_fields;
+    let (settings, warning) =
+        super::contract_write::Settings::configure_for_startup(Some(config.to_string()))
+            .expect("旧配置启动加载应成功");
+    live.contract_write = settings;
+    (catalog, warning.expect("旧配置必须返回降级告警"))
+}
+
+#[cfg(test)]
 pub(super) fn test_catalog(transport: TestTransport) -> Catalog {
     test_catalog_policy(
         transport,
@@ -899,7 +921,19 @@ pub(super) fn detail_fields_report(value: Value) -> Result<Value> {
 }
 
 impl LiveCatalog {
+    /// 保存新配置：严格校验，不允许缺 Bridge 补写前置条件。
     pub(super) fn configure(settings: &impl Fn(&str) -> Option<String>) -> Result<Self> {
+        Self::configure_with(settings, false)
+    }
+
+    /// 启动加载：允许旧配置先把服务起起来，返回并打印降级告警。
+    pub(super) fn configure_for_startup(
+        settings: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        Self::configure_with(settings, true)
+    }
+
+    fn configure_with(settings: &impl Fn(&str) -> Option<String>, startup: bool) -> Result<Self> {
         let required = |name| {
             settings(name)
                 .filter(|s| !s.is_empty())
@@ -986,8 +1020,20 @@ impl LiveCatalog {
                 Ok(fields)
             })
             .transpose()?;
-        let mut contract_write =
-            super::contract_write::Settings::configure(settings("ZHIBANG_CONTRACT_WRITE"))?;
+        let (mut contract_write, bridge_warning) = if startup {
+            let (settings, warning) = super::contract_write::Settings::configure_for_startup(
+                settings("ZHIBANG_CONTRACT_WRITE"),
+            )?;
+            (settings, warning)
+        } else {
+            (
+                super::contract_write::Settings::configure(settings("ZHIBANG_CONTRACT_WRITE"))?,
+                None,
+            )
+        };
+        if let Some(warning) = &bridge_warning {
+            eprintln!("警告：{warning}");
+        }
         // 部署恒为经 Bridge 接入的原点实例：已保存的高级设置按内置默认值做一次升级兼容归一。
         if let Some(write) = &mut contract_write {
             write.apply_origin_invoice_defaults()?;
