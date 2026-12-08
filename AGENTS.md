@@ -37,6 +37,41 @@ cargo fetch --locked
 
 没有 `web/package-lock.json` 时用 `npm install --no-audit --no-fund`；没有 `Cargo.lock` 时用 `cargo fetch`。Orca 里也可以对这个仓库/worktree 重新执行 setup（等同于重跑 `orca.yaml` 的 `scripts.setup`）。
 
+## 构建缓存（kache）
+
+一个任务一个 worktree，每个 worktree 又有自己的 `target/`，依赖和 crate 会被重复全量编译。kache 把 Rust / C / C++ 的编译产物做成内容寻址缓存，按输入内容命中，跨 worktree、跨 checkout 复用；本仓库是 bin crate，kache 在 macOS / Linux 默认也会缓存 Rust 可执行文件和 build script 的运行结果，所以同样有收益（sccache 不缓存可执行文件和链接器产物）。
+
+安装是**机器级一次性配置**，不写进仓库，CI 也不使用：
+
+```text
+# 方式一：从 kache 的 GitHub release 下载 kache-<target-triple>.tar.gz，
+#         解压后把 kache 和 kache-engine 两个文件一起放进 ~/.local/bin。
+# 方式二：需要 rustc >= 1.95
+cargo install kache --locked
+
+kache init          # 写入用户级 ~/.cargo/config.toml（[build] rustc-wrapper = "kache" 等），不改仓库
+kache doctor --probe
+```
+
+- `kache init` 会改用户级 `~/.cargo/config.toml`（以及 C/C++ 的 `[env]`），**不改本仓库**：执行后 `git status` 应保持干净。不想装登录服务或改 shell 时用 `kache init --no-shell --no-service`。
+- `kache doctor --probe` 会做一次真实编译来验证链路，只在安装/排查时手动跑；`orca.yaml` 的 `scripts.setup` 只跑不做编译的 `kache doctor`。
+- 缓存目录默认在用户缓存区（macOS `~/Library/Caches/kache`），在 APFS 上用 reflink + hardlink 复用，默认按磁盘 5% 给预算；守护进程按需启动。
+
+怎么确认在工作：
+
+- `kache stats`：命中率、节省的编译时间、缓存占用。第一次跑通常是全 miss，属于「填充缓存」，不代表配置有问题。
+- `kache explain`：某个 crate 或最近一次构建为什么没命中（输入变了、来自另一个 checkout 等）。
+- `kache monitor`：实时看构建与缓存命中情况。
+
+临时不用 kache：在命令前用空 wrapper 覆盖用户配置，例如 `RUSTC_WRAPPER= cargo test`；要长期关掉就改 `kache init` 写进 `~/.cargo/config.toml` 的配置。
+
+卸载 kache 时记得同时删掉 `~/.cargo/config.toml` 里的 `[build] rustc-wrapper`：配置还在、`kache` 却不在 PATH 时，cargo 连 `cargo fetch` 都会报 `could not execute process \`kache ...\``（此时用 `RUSTC_WRAPPER= cargo fetch` 可以临时绕过）。
+
+CI 与门禁：
+
+- `.github/workflows/ci.yml` 不使用 kache，跑在 GitHub runner 上，本地缓存不会影响 CI 结论。要在 CI 里启用需要另开 Issue，在 workflow 里安装并配置 `kache sync` 远端。
+- 缓存只影响编译速度，不影响产物语义：`Cargo.lock`、`target/` 的内容和测试结果口径都不变，`scripts/ci.sh` 的门禁也不变。
+
 ## 常用命令
 
 在 worktree 根目录运行：

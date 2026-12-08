@@ -151,8 +151,9 @@ scripts:
     if [ -f Cargo.lock ]; then
       lock_before="$(git hash-object Cargo.lock 2>/dev/null || cksum Cargo.lock | awk '{print $1}')"
       cargo fetch --locked || {
-        note 'cargo fetch --locked 失败：Cargo.lock 可能已过期（例如改了依赖没同步 lockfile）。'
-        note '  先在 worktree 根目录执行 cargo fetch 更新并提交 Cargo.lock，再重试 --locked。'
+        note 'cargo fetch --locked 失败。'
+        note '  原因一：Cargo.lock 已过期（改了依赖没同步 lockfile）——先在 worktree 根目录执行 cargo fetch 更新并提交 Cargo.lock，再重试 --locked。'
+        note '  原因二：用户级 ~/.cargo/config.toml 的 rustc-wrapper 指向 kache，但 kache 不在 PATH——装回 kache，或删掉那一行（也可临时用 RUSTC_WRAPPER= 覆盖）。'
         exit 1
       }
     else
@@ -163,6 +164,31 @@ scripts:
       if [ "${lock_before}" != "${lock_after}" ]; then
         note '注意：cargo fetch 改动了 Cargo.lock，请检查后随本次改动一起提交。'
       fi
+    fi
+
+    # ---------- 构建缓存 kache（机器级一次性配置，只提示，绝不失败） ----------
+    printf '== 构建缓存（kache）\n'
+    kache_state='未安装（可选，只影响编译速度）'
+    if command -v kache >/dev/null 2>&1; then
+      kache_version="$(kache --version 2>/dev/null | awk '{print $2}')" || true
+      printf -- '-- 已安装 kache %s（用户级 ~/.cargo/config.toml 的 rustc-wrapper，跨 worktree 复用缓存）\n' "${kache_version:-版本未知}"
+      # 只用不做真实编译的 doctor；--probe 会跑一次编译，太慢，留给手动排查。
+      if kache doctor >/dev/null 2>&1; then
+        kache_state="${kache_version:-已安装}，doctor 通过"
+        printf -- '-- kache doctor：通过\n'
+      else
+        kache_state="${kache_version:-已安装}，doctor 未通过"
+        note 'kache doctor 未通过：构建仍然可以正常跑，只是可能一直不命中缓存。'
+        note '  手动排查：kache doctor（排查安装问题时可加 --probe，它会做一次真实编译，较慢）；'
+        note '  未命中原因也可以看 kache explain 或 kache stats。'
+      fi
+    else
+      note '未安装 kache：只是少一层跨 worktree 的编译缓存，不影响 build、测试和 scripts/ci.sh 的结果。'
+      note '  安装是机器级一次性配置，本仓库和 CI 都不依赖它：'
+      note '    1) 从 kache 的 GitHub release 下载 kache-<target-triple>.tar.gz，解压后把 kache 和 kache-engine 两个文件一起放进 ~/.local/bin；'
+      note '    2) 执行 kache init（写入用户级 ~/.cargo/config.toml，不改本仓库）；'
+      note '    3) 用 kache doctor --probe 验证（probe 会做一次真实编译，只手动跑）。'
+      note '  已有 rustc >= 1.95 时也可以直接 cargo install kache --locked。'
     fi
 
     # ---------- 三层 e2e 的 bridge 二进制（只提示，不失败） ----------
@@ -204,5 +230,6 @@ scripts:
       printf -- '-- 已执行：环境自检、web/ 的 npm install --no-audit --no-fund、cargo fetch --locked\n'
     fi
     printf -- '-- 未执行：前端构建、Rust 构建、任何测试、服务启动（按 AGENTS.md「常用命令」单独运行）\n'
+    printf -- '-- 构建缓存：kache %s\n' "${kache_state}"
 
 setupAgentStartupPolicy: wait-for-setup

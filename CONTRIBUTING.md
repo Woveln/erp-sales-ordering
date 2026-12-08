@@ -42,6 +42,7 @@
 
 提交前在仓库根目录运行 `scripts/ci.sh`，它依次执行格式检查、clippy（warning 不得超过 4 条既有基线）、Rust 测试、前端构建、前端查询串与页面 SSR 冒烟、mock 单测和强制三层 e2e。
 
+- 本机若装有 kache（见 [AGENTS.md](AGENTS.md) 的「构建缓存（kache）」），`scripts/ci.sh` 里的 Rust 编译会走缓存：首次跑在填充缓存，之后的 worktree 更容易命中；首次慢不等于门禁变严，缓存未命中也不影响检查结果。
 - 只改前端时至少运行：`cd web && npm ci && node build.mjs` 与 `cd web && node --test query.test.mjs pages-smoke.test.mjs`。
 - 三层 e2e 需要 `../zhibang-bridge` 的二进制，或用 `MOCK_TEST_BRIDGE_BIN` 指定；缺环境时 CI 直接失败，不用跳过代替通过。
 - 跑不了的检查如实写进 PR 的“未跑及原因”，不要宣称未执行的验收通过。
