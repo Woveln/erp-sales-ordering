@@ -571,6 +571,15 @@ impl Line {
         self.gift && self.rule_source.as_deref() == Some("manual")
     }
 
+    /// 赠送来源标签：网页报表、Excel 导出和合同文案共用同一判定。
+    pub(crate) fn gift_origin_label(&self) -> &'static str {
+        if self.is_manual_gift() {
+            "手工赠送"
+        } else {
+            "搭赠"
+        }
+    }
+
     fn new(product: &Product, quantity: i64, gift: bool, unit_id: i64) -> Self {
         let chosen = product
             .units
@@ -1348,6 +1357,9 @@ async fn calculate_with_history(
     let mut product_rebate_bps = std::collections::BTreeMap::new();
     let mut product_rebate_per_unit_cents = std::collections::BTreeMap::new();
     let mut lines = Vec::new();
+    // 旧快照的手工调价只有 product_id：每件商品最多应用到一条未单独调价的行，
+    // 不能像过去那样扩散到同商品的所有明细行。
+    let mut legacy_priced_products = std::collections::HashSet::new();
     // 与 lines 一一对应的返利命中，整单优惠分摊、成交价确定后再落行返利。
     let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
     for (index, item) in input.items.iter().enumerate() {
@@ -1481,12 +1493,29 @@ async fn calculate_with_history(
             );
             continue;
         }
-        if let Some(price) = input.manual_terms.as_ref().and_then(|terms| {
-            terms
-                .prices
-                .iter()
-                .find(|price| price.product_id == item.product_id)
-        }) {
+        let manual_price = if declared_gift {
+            None
+        } else if let Some(terms) = input.manual_terms.as_ref() {
+            // 新请求按 row_key 精确定位；同一商品的多行互不影响。
+            let row_price = item.row_key.as_deref().and_then(|row_key| {
+                terms
+                    .prices
+                    .iter()
+                    .find(|price| price.row_key.as_deref() == Some(row_key))
+            });
+            match row_price {
+                Some(price) => Some(price),
+                // 旧格式仍可读：只落到第一条没有自己调价的同商品行。
+                None if legacy_priced_products.insert(item.product_id) => terms
+                    .prices
+                    .iter()
+                    .find(|price| price.row_key.is_none() && price.product_id == item.product_id),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(price) = manual_price {
             sale.catalog_price_cents = Some(sale.price_cents);
             sale.price_cents = price.price_cents;
             // 手工调价后成交价来自调价授权，不再代表客户专属价方案。
@@ -1530,12 +1559,10 @@ async fn calculate_with_history(
             // 业务类型「赠送」由员工手工决定，报表按人工搭赠归类；
             // 自动搭赠行在下面单独生成，仍保留规则来源。
             sale.rule_source = Some("manual".into());
-            if sale.policy.is_none() {
-                sale.policy = Some(if item.legacy_gift {
-                    "手工搭赠".into()
-                } else {
-                    "0 元搭赠".into()
-                });
+            // 新手工赠送行不再默认「0 元搭赠」：0 元只由业务类型「赠送」决定，
+            // 政策留空时合同只显示来源前缀，避免把价格和来源混成一个误导性政策。
+            if sale.policy.is_none() && item.legacy_gift {
+                sale.policy = Some("手工搭赠".into());
             }
         }
         sale.warehouse.clone_from(&item.warehouse);
@@ -2765,9 +2792,7 @@ fn contract_payload(
         "HTId":order.number,"Title":title,"CompanyName":snapshot.zhibang_name,
         "DeliveryAddress":snapshot.address,"Remark":order.remark.trim(),
         "contractList":snapshot.lines.iter().map(|line| {
-            let intro = if !line.note.trim().is_empty() {
-                line.note.trim().to_owned()
-            } else if line.gift {
+            let intro = if line.gift {
                 let prefix = if line.is_manual_gift() {
                     "手工赠送"
                 } else {
@@ -2776,12 +2801,23 @@ fn contract_payload(
                         .map(|settings| settings.gift_intro_prefix())
                         .unwrap_or("搭赠")
                 };
-                line.policy
+                // 来源前缀和 policy 始终保留，用户备注只追加在后面，
+                // 不能因为填了备注就丢掉「手工赠送」/「搭赠｜policy」。
+                let mut intro = line
+                    .policy
                     .as_deref()
-                    .map(|p| format!("{prefix}｜{p}"))
-                    .unwrap_or_else(|| prefix.to_owned())
+                    .map(str::trim)
+                    .filter(|policy| !policy.is_empty())
+                    .map(|policy| format!("{prefix}｜{policy}"))
+                    .unwrap_or_else(|| prefix.to_owned());
+                let note = line.note.trim();
+                if !note.is_empty() {
+                    intro.push('；');
+                    intro.push_str(note);
+                }
+                intro
             } else {
-                String::new()
+                line.note.trim().to_owned()
             };
             let mut item = json!({
                 "ProductName":line.name,"ProductCode":line.code,"productUnitName":line.unit,

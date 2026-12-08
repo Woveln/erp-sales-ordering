@@ -1,6 +1,6 @@
 use super::{Error, Identity, OrderInput, Result, auth, rules};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +15,9 @@ pub(super) struct Terms {
 pub(super) struct Price {
     pub(super) product_id: i64,
     pub(super) price_cents: i64,
+    /// 调价对应的明细行；新请求按行唯一定位，旧快照没有该字段时仍按商品兜底。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) row_key: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
@@ -56,14 +59,18 @@ fn valid_text(value: &str, limit: usize) -> bool {
 }
 
 impl Terms {
-    pub(super) fn validate(
-        &self,
-        identity: &Identity,
-        sale_ids: impl IntoIterator<Item = i64>,
-    ) -> Result<()> {
+    pub(super) fn validate(&self, identity: &Identity, items: &[super::Item]) -> Result<()> {
         auth::permitted(identity.can_use_manual_terms())?;
-        let sale_ids: HashSet<_> = sale_ids.into_iter().collect();
-        let mut repriced = HashSet::new();
+        let sale_ids: HashSet<_> = items.iter().map(|item| item.product_id).collect();
+        let row_products: HashMap<&str, i64> = items
+            .iter()
+            .filter_map(|item| {
+                let key = item.row_key.as_deref()?.trim();
+                (!key.is_empty()).then_some((key, item.product_id))
+            })
+            .collect();
+        let mut repriced_rows = HashSet::new();
+        let mut repriced_products = HashSet::new();
         let mut gifted = HashSet::new();
         if self.reason.trim().is_empty()
             || self.reason.chars().count() > 200
@@ -71,9 +78,23 @@ impl Terms {
             || self.prices.len() > 100
             || self.gifts.len() > 200
             || self.prices.iter().any(|price| {
-                !sale_ids.contains(&price.product_id)
-                    || !repriced.insert(price.product_id)
-                    || !(0..=100_000_000).contains(&price.price_cents)
+                !(0..=100_000_000).contains(&price.price_cents)
+                    || match price.row_key.as_deref() {
+                        // 新格式按行定位：同一商品的多行可以各自有不同调价。
+                        Some(row_key) => {
+                            let key = row_key.trim();
+                            key.is_empty()
+                                || key != row_key
+                                || !valid_text(row_key, 100)
+                                || row_products.get(key) != Some(&price.product_id)
+                                || !repriced_rows.insert(key)
+                        }
+                        // 旧格式只有商品 ID：仍按商品唯一，继续兼容旧快照。
+                        None => {
+                            !sale_ids.contains(&price.product_id)
+                                || !repriced_products.insert(price.product_id)
+                        }
+                    }
             })
             || self.gifts.iter().any(|gift| {
                 !rules::valid_id(gift.product_id)
@@ -107,7 +128,7 @@ impl Terms {
 
 pub(super) fn validate_order(identity: &Identity, input: &OrderInput) -> Result<()> {
     if let Some(terms) = &input.manual_terms {
-        terms.validate(identity, input.items.iter().map(|item| item.product_id))?;
+        terms.validate(identity, &input.items)?;
     }
     Ok(())
 }

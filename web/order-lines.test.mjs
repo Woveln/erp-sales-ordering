@@ -7,7 +7,7 @@ import { BRIDGED_DETAIL_STATUS, collectLineErrors,
   linePriceState, rememberedGiftCount,
   linePriceText, manualPriceDecision,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText,
-  manualPriceForGiftSwitch,
+  manualPriceForGiftSwitch, manualPriceKey, manualPriceTarget,
   shouldRequestQuote, submitBlockReason, topLevelErrorText, unitPriceOf, parseFreightInput,
   freightInputState, freightRequestValue,
   confirmLineGuard,
@@ -462,17 +462,33 @@ test('#17 手工调整摘要：只数真正填了的行，空价与空搭赠都�
     { priceLines: 2, giftLines: 0, total: 2, text: '手改价 2 行' })
 })
 
-test('明细表切赠送的调价清理：同商品还有正常行时保留，没有正常行才删除', () => {
+test('手工调价按行键传递，同商品多行互不影响，旧商品键仍可读', () => {
+  assert.equal(manualPriceKey({ row_key: 'line-1', product_id: 1 }), 'row:line-1')
+  assert.equal(manualPriceKey({ product_id: 1 }), 'product:1')
+  const rows = [{ row_key: 'line-1', product_id: 1 }, { row_key: 'line-2', product_id: 1 }]
+  // 两行同商品：各自按 row_key 定位，不会把一行价格发给另一行。
+  assert.deepEqual(manualPriceTarget('row:line-2', rows), { row_key: 'line-2', product_id: 1 })
+  // 旧快照只有 product_id 时仍能读出商品级调价，由后端兜底到第一条同商品行。
+  assert.deepEqual(manualPriceTarget('product:1', rows), { product_id: 1 })
+  // 行删除后残留的调价不再发进请求。
+  assert.equal(manualPriceTarget('row:gone', rows), null)
+})
+
+test('明细表切赠送只清该行调价，同商品其它行保留', () => {
   const normal = { product_id: 1, business_type: '正常', row_key: 'sale' }
+  const second = { product_id: 1, business_type: '正常', row_key: 'sale-2' }
   const gift = { product_id: 1, business_type: '赠送', row_key: 'gift' }
-  const manual = { reason: '调价', prices: { 1: '80.00', 2: '99.00' }, gifts: [] }
-  // 商品 1 仍有正常行：必须保留 8000 分调价。
-  assert.deepEqual(manualPriceForGiftSwitch(manual, [normal, gift], gift).prices,
-    { 1: '80.00', 2: '99.00' })
-  // 商品 1 只剩赠品行：清掉已无正常行承载的调价，其它商品不动。
-  assert.deepEqual(manualPriceForGiftSwitch(manual, [gift], gift).prices, { 2: '99.00' })
-  // 没有该商品调价时原样返回。
-  assert.equal(manualPriceForGiftSwitch(manual, [gift], { product_id: 3 }), manual)
+  const manual = { reason: '调价', prices: {
+    'row:sale': '80.00', 'row:sale-2': '70.00', 'row:gift': '60.00', 'product:2': '99.00' }, gifts: [] }
+  // 切赠品行：只删这一行自己的调价，其它正常行保留自己的单价。
+  assert.deepEqual(manualPriceForGiftSwitch(manual, [normal, second, gift], gift).prices,
+    { 'row:sale': '80.00', 'row:sale-2': '70.00', 'product:2': '99.00' })
+  // 这一行没有调价时原样返回。
+  assert.equal(manualPriceForGiftSwitch(manual, [gift], { product_id: 3, row_key: 'other' }), manual)
+  // 旧商品级调价：同商品仍有正常行时保留，只剩赠品行时才删除；其它行不动。
+  const legacy = { reason: '调价', prices: { 'product:1': '80.00', 'row:other': '99.00' }, gifts: [] }
+  assert.deepEqual(manualPriceForGiftSwitch(legacy, [normal, gift], gift).prices, legacy.prices)
+  assert.deepEqual(manualPriceForGiftSwitch(legacy, [gift], gift).prices, { 'row:other': '99.00' })
   assert.equal(manualPriceForGiftSwitch(null, [gift], gift), null)
 })
 

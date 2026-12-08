@@ -1093,6 +1093,7 @@ async fn manual_zero_price_with_missing_catalog_price_is_rejected() {
         prices: vec![manual_terms::Price {
             product_id: 1,
             price_cents: 0,
+            row_key: None,
         }],
         gifts: Vec::new(),
     });
@@ -1191,7 +1192,50 @@ async fn item_gift_stays_in_items_for_restore() {
     assert_eq!(gift.note, "赠品备注");
     assert_eq!(gift.points, 2);
     assert_eq!(gift.warehouse, "一号仓");
+    assert_eq!(gift.policy, None);
     assert_eq!(gift.business_type.as_deref(), Some("赠送"));
+}
+
+/// 复审 P2/P4：新手工赠送行不默认「0 元搭赠」，合同只保留来源前缀和用户备注。
+#[tokio::test]
+async fn manual_gift_without_policy_keeps_neutral_contract_intro() {
+    let catalog = catalog::with_contract_write(
+        two_product_unit_catalog(),
+        json!({"business_type": "sysIcusIInheritIdIidI4102"}),
+    );
+    let (state, identity) = two_product_state(catalog).await;
+    let mut input = two_line_input([None, None]);
+    input.items[0].business_type = Some("赠送".into());
+    input.items[0].row_key = Some("gift-row".into());
+    input.items[0].note = "客户要求印字".into();
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    let gift = snapshot.lines.iter().find(|line| line.gift).unwrap();
+    assert_eq!(gift.policy, None);
+    let order = Order {
+        return_revision: 0,
+        id: "manual-gift-intro".into(),
+        number: "SO-MANUAL-GIFT".into(),
+        customer_id: 7,
+        state: "approved".into(),
+        created_at: "2026-12-01T00:00:00+08:00".into(),
+        approved_at: None,
+        snapshot: String::new(),
+        total_cents: 0,
+        remark: String::new(),
+        zhibang_number: None,
+        zhibang_id: None,
+        contract_submitted: false,
+        created_by: None,
+        source: "manual".into(),
+    };
+    let (contract, _, _) = contract_payload(&state.catalog, &order, &snapshot);
+    assert_eq!(
+        contract["contractList"][0]["Intro"],
+        "手工赠送；客户要求印字"
+    );
+    assert!(!contract.to_string().contains("0 元搭赠"));
 }
 
 #[tokio::test]
@@ -2687,9 +2731,15 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
     assert_eq!(gifts[0]["source_code"], "DEMO-001");
     let mut gift_file = workbook(&app, &format!("/api/gifts/export{gift_query}")).await;
     let sheet = xml(&mut gift_file, "xl/worksheets/sheet1.xml");
-    assert!(sheet.contains("<autoFilter ref=\"A3:L4\""));
+    assert!(sheet.contains("<autoFilter ref=\"A3:M4\""));
     assert!(sheet.contains("r=\"H4\"") && sheet.contains("<v>2</v>"));
+    assert!(sheet.contains("r=\"M4\""), "{sheet}");
     assert!(sheet.contains("state=\"frozen\""));
+    let shared = xml(&mut gift_file, "xl/sharedStrings.xml");
+    assert!(
+        shared.contains("来源") && shared.contains("搭赠"),
+        "{shared}"
+    );
 
     let (_, unfiltered) = request(&app, "/api/rebates", None).await;
     assert_eq!(unfiltered["customers"][0]["total_cents"], 1840);
@@ -2715,7 +2765,7 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
     let (_, empty) = request(&app, "/api/gifts?product=not-found", None).await;
     assert!(empty.as_array().unwrap().is_empty());
     let mut empty_file = workbook(&app, "/api/gifts/export?product=not-found").await;
-    assert!(xml(&mut empty_file, "xl/worksheets/sheet1.xml").contains("A3:L3"));
+    assert!(xml(&mut empty_file, "xl/worksheets/sheet1.xml").contains("A3:M3"));
     let month_end = "/api/month-end/export";
     assert_eq!(
         respond_with_cookie(&router, month_end, None, Some(&other_cookie))
@@ -2746,6 +2796,13 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
     }
     assert!(xml(&mut finance, "xl/worksheets/sheet1.xml").contains("<v>18.4</v>"));
     assert!(xml(&mut finance, "xl/worksheets/sheet3.xml").contains("<v>2</v>"));
+    let month_gifts = xml(&mut finance, "xl/worksheets/sheet4.xml");
+    assert!(month_gifts.contains("r=\"M4\""), "{month_gifts}");
+    let month_shared = xml(&mut finance, "xl/sharedStrings.xml");
+    assert!(
+        month_shared.contains("来源") && month_shared.contains("搭赠"),
+        "{month_shared}"
+    );
     let logout = respond_with_cookie(
         &router,
         "/api/auth/logout",
@@ -2984,9 +3041,9 @@ async fn order_and_gift_filters_use_closed_date_ranges() {
         "/api/reports/gifts/export?date_from=2026-03-15&date_to=2026-03-31",
     )
     .await;
-    assert!(xml(&mut gift_file, "xl/worksheets/sheet1.xml").contains("<autoFilter ref=\"A3:L5\""));
+    assert!(xml(&mut gift_file, "xl/worksheets/sheet1.xml").contains("<autoFilter ref=\"A3:M5\""));
     let mut all_gifts = workbook(&app, "/api/gifts/export").await;
-    assert!(xml(&mut all_gifts, "xl/worksheets/sheet1.xml").contains("<autoFilter ref=\"A3:L8\""));
+    assert!(xml(&mut all_gifts, "xl/worksheets/sheet1.xml").contains("<autoFilter ref=\"A3:M8\""));
 }
 
 async fn insert_existing_order(
@@ -5349,12 +5406,12 @@ fn contract_payload_separates_manual_gift_from_rule_gift() {
     let manual_gift = json!({
         "product_id": 2, "code": "G-MANUAL", "name": "手工赠品", "unit": "箱",
         "quantity": 1, "price_cents": 0, "gift": true, "rule_source": "manual",
-        "policy": "0 元搭赠", "source_product_id": 1
+        "policy": "0 元搭赠", "source_product_id": 1, "note": "客户要求印字"
     });
     let rule_gift = json!({
         "product_id": 3, "code": "G-RULE", "name": "规则赠品", "unit": "箱",
         "quantity": 2, "price_cents": 0, "gift": true, "rule_source": "rule:1",
-        "policy": "满10箱赠2箱", "source_product_id": 1
+        "policy": "满10箱赠2箱", "source_product_id": 1, "note": "按活动装袋"
     });
     let sale = json!({
         "product_id": 1, "code": "SALE", "name": "销售商品", "unit": "箱",
@@ -5366,19 +5423,21 @@ fn contract_payload_separates_manual_gift_from_rule_gift() {
     assert_eq!(summary, "手工赠送 1 行，搭赠 1 行，数量及政策见赠品明细");
     let rows = both["contractList"].as_array().expect("报文明细必须是数组");
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[1]["Intro"], "手工赠送｜0 元搭赠");
-    assert_eq!(rows[2]["Intro"], "搭赠｜满10箱赠2箱");
+    assert_eq!(rows[1]["Intro"], "手工赠送｜0 元搭赠；客户要求印字");
+    assert_eq!(rows[2]["Intro"], "搭赠｜满10箱赠2箱；按活动装袋");
     assert_eq!(rows[1]["sysIcusIInheritIdIidI4102"], "赠送");
     assert_eq!(rows[2]["sysIcusIInheritIdIidI4102"], "赠送");
     assert_eq!(rows[0]["sysIcusIInheritIdIidI4102"], "正常");
 
     let (manual_only, count, summary) = payload(json!([{
         "product_id": 2, "code": "G-MANUAL", "name": "手工赠品", "unit": "箱",
-        "quantity": 3, "price_cents": 0, "gift": true, "rule_source": "manual"
+        "quantity": 3, "price_cents": 0, "gift": true, "rule_source": "manual",
+        "note": "加急"
     }]));
     assert_eq!(count, 1);
     assert_eq!(summary, "手工赠送 1 行，数量及政策见赠品明细");
-    assert_eq!(manual_only["contractList"][0]["Intro"], "手工赠送");
+    assert_eq!(manual_only["contractList"][0]["Intro"], "手工赠送；加急");
+    assert!(!manual_only.to_string().contains("0 元搭赠"));
     assert_eq!(
         manual_only["contractList"][0]["sysIcusIInheritIdIidI4102"],
         "赠送"
@@ -5387,7 +5446,10 @@ fn contract_payload_separates_manual_gift_from_rule_gift() {
     let (rule_only, count, summary) = payload(json!([rule_gift]));
     assert_eq!(count, 1);
     assert_eq!(summary, "搭赠 1 行，数量及政策见赠品明细");
-    assert_eq!(rule_only["contractList"][0]["Intro"], "搭赠｜满10箱赠2箱");
+    assert_eq!(
+        rule_only["contractList"][0]["Intro"],
+        "搭赠｜满10箱赠2箱；按活动装袋"
+    );
     assert_eq!(
         rule_only["contractList"][0]["sysIcusIInheritIdIidI4102"],
         "赠送"
@@ -5436,6 +5498,7 @@ async fn manual_zero_price_normal_line_is_rejected() {
         prices: vec![manual_terms::Price {
             product_id: 1,
             price_cents: 0,
+            row_key: None,
         }],
         gifts: Vec::new(),
     });
@@ -5616,6 +5679,7 @@ async fn same_product_sale_and_item_gift_keep_manual_price_on_restore() {
         prices: vec![manual_terms::Price {
             product_id: 1,
             price_cents: 8000,
+            row_key: None,
         }],
         gifts: Vec::new(),
     });
@@ -5669,6 +5733,79 @@ async fn same_product_sale_and_item_gift_keep_manual_price_on_restore() {
             .price_cents,
         8000
     );
+}
+
+/// 复审 P1：同一商品两条正常行各自手改价，价格必须按 row_key 独立落到各行，
+/// 不能被同商品另一行的调价覆盖。
+#[tokio::test]
+async fn same_product_lines_keep_independent_row_prices() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([None, None]);
+    input.items[0].product_id = 1;
+    input.items[0].row_key = Some("row-a".into());
+    input.items[1].product_id = 1;
+    input.items[1].row_key = Some("row-b".into());
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "同商品两行分别议价".into(),
+        prices: vec![
+            manual_terms::Price {
+                product_id: 1,
+                price_cents: 10000,
+                row_key: Some("row-a".into()),
+            },
+            manual_terms::Price {
+                product_id: 1,
+                price_cents: 8000,
+                row_key: Some("row-b".into()),
+            },
+        ],
+        gifts: Vec::new(),
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.1));
+    let price = |key: &str| {
+        snapshot
+            .lines
+            .iter()
+            .find(|line| line.row_key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("缺少 {key} 行"))
+            .price_cents
+    };
+    assert_eq!(price("row-a"), 10000);
+    assert_eq!(price("row-b"), 8000);
+    // 数量分别为 2 和 1：两行各按自己的调价计金额。
+    assert_eq!(snapshot.total_cents, 28000);
+    assert_eq!(snapshot.manual_terms.as_ref().unwrap().prices.len(), 2);
+}
+
+/// 复审 P1 兼容：旧快照只有 product_id 的调价仍可读，但只落到第一条同商品行，
+/// 不能像过去那样把价格扩散到同商品的每一条明细行。
+#[tokio::test]
+async fn legacy_product_price_applies_to_first_same_product_line_only() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([None, None]);
+    input.items[0].product_id = 1;
+    input.items[0].row_key = Some("row-a".into());
+    input.items[1].product_id = 1;
+    input.items[1].row_key = Some("row-b".into());
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "旧快照商品级调价".into(),
+        prices: vec![manual_terms::Price {
+            product_id: 1,
+            price_cents: 9000,
+            row_key: None,
+        }],
+        gifts: Vec::new(),
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.1));
+    assert_eq!(snapshot.lines.len(), 2);
+    assert_eq!(snapshot.lines[0].price_cents, 9000);
+    // 第二条同商品行保留默认单位档案价 2.6 元。
+    assert_eq!(snapshot.lines[1].price_cents, 260);
+    assert_eq!(snapshot.total_cents, 18260);
 }
 
 /// 复审场景②：同商品已有旧手工赠品 3 箱 + 新的 items 赠品行 2 箱（手填运费 125）。
@@ -6886,11 +7023,14 @@ async fn item_gift_reports_as_manual_and_does_not_duplicate_on_copy() {
     let content = reply.into_body().collect().await.unwrap().to_bytes();
     let mut gift_file = ZipArchive::new(Cursor::new(content.to_vec())).unwrap();
     let sheet = xml(&mut gift_file, "xl/worksheets/sheet1.xml");
-    assert!(sheet.contains("A3:L4"), "{sheet}");
+    assert!(sheet.contains("A3:M4"), "{sheet}");
     assert!(
         sheet.contains("r=\"H4\"") && sheet.contains("<v>1</v>"),
         "{sheet}"
     );
+    assert!(sheet.contains("r=\"M4\""), "{sheet}");
+    let shared = xml(&mut gift_file, "xl/sharedStrings.xml");
+    assert!(shared.contains("手工赠送"), "{shared}");
 
     // 复制订单：按快照行恢复后再次试算，items 赠品仍只有一条，不能被 manual_terms 重复恢复。
     let detail = body_json(respond_with_cookie(&router, &root, None, Some(&cookie)).await).await;
@@ -7008,7 +7148,7 @@ async fn zero_price_sample_is_excluded_from_gift_reports_and_export() {
     let mut gift_file = ZipArchive::new(Cursor::new(content.to_vec())).unwrap();
     let sheet = xml(&mut gift_file, "xl/worksheets/sheet1.xml");
     assert!(
-        sheet.contains("A3:L3"),
+        sheet.contains("A3:M3"),
         "样品不应出现在 Excel 数据行：{sheet}"
     );
 }

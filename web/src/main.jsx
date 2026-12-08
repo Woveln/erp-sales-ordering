@@ -9,7 +9,7 @@ import { collectLineErrors, contractDetailFields, contractDetailOf, contractFiel
   giftContextKey, giftLineCounts, giftOriginLabel,
   lineContractTotals, linePriceState, priceSourceClass, priceSourceHint,
   quoteErrorText, rememberedGiftCount, submitBlockReason,
-  manualPriceForGiftSwitch } from './order-lines.js'
+  manualPriceForGiftSwitch, manualPriceKey, manualPriceTarget, productManualPriceKey } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
@@ -74,13 +74,31 @@ const moneyCents = value => {
   return match ? Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0')) : 0
 }
 const blankTerms = { reason: '', prices: {}, gifts: [] }
-const editTerms = terms => terms ? {
-  reason: terms.reason,
-  prices: Object.fromEntries(terms.prices.map(price => [price.product_id, (price.price_cents / 100).toFixed(2)])),
-  // 旧 manual_terms.gifts 已在 restoredSalesItems 里单向展开成 items 赠品行。
-  // 这里不再保留 gifts，下一次暂存/提交就只剩 items 一种表示。
-  gifts: [],
-} : blankTerms
+const editTerms = (terms, items = []) => {
+  if (!terms) return blankTerms
+  const prices = {}
+  const entries = terms.prices ?? []
+  // 先登记按行调价，再映射旧的商品级调价：旧记录只落到还没有行价的同商品行，
+  // 不能把一个商品级价格盖到该商品的所有行上。
+  for (const price of entries) {
+    if (price.row_key) prices[manualPriceKey(price)] = (price.price_cents / 100).toFixed(2)
+  }
+  for (const price of entries) {
+    if (price.row_key) continue
+    const key = manualPriceKey(price)
+    if (key in prices) continue
+    const target = items.find(item => Number(item.product_id) === Number(price.product_id)
+      && !(manualPriceKey(item) in prices))
+    prices[target ? manualPriceKey(target) : key] = (price.price_cents / 100).toFixed(2)
+  }
+  return {
+    reason: terms.reason,
+    prices,
+    // 旧 manual_terms.gifts 已在 restoredSalesItems 里单向展开成 items 赠品行。
+    // 这里不再保留 gifts，下一次暂存/提交就只剩 items 一种表示。
+    gifts: [],
+  }
+}
 
 async function sessionFetch(path, options) {
   const response = await fetch('/api' + path, options)
@@ -209,7 +227,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const carriedNumber = returned?.order.number ?? draft?.order_number ?? ''
   const copiedNumber = repeated?.order.number ?? ''
   const previousTerms = draft?.manual_terms ?? copyFrom?.snapshot.manual_terms
-  const [manual, setManual] = useState(() => editTerms(previousTerms))
+  const [manual, setManual] = useState(() => editTerms(previousTerms, items))
   const [quote, setQuote] = useState(null)
   const [quoteResultKey, setQuoteResultKey] = useState('')
   const [quoteStatus, setQuoteStatus] = useState('idle')
@@ -284,8 +302,13 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       return previousTerms.prices.length ? { ...previousTerms, gifts: [] } : undefined
     }
     if (!canManual) return undefined
-    const prices = Object.entries(manual.prices).filter(([, value]) => value.trim() !== '')
-      .map(([id, value]) => ({ product_id: Number(id), price_cents: moneyCents(value) }))
+    const prices = Object.entries(manual.prices)
+      .filter(([, value]) => String(value ?? '').trim() !== '')
+      .map(([key, value]) => {
+        const target = manualPriceTarget(key, items)
+        return target ? { ...target, price_cents: moneyCents(String(value)) } : null
+      })
+      .filter(Boolean)
     if (!prices.length) return undefined
     return { prices, gifts: [], reason: manual.reason }
   }
@@ -405,10 +428,11 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     const id = Number(picked.id)
     const previewKey = newRowKey()
     const base = manualInput() ?? { prices: [], gifts: [], reason: manual.reason }
-    // 赠品行不新增/不改手工调价；正常行手改价仍按商品覆盖，和提交口径一致。
+    // 赠品行不新增/不改手工调价；正常行手改价按这一新行的 row_key 记录，
+    // 同商品其它行保留自己的价格。
     const prices = gift || price_cents == null
       ? base.prices
-      : [...base.prices.filter(entry => entry.product_id !== id), { product_id: id, price_cents }]
+      : [...base.prices, { row_key: previewKey, product_id: id, price_cents }]
     const manualTerms = { reason: reason || base.reason || '', prices, gifts: [] }
     const nextItems = [...items, {
       product_id: id, product: picked, quantity, unit_id,
@@ -447,14 +471,17 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       }])
       // 赠品行不写 manual_terms，也不动同商品正常行已有的手改价。
       if (gift) return
-      // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就清掉旧的调价记录，避免沿用上一行的手改价。
+      // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就只清这一行的调价记录，
+      // 不沿用上一行的手改价，也不影响同商品其它行。
+      const priceKey = manualPriceKey({ row_key: rowKey })
+      const staleProductKey = productManualPriceKey(id)
       if (manualCents != null) {
         setManual(previous => ({ ...previous, reason: reason || previous.reason,
-          prices: { ...previous.prices, [id]: (manualCents / 100).toFixed(2) } }))
+          prices: { ...previous.prices, [priceKey]: (manualCents / 100).toFixed(2) } }))
       } else {
         setManual(previous => {
-          if (previous.prices[id] == null && !(reason && !previous.reason)) return previous
-          const { [id]: dropped, ...prices } = previous.prices
+          const { [priceKey]: droppedRow, [staleProductKey]: droppedProduct, ...prices } = previous.prices
+          if (droppedRow == null && droppedProduct == null && !(reason && !previous.reason)) return previous
           return { ...previous, prices, reason: reason || previous.reason }
         })
       }
@@ -464,14 +491,15 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     setExpandedLines(previous => ({ ...previous, [key]: !previous[key] }))
   }
   function removeLine(item) {
-    // 同一商品还有其它正常行时保留调价；删掉的只是赠品行不能把正常行价格一起清掉。
-    const keepPrice = items.some(entry => entry !== item
-      && Number(entry.product_id) === Number(item.product_id) && entry.business_type !== '赠送')
+    // 只删除这一行自己的调价；同商品其它行（含赠品行）的价格不受影响。
+    const priceKey = manualPriceKey(item)
     change(() => {
       setItems(previous => previous.filter(entry => entry !== item))
-      const prices = { ...manual.prices }
-      if (!keepPrice) delete prices[item.product_id]
-      setManual({ ...manual, prices, gifts: [] })
+      setManual(previous => {
+        if (!(priceKey in previous.prices)) return previous
+        const { [priceKey]: dropped, ...prices } = previous.prices
+        return { ...previous, prices, gifts: [] }
+      })
     })
   }
   async function submitOrder() {

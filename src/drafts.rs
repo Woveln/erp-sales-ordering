@@ -198,7 +198,7 @@ pub(super) async fn save(
     } = input;
     draft.validate()?;
     if let Some(terms) = &draft.manual_terms {
-        terms.validate(&identity, draft.items.iter().map(|item| item.product_id))?;
+        terms.validate(&identity, &draft.items)?;
     }
     // 草稿与订单共用同一套行归一化：旧 gifts 展开成 items、补齐 row_key、
     // 清空 gifts 后再持久化；旧草稿第一次保存即完成迁移，重复保存不会重复展开。

@@ -390,18 +390,55 @@ export function manualTermsSummary(manual = null) {
 }
 
 /**
- * 明细表把某行切成「赠送」时，手工调价只在同一商品已没有其它正常销售行时才清理；
- * 有正常行共存时必须保留它的成交价。赠品行仍留在 items，所以普通情况下 prices 可以保留。
+ * 手工调价在本地状态里的键：新记录按行 `row:<row_key>`，旧记录按商品 `product:<id>`。
+ * 同一商品允许多条正常行，价格不能再按 product_id 共享。
+ */
+export function manualPriceKey({ row_key: rowKey, product_id: productId } = {}) {
+  return rowKey ? 'row:' + rowKey : 'product:' + Number(productId)
+}
+
+export function productManualPriceKey(productId) {
+  return 'product:' + Number(productId)
+}
+
+/** 把本地调价键还原成请求里的定位字段；行已被删除时返回 null。 */
+export function manualPriceTarget(key, items = []) {
+  const text = String(key ?? '')
+  if (text.startsWith('row:')) {
+    const rowKey = text.slice(4)
+    const item = (Array.isArray(items) ? items : []).find(entry => entry.row_key === rowKey)
+    return item ? { row_key: rowKey, product_id: Number(item.product_id) } : null
+  }
+  if (text.startsWith('product:')) return { product_id: Number(text.slice(8)) }
+  // 兼容旧内存态：没有前缀的键仍按 product_id 读取。
+  return { product_id: Number(text) }
+}
+
+/**
+ * 明细表把某行切成「赠送」时，只清理这一行自己的手工调价；
+ * 同商品其它正常行的价格互不影响。旧商品级记录只在该商品已无正常行时清理。
  */
 export function manualPriceForGiftSwitch(manual = null, items = [], target = null) {
-  const productId = Number(target?.product_id)
-  if (!target || !manual?.prices || !(String(productId) in manual.prices)) return manual
-  const otherNormal = (Array.isArray(items) ? items : []).some(item =>
-    item !== target && Number(item.product_id) === productId && item.business_type !== '赠送')
-  if (otherNormal) return manual
+  if (!target || !manual?.prices) return manual
   const prices = { ...manual.prices }
-  delete prices[productId]
-  return { ...manual, prices }
+  let changed = false
+  if (target.row_key) {
+    const rowKey = manualPriceKey(target)
+    if (rowKey in prices) {
+      delete prices[rowKey]
+      changed = true
+    }
+  }
+  const productKey = productManualPriceKey(target.product_id)
+  if (productKey in prices) {
+    const otherNormal = (Array.isArray(items) ? items : []).some(item =>
+      item !== target && Number(item.product_id) === Number(target.product_id) && item.business_type !== '赠送')
+    if (!otherNormal) {
+      delete prices[productKey]
+      changed = true
+    }
+  }
+  return changed ? { ...manual, prices } : manual
 }
 
 /**
