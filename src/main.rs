@@ -2412,12 +2412,17 @@ fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Val
         .iter()
         .zip(sent_rows.iter())
         .map(|(line, sent)| {
+            // 桥接专用列（运费/返利/运费支付方式）已不再进 contract/add，预览状态
+            // 按 Bridge 补写请求里实际会写的值判断，避免显示成「未写入」。
+            let bridged = settings
+                .map(|settings| settings.detail_bridge_values(line, snapshot))
+                .unwrap_or_default();
             let fields = mapped
                 .as_deref()
                 .unwrap_or(&[])
                 .iter()
                 .map(|(label, field)| {
-                    let status = if sent.get(field).is_some() {
+                    let status = if sent.get(field).is_some() || bridged.contains_key(*field) {
                         "已写入"
                     } else if contract_write::is_absent_sent_value(sent, field) {
                         "未写入"

@@ -920,6 +920,71 @@ test('bridged detail columns round-trip and drop detection', {
 })
 
 
+// 七个 detail 键全配：contract/add 明细绝不能带桥接专用列（生产实测会让智邦抛 NRE），
+// 五列只能经 Bridge 补写。mock 会静默丢弃 add 里的自定义键，所以这里直接查
+// mock 记录的原始 add 报文，而不是只看详情回读。
+test('contract add payload drops bridge-only detail columns while bridge keeps writing them', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const input = { request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    freight_mode: '公司承担客户代付',
+    // 手工行运费让本用例不依赖前面用例是否建过客户商品运费规则。
+    items: [{ product_id: 1, quantity: 10, freight_unit_cents: 125 }],
+    remark: '七个桥接明细键全配', delivery_method: 'delivery', address: '苏州模拟收货点' }
+  const quote = await api('/quote', input)
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  const linked = first.status === 409
+    ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+    : first.body.order
+  assert.equal(linked.state, 'approved')
+  assert.ok(linked.zhibang_id)
+
+  const recorded = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+  assert.ok(recorded, 'mock 应记录到 contract/add 报文')
+  const sent = typeof recorded.contractList === 'string'
+    ? JSON.parse(recorded.contractList) : recorded.contractList
+  assert.ok(Array.isArray(sent) && sent.length > 0)
+  const bridgeKeys = [
+    'sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
+    'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093',
+    'sysIcusIInheritIdIidI4088',
+  ]
+  // 自动搭赠会让报文明细同时出现正常行和赠送行；4102（业务类型）是安全键，
+  // 可以进 add（智邦静默忽略），既有行为保留。
+  const types = sent.map(row => {
+    for (const key of bridgeKeys) {
+      assert(!(key in row), `contract/add 明细不应含桥接列 ${key}：${JSON.stringify(row)}`)
+    }
+    return row.sysIcusIInheritIdIidI4102
+  })
+  assert(types.includes('正常'), JSON.stringify(types))
+  assert(types.every(type => type === '正常' || type === '赠送'), JSON.stringify(types))
+
+  // 同一张合同经 Bridge 老版保存页补写后，五列在详情里全部有值。
+  const auth = (await ok(mock, paths.login, { datas: [
+    { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+    { id: 'serialnum', val: 'txt:addpayload' },
+  ] })).body.header.session
+  const detail = (await ok(mock, paths.contractDetail,
+    { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+  const sale = quote.lines.find(line => !line.gift)
+  const row = detail.contractlist.find(item => item.Order1 === sale.code) ?? detail.contractlist[0]
+  const cents = value => (value / 100).toFixed(2)
+  // 4091/4093 不是智邦公式列：合计由主系统按快照写全，不能只写单件等智邦重算。
+  assert.equal(row.sysIcusIInheritIdIidI4091, cents(sale.freight_cents))
+  assert.equal(row.sysIcusIInheritIdIidI4090,
+    cents(Math.round(sale.freight_cents / sale.quantity)))
+  assert.equal(row.sysIcusIInheritIdIidI4093, cents(sale.contract_detail.rebate_total_cents))
+  assert.equal(row.sysIcusIInheritIdIidI4092, cents(sale.contract_detail.rebate_unit_cents))
+  assert.equal(row.sysIcusIInheritIdIidI4088, '公司承担客户代付')
+})
+
+
 // 三层链路补充用例：header_fields.business_type=506_0 时（生产实测不回写）
 // mock 静默忽略该头字段 → 回查告警落库 kind=header_field，且订单仍成功关联。
 test('header business_type advisory warns on reconciliation without blocking linking', {

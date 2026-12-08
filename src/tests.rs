@@ -4658,6 +4658,107 @@ async fn quote_exposes_contract_detail_preview_per_line() {
     );
 }
 
+/// 七个 detail 键全配时：contract/add 报文明细只保留 4102/IsGift 等非桥接键，
+/// -five 个桥接专用列一个都不能出现（生产实测会让智邦当场 NRE 拒单）；
+/// 同一份数据走 Bridge 补写请求时，五列的值仍按数量×单件/行合计正确给出。
+#[test]
+fn contract_payload_keeps_bridge_only_detail_columns_out_of_add() {
+    let catalog = catalog::with_contract_write(
+        catalog::test_catalog(|_, _| Ok((StatusCode::OK, json!({})))),
+        json!({
+            "points": "Points",
+            "business_type": "sysIcusIInheritIdIidI4102",
+            "gift_flag": "IsGift",
+            "freight_unit": "sysIcusIInheritIdIidI4090",
+            "freight_total": "sysIcusIInheritIdIidI4091",
+            "rebate_unit": "sysIcusIInheritIdIidI4092",
+            "rebate_total": "sysIcusIInheritIdIidI4093",
+            "freight_pay_mode": "sysIcusIInheritIdIidI4088"
+        }),
+    );
+    let snapshot: Snapshot = serde_json::from_value(json!({
+        "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+        "freight_mode": "客户承担客户自付", "rebate_bps": 0, "total_cents": 2400,
+        "product_rebate_per_unit_cents": {"1": 50},
+        "lines": [
+            {"product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "箱",
+             "quantity": 2, "price_cents": 1200, "gift": false,
+             "policy": Value::Null, "source_product_id": Value::Null,
+             "freight_cents": 300, "points": 3},
+            {"product_id": 2, "code": "TEST-B", "name": "搭赠商品", "unit": "箱",
+             "quantity": 3, "price_cents": 0, "gift": true,
+             "policy": "买10送1", "source_product_id": 1,
+             "freight_cents": 900}
+        ]
+    }))
+    .unwrap();
+    let order = Order {
+        return_revision: 0,
+        id: "add-payload".into(),
+        number: "SO-ADD-PAYLOAD".into(),
+        customer_id: 1,
+        state: "approved".into(),
+        created_at: "2026-12-01T00:00:00+08:00".into(),
+        approved_at: None,
+        snapshot: String::new(),
+        total_cents: 2400,
+        remark: String::new(),
+        zhibang_number: None,
+        zhibang_id: None,
+        contract_submitted: false,
+        created_by: None,
+        source: "manual".into(),
+    };
+    let (contract, _, _) = contract_payload(&catalog, &order, &snapshot);
+    let rows = contract["contractList"]
+        .as_array()
+        .expect("报文明细必须是数组");
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        for field in [
+            "sysIcusIInheritIdIidI4090",
+            "sysIcusIInheritIdIidI4091",
+            "sysIcusIInheritIdIidI4092",
+            "sysIcusIInheritIdIidI4093",
+            "sysIcusIInheritIdIidI4088",
+        ] {
+            assert!(
+                row.get(field).is_none(),
+                "{field} 只能走 Bridge，不能进 contract/add：{row}"
+            );
+        }
+    }
+    // 既有行为保留：业务类型/赠送标记/积分仍随 add 报文提交。
+    assert_eq!(rows[0]["sysIcusIInheritIdIidI4102"], "正常");
+    assert_eq!(rows[1]["sysIcusIInheritIdIidI4102"], "赠送");
+    assert_eq!(rows[0]["IsGift"], "否");
+    assert_eq!(rows[1]["IsGift"], "是");
+    assert_eq!(rows[0]["Points"], 3);
+
+    // Bridge 补写请求：按合同详情行 Id 匹配快照行后，五列仍全部有值。
+    let detail = json!({"contractlist": [
+        {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2},
+        {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 3}
+    ]});
+    let settings = catalog.contract_write_settings().expect("已配置合同写入");
+    let updates = settings.detail_row_updates(&detail, &snapshot);
+    assert_eq!(updates.len(), 2);
+    // 2 件、行运费 300 分、行返利 100 分：单件 150/50，合计按快照写全。
+    assert_eq!(updates[0].fields["sysIcusIInheritIdIidI4090"], "1.50");
+    assert_eq!(updates[0].fields["sysIcusIInheritIdIidI4091"], "3.00");
+    assert_eq!(updates[0].fields["sysIcusIInheritIdIidI4092"], "0.50");
+    assert_eq!(updates[0].fields["sysIcusIInheritIdIidI4093"], "1.00");
+    assert_eq!(
+        updates[0].fields["sysIcusIInheritIdIidI4088"],
+        "客户承担客户自付"
+    );
+    // 搭赠行照计运费、不计返利；3 件 × 300 分单件 = 900 分合计。
+    assert_eq!(updates[1].fields["sysIcusIInheritIdIidI4090"], "3.00");
+    assert_eq!(updates[1].fields["sysIcusIInheritIdIidI4091"], "9.00");
+    assert!(!updates[1].fields.contains_key("sysIcusIInheritIdIidI4092"));
+    assert!(!updates[1].fields.contains_key("sysIcusIInheritIdIidI4093"));
+}
+
 /// 未配置合同明细映射时，预览整体标记为未配置，全部为 null。
 #[tokio::test]
 async fn quote_contract_detail_reports_unconfigured_mapping() {
