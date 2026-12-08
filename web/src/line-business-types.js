@@ -87,7 +87,9 @@ export function restoredBusinessType(line) {
  */
 export function restoredSalesItems(lines) {
   return (Array.isArray(lines) ? lines : [])
-    .filter(line => !line?.gift || !line?.rule_source)
+    // 新表示的手工赠品留在 items 并带 row_key；规则自动搭赠/旧 manual_terms 赠品
+    // 没有 row_key，分别由规则重算和 manual_terms.gifts 恢复。
+    .filter(line => !line?.gift || line?.row_key)
     .map(line => ({
       product_id: line.product_id,
       product: line,

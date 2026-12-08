@@ -1411,6 +1411,9 @@ async fn calculate_with_history(
             sale.price_cents = 0;
             sale.business_type = Some(gift_business_type.clone());
             sale.business_type_verified = Some(gift_business_type.clone());
+            // 业务类型「赠送」或 0 元由员工手工决定，报表按人工搭赠归类；
+            // 自动搭赠行在下面单独生成，仍保留规则来源。
+            sale.rule_source = Some("manual".into());
             if sale.policy.is_none() {
                 sale.policy = Some("0 元搭赠".into());
             }

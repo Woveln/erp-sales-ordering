@@ -5557,10 +5557,14 @@ async fn existing_manual_gift_and_item_gift_stay_independent() {
     assert_eq!(item_gift.quantity, 2);
     assert_eq!(item_gift.freight_unit_cents, Some(125));
     assert_eq!(item_gift.freight_cents, 250);
+    // 新 items 赠品也归为人工来源，旧手工赠品不能通过 rule_source 单独区分，按 row_key 定位。
+    assert_eq!(item_gift.rule_source.as_deref(), Some("manual"));
     let manual_gift = snapshot
         .lines
         .iter()
-        .find(|line| line.gift && line.rule_source.as_deref() == Some("manual"))
+        .find(|line| {
+            line.gift && line.rule_source.as_deref() == Some("manual") && line.row_key.is_none()
+        })
         .expect("旧手工赠品行");
     assert_eq!(manual_gift.quantity, 3);
     assert_eq!(manual_gift.freight_unit_cents, None);
@@ -6334,6 +6338,7 @@ async fn draft_round_trips_unit_and_manual_freight() {
         "delivery_method": null, "freight_mode": null, "remark": "",
         "items": [
             {"product_id": 1, "quantity": 2, "unit_id": 368, "freight_unit_cents": 300,
+             "row_key": "sale-row", "business_type": "正常",
              "name": "荞麦窝窝头", "code": "DEMO-001", "unit": "件"},
             {"product_id": 2, "quantity": 1, "unit_id": null, "freight_unit_cents": null,
              "name": "红糖馒头", "code": "DEMO-002", "unit": "件"}
@@ -6354,6 +6359,7 @@ async fn draft_round_trips_unit_and_manual_freight() {
     // 前端保存草稿时带的销售单位和手填运费必须能被接受并原样返回。
     assert_eq!(saved["draft"]["items"][0]["unit_id"], 368);
     assert_eq!(saved["draft"]["items"][0]["freight_unit_cents"], 300);
+    assert_eq!(saved["draft"]["items"][0]["row_key"], "sale-row");
     // 没选的字段留空，不落成 0。
     assert!(saved["draft"]["items"][1].get("unit_id").is_none());
     assert!(
@@ -6366,6 +6372,7 @@ async fn draft_round_trips_unit_and_manual_freight() {
     assert_eq!(loaded["item_count"], 2);
     assert_eq!(loaded["draft"]["items"][0]["unit_id"], 368);
     assert_eq!(loaded["draft"]["items"][0]["freight_unit_cents"], 300);
+    assert_eq!(loaded["draft"]["items"][0]["row_key"], "sale-row");
     assert_eq!(loaded["draft"]["items"][1]["quantity"], 1);
 }
 
@@ -6405,6 +6412,220 @@ async fn legacy_draft_without_unit_and_freight_fields_still_loads() {
             .is_none()
     );
     assert_eq!(loaded["draft"]["items"][0]["quantity"], 1);
+
+    // 旧草稿格式（没有 row_key）再次 PUT 保存也必须成功，不能因新字段回归。
+    let response = put_with_cookie(
+        &router,
+        &format!("/api/order-drafts/{id}"),
+        json!({"revision": loaded["revision"], "draft": body}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let resaved = body_json(response).await;
+    assert!(resaved["draft"]["items"][0].get("row_key").is_none());
+}
+
+#[tokio::test]
+async fn draft_round_trips_row_key_and_allows_same_product_gift() {
+    let (router, cookie, _db, _auth) = admin_app().await;
+    let header = json!({"invoice_type": "模拟票据", "invoice_tax_rate": 13});
+    let item = |row_key: &str, business_type: &str, quantity: i64| {
+        json!({
+            "product_id": 1, "quantity": quantity, "unit_id": null,
+            "note": "", "points": 0, "freight_unit_cents": null,
+            "row_key": row_key, "business_type": business_type,
+            "name": "荞麦窝窝头", "code": "DEMO-001", "unit": "件"
+        })
+    };
+    let draft = json!({
+        "header": header,
+        "customer_id": 1, "customer_name": "禾川商贸（演示）", "address": "",
+        "delivery_method": null, "freight_mode": null, "remark": "",
+        "items": [
+            item("sale-row", "正常", 2),
+            item("gift-row", "赠送", 1),
+            item("gift-row-2", "赠送", 1),
+        ],
+        "manual_terms": null
+    });
+    let path = format!("/api/order-drafts/{}", Uuid::new_v4());
+    let response = put_with_cookie(
+        &router,
+        &path,
+        json!({"revision": null, "draft": draft}),
+        &cookie,
+    )
+    .await;
+    let status = response.status();
+    let saved: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["draft"]["items"][0]["row_key"], "sale-row");
+    assert_eq!(saved["draft"]["items"][1]["row_key"], "gift-row");
+    assert_eq!(saved["draft"]["items"][2]["row_key"], "gift-row-2");
+
+    let loaded = body_json(respond_with_cookie(&router, &path, None, Some(&cookie)).await).await;
+    assert_eq!(loaded["item_count"], 3);
+    assert_eq!(loaded["draft"]["items"][1]["row_key"], "gift-row");
+    assert_eq!(loaded["draft"]["items"][1]["business_type"], "赠送");
+    assert_eq!(loaded["draft"]["items"][2]["row_key"], "gift-row-2");
+
+    // 同一商品两条正常销售行仍按订单层口径拒绝，并给出可读提示。
+    let duplicate = json!({
+        "header": header,
+        "customer_id": 1, "customer_name": "禾川商贸（演示）", "address": "",
+        "delivery_method": null, "freight_mode": null, "remark": "",
+        "items": [item("sale-row-1", "正常", 2), item("sale-row-2", "正常", 1)],
+        "manual_terms": null
+    });
+    let response = put_with_cookie(
+        &router,
+        &format!("/api/order-drafts/{}", Uuid::new_v4()),
+        json!({"revision": null, "draft": duplicate}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("同一商品只能有一条正常销售行"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn item_gift_reports_as_manual_and_does_not_duplicate_on_copy() {
+    let (router, cookie, _db, _auth) = admin_app().await;
+    let input = json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 1,
+        "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+        "items": [
+            {"product_id": 1, "quantity": 2, "row_key": "sale-row"},
+            {"product_id": 1, "quantity": 1, "row_key": "gift-row", "business_type": "赠送"}
+        ]
+    });
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    let gift = quote["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["gift"] == true)
+        .expect("应生成 items 赠品行");
+    assert_eq!(gift["row_key"], "gift-row");
+    assert_eq!(gift["rule_source"], "manual");
+
+    let mut create = input;
+    create["expected"] = quote;
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let id = created["order"]["id"].as_str().unwrap();
+    let root = format!("/api/orders/{id}");
+    let approved = respond_with_cookie(
+        &router,
+        &format!("{root}/actions"),
+        Some(json!("approve")),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(approved.status(), StatusCode::OK);
+
+    let manual = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/gifts?gift_origin=manual",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(manual.as_array().unwrap().len(), 1, "{manual}");
+    assert_eq!(manual[0]["order_id"], id);
+    assert_eq!(manual[0]["line"]["row_key"], "gift-row");
+    let automatic = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/gifts?gift_origin=automatic",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert!(automatic.as_array().unwrap().is_empty(), "{automatic}");
+
+    let reply = respond_with_cookie(
+        &router,
+        "/api/gifts/export?gift_origin=manual",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let content = reply.into_body().collect().await.unwrap().to_bytes();
+    let mut gift_file = ZipArchive::new(Cursor::new(content.to_vec())).unwrap();
+    let sheet = xml(&mut gift_file, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("A3:L4"), "{sheet}");
+    assert!(
+        sheet.contains("r=\"H4\"") && sheet.contains("<v>1</v>"),
+        "{sheet}"
+    );
+
+    // 复制订单：按快照行恢复后再次试算，items 赠品仍只有一条，不能被 manual_terms 重复恢复。
+    let detail = body_json(respond_with_cookie(&router, &root, None, Some(&cookie)).await).await;
+    let copied_items: Vec<Value> = detail["snapshot"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            json!({
+                "product_id": line["product_id"],
+                "quantity": line["quantity"],
+                "row_key": line["row_key"],
+                "unit_id": line["unit_id"],
+                "business_type": line["business_type"],
+                "note": line["note"],
+                "points": line["points"],
+                "freight_unit_cents": line["freight_unit_cents"],
+            })
+        })
+        .collect();
+    let copied = json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 1,
+        "header": detail["snapshot"]["header"],
+        "items": copied_items,
+        "manual_terms": detail["snapshot"]["manual_terms"],
+    });
+    let again =
+        body_json(respond_with_cookie(&router, "/api/quote", Some(copied), Some(&cookie)).await)
+            .await;
+    assert_eq!(
+        again["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|line| line["gift"] == true)
+            .count(),
+        1,
+        "{again}"
+    );
+    assert!(
+        again["manual_terms"]["gifts"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{again}"
+    );
 }
 
 #[tokio::test]

@@ -209,7 +209,7 @@ test('开单请求路径：恢复映射带 business_type，试算/提交/草稿�
   assert.match(source, /items: orderItemsInput\(items\)/)
   assert.match(source, /items: items\.map\(item => \(\{ \.\.\.salesItemInput\(item\)/)
   // items 赠品行随行恢复；规则自动搭赠/旧手工搭赠仍由各自通道恢复。
-  assert.match(lineTypes, /filter\(line => !line\?\.gift \|\| !line\?\.rule_source\)/)
+  assert.match(lineTypes, /filter\(line => !line\?\.gift \|\| line\?\.row_key\)/)
   assert.match(source, /\(item\.row_key \?\? item\.product_id\) === rowKey/)
   assert.match(source, /manualPriceForGiftSwitch\(previous, items, target\)/)
   assert.match(source, /items\.filter\(item => item\.business_type !== '赠送'\)/)

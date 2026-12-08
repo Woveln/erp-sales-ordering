@@ -42,6 +42,9 @@ struct Item {
     note: String,
     #[serde(default)]
     points: i64,
+    /// 行标识：同一商品可以同时存在正常行和赠品行，草稿恢复时必须按行区分。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    row_key: Option<String>,
     /// 草稿保留每行业务类型，恢复草稿后再提交仍按所选值写合同。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     business_type: Option<String>,
@@ -86,10 +89,10 @@ impl Draft {
         {
             return Err(Error::bad("运费承担方式无效，请重新选择"));
         }
-        let mut seen = HashSet::new();
-        if self.items.iter().any(|item| {
-            !rules::valid_id(item.product_id)
-                || !seen.insert(item.product_id)
+        let mut normal_products = HashSet::new();
+        let mut row_identities = HashSet::new();
+        for (index, item) in self.items.iter().enumerate() {
+            if !rules::valid_id(item.product_id)
                 || !(1..=100_000).contains(&item.quantity)
                 || item.unit_id.is_some_and(|id| !rules::valid_id(id))
                 || item
@@ -106,8 +109,42 @@ impl Draft {
                 || item.business_type.as_deref().is_some_and(|value| {
                     value.trim().chars().count() > 50 || value.chars().any(char::is_control)
                 })
-        }) {
-            return Err(Error::bad("商品或订购数量无效"));
+            {
+                return Err(Error::bad("商品或订购数量无效"));
+            }
+            // 旧草稿没有 row_key 时用行序号做稳定回退，仅用于本次校验。
+            let explicit_key = item
+                .row_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty());
+            if explicit_key
+                .is_some_and(|key| key.chars().count() > 100 || key.chars().any(char::is_control))
+            {
+                return Err(Error::bad("明细行标识无效或重复，请刷新后重试"));
+            }
+            let identity = explicit_key
+                .map(|key| format!("row:{key}"))
+                .unwrap_or_else(|| format!("legacy:{index}"));
+            if !row_identities.insert(identity) {
+                return Err(Error::bad("明细行标识无效或重复，请刷新后重试"));
+            }
+            // 与订单层口径一致：业务类型「赠送」或调价为 0 都视为赠品，
+            // 赠品允许同商品多行，正常销售行每个商品只能一条。
+            let zero_price = self.manual_terms.as_ref().is_some_and(|terms| {
+                terms
+                    .prices
+                    .iter()
+                    .any(|price| price.product_id == item.product_id && price.price_cents == 0)
+            });
+            if item.business_type.as_deref().map(str::trim) != Some("赠送")
+                && !zero_price
+                && !normal_products.insert(item.product_id)
+            {
+                return Err(Error::bad(
+                    "同一商品只能有一条正常销售行；赠品请选择业务类型「赠送」",
+                ));
+            }
         }
         Ok(())
     }

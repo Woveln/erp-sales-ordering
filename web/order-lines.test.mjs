@@ -727,7 +727,8 @@ test('草稿恢复与退回重提的行值进入试算/提交 items[]', () => {
   // 与 OrderEditor 相同的生产链：restoredSalesItems（UI 恢复映射）→ orderItemsInput
   // （/api/quote 与 /api/orders 共用的 items[]）。items 赠品行也留在 items 里。
   const draftLine = { product_id: 1, quantity: 10, business_type: '促销', row_key: 'draft-row' }
-  const draftGift = { product_id: 9, quantity: 1, gift: true, business_type: '赠送', row_key: 'gift-row' }
+  const draftGift = { product_id: 9, quantity: 1, gift: true, business_type: '赠送',
+    rule_source: 'manual', row_key: 'gift-row' }
   const draftItems = restoredSalesItems([draftLine, draftGift])
   assert.equal(draftItems.length, 2, 'items 赠品行随行恢复')
   assert.equal(draftItems[0].row_key, 'draft-row')
@@ -780,7 +781,8 @@ test('复制订单/退回重提恢复：items 赠品留 items，旧 manual_terms
   const snapshot = {
     lines: [
       { product_id: 1, name: '同商品赠送', quantity: 1, unit: '件', unit_id: 368, gift: true,
-        business_type: '赠送', price_cents: 0, note: '新赠送行', row_key: 'gift-item' },
+        business_type: '赠送', price_cents: 0, note: '新赠送行', rule_source: 'manual',
+        row_key: 'gift-item' },
       { product_id: 1, name: '正常商品', quantity: 2, unit: '件', unit_id: 368, gift: false,
         business_type: '正常', price_cents: 8000, row_key: 'sale-item' },
       { product_id: 3, name: '旧手工赠品', quantity: 3, unit: '箱', gift: true,
