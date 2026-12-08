@@ -92,7 +92,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
       const units = found.units ?? []
       const selectedUnit = units.find(unit => Number(unit.unit_id) === Number(found.unit_id)) ?? units[0]
       const nextUnitId = selectedUnit?.unit_id ?? found.unit_id ?? ''
-      const cents = selectedUnit?.price_cents ?? found.price_cents ?? null
+      // 默认单位价格缺失（不是显式 0 价）时不要自动切赠送：后端会拒绝并提示改选单位。
+      const cents = found.price_missing ? null : (selectedUnit?.price_cents ?? found.price_cents ?? null)
       const multiple = Number(found.quantity_multiple) || 1
       const minimum = Number(found.minimum_quantity) || 1
       setProduct(found)

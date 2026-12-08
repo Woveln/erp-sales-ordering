@@ -164,12 +164,23 @@ export function salesItemInput(item = {}) {
  */
 export function giftInput(gift = {}) {
   const stored = gift.business_type == null ? '' : String(gift.business_type).trim()
-  return {
+  const input = {
     product_id: gift.product_id,
     quantity: Number(gift.quantity),
     source_product_id: gift.source_product_id ?? null,
     ...(stored ? { business_type: stored } : {}),
   }
+  // items 转成的赠品在快照里带了原行口径；恢复/复制后原样带回，不能静默丢单位或手填运费。
+  if (gift.unit_id != null && Number(gift.unit_id) > 0) input.unit_id = Number(gift.unit_id)
+  if (gift.freight_unit_cents != null) input.freight_unit_cents = Number(gift.freight_unit_cents)
+  if (String(gift.note ?? '').trim()) input.note = String(gift.note).trim()
+  if (Number(gift.points || 0)) input.points = Number(gift.points)
+  if (String(gift.warehouse ?? '').trim()) input.warehouse = String(gift.warehouse).trim()
+  if (String(gift.storage_location ?? '').trim()) input.storage_location = String(gift.storage_location).trim()
+  if (String(gift.outbound_method ?? '').trim()) input.outbound_method = String(gift.outbound_method).trim()
+  if (String(gift.auxiliary_quantity ?? '').trim()) input.auxiliary_quantity = String(gift.auxiliary_quantity).trim()
+  if (String(gift.policy ?? '').trim()) input.policy = String(gift.policy).trim()
+  return input
 }
 
 /** 试算/提交共用的 items[] 构造：恢复后的行也走同一口径，避免某条请求漏带业务类型。 */

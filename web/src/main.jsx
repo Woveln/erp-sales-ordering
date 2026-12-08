@@ -8,7 +8,8 @@ import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './u
 import { collectLineErrors, contractDetailFields, contractDetailOf, contractFieldStatusClass,
   duplicateSaleLineMessage, giftContextKey,
   lineContractTotals, linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint,
-  quoteErrorText, rememberedGiftCount, removeManualGift, submitBlockReason } from './order-lines.js'
+  quoteErrorText, rememberedGiftCount, removeManualGift, submitBlockReason,
+  canConvertNormalLineToGift, manualTermsAfterLineToGift, LAST_NORMAL_LINE_GIFT_MESSAGE } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
@@ -547,12 +548,16 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     if (patch.business_type === '赠送') {
       const item = items.find(entry => Number(entry.product_id) === Number(productId))
       if (item) {
-        const quantity = Number(patch.quantity ?? item.quantity)
+        // 选方案 (a)：最后一条正常行不转换。空 items 会被后端拒绝，且表格里没有
+        // 回改入口；提示用户先添加其它商品，或从添加商品弹窗另建赠送行。
+        if (!canConvertNormalLineToGift(items.length)) {
+          setError(LAST_NORMAL_LINE_GIFT_MESSAGE)
+          return
+        }
         change(() => {
           setItems(previous => previous.filter(entry => entry !== item))
-          setManual(previous => ({ ...previous,
-            gifts: [...previous.gifts.filter(gift => Number(gift.product_id) !== Number(productId)),
-              { product_id: Number(productId), quantity, source_product_id: null, business_type: '赠送' }] }))
+          // 同步清掉该商品残留的手工调价，并把原行字段带入 gifts，避免两套互相矛盾的输入。
+          setManual(previous => manualTermsAfterLineToGift(previous, item))
         })
         return
       }

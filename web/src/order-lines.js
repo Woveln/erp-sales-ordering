@@ -296,11 +296,14 @@ export function giftUnitHint(product) {
 export function unitPriceOf(product, unitId) {
   const units = product?.units ?? []
   // 商品没有单位字典（或未选单位）时只能按默认单位档案价取值，不能当成「换了单位」判空。
-  if (unitId == null || unitId === '' || Number(unitId) === 0) return product?.price_cents ?? null
+  // price_missing 表示价格缺失/非法，不是显式 0 价：返回 null 让界面提示改选单位。
+  if (unitId == null || unitId === '' || Number(unitId) === 0) {
+    return product?.price_missing ? null : (product?.price_cents ?? null)
+  }
   const found = units.find(unit => Number(unit.unit_id) === Number(unitId))
   if (found) return found.price_cents ?? null
   const isDefault = Number(product?.unit_id) === Number(unitId) || !units.length
-  return isDefault ? (product?.price_cents ?? null) : null
+  return isDefault ? (product?.price_missing ? null : (product?.price_cents ?? null)) : null
 }
 
 /**
@@ -380,6 +383,47 @@ export function duplicateSaleLineMessage(productId, itemIds = []) {
   const id = Number(productId)
   const hit = (Array.isArray(itemIds) ? itemIds : []).some(itemId => Number(itemId) === id)
   return hit ? DUPLICATE_SALE_LINE_MESSAGE : ''
+}
+
+/** 明细表把最后一条正常销售行改成赠送时的可读提示；订单必须至少保留一条正常行。 */
+export const LAST_NORMAL_LINE_GIFT_MESSAGE = '至少保留一条正常销售行；如需赠送请先添加其它商品，或在添加商品弹窗里把这一行拆成正常行 + 赠送行。'
+
+export function canConvertNormalLineToGift(itemCount) {
+  return Number(itemCount) > 1
+}
+
+/**
+ * 正常销售行在明细表切成「赠送」：从 items 移走由调用方处理，这里只整理 manual_terms：
+ * 删除该商品残留的手工调价（商品已不在 items，留着会导致 Terms::validate 400），
+ * 把原行的单位、手填运费、备注、积分、仓库等字段带进 gifts，保持复制/退回重提可恢复。
+ */
+export function manualTermsAfterLineToGift(manual = null, item = null, reason = '') {
+  const productId = Number(item?.product_id)
+  const prices = { ...(manual?.prices ?? {}) }
+  delete prices[productId]
+  const gifts = (Array.isArray(manual?.gifts) ? manual.gifts : [])
+    .filter(gift => Number(gift?.product_id) !== productId)
+  const gift = {
+    product_id: productId,
+    quantity: Number(item?.quantity),
+    source_product_id: null,
+    business_type: '赠送',
+  }
+  if (item?.unit_id != null && Number(item.unit_id) > 0) gift.unit_id = Number(item.unit_id)
+  if (item?.freight_unit_cents != null) gift.freight_unit_cents = Number(item.freight_unit_cents)
+  if (item?.note) gift.note = String(item.note)
+  if (Number(item?.points)) gift.points = Number(item.points)
+  if (item?.warehouse) gift.warehouse = String(item.warehouse)
+  if (item?.storage_location) gift.storage_location = String(item.storage_location)
+  if (item?.outbound_method) gift.outbound_method = String(item.outbound_method)
+  if (item?.auxiliary_quantity) gift.auxiliary_quantity = String(item.auxiliary_quantity)
+  gifts.push(gift)
+  return {
+    ...(manual ?? {}),
+    prices,
+    gifts,
+    reason: String(reason || manual?.reason || '').trim() || '业务类型改为赠送',
+  }
 }
 
 /**

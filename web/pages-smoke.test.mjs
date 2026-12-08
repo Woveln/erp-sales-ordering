@@ -195,6 +195,9 @@ test('开单请求路径：恢复映射带 business_type，试算/提交/草稿�
   assert.match(source, /const itemInput = salesItemInput/)
   assert.match(source, /items: orderItemsInput\(items\)/)
   assert.match(source, /items: items\.map\(item => \(\{ \.\.\.salesItemInput\(item\)/)
+  // 明细表切赠送：最后一条正常行要阻止；转换时同步清调价并把行字段带入 gifts。
+  assert.match(source, /canConvertNormalLineToGift\(items\.length\)/)
+  assert.match(source, /manualTermsAfterLineToGift\(previous, item\)/)
 })
 
 test('复制开单从 repeated 恢复销售行与手工搭赠及其业务类型', () => {
@@ -493,6 +496,8 @@ test('#25 添加商品弹窗有运费输入与手填说明', () => {
   assert.match(dialogSource, /0 元视为赠送，已自动切换到「赠送」/)
   assert.match(dialogSource, /disabled=\{disabled \|\| !product \|\| !canManual \|\| gift\}/)
   assert.match(dialogSource, /business_type: gift \? DEFAULT_GIFT_BUSINESS_TYPE : businessType/)
+  // 价格缺失（不是显式 0 价）不自动切赠送，避免把缺价商品当免费赠品。
+  assert.match(dialogSource, /found\.price_missing \? null/)
   // 选品阶段不排除已在明细中的商品。
   assert.match(dialogSource, /exclude=\{\[\]\}/)
 })
