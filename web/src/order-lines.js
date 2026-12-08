@@ -135,7 +135,7 @@ export function rememberedGiftCount({ lastGiftCount = null, lastGiftContext = nu
  * `lastGiftCount` 必须来自 `rememberedGiftCount`，不能直接用上一次成功试算的数字。
  */
 export function giftPlaceholderText({ quoteReady = false, quoteStatus = null, giftLines = [],
-  items = [], lineErrorsByRow = null, manualGiftIds = null, lastGiftCount = null } = {}) {
+  items = [], lineErrorsByRow = null, lastGiftCount = null } = {}) {
   if (Array.isArray(giftLines) && giftLines.length) return ''
   const failed = lineErrorsByRow instanceof Map ? lineErrorsByRow : new Map()
   if (quoteReady) {
@@ -143,7 +143,6 @@ export function giftPlaceholderText({ quoteReady = false, quoteStatus = null, gi
     return allFailed ? '试算未完成，搭赠明细暂不显示。' : ''
   }
   if (quoteStatus !== 'error') return ''
-  if (manualGiftIds instanceof Set && manualGiftIds.size > 0) return '试算未完成，搭赠明细暂不显示。'
   const remembered = Number.isFinite(lastGiftCount) ? lastGiftCount : null
   if (remembered != null) {
     return remembered > 0 ? '试算未完成，搭赠明细暂不显示。' : ''
@@ -355,32 +354,7 @@ export function giftSwitchPlan({ next = false, product = null, unitId = '', unit
  */
 export function manualTermsSummary(manual = null) {
   const prices = Object.entries(manual?.prices ?? {}).filter(([, value]) => String(value ?? '').trim() !== '')
-  const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
-  const parts = []
-  if (prices.length) parts.push('手改价 ' + prices.length + ' 行')
-  if (gifts.length) parts.push('搭赠 ' + gifts.length + ' 行')
-  return { priceLines: prices.length, giftLines: gifts.length, total: prices.length + gifts.length, text: parts.join(' · ') }
-}
-
-/**
- * 手工赠品判定（#21 回归 + PR #22 B1）：撤掉「手工调价与搭赠」面板后，单据里只剩
- * 表单自己的 `manual_terms.gifts` 知道哪些搭赠是人工加的；规则算出来的自动搭赠只出现在
- * 试算返回的 `lines` 里，从不写进 `manual_terms.gifts`。因此用商品 ID 集合对位，
- * 再叠加行上的 rule_source === 'manual'：同一商品既有自动行又有手工行时只认手工那条。
- */
-export function manualGiftIds(manual = null) {
-  const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
-  return new Set(gifts.map(gift => gift?.product_id).filter(id => id != null))
-}
-
-export function canRemoveGiftLine(line, manualGiftIds = null) {
-  if (!line?.gift) return false
-  // 同一商品可能同时有规则自动搭赠和手工搭赠两条，光看商品 ID 会两条都命中。
-  // 试算返回的赠品行里，手工搭赠带 rule_source === 'manual'，规则自动搭赠没有这个值，
-  // 所以入口必须同时满足「行本身是手工来源」和「商品在 manual_terms.gifts 里」。
-  if (line.rule_source !== 'manual') return false
-  if (!(manualGiftIds instanceof Set)) return false
-  return manualGiftIds.has(line.product_id)
+  return { priceLines: prices.length, giftLines: 0, total: prices.length, text: prices.length ? '手改价 ' + prices.length + ' 行' : '' }
 }
 
 /**
@@ -408,19 +382,6 @@ export function manualPriceForGiftSwitch(manual = null, items = [], target = nul
   const prices = { ...manual.prices }
   delete prices[productId]
   return { ...manual, prices }
-}
-
-/**
- * 撤掉一条手工赠品：只从 `manual_terms.gifts` 删除，试算由父组件的 change() 触发重算。
- * 手改价与赠品都清空时把审批原因一起复位，摘要整块消失，不留没有作用的原因。
- */
-export function removeManualGift(manual = null, productId = null) {
-  const gifts = (Array.isArray(manual?.gifts) ? manual.gifts : [])
-    .filter(gift => gift?.product_id !== productId)
-  const prices = manual?.prices ?? {}
-  const hasPrice = Object.values(prices).some(value => String(value ?? '').trim() !== '')
-  const reason = hasPrice || gifts.length ? (manual?.reason ?? '') : ''
-  return { ...manual, prices, gifts, reason }
 }
 
 /**

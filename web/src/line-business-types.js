@@ -80,51 +80,21 @@ export function restoredBusinessType(line) {
 
 /**
  * 草稿/订单快照行 → 开单 items 的恢复映射。
- * 新快照只有 items 一种表示：gift 行靠 row_key / line_origin=items 保留，
- * 规则自动搭赠由规则重算。旧快照额外带 manual_terms.gifts：每条 gift 单向展开成
- * 独立 items 行，items 行原样保留，二者互不吞并。保存时由调用方清空 gifts，
- * 下次读到的快照就只剩 items。
+ * 终态只有 items 一种编辑表示：新快照按 line_origin=items / row_key 恢复；
+ * 旧 manual_terms.gifts 逐条单向展开成独立 items 赠品行，items 行原样保留，
+ * 不做 product_id/数量/属性匹配，也不吞并任何行。下一次保存即清空 gifts。
  */
-function legacyGiftMatchesLine(gift, line) {
-  if (!line?.gift || line?.row_key) return false
-  if (Number(line.product_id) !== Number(gift?.product_id)) return false
-  if (Number(line.quantity) !== Number(gift?.quantity)) return false
-  // unit_id 在旧 Gift 里可能是缺省，line 会回退到商品默认单位，不能当不匹配。
-  if (gift?.unit_id != null && Number(line.unit_id) !== Number(gift.unit_id)) return false
-  // 运费、备注、仓库等必须一致：同商品同数量但带 125 分运费/备注的 items 行
-  // 不能因为商品和数量相同就被当成旧 gifts 的序列化行。
-  const numberOrNull = value => value == null || value === '' ? null : Number(value)
-  const sameText = (left, right) => String(left ?? '') === String(right ?? '')
-  if (numberOrNull(gift?.freight_unit_cents) !== numberOrNull(line.freight_unit_cents)) return false
-  if (!sameText(gift?.note, line.note)) return false
-  if (numberOrNull(gift?.points ?? 0) !== numberOrNull(line.points ?? 0)) return false
-  if (numberOrNull(gift?.source_product_id) !== numberOrNull(line.source_product_id)) return false
-  for (const field of ['warehouse', 'storage_location', 'outbound_method', 'auxiliary_quantity']) {
-    if (!sameText(gift?.[field], line[field])) return false
-  }
-  // 旧快照行可能连 business_type/policy 都没写；有值时才比较，避免漏认序列化行。
-  if (gift?.business_type && line.business_type != null
-    && !sameText(gift.business_type, line.business_type)) return false
-  if (gift?.policy && line.policy != null && !sameText(gift.policy, line.policy)) return false
-  return true
-}
-
-function legacyGiftLineIndex(lines, gift, claimed) {
-  let fallback = -1
-  for (let index = 0; index < lines.length; index += 1) {
-    if (claimed.has(index)) continue
-    const line = lines[index]
-    // 明确标了 manual_gift 的序列化行只可能是旧 gifts，不会误伤 items 行。
-    if (line?.line_origin === 'manual_gift' && !line?.row_key
-      && Number(line.product_id) === Number(gift?.product_id)
-      && Number(line.quantity) === Number(gift?.quantity)) return index
-    if (!legacyGiftMatchesLine(gift, line)) continue
-    // 优先选旧手工搭赠的序列化行，而不是恰好字段相同的 items 行。
-    if (line.line_origin === 'manual_gift' || line.policy === '手工搭赠'
-      || line.source_product_id != null) return index
-    if (fallback < 0) fallback = index
-  }
-  return fallback
+function isItemGiftLine(line, hasLegacyGifts) {
+  if (!line?.gift) return true
+  if (line.line_origin === 'items') return true
+  if (line.line_origin === 'manual_gift' || line.line_origin === 'rule_gift') return false
+  if (line.row_key) return true
+  // 没有来源标记的旧快照：只认显式的 0 元搭赠 items 行；规则自动行由规则重算，
+  // 旧 gifts 的序列化行由下面的 gifts 单向展开恢复，不能按商品/数量猜哪条是它。
+  if (line.rule_source && line.rule_source !== 'manual') return false
+  if (line.policy === '0 元搭赠') return true
+  // 没有 gifts 可展开时，保留旧手工赠品行比静默丢行安全；有 gifts 时以 gifts 为准。
+  return !hasLegacyGifts && line.rule_source === 'manual'
 }
 
 function legacyGiftItem(gift, index, template) {
@@ -158,28 +128,18 @@ function legacyGiftItem(gift, index, template) {
 export function restoredSalesItems(lines, manual = null) {
   const sourceLines = Array.isArray(lines) ? lines : []
   const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
-  const claimed = new Set()
+  const hasLegacyGifts = gifts.length > 0
+  const usedKeys = new Set(sourceLines.map(line => line?.row_key).filter(Boolean).map(String))
   const legacyItems = gifts.map((gift, index) => {
-    const lineIndex = legacyGiftLineIndex(sourceLines, gift, claimed)
-    if (lineIndex >= 0) claimed.add(lineIndex)
-    const template = lineIndex >= 0
-      ? sourceLines[lineIndex]
-      : sourceLines.find(line => Number(line?.product_id) === Number(gift?.product_id))
-    return legacyGiftItem(gift, index, template)
+    const template = sourceLines.find(line => Number(line?.product_id) === Number(gift?.product_id))
+    const item = legacyGiftItem(gift, index, template)
+    let key = item.row_key
+    while (usedKeys.has(key)) key += '_'
+    usedKeys.add(key)
+    return { ...item, row_key: key }
   })
   const items = sourceLines
-    .filter((line, index) => !claimed.has(index))
-    .filter(line => {
-      if (!line?.gift) return true
-      // 新快照有明确来源：items 赠品保留，规则/旧手工序列化行由各自通道恢复。
-      if (line.line_origin === 'items') return true
-      if (line.line_origin === 'manual_gift' || line.line_origin === 'rule_gift') return false
-      // 兼容没有 line_origin 的旧快照。
-      if (line.row_key) return true
-      if (line.rule_source && line.rule_source !== 'manual') return false
-      if (!line.rule_source && line.policy !== '0 元搭赠') return false
-      return true
-    })
+    .filter(line => isItemGiftLine(line, hasLegacyGifts))
     .map(line => ({
       product_id: line.product_id,
       product: line,
@@ -265,31 +225,6 @@ export function salesItemInput(item = {}) {
       }
       : {}),
   }
-}
-
-/**
- * 旧手工搭赠行提交/试算的 manual_terms.gifts[] 元素（新赠品行走 items）。
- * business_type 只在有值时带（旧草稿的请求形状保持不变），缺省由后端按「赠送」处理。
- */
-export function giftInput(gift = {}) {
-  const stored = gift.business_type == null ? '' : String(gift.business_type).trim()
-  const input = {
-    product_id: gift.product_id,
-    quantity: Number(gift.quantity),
-    source_product_id: gift.source_product_id ?? null,
-    ...(stored ? { business_type: stored } : {}),
-  }
-  // 旧快照的 manual_terms.gifts 可能带单位/手填运费/行字段；恢复时原样带回。
-  if (gift.unit_id != null && Number(gift.unit_id) > 0) input.unit_id = Number(gift.unit_id)
-  if (gift.freight_unit_cents != null) input.freight_unit_cents = Number(gift.freight_unit_cents)
-  if (String(gift.note ?? '').trim()) input.note = String(gift.note).trim()
-  if (Number(gift.points || 0)) input.points = Number(gift.points)
-  if (String(gift.warehouse ?? '').trim()) input.warehouse = String(gift.warehouse).trim()
-  if (String(gift.storage_location ?? '').trim()) input.storage_location = String(gift.storage_location).trim()
-  if (String(gift.outbound_method ?? '').trim()) input.outbound_method = String(gift.outbound_method).trim()
-  if (String(gift.auxiliary_quantity ?? '').trim()) input.auxiliary_quantity = String(gift.auxiliary_quantity).trim()
-  if (String(gift.policy ?? '').trim()) input.policy = String(gift.policy).trim()
-  return input
 }
 
 /** 试算/提交共用的 items[] 构造：恢复后的行也走同一口径，避免某条请求漏带业务类型。 */

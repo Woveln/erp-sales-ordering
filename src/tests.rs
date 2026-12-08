@@ -5546,9 +5546,11 @@ async fn same_product_sale_and_item_gift_keep_manual_price_on_restore() {
 async fn existing_manual_gift_and_item_gift_stay_independent() {
     let (state, identity) = two_product_state(two_product_unit_catalog()).await;
     let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[0].quantity = 3;
     input.items[0].business_type = Some("赠送".into());
     input.items[0].row_key = Some("gift-row".into());
     input.items[0].freight_unit_cents = Some(ManualCents::Int(125));
+    input.items[0].note = "新赠送行".into();
     input.items[1].row_key = Some("sale-row".into());
     input.manual_terms = Some(manual_terms::Terms {
         reason: "旧手工赠品".into(),
@@ -5575,44 +5577,33 @@ async fn existing_manual_gift_and_item_gift_stay_independent() {
         .iter()
         .find(|line| line.gift && line.row_key.as_deref() == Some("gift-row"))
         .expect("items 赠品行");
-    assert_eq!(item_gift.quantity, 2);
+    assert_eq!(item_gift.quantity, 3);
     assert_eq!(item_gift.freight_unit_cents, Some(125));
-    assert_eq!(item_gift.freight_cents, 250);
+    assert_eq!(item_gift.freight_cents, 375);
+    assert_eq!(item_gift.note, "新赠送行");
     // 新 items 赠品也归为人工来源，旧手工赠品不能通过 rule_source 单独区分，按 row_key 定位。
     assert_eq!(item_gift.rule_source.as_deref(), Some("manual"));
     let manual_gift = snapshot
         .lines
         .iter()
         .find(|line| {
-            line.gift && line.rule_source.as_deref() == Some("manual") && line.row_key.is_none()
+            line.gift
+                && line.rule_source.as_deref() == Some("manual")
+                && line.row_key.as_deref() == Some("legacy-gift-0")
         })
-        .expect("旧手工赠品行");
+        .expect("旧手工赠品已展开成 items 行");
     assert_eq!(manual_gift.quantity, 3);
     assert_eq!(manual_gift.freight_unit_cents, None);
     assert_eq!(manual_gift.freight_cents, 0);
-    // 快照 manual_terms 仍是原来的手工赠品，不混入 items 赠品。
-    let terms = snapshot.manual_terms.as_ref().expect("旧手工赠品应保留");
-    assert_eq!(terms.gifts.len(), 1);
-    assert_eq!(terms.gifts[0].quantity, 3);
-    assert_eq!(terms.gifts[0].freight_unit_cents, None);
+    assert_eq!(manual_gift.line_origin.as_deref(), Some("items"));
+    // 新快照只保留 items；旧 gifts 已单向迁移并清空。
+    assert!(snapshot.manual_terms.is_none());
 
-    let restored = OrderInput {
-        request_id: Uuid::new_v4(),
-        customer_id: input.customer_id,
-        order_number: None,
-        header: input.header.clone(),
-        items: input.items.clone(),
-        remark: input.remark.clone(),
-        address: input.address.clone(),
-        delivery_method: input.delivery_method,
-        freight_mode: input.freight_mode.clone(),
-        draft: None,
-        manual_terms: snapshot.manual_terms.clone(),
-        expected: None,
-    };
+    let mut restored = input.clone();
+    restored.request_id = Uuid::new_v4();
     let again = calculate(&state, &identity, &restored, catalog::CatalogRead::Cached)
         .await
-        .expect("恢复后应能再次试算");
+        .expect("重复提交旧请求应保持幂等");
     assert_eq!(again.lines.len(), 3);
     assert_eq!(
         again
@@ -5621,11 +5612,182 @@ async fn existing_manual_gift_and_item_gift_stay_independent() {
             .filter(|line| line.gift)
             .map(|line| (line.quantity, line.freight_cents))
             .collect::<Vec<_>>(),
-        vec![(2, 250), (3, 0)]
+        vec![(3, 375), (3, 0)]
     );
 }
 
 /// 复审场景③：全单赠送时 items 仍有赠品行，复制/退回重提不会变成空 items。
+/// 缺省 row_key 按行序补 `item-<index>`，并避让显式 key；空白 key 视为缺省。
+#[tokio::test]
+async fn missing_row_keys_are_backfilled_uniquely_and_avoid_explicit_keys() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[0].row_key = Some("item-1".into());
+    input.items[1].row_key = Some("  ".into());
+    input.items.push(Item {
+        product_id: 1,
+        quantity: 1,
+        unit_id: Some(368),
+        row_key: None,
+        business_type: Some("赠送".into()),
+        ..Default::default()
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("缺省 key 应自动补齐");
+    let keys: Vec<_> = snapshot
+        .lines
+        .iter()
+        .map(|line| line.row_key.as_deref().unwrap())
+        .collect();
+    assert_eq!(keys, vec!["item-1", "item-1_", "item-2"]);
+}
+
+#[tokio::test]
+async fn duplicate_explicit_row_keys_are_rejected() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[0].row_key = Some("same".into());
+    input.items[1].row_key = Some("same".into());
+    let error = match calculate(&state, &identity, &input, catalog::CatalogRead::Cached).await {
+        Ok(_) => panic!("重复显式 key 应拒绝"),
+        Err(error) => error,
+    };
+    assert!(error.1.contains("明细行标识无效或重复"), "{}", error.1);
+}
+
+/// 旧 manual_terms.gifts 只展开一次；同一请求重复试算结果一致。
+#[tokio::test]
+async fn legacy_gifts_expand_once_and_stay_idempotent() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items.truncate(1);
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "旧手工赠品".into(),
+        prices: Vec::new(),
+        gifts: vec![manual_terms::Gift {
+            product_id: 2,
+            quantity: 1,
+            source_product_id: Some(1),
+            business_type: Some("赠送".into()),
+            unit_id: Some(368),
+            note: "旧赠品备注".into(),
+            ..Default::default()
+        }],
+    });
+    let first = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("旧 gifts 应展开");
+    let second = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("重复试算应幂等");
+    for snapshot in [&first, &second] {
+        assert_eq!(snapshot.lines.len(), 2);
+        assert!(snapshot.manual_terms.is_none());
+        let gift = snapshot.lines.iter().find(|line| line.gift).unwrap();
+        assert_eq!(gift.row_key.as_deref(), Some("legacy-gift-0"));
+        assert_eq!(gift.quantity, 1);
+        assert_eq!(gift.note, "旧赠品备注");
+        assert_eq!(gift.rule_source.as_deref(), Some("manual"));
+    }
+}
+
+/// 同一商品允许一条正常行 + 多条赠品行；正常行重复仍拒绝。
+#[tokio::test]
+async fn same_product_allows_one_normal_and_multiple_gift_lines() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items = vec![
+        Item {
+            product_id: 1,
+            quantity: 1,
+            unit_id: Some(368),
+            row_key: Some("sale".into()),
+            ..Default::default()
+        },
+        Item {
+            product_id: 1,
+            quantity: 2,
+            unit_id: Some(368),
+            row_key: Some("gift-a".into()),
+            business_type: Some("赠送".into()),
+            ..Default::default()
+        },
+        Item {
+            product_id: 1,
+            quantity: 3,
+            unit_id: Some(368),
+            row_key: Some("gift-b".into()),
+            business_type: Some("赠送".into()),
+            ..Default::default()
+        },
+    ];
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("同商品正常 + 两条赠品应允许");
+    assert_eq!(snapshot.lines.len(), 3);
+    assert_eq!(
+        snapshot
+            .lines
+            .iter()
+            .filter(|line| line.gift)
+            .map(|line| line.quantity)
+            .collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+
+    input.items.push(Item {
+        product_id: 1,
+        quantity: 1,
+        unit_id: Some(368),
+        row_key: Some("sale-2".into()),
+        ..Default::default()
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("重复正常行逐行降级");
+    let duplicate = snapshot
+        .line_errors
+        .iter()
+        .find(|error| error.code == "duplicate_sale_line")
+        .expect("第二条正常行应报重复");
+    assert!(
+        duplicate.message.contains("同一商品只能有一条正常销售行"),
+        "{}",
+        duplicate.message
+    );
+}
+
+/// HTTP 入口同样把旧 gifts 归一化为 items，并返回可复制的 row_key。
+#[tokio::test]
+async fn quote_over_http_expands_legacy_gifts_into_items() {
+    let (router, cookie) = two_product_router().await;
+    let response = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [{"product_id": 1, "quantity": 2, "unit_id": 368}],
+            "manual_terms": {
+                "reason": "旧手工赠品",
+                "prices": [],
+                "gifts": [{"product_id": 2, "quantity": 1, "unit_id": 368}]
+            }
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["lines"].as_array().unwrap().len(), 2, "{body}");
+    assert_eq!(body["lines"][1]["row_key"], "legacy-gift-0");
+    assert_eq!(body["lines"][1]["business_type"], "赠送");
+    assert!(body["manual_terms"].is_null(), "{body}");
+}
+
 #[tokio::test]
 async fn all_gift_order_stays_in_items_and_can_restore() {
     let (state, identity) = two_product_state(two_product_unit_catalog()).await;
@@ -6444,7 +6606,8 @@ async fn legacy_draft_without_unit_and_freight_fields_still_loads() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let resaved = body_json(response).await;
-    assert!(resaved["draft"]["items"][0].get("row_key").is_none());
+    // 旧草稿第一次保存即补稳定 row_key，之后再读/再存不会丢身份。
+    assert_eq!(resaved["draft"]["items"][0]["row_key"], "item-0");
 }
 
 #[tokio::test]

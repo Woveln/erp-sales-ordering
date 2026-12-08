@@ -1,6 +1,6 @@
 use super::{
-    ContractHeader, DeliveryMethod, Error, FREIGHT_MODES, Identity, Result, local_time,
-    manual_terms, rules,
+    ContractHeader, DeliveryMethod, Error, FREIGHT_MODES, Identity, Item, Result, local_time,
+    manual_freight_cents, manual_terms, normalize_items_and_terms, rules,
 };
 use axum::{
     Json,
@@ -12,49 +12,10 @@ use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Reference {
     pub(super) id: Uuid,
     revision: Uuid,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Item {
-    product_id: i64,
-    quantity: i64,
-    name: String,
-    code: String,
-    unit: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    unit_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    freight_unit_cents: Option<i64>,
-    #[serde(default)]
-    auxiliary_quantity: String,
-    #[serde(default)]
-    warehouse: String,
-    #[serde(default)]
-    storage_location: String,
-    #[serde(default)]
-    outbound_method: String,
-    #[serde(default)]
-    note: String,
-    #[serde(default)]
-    points: i64,
-    /// 行标识：同一商品可以同时存在正常行和赠品行，草稿恢复时必须按行区分。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    row_key: Option<String>,
-    /// 草稿保留每行业务类型，恢复草稿后再提交仍按所选值写合同。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    business_type: Option<String>,
-    /// 旧 `manual_terms.gifts` 单向展开后的显式赠送标记。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    legacy_gift: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    policy: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    source_product_id: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -102,9 +63,7 @@ impl Draft {
             if !rules::valid_id(item.product_id)
                 || !(1..=100_000).contains(&item.quantity)
                 || item.unit_id.is_some_and(|id| !rules::valid_id(id))
-                || item
-                    .freight_unit_cents
-                    .is_some_and(|cents| !(0..=1_000_000).contains(&cents))
+                || manual_freight_cents(item.freight_unit_cents.as_ref()).is_err()
                 || item.name.chars().count() > 200
                 || item.code.chars().count() > 100
                 || item.unit.chars().count() > 50
@@ -251,19 +210,24 @@ pub(super) async fn save(
     Json(input): Json<Save>,
 ) -> Result<Json<Loaded>> {
     identity.require_staff()?;
-    input.draft.validate()?;
-    if let Some(terms) = &input.draft.manual_terms {
-        terms.validate(
-            &identity,
-            input.draft.items.iter().map(|item| item.product_id),
-        )?;
+    let Save {
+        revision,
+        mut draft,
+    } = input;
+    draft.validate()?;
+    if let Some(terms) = &draft.manual_terms {
+        terms.validate(&identity, draft.items.iter().map(|item| item.product_id))?;
     }
+    // 草稿与订单共用同一套行归一化：旧 gifts 展开成 items、补齐 row_key、
+    // 清空 gifts 后再持久化；旧草稿第一次保存即完成迁移，重复保存不会重复展开。
+    normalize_items_and_terms(&mut draft.items, &mut draft.manual_terms)?;
+    draft.validate()?;
     let new_revision = Uuid::new_v4().to_string();
-    let body = serde_json::to_string(&input.draft)?;
+    let body = serde_json::to_string(&draft)?;
     let now = local_time().to_rfc3339();
     let owner = &identity.username;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(revision) = input.revision {
+    if let Some(revision) = revision {
         let update = sqlx::query(
             "UPDATE order_drafts SET revision=?,updated_at=?,body=? WHERE id=? AND owner=? AND revision=?",
         )

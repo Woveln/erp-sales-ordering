@@ -36,7 +36,7 @@
 2. **开单侧接口**：`GET /api/business-type-options`，员工与管理员可调（客户视图返回 403）。本进程内缓存成功值 60 秒、无成功值失败 15 秒；`?refresh=1` 透传给 Bridge，供管理员手工刷新；切换 Bridge 地址会清空缓存。真正抓到成功列表时会把它持久化到 `system_settings`（`zhibang_business_type_options`），进程重启/切 Bridge 丢失内存缓存后继续作为 stale 校验依据。降级规则（HTTP 一律 200，绝不用 5xx 挡开单）：
    - 有上次成功值：返回上次选项 + `fetched_at` + `stale:true`（Bridge 自己也返回 stale 时同样透出）；
    - 从没成功过（桥未部署、404、502、页面结构变化、鉴权失败等）：返回 `{"options":[{"value":"正常","label":"正常"},{"value":"赠送","label":"赠送"}],"degraded":true}`。
-3. **写入前校验**：试算/提交生成快照前，销售行 `items[].business_type` 与手工搭赠 `manual_terms.gifts[].business_type` 必须属于**最近一次成功的智邦选项列表**（Bridge 返回 `stale:true` 时仍按上次成功列表；进程重启后用 `system_settings` 持久化的列表）；从没成功过（`degraded`）时只允许配置的正常/赠送默认值，其它值返回 400，提示「当前无法校验业务类型选项，请稍后重试或选择正常/赠送」并带出非法值。列表外的短文本同样 400，不能进入 add 报文或快照。**审核与「补建合同」**不经过试算，也会在首次外部写入前对实际快照行做同一校验，旧版本留下的脏快照同样被 400 拦截。快照行的 `business_type_verified` 记录服务端校验通过的原值：审核/补建/退回重提时与该标记一致的历史值原样放行（选项服务暂时不可用也不改变历史业务语义），新改的值仍对照当前/持久化选项，历史非法值不会被放行。客户身份传入的该字段一律忽略，客户快照与派生合同预览会裁掉它。
+3. **写入前校验**：试算/提交生成快照前，销售行与 items 赠品行的 `items[].business_type` 必须属于**最近一次成功的智邦选项列表**；旧 `manual_terms.gifts[].business_type` 在迁移时原样保留，不重新校验（Bridge 返回 `stale:true` 时仍按上次成功列表；进程重启后用 `system_settings` 持久化的列表）；从没成功过（`degraded`）时只允许配置的正常/赠送默认值，其它值返回 400，提示「当前无法校验业务类型选项，请稍后重试或选择正常/赠送」并带出非法值。列表外的短文本同样 400，不能进入 add 报文或快照。**审核与「补建合同」**不经过试算，也会在首次外部写入前对实际快照行做同一校验，旧版本留下的脏快照同样被 400 拦截。快照行的 `business_type_verified` 记录服务端校验通过的原值：审核/补建/退回重提时与该标记一致的历史值原样放行（选项服务暂时不可用也不改变历史业务语义），新改的值仍对照当前/持久化选项，历史非法值不会被放行。客户身份传入的该字段一律忽略，客户快照与派生合同预览会裁掉它。
 4. **写入与回读**：开单输入 `Item.business_type` 随快照写入 `Line.business_type`（缺省不落字段，兼容老快照）；合同 `contract/add` 的 4102 与 Bridge 补写都取**行值**，未传时正常行回退 `normal_business_type_value`（默认「正常」）、搭赠行回退 `gift_business_type_value`（默认「赠送」）。成交价为 0 的正常行由后端兜底转成赠品，并在快照标 `business_type=赠送`，不再返回 400；前端正常行输入 0 价时会提示并自动切到「赠送」。同一商品只允许一条正常销售行；重复正常行拒绝并提示改选业务类型「赠送」，赠品行可另存一条。回读核对按合同详情行 `Id` 匹配快照行，4102 与行值不一致仍记 `detail_field` 告警（不阻断关联）；Bridge 补写失败则记「明细自定义列写入失败」并提示人工补填。
 5. **赠品行保留在 items**：新增商品时选业务类型「赠送」或把正常行改成「赠送」，该行仍作为 items 行提交（快照 `gift=true`、`business_type=赠送`、`price_cents=0`、不计返利、运费按赠品商品规则），不再写 `manual_terms.gifts`；同一商品的正常行和多条赠品行按 `row_key` 各自独立。旧草稿/旧订单里的 `manual_terms.gifts` 继续兼容读取、展示和移除，但只用于旧数据：读取时逐条单向展开成 items 赠品行（补 `legacy-gift-N` 行标识，`legacy_gift=true`，保留原业务类型/政策/来源），items 行原样保留，二者不按商品/数量互相吞并；草稿/订单保存后旧 gifts 清空，快照只剩 items 一种表示。
 
@@ -116,7 +116,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 
 配套可选值（不在 `detail_fields` 内，位于 `ZHIBANG_CONTRACT_WRITE` 顶层）：
 
-- `gift_business_type_value`：赠送行**未显式传行值**时写入 `business_type` 键的文本，默认「赠送」；自动搭赠行默认走它，手工搭赠可用 `manual_terms.gifts[].business_type` 覆盖。
+- `gift_business_type_value`：赠送行**未显式传行值**时写入 `business_type` 键的文本，默认「赠送」；自动搭赠行默认走它。新手工赠品行在 `items[].business_type` 显式带值；旧 `manual_terms.gifts[].business_type` 只在迁移旧数据时读取。
 - `normal_business_type_value`：非赠送行未显式传行值时写入文本，默认「正常」。
 - `gift_intro_prefix`：搭赠行 `Intro` 前缀，默认「搭赠」。
 

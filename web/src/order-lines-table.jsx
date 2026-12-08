@@ -1,9 +1,9 @@
 import { Fragment } from 'react'
 import { moneyText, contractDetailFields, contractDetailOf, freightLineText, freightSourceLabel,
   giftPlaceholderText, lineContractTotals, lineFreightOf, linePriceState, linePriceText, lineRowKey,
-  priceSourceClass, priceSourceHint, canRemoveGiftLine } from './order-lines.js'
+  priceSourceClass, priceSourceHint } from './order-lines.js'
 import { businessTypeChoices, businessTypeNotice, businessTypeSelection, effectiveBusinessType,
-  DEFAULT_GIFT_BUSINESS_TYPE, giftBusinessTypeOf, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
+  DEFAULT_GIFT_BUSINESS_TYPE, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
 
 /**
  * 主表「返利 / 运费」窄列：合计返利来自合同明细，运费非零才显示。
@@ -61,20 +61,15 @@ function LineBusinessTypeSelect({ label, busy = false, value = '', gift = false,
 export function OrderLinesTable({
   items = [], quote = null, quoteReady = false, quoteStatus = null, busy = false,
   lineErrorsByRow = new Map(), lastGiftCount = null, expandedLines = {}, onToggleDetail,
-  onChangeLine, onRemove, manualGiftIds = new Set(), onRemoveGift,
+  onChangeLine, onRemove,
   businessTypeOptions = FALLBACK_BUSINESS_TYPES, businessTypeStatus = null,
-  onRetryBusinessTypes = null, onChangeGiftBusinessType = null, giftBusinessTypes = null,
+  onRetryBusinessTypes = null,
 }) {
   const businessNotice = businessTypeNotice(businessTypeStatus ?? {})
   // 选项为空时仍按兜底两项渲染，避免下拉变成只有一条不可选中的旧值。
   const typeOptions = businessTypeOptions?.length ? businessTypeOptions : FALLBACK_BUSINESS_TYPES
-  const giftTypeValue = line => {
-    if (!giftBusinessTypes) return undefined
-    if (giftBusinessTypes instanceof Map) return giftBusinessTypes.get(Number(line.product_id))
-    return giftBusinessTypes[line.product_id]
-  }
-  // items 里的赠品行已由主表渲染；这里只列规则自动搭赠和旧 manual_terms.gifts，
-  // 避免同一条赠品出现两次。row_key 是 item 赠品行的身份。
+  // 所有手工赠品（含旧 gifts 迁移行）都在 items 里；这里只列规则自动搭赠。
+  // row_key 是 items 行身份，自动搭赠没有 row_key，不会重复。
   const itemRowKeys = new Set(items.map(item => item.row_key).filter(Boolean))
   const giftLines = quoteReady && quote
     ? quote.lines.filter(line => line.gift && !(line.row_key && itemRowKeys.has(line.row_key)))
@@ -82,7 +77,7 @@ export function OrderLinesTable({
   // 试算没完成时搭赠区不能整块消失（Issue #16），算不出时给一行占位说明。
   // lastGiftCount 是最近一次成功试算的搭赠行数，整单失败时用于判断自动搭赠是否需要占位。
   const giftPlaceholder = giftPlaceholderText({ quoteReady, quoteStatus, giftLines, items,
-    lineErrorsByRow, manualGiftIds, lastGiftCount })
+    lineErrorsByRow, lastGiftCount })
   return <>
     {businessNotice.text && <div className={'business-type-notice is-' + businessNotice.tone}
       role={businessNotice.tone === 'error' ? 'alert' : 'status'}>
@@ -202,40 +197,29 @@ export function OrderLinesTable({
           const totals = lineContractTotals(detail)
           const open = !!expandedLines[key]
           const detailId = 'line-detail-gift-' + index
-          const manualGift = line.rule_source === 'manual'
           return <Fragment key={key}>
             <tr className={'line-row line-gift-row' + (open ? ' is-open' : '')}>
               <td className="line-product"><strong>{line.name}</strong><small>{[line.code, '搭赠']
                 .filter(Boolean).join(' · ')}</small></td>
               <td>{line.unit}</td>
-              <td className="line-business-type">{manualGift
-                ? <LineBusinessTypeSelect label={line.name + '业务类型'} busy={busy} gift
-                  options={typeOptions}
-                  value={giftBusinessTypeOf({ business_type: giftTypeValue(line) }, line)}
-                  onChange={value => onChangeGiftBusinessType?.(line.product_id, value)} />
-                : <span className="line-business-type-readonly"
-                  title="规则自动搭赠固定按「赠送」写入合同；如要其它类型，请修改规则或改为手工搭赠">赠送</span>}</td>
+              <td className="line-business-type"><span className="line-business-type-readonly"
+                title="规则自动搭赠固定按「赠送」写入合同；如要其它类型，请修改规则或改为手工添加赠品行">赠送</span></td>
               <td className="numeric">{line.quantity}</td>
               <td className="numeric"><span className="gift-tag">搭赠</span></td>
               <td className="numeric muted">—</td>
               <td className="line-totals"><LineContractTotals totals={totals} freight={freight} gift /></td>
               <td className="line-actions"><button type="button" className="text-button line-detail-toggle"
                 aria-expanded={open} aria-controls={detailId} onClick={() => onToggleDetail(key)}>
-                明细<span className="line-detail-caret" aria-hidden="true">{open ? '▴' : '▾'}</span></button>
-                {/* 只有 manual_terms.gifts 里登记过的手工赠品才能撤；规则自动生成的搭赠不给入口。 */}
-                {canRemoveGiftLine(line, manualGiftIds) && <button className="icon-button" disabled={busy}
-                  aria-label={'移除赠品' + line.name} title="从本单移除这条手工搭赠"
-                  onClick={() => onRemoveGift?.(line)}><span aria-hidden="true">✕</span></button>}</td>
+                明细<span className="line-detail-caret" aria-hidden="true">{open ? '▴' : '▾'}</span></button></td>
             </tr>
             {open && <tr className="line-detail-row">
               <td colSpan={8}><div className="line-detail" id={detailId}>
                 {quoteReady && <ContractDetailChips detail={detail} gift />}
                 {quoteReady && <p className="muted line-freight-detail">运费口径：{
                   freightLineText(freight, line.quantity) || '这一行没有运费'}</p>}
-                <p className="muted">{manualGift
-                  ? '手工搭赠，可点行尾移除：只按数量计运费，不计成交额与返利。'
-                  : line.policy ? '搭赠来源：' + line.policy + '（规则自动搭赠，随商品数量自动增减，不能再手工移除）'
-                    : '规则自动搭赠，随商品数量自动增减，不能再手工移除。'}</p>
+                <p className="muted">{line.policy
+                  ? '搭赠来源：' + line.policy + '（规则自动搭赠，随商品数量自动增减）'
+                  : '规则自动搭赠，随商品数量自动增减。'}</p>
               </div></td>
             </tr>}
           </Fragment>

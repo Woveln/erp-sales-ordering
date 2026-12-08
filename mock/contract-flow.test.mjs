@@ -192,8 +192,9 @@ test('manual terms require authorization and preserve the order pricing audit', 
   assert.equal(quote.total_cents, 80000)
   assert.equal(quote.rebate_cents, 1600)
   assert.equal(quote.lines[0].catalog_price_cents, 9200)
-  assert.equal(quote.lines.filter(line => line.gift).length, 2)
-  assert.equal(quote.lines.find(line => line.rule_source === 'manual').source_product_id, 1)
+  const manualGiftLine = quote.lines.find(line => line.row_key === 'legacy-gift-0')
+  assert.equal(manualGiftLine.gift, true)
+  assert.equal(manualGiftLine.source_product_id, 1)
   const submitted = (await ok(sales, '/api/orders', { ...input, expected: quote }, staff)).body
   const detail = (await ok(sales, '/api/orders/' + submitted.order.id, undefined, customer)).body
   assert.equal(detail.snapshot.manual_terms, undefined)
@@ -1144,16 +1145,16 @@ test('existing manual gift and new item gift stay independent through copy', {
   assert.equal(itemGift.quantity, 2)
   assert.equal(itemGift.freight_unit_cents, 125)
   assert.equal(itemGift.freight_cents, 250)
-  const manualGift = quote.lines.find(line => line.gift && !line.row_key)
+  const manualGift = quote.lines.find(line => line.row_key === 'legacy-gift-0')
   assert.equal(manualGift.quantity, 2)
   assert.equal(manualGift.freight_unit_cents, undefined)
 
   const { order } = await api('/orders', { ...input, expected: quote })
   const snapshot = (await api(`/orders/${order.id}`)).snapshot
   assert.deepEqual(snapshot.lines.filter(line => line.gift).map(line => line.quantity).sort(), [2, 2])
-  assert.equal(snapshot.manual_terms.gifts.length, 1)
-  assert.equal(snapshot.manual_terms.gifts[0].quantity, 2)
-  assert.equal(snapshot.manual_terms.gifts[0].freight_unit_cents, undefined)
+  assert.equal(snapshot.manual_terms, undefined)
+  assert.deepEqual(snapshot.lines.filter(line => line.gift).map(line => line.row_key).sort(),
+    ['item-gift', 'legacy-gift-0'])
 
   const restored = restoredOrderInput(snapshot, base)
   // items 行原样保留，旧 gifts 展开成独立 legacy 行；保存时不再带 gifts。

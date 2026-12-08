@@ -273,10 +273,18 @@ impl Default for ContractHeader {
 
 #[derive(Clone, Deserialize, Serialize, Default, PartialEq)]
 #[serde(default)]
-struct Item {
+pub(crate) struct Item {
     product_id: i64,
     quantity: i64,
+    /// 草稿携带的商品展示字段；订单提交不使用，统一 DTO 后保留以兼容旧草稿。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    unit: String,
     /// 按单位开单：指定销售单位 ID；未传时沿用商品默认单位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     unit_id: Option<i64>,
     auxiliary_quantity: String,
     warehouse: String,
@@ -304,6 +312,87 @@ struct Item {
     policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_product_id: Option<i64>,
+}
+
+/// 行身份归一化：显式 `row_key` 去空白后必须非空、不超过 100 字且互不重复；
+/// 缺省行按原顺序补 `item-<index>`，避让已有/已生成的 key。旧 `manual_terms.gifts`
+/// 在这里单向展开成 items 赠品行，并清空 gifts；重复执行不会二次展开。
+pub(crate) fn normalize_items_and_terms(
+    items: &mut Vec<Item>,
+    terms: &mut Option<manual_terms::Terms>,
+) -> Result<()> {
+    let mut reserved = std::collections::HashSet::new();
+    for item in items.iter_mut() {
+        let key = item
+            .row_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        if let Some(key) = key {
+            if key.chars().count() > 100 || key.chars().any(char::is_control) {
+                return Err(Error::bad("明细行标识无效或重复，请刷新后重试"));
+            }
+            if !reserved.insert(key.to_owned()) {
+                return Err(Error::bad("明细行标识无效或重复，请刷新后重试"));
+            }
+            item.row_key = Some(key.to_owned());
+        } else {
+            item.row_key = None;
+        }
+    }
+    // 先在现有行上补齐身份，保证插入/删除/重排时未带 key 的旧行仍有稳定序号。
+    for (index, item) in items.iter_mut().enumerate() {
+        if item.row_key.is_some() {
+            continue;
+        }
+        let mut key = format!("item-{index}");
+        while reserved.contains(&key) {
+            key.push('_');
+        }
+        reserved.insert(key.clone());
+        item.row_key = Some(key);
+    }
+    if let Some(terms) = terms.as_mut() {
+        let gifts = std::mem::take(&mut terms.gifts);
+        for (index, gift) in gifts.into_iter().enumerate() {
+            let mut key = format!("legacy-gift-{index}");
+            while reserved.contains(&key) {
+                key.push('_');
+            }
+            reserved.insert(key.clone());
+            items.push(Item {
+                product_id: gift.product_id,
+                quantity: gift.quantity,
+                unit_id: gift.unit_id,
+                auxiliary_quantity: gift.auxiliary_quantity,
+                warehouse: gift.warehouse,
+                storage_location: gift.storage_location,
+                outbound_method: gift.outbound_method,
+                note: gift.note,
+                points: gift.points,
+                business_type: gift.business_type,
+                freight_unit_cents: gift.freight_unit_cents.map(ManualCents::Int),
+                row_key: Some(key),
+                legacy_gift: true,
+                policy: gift.policy.or_else(|| Some("手工搭赠".into())),
+                source_product_id: gift.source_product_id,
+                ..Default::default()
+            });
+        }
+    }
+    if terms.as_ref().is_some_and(|terms| terms.prices.is_empty()) {
+        *terms = None;
+    }
+    if items.len() > 100 {
+        return Err(Error::bad("商品明细须为 1 至 100 行"));
+    }
+    Ok(())
+}
+
+fn normalized_order_input(input: &OrderInput) -> Result<OrderInput> {
+    let mut normalized = input.clone();
+    normalize_items_and_terms(&mut normalized.items, &mut normalized.manual_terms)?;
+    Ok(normalized)
 }
 
 /// 手填运费的网络入参：JSON 整数是正常形态，小数/字符串留着在 `validate` 里
@@ -354,7 +443,7 @@ const FREIGHT_MODES: [&str; 4] = [
     "客户承担客户自付",
 ];
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct OrderInput {
     request_id: Uuid,
     customer_id: i64,
@@ -1127,6 +1216,10 @@ async fn calculate_with_history(
     }
     // 生成快照前先校验每行业务类型是否属于智邦最近成功的选项列表。
     validate_business_type_values(state, identity, input, historical_business_types).await?;
+    // 所有入口（试算/开单/合同/退回重提）都经过这里：旧 gifts 单向展开为 items，
+    // 缺省行补唯一 row_key。后续只认 items 一种编辑表示。
+    let normalized = normalized_order_input(input)?;
+    let input = &normalized;
     let mut header = input.header.clone();
     if header.date.trim().is_empty() {
         header.date = local_time().date_naive().to_string();
@@ -1226,6 +1319,12 @@ async fn calculate_with_history(
             continue;
         }
         if !products.contains_key(&item.product_id) {
+            if item.legacy_gift {
+                return Err(Error::bad(&format!(
+                    "手工搭赠的商品（ID {}）在智邦档案中已不存在，请移除后重试",
+                    item.product_id
+                )));
+            }
             push_line_error(
                 &mut line_errors,
                 &mut failed,
@@ -1254,17 +1353,6 @@ async fn calculate_with_history(
             );
         }
     }
-    if let Some(gift) = input.manual_terms.as_ref().and_then(|terms| {
-        terms
-            .gifts
-            .iter()
-            .find(|gift| !products.contains_key(&gift.product_id))
-    }) {
-        return Err(Error::bad(&format!(
-            "手工搭赠的商品（ID {}）在智邦档案中已不存在，请移除后重试",
-            gift.product_id
-        )));
-    }
     let gift_business_type = state
         .catalog
         .contract_write_settings()
@@ -1277,15 +1365,6 @@ async fn calculate_with_history(
     let mut lines = Vec::new();
     // 与 lines 一一对应的返利命中，整单优惠分摊、成交价确定后再落行返利。
     let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
-    // 旧请求/旧页面可能不带 row_key；快照必须给每行留下身份，复制和退回重提才能
-    // 把赠品行与正常行分开恢复。显式值优先，缺省按行序号补，并避让显式值。
-    let mut snapshot_row_keys: std::collections::HashSet<String> = input
-        .items
-        .iter()
-        .filter_map(|item| item.row_key.as_deref())
-        .filter(|key| !key.trim().is_empty())
-        .map(str::to_owned)
-        .collect();
     for (index, item) in input.items.iter().enumerate() {
         if failed.contains(&index) {
             continue;
@@ -1383,19 +1462,7 @@ async fn calculate_with_history(
             }
             Line::new(p, item.quantity, false, chosen_unit_id)
         };
-        sale.row_key = Some(
-            match item.row_key.as_deref().filter(|key| !key.trim().is_empty()) {
-                Some(key) => key.to_owned(),
-                None => {
-                    let mut key = format!("item-{index}");
-                    while snapshot_row_keys.contains(&key) {
-                        key.push('_');
-                    }
-                    snapshot_row_keys.insert(key.clone());
-                    key
-                }
-            },
-        );
+        sale.row_key = item.row_key.clone();
         sale.line_origin = Some("items".into());
         let legacy_gift = item.legacy_gift && identity.customer().is_none();
         sale.legacy_gift = legacy_gift;
@@ -1418,7 +1485,9 @@ async fn calculate_with_history(
             );
             continue;
         }
-        if item.quantity < p.minimum_quantity || item.quantity % p.quantity_multiple != 0 {
+        if !item.legacy_gift
+            && (item.quantity < p.minimum_quantity || item.quantity % p.quantity_multiple != 0)
+        {
             push_line_error(
                 &mut line_errors,
                 &mut failed,
@@ -1608,56 +1677,6 @@ async fn calculate_with_history(
         line_hits.push(normal.cloned());
         lines.push(sale);
         if let Some(line) = gift_line {
-            freight_cents += line.freight_cents;
-            line_hits.push(None);
-            lines.push(line);
-        }
-    }
-    if let Some(terms) = &input.manual_terms {
-        for gift in &terms.gifts {
-            let product = &products[&gift.product_id];
-            let unit_id = match gift.unit_id {
-                Some(unit_id)
-                    if unit_id == product.unit_id
-                        || product.units.iter().any(|unit| unit.unit_id == unit_id) =>
-                {
-                    unit_id
-                }
-                Some(unit_id) => {
-                    return Err(Error::bad(&format!(
-                        "手工搭赠行「{}」的单位（ID {}）不属于该商品的销售单位",
-                        product.name, unit_id
-                    )));
-                }
-                None => 0,
-            };
-            let mut line = Line::new(product, gift.quantity, true, unit_id);
-            line.policy = gift.policy.clone().or_else(|| Some("手工搭赠".into()));
-            line.source_product_id = gift.source_product_id;
-            line.rule_source = Some("manual".into());
-            line.line_origin = Some("manual_gift".into());
-            if identity.customer().is_none() {
-                let business_type = normalized_business_type(gift.business_type.as_deref());
-                line.business_type_verified = business_type.clone();
-                line.business_type = business_type;
-            }
-            line.warehouse.clone_from(&gift.warehouse);
-            line.storage_location.clone_from(&gift.storage_location);
-            line.outbound_method.clone_from(&gift.outbound_method);
-            line.note.clone_from(&gift.note);
-            line.points = gift.points;
-            line.auxiliary_quantity.clone_from(&gift.auxiliary_quantity);
-            let rule_unit = freight_rates.get(&gift.product_id).copied();
-            line.freight_unit_cents = gift.freight_unit_cents;
-            let unit_cents = gift.freight_unit_cents.or(rule_unit).unwrap_or(0);
-            line.freight_source = if gift.freight_unit_cents.is_some() {
-                "manual".into()
-            } else if rule_unit.is_some() {
-                "rule".into()
-            } else {
-                "none".into()
-            };
-            line.freight_cents = unit_cents * gift.quantity;
             freight_cents += line.freight_cents;
             line_hits.push(None);
             lines.push(line);

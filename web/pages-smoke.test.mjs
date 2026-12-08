@@ -166,16 +166,14 @@ test('items 赠品行在主表渲染为赠品：0 价、不计返利、可展开
   assert.doesNotMatch(html, /¥1,234\.50/)
 })
 
-test('明细业务类型：选项来自接口，正常行默认正常、手工搭赠可改，自动搭赠只读赠送', () => {
+test('明细业务类型：选项来自接口，正常行默认正常，自动搭赠只读赠送', () => {
   const html = ui.renderOrderLinesBusinessTypes()
-  // 表头多一列，正常行与手工搭赠行各有一个下拉，8 个智邦选项都在。
+  // 表头多一列，正常行有下拉，8 个智邦选项都在。
   assert.match(html, /<th scope="col">业务类型<\/th>/)
   for (const value of ['正常', '赠送', '样品', '促销', '客情关系', '补损', '市场活动', '展会样品'])
     assert.match(html, new RegExp('<option value="' + value + '"(?: selected="")?>' + value))
   assert.match(html, /aria-label="餐盒 A业务类型"/)
   assert.match(html, /<option value="正常" selected="">正常<\/option>/)
-  assert.match(html, /aria-label="手工赠品勺业务类型"/)
-  assert.match(html, /<option value="促销" selected="">促销<\/option>/)
   // 规则自动搭赠只读固定「赠送」，不提供可编辑下拉。
   assert.match(html, /<span class="line-business-type-readonly"[^>]*>赠送<\/span>/)
   assert.doesNotMatch(html, /aria-label="自动赠品盘业务类型"/)
@@ -261,13 +259,14 @@ test('明细业务类型：degraded / stale / 请求失败都提示且不挡开�
   assert.match(failed, /重试/)
 })
 
-test('#21 回归：手工赠品行有移除入口，自动搭赠行没有', () => {
+test('#21 回归：items 赠品行有移除入口，自动搭赠行没有', () => {
   const html = ui.renderOrderLinesGiftRemoval()
-  assert.match(html, /aria-label="移除赠品手工赠品勺"/)
+  assert.match(html, /aria-label="移除手工赠品勺"/)
   assert.match(html, /手工赠品勺/)
   assert.match(html, /自动赠品盘/)
-  assert.doesNotMatch(html, /aria-label="移除赠品自动赠品盘"/)
-  assert.match(html, /手工搭赠，可点行尾移除/)
+  assert.doesNotMatch(html, /aria-label="移除自动赠品盘"/)
+  // items 赠品行仍可改业务类型；规则自动搭赠只读。
+  assert.match(html, /aria-label="手工赠品勺业务类型"/)
   assert.match(html, /规则自动搭赠/)
 })
 
@@ -285,19 +284,18 @@ test('用户要求：同一商品可以同时有销售行和赠品行，两行�
   assert.equal((html.match(/红糖馒头/g) ?? []).length >= 2, true)
   assert.equal((html.match(/line-gift-row/g) ?? []).length, 1)
   assert.match(html, /class="line-row"><td class="line-product"><strong>红糖馒头/)
-  assert.match(html, /aria-label="移除赠品红糖馒头"/)
-  // 行 key 不依赖 product_id 唯一（商品行用 row_key，赠品行用 gift- 前缀），不应出现重复 key 警告。
+  assert.match(html, /aria-label="移除红糖馒头"/)
+  // 两行都用各自的 row_key 作为身份，不应出现重复 key 警告。
   assert.equal(warnings.filter(warning => /same key|unique "key"/.test(warning)).length, 0)
 })
 
-test('质检 B1：同品自动搭赠与手工搭赠并存时，只有手工那条能撤且文案分开', () => {
+test('质检 B1：同品自动搭赠与 items 手工搭赠并存时，只有 items 那条能撤且文案分开', () => {
   const html = ui.renderOrderLinesAutoAndManualGiftSameProduct()
-  // 两条赠品行都渲染，移除入口只有手工那条（自动行 product_id 相同也不能命中）。
+  // 两条赠品行都渲染，移除入口只有 items 那条（自动行没有 row_key）。
   assert.equal((html.match(/line-gift-row/g) ?? []).length, 2)
-  assert.equal((html.match(/aria-label="移除赠品餐盒 A"/g) ?? []).length, 1)
-  assert.match(html, /手工搭赠，可点行尾移除/)
-  assert.match(html, /搭赠来源：满 10 箱赠 2 箱（规则自动搭赠，随商品数量自动增减，不能再手工移除）/)
-  assert.match(html, /手工搭赠，可点行尾移除/)
+  assert.equal((html.match(/aria-label="移除餐盒 A"/g) ?? []).length, 2)
+  assert.doesNotMatch(html, /aria-label="移除自动赠品盘"/)
+  assert.match(html, /搭赠来源：满 10 箱赠 2 箱（规则自动搭赠，随商品数量自动增减）/)
 })
 
 test('OrderLinesTable 未配置合同明细显示「未配置」而不是 0.00', () => {
@@ -434,7 +432,7 @@ test('客户账号只看到开单与查询组，管理组整组不渲染', () =>
 test('Issue #17 结算区只剩手工调整摘要，面板已从开单页移除', async () => {
   const html = ui.renderManualTermsSummary()
   assert.match(html, /手工调整/)
-  assert.match(html, /手改价 1 行 · 搭赠 1 行/)
+  assert.match(html, /手改价 1 行/)
   assert.match(html, /审批原因/)
   assert.match(html, /客户临时议价/)
   // 没有手改价/搭赠时整块不渲染，不留空壳。
@@ -445,7 +443,8 @@ test('Issue #17 结算区只剩手工调整摘要，面板已从开单页移除'
   assert.ok(!source.includes('function ManualTerms('), 'ManualTerms 组件应已删除')
   assert.ok(source.includes('<ManualTermsSummary'), '结算区应渲染手工调整摘要')
   assert.ok(source.includes('此单包含手工调价或搭赠，请由有权限的员工继续处理'), '无权限提示文案不能变')
-  assert.ok(source.includes('source_product_id: null'), '手工赠品固定按整单赠送')
+  assert.ok(!source.includes('manualGiftIds'), '不再按 product_id 识别手工赠品')
+  assert.ok(source.includes('gifts: []'), '赠品只走 items，不再写 manual_terms.gifts')
 })
 
 test('页脚展示产品名与构建版本号', () => {

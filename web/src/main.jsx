@@ -7,8 +7,8 @@ import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, contractFieldStatusClass,
   duplicateSaleLineMessage, giftContextKey,
-  lineContractTotals, linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint,
-  quoteErrorText, rememberedGiftCount, removeManualGift, submitBlockReason,
+  lineContractTotals, linePriceState, priceSourceClass, priceSourceHint,
+  quoteErrorText, rememberedGiftCount, submitBlockReason,
   manualPriceForGiftSwitch } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
@@ -19,7 +19,7 @@ import { snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orde
 import { OrderEntryHelp } from './order-entry-help.jsx'
 import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
-import { businessTypeOptionsState, effectiveBusinessType, giftInput, orderItemsInput,
+import { businessTypeOptionsState, effectiveBusinessType, orderItemsInput,
   restoredSalesItems, salesItemInput, snapshotLineBusinessType, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
@@ -286,9 +286,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     if (!canManual) return undefined
     const prices = Object.entries(manual.prices).filter(([, value]) => value.trim() !== '')
       .map(([id, value]) => ({ product_id: Number(id), price_cents: moneyCents(value) }))
-    const gifts = manual.gifts.map(giftInput)
-    if (!prices.length && !gifts.length) return undefined
-    return { prices, gifts, reason: manual.reason }
+    if (!prices.length) return undefined
+    return { prices, gifts: [], reason: manual.reason }
   }
   // items[] 只在用户真的手填了每单位运费时才带 freight_unit_cents，留空按规则计算。
   // business_type 始终带上：正常行缺省「正常」，与试算/提交共用同一份入参。
@@ -371,7 +370,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         const result = await api('/quote', quoteInput)
         if (!active) return
         setQuote(result)
-        // 只记自动搭赠：手工搭赠由 manualGiftIds 单独判断，不受这里的上下文影响。
+        // 只记自动搭赠；items 里的赠品行按行身份展示，不占自动搭赠数量。
         setLastGiftCount(result.lines.filter(line => line.gift && line.rule_source !== 'manual').length)
         setLastGiftContext(currentGiftContext)
         setQuoteResultKey(quoteKey)
@@ -412,11 +411,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     const prices = gift || price_cents == null
       ? base.prices
       : [...base.prices.filter(entry => entry.product_id !== id), { product_id: id, price_cents }]
-    const manualTerms = {
-      reason: reason || base.reason || '',
-      prices,
-      gifts: base.gifts,
-    }
+    const manualTerms = { reason: reason || base.reason || '', prices, gifts: [] }
     const nextItems = [...items, {
       product_id: id, product: picked, quantity, unit_id,
       business_type: business_type || (gift ? '赠送' : '正常'),
@@ -424,7 +419,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     }]
     const result = await api('/quote', {
       ...input(), request_id: newId(), items: nextItems.map(lineInput),
-      manual_terms: manualTerms.prices.length || manualTerms.gifts.length ? manualTerms : undefined,
+      manual_terms: manualTerms.prices.length ? manualTerms : undefined,
     })
     // row_key 是行的稳定身份：同一商品可同时有正常行和多条赠品行，不能按 product_id 猜。
     const preview = result.lines.find(line => line.row_key === previewKey)
@@ -486,16 +481,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       setItems(previous => previous.filter(entry => entry !== item))
       const prices = { ...manual.prices }
       if (!keepPrice) delete prices[item.product_id]
-      setManual({ ...manual, prices,
-        gifts: manual.gifts.map(gift => gift.source_product_id === item.product_id ? { ...gift, source_product_id: null } : gift) })
+      setManual({ ...manual, prices, gifts: [] })
     })
-  }
-  // #21 回归：撤掉手工搭赠只从 manual_terms.gifts 删一行，change() 会触发重新试算，
-  // 金额、运费、返利与结算摘要随之更新；自动搭赠不在 gifts 里，所以点不到这里。
-  // 防守：同一商品可能同时有自动行与手工行，只有 rule_source === 'manual' 的行才允许撤。
-  function removeGiftLine(line) {
-    if (!canRemoveGiftLine(line, manualGiftIds(manual))) return
-    change(() => setManual(previous => removeManualGift(previous, line.product_id)))
   }
   async function submitOrder() {
     if (discount.error) { setError(discount.error); return }
@@ -570,18 +557,6 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       }
     })
   }
-  // 旧快照里的手工搭赠业务类型存在 manual_terms.gifts[] 里，随试算/提交一起带上；
-  // 没改过的行没有该字段，保持旧请求形状（后端按「赠送」处理）。
-  function updateGiftBusinessType(productId, value) {
-    change(() => setManual(previous => ({
-      ...previous,
-      gifts: previous.gifts.map(gift => Number(gift.product_id) === Number(productId)
-        ? { ...gift, business_type: value } : gift),
-    })))
-  }
-  const manualGiftBusinessTypes = new Map(manual.gifts
-    .filter(gift => String(gift.business_type ?? '').trim())
-    .map(gift => [Number(gift.product_id), String(gift.business_type).trim()]))
   return <div className="order-entry-lite">
     <div className="order-entry-meta">
       <span>开单日期：{header.date}（北京时间）</span>
@@ -634,9 +609,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
             lineErrorsByRow={lineErrorsByRow} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
-            manualGiftIds={manualGiftIds(manual)} onRemoveGift={removeGiftLine}
             businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
-            giftBusinessTypes={manualGiftBusinessTypes} onChangeGiftBusinessType={updateGiftBusinessType}
             onRetryBusinessTypes={() => {
               setBusinessTypes(previous => ({ ...previous, loading: true }))
               setBusinessTypeRefresh(value => value + 1)
