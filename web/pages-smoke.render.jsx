@@ -117,6 +117,44 @@ export function renderOrderLinesQuoteFailed() {
     expandedLines={{ 'row-0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
+// Issue #16 方案 B：试算 200 但一行未计价——合法行照常给价，失败行显示「待修复」，
+// 全部销售行都失败时搭赠区给占位而不是整块消失。
+const partialItems = [
+  { product_id: 1, product: lineProduct, quantity: 10, unit_id: 1, note: '', points: 0 },
+  { product_id: 2, product: { ...lineProduct, id: 2, name: '餐盒 B', code: 'P002' }, quantity: 1, unit_id: 2,
+    note: '', points: 0, row_key: 'row-b' },
+]
+
+export function renderOrderLinesPartial() {
+  const quote = {
+    lines: [lineQuote.lines[0]],
+    total_cents: 123450,
+    line_errors: [{ index: 1, product_id: 2, code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }],
+  }
+  return renderToString(<OrderLinesTable items={partialItems} quote={quote} quoteReady quoteStatus="ready"
+    lineErrorsByProduct={new Map([[2, { index: 1, code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }]])}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+// #16 复审 P2-1：自动搭赠先试算成功、再因整单优惠超限失败时，搭赠区保留占位。
+export function renderOrderLinesAutoGiftQuoteError() {
+  return renderToString(<OrderLinesTable items={partialItems} quote={null} quoteReady={false} quoteStatus="error"
+    lastGiftCount={2} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+export function renderOrderLinesAllUnpriced() {
+  const quote = {
+    lines: [],
+    total_cents: 0,
+    line_errors: partialItems.map((item, index) => ({ index, product_id: item.product_id,
+      code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' })),
+  }
+  return renderToString(<OrderLinesTable items={partialItems} quote={quote} quoteReady quoteStatus="ready"
+    lineErrorsByProduct={new Map(partialItems.map(item => [item.product_id,
+      { code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }]))}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
 // #21 回归：手工搭赠（在 manual_terms.gifts 里）有移除入口，规则自动搭赠没有。
 export function renderOrderLinesGiftRemoval() {
   const quote = { lines: [

@@ -44,12 +44,23 @@ use uuid::Uuid;
 
 /// 行级错误：试算/提交被拒绝时指出具体明细行，供前端定位。
 /// `index` 是 `items` 数组下标（从 0 开始），`code` 供程序分支，`message` 是中文提示。
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct LineError {
     index: usize,
     product_id: i64,
-    code: &'static str,
+    code: String,
     message: String,
+}
+
+impl LineError {
+    fn new(index: usize, product_id: i64, code: &str, message: &str) -> Self {
+        Self {
+            index,
+            product_id,
+            code: code.to_owned(),
+            message: message.to_owned(),
+        }
+    }
 }
 
 /// 错误正文：`message` 保持旧前端使用的顶层 `error` 字段语义，
@@ -125,18 +136,17 @@ impl Error {
     fn conflict(message: &str) -> Self {
         Self(StatusCode::CONFLICT, message.into())
     }
-    /// 指明具体明细行的拒绝；顶层 error 与行级 message 一致，旧前端可直接显示。
-    fn line(index: usize, product_id: i64, code: &'static str, message: &str) -> Self {
+    /// 提交路径遇到未计价行：全部行错误一起返回，顶层文案兼容旧前端。
+    fn lines(line_errors: Vec<LineError>) -> Self {
+        let message = match line_errors.as_slice() {
+            [only] => only.message.clone(),
+            errors => format!("有 {} 行明细无法计价，请先修复后再提交", errors.len()),
+        };
         Self(
             StatusCode::BAD_REQUEST,
             ErrorDetails {
-                message: message.to_owned(),
-                line_errors: vec![LineError {
-                    index,
-                    product_id,
-                    code,
-                    message: message.to_owned(),
-                }],
+                message,
+                line_errors,
             },
         )
     }
@@ -501,6 +511,10 @@ struct Snapshot {
     #[serde(default)]
     freight_cents: i64,
     lines: Vec<Line>,
+    /// 逐行降级：试算里无法计价的行单独列出，其余行照常返回价格与合同明细。
+    /// 正常订单快照不写该字段（空数组不序列化），旧快照读回时默认为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    line_errors: Vec<LineError>,
 }
 
 impl Snapshot {
@@ -637,17 +651,28 @@ fn validate(input: &OrderInput) -> Result<()> {
     {
         return Err(Error::bad("整单优惠金额或折扣比例超出范围"));
     }
+    Ok(())
+}
+
+/// 行级校验：只和某一条明细有关的输入错误降级为 `line_errors`，
+/// 由试算跳过该行、其余行照常计价；提交路径再用这些错误整体拦截。
+/// 每条明细只取第一个问题，提示保持可操作。
+fn validate_lines(input: &OrderInput) -> Vec<LineError> {
+    let mut errors = Vec::new();
     let mut ids = std::collections::HashSet::new();
     for (index, item) in input.items.iter().enumerate() {
         // 明细级校验同样带行号，前端可定位到具体行。
-        if item.quantity < 1 || item.quantity > 100_000 || !ids.insert(item.product_id) {
-            return Err(Error::line(
+        let first_time = ids.insert(item.product_id);
+        if item.quantity < 1 || item.quantity > 100_000 || !first_time {
+            errors.push(LineError::new(
                 index,
                 item.product_id,
                 "quantity_invalid",
                 "每个商品只录一次，数量须为 1 至 100000 的整数",
             ));
+            continue;
         }
+        let mut text_problem = None;
         for (value, limit, label) in [
             (&item.warehouse, 100, "仓库"),
             (&item.storage_location, 100, "库位"),
@@ -655,34 +680,41 @@ fn validate(input: &OrderInput) -> Result<()> {
             (&item.note, 200, "商品备注"),
         ] {
             if value.chars().count() > limit || value.chars().any(char::is_control) {
-                return Err(Error::line(
-                    index,
-                    item.product_id,
-                    "item_text_invalid",
-                    &format!("{label}不可超过 {limit} 字或包含控制字符"),
-                ));
+                text_problem = Some(format!("{label}不可超过 {limit} 字或包含控制字符"));
+                break;
             }
+        }
+        if let Some(message) = text_problem {
+            errors.push(LineError::new(
+                index,
+                item.product_id,
+                "item_text_invalid",
+                &message,
+            ));
+            continue;
         }
         if !item.auxiliary_quantity.is_empty() && !valid_decimal_quantity(&item.auxiliary_quantity)
         {
-            return Err(Error::line(
+            errors.push(LineError::new(
                 index,
                 item.product_id,
                 "auxiliary_quantity_invalid",
                 "辅助数量须为大于零且不超过 100000 的数字",
             ));
+            continue;
         }
         if !(0..=1_000_000_000).contains(&item.points) {
-            return Err(Error::line(
+            errors.push(LineError::new(
                 index,
                 item.product_id,
                 "points_invalid",
                 "积分数量超出范围",
             ));
+            continue;
         }
         // 手填运费只校验形态与范围，不要求该客户已有运费规则。
         if let Err(message) = manual_freight_cents(item.freight_unit_cents.as_ref()) {
-            return Err(Error::line(
+            errors.push(LineError::new(
                 index,
                 item.product_id,
                 "freight_unit_invalid",
@@ -690,7 +722,7 @@ fn validate(input: &OrderInput) -> Result<()> {
             ));
         }
     }
-    Ok(())
+    errors
 }
 
 fn supported_invoice_rate(rate: u8) -> bool {
@@ -804,6 +836,27 @@ impl FromRef<AppState> for SqlitePool {
     }
 }
 
+/// 试算里的行级降级：该行不参与金额计算，只把原因记进 `line_errors`。
+fn push_line_error(
+    errors: &mut Vec<LineError>,
+    failed: &mut std::collections::BTreeSet<usize>,
+    index: usize,
+    product_id: i64,
+    code: &'static str,
+    message: &str,
+) {
+    failed.insert(index);
+    errors.push(LineError::new(index, product_id, code, message));
+}
+
+/// 提交路径不允许未计价行：试算可以逐行降级用于展示，但提交必须全部行可计价。
+fn ensure_all_lines_priced(snapshot: &Snapshot) -> Result<()> {
+    if snapshot.line_errors.is_empty() {
+        return Ok(());
+    }
+    Err(Error::lines(snapshot.line_errors.clone()))
+}
+
 async fn calculate(
     state: &AppState,
     identity: &Identity,
@@ -881,8 +934,26 @@ async fn calculate(
     let freight_rates = freight::for_customer(&mut policy_read, customer.id).await?;
     policy_read.commit().await?;
     let rebate_bps = rebates.fallback_bps;
-    let mut ids = input_ids;
-    ids.extend(gifts.iter().flatten().map(|rule| rule.gift_product_id));
+    // 先做输入行级校验：销售商品仍按输入批量读取，失败行不再追加加载它的自动赠品；
+    // 缺失的销售商品/赠品在下面按所属行降级，不能把整单拖成 400（Issue #16 复审 P2-2）。
+    let mut line_errors = validate_lines(input);
+    let mut failed = line_errors
+        .iter()
+        .map(|error| error.index)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut ids = Vec::new();
+    for (index, item) in input.items.iter().enumerate() {
+        if !failed.contains(&index) {
+            ids.push(item.product_id);
+        }
+    }
+    ids.extend(
+        gifts
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !failed.contains(index))
+            .filter_map(|(_, rule)| rule.as_ref().map(|rule| rule.gift_product_id)),
+    );
     if let Some(terms) = &input.manual_terms {
         ids.extend(terms.gifts.iter().map(|gift| gift.product_id));
     }
@@ -903,8 +974,48 @@ async fn calculate(
             products.insert(product.id, product);
         }
     }
-    if ids.iter().any(|id| !products.contains_key(id)) {
-        return Err(Error::bad("存在智邦未返回的商品或赠品，请重新选择"));
+    // 缺失的销售商品 / 自动赠品按所属输入行降级；手工赠品没有行归属，单独给整单说明。
+    for (index, item) in input.items.iter().enumerate() {
+        if failed.contains(&index) {
+            continue;
+        }
+        if !products.contains_key(&item.product_id) {
+            push_line_error(
+                &mut line_errors,
+                &mut failed,
+                index,
+                item.product_id,
+                "product_missing",
+                "该商品在智邦档案中已下架或不可见，请移除或重新选择",
+            );
+            continue;
+        }
+        if let Some(rule) = gifts[index].as_ref()
+            && !products.contains_key(&rule.gift_product_id)
+        {
+            push_line_error(
+                &mut line_errors,
+                &mut failed,
+                index,
+                item.product_id,
+                "gift_product_missing",
+                &format!(
+                    "搭赠规则指定的赠品（ID {}）在智邦档案中已不存在，请调整搭赠规则或移除此行",
+                    rule.gift_product_id
+                ),
+            );
+        }
+    }
+    if let Some(gift) = input.manual_terms.as_ref().and_then(|terms| {
+        terms
+            .gifts
+            .iter()
+            .find(|gift| !products.contains_key(&gift.product_id))
+    }) {
+        return Err(Error::bad(&format!(
+            "手工搭赠的商品（ID {}）在智邦档案中已不存在，请移除后重试",
+            gift.product_id
+        )));
     }
     let mut total = 0;
     let mut freight_cents = 0;
@@ -914,18 +1025,24 @@ async fn calculate(
     // 与 lines 一一对应的返利命中，整单优惠分摊、成交价确定后再落行返利。
     let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
     for (index, item) in input.items.iter().enumerate() {
+        if failed.contains(&index) {
+            continue;
+        }
         let p = &products[&item.product_id];
-        // 行级拒绝都带明细行下标，前端可定位到具体行（index 为 items 数组下标，从 0 开始）。
-        let line_error =
-            |code: &'static str, message: &str| Error::line(index, item.product_id, code, message);
-        // 按单位开单：行价格取所选单位的档案价；指定单位价缺失或为零时明确报错。
+        // 按单位开单：行价格取所选单位的档案价；指定单位价缺失或为零时只降级该行。
         let chosen_unit_id = item.unit_id.filter(|id| *id > 0).unwrap_or(p.unit_id);
         let mut sale = if chosen_unit_id != p.unit_id {
-            let unit = p
-                .units
-                .iter()
-                .find(|unit| unit.unit_id == chosen_unit_id)
-                .ok_or_else(|| line_error("unit_unknown", "所选单位不在该商品的销售单位中"))?;
+            let Some(unit) = p.units.iter().find(|unit| unit.unit_id == chosen_unit_id) else {
+                push_line_error(
+                    &mut line_errors,
+                    &mut failed,
+                    index,
+                    item.product_id,
+                    "unit_unknown",
+                    "所选单位不在该商品的销售单位中",
+                );
+                continue;
+            };
             // 客户专属价方案按单位命中：优先取所选单位的方案价，未命中再回退该单位档案价。
             let other_unit_price = p.units.iter().any(|unit| {
                 unit.unit_id != chosen_unit_id && unit.price_cents.is_some_and(|cents| cents > 0)
@@ -949,10 +1066,15 @@ async fn calculate(
                 }
                 catalog::UnitSchemeLookup::Miss(reason) => {
                     if unit.price_cents.is_none_or(|cents| cents <= 0) {
-                        return Err(line_error(
+                        push_line_error(
+                            &mut line_errors,
+                            &mut failed,
+                            index,
+                            item.product_id,
                             "unit_price_missing",
                             "该单位暂无价格，请改选单位",
-                        ));
+                        );
+                        continue;
                     }
                     let mut line = Line::new(p, item.quantity, false, chosen_unit_id);
                     // 档案单位价成交：该行并未按默认单位的方案价计价，
@@ -971,27 +1093,42 @@ async fn calculate(
             }
         } else {
             if p.price_cents == 0 {
-                return Err(line_error(
+                push_line_error(
+                    &mut line_errors,
+                    &mut failed,
+                    index,
+                    item.product_id,
                     "unit_price_missing",
                     "该单位暂无价格，请改选单位；零价商品只能作为搭赠",
-                ));
+                );
+                continue;
             }
             Line::new(p, item.quantity, false, chosen_unit_id)
         };
         if sale.price_cents <= 0 {
-            return Err(line_error(
+            push_line_error(
+                &mut line_errors,
+                &mut failed,
+                index,
+                item.product_id,
                 "unit_price_missing",
                 "销售商品缺少有效成交价，零价商品只能作为搭赠",
-            ));
+            );
+            continue;
         }
         if item.quantity < p.minimum_quantity || item.quantity % p.quantity_multiple != 0 {
-            return Err(line_error(
+            push_line_error(
+                &mut line_errors,
+                &mut failed,
+                index,
+                item.product_id,
                 "quantity_rule",
                 &format!(
                     "{}起订 {} {}，订购数量须为 {} 的倍数",
                     p.name, p.minimum_quantity, p.unit, p.quantity_multiple
                 ),
-            ));
+            );
+            continue;
         }
         if let Some(price) = input.manual_terms.as_ref().and_then(|terms| {
             terms
@@ -1018,8 +1155,20 @@ async fn calculate(
         sale.points = item.points;
         // 手填运费优先于客户运费规则；都没命中时记为「无运费」。
         // 搭赠行不继承来源行的手填值：赠品按赠品商品自己的规则计费。
-        let manual_unit = manual_freight_cents(item.freight_unit_cents.as_ref())
-            .map_err(|message| line_error("freight_unit_invalid", message))?;
+        let manual_unit = match manual_freight_cents(item.freight_unit_cents.as_ref()) {
+            Ok(unit) => unit,
+            Err(message) => {
+                push_line_error(
+                    &mut line_errors,
+                    &mut failed,
+                    index,
+                    item.product_id,
+                    "freight_unit_invalid",
+                    message,
+                );
+                continue;
+            }
+        };
         let (unit_cents, freight_source) = if let Some(unit) = manual_unit {
             (unit, "manual")
         } else if let Some(unit) = freight_rates.get(&item.product_id).copied() {
@@ -1030,33 +1179,29 @@ async fn calculate(
         sale.freight_unit_cents = manual_unit;
         sale.freight_source = freight_source.into();
         sale.freight_cents = unit_cents * item.quantity;
-        freight_cents += sale.freight_cents;
-        let amount = sale.price_cents * item.quantity;
-        let normal = rebates.lines[index].get(&rebate_types::NORMAL);
-        total += amount;
-        if let Some(hit) = normal {
-            // 商品级兜底只由「全部单位」的规则写入：指定单位规则不能代表商品其它单位。
-            if hit.unit_id.is_none() {
-                if let Some(per_unit) = hit.per_unit_cents {
-                    product_rebate_per_unit_cents.insert(item.product_id, per_unit);
-                } else {
-                    product_rebate_bps.insert(item.product_id, hit.rate_bps);
-                }
-            }
-            sale.rule_source = Some(hit.source.clone());
-        }
-        line_hits.push(normal.cloned());
-        lines.push(sale);
+        // 搭赠行先算好再和销售行一起提交：搭赠规则本身不合法时整行降级，
+        // 不能留下「有金额、没赠品」的半行结果。
+        let mut gift_line = None;
         if let Some(rule) = gifts[index].as_ref() {
             let uses = if rule.repeat {
                 (item.quantity / rule.buy_quantity).min(rule.max_uses.unwrap_or(i64::MAX))
             } else {
                 1
             };
-            let quantity = uses
+            let Some(quantity) = uses
                 .checked_mul(rule.gift_quantity)
                 .filter(|n| *n <= 100_000)
-                .ok_or_else(|| line_error("gift_quantity", "搭赠数量超出上限"))?;
+            else {
+                push_line_error(
+                    &mut line_errors,
+                    &mut failed,
+                    index,
+                    item.product_id,
+                    "gift_quantity",
+                    "搭赠数量超出上限",
+                );
+                continue;
+            };
             let gift_product = &products[&rule.gift_product_id];
             // 赠品行用档位指定的礼品单位；没指定时跟随赠品商品自身的默认单位。
             let gift_unit_id = match rule.gift_unit_id {
@@ -1066,13 +1211,18 @@ async fn calculate(
                         .iter()
                         .any(|unit| unit.unit_id == unit_id)
                     {
-                        return Err(line_error(
+                        push_line_error(
+                            &mut line_errors,
+                            &mut failed,
+                            index,
+                            item.product_id,
                             "gift_unit_invalid",
                             &format!(
                                 "搭赠规则指定的赠品单位（ID {}）不属于赠品「{}」的销售单位",
                                 unit_id, gift_product.name
                             ),
-                        ));
+                        );
+                        continue;
                     }
                     unit_id
                 }
@@ -1096,6 +1246,26 @@ async fn calculate(
                 .copied()
                 .unwrap_or(0)
                 * quantity;
+            gift_line = Some(line);
+        }
+        let amount = sale.price_cents * item.quantity;
+        let normal = rebates.lines[index].get(&rebate_types::NORMAL);
+        total += amount;
+        if let Some(hit) = normal {
+            // 商品级兜底只由「全部单位」的规则写入：指定单位规则不能代表商品其它单位。
+            if hit.unit_id.is_none() {
+                if let Some(per_unit) = hit.per_unit_cents {
+                    product_rebate_per_unit_cents.insert(item.product_id, per_unit);
+                } else {
+                    product_rebate_bps.insert(item.product_id, hit.rate_bps);
+                }
+            }
+            sale.rule_source = Some(hit.source.clone());
+        }
+        freight_cents += sale.freight_cents;
+        line_hits.push(normal.cloned());
+        lines.push(sale);
+        if let Some(line) = gift_line {
             freight_cents += line.freight_cents;
             line_hits.push(None);
             lines.push(line);
@@ -1128,14 +1298,20 @@ async fn calculate(
     if freight_cents > 100_000_000_000 {
         return Err(Error::bad("订单运费超出上限"));
     }
-    let discount_cents = match header.discount_mode {
+    let mut discount_cents = match header.discount_mode {
         DiscountMode::Amount => header.discount_value,
         DiscountMode::Rate => {
             ((i128::from(total) * i128::from(header.discount_value) + 5_000) / 10_000) as i64
         }
     };
-    if discount_cents > total {
-        return Err(Error::bad("整单优惠不可超过商品金额"));
+    if line_errors.is_empty() {
+        // 全部行都能计价时才按整单金额判断优惠上限；有未计价行时金额不完整，
+        // 只能先按已计价金额封顶、返回可展示的占位数字，等修复后重新试算再判。
+        if discount_cents > total {
+            return Err(Error::bad("整单优惠不可超过商品金额"));
+        }
+    } else if discount_cents > total {
+        discount_cents = total;
     }
     allocate_discount(&mut lines, discount_cents, total);
     // 行返利必须在整单优惠分摊之后算：返利口径是「成交价×数量 − 分摊优惠」。
@@ -1153,6 +1329,10 @@ async fn calculate(
     // 同一商品同一种类同一单位只保留一条，避免重复行把返利算两遍。
     let mut seen = std::collections::BTreeSet::new();
     for (index, entries) in rebates.lines.iter().enumerate() {
+        // 已降级的行没有成交金额，不把它的规则带进整单返利统计。
+        if failed.contains(&index) {
+            continue;
+        }
         let product_id = line_refs[index].0;
         for (type_id, hit) in entries {
             // 正常返利也要作为行级策略传入：商品级兜底表没法表达「只对某个单位生效的规则」。
@@ -1176,6 +1356,7 @@ async fn calculate(
         &mut product_rebate_bps,
         &mut product_rebate_per_unit_cents,
     );
+    line_errors.sort_by_key(|error| error.index);
     Ok(Snapshot {
         customer_name: customer.name.clone(),
         zhibang_name: customer.name,
@@ -1194,6 +1375,7 @@ async fn calculate(
         total_cents: total - discount_cents,
         freight_cents,
         lines,
+        line_errors,
     })
 }
 
@@ -1460,6 +1642,8 @@ async fn create_order(
         }
     }
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Fresh).await?;
+    // 试算可以逐行降级，但提交必须全部行可计价：服务端重新算过，不信任客户端的部分价格。
+    ensure_all_lines_priced(&snapshot)?;
     if input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
         return Err(Error::conflict(
             "价格、赠品或客户资料已变化，正在更新试算；请等待更新后重试",
@@ -1567,6 +1751,8 @@ async fn create_and_submit(
         }
     }
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Fresh).await?;
+    // 试算可以逐行降级，但提交必须全部行可计价：服务端重新算过，不信任客户端的部分价格。
+    ensure_all_lines_priced(&snapshot)?;
     if input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
         return Err(Error::conflict(
             "价格、优惠、赠品或客户资料已变化，正在更新试算；请等待更新后重试",
@@ -1699,6 +1885,7 @@ async fn resubmit_order(
         }
     }
     let snapshot = calculate(&state, &identity, &edit.input, catalog::CatalogRead::Fresh).await?;
+    ensure_all_lines_priced(&snapshot)?;
     if edit.input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
         return Err(Error::conflict(
             "价格、赠品或客户资料已变化，正在更新试算；请等待更新后重试",

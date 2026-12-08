@@ -2,9 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { canRemoveGiftLine, catalogExcludeFor, collectLineErrors, contractDetailFields, contractDetailOf,
   contractDetailValue, duplicateSaleLineMessage, DUPLICATE_SALE_LINE_MESSAGE,
-  giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals, linePriceState, manualGiftIds, manualPriceDecision,
+  giftContextKey, giftPlaceholderText, giftSwitchPlan, giftUnitHint, giftUnitOf, lineContractTotals,
+  linePriceState, rememberedGiftCount,
+  linePriceText, manualGiftIds, manualPriceDecision,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift,
-  shouldRequestQuote, topLevelErrorText, unitPriceOf, parseFreightInput, freightInputState, freightRequestValue,
+  shouldRequestQuote, submitBlockReason, topLevelErrorText, unitPriceOf, parseFreightInput,
+  freightInputState, freightRequestValue,
   confirmLineGuard,
   lineFreightOf, freightSourceLabel, freightLineText } from './src/order-lines.js'
 
@@ -56,6 +59,143 @@ test('linePriceState 只认本次试算结果，试算失败不回退默认单�
     { pending: true, cents: null })
   assert.deepEqual(linePriceState({ quoteReady: true, quoteStatus: 'ready', quoteLine: { price_cents: null } }),
     { pending: false, cents: null })
+})
+
+test('#16 方案 B：失败行显示「待修复」，合法行不因别的行失败而变「—」', () => {
+  const failed = { code: 'unit_price_missing', message: '该单位暂无价格，请改选单位' }
+  const priced = { product_id: 11, price_cents: 5300 }
+  // 非法行：可读文案 + 原因在行下方，不再是裸「—」。
+  assert.equal(linePriceText({ quoteReady: true, quoteStatus: 'ready', quoteLine: null, lineError: failed }), '待修复')
+  // 合法行：同一个降级响应里照常显示成交单价。
+  assert.equal(linePriceText({ quoteReady: true, quoteStatus: 'ready', quoteLine: priced }), '¥53.00')
+  assert.equal(linePriceText({ quoteReady: true, quoteStatus: 'ready', quoteLine: { price_cents: 0 } }), '¥0.00')
+  // 合法行即使产品带默认单位价也不会凭空显示价格。
+  assert.equal(linePriceText({ quoteReady: false, quoteStatus: 'error', quoteLine: null }), '待试算')
+  assert.equal(linePriceText({ quoteReady: false, quoteStatus: 'loading', quoteLine: null }), '计算中…')
+  assert.equal(linePriceText({ quoteReady: false, quoteStatus: null, quoteLine: null }), '—')
+})
+
+test('#16 方案 B：全部行未计价时搭赠区给占位说明，不整块消失', () => {
+  const allFailed = new Map([[11, { message: '该单位暂无价格，请改选单位' }], [22, { message: '数量非法' }]])
+  const partial = new Map([[22, { message: '数量非法' }]])
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [],
+    items, lineErrorsByProduct: allFailed }), '试算未完成，搭赠明细暂不显示。')
+  // 还有合法行时自动搭赠照常渲染，不占位。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [],
+    items, lineErrorsByProduct: partial }), '')
+  // 有赠品行时永远不占位。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready',
+    giftLines: [{ product_id: 33, gift: true }], items, lineErrorsByProduct: allFailed }), '')
+  // 整单失败时已知手工赠品会给占位；已知上一次试算没有赠品（lastGiftCount: 0）才不占位。
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]), lastGiftCount: 0 }),
+  '试算未完成，搭赠明细暂不显示。')
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set(), lastGiftCount: 0 }), '')
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'loading', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set([33]), lastGiftCount: 0 }), '')
+})
+
+test('#16 复审二：搭赠记忆只对同一客户/商品/数量/单位上下文有效', () => {
+  const base = { customerId: 1, items: [{ product_id: 1, quantity: 1, unit_id: 7 }] }
+  const same = { customerId: 1, items: [{ product_id: 1, quantity: 1, unit_id: 7 }] }
+  // 只改整单优惠 / 地址等不影响赠品资格的输入：上下文相同，记忆保留。
+  assert.equal(giftContextKey(base), giftContextKey(same))
+  // 换客户、改数量、改单位、换商品：上下文不同，记忆必须失效为未知。
+  assert.notEqual(giftContextKey(base), giftContextKey({ customerId: 2, items: base.items }))
+  assert.notEqual(giftContextKey(base),
+    giftContextKey({ customerId: 1, items: [{ product_id: 1, quantity: 10, unit_id: 7 }] }))
+  assert.notEqual(giftContextKey(base),
+    giftContextKey({ customerId: 1, items: [{ product_id: 1, quantity: 1, unit_id: 8 }] }))
+  assert.notEqual(giftContextKey(base),
+    giftContextKey({ customerId: 1, items: [{ product_id: 2, quantity: 1, unit_id: 7 }] }))
+
+  // 三态：未知 null / 已知 0 / 已知正数；上下文不一致一律回到未知。
+  assert.equal(rememberedGiftCount({}), null)
+  assert.equal(rememberedGiftCount({ lastGiftCount: 0 }), null)
+  assert.equal(rememberedGiftCount({ lastGiftCount: 0, lastGiftContext: 'a', currentGiftContext: 'b' }), null)
+  assert.equal(rememberedGiftCount({ lastGiftCount: 0, lastGiftContext: 'a', currentGiftContext: 'a' }), 0)
+  assert.equal(rememberedGiftCount({ lastGiftCount: 2, lastGiftContext: 'a', currentGiftContext: 'a' }), 2)
+  assert.equal(rememberedGiftCount({ lastGiftCount: Number.NaN, lastGiftContext: 'a', currentGiftContext: 'a' }), null)
+})
+
+test('#16 复审二：先无赠品成功 → 改数量且试算失败 → 未知态占位 → 修复恢复', () => {
+  const before = { customerId: 1, items: [{ product_id: 1, quantity: 1, unit_id: 7 }] }
+  const after = { customerId: 1, items: [{ product_id: 1, quantity: 10, unit_id: 7 }] }
+  // 旧上下文成功试算出 0 个自动赠品：同一上下文下整单错误不占位。
+  const knownNone = rememberedGiftCount({ lastGiftCount: 0, lastGiftContext: giftContextKey(before),
+    currentGiftContext: giftContextKey(before) })
+  assert.equal(giftPlaceholderText({ quoteStatus: 'error', items: before.items, lastGiftCount: knownNone }), '')
+  // 改数量后赠品资格可能变化：旧记忆失效为未知，试算失败时必须占位。
+  const unknown = rememberedGiftCount({ lastGiftCount: 0, lastGiftContext: giftContextKey(before),
+    currentGiftContext: giftContextKey(after) })
+  assert.equal(unknown, null)
+  assert.equal(giftPlaceholderText({ quoteStatus: 'error', items: after.items, lastGiftCount: unknown }),
+    '试算未完成，搭赠明细暂不显示。')
+  // 修复优惠并重新试算成功、有自动赠品：赠品行照常渲染，占位消失。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready',
+    giftLines: [{ product_id: 9, gift: true, rule_source: 'all' }], items: after.items }), '')
+})
+
+test('#16 复审二：有赠品客户切到无赠品客户不显示过期占位', () => {
+  const withGifts = { customerId: 1, items: [{ product_id: 1, quantity: 10, unit_id: 7 }] }
+  const noGifts = { customerId: 2, items: [{ product_id: 3, quantity: 1, unit_id: 7 }] }
+  // 旧客户记忆 2 条赠品，切到新客户后上下文不符：不会沿用旧记忆。
+  const carried = rememberedGiftCount({ lastGiftCount: 2, lastGiftContext: giftContextKey(withGifts),
+    currentGiftContext: giftContextKey(noGifts) })
+  assert.equal(carried, null)
+  // 新客户试算成功且确认 0 条自动赠品后，再整单报错不占位。
+  const fresh = rememberedGiftCount({ lastGiftCount: 0, lastGiftContext: giftContextKey(noGifts),
+    currentGiftContext: giftContextKey(noGifts) })
+  assert.equal(giftPlaceholderText({ quoteStatus: 'error', items: noGifts.items, lastGiftCount: fresh }), '')
+})
+
+test('#16 复审二：只改整单优惠不影响赠品记忆', () => {
+  // 客户与明细不变、只有整单优惠变成超额：上下文一致，保留上次「有自动赠品」并继续占位。
+  const context = giftContextKey({ customerId: 1, items: [{ product_id: 1, quantity: 10, unit_id: 7 }] })
+  const remembered = rememberedGiftCount({ lastGiftCount: 2, lastGiftContext: context,
+    currentGiftContext: context })
+  assert.equal(remembered, 2)
+  assert.equal(giftPlaceholderText({ quoteStatus: 'error',
+    items: [{ product_id: 1, quantity: 10, unit_id: 7 }], lastGiftCount: remembered }),
+  '试算未完成，搭赠明细暂不显示。')
+})
+
+test('#16 P2-1：自动搭赠在整单错误时的占位与恢复', () => {
+  const autoGift = { product_id: 33, gift: true, rule_source: 'all' }
+  // 1) 试算成功且有自动搭赠：照常渲染赠品行，不占位。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [autoGift], items }), '')
+  // 2) 输入超过商品金额的整单优惠后后端整单 400：没有赠品行，但按上次成功试算的
+  //    搭赠行数给占位，纯自动搭赠也适用（复审 P2-1 的场景）。
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set(), lastGiftCount: 1 }),
+  '试算未完成，搭赠明细暂不显示。')
+  // 还没有任何成功试算结果时状态未知，自动搭赠无法排除，同样给通用占位。
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set() }),
+  '试算未完成，搭赠明细暂不显示。')
+  // 3) 改回合法优惠、重新试算成功：赠品行恢复，占位消失。
+  assert.equal(giftPlaceholderText({ quoteReady: true, quoteStatus: 'ready', giftLines: [autoGift], items }), '')
+  // 已知上一次试算确认没有赠品时，整单错误不再无端占位。
+  assert.equal(giftPlaceholderText({ quoteReady: false, quoteStatus: 'error', giftLines: [],
+    items, lineErrorsByProduct: new Map(), manualGiftIds: new Set(), lastGiftCount: 0 }), '')
+})
+
+test('#16 方案 B：提交按钮在未计价时保持禁用并给出可读原因', () => {
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', unpricedCount: 1 }),
+    '商品明细中有 1 行未计价，请先修复后再提交')
+  // 未计价优先于其它禁用原因：先让用户修明细。
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', unpricedCount: 1, invoiceReady: false }),
+    '商品明细中有 1 行未计价，请先修复后再提交')
+  // 全部合法时只剩已知原因。
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', invoiceReady: false }),
+    '请选择本单票据类型及税率')
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', needsAddress: true }),
+    '请填写本次订单的收货地址')
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready' }), '')
+  assert.equal(submitBlockReason({ quoteReady: false, quoteStatus: 'error' }), '试算未完成，请先重新试算')
+  assert.equal(submitBlockReason({ quoteReady: false, quoteStatus: 'loading' }), '正在更新订单试算，请稍候')
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', busy: true }), '正在处理，请稍候')
 })
 
 test('priceSourceHint 把方案名/有效期与回退原因收进悬浮提示', () => {

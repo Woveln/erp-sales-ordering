@@ -72,6 +72,96 @@ export function linePriceState({ quoteReady, quoteStatus, quoteLine }) {
 }
 
 /**
+ * 成交单价单元格的文案（Issue #16 方案 B 逐行降级）。
+ * - 行级错误：这一行没有参与计价，给可读的「待修复」而不是裸「—」；
+ * - 试算成功：合法行显示本次试算价，不因为别的行失败变「—」；
+ * - 整单失败：显示「待试算」，配合「重新试算」按钮；
+ * - 试算中：显示「计算中…」。
+ */
+export function linePriceText({ quoteReady = false, quoteStatus = null, quoteLine = null, lineError = null } = {}) {
+  if (lineError) return '待修复'
+  if (quoteReady) {
+    const cents = typeof quoteLine?.price_cents === 'number' ? quoteLine.price_cents : null
+    return cents == null ? '待修复' : moneyText(cents)
+  }
+  if (quoteStatus === 'error') return '待试算'
+  if (quoteStatus === 'waiting' || quoteStatus === 'loading') return '计算中…'
+  return '—'
+}
+
+/**
+ * 影响自动搭赠资格的输入上下文：客户、销售商品、数量与销售单位。
+ * 整单优惠、地址、备注等不改变赠品资格，因此不进入上下文——只改这些时
+ * 仍沿用上次成功试算的搭赠状态（#16 复审二）。
+ */
+export function giftContextKey({ customerId = null, items = [] } = {}) {
+  const customer = customerId == null || customerId === '' ? '' : String(customerId)
+  const lines = (Array.isArray(items) ? items : []).map(item => [
+    Number(item?.product_id) || 0,
+    Number(item?.quantity) || 0,
+    item?.unit_id ?? '',
+  ].join(':'))
+  return customer + '|' + lines.join(',')
+}
+
+/**
+ * 把记忆的搭赠行数解析成三态：null = 当前上下文未知（不能沿用旧记忆），
+ * 0 = 当前上下文已知没有自动赠品，正数 = 当前上下文已知有自动赠品。
+ * 记忆值只有在上下文一致时才有效（#16 复审二）。
+ */
+export function rememberedGiftCount({ lastGiftCount = null, lastGiftContext = null,
+  currentGiftContext = null } = {}) {
+  if (lastGiftContext == null || currentGiftContext == null) return null
+  if (lastGiftContext !== currentGiftContext) return null
+  return Number.isFinite(lastGiftCount) && lastGiftCount >= 0 ? lastGiftCount : null
+}
+
+/**
+ * 搭赠区占位：试算没完成时不能整块消失（Issue #16 的原始现象）。
+ * - 逐行降级且所有销售行都未计价：算不出搭赠，给一行说明；
+ * - 整单失败：按三态 `lastGiftCount` 判断——null（未知）和正数给占位，
+ *   0（已知当前上下文没有自动赠品）不占位；
+ * - 还在试算（waiting/loading）时不占位，避免闪一下。
+ * `lastGiftCount` 必须来自 `rememberedGiftCount`，不能直接用上一次成功试算的数字。
+ */
+export function giftPlaceholderText({ quoteReady = false, quoteStatus = null, giftLines = [],
+  items = [], lineErrorsByProduct = null, manualGiftIds = null, lastGiftCount = null } = {}) {
+  if (Array.isArray(giftLines) && giftLines.length) return ''
+  const failed = lineErrorsByProduct instanceof Map ? lineErrorsByProduct : new Map()
+  if (quoteReady) {
+    const allFailed = items.length > 0 && items.every(item => failed.has(Number(item.product_id)))
+    return allFailed ? '试算未完成，搭赠明细暂不显示。' : ''
+  }
+  if (quoteStatus !== 'error') return ''
+  if (manualGiftIds instanceof Set && manualGiftIds.size > 0) return '试算未完成，搭赠明细暂不显示。'
+  const remembered = Number.isFinite(lastGiftCount) ? lastGiftCount : null
+  if (remembered != null) {
+    return remembered > 0 ? '试算未完成，搭赠明细暂不显示。' : ''
+  }
+  return items.length > 0 ? '试算未完成，搭赠明细暂不显示。' : ''
+}
+
+/**
+ * 提交按钮的禁用原因（Issue #16）：有未计价行时按钮保持禁用并说明原因，
+ * 不能只把按钮变灰。空字符串表示可以提交。
+ */
+export function submitBlockReason({ quoteReady = false, quoteStatus = null, unpricedCount = 0,
+  unplacedCount = 0, invoiceReady = true, busy = false, needsAddress = false,
+  loadingProfile = false, lockedManual = false } = {}) {
+  if (busy) return '正在处理，请稍候'
+  if (unpricedCount > 0) return '商品明细中有 ' + unpricedCount + ' 行未计价，请先修复后再提交'
+  if (unplacedCount > 0) return '有需要处理的明细提示，请先修复后再提交'
+  if (!quoteReady) {
+    return quoteStatus === 'error' ? '试算未完成，请先重新试算' : '正在更新订单试算，请稍候'
+  }
+  if (!invoiceReady) return '请选择本单票据类型及税率'
+  if (loadingProfile) return '正在读取客户资料，请稍候'
+  if (needsAddress) return '请填写本次订单的收货地址'
+  if (lockedManual) return '此单包含手工调价或搭赠，请由有权限的员工继续处理'
+  return ''
+}
+
+/**
  * 价格来源不再用徽标，只靠颜色区分；原因文案收进 title 悬浮提示。
  * 命中客户专属价返回方案名与有效期，档案价返回回退原因。
  */

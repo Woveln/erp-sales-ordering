@@ -5,8 +5,9 @@ import './ui.css'
 import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
-import { collectLineErrors, contractDetailFields, contractDetailOf, duplicateSaleLineMessage, lineContractTotals,
-  linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint, quoteErrorText, removeManualGift } from './order-lines.js'
+import { collectLineErrors, contractDetailFields, contractDetailOf, duplicateSaleLineMessage, giftContextKey,
+  lineContractTotals, linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint,
+  quoteErrorText, rememberedGiftCount, removeManualGift, submitBlockReason } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
@@ -210,6 +211,11 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
   const [quote, setQuote] = useState(null)
   const [quoteResultKey, setQuoteResultKey] = useState('')
   const [quoteStatus, setQuoteStatus] = useState('idle')
+  // 最近一次成功试算里的自动搭赠行数，以及产生它的输入上下文（客户 + 商品/数量/单位）。
+  // 整单失败时搭赠区据此判断要不要给占位；上下文一变记忆就失效为「未知」，
+  // 不会把上一个客户或数量下的赠品状态带过来（#16 复审二）。
+  const [lastGiftCount, setLastGiftCount] = useState(null)
+  const [lastGiftContext, setLastGiftContext] = useState(null)
   const [quoteRetry, setQuoteRetry] = useState(0)
   const [helpOpen, setHelpOpen] = useState(false)
   // 最近一次试算/提交失败带回来的行级错误；能落到行的提示就地显示，不进顶部。
@@ -290,7 +296,29 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
     invoice_type: header.invoice_type,
   })
   const quoteReady = !discount.error && !!quote && quoteStatus === 'ready' && quoteResultKey === quoteKey
-  const { byProduct: lineErrorsByProduct, unplaced: unplacedLineErrors } = collectLineErrors(lineErrors, items)
+  // 逐行降级（Issue #16 方案 B）：试算 200 时以响应里的 line_errors 为准，
+  // 请求失败时的行级错误仍走 state；两种来源都落到同一套行级显示。
+  const quoteLineErrors = quoteReady && Array.isArray(quote?.line_errors) ? quote.line_errors : []
+  const activeLineErrors = quoteReady ? quoteLineErrors : lineErrors
+  const { byProduct: lineErrorsByProduct, unplaced: unplacedLineErrors } = collectLineErrors(activeLineErrors, items)
+  const unpricedCount = lineErrorsByProduct.size
+  // 合计只累计可计价的行：还有未计价行时金额一律显示「待补全」，不给看似确定的合计。
+  const quoteComplete = quoteReady && unpricedCount === 0 && unplacedLineErrors.length === 0
+  const pricedQuantity = quoteReady
+    ? quote.lines.filter(line => !line.gift).reduce((sum, line) => sum + Number(line.quantity || 0), 0)
+    : totalQuantity
+  const giftQuantity = quoteReady
+    ? quote.lines.filter(line => line.gift).reduce((sum, line) => sum + Number(line.quantity || 0), 0)
+    : 0
+  // 自动搭赠资格只由客户 + 商品/数量/单位决定；只改整单优惠、地址等输入时上下文不变，
+  // 保留上次成功试算的赠品记忆（#16 复审二）。
+  const currentGiftContext = giftContextKey({ customerId: currentCustomer?.id ?? customerId, items })
+  const rememberedGifts = rememberedGiftCount({ lastGiftCount, lastGiftContext, currentGiftContext })
+  const submitReason = submitBlockReason({
+    quoteReady, quoteStatus, unpricedCount, unplacedCount: unplacedLineErrors.length,
+    invoiceReady, busy, needsAddress: delivery && !address.trim(), loadingProfile,
+    lockedManual: !canManual && !!previousTerms,
+  })
 
   // 行级错误就地展示：能落到行的错误不进顶部；定位不到行的才回退到顶层文案。
   // 全部归位时保留不同原因的订单级 error，但不再重复首条行级提示（后端会把它同时放在顶层）。
@@ -321,6 +349,9 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         const result = await api('/quote', quoteInput)
         if (!active) return
         setQuote(result)
+        // 只记自动搭赠：手工搭赠由 manualGiftIds 单独判断，不受这里的上下文影响。
+        setLastGiftCount(result.lines.filter(line => line.gift && line.rule_source !== 'manual').length)
+        setLastGiftContext(currentGiftContext)
         setQuoteResultKey(quoteKey)
         setQuoteStatus('ready')
       } catch (err) {
@@ -366,8 +397,16 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
       ...input(), request_id: newId(), items: nextItems.map(lineInput),
       manual_terms: manualTerms.prices.length || manualTerms.gifts.length ? manualTerms : undefined,
     })
-    return result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift
+    const preview = result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift
       && (!gift || line.rule_source === 'manual')) ?? null
+    // 试算逐行降级后，这一行不合法时不会再整单 400：把它的行级原因交给弹窗显示，
+    // 避免把「未计价」误读成「后端没有返回合同明细字段」。
+    if (!preview) {
+      const problem = (Array.isArray(result.line_errors) ? result.line_errors : [])
+        .find(entry => Number(entry.product_id) === id)
+      if (problem?.message) throw new Error(problem.message)
+    }
+    return preview
   }
   function addLineFromDialog({ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents: freightUnitCents,
   baseline_cents: baselineCents, reason }) {
@@ -537,7 +576,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         {unplacedLineErrors.length > 0 && <p className="error inline-line-error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
-            lineErrorsByProduct={lineErrorsByProduct} expandedLines={expandedLines}
+            lineErrorsByProduct={lineErrorsByProduct} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
             manualGiftIds={manualGiftIds(manual)} onRemoveGift={removeGiftLine}
             onToggleDetail={toggleLineDetail} onChangeLine={updateLine}
             onRemove={removeLine} />}
@@ -634,10 +673,12 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
             <option value="immediate">开票</option><option value="deferred">延后开票</option>
           </select></label>
         </div>
-        <dl><div><dt>计价商品</dt><dd>{totalQuantity}</dd></div>
-          <div><dt>搭赠商品</dt><dd>{quoteReady ? quote.lines.filter(l => l.gift).reduce((sum, l) => sum + l.quantity, 0) : '—'}</dd></div></dl>
-        <div className="amount" role="status"><span className="amount-label">合同金额</span><strong>{quoteReady ? yuan(quote.total_cents) : '—'}</strong></div>
-        {quoteReady && <dl><div><dt>商品总额</dt><dd>{yuan(quote.total_cents + quote.discount_cents)}</dd></div>
+        <dl><div><dt>计价商品</dt><dd>{pricedQuantity}</dd></div>
+          <div><dt>搭赠商品</dt><dd>{quoteComplete ? giftQuantity : '—'}</dd></div></dl>
+        <div className="amount" role="status"><span className="amount-label">合同金额</span><strong>{quoteComplete ? yuan(quote.total_cents) : quoteReady ? '待补全' : '—'}</strong></div>
+        {quoteReady && unpricedCount > 0 && <p className="error" role="status">
+          未计价行不计入合计，合同金额待补全；修复后才能提交审核。</p>}
+        {quoteComplete && <dl><div><dt>商品总额</dt><dd>{yuan(quote.total_cents + quote.discount_cents)}</dd></div>
           <div><dt>整单优惠</dt><dd>{yuan(quote.discount_cents)}</dd></div>
           <div><dt>运费参考</dt><dd>{yuan(quote.freight_cents ?? 0)}</dd></div>
           {!customerId && <div><dt>预计返利合计</dt><dd>{yuan(quote.rebate_cents ?? 0)}</dd></div>}
@@ -655,7 +696,7 @@ function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftE
         {draftSaved && <p className="muted" role="status">{draftSaved}</p>}
         {canDraft && <button className="button secondary" disabled={busy || !!discount.error || (!canManual && !!previousTerms) || (!customer && !remark.trim())}
           onClick={saveDraft}>保存草稿</button>}
-        <button className="button primary" disabled={!quoteReady || !invoiceReady || busy || (delivery && loadingProfile) || (!canManual && !!previousTerms)}
+        <button className="button primary" disabled={!!submitReason} title={submitReason || undefined}
           onClick={submitOrder}>
           {canSubmitContract && !returned ? '开单并生成智邦合同' : returned ? '重新提交审核' : '提交审核'} <Icon name="arrow" /></button>
         {onCancel && <button className="button secondary" disabled={busy} onClick={onCancel}>

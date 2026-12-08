@@ -1055,7 +1055,7 @@ async fn unit_pricing_branches_honor_selected_units() {
     assert_eq!(line.price_source.as_deref(), Some("catalog"));
     assert_eq!(snapshot.total_cents, 300);
 
-    // 分支二：指定单位价缺失或为零 → 明确报错提示改选单位。
+    // 分支二：指定单位价缺失或为零 → 该行降级为行级错误，整体仍返回试算。
     let no_price_catalog = catalog::test_catalog_unit_fields(|path, _| {
         if path.starts_with("/v1/price-schemes/lookup") {
             return Ok((StatusCode::OK, miss_lookup_response()));
@@ -1069,41 +1069,42 @@ async fn unit_pricing_branches_honor_selected_units() {
         catalog: no_price_catalog,
         ..state
     };
-    let error = match calculate(
+    let snapshot = calculate(
         &state,
         &identity,
         &input(Some(6)),
         catalog::CatalogRead::Cached,
     )
     .await
-    {
-        Ok(_) => panic!("zero-priced unit must be rejected"),
-        Err(error) => error,
-    };
-    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    .unwrap_or_else(|error| panic!("零价单位应逐行降级而不是整单失败：{}", error.1));
+    assert!(snapshot.lines.is_empty());
+    assert_eq!(snapshot.line_errors.len(), 1);
     assert!(
-        error.1.message.contains("该单位暂无价格，请改选单位"),
+        snapshot.line_errors[0]
+            .message
+            .contains("该单位暂无价格，请改选单位"),
         "{}",
-        error.1
+        snapshot.line_errors[0].message
     );
 
-    // 分支三：未在销售单位字典中的单位 → 拒绝。
-    let error = match calculate(
+    // 分支三：未在销售单位字典中的单位 → 同样只降级该行。
+    let snapshot = calculate(
         &state,
         &identity,
         &input(Some(5)),
         catalog::CatalogRead::Cached,
     )
     .await
-    {
-        Ok(_) => panic!("unknown unit must be rejected"),
-        Err(error) => error,
-    };
+    .unwrap_or_else(|error| panic!("未知单位应逐行降级而不是整单失败：{}", error.1));
+    assert!(snapshot.lines.is_empty());
     assert!(
-        error.1.message.contains("所选单位不在该商品的销售单位中"),
+        snapshot.line_errors[0]
+            .message
+            .contains("所选单位不在该商品的销售单位中"),
         "{}",
-        error.1
+        snapshot.line_errors[0].message
     );
+    assert_eq!(snapshot.line_errors[0].code, "unit_unknown");
 }
 
 #[tokio::test]
@@ -4708,10 +4709,10 @@ async fn two_product_router() -> (Router, String) {
     (router, format!("sales_session={token}"))
 }
 
-/// 试算被拒时必须在响应里给出行级定位：顶层 error 保持旧前端兼容，
-/// line_errors 指出具体 items 下标（0 起）、商品与错误码。
+/// 试算逐行降级：一行合法 + 一行零价时返回 200，合法行照常给价，
+/// line_errors 只指向失败行；整单提交仍被 400 拦下（见下方提交测试）。
 #[tokio::test]
-async fn quote_rejects_with_line_errors_pointing_at_the_offending_row() {
+async fn quote_degrades_zero_price_line_and_keeps_priced_rows() {
     let (router, cookie) = two_product_router().await;
     let response = respond_with_cookie(
         &router,
@@ -4722,17 +4723,27 @@ async fn quote_rejects_with_line_errors_pointing_at_the_offending_row() {
             "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
             "items": [
                 {"product_id": 1, "quantity": 2, "unit_id": 368},
-                // 商品 2 的 369「包」没有档案价：第 2 行（下标 1）应被单独指出。
+                // 商品 2 的 369「包」没有档案价：第 2 行（下标 1）单独降级。
                 {"product_id": 2, "quantity": 1, "unit_id": 369}
             ]
         })),
         Some(&cookie),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["error"], "该单位暂无价格，请改选单位");
+    assert!(
+        body.get("error").is_none(),
+        "试算降级不应再返回顶层错误：{body}"
+    );
+    let lines = body["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "只有合法行参与计价：{body}");
+    assert_eq!(lines[0]["product_id"], 1);
+    assert_eq!(lines[0]["price_cents"], 15000);
+    assert_eq!(lines[0]["unit"], "件");
+    assert!(lines[0]["contract_detail"].is_object(), "{body}");
+    assert_eq!(body["total_cents"], 30000);
     let line_errors = body["line_errors"]
         .as_array()
         .unwrap_or_else(|| panic!("缺少 line_errors：{body}"));
@@ -4743,25 +4754,257 @@ async fn quote_rejects_with_line_errors_pointing_at_the_offending_row() {
     assert_eq!(line_errors[0]["message"], "该单位暂无价格，请改选单位");
 }
 
-/// 所选单位不在商品销售单位字典里时，同样给出行号与可操作提示。
+/// 所有行都非法时返回 200 + 空 lines + line_errors，而不是 500/整单 400。
+#[tokio::test]
+async fn quote_all_lines_unpriced_returns_empty_lines_with_errors() {
+    let (router, cookie) = two_product_router().await;
+    let response = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [{"product_id": 2, "quantity": 1, "unit_id": 369}]
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["lines"].as_array().unwrap().len(), 0, "{body}");
+    assert_eq!(body["line_errors"][0]["code"], "unit_price_missing");
+    assert_eq!(body["total_cents"], 0);
+}
+
+/// 数量非法的行同样降级：合法行照常计价，非法行带行号原因。
+#[tokio::test]
+async fn quote_degrades_invalid_quantity_line() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[1].quantity = 0;
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("数量非法应逐行降级：{}", error.1));
+    assert_eq!(snapshot.lines.len(), 1);
+    assert_eq!(snapshot.lines[0].product_id, 1);
+    assert_eq!(snapshot.total_cents, 30000);
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].index, 1);
+    assert_eq!(snapshot.line_errors[0].product_id, 2);
+    assert_eq!(snapshot.line_errors[0].code, "quantity_invalid");
+}
+
+/// 失效的销售商品（智邦未返回档案）只降级所属行，合法行照常计价。
+#[tokio::test]
+async fn quote_degrades_missing_sale_product_line() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[1].product_id = 99999;
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("失效商品应逐行降级：{}", error.1));
+    assert_eq!(snapshot.lines.len(), 1);
+    assert_eq!(snapshot.lines[0].product_id, 1);
+    assert_eq!(snapshot.total_cents, 30000);
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].index, 1);
+    assert_eq!(snapshot.line_errors[0].product_id, 99999);
+    assert_eq!(snapshot.line_errors[0].code, "product_missing");
+}
+
+/// 失效的自动赠品只降级所属行；该行已因别的原因失败时，不能把整单拖成 400。
+#[tokio::test]
+async fn quote_skips_gift_product_of_already_failed_line() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    sqlx::query(
+        "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+         VALUES ('all', NULL, 2, 0, ?, 1, 1, 'manual', 'fixture', '2026-12-04T00:00:00+08:00')",
+    )
+    .bind(r#"[{"buy_quantity":2,"gift_product_id":99999,"gift_quantity":1,"label":"失效赠品"}]"#)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items[1].quantity = 2;
+    // 第二行手填运费非法：只应降级这一行，它命中的失效赠品不能触发整单 400。
+    input.items[1].freight_unit_cents = Some(ManualCents::Int(-1));
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("失效赠品属于已失败行时不应整单拒绝：{}", error.1));
+    assert_eq!(snapshot.lines.len(), 1);
+    assert_eq!(snapshot.lines[0].product_id, 1);
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].index, 1);
+    assert_eq!(snapshot.line_errors[0].code, "freight_unit_invalid");
+}
+
+/// 合格行命中的自动赠品已下架：降级该行并说明是哪个赠品，不整单 400。
+#[tokio::test]
+async fn quote_degrades_line_with_missing_gift_product() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    sqlx::query(
+        "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+         VALUES ('all', NULL, 1, 0, ?, 1, 1, 'manual', 'fixture', '2026-12-04T00:00:00+08:00')",
+    )
+    .bind(r#"[{"buy_quantity":1,"gift_product_id":99999,"gift_quantity":1,"label":"失效赠品"}]"#)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items.truncate(1);
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("失效自动赠品应逐行降级：{}", error.1));
+    assert!(snapshot.lines.is_empty());
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].index, 0);
+    assert_eq!(snapshot.line_errors[0].code, "gift_product_missing");
+    let message = &snapshot.line_errors[0].message;
+    assert!(
+        message.contains("99999") && message.contains("赠品"),
+        "{message}"
+    );
+}
+
+/// 手工搭赠的商品已下架：没有所属输入行，给订单级明确说明。
+#[tokio::test]
+async fn quote_rejects_missing_manual_gift_with_explicit_reason() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "手工搭赠失效商品".into(),
+        prices: Vec::new(),
+        gifts: vec![manual_terms::Gift {
+            product_id: 99999,
+            quantity: 1,
+            source_product_id: None,
+        }],
+    });
+    let error = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("手工赠品失效必须拒绝"));
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(
+        error.1.message.contains("手工搭赠") && error.1.message.contains("99999"),
+        "{}",
+        error.1.message
+    );
+}
+
+/// HTTP 层同样逐行降级：合法行 200 + 价格，失效商品行只出现在 line_errors。
+#[tokio::test]
+async fn quote_over_http_degrades_missing_product_line() {
+    let (router, cookie) = two_product_router().await;
+    let response = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [
+                {"product_id": 1, "quantity": 2, "unit_id": 368},
+                {"product_id": 99999, "quantity": 1}
+            ]
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["lines"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["lines"][0]["product_id"], 1);
+    assert_eq!(body["lines"][0]["price_cents"], 15000);
+    assert_eq!(body["line_errors"][0]["index"], 1);
+    assert_eq!(body["line_errors"][0]["code"], "product_missing");
+}
+
+/// 只与整单有关的错误（整单优惠超过商品金额）仍是 400，不逐行降级。
+#[tokio::test]
+async fn quote_keeps_order_level_discount_error() {
+    let (router, cookie) = two_product_router().await;
+    let response = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {
+                "invoice_type": "自定义单据票种", "invoice_tax_rate": 13,
+                "discount_mode": "amount", "discount_value": 99999999
+            },
+            "items": [{"product_id": 1, "quantity": 2, "unit_id": 368}]
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"], "整单优惠不可超过商品金额");
+    assert!(body.get("line_errors").is_none(), "{body}");
+}
+
+/// 提交路径语义不变：存在未计价行时 400 + line_errors，不写订单。
+#[tokio::test]
+async fn order_submit_still_rejects_unpriced_lines() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let token = state.auth.issue(identity).await;
+    let db = state.db.clone();
+    let router = app(state, PathBuf::from("web/dist"));
+    let response = respond_with_cookie(
+        &router,
+        "/api/orders",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [
+                {"product_id": 1, "quantity": 2, "unit_id": 368},
+                {"product_id": 2, "quantity": 1, "unit_id": 369}
+            ]
+        })),
+        Some(&format!("sales_session={token}")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["line_errors"][0]["code"], "unit_price_missing");
+    assert_eq!(body["line_errors"][0]["index"], 1);
+    let orders: i64 = sqlx::query_scalar("SELECT count(*) FROM orders")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(orders, 0);
+}
+
+/// 所选单位不在商品销售单位字典里时，同样给出行号与可操作提示（逐行降级）。
 #[tokio::test]
 async fn unknown_unit_reports_line_index() {
     let (state, identity) = two_product_state(two_product_unit_catalog()).await;
-    let error = calculate(
+    let snapshot = calculate(
         &state,
         &identity,
         &two_line_input([Some(368), Some(999)]),
         catalog::CatalogRead::Cached,
     )
     .await
-    .err()
-    .unwrap_or_else(|| panic!("未知单位必须拒绝"));
-    assert_eq!(error.0, StatusCode::BAD_REQUEST);
-    assert_eq!(error.1.message, "所选单位不在该商品的销售单位中");
-    assert_eq!(error.1.line_errors.len(), 1);
-    assert_eq!(error.1.line_errors[0].index, 1);
-    assert_eq!(error.1.line_errors[0].product_id, 2);
-    assert_eq!(error.1.line_errors[0].code, "unit_unknown");
+    .unwrap_or_else(|error| panic!("未知单位应逐行降级：{}", error.1));
+    assert_eq!(snapshot.lines.len(), 1);
+    assert_eq!(snapshot.lines[0].product_id, 1);
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].index, 1);
+    assert_eq!(snapshot.line_errors[0].product_id, 2);
+    assert_eq!(snapshot.line_errors[0].code, "unit_unknown");
+    assert_eq!(
+        snapshot.line_errors[0].message,
+        "所选单位不在该商品的销售单位中"
+    );
 }
 
 /// 方案已过期时按档案价成交，并给出与「未覆盖单位」不同的可操作说明。
@@ -4969,17 +5212,22 @@ async fn manual_line_freight_rejects_invalid_values() {
             Some(&cookie),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{value}");
+        // 手填运费只影响这一行：试算降级为 200 + line_errors，仍不写订单。
+        assert_eq!(response.status(), StatusCode::OK, "{value}");
         let body: Value =
             serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert!(
-            body["error"].as_str().unwrap().contains(message),
+            body["line_errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
             "{value}: {}",
-            body["error"]
+            body["line_errors"]
         );
         assert_eq!(body["line_errors"][0]["code"], "freight_unit_invalid");
         assert_eq!(body["line_errors"][0]["index"], 0);
+        assert_eq!(body["lines"].as_array().unwrap().len(), 0, "{value}");
     }
     let orders: i64 = sqlx::query_scalar("SELECT count(*) FROM orders")
         .fetch_one(&db)
@@ -5045,10 +5293,13 @@ async fn legacy_snapshot_without_freight_source_reads_as_none() {
     .unwrap();
     assert_eq!(snapshot.lines[0].freight_source, "none");
     assert_eq!(snapshot.lines[0].freight_unit_cents, None);
+    // 旧快照没有 line_errors 字段：读回为空数组，回写时也不输出该字段。
+    assert!(snapshot.line_errors.is_empty());
     // 回写时只补来源字段，手填值是空的，旧快照仍然可以原样读回和比较。
     let value = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(value["lines"][0]["freight_source"], "none");
     assert!(value["lines"][0].get("freight_unit_cents").is_none());
+    assert!(value.get("line_errors").is_none());
 }
 
 #[tokio::test]
@@ -6057,23 +6308,22 @@ async fn gift_tier_repeat_and_max_uses_apply_per_unit() {
 async fn gift_tier_gift_unit_outside_product_units_is_rejected() {
     let (state, identity) = rule_units_fixture().await;
     save_unit_tiers(&state, vec![tier(10, 2, None, Some(99))]).await;
-    let error = match calculate(
+    let snapshot = calculate(
         &state,
         &identity,
         &unit_rule_input(vec![unit_item(1, 6, 10)]),
         catalog::CatalogRead::Cached,
     )
     .await
-    {
-        Ok(_) => panic!("赠品单位不属于赠品商品时必须拒绝"),
-        Err(error) => error,
-    };
-    assert_eq!(error.0, StatusCode::BAD_REQUEST);
-    assert_eq!(error.1.line_errors[0].code, "gift_unit_invalid");
+    .unwrap_or_else(|error| panic!("赠品单位错误应逐行降级：{}", error.1));
+    // 搭赠规则不合法时整行降级，不留下「有金额、没赠品」的半行结果。
+    assert!(snapshot.lines.is_empty());
+    assert_eq!(snapshot.line_errors.len(), 1);
+    assert_eq!(snapshot.line_errors[0].code, "gift_unit_invalid");
+    let message = &snapshot.line_errors[0].message;
     assert!(
-        error.1.message.contains("赠品") && error.1.message.contains("99"),
-        "{}",
-        error.1.message
+        message.contains("赠品") && message.contains("99"),
+        "{message}"
     );
 }
 
