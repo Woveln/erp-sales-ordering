@@ -18,8 +18,8 @@ import { snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orde
 import { OrderEntryHelp } from './order-entry-help.jsx'
 import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
-import { businessTypeOptionsState, effectiveBusinessType, giftInput, restoredBusinessType,
-  salesItemInput, snapshotLineBusinessType, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
+import { businessTypeOptionsState, effectiveBusinessType, giftInput, orderItemsInput,
+  restoredSalesItems, salesItemInput, snapshotLineBusinessType, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
@@ -162,17 +162,10 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [addressEdit, setAddressEdit] = useState(draft?.address ?? copyFrom?.snapshot.address ?? null)
   const [deliveryMethod, setDeliveryMethod] = useState(draft?.delivery_method ?? copyFrom?.snapshot.delivery_method ?? 'delivery')
   const [freightMode, setFreightMode] = useState(draft?.freight_mode ?? copyFrom?.snapshot.freight_mode ?? '')
-  const [items, setItems] = useState(() => (draft?.items ?? copyFrom?.snapshot.lines ?? [])
-    .filter(line => !line.gift).map(line => ({
-      product_id: line.product_id, product: line, quantity: line.quantity, fromSnapshot: true,
-      unit_id: line.unit_id ?? null,
-      // 草稿/复制/退回重提沿用已存业务类型；旧数据没有该字段时正常行按「正常」。
-      business_type: restoredBusinessType(line),
-      // 草稿/复制开单保留手填的每单位运费；快照里没有这个字段时按规则计算（null）。
-      freight_unit_cents: line.freight_unit_cents ?? null,
-      note: line.note ?? '', points: line.points ?? 0,
-      row_key: line.row_key ?? newRowKey(),
-    })))
+  // 草稿恢复/复制/退回重提共用同一映射：每行 business_type 与手填运费原样恢复，
+  // 旧数据没有业务类型时正常行按「正常」。row_key 缺失时补发，保证行身份稳定。
+  const [items, setItems] = useState(() => restoredSalesItems(draft?.items ?? copyFrom?.snapshot.lines ?? [])
+    .map(item => ({ ...item, row_key: item.row_key ?? newRowKey() })))
   const restoredKey = items.map(item => item.product_id).join(',')
   // 草稿恢复/复制开单时快照行不含销售单位字典，按商品重新拉取详情补全，
   // 单条失败保留原条目，不阻断整体恢复。
@@ -306,7 +299,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     header: headerInput(), address: delivery ? address : '',
     delivery_method: deliveryMethod || undefined,
     freight_mode: freightMode || undefined,
-    items: items.map(itemInput), remark,
+    items: orderItemsInput(items), remark,
     manual_terms: manualInput(),
   })
   const canQuote = !!currentCustomer && items.length > 0 && !discount.error

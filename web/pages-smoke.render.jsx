@@ -182,6 +182,35 @@ export function renderOrderEditorCopy() {
     onSaved={() => {}} />)
 }
 
+// 草稿恢复 / 退回重提：真正从 OrderEditor 的 draftEntry / returned 入口恢复已存值。
+const restoreSourceLine = { product_id: 1, quantity: 10, name: '餐盒 A', code: 'P001', unit: '箱',
+  price_cents: 12345, business_type: '促销', note: '', points: 0 }
+const restoreManualTerms = { reason: '客户临时议价', prices: [], gifts: [
+  { product_id: 3, quantity: 2, source_product_id: null, business_type: '补损' },
+] }
+
+export function renderOrderEditorDraftRestore() {
+  const draftEntry = { id: 'draft-1', revision: 'rev-1', draft: {
+    order_number: 'SO-DRAFT-1', customer_id: 1, customer_name: '禾川商贸（模拟）',
+    address: '测试地址', delivery_method: 'delivery', freight_mode: '', remark: '',
+    header: { salesperson: '张三', business_type: '正常' },
+    items: [restoreSourceLine], manual_terms: restoreManualTerms,
+  } }
+  return renderToString(<OrderEditor draftEntry={draftEntry} canDraft canManual customerId={null}
+    onSaved={() => {}} onCancel={() => {}} />)
+}
+
+export function renderOrderEditorReturnedRestore() {
+  const returned = { order: { id: 9, number: 'SO-OLD-1', customer_id: 1, return_revision: 1, remark: '' },
+    snapshot: {
+      customer_name: '禾川商贸（模拟）', address: '测试地址', delivery_method: 'delivery',
+      freight_mode: '', header: { salesperson: '张三', business_type: '正常' },
+      lines: [restoreSourceLine], manual_terms: restoreManualTerms,
+    } }
+  return renderToString(<OrderEditor returned={returned} canManual customerId={null}
+    onSaved={() => {}} onCancel={() => {}} />)
+}
+
 // ---------- 明细行业务类型：接口选项、默认值、手工/自动搭赠与降级提示 ----------
 const businessTypeOptions = ['正常', '赠送', '样品', '促销', '客情关系', '补损', '市场活动', '展会样品']
   .map(value => ({ value, label: value }))

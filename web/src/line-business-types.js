@@ -79,6 +79,25 @@ export function restoredBusinessType(line) {
 }
 
 /**
+ * 草稿/订单快照行 → 开单 items 的恢复映射（正常行）。
+ * 每行 business_type 必须随行恢复；row_key 缺失时由调用方补，保持既有行身份逻辑。
+ */
+export function restoredSalesItems(lines) {
+  return (Array.isArray(lines) ? lines : []).filter(line => !line?.gift).map(line => ({
+    product_id: line.product_id,
+    product: line,
+    quantity: line.quantity,
+    fromSnapshot: true,
+    unit_id: line.unit_id ?? null,
+    business_type: restoredBusinessType(line),
+    freight_unit_cents: line.freight_unit_cents ?? null,
+    note: line.note ?? '',
+    points: line.points ?? 0,
+    row_key: line.row_key,
+  }))
+}
+
+/**
  * 下拉的候选值：当前选项里没有该行的历史值时，补一条不可选中的旧值排在最前，
  * 让用户看到「原值是什么、为什么发不出去」而不是被下拉静默改成第一项。
  */
@@ -151,6 +170,11 @@ export function giftInput(gift = {}) {
     source_product_id: gift.source_product_id ?? null,
     ...(stored ? { business_type: stored } : {}),
   }
+}
+
+/** 试算/提交共用的 items[] 构造：恢复后的行也走同一口径，避免某条请求漏带业务类型。 */
+export function orderItemsInput(items) {
+  return (Array.isArray(items) ? items : []).map(salesItemInput)
 }
 
 /** 搭赠行的展示值：手工值优先，其次试算行/合同明细里的值，最后默认「赠送」。 */

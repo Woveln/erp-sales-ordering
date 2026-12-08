@@ -13,7 +13,8 @@ import { BRIDGED_DETAIL_STATUS, canRemoveGiftLine, catalogExcludeFor, collectLin
   lineFreightOf, freightSourceLabel, freightLineText } from './src/order-lines.js'
 import { FALLBACK_BUSINESS_TYPES, businessTypeChoices, businessTypeNotice,
   businessTypeOptionsState, businessTypeSelection, effectiveBusinessType, giftBusinessTypeOf, giftInput,
-  normalizeBusinessTypeOptions, restoredBusinessType, salesItemInput, snapshotLineBusinessType
+  normalizeBusinessTypeOptions, orderItemsInput, restoredBusinessType, restoredSalesItems,
+  salesItemInput, snapshotLineBusinessType
 } from './src/line-business-types.js'
 
 const items = [
@@ -713,6 +714,24 @@ test('草稿/复制订单恢复的行值随试算与提交入参带上', () => {
   const legacy = { product_id: 1, quantity: 2,
     business_type: restoredBusinessType({ product_id: 1 }) }
   assert.equal(salesItemInput(legacy).business_type, '正常')
+})
+
+test('草稿恢复与退回重提的行值进入试算/提交 items[]', () => {
+  // 与 OrderEditor 相同的生产链：restoredSalesItems（UI 恢复映射）→ orderItemsInput
+  // （/api/quote 与 /api/orders 共用的 items[]）。
+  const draftLine = { product_id: 1, quantity: 10, business_type: '促销', row_key: 'draft-row' }
+  const draftItems = restoredSalesItems([draftLine, { product_id: 9, quantity: 1, gift: true }])
+  assert.equal(draftItems.length, 1, '搭赠行不占 items')
+  assert.equal(draftItems[0].row_key, 'draft-row')
+  assert.equal(JSON.parse(JSON.stringify(orderItemsInput(draftItems)))[0].business_type, '促销')
+
+  const returnedLine = { product_id: 1, quantity: 10, business_type: '补损' }
+  const returnedItems = restoredSalesItems([returnedLine])
+  assert.equal(JSON.parse(JSON.stringify(orderItemsInput(returnedItems)))[0].business_type, '补损')
+
+  // 旧草稿/旧快照没有该字段时正常行按「正常」提交，不会被写成空。
+  const legacyItems = restoredSalesItems([{ product_id: 1, quantity: 1 }])
+  assert.equal(orderItemsInput(legacyItems)[0].business_type, '正常')
 })
 
 test('手工搭赠行只在有值时带 business_type，旧草稿请求形状不变', () => {

@@ -167,6 +167,35 @@ test('明细业务类型：选项来自接口，正常行默认正常、手工�
   assert.doesNotMatch(html, /aria-label="自动赠品盘业务类型"/)
 })
 
+test('草稿恢复 UI 入口保留每行业务类型与手工搭赠类型', () => {
+  const html = ui.renderOrderEditorDraftRestore()
+  assert.match(html, /草稿历史编号：SO-DRAFT-1/)
+  // 草稿恢复的销售行按已存「促销」选中（SSR 尚未拉到选项，显示为保留的旧值）。
+  assert.match(html, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
+  assert.match(html, /搭赠 1 行/)
+  assert.match(html, /搭赠业务类型：(<!-- -->)?补损/)
+})
+
+test('退回重提 UI 入口保留每行业务类型与手工搭赠类型', () => {
+  const html = ui.renderOrderEditorReturnedRestore()
+  assert.match(html, /原单号：SO-OLD-1 · 重提沿用原号/)
+  assert.match(html, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
+  assert.match(html, /搭赠 1 行/)
+  assert.match(html, /搭赠业务类型：(<!-- -->)?补损/)
+})
+
+test('开单请求路径：恢复映射带 business_type，试算/提交/草稿都走同一构造', () => {
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  const lineTypes = readFileSync(new URL('./src/line-business-types.js', import.meta.url), 'utf8')
+  // 草稿/退回重提/复制共用的恢复映射在模块里保留每行 business_type。
+  assert.match(lineTypes, /business_type: restoredBusinessType\(line\)/)
+  assert.match(source, /const \[items, setItems\] = useState\(\(\) => restoredSalesItems\(draft\?\.items \?\? copyFrom\?\.snapshot\.lines/)
+  // 试算与提交共用 input() 的 orderItemsInput(items)；草稿保存用同一行构造 salesItemInput。
+  assert.match(source, /const itemInput = salesItemInput/)
+  assert.match(source, /items: orderItemsInput\(items\)/)
+  assert.match(source, /items: items\.map\(item => \(\{ \.\.\.salesItemInput\(item\)/)
+})
+
 test('复制开单从 repeated 恢复销售行与手工搭赠及其业务类型', () => {
   // 真正走 OrderEditor 的复制开单入口（repeated），不是只调 editTerms 纯函数：
   // 修复前 previousTerms 只读 draft/returned，手工搭赠摘要与类型都不会出现。
