@@ -22,6 +22,12 @@ const CONTRACT_PAGE_SIZE: usize = 50;
 const PRICE_LOOKUP_CONCURRENCY: usize = 4;
 /// 连接测试打受鉴权的只读端点：既能证明接口连通，也能真正校验 Bridge 令牌。
 const PROBE_PATH: &str = "/v1/session";
+/// 智邦合同明细「业务类型」下拉选项：Bridge 从合同添加页实时解析，
+/// 本进程内短缓存 60 秒，避免开单页每次交互都打 Bridge。
+const BUSINESS_TYPE_OPTIONS_PATH: &str = "/v1/fields/sysIcusIInheritIdIidI4102/options";
+const BUSINESS_TYPE_OPTIONS_TTL_SECS: u64 = 60;
+/// 从没成功过的失败结果短暂缓存：冷启动/上游故障时避免并发请求串行重复抓取。
+const BUSINESS_TYPE_OPTIONS_FAILURE_TTL_SECS: u64 = 15;
 
 /// 档案读请求统一以 gateway 身份发出：移动端接口约定的空字符串 session 表示
 /// 由 zhibang-bridge 代入网关凭据；员工会话只用于合同新增及其回查。
@@ -176,6 +182,33 @@ impl Catalog {
         }
     }
 
+    /// 业务类型下拉选项：优先本进程 60 秒缓存，其次实时读 Bridge
+    /// `GET /v1/fields/{dbname}/options`；Bridge 失败时按上次成功值/固定兜底降级，
+    /// 不返回错误状态，避免挡开单。`refresh` 透传 Bridge 的管理员手工刷新。
+    pub(super) async fn business_type_options(&self, refresh: bool) -> BusinessTypeOptions {
+        match self {
+            Self::Live(live) => live.business_type_options(refresh).await,
+            // Demo/未配置没有 Bridge：直接给出现状默认两项，开单页仍能展示下拉。
+            _ => BusinessTypeOptions::degraded(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_business_type_options_ttl(&self, seconds: u64) {
+        if let Self::Live(live) = self {
+            live.business_type_options_ttl_secs
+                .store(seconds, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_business_type_options_failure_ttl(&self, seconds: u64) {
+        if let Self::Live(live) = self {
+            live.business_type_options_failure_ttl_secs
+                .store(seconds, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn zhibang_url(&self) -> Option<String> {
         match self {
             Self::Live(live) => live.url(),
@@ -188,6 +221,7 @@ impl Catalog {
             Self::Live(live) => {
                 live.set_url(value)?;
                 live.directory.clear_snapshots().await;
+                live.clear_business_type_options().await;
                 Ok(())
             }
             _ => Err(unconfigured()),
@@ -650,6 +684,49 @@ fn bridge_envelope_error(code: &str, error: &Value) -> Error {
     }
 }
 
+/// 解析 Bridge `GET /v1/fields/{dbname}/options` 的 200 响应：
+/// `{ok:true, options:[{value,label}], fetched_at, stale}`。选项为空或形状不符按失败处理，
+/// 由调用方决定回退上次成功值还是固定兜底。
+fn parse_business_type_options(
+    value: &Value,
+) -> Result<(Vec<BusinessTypeOption>, Option<String>, bool)> {
+    let Some(rows) = value.get("options").and_then(Value::as_array) else {
+        return Err(upstream("Bridge 业务类型选项响应缺少 options"));
+    };
+    let mut options = Vec::new();
+    for row in rows {
+        let Some(value) = row
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.chars().count() <= 50)
+        else {
+            continue;
+        };
+        let label = row
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(value);
+        options.push(BusinessTypeOption {
+            value: value.to_owned(),
+            label: label.to_owned(),
+        });
+    }
+    if options.is_empty() {
+        return Err(upstream("Bridge 业务类型选项为空"));
+    }
+    let fetched_at = value
+        .get("fetched_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let stale = value.get("stale").and_then(Value::as_bool).unwrap_or(false);
+    Ok((options, fetched_at, stale))
+}
+
 pub(super) struct LiveCatalog {
     base: RwLock<String>,
     pub(super) launch_catalog_fields: Option<String>,
@@ -663,6 +740,12 @@ pub(super) struct LiveCatalog {
     /// 价格方案展平结果缓存（60 秒 TTL），避免关键字输入时反复抓取明细。
     pub(super) scheme_rows_cache:
         tokio::sync::RwLock<Option<crate::price_schemes::SchemeRowsCache>>,
+    /// 业务类型下拉选项状态：成功值 60 秒 TTL，冷启动失败另做短暂负缓存。
+    business_type_options: tokio::sync::Mutex<BusinessTypeOptionsState>,
+    /// 缓存 TTL 秒数：生产固定 60，单测可调小以验证过期重取。
+    business_type_options_ttl_secs: std::sync::atomic::AtomicU64,
+    /// 无成功值时的失败负缓存秒数：生产固定 15，单测可调小。
+    business_type_options_failure_ttl_secs: std::sync::atomic::AtomicU64,
     directory: super::directory::Directory,
     shipment: Option<shipment::Configuration>,
     bridge_token: Option<String>,
@@ -771,6 +854,70 @@ struct PriceSchemeEnvelope {
 }
 
 type ProductQuery = (String, i64, Vec<i64>, String);
+
+/// 一个业务类型下拉选项：`value` 写入智邦 4102，`label` 给界面展示。
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct BusinessTypeOption {
+    pub(super) value: String,
+    pub(super) label: String,
+}
+
+/// `GET /api/business-type-options` 的响应：
+/// - 正常/上次成功值：`options` + `fetched_at`，后者可能标注 `stale: true`；
+/// - 从未成功：`options` 只含正常/赠送兜底，并带 `degraded: true`，HTTP 仍为 200。
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub(super) struct BusinessTypeOptions {
+    pub(super) options: Vec<BusinessTypeOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) fetched_at: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub(super) stale: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub(super) degraded: bool,
+    /// 本次结果是否直接来自 Bridge（不是进程内缓存/负缓存）；用于只在真正
+    /// 抓取成功后持久化最近成功列表，避免每次试算都写设置表。
+    #[serde(skip)]
+    pub(super) from_upstream: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl BusinessTypeOptions {
+    /// Bridge 从没成功过的兜底：只保留现状默认两项，保证开单不被 5xx 挡住。
+    pub(super) fn degraded() -> Self {
+        Self {
+            options: ["正常", "赠送"]
+                .into_iter()
+                .map(|value| BusinessTypeOption {
+                    value: value.to_owned(),
+                    label: value.to_owned(),
+                })
+                .collect(),
+            fetched_at: None,
+            stale: false,
+            degraded: true,
+            from_upstream: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct BusinessTypeOptionsState {
+    cache: Option<BusinessTypeOptionsCache>,
+    /// 最近一次抓取失败时间；无成功值时的负缓存依据。
+    failed_at: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone)]
+struct BusinessTypeOptionsCache {
+    options: Vec<BusinessTypeOption>,
+    fetched_at: Option<String>,
+    /// 最近一次 Bridge 应答本身是否标记 stale（它自己保留了上次好值）。
+    stale: bool,
+    stored_at: tokio::time::Instant,
+}
 
 #[derive(Default)]
 struct CatalogQueryCache {
@@ -903,6 +1050,13 @@ fn test_catalog_policy_fields(
         connection_settings: Default::default(),
         query_cache: Default::default(),
         scheme_rows_cache: Default::default(),
+        business_type_options: Default::default(),
+        business_type_options_ttl_secs: std::sync::atomic::AtomicU64::new(
+            BUSINESS_TYPE_OPTIONS_TTL_SECS,
+        ),
+        business_type_options_failure_ttl_secs: std::sync::atomic::AtomicU64::new(
+            BUSINESS_TYPE_OPTIONS_FAILURE_TTL_SECS,
+        ),
         directory: super::directory::Directory::default(),
         shipment: None,
         bridge_token: None,
@@ -1062,6 +1216,13 @@ impl LiveCatalog {
             connection_settings: Default::default(),
             query_cache: Default::default(),
             scheme_rows_cache: Default::default(),
+            business_type_options: Default::default(),
+            business_type_options_ttl_secs: std::sync::atomic::AtomicU64::new(
+                BUSINESS_TYPE_OPTIONS_TTL_SECS,
+            ),
+            business_type_options_failure_ttl_secs: std::sync::atomic::AtomicU64::new(
+                BUSINESS_TYPE_OPTIONS_FAILURE_TTL_SECS,
+            ),
             directory: super::directory::Directory::default(),
             shipment: shipment::Configuration::configure(
                 settings("ZHIBANG_SHIPMENT_FIELDS"),
@@ -1356,6 +1517,96 @@ impl LiveCatalog {
             return Err(upstream("智邦返回 HTTP 错误"));
         }
         parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))
+    }
+
+    /// 业务类型下拉选项：优先本进程缓存（默认 60 秒），过期或 `refresh` 时实时读
+    /// Bridge。任何失败都降级为上次成功值（stale:true）或固定两项兜底（degraded:true），
+    /// 绝不把 5xx 透给开单页。没有成功值时的失败结果做 15 秒负缓存，避免冷启动或
+    /// 上游故障时并发请求串行重复抓取；`refresh=1` 始终强制重试。
+    async fn business_type_options(&self, refresh: bool) -> BusinessTypeOptions {
+        let mut state = self.business_type_options.lock().await;
+        let ttl = std::time::Duration::from_secs(
+            self.business_type_options_ttl_secs
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let failure_ttl = std::time::Duration::from_secs(
+            self.business_type_options_failure_ttl_secs
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        if !refresh
+            && let Some(cached) = state.cache.as_ref()
+            && cached.stored_at.elapsed() < ttl
+        {
+            return BusinessTypeOptions {
+                options: cached.options.clone(),
+                fetched_at: cached.fetched_at.clone(),
+                stale: cached.stale,
+                degraded: false,
+                from_upstream: false,
+            };
+        }
+        // 刚失败过且负缓存未过期：有成功值就给 stale 旧值，没有就直接 degraded，
+        // 不再为每个并发请求各等一次上游超时。
+        if !refresh
+            && state
+                .failed_at
+                .is_some_and(|failed_at| failed_at.elapsed() < failure_ttl)
+        {
+            if let Some(cached) = state.cache.as_mut() {
+                cached.stale = true;
+                return BusinessTypeOptions {
+                    options: cached.options.clone(),
+                    fetched_at: cached.fetched_at.clone(),
+                    stale: true,
+                    degraded: false,
+                    from_upstream: false,
+                };
+            }
+            return BusinessTypeOptions::degraded();
+        }
+        let query = if refresh { "refresh=1" } else { "" };
+        match self
+            .get_at(BUSINESS_TYPE_OPTIONS_PATH, query)
+            .await
+            .and_then(|value| parse_business_type_options(&value))
+        {
+            Ok((options, fetched_at, stale)) => {
+                state.cache = Some(BusinessTypeOptionsCache {
+                    options: options.clone(),
+                    fetched_at: fetched_at.clone(),
+                    stale,
+                    stored_at: tokio::time::Instant::now(),
+                });
+                state.failed_at = None;
+                BusinessTypeOptions {
+                    options,
+                    fetched_at,
+                    stale,
+                    degraded: false,
+                    from_upstream: true,
+                }
+            }
+            Err(_) => {
+                state.failed_at = Some(tokio::time::Instant::now());
+                if let Some(cached) = state.cache.as_mut() {
+                    cached.stale = true;
+                    cached.stored_at = tokio::time::Instant::now();
+                    return BusinessTypeOptions {
+                        options: cached.options.clone(),
+                        fetched_at: cached.fetched_at.clone(),
+                        stale: true,
+                        degraded: false,
+                        from_upstream: false,
+                    };
+                }
+                BusinessTypeOptions::degraded()
+            }
+        }
+    }
+
+    /// 热切换 Bridge 地址后清空选项缓存，避免旧实例的选项被当作新实例的 stale 值。
+    pub(super) async fn clear_business_type_options(&self) {
+        *self.business_type_options.lock().await = BusinessTypeOptionsState::default();
     }
 
     /// 通过 Bridge 的既有 Web 会话保存合同明细自定义列（OpenAPI 无法写入）：

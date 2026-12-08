@@ -42,6 +42,9 @@ struct Item {
     note: String,
     #[serde(default)]
     points: i64,
+    /// 草稿保留每行业务类型，恢复草稿后再提交仍按所选值写合同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    business_type: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -100,6 +103,9 @@ impl Draft {
                 || item.storage_location.chars().count() > 100
                 || item.outbound_method.chars().count() > 100
                 || item.note.chars().count() > 200
+                || item.business_type.as_deref().is_some_and(|value| {
+                    value.trim().chars().count() > 50 || value.chars().any(char::is_control)
+                })
         }) {
             return Err(Error::bad("商品或订购数量无效"));
         }

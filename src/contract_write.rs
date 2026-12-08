@@ -289,6 +289,8 @@ pub(super) struct ContractDetail {
     pub configured: bool,
     /// 已配置智邦映射的逻辑键（值帧字段名）：前端据此区分「未映射」与「本行无值」。
     pub mapped: Vec<&'static str>,
+    /// 业务类型：未映射/客户视图裁剪时省略该键，不返回 null 暴露内部字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub business_type: Option<String>,
     pub gift_flag: Option<String>,
     pub rebate_unit_cents: Option<i64>,
@@ -512,6 +514,24 @@ impl Settings {
         if value.is_empty() { "正常" } else { value }
     }
 
+    /// 一行实际写入智邦 4102 的业务类型：显式行值优先；未传或空白时按
+    /// 搭赠「赠送」/ 正常「正常」默认值回退（旧快照没有该字段也走这里）。
+    pub(super) fn line_business_type(&self, line: &Line) -> String {
+        line.business_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if line.gift {
+                    self.gift_business_type_value()
+                } else {
+                    self.normal_business_type_value()
+                }
+                .to_owned()
+            })
+    }
+
     /// 智邦明细字段标签（含建议性键），用于告警与预览。
     /// 明细「业务类型」是否映射到原点实例的 4102 键：只有这个键能经 Bridge 补写，
     /// 其它自定义键仍按 advisory 告警处理。
@@ -669,16 +689,13 @@ impl Settings {
         for (row_id, index) in self.detail_row_matches(detail, snapshot) {
             let line = &snapshot.lines[index];
             let business_type = if self.bridges_business_type() {
-                Some(if line.gift {
-                    self.gift_business_type_value()
-                } else {
-                    self.normal_business_type_value()
-                })
+                Some(self.line_business_type(line))
             } else {
                 rows.and_then(|rows| {
                     rows.iter()
                         .find(|row| catalog::integer(&row["Id"]) == Some(row_id))
                         .and_then(|row| clean_text(&row[BUSINESS_TYPE_DBNAME]))
+                        .map(str::to_owned)
                 })
             };
             let Some(business_type) = business_type else {
@@ -686,7 +703,7 @@ impl Settings {
             };
             updates.push(DetailRowWrite {
                 row_id,
-                business_type: business_type.to_owned(),
+                business_type,
                 fields: self.detail_bridge_values(line, snapshot),
             });
         }
@@ -706,17 +723,7 @@ impl Settings {
         }
         self.detail_row_matches(detail, snapshot)
             .into_iter()
-            .map(|(row_id, index)| {
-                let line = &snapshot.lines[index];
-                (
-                    row_id,
-                    if line.gift {
-                        self.gift_business_type_value().to_owned()
-                    } else {
-                        self.normal_business_type_value().to_owned()
-                    },
-                )
-            })
+            .map(|(row_id, index)| (row_id, self.line_business_type(&snapshot.lines[index])))
             .collect()
     }
 
@@ -1010,14 +1017,10 @@ impl Settings {
                 .as_ref()
                 .and_then(|_| non_empty_text(&line.outbound_method)),
             points: fields.points.as_ref().map(|_| line.points),
-            business_type: fields.business_type.as_ref().map(|_| {
-                if line.gift {
-                    self.gift_business_type_value()
-                } else {
-                    self.normal_business_type_value()
-                }
-                .to_owned()
-            }),
+            business_type: fields
+                .business_type
+                .as_ref()
+                .map(|_| self.line_business_type(line)),
             gift_flag: fields
                 .gift_flag
                 .as_ref()
@@ -1732,6 +1735,10 @@ async fn submit_order(
         .lookup_contract(token, &order.number, &snapshot.zhibang_name)
         .await?;
     if matches!(lookup, catalog::ContractLookup::NotFound) && saved_payload.is_none() {
+        // 审核/补建不经过 calculate()：首次 add 前对实际快照行做同一成员校验，
+        // 防止旧版本留下的脏快照把非法值写进智邦 4102。已发起写入的订单仍先
+        // 走上面的回查，只有校验通过才会 add。
+        super::validate_snapshot_business_types(&state, &snapshot).await?;
         let write_payload = settings.write_payload(payload.clone())?;
         let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
         let current = read_order(&mut tx, &id, &identity).await?;
@@ -1823,6 +1830,8 @@ async fn submit_order(
     // 需经 Bridge 按页面列名补写后再回读核对。
     let detail_rows = settings.detail_row_updates(&detail, &snapshot);
     if !detail_rows.is_empty() {
+        // Bridge 补写也是外部写入：合同已存在（无需 add）时同样在补写前校验快照。
+        super::validate_snapshot_business_types(&state, &snapshot).await?;
         match catalog
             .save_contract_detail_rows(&remote_id, &detail_rows)
             .await
@@ -1998,7 +2007,7 @@ pub(super) fn contract_date(
 
 #[cfg(test)]
 mod tests {
-    use super::{Line, Settings, Value};
+    use super::{BUSINESS_TYPE_DBNAME, Line, Settings, Value};
     use serde_json::json;
 
     fn contract_request() -> serde_json::Value {
@@ -2658,6 +2667,128 @@ mod tests {
             .unwrap();
         assert!(!plain.bridges_business_type());
         assert!(plain.business_type_updates(&detail, &snapshot).is_empty());
+    }
+
+    /// 显式行值（含手工改过的搭赠行）同时进入开单预览、contract/add 与 Bridge 补写；
+    /// 行值优先于配置的正常/赠送默认值。
+    #[test]
+    fn explicit_line_business_type_overrides_defaults_in_preview_and_add() {
+        let settings = advisory_settings();
+        let snapshot = bridge_snapshot(
+            vec![
+                snapshot_line(json!({
+                    "product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "箱",
+                    "quantity": 2, "price_cents": 1200, "gift": false,
+                    "business_type": "促销"
+                })),
+                snapshot_line(json!({
+                    "product_id": 2, "code": "TEST-B", "name": "搭赠商品", "unit": "箱",
+                    "quantity": 1, "price_cents": 0, "gift": true,
+                    "business_type": "样品"
+                })),
+            ],
+            None,
+        );
+        for (line, expected) in snapshot.lines.iter().zip(["促销", "样品"]) {
+            let detail = super::ContractDetail::derive(
+                Some(&settings),
+                line,
+                &super::DetailContext {
+                    freight_mode: None,
+                    line_rebate_cents: None,
+                },
+            );
+            assert_eq!(detail.business_type.as_deref(), Some(expected));
+            let mut payload = json!({});
+            settings.fill_detail_fields(
+                &mut payload,
+                line,
+                &super::DetailContext {
+                    freight_mode: None,
+                    line_rebate_cents: None,
+                },
+            );
+            assert_eq!(payload[BUSINESS_TYPE_DBNAME], expected);
+        }
+        let detail = json!({"contractlist": [
+            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2},
+            {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 1}
+        ]});
+        let rows = settings.detail_row_updates(&detail, &snapshot);
+        assert_eq!(rows[0].business_type, "促销");
+        assert_eq!(rows[1].business_type, "样品");
+    }
+
+    /// 老快照没有 business_type 字段：读回为 None，写入按正常/赠送默认值回退；
+    /// 重新序列化也不补字段，避免把派生默认值写死进历史快照。
+    #[test]
+    fn old_snapshot_without_business_type_falls_back_to_normal_and_gift_defaults() {
+        let settings = advisory_settings();
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 2400,
+            "lines": [
+                {"product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "箱",
+                 "quantity": 2, "price_cents": 1200, "gift": false},
+                {"product_id": 2, "code": "TEST-B", "name": "搭赠商品", "unit": "箱",
+                 "quantity": 1, "price_cents": 0, "gift": true}
+            ]
+        }))
+        .unwrap();
+        assert!(
+            snapshot
+                .lines
+                .iter()
+                .all(|line| line.business_type.is_none())
+        );
+        let detail = json!({"contractlist": [
+            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2},
+            {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 1}
+        ]});
+        let rows = settings.detail_row_updates(&detail, &snapshot);
+        assert_eq!(rows[0].business_type, "正常");
+        assert_eq!(rows[1].business_type, "赠送");
+        let serialized = serde_json::to_value(&snapshot).unwrap();
+        for line in serialized["lines"].as_array().unwrap() {
+            assert!(
+                line.get("business_type").is_none(),
+                "未显式传值时不写死默认业务类型"
+            );
+        }
+    }
+
+    /// 业务类型回读按行值比对：回读等于所选值不告警，不一致仍走 detail_field 告警口径。
+    #[test]
+    fn business_type_readback_compares_the_per_line_value() {
+        let settings = advisory_settings();
+        let line = snapshot_line(json!({
+            "product_id": 12, "code": "TEST-BT", "name": "业务类型商品", "unit": "件",
+            "quantity": 2, "price_cents": 5000, "gift": false,
+            "policy": Value::Null, "source_product_id": Value::Null,
+            "freight_cents": 0, "business_type": "促销"
+        }));
+        let mut sent_row = json!({});
+        settings.fill_detail_fields(
+            &mut sent_row,
+            &line,
+            &super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: None,
+            },
+        );
+        assert_eq!(sent_row[BUSINESS_TYPE_DBNAME], "促销");
+        let payload = json!({"contractList": [sent_row]});
+        let matched = json!({"contractlist": [{
+            "Id": 64, "sysIcusIInheritIdIidI4102": "促销", "IsGift": "否"
+        }]});
+        assert!(settings.advisory_conflicts(&matched, &payload).is_empty());
+        let mismatched = json!({"contractlist": [{
+            "Id": 64, "sysIcusIInheritIdIidI4102": "正常", "IsGift": "否"
+        }]});
+        assert_eq!(
+            settings.advisory_conflicts(&mismatched, &payload),
+            vec![("detail_field", "业务类型", BUSINESS_TYPE_DBNAME)]
+        );
     }
 
     #[test]

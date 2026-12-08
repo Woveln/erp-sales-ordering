@@ -13,6 +13,8 @@ export const paths = {
   webLogin: '/sysn/view/init/login.ashx',
   webCheckin: '/SYSA/checkin2.asp',
   contractModify: '/SYSN/view/sales/contract/contract.ashx',
+  // 合同新增页（view=Add）：Bridge 从这里解析明细下拉选项，绝不能用修改页代替。
+  contractAddPage: '/SYSN/view/sales/contract/contract.ashx',
   shipmentList: '/sysa/mobilephone/storemanage/sent/list.asp',
   shipmentLines: '/sysa/mobilephone/storemanage/sent/moresendlist.asp',
 }
@@ -113,6 +115,11 @@ const BRIDGED_DETAIL_COLUMNS = [
   'sysIcusIInheritIdIidI4023', 'sysIcusIInheritIdIidI4088',
 ]
 const BUSINESS_TYPE_COLUMN = 'sysIcusIInheritIdIidI4102'
+// 合同新增页（view=Add）里供 Bridge 解析的下拉选项。业务类型是自定义字段，
+// 选项由智邦后台配置，dev 实例当前 8 项；Bridge 必须实时解析，不能硬编码。
+const BUSINESS_TYPE_OPTIONS = ['正常', '赠送', '样品', '促销', '客情关系', '补损', '市场活动', '展会样品']
+const DISCOUNT_POLICY_OPTIONS = ['无']
+const FREIGHT_MODE_OPTIONS = ['公司承担公司自付', '公司承担客户代付', '客户承担公司代付', '客户承担客户自付']
 const LEGACY_COLUMNS = [
   'id', 'ord', 'title', 'Order1', 'Unit', 'num1', 'money1', 'IsGift', BUSINESS_TYPE_COLUMN,
   ...BRIDGED_DETAIL_COLUMNS,
@@ -123,7 +130,7 @@ const DROP_MARKER = 'MOCK-DROP-4092'
 const DROPPED_COLUMN = 'sysIcusIInheritIdIidI4092'
 
 export function createMock({ user = 'mock', password = 'mock-password', log = console.log,
-  contractListJsonText = false } = {}) {
+  contractListJsonText = false, addPageBroken = false } = {}) {
   const sessions = new Set()
   const contracts = new Map()
   const webSessions = new Set()
@@ -131,9 +138,57 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   const saveTimestamps = new Map()
   let nextId = 1
   let nextLineId = 1
+  // 失败页模式：合同新增页返回不含 PageInitParams 的 HTML，模拟智邦页面结构变化，
+  // 供 Bridge 502 upstream_error 与开单侧降级用例使用。
+  let addPageIsBroken = addPageBroken
   // 三层 e2e 用：记录最后一次 contract/add 的原始报文，供测试直接断言
   // 桥接专用明细列没有进 add（mock 会静默丢弃这些键，不能只看回读）。
   let lastContractAdd = null
+
+  // 合同新增页：window.PageInitParams[0] 的字段定义里，下拉字段带 source.options
+  // （v → value、n → label）。Bridge 只读这一页解析选项，所以这里刻意保留
+  // 表头字段与明细列两级；结构与真实智邦同构，不用修改页冒充。
+  function addPage() {
+    const option = value => ({ v: value, n: value })
+    const field = (dbname, title, options) => ({
+      dbname, title, uitype: options ? 'select' : 'text',
+      ...(options ? { source: { options: options.map(option) } } : {}),
+    })
+    const columns = [
+      field('Order1', '商品编码'),
+      field('productUnitName', '销售单位'),
+      field('num1', '数量'),
+      field(BUSINESS_TYPE_COLUMN, '业务类型', BUSINESS_TYPE_OPTIONS),
+      field('sysIcusIInheritIdIidI4089', '优惠政策', DISCOUNT_POLICY_OPTIONS),
+    ]
+    const page = {
+      uistate: 'add', uistatetext: '合同新增',
+      groups: [
+        { title: '基本信息', fields: [
+          field('CompanyName', '客户'), field('HTId', '合同编号'),
+          field('!B__SysCusmf_0_11001_3974_0', '运费承担方式', FREIGHT_MODE_OPTIONS),
+        ] },
+        { title: '商品明细', fields: [
+          { dbname: 'contractlist', title: '商品明细', uitype: 'listview', source: { columns } },
+        ] },
+      ],
+      // 修改页同款表头也带一份，方便 Bridge 按表格列定义取 source.options。
+      contractlist: {
+        id: 'contractlist',
+        headers: columns.map(column => ({
+          dbname: column.dbname, title: column.title, cansave: true, source: column.source,
+        })),
+      },
+    }
+    return '<html><head><script>window.PageInitParams[0]=' + JSON.stringify(page) +
+      ';</script></head><body>合同新增</body></html>'
+  }
+
+  // 页面结构变化：没有 PageInitParams，Bridge 应返回 upstream_error（HTTP 502）。
+  function brokenAddPage() {
+    return '<html><head><title>合同新增</title></head><body>' +
+      '<div class="error">系统繁忙，请稍后重试</div></body></html>'
+  }
 
   function legacyPage(contract, timestamp) {
     const page = {
@@ -252,6 +307,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     if (path === paths.contractModify) {
       const saved = /(?:^|;\s*)MockWebSession=([^;]+)/.exec(String(headers.cookie ?? ''))?.[1]
       if (!saved || !webSessions.has(saved)) return rawReply('<html>请先登录</html>')
+      // 合同新增页不需要 ord；Bridge 用它解析业务类型等下拉选项。
+      if (method === 'GET' && query.get('view') === 'Add') {
+        return rawReply(addPageIsBroken ? brokenAddPage() : addPage())
+      }
       const ord = integer(query.get('ord'))
       const contract = [...contracts.values()].find(item => item.id === ord)
       if (!contract) return reply(404, { Msg: 'Mock contract not found' })
@@ -448,6 +507,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   }
   // e2e 测试钩子：返回最后一次 contract/add 收到的原始报文。
   handle.lastContractAdd = () => lastContractAdd
+  // 页面结构变化模式开关：给三层 e2e 制造 Bridge 502 / 开单侧降级。
+  handle.setAddPageBroken = value => { addPageIsBroken = value === true }
+  handle.addPageBroken = () => addPageIsBroken
   return handle
 }
 
@@ -455,7 +517,8 @@ function serve() {
   const port = integer(process.env.MOCK_ZHIBANG_PORT ?? 3095)
   if (port === null || port > 65535) throw new Error('MOCK_ZHIBANG_PORT must be in 0..65535')
   const mock = createMock({ user: process.env.MOCK_ZHIBANG_USER, password: process.env.MOCK_ZHIBANG_PASSWORD,
-    contractListJsonText: process.env.MOCK_ZHIBANG_CONTRACT_JSON_TEXT === '1' })
+    contractListJsonText: process.env.MOCK_ZHIBANG_CONTRACT_JSON_TEXT === '1',
+    addPageBroken: process.env.MOCK_ZHIBANG_ADD_PAGE_BROKEN === '1' })
   let dropAddResponse = process.env.MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE === '1'
   let delayedContractNumber = null
   const server = createServer(async (req, res) => {
@@ -491,6 +554,15 @@ function serve() {
     if (req.method === 'GET' && url.pathname === '/__test/last-contract-add') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ body: mock.lastContractAdd() }))
+      return
+    }
+    // e2e 测试钩子：切换合同新增页失败模式（无 PageInitParams），用于 Bridge 502
+    // 与开单侧降级用例；GET 不带 on 时只读当前状态。
+    if (req.method === 'GET' && url.pathname === '/__test/add-page-broken') {
+      const on = url.searchParams.get('on')
+      if (on !== null) mock.setAddPageBroken(on === '1' || on === 'true')
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ broken: mock.addPageBroken() }))
       return
     }
     const result = mock({

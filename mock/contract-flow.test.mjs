@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { request } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, test } from 'node:test'
@@ -38,6 +39,7 @@ const env = {
   bridge: process.env.MOCK_TEST_BRIDGE_URL,
   mirror: process.env.MOCK_TEST_MIRROR_SALES_URL,
   headerTypeSales: process.env.MOCK_TEST_HEADER_TYPE_SALES_URL,
+  coldBridge: process.env.MOCK_TEST_COLD_BRIDGE_URL,
 }
 let stackSkip = ''
 if (!env.sales) {
@@ -51,7 +53,7 @@ if (!env.sales) {
     Object.assign(env, {
       sales: manifest.sales, mock: manifest.mock, log: manifest.log,
       bridge: manifest.bridge, mirror: manifest.mirror,
-      headerTypeSales: manifest.header_type_sales,
+      headerTypeSales: manifest.header_type_sales, coldBridge: manifest.cold_bridge,
     })
   } else {
     stackSkip = (started.stderr || started.stdout || '未知错误').trim()
@@ -76,6 +78,8 @@ const mock = env.mock
 const log = env.log
 // 三层链路的其余两层：临时 zhibang-bridge 与其后映射了整数单位键的取价镜像实例。
 const bridge = env.bridge
+// 冷启动 Bridge：没有字段选项成功缓存，用于验证页面结构变化且无上次好值时返回 502。
+const coldBridge = env.coldBridge
 const mirrorSales = env.mirror
 // 头业务类型实例：ZHIBANG_CONTRACT_WRITE.header_fields 显式映射 506_0 的独立 sales 实例。
 const headerTypeSales = env.headerTypeSales
@@ -1148,4 +1152,181 @@ test('price scheme page lists mirrored rows, filters and gates refresh', {
   // 5) 同步失败保留旧镜像：列表仍可查询。
   const after = await staffApi('/price-schemes')
   assert.equal(after.total, 2)
+})
+
+
+// 每行业务类型：选项接口（Bridge 的合同添加页实时解析）→ 开单选非默认值 →
+// 合同 4102 回读等于所选值。Bridge 新接口未合并时，选项接口按设计降级为
+// 正常/赠送两项且不挡开单；写路径不依赖选项接口，始终验证。
+test('per-line business type options feed ordering and round-trip through contract 4102', {
+  skip: skipFullRun,
+}, async (t) => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+
+  const fetched = await http(sales, '/api/business-type-options', undefined, browser)
+  assert.equal(fetched.status, 200, JSON.stringify(fetched.body))
+  const options = fetched.body
+  assert.ok(Array.isArray(options.options) && options.options.length > 0, JSON.stringify(options))
+  let bridgeOptionsLive = options.degraded !== true
+  if (bridgeOptionsLive) {
+    // Bridge 已提供 /v1/fields：选项实时来自智邦合同添加页，8 个业务类型顺序一致。
+    assert.notEqual(options.stale, true, JSON.stringify(options))
+    assert.ok(options.fetched_at, JSON.stringify(options))
+    assert.deepEqual(options.options.map(option => [option.value, option.label]), [
+      ['正常', '正常'], ['赠送', '赠送'], ['样品', '样品'], ['促销', '促销'],
+      ['客情关系', '客情关系'], ['补损', '补损'], ['市场活动', '市场活动'], ['展会样品', '展会样品'],
+    ])
+  } else {
+    // 本地 Bridge 还没有 /v1/fields 路由（或页面解析失败）：固定兜底两项，HTTP 仍 200。
+    assert.deepEqual(options.options.map(option => option.value), ['正常', '赠送'])
+    assert.equal(options.fetched_at, undefined)
+    t.diagnostic('Bridge /v1/fields 未就绪：选项接口走降级；本机应使用 zhibang-bridge feat/field-options 二进制')
+  }
+
+  if (bridgeOptionsLive) {
+    const bearer = { Authorization: 'Bearer mock-bridge-token' }
+    // 字段不存在（或存在但没有 source.options）→ Bridge 404 field_not_found。
+    const unknown = await http(bridge, '/v1/fields/noSuchField/options', undefined, bearer)
+    assert.equal(unknown.status, 404, JSON.stringify(unknown.body))
+    assert.equal(unknown.body.error.code, 'field_not_found')
+    // 页面结构变化且 Bridge 没有任何上次好值 → 502 upstream_error（冷启动实例）。
+    if (coldBridge) {
+      assert.equal((await ok(mock, '/__test/add-page-broken?on=1')).body.broken, true)
+      try {
+        const broken = await http(coldBridge, '/v1/fields/sysIcusIInheritIdIidI4102/options', undefined, bearer)
+        assert.equal(broken.status, 502, JSON.stringify(broken.body))
+        assert.equal(broken.body.error.code, 'upstream_error')
+        assert.match(String(broken.body.error.message), /PageInitParams/)
+      } finally {
+        assert.equal((await ok(mock, '/__test/add-page-broken?on=0')).body.broken, false)
+      }
+    } else {
+      t.diagnostic('未提供冷启动 Bridge 地址，跳过 502 无上次好值断言')
+    }
+  }
+
+  if (bridgeOptionsLive) {
+    // P1：不在智邦选项内的行值必须在试算/提交前 400，且不能进入 contract/add 报文。
+    const beforeAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    const invalid = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+      items: [{ product_id: 1, quantity: 10, business_type: '非法选项PROOF' }],
+      remark: '非法业务类型拒绝联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+    }
+    const invalidQuote = await http(sales, '/api/quote', invalid, browser)
+    assert.equal(invalidQuote.status, 400, JSON.stringify(invalidQuote.body))
+    assert.match(String(invalidQuote.body.error), /非法选项PROOF/)
+    const invalidOrder = await http(sales, '/api/orders', invalid, browser)
+    assert.equal(invalidOrder.status, 400, JSON.stringify(invalidOrder.body))
+    const afterAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    assert.deepEqual(afterAdd, beforeAdd, '非法业务类型不得触达 contract/add')
+  }
+
+  const input = {
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 10, business_type: '促销' }],
+    remark: '每行业务类型联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+  }
+  const quote = await api('/quote', input)
+  const sale = quote.lines.find(line => !line.gift)
+  assert.equal(sale.business_type, '促销')
+  assert.equal(sale.contract_detail.business_type, '促销')
+  const gift = quote.lines.find(line => line.gift)
+  assert(gift, '搭赠规则应生成赠品行')
+  assert.equal(gift.business_type, undefined)
+  assert.equal(gift.contract_detail.business_type, '赠送')
+
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const firstApprove = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  const linked = firstApprove.status === 409
+    ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+    : firstApprove.body.order
+  assert.equal(linked.state, 'approved')
+  assert.ok(linked.zhibang_id)
+  const saved = await api(`/orders/${order.id}`)
+  assert.equal(saved.snapshot.lines.find(line => !line.gift).business_type, '促销')
+
+  const auth = (await ok(mock, paths.login, { datas: [
+    { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+    { id: 'serialnum', val: 'txt:businesstype' },
+  ] })).body.header.session
+  const detail = (await ok(mock, paths.contractDetail,
+    { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+  const detailRow = detail.contractlist.find(row => row.Order1 === sale.code)
+  assert.equal(detailRow.sysIcusIInheritIdIidI4102, '促销')
+  assert.deepEqual(
+    detail.contractlist.filter(row => row.Intro?.startsWith('搭赠'))
+      .map(row => row.sysIcusIInheritIdIidI4102),
+    ['赠送'],
+  )
+
+  // Bridge 接口已上线时，再验证「成功过一次后上游页面结构变化」的降级：
+  // 打开失败页 → 管理员 refresh 透传 → 开单侧仍返回上次好值并标 stale，不 5xx。
+  if (bridgeOptionsLive) {
+    assert.equal((await ok(mock, '/__test/add-page-broken?on=1')).body.broken, true)
+    try {
+      const stale = await http(sales, '/api/business-type-options?refresh=1', undefined, browser)
+      assert.equal(stale.status, 200, JSON.stringify(stale.body))
+      assert.equal(stale.body.stale, true, JSON.stringify(stale.body))
+      assert.ok(stale.body.options.length >= 8, JSON.stringify(stale.body))
+      assert.ok(stale.body.fetched_at, JSON.stringify(stale.body))
+    } finally {
+      assert.equal((await ok(mock, '/__test/add-page-broken?on=0')).body.broken, false)
+    }
+  }
+
+  // P1：模拟上一版留下的脏快照（仅改快照行值，删除校验标记），审核与补建
+  // 都必须在首次外部写入前 400，且 mock 的 last-contract-add 不变。
+  if (stackDir) {
+    const dirtyInput = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+      items: [{ product_id: 1, quantity: 10, business_type: '促销' }],
+      remark: '历史脏快照审核拒绝联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+    }
+    const dirtyQuote = await api('/quote', dirtyInput)
+    const dirtyOrder = (await api('/orders', { ...dirtyInput, expected: dirtyQuote })).order
+    assert.equal(dirtyOrder.state, 'pending')
+    const db = new DatabaseSync(join(stackDir, 'sales.sqlite'))
+    try {
+      db.exec('PRAGMA busy_timeout=5000')
+      // P2：成功选项列表已持久化，进程重启/选项接口故障时可作 stale 校验依据。
+      const storedOptions = db.prepare(
+        "SELECT value FROM system_settings WHERE key='zhibang_business_type_options'").get()
+      assert.ok(storedOptions, '成功选项列表应持久化到 system_settings')
+      assert(JSON.parse(storedOptions.value).options.some(option => option.value === '促销'))
+      const row = db.prepare('SELECT snapshot FROM orders WHERE id=?').get(dirtyOrder.id)
+      const snapshot = JSON.parse(row.snapshot)
+      const line = snapshot.lines.find(item => !item.gift)
+      line.business_type = '非法选项PROOF'
+      delete line.business_type_verified
+      db.prepare('UPDATE orders SET snapshot=? WHERE id=?').run(JSON.stringify(snapshot), dirtyOrder.id)
+    } finally {
+      db.close()
+    }
+    const beforeDirtyAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    const rejectedApprove = await http(sales, `/api/orders/${dirtyOrder.id}/actions`, 'approve', browser)
+    assert.equal(rejectedApprove.status, 400, JSON.stringify(rejectedApprove.body))
+    assert.match(String(rejectedApprove.body.error), /非法选项PROOF/)
+    // 补建合同走已审核订单路径：直接把本地状态置为 approved，再触发 contract-submit。
+    const db2 = new DatabaseSync(join(stackDir, 'sales.sqlite'))
+    try {
+      db2.exec('PRAGMA busy_timeout=5000')
+      db2.prepare("UPDATE orders SET state='approved',approved_at=? WHERE id=?")
+        .run(new Date().toISOString(), dirtyOrder.id)
+    } finally {
+      db2.close()
+    }
+    const rejectedSubmit = await http(sales, `/api/orders/${dirtyOrder.id}/contract-submit`, {}, browser)
+    assert.equal(rejectedSubmit.status, 400, JSON.stringify(rejectedSubmit.body))
+    assert.match(String(rejectedSubmit.body.error), /非法选项PROOF/)
+    const afterDirtyAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    assert.deepEqual(afterDirtyAdd, beforeDirtyAdd, '脏快照不得进入 contract/add')
+  } else {
+    t.diagnostic('未托管 sales DB（外部 MOCK_TEST_* 环境），跳过历史脏快照审核/补建回归')
+  }
 })

@@ -29,6 +29,21 @@
 | `logistics_company` | 物流公司 | `sysIcusIInheritIdIidI4023` | 文本 | 本地快照暂无数据源，映射保留但暂不写值 |
 | （无映射，本系统不写） | 实收金额 | `sysIcusIInheritIdIidI4103` | 数值 | 由智邦按收款回填，写入会覆盖；不在配置项内 |
 
+## 每行业务类型：选项实时取智邦，写入/回读按行值
+
+业务类型是**行级**字段，不是整单字段：同一张合同里正常行可以是「促销」、赠品行可以是「样品」，也可以全部用默认值。实现分五部分：
+
+1. **选项来源**：Bridge `GET {ZHIBANG_URL}/v1/fields/sysIcusIInheritIdIidI4102/options`（Bearer `ZHIBANG_BRIDGE_TOKEN`）返回 `{ok:true,label,options:[{value,label}],fetched_at,stale}`。Bridge 内部只 GET 智邦**合同添加页** `/SYSN/view/sales/contract/contract.ashx?view=Add`，解析 `window.PageInitParams[0]` 里的字段定义（`source.options` 的 `v`/`n`），TTL 300 秒、单飞、失败保留上次好值并标 `stale:true`。**绝不能用“合同修改”页代替添加页**：修改页只含已保存行的当前值，没有完整下拉定义。`field_not_found`（404）表示 dbname 不存在或不是下拉，`upstream_error`（502）表示添加页结构变化/会话失效，401 是 Bridge 令牌错误。
+2. **开单侧接口**：`GET /api/business-type-options`，员工与管理员可调（客户视图返回 403）。本进程内缓存成功值 60 秒、无成功值失败 15 秒；`?refresh=1` 透传给 Bridge，供管理员手工刷新；切换 Bridge 地址会清空缓存。真正抓到成功列表时会把它持久化到 `system_settings`（`zhibang_business_type_options`），进程重启/切 Bridge 丢失内存缓存后继续作为 stale 校验依据。降级规则（HTTP 一律 200，绝不用 5xx 挡开单）：
+   - 有上次成功值：返回上次选项 + `fetched_at` + `stale:true`（Bridge 自己也返回 stale 时同样透出）；
+   - 从没成功过（桥未部署、404、502、页面结构变化、鉴权失败等）：返回 `{"options":[{"value":"正常","label":"正常"},{"value":"赠送","label":"赠送"}],"degraded":true}`。
+3. **写入前校验**：试算/提交生成快照前，销售行 `items[].business_type` 与手工搭赠 `manual_terms.gifts[].business_type` 必须属于**最近一次成功的智邦选项列表**（Bridge 返回 `stale:true` 时仍按上次成功列表；进程重启后用 `system_settings` 持久化的列表）；从没成功过（`degraded`）时只允许配置的正常/赠送默认值，其它值返回 400，提示「当前无法校验业务类型选项，请稍后重试或选择正常/赠送」并带出非法值。列表外的短文本同样 400，不能进入 add 报文或快照。**审核与「补建合同」**不经过试算，也会在首次外部写入前对实际快照行做同一校验，旧版本留下的脏快照同样被 400 拦截。快照行的 `business_type_verified` 记录服务端校验通过的原值：审核/补建/退回重提时与该标记一致的历史值原样放行（选项服务暂时不可用也不改变历史业务语义），新改的值仍对照当前/持久化选项，历史非法值不会被放行。客户身份传入的该字段一律忽略，客户快照与派生合同预览会裁掉它。
+4. **写入与回读**：开单输入 `Item.business_type` 随快照写入 `Line.business_type`（缺省不落字段，兼容老快照）；合同 `contract/add` 的 4102 与 Bridge 补写都取**行值**，未传时正常行回退 `normal_business_type_value`（默认「正常」）、搭赠行回退 `gift_business_type_value`（默认「赠送」）。后端草稿、退回重提、复制订单的输入结构都接受并保留该字段，但当前 `web/src/main.jsx` 的草稿恢复/复制/退回重提尚未透传 `business_type`，需等前端 PR #43 接线后页面恢复才保留行值；接口层本身不会丢字段。回读核对按合同详情行 `Id` 匹配快照行，4102 与行值不一致仍记 `detail_field` 告警（不阻断关联）；Bridge 补写失败则记「明细自定义列写入失败」并提示人工补填。
+5. **搭赠行手工改**：自动搭赠行的业务类型默认「赠送」，需要改时由手工搭赠输入 `manual_terms.gifts[].business_type` 指定（行值优先于默认值）；自动搭赠仍保留「赠送」默认，避免被来源行的业务类型污染。
+
+本地 mock 智邦的 `contract.ashx?view=Add` 已返回同构的 `PageInitParams[0]`（4102 8 个选项、4089 单选项、合同头 `…3974_0` 4 个选项），并支持 `GET /__test/add-page-broken?on=1` 切到无 `PageInitParams` 的失败页，供 Bridge 502 与开单侧降级用例使用。开单侧按设计兼容两种 Bridge：`feat/field-options` 及之后的 Bridge 提供 `/v1/fields` 时，三层 e2e 会实测 8 个选项、404 `field_not_found`、502 `upstream_error` 与 stale 回退；更旧的 Bridge 没有该路由时，开单侧退回上面的 `degraded` 两项兜底，仍不影响开单与写路径。部署前建议用 `GET {Bridge}/v1/fields/sysIcusIInheritIdIidI4102/options` 确认该路由可用。
+
+
 ## 实测结论：4102/IsGift 被静默忽略，五个桥接列会让智邦 NRE 拒单
 
 在生产实例实测（2026-12，第四轮验收期间）：
@@ -55,7 +70,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 
 1. Bridge 增加 `POST /v1/contracts/{ord}/detail-fields`：GET 修改页取最新 `__billsavetimestamp` 与页面模型，重建全部表单参数（含表格串）后保存；重复提交会自动换时间戳重试。
 2. Bridge 需要**有合同修改权限的 UI 账号**：`ZB_SAVE_USER` / `ZB_SAVE_PASSWORD`（支持 `ZB_SAVE_PASSWORD_FILE`）。未配置时该路由返回 `config_error`，主系统把「明细业务类型写入失败」写入告警，不阻断合同关联。
-3. 主系统在合同新增并回查成功后：按合同详情行 `Id` 匹配快照行（商品编码+单位+数量，其次只按编码），一次调用补写所有已映射的明细列——业务类型（搭赠行 `gift_business_type_value`、正常行 `normal_business_type_value`）、单件/合计返利、单件/合计运费（金额按整数分换算成两位小数文本）、运费支付方式（快照值），物流公司暂无数据源不写。其中运费/返利四列和运费支付方式**不随 `contract/add` 提交**：`fill_detail_fields` 按 `BRIDGE_ONLY_DETAIL_KEYS` 把它们从 add 报文中剔除，只在这里补写。
+3. 主系统在合同新增并回查成功后：按合同详情行 `Id` 匹配快照行（商品编码+单位+数量，其次只按编码），一次调用补写所有已映射的明细列——业务类型（**行值优先**：`Line.business_type`；未传时搭赠行回退 `gift_business_type_value`、正常行回退 `normal_business_type_value`）、单件/合计返利、单件/合计运费（金额按整数分换算成两位小数文本）、运费支付方式（快照值），物流公司暂无数据源不写。其中运费/返利四列和运费支付方式**不随 `contract/add` 提交**：`fill_detail_fields` 按 `BRIDGE_ONLY_DETAIL_KEYS` 把它们从 add 报文中剔除，只在这里补写。
 4. Bridge 2.0.2 的 `fields` 只 patch 传入的 dbname，其余列按页面当前值回传；列不在可保存列中时跳过并在 `report.notes` 说明，不让整个保存失败。Bridge 的 `validate_updates` 要求每行 `business_type` 非空，因此只要配置了任一 Bridge 补写列（`freight_unit`/`freight_total`/`rebate_unit`/`rebate_total`/`freight_pay_mode`），就必须同时把 `business_type` 映射到 `sysIcusIInheritIdIidI4102`；只有保存接口才直接报中文配置错误；环境变量或数据库旧覆盖值走启动加载，允许启动、打警告并跳过 Bridge 明细补写，不会等到提交合同才由 Bridge 拒掉整批。未映射业务类型时不再回传页面值，因为页面值为空时整批补写必被拒绝。
 5. 回读后重做三态核对：与提交一致只说明补写请求成功，预览里桥接列仍标「已提交·待补写」（回读结果看订单告警）；缺键/回读为空/值不一致分别写 `contract_write_notes`（`detail_field_missing`/`detail_field`），提示「请在智邦合同详情手工核对/补填」。五个桥接列按详情行 `Id` 对照本次 Bridge 请求核对——它们不在 add 报文里，不能再用 add payload 判断本次写了什么。
 6. 写入者审计是 `ZB_SAVE_USER`，不是开单员工；合同新增仍由员工身份完成。
@@ -103,8 +118,8 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 
 配套可选值（不在 `detail_fields` 内，位于 `ZHIBANG_CONTRACT_WRITE` 顶层）：
 
-- `gift_business_type_value`：赠送行写入 `business_type` 键的文本，默认「赠送」。
-- `normal_business_type_value`：非赠送行写入文本，默认「正常」。
+- `gift_business_type_value`：赠送行**未显式传行值**时写入 `business_type` 键的文本，默认「赠送」；自动搭赠行默认走它，手工搭赠可用 `manual_terms.gifts[].business_type` 覆盖。
+- `normal_business_type_value`：非赠送行未显式传行值时写入文本，默认「正常」。
 - `gift_intro_prefix`：搭赠行 `Intro` 前缀，默认「搭赠」。
 
 注意：
@@ -119,7 +134,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 ## 写入语义与回查告警
 
 - 建议性键随合同报文明细行提交，但**不参与关联前的严格核对**（严格键语义不变：回查不一致仍拒绝关联）。
-- 明细自定义列（业务类型、返利/运费四列、运费支付方式）例外：业务类型（4102）仍随 add 报文提交但被智邦忽略，五列桥接专用列**不提交**，统一在合同新增成功后由 Bridge 老版修改页补写；补写请求成功、回读一致只代表这一列已落库，**合同预览里的桥接列仍固定显示「已提交·待补写」**，不拿「已写入」冒充回读结论；Bridge 失败或三态不一致照常记录告警并提示人工补填。
+- 明细自定义列（业务类型、返利/运费四列、运费支付方式）例外：业务类型（4102）仍随 add 报文提交但被智邦忽略，五列桥接专用列**不提交**，统一在合同新增成功后由 Bridge 老版修改页按**每行值**补写；补写请求成功、回读一致只代表这一列已落库，**合同预览里的桥接列仍固定显示「已提交·待补写」**，不拿「已写入」冒充回读结论；Bridge 失败或三态不一致照常记录告警并提示人工补填。
 - 非桥接的明细键（如内置 `IsGift`、仓库、积分等严格列）保持原有语义：报文带上就显示「已写入/未写入」，不改成「待补写」。
 - 合同头建议性键：`header_fields.business_type` 为建议性映射——写入后回查缺失或不一致只记录告警（`kind=header_field`，文案「智邦未回写合同头字段：业务类型（<键>）」），不拒绝关联；未映射时不发送也不告警。
 - **未映射明细列的告警（不阻断提交）**：本地某行有返利（`line_rebate_cents` 有值）但 `rebate_unit`/`rebate_total` 未映射，或该行运费大于 0 但 `freight_unit`/`freight_total` 未映射时，提交会在订单上落一条 `kind=detail_field` 告警，按单按列去重（每单每列最多一条，不按行刷屏）。告警按实际 `ZHIBANG_CONTRACT_POLICY_FIELDS` 映射输出：配了返利合计或运费参考才说「已写入智邦合同头并在本系统记录」，未配置则说「仅在本系统记录，合同头是否记录取决于合同策略字段配置」，不写成数据丢失，也不无条件保证合同头留痕。只缺单件或合计其中一列时，文案只说明另一列已映射、补写/落库结果以订单回读告警为准，不保证它已成功写入。开单页每行预览用 `contract_detail.mapped` 区分「未映射」（显示「未配置」）与「已映射但本行无值」（显示「无值」）。

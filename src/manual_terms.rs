@@ -23,6 +23,9 @@ pub(super) struct Gift {
     pub(super) product_id: i64,
     pub(super) quantity: i64,
     pub(super) source_product_id: Option<i64>,
+    /// 手工搭赠行的业务类型；未传时按搭赠默认「赠送」，允许手工改成其它智邦选项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) business_type: Option<String>,
 }
 
 impl Terms {

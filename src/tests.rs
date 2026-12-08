@@ -4590,8 +4590,31 @@ fn two_product_unit_table() -> Value {
     }}}})
 }
 
+fn business_type_options_response() -> Value {
+    json!({
+        "ok": true,
+        "dbname": "sysIcusIInheritIdIidI4102",
+        "label": "业务类型",
+        "options": [
+            {"value": "正常", "label": "正常"},
+            {"value": "赠送", "label": "赠送"},
+            {"value": "样品", "label": "样品"},
+            {"value": "促销", "label": "促销"},
+            {"value": "客情关系", "label": "客情关系"},
+            {"value": "补损", "label": "补损"},
+            {"value": "市场活动", "label": "市场活动"},
+            {"value": "展会样品", "label": "展会样品"}
+        ],
+        "fetched_at": "2026-12-08T22:00:00+08:00",
+        "stale": false
+    })
+}
+
 fn two_product_unit_catalog() -> Catalog {
     catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options") {
+            return Ok((StatusCode::OK, business_type_options_response()));
+        }
         if path.starts_with("/v1/price-schemes/lookup") {
             if path.contains("product_id=1") && path.contains("unit_id=368") {
                 return Ok((
@@ -5114,6 +5137,7 @@ async fn quote_rejects_missing_manual_gift_with_explicit_reason() {
             product_id: 99999,
             quantity: 1,
             source_product_id: None,
+            business_type: None,
         }],
     });
     let error = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
@@ -6882,4 +6906,625 @@ async fn gift_rule_listing_keeps_unit_ids_of_each_tier() {
     // 列表要带回单位，否则前端编辑回显与摘要会丢「买 10 箱 送 2 包」。
     assert_eq!(tier["buy_unit_id"], 7);
     assert_eq!(tier["gift_unit_id"], 8);
+}
+
+// 业务类型下拉：Bridge 选项接口的进程内 60 秒缓存、refresh 透传与失败降级。
+// 传输桩用静态计数/开关模拟 Bridge 的正常应答与故障。
+static BUSINESS_TYPE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BUSINESS_TYPE_REFRESH_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static BUSINESS_TYPE_BRIDGE_DOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn business_type_transport(path: &str, _: Value) -> Result<(StatusCode, Value)> {
+    use std::sync::atomic::Ordering;
+    assert!(
+        path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options"),
+        "意外的 Bridge 路径：{path}"
+    );
+    if BUSINESS_TYPE_BRIDGE_DOWN.load(Ordering::SeqCst) {
+        return Err(Error(
+            StatusCode::BAD_GATEWAY,
+            "Bridge 合同添加页结构变化".into(),
+        ));
+    }
+    if path.ends_with("refresh=1") {
+        BUSINESS_TYPE_REFRESH_CALLS.fetch_add(1, Ordering::SeqCst);
+    } else {
+        BUSINESS_TYPE_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok((
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "dbname": "sysIcusIInheritIdIidI4102",
+            "label": "业务类型",
+            "options": [
+                {"value": "正常", "label": "正常"},
+                {"value": "赠送", "label": "赠送"},
+                {"value": "促销", "label": "促销"}
+            ],
+            "fetched_at": if path.ends_with("refresh=1") { "2026-12-08T22:00:00+08:00" } else { "2026-12-08T21:30:00+08:00" },
+            "stale": false
+        }),
+    ))
+}
+
+#[tokio::test]
+async fn business_type_options_cache_degrades_and_passes_refresh_through() {
+    use std::sync::atomic::Ordering;
+    BUSINESS_TYPE_CALLS.store(0, Ordering::SeqCst);
+    BUSINESS_TYPE_REFRESH_CALLS.store(0, Ordering::SeqCst);
+    BUSINESS_TYPE_BRIDGE_DOWN.store(false, Ordering::SeqCst);
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: Some("zb-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let customer = auth
+        .issue(Identity {
+            username: "shop-1".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: auth::AccountAccess {
+                customer_id: Some(1),
+            },
+        })
+        .await;
+    let router = app(
+        AppState {
+            db,
+            catalog: catalog::test_catalog(business_type_transport),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let cookie = format!("sales_session={token}");
+    let customer_cookie = format!("sales_session={customer}");
+
+    // 首次请求打 Bridge；60 秒内第二次直接命中进程内缓存。
+    let first = body_json(
+        respond_with_cookie(&router, "/api/business-type-options", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(first["options"].as_array().unwrap().len(), 3);
+    assert_eq!(first["fetched_at"], "2026-12-08T21:30:00+08:00");
+    assert_eq!(first.get("stale"), None);
+    assert_eq!(first.get("degraded"), None);
+    let second = body_json(
+        respond_with_cookie(&router, "/api/business-type-options", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(second, first);
+    assert_eq!(BUSINESS_TYPE_CALLS.load(Ordering::SeqCst), 1);
+
+    // refresh=1 绕过缓存并透传 Bridge：拿到新的 fetched_at。
+    let refreshed = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/business-type-options?refresh=1",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(refreshed["fetched_at"], "2026-12-08T22:00:00+08:00");
+    assert_eq!(BUSINESS_TYPE_REFRESH_CALLS.load(Ordering::SeqCst), 1);
+
+    // Bridge 故障：保留上次成功值并标 stale:true，HTTP 仍 200。
+    BUSINESS_TYPE_BRIDGE_DOWN.store(true, Ordering::SeqCst);
+    let stale = respond_with_cookie(
+        &router,
+        "/api/business-type-options?refresh=1",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::OK);
+    let stale = body_json(stale).await;
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["fetched_at"], "2026-12-08T22:00:00+08:00");
+    assert_eq!(stale["options"].as_array().unwrap().len(), 3);
+    assert_eq!(stale.get("degraded"), None);
+
+    // 客户视图不暴露该接口。
+    let denied = respond_with_cookie(
+        &router,
+        "/api/business-type-options",
+        None,
+        Some(&customer_cookie),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn business_type_options_fall_back_to_normal_and_gift_when_bridge_never_succeeded() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: Some("zb-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let router = app(
+        AppState {
+            db,
+            catalog: catalog::test_catalog(|_, _| {
+                Err(Error(
+                    StatusCode::BAD_GATEWAY,
+                    "Bridge 合同添加页结构变化".into(),
+                ))
+            }),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let cookie = format!("sales_session={token}");
+    let response =
+        respond_with_cookie(&router, "/api/business-type-options", None, Some(&cookie)).await;
+    // 从没成功过也不能 5xx 挡开单：固定兜底正常/赠送，并标 degraded。
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body.get("stale"), None);
+    assert_eq!(
+        body["options"],
+        json!([
+            {"value": "正常", "label": "正常"},
+            {"value": "赠送", "label": "赠送"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn business_type_options_are_refetched_after_cache_ttl_expires() {
+    use std::sync::atomic::Ordering;
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn transport(path: &str, _: Value) -> Result<(StatusCode, Value)> {
+        assert!(path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options"));
+        let call = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok((
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "options": [{"value": "正常", "label": "正常"}],
+                "fetched_at": format!("2026-12-08T21:3{call}:00+08:00"),
+                "stale": false
+            }),
+        ))
+    }
+    CALLS.store(0, Ordering::SeqCst);
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: Some("zb-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let catalog = catalog::test_catalog(transport);
+    // 生产 TTL 固定 60 秒；单测把 TTL 调成 0，验证过期后会重新向 Bridge 取值。
+    catalog.set_business_type_options_ttl(0);
+    let router = app(
+        AppState {
+            db,
+            catalog,
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let cookie = format!("sales_session={token}");
+    let first = body_json(
+        respond_with_cookie(&router, "/api/business-type-options", None, Some(&cookie)).await,
+    )
+    .await;
+    let second = body_json(
+        respond_with_cookie(&router, "/api/business-type-options", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    assert_ne!(first["fetched_at"], second["fetched_at"]);
+}
+
+// 每行业务类型：输入行值进快照并按行保留；未显式传值时不写字段，读取时回退默认值。
+#[tokio::test]
+async fn order_snapshot_keeps_per_line_business_type_and_omits_absent_values() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([None, None]);
+    input.items[0].business_type = Some(" 促销 ".into());
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("试算应成功");
+    assert_eq!(snapshot.lines[0].business_type.as_deref(), Some("促销"));
+    assert_eq!(snapshot.lines[1].business_type, None);
+
+    let text = serde_json::to_string(&snapshot).unwrap();
+    let restored: Snapshot = serde_json::from_str(&text).unwrap();
+    assert_eq!(restored.lines[0].business_type.as_deref(), Some("促销"));
+    assert_eq!(restored.lines[1].business_type, None);
+}
+
+// 业务类型文本非法（控制字符）在生成快照前直接 400，不进入行级降级。
+#[tokio::test]
+async fn invalid_line_business_type_is_rejected_before_snapshot() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([None, None]);
+    input.items[0].business_type = Some("促销\u{0}".into());
+    let error = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .err()
+        .expect("非法业务类型必须在生成快照前拒绝");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(error.1.contains("业务类型"), "{}", error.1);
+}
+
+// 手工搭赠行可以显式改业务类型：行值进快照，未传时保持 None（写入回退「赠送」）。
+#[tokio::test]
+async fn manual_gift_business_type_is_kept_on_the_gift_line() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([None, None]);
+    input.manual_terms = Some(manual_terms::Terms {
+        reason: "搭赠行业务类型手工调整".into(),
+        prices: Vec::new(),
+        gifts: vec![manual_terms::Gift {
+            product_id: 2,
+            quantity: 1,
+            source_product_id: Some(1),
+            business_type: Some("样品".into()),
+        }],
+    });
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("试算应成功");
+    let manual = snapshot
+        .lines
+        .iter()
+        .find(|line| line.rule_source.as_deref() == Some("manual"))
+        .expect("应生成手工搭赠行");
+    assert!(manual.gift);
+    assert_eq!(manual.business_type.as_deref(), Some("样品"));
+}
+
+// P1：不在智邦选项列表内的行值在生成快照前直接 400，并指明非法值。
+#[tokio::test]
+async fn business_type_not_in_options_is_rejected_before_snapshot() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = two_line_input([None, None]);
+    input.items[0].business_type = Some("非法选项PROOF".into());
+    let error = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .err()
+        .expect("非选项值必须在生成快照前拒绝");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(error.1.contains("非法选项PROOF"), "{}", error.1);
+    assert!(error.1.contains("不在智邦当前可选项内"), "{}", error.1);
+}
+
+// P1：从未成功拉到选项（degraded）时只允许配置的正常/赠送默认值。
+#[tokio::test]
+async fn degraded_business_type_options_only_allow_normal_and_gift_defaults() {
+    fn degraded_catalog() -> Catalog {
+        catalog::test_catalog_unit_fields(|path, _| {
+            if path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options") {
+                return Err(Error(StatusCode::BAD_GATEWAY, "Bridge 不可用".into()));
+            }
+            if path.starts_with("/v1/price-schemes/lookup") {
+                return Ok((StatusCode::OK, miss_lookup_response()));
+            }
+            if path.ends_with("/custom/list.asp") {
+                return Ok((StatusCode::OK, customer_list_row()));
+            }
+            Ok((StatusCode::OK, two_product_unit_table()))
+        })
+    }
+    let (state, identity) = two_product_state(degraded_catalog()).await;
+    let mut rejected = two_line_input([None, None]);
+    rejected.items[0].business_type = Some("促销".into());
+    let error = calculate(&state, &identity, &rejected, catalog::CatalogRead::Cached)
+        .await
+        .err()
+        .expect("degraded 时非默认值必须拒绝");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(error.1.contains("当前无法校验业务类型选项"), "{}", error.1);
+    assert!(error.1.contains("促销"), "{}", error.1);
+    assert!(error.1.contains("正常/赠送"), "{}", error.1);
+
+    for allowed in ["正常", "赠送"] {
+        let mut input = two_line_input([None, None]);
+        input.items[0].business_type = Some(allowed.into());
+        let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+            .await
+            .unwrap_or_else(|error| panic!("{allowed} 应被允许：{}", error.1));
+        assert_eq!(snapshot.lines[0].business_type.as_deref(), Some(allowed));
+    }
+
+    // 退回重提：原订单快照里记录过「促销」已通过校验，即使当前选项服务不可用，
+    // 原值也应原样通过（客户端新改的值仍走上面的严格校验）。
+    let historical = std::collections::BTreeSet::from(["促销".to_owned()]);
+    let snapshot = calculate_with_history(
+        &state,
+        &identity,
+        &rejected,
+        catalog::CatalogRead::Cached,
+        &historical,
+    )
+    .await
+    .expect("历史已校验值应在选项不可用时放行");
+    assert_eq!(snapshot.lines[0].business_type.as_deref(), Some("促销"));
+    assert_eq!(
+        snapshot.lines[0].business_type_verified.as_deref(),
+        Some("促销")
+    );
+}
+
+// P2：客户传入的业务类型被忽略；客户快照与派生合同预览都不暴露该字段。
+#[tokio::test]
+async fn customer_quote_and_order_detail_hide_line_business_type() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let login = auth
+        .issue(Identity {
+            username: "shop-7".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: auth::AccountAccess {
+                customer_id: Some(7),
+            },
+        })
+        .await;
+    let catalog = catalog::with_contract_write(
+        two_product_unit_catalog(),
+        json!({"business_type": "sysIcusIInheritIdIidI4102"}),
+    );
+    let router = app(
+        AppState {
+            db,
+            catalog,
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let cookie = format!("sales_session={login}");
+    let mut input = two_line_input([None, None]);
+    input.items[0].business_type = Some("促销".into());
+
+    let quote = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/quote",
+            Some(serde_json::to_value(&input).unwrap()),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    for line in quote["lines"].as_array().unwrap() {
+        assert!(line.get("business_type").is_none(), "{line}");
+        assert!(line["contract_detail"]["business_type"].is_null(), "{line}");
+    }
+
+    let mut create = serde_json::to_value(&input).unwrap();
+    create["expected"] = quote.clone();
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let id = created["order"]["id"].as_str().unwrap();
+    let detail = body_json(
+        respond_with_cookie(&router, &format!("/api/orders/{id}"), None, Some(&cookie)).await,
+    )
+    .await;
+    for line in detail["snapshot"]["lines"].as_array().unwrap() {
+        assert!(line.get("business_type").is_none(), "{line}");
+    }
+}
+
+// P2：冷启动失败做负缓存，并发请求只抓一次上游；负缓存过期后重试。
+#[tokio::test]
+async fn cold_start_option_failures_are_negatively_cached_for_concurrent_callers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    CALLS.store(0, Ordering::SeqCst);
+    let catalog = catalog::test_catalog(|path, _| {
+        assert!(path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options"));
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        Err(Error(StatusCode::BAD_GATEWAY, "Bridge 不可用".into()))
+    });
+    let (first, second, third, fourth) = tokio::join!(
+        catalog.business_type_options(false),
+        catalog.business_type_options(false),
+        catalog.business_type_options(false),
+        catalog.business_type_options(false),
+    );
+    for options in [first, second, third, fourth] {
+        assert!(options.degraded);
+        assert_eq!(options.options.len(), 2);
+    }
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1, "并发请求应共享一次失败");
+
+    catalog.set_business_type_options_failure_ttl(0);
+    assert!(catalog.business_type_options(false).await.degraded);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2, "负缓存过期后应重试");
+}
+
+// P2：热切换 Bridge 地址时清空选项缓存，避免旧实例选项成为新实例的 stale 值。
+#[tokio::test]
+async fn switching_bridge_address_clears_business_type_option_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    CALLS.store(0, Ordering::SeqCst);
+    let catalog = catalog::test_catalog(|path, _| {
+        assert!(path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options"));
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok((StatusCode::OK, business_type_options_response()))
+    });
+    assert!(!catalog.business_type_options(false).await.degraded);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    catalog
+        .set_zhibang_url("http://127.0.0.1:9000")
+        .await
+        .unwrap();
+    assert!(!catalog.business_type_options(false).await.degraded);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2, "切换地址后应重新拉取");
+}
+
+// P1：最近一次成功（stale 回退）的选项列表仍用于成员校验，不能因为上游暂时失败
+// 就把所有非默认值拒掉。
+#[tokio::test]
+async fn stale_business_type_options_still_validate_line_values() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FAIL: AtomicBool = AtomicBool::new(false);
+    FAIL.store(false, Ordering::SeqCst);
+    let catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options") {
+            if FAIL.load(Ordering::SeqCst) {
+                return Err(Error(StatusCode::BAD_GATEWAY, "Bridge 暂时不可用".into()));
+            }
+            return Ok((StatusCode::OK, business_type_options_response()));
+        }
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        Ok((StatusCode::OK, two_product_unit_table()))
+    });
+    // 成功一次 → 缓存过期后上游失败 → stale 旧值仍含「促销」。
+    catalog.set_business_type_options_ttl(0);
+    assert!(!catalog.business_type_options(false).await.degraded);
+    FAIL.store(true, Ordering::SeqCst);
+    let stale = catalog.business_type_options(false).await;
+    assert!(stale.stale);
+    assert!(!stale.degraded);
+    assert!(stale.options.iter().any(|option| option.value == "促销"));
+
+    let (state, identity) = two_product_state(catalog).await;
+    let mut input = two_line_input([None, None]);
+    input.items[0].business_type = Some("促销".into());
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .expect("stale 上次成功列表内的值应允许提交");
+    assert_eq!(snapshot.lines[0].business_type.as_deref(), Some("促销"));
+}
+
+// P2：最近成功选项持久化到 system_settings；进程重启/换 Bridge 后缓存丢失，
+// 仍能用持久化列表做 stale 校验，历史合法「促销」不被拒。
+#[tokio::test]
+async fn successful_business_type_options_persist_across_restart() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let success = AppState {
+        db: db.clone(),
+        catalog: catalog::test_catalog(|path, _| {
+            assert!(path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options"));
+            Ok((StatusCode::OK, business_type_options_response()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let fresh = business_type_options_for_state(&success, false).await;
+    assert!(!fresh.degraded);
+    assert!(fresh.from_upstream);
+    assert!(fresh.options.iter().any(|option| option.value == "促销"));
+    assert!(
+        zhibang_settings::stored(&db, BUSINESS_TYPE_OPTIONS_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_some(),
+        "成功列表应写入 system_settings"
+    );
+
+    // 新的 Catalog 进程内缓存为空，且 Bridge 选项接口故障；持久化列表兜底。
+    let restarted = AppState {
+        db,
+        catalog: catalog::test_catalog(|_, _| {
+            Err(Error(StatusCode::BAD_GATEWAY, "Bridge 选项接口故障".into()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let stale = business_type_options_for_state(&restarted, false).await;
+    assert!(!stale.degraded);
+    assert!(stale.stale);
+    assert!(stale.options.iter().any(|option| option.value == "促销"));
+    assert!(stale.fetched_at.is_some());
+    validate_business_type_value_list(&restarted, &["促销".to_owned()], &Default::default())
+        .await
+        .expect("持久化的历史成功列表应允许促销");
+}
+
+// P1：审核/补建前校验实际快照；历史标记一致的值放行，被篡改成非法值的拒绝。
+#[tokio::test]
+async fn snapshot_business_type_validation_rejects_dirty_history_but_keeps_verified_values() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db,
+        catalog: catalog::test_catalog(|path, _| {
+            assert!(path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options"));
+            Ok((StatusCode::OK, business_type_options_response()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let snapshot = |value: &str, verified: Option<&str>| -> Snapshot {
+        let mut line = json!({
+            "product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "箱",
+            "quantity": 1, "price_cents": 1200, "gift": false,
+            "business_type": value
+        });
+        if let Some(verified) = verified {
+            line["business_type_verified"] = json!(verified);
+        }
+        serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 1200,
+            "lines": [line]
+        }))
+        .unwrap()
+    };
+    // 旧快照被改成列表外非法值：审核/补建前必须拒绝。
+    let dirty = snapshot("非法选项PROOF", None);
+    let error = match validate_snapshot_business_types(&state, &dirty).await {
+        Ok(_) => panic!("脏快照必须拒绝"),
+        Err(error) => error,
+    };
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(error.1.contains("非法选项PROOF"), "{}", error.1);
+    // 服务端记录过该值已通过校验：原样审核/补建放行。
+    validate_snapshot_business_types(&state, &snapshot("促销", Some("促销")))
+        .await
+        .expect("历史已校验值应放行");
+    // 标记与当前值不一致（被改过）仍按当前选项校验：列表外值拒绝。
+    let tampered = snapshot("非法选项PROOF", Some("促销"));
+    assert!(
+        validate_snapshot_business_types(&state, &tampered)
+            .await
+            .is_err()
+    );
 }
