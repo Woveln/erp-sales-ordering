@@ -435,9 +435,13 @@ test('customer price, admin member access and normalized fulfillment through HTT
   const input = { request_id: randomUUID(), customer_id: 1, order_number: 'MOCK-FULFILLMENT-9001',
     header: { invoice_type: '模拟票据', invoice_tax_rate: 13 }, items: [{ product_id: 1, quantity: 10 }] }
   assert.equal((await call(customer, '/quote', { ...input, customer_id: 2 })).status, 404)
+  // 商品 2 起订 2、按 2 的倍数：数量不合规的行逐行降级为 line_errors，其余行照常试算。
   const restricted = { ...input, items: [{ product_id: 2, quantity: 1 }] }
-  assert.equal((await call(customer, '/quote', restricted)).status, 400)
-  assert.equal((await call(customer, '/quote', { ...restricted, items: [{ product_id: 2, quantity: 3 }] })).status, 400)
+  const restrictedQuote = await get(customer, '/quote', restricted)
+  assert.equal(restrictedQuote.lines.length, 0)
+  assert.equal(restrictedQuote.line_errors[0].code, 'quantity_rule')
+  const oddQuote = await get(customer, '/quote', { ...restricted, items: [{ product_id: 2, quantity: 3 }] })
+  assert.equal(oddQuote.line_errors[0].code, 'quantity_rule')
   const pickup = await get(customer, '/quote', {
     ...restricted, items: [{ product_id: 2, quantity: 2 }], delivery_method: 'pickup', address: '不用于自提',
   })
@@ -730,10 +734,12 @@ test('manual line freight is recorded on submission and can be adopted as a rule
     header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
     items: [{ product_id: 1, quantity: 2, freight_unit_cents: 300 }],
   }
+  // 手填运费非法只影响这一行：试算降级为 200 + line_errors。
   const invalid = await http(sales, '/api/quote', {
     ...input, items: [{ product_id: 1, quantity: 1, freight_unit_cents: 3.5 }],
   }, staff)
-  assert.equal(invalid.status, 400)
+  assert.equal(invalid.status, 200)
+  assert.equal(invalid.body.lines.length, 0)
   assert.equal(invalid.body.line_errors[0].code, 'freight_unit_invalid')
   const quote = await api('/quote', input)
   // 手填 3 元/件覆盖档案默认 1.25 元/件，按 2 件合计 6 元。
@@ -984,10 +990,16 @@ test('unit switch reprices lines by the chosen sales unit and persists unit on s
   assert.equal(savedLine.unit_id, 6)
   assert.equal(savedLine.unit, '件')
 
-  // 选错单位（价格缺失）在试算阶段就报错，不产生订单。
+  // 选错单位（价格缺失）只降级该行：试算返回 200 + line_errors，但提交仍整体拒绝，不产生订单。
+  const badItems = [{ product_id: 2, quantity: 1, unit_id: 999 }]
   const badQuote = await http(mirrorSales, '/api/quote', { ...input, request_id: randomUUID(),
-    items: [{ product_id: 2, quantity: 1, unit_id: 999 }] }, browser)
-  assert.equal(badQuote.status, 400)
+    items: badItems }, browser)
+  assert.equal(badQuote.status, 200)
+  assert.equal(badQuote.body.line_errors[0].code, 'unit_unknown')
+  const badSubmit = await http(mirrorSales, '/api/orders', { ...input, request_id: randomUUID(),
+    items: badItems }, browser)
+  assert.equal(badSubmit.status, 400)
+  assert.equal(badSubmit.body.line_errors[0].code, 'unit_unknown')
 })
 
 test('orders without an explicit unit keep the default unit and its scheme price', {
