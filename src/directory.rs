@@ -7,8 +7,20 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, RwLock};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
+
+const DEFAULT_TTL_SECS: u64 = 300;
+const DEFAULT_REBUILD_TIMEOUT_SECS: u64 = 60;
+const REBUILD_TIMEOUT_ENV: &str = "SALES_CATALOG_REBUILD_TIMEOUT_SECS";
 
 pub(super) struct ProductChoice {
     pub id: i64,
@@ -30,20 +42,40 @@ struct Cached {
 #[derive(Default)]
 struct Entry {
     cached: RwLock<Option<Cached>>,
-    refresh: Mutex<()>,
+    refresh: Arc<Mutex<()>>,
+    /// 切换智邦地址会清空快照；后台刷新完成时据此丢弃旧地址的结果。
+    generation: AtomicU64,
 }
 
 /// 智邦档案快照缓存：档案读请求固定以 gateway 身份（空会话）发起，快照只是
-/// 检索下拉用的本地缓存，过期后按需重建。
+/// 检索下拉用的本地缓存。过期后先返回旧快照，再由后台单飞刷新；只有冷启动
+/// （完全没有快照）才在请求内同步重建，并受总时限约束。
 pub(super) struct Directory {
-    ttl: Duration,
+    ttl_secs: AtomicU64,
+    rebuild_timeout_secs: AtomicU64,
     entry: Arc<Entry>,
 }
 
 impl Default for Directory {
     fn default() -> Self {
+        let rebuild_timeout_secs = std::env::var(REBUILD_TIMEOUT_ENV).map_or(
+            DEFAULT_REBUILD_TIMEOUT_SECS,
+            |raw| {
+                raw.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|secs| *secs > 0)
+                    .unwrap_or_else(|| {
+                        eprintln!(
+                            "警告：{REBUILD_TIMEOUT_ENV} 须为正整数秒，使用默认 {DEFAULT_REBUILD_TIMEOUT_SECS} 秒"
+                        );
+                        DEFAULT_REBUILD_TIMEOUT_SECS
+                    })
+            },
+        );
         Self {
-            ttl: Duration::from_secs(300),
+            ttl_secs: AtomicU64::new(DEFAULT_TTL_SECS),
+            rebuild_timeout_secs: AtomicU64::new(rebuild_timeout_secs),
             entry: Arc::default(),
         }
     }
@@ -51,40 +83,134 @@ impl Default for Directory {
 
 impl Directory {
     pub(super) fn interval(&self) -> Duration {
-        self.ttl
+        Duration::from_secs(self.ttl_secs.load(Ordering::Relaxed))
+    }
+
+    fn rebuild_timeout(&self) -> Duration {
+        Duration::from_secs(self.rebuild_timeout_secs.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_ttl_secs(&self, seconds: u64) {
+        self.ttl_secs.store(seconds, Ordering::Relaxed);
     }
 
     pub(super) async fn clear_snapshots(&self) {
+        self.entry.generation.fetch_add(1, Ordering::SeqCst);
         *self.entry.cached.write().await = None;
     }
 
-    pub(super) async fn load(&self, live: &LiveCatalog) -> Result<Arc<Snapshot>> {
-        if let Some(snapshot) = self.cached().await {
+    pub(super) async fn load(&self, live: Arc<LiveCatalog>) -> Result<Arc<Snapshot>> {
+        if let Some((snapshot, fresh)) = self.cached().await {
+            if !fresh {
+                self.refresh_in_background(Arc::clone(&live));
+            }
             return Ok(snapshot);
         }
-        let _guard = self.entry.refresh.lock().await;
-        if let Some(snapshot) = self.cached().await {
+
+        // 冷启动只允许一个请求真正重建；其余请求立即返回可读的加载中错误，
+        // 避免并发请求在刷新锁上排队等满整个重建时限。
+        let guard = self.entry.refresh.clone().try_lock_owned().map_err(|_| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "智邦档案正在加载，请稍后重试".into(),
+            )
+        })?;
+        if let Some((snapshot, fresh)) = self.cached().await {
+            if fresh {
+                return Ok(snapshot);
+            }
+            self.spawn_refresh(live, guard);
             return Ok(snapshot);
         }
+
+        let generation = self.entry.generation.load(Ordering::SeqCst);
         let snapshot = Arc::new(
-            live.download_directory(super::catalog::GATEWAY_SESSION)
-                .await?,
+            with_rebuild_deadline(
+                self.rebuild_timeout(),
+                live.download_directory(super::catalog::GATEWAY_SESSION),
+            )
+            .await?,
         );
-        *self.entry.cached.write().await = Some(Cached {
-            at: std::time::Instant::now(),
-            snapshot: snapshot.clone(),
-        });
+        let mut cached = self.entry.cached.write().await;
+        if self.entry.generation.load(Ordering::SeqCst) == generation {
+            *cached = Some(Cached {
+                at: Instant::now(),
+                snapshot: snapshot.clone(),
+            });
+        }
         Ok(snapshot)
     }
 
-    async fn cached(&self) -> Option<Arc<Snapshot>> {
-        self.entry
-            .cached
-            .read()
+    fn refresh_in_background(&self, live: Arc<LiveCatalog>) {
+        let Ok(guard) = self.entry.refresh.clone().try_lock_owned() else {
+            return;
+        };
+        self.spawn_refresh(live, guard);
+    }
+
+    fn spawn_refresh(&self, live: Arc<LiveCatalog>, guard: OwnedMutexGuard<()>) {
+        let entry = Arc::clone(&self.entry);
+        let generation = entry.generation.load(Ordering::SeqCst);
+        let ttl = self.interval();
+        let timeout = self.rebuild_timeout();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let still_stale = entry
+                .cached
+                .read()
+                .await
+                .as_ref()
+                .is_none_or(|cached| cached.at.elapsed() >= ttl);
+            if !still_stale {
+                return;
+            }
+            match with_rebuild_deadline(
+                timeout,
+                live.download_directory(super::catalog::GATEWAY_SESSION),
+            )
             .await
-            .as_ref()
-            .filter(|cached| cached.at.elapsed() < self.ttl)
-            .map(|cached| cached.snapshot.clone())
+            {
+                Ok(snapshot) => {
+                    let mut cached = entry.cached.write().await;
+                    if entry.generation.load(Ordering::SeqCst) == generation {
+                        *cached = Some(Cached {
+                            at: Instant::now(),
+                            snapshot: Arc::new(snapshot),
+                        });
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "警告：智邦档案后台刷新失败，继续使用旧快照：{}",
+                        error.1.message
+                    );
+                }
+            }
+        });
+    }
+
+    async fn cached(&self) -> Option<(Arc<Snapshot>, bool)> {
+        let cached = self.entry.cached.read().await;
+        cached.as_ref().map(|cached| {
+            (
+                cached.snapshot.clone(),
+                cached.at.elapsed() < self.interval(),
+            )
+        })
+    }
+}
+
+async fn with_rebuild_deadline<T>(
+    timeout: Duration,
+    rebuild: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(timeout, rebuild).await {
+        Ok(result) => result,
+        Err(_) => Err(Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("智邦档案加载超时（{} 秒），请稍后重试", timeout.as_secs()).into(),
+        )),
     }
 }
 
@@ -151,7 +277,7 @@ pub(super) async fn search(
     }
     let filter = search_text(query.search.as_deref())?.to_lowercase();
     let directory = match &state.catalog {
-        Catalog::Live(live) => live.directory().load(live).await?,
+        Catalog::Live(live) => live.directory().load(Arc::clone(live)).await?,
         Catalog::Demo => Arc::new(Snapshot {
             customers: state.catalog.customers(None, "").await?,
             products: state
@@ -240,4 +366,18 @@ pub(super) async fn search(
     }
     choices.extend(selected);
     Ok(Json(choices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cold_start_rebuild_timeout_returns_readable_service_unavailable() {
+        let error = with_rebuild_deadline::<()>(Duration::from_millis(10), std::future::pending())
+            .await
+            .expect_err("冷启动重建超时必须返回错误");
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.1.message.contains("超时"), "{}", error.1.message);
+    }
 }

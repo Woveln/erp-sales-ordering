@@ -108,11 +108,13 @@ async function sessionFetch(path, options) {
   return response
 }
 
-async function api(path, data, method = data === undefined ? 'GET' : 'POST') {
+async function api(path, data, method = data === undefined ? 'GET' : 'POST', options = {}) {
   const res = await sessionFetch(path, {
     method,
+    ...options,
     ...(data === undefined ? {} : {
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+      headers: { 'Content-Type': 'application/json', ...(options.headers ?? {}) },
+      body: JSON.stringify(data),
     }),
   })
   if (!res.ok) {
@@ -160,11 +162,14 @@ function useResource(path, refreshKey = 0) {
     setError('')
     setValue(null)
     if (!path) return
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 30000)
     const timer = setTimeout(() => {
-      api(path).then(data => { if (valid) { setValue(data); setResolvedKey(requestKey) } })
-        .catch(e => { if (valid) setError(e.message) })
+      api(path, undefined, 'GET', { signal: controller.signal })
+        .then(data => { if (valid) { setValue(data); setResolvedKey(requestKey) } })
+        .catch(e => { if (valid) setError(e.name === 'AbortError' ? '加载超时（30 秒），请重试' : e.message) })
     }, 140)
-    return () => { clearTimeout(timer); valid = false }
+    return () => { clearTimeout(timer); clearTimeout(timeout); valid = false; controller.abort() }
   }, [path, requestKey])
   return { value: resolvedKey === requestKey ? value : null, error, refresh: () => setVersion(v => v + 1) }
 }

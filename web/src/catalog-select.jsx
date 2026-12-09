@@ -12,7 +12,7 @@ export function CatalogSelect({
   const params = new URLSearchParams({ kind })
   if (open && query.trim()) params.set('search', query.trim())
   if (value) params.set('selected', value)
-  const { value: response, error } = useResource(open || value ? '/catalog?' + params : null)
+  const { value: response, error, refresh } = useResource(open || value ? '/catalog?' + params : null)
   const options = (response ?? []).filter(choice => !exclude.includes(choice.id) &&
     (choice.id !== value || query.trim().toLowerCase().split(/\s+/).every(term =>
       [choice.id, choice.label, choice.detail].some(text => text?.toLowerCase().includes(term)))))
@@ -86,8 +86,12 @@ export function CatalogSelect({
           <strong>{choice.label}</strong>{choice.detail && <small>{choice.detail}</small>}
         </li>)}
       </ul>
-      {!options.length && <p role="status">{error || (response ? '未找到匹配档案' : '正在读取智邦档案…')}</p>}
+      {!options.length && <p role="status">{error
+        ? <>{error} <button type="button" className="text-button" onMouseDown={event => event.preventDefault()}
+          onClick={refresh}>重试</button></>
+        : response ? '未找到匹配档案' : '正在读取智邦档案…'}</p>}
     </div>}
-    {!visible && error && value && <small className="error">{error}</small>}
+    {!visible && error && value && <small className="error">{error} <button type="button" className="text-button"
+      onMouseDown={event => event.preventDefault()} onClick={refresh}>重试</button></small>}
   </div>
 }

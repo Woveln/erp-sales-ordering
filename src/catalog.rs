@@ -209,6 +209,13 @@ impl Catalog {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_directory_ttl(&self, seconds: u64) {
+        if let Self::Live(live) = self {
+            live.directory().set_ttl_secs(seconds);
+        }
+    }
+
     pub(super) fn zhibang_url(&self) -> Option<String> {
         match self {
             Self::Live(live) => live.url(),
@@ -577,7 +584,7 @@ impl Catalog {
         _token: Option<&str>,
     ) -> Result<Arc<super::directory::Snapshot>> {
         match self {
-            Self::Live(live) => live.directory().load(live).await,
+            Self::Live(live) => live.directory().load(Arc::clone(live)).await,
             Self::Demo => Ok(Arc::new(super::directory::Snapshot {
                 customers: self.customers(None, "").await?,
                 products: self
@@ -2098,7 +2105,11 @@ impl LiveCatalog {
                                 id,
                                 super::directory::ProductChoice {
                                     id,
-                                    code: self.text(table, row, "product_code")?,
+                                    // 编码为空只影响这一个商品：先按空值收下，
+                                    // 整页分页计数保持准确，随后再统一跳过。
+                                    code: self
+                                        .optional_text(table, row, "product_code")
+                                        .unwrap_or_default(),
                                     name: self.text(table, row, "product_name")?,
                                     unit: self.product_unit(table, row)?,
                                 },
@@ -2108,6 +2119,22 @@ impl LiveCatalog {
                 },
             )
             .await?;
+        // 下单依赖商品编码；单行编码缺失不应让整份档案快照失败，跳过后由
+        // 运维日志提示上游补全，其它客户和商品照常可用。
+        let products = products
+            .into_iter()
+            .filter(|product| {
+                if product.code.trim().is_empty() {
+                    eprintln!(
+                        "警告：智邦商品 {}（{}）缺少商品编码，已跳过",
+                        product.id, product.name
+                    );
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
         Ok(super::directory::Snapshot {
             customers,
             products,

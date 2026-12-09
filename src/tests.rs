@@ -1970,6 +1970,249 @@ async fn directory_search_reads_shared_gateway_snapshot() {
     }
 }
 
+async fn catalog_test_router(catalog: Catalog) -> (Router, String) {
+    let auth = Auth::new(String::new(), false);
+    let cookie = format!(
+        "sales_session={}",
+        auth.issue(Identity {
+            username: "catalog-tester".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await
+    );
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let router = app(
+        AppState {
+            db,
+            catalog,
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    (router, cookie)
+}
+
+// 上游商品档案里单行 cpbh 为空时，不得让整份快照失败：跳过该商品，其它档案照常可用。
+#[tokio::test]
+async fn catalog_skips_products_with_empty_code_and_keeps_other_entries() {
+    let catalog = catalog::test_catalog(|path, _| {
+        if path.ends_with("/custom/list.asp") {
+            return Ok((
+                StatusCode::OK,
+                json!({"source":{"table":{
+                    "cols":[{"id":"customer_id"},{"id":"customer_name"}],
+                    "rows":[[1,"客户甲"]],
+                    "page":{"total":1}
+                }}}),
+            ));
+        }
+        assert!(path.ends_with("/product/billlist.asp"), "{path}");
+        Ok((
+            StatusCode::OK,
+            json!({"source":{"table":{
+                "cols":[{"id":"product_id"},{"id":"product_code"},{"id":"product_name"},{"id":"unit"}],
+                "rows":[
+                    [10,"","无编码商品","箱"],
+                    [11,"SKU-OK","正常商品","箱"]
+                ],
+                "page":{"total":2}
+            }}}),
+        ))
+    });
+    let (router, cookie) = catalog_test_router(catalog).await;
+
+    let products = body_json(
+        respond_with_cookie(&router, "/api/catalog?kind=products", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(products.as_array().unwrap().len(), 1, "{products}");
+    assert_eq!(products[0]["label"], "正常商品");
+    assert_eq!(products[0]["detail"], "SKU-OK · 箱");
+
+    let customers = body_json(
+        respond_with_cookie(&router, "/api/catalog?kind=customers", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(customers.as_array().unwrap().len(), 1, "{customers}");
+    assert_eq!(customers[0]["label"], "客户甲");
+}
+
+// TTL 过期后立即返回旧快照；后台只允许一个刷新，不能让请求等整拉。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_catalog_returns_stale_and_refreshes_once_in_background() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static VERSION: AtomicUsize = AtomicUsize::new(1);
+    static BLOCK: AtomicBool = AtomicBool::new(false);
+    CALLS.store(0, Ordering::SeqCst);
+    VERSION.store(1, Ordering::SeqCst);
+    BLOCK.store(false, Ordering::SeqCst);
+    let catalog = catalog::test_catalog(|path, _| {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        while BLOCK.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let version = VERSION.load(Ordering::SeqCst);
+        if path.ends_with("/custom/list.asp") {
+            return Ok((
+                StatusCode::OK,
+                json!({"source":{"table":{
+                    "cols":[{"id":"customer_id"},{"id":"customer_name"}],
+                    "rows":[[version, format!("客户 v{version}")]],
+                    "page":{"total":1}
+                }}}),
+            ));
+        }
+        Ok((
+            StatusCode::OK,
+            json!({"source":{"table":{
+                "cols":[{"id":"product_id"},{"id":"product_code"},{"id":"product_name"},{"id":"unit"}],
+                "rows":[[version, format!("SKU-{version}"), format!("商品 v{version}"), "箱"]],
+                "page":{"total":1}
+            }}}),
+        ))
+    });
+    let (router, cookie) = catalog_test_router(catalog.clone()).await;
+
+    let first = body_json(
+        respond_with_cookie(&router, "/api/catalog?kind=products", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(first[0]["label"], "商品 v1");
+    assert_eq!(
+        CALLS.load(Ordering::SeqCst),
+        2,
+        "冷启动应拉取客户和商品各一页"
+    );
+
+    catalog.set_directory_ttl(0);
+    VERSION.store(2, Ordering::SeqCst);
+    BLOCK.store(true, Ordering::SeqCst);
+
+    let stale = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        respond_with_cookie(&router, "/api/catalog?kind=products", None, Some(&cookie)),
+    )
+    .await
+    .expect("TTL 过期后应立即返回旧快照，不能等待后台刷新");
+    let stale = body_json(stale).await;
+    assert_eq!(stale[0]["label"], "商品 v1");
+
+    let (second, third, fourth) = tokio::join!(
+        respond_with_cookie(&router, "/api/catalog?kind=products", None, Some(&cookie)),
+        respond_with_cookie(&router, "/api/catalog?kind=products", None, Some(&cookie)),
+        respond_with_cookie(&router, "/api/catalog?kind=products", None, Some(&cookie)),
+    );
+    for response in [second, third, fourth] {
+        let body = body_json(response).await;
+        assert_eq!(body[0]["label"], "商品 v1");
+    }
+    while CALLS.load(Ordering::SeqCst) < 3 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        CALLS.load(Ordering::SeqCst),
+        3,
+        "并发过期请求只能触发一个后台刷新"
+    );
+
+    // 放行后台后，把它视为新鲜快照再读，避免 TTL=0 触发新一轮刷新。
+    catalog.set_directory_ttl(300);
+    BLOCK.store(false, Ordering::SeqCst);
+    let refreshed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let body = body_json(
+                respond_with_cookie(&router, "/api/catalog?kind=products", None, Some(&cookie))
+                    .await,
+            )
+            .await;
+            if body[0]["label"] == "商品 v2" {
+                break body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("后台刷新应在 3 秒内完成");
+    assert_eq!(refreshed[0]["label"], "商品 v2");
+    assert_eq!(
+        CALLS.load(Ordering::SeqCst),
+        4,
+        "后台刷新完成后不得重复拉取"
+    );
+}
+
+// 后台刷新失败时保留旧快照，接口继续成功返回旧数据而不是 5xx。
+#[tokio::test]
+async fn failed_catalog_refresh_keeps_serving_stale_snapshot() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static FAIL: AtomicBool = AtomicBool::new(false);
+    CALLS.store(0, Ordering::SeqCst);
+    FAIL.store(false, Ordering::SeqCst);
+    let catalog = catalog::test_catalog(|path, _| {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        if FAIL.load(Ordering::SeqCst) {
+            return Err(Error(StatusCode::BAD_GATEWAY, "上游暂时不可用".into()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((
+                StatusCode::OK,
+                json!({"source":{"table":{
+                    "cols":[{"id":"customer_id"},{"id":"customer_name"}],
+                    "rows":[[1,"客户甲"]],
+                    "page":{"total":1}
+                }}}),
+            ));
+        }
+        Ok((
+            StatusCode::OK,
+            json!({"source":{"table":{
+                "cols":[{"id":"product_id"},{"id":"product_code"},{"id":"product_name"},{"id":"unit"}],
+                "rows":[[11,"SKU-OK","正常商品","箱"]],
+                "page":{"total":1}
+            }}}),
+        ))
+    });
+    let (router, cookie) = catalog_test_router(catalog.clone()).await;
+
+    let first = body_json(
+        respond_with_cookie(&router, "/api/catalog?kind=products", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(first[0]["label"], "正常商品");
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
+    catalog.set_directory_ttl(0);
+    FAIL.store(true, Ordering::SeqCst);
+    let stale = body_json(
+        respond_with_cookie(&router, "/api/catalog?kind=products", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(stale[0]["label"], "正常商品");
+    while CALLS.load(Ordering::SeqCst) < 3 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    catalog.set_directory_ttl(300);
+    let still_old = body_json(
+        respond_with_cookie(&router, "/api/catalog?kind=products", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(still_old[0]["label"], "正常商品");
+    assert_eq!(
+        CALLS.load(Ordering::SeqCst),
+        3,
+        "刷新失败后旧快照仍有效，不应反复重试"
+    );
+}
+
 #[tokio::test]
 async fn zhibang_reads_use_gateway_identity_and_staff_session_only_for_contract() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
