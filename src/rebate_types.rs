@@ -237,6 +237,7 @@ fn numerator(line: &Line, rate_bps: i64, per_unit_cents: Option<i64>) -> i128 {
 pub(super) fn calculate(
     lines: &[Line],
     policies: &[Policy],
+    normal_business_type: &str,
     rates: &mut Amounts,
     amounts: &mut Amounts,
 ) -> Amounts {
@@ -248,7 +249,11 @@ pub(super) fn calculate(
             .push(&policy.rate);
     }
     let mut totals = BTreeMap::from([(NORMAL, 0i128)]);
-    for line in lines.iter().filter(|line| !line.gift) {
+    // 只有业务类型「正常」的行参与返利；赠送/促销/样品等其它类型一律 0。
+    for line in lines
+        .iter()
+        .filter(|line| line.is_normal_for_rules(normal_business_type))
+    {
         if let Some(entries) = by_product.get(&line.product_id) {
             // 绑定了单位的规则只对该单位的行生效；同单位金额只按该行数量计算，不做换算。
             let matching = entries

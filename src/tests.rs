@@ -5711,7 +5711,7 @@ async fn same_product_normal_and_promotion_lines_are_allowed() {
     assert_eq!(quote["lines"].as_array().unwrap().len(), 2, "{quote}");
     assert_eq!(quote["total_cents"], 45_000);
     let mut create = payload;
-    create["expected"] = quote;
+    create["expected"] = quote.clone();
     let created =
         body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
             .await;
@@ -9156,5 +9156,449 @@ async fn snapshot_business_type_validation_rejects_dirty_history_but_keeps_verif
         validate_snapshot_business_types(&state, &tampered)
             .await
             .is_err()
+    );
+}
+
+async fn insert_rebate_rule(db: &SqlitePool, customer_id: i64, product_id: i64, rate_bps: i64) {
+    sqlx::query(
+        "INSERT INTO rebate_rules
+         (scope,customer_id,product_id,type_id,rate_bps,per_unit_cents,enabled,
+          version,source,updated_by,updated_at)
+         VALUES('customer_product',?,?,1,?,NULL,1,1,'manual','fixture','2026-12-09T00:00:00+08:00')",
+    )
+    .bind(customer_id)
+    .bind(product_id)
+    .bind(rate_bps)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn insert_gift_rule(
+    db: &SqlitePool,
+    product_id: i64,
+    buy_unit_id: i64,
+    gift_product_id: i64,
+    gift_unit_id: Option<i64>,
+) {
+    let tiers = json!([{
+        "buy_quantity": 5,
+        "gift_product_id": gift_product_id,
+        "gift_quantity": 1,
+        "label": "满5赠1",
+        "repeat": false,
+        "buy_unit_id": buy_unit_id,
+        "gift_unit_id": gift_unit_id,
+    }])
+    .to_string();
+    sqlx::query(
+        "INSERT INTO gift_rules_v2
+         (scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,
+          version,source,updated_by,updated_at)
+         VALUES('all',NULL,?,0,?,1,1,'product_default','fixture','2026-12-09T00:00:00+08:00')",
+    )
+    .bind(product_id)
+    .bind(tiers)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// 返利与搭赠只看业务类型：正常/促销/样品/赠送 四行都满足返利与满赠档位，
+/// 但只有正常行有行返利、只有正常行触发自动搭赠。
+#[tokio::test]
+async fn only_normal_business_type_lines_earn_rebate_and_gifts() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    insert_rebate_rule(&state.db, 7, 1, 1000).await;
+    insert_gift_rule(&state.db, 1, 368, 2, Some(368)).await;
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.items = ["正常", "促销", "样品", "赠送"]
+        .into_iter()
+        .map(|business_type| Item {
+            product_id: 1,
+            quantity: 5,
+            unit_id: Some(368),
+            business_type: Some(business_type.into()),
+            ..Default::default()
+        })
+        .collect();
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.1));
+    assert_eq!(
+        snapshot.lines.len(),
+        5,
+        "4 条销售行 + 仅正常行触发的 1 条搭赠行"
+    );
+    let line = |business_type: &str| {
+        snapshot
+            .lines
+            .iter()
+            .find(|line| line.business_type.as_deref() == Some(business_type))
+            .unwrap_or_else(|| panic!("缺少业务类型 {business_type} 的行"))
+    };
+    assert_eq!(line("正常").rebate_cents, Some(7_500));
+    assert_eq!(line("促销").rebate_cents, Some(0));
+    assert_eq!(line("样品").rebate_cents, Some(0));
+    // 赠送行本身是赠品，行返利留空；合同按 0.00 写。
+    assert_eq!(line("赠送").rebate_cents, None);
+    let gifts = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.line_origin.as_deref() == Some("rule_gift"))
+        .collect::<Vec<_>>();
+    assert_eq!(gifts.len(), 1, "只有正常行能触发自动搭赠");
+    assert_eq!(gifts[0].product_id, 2);
+    assert_eq!(gifts[0].quantity, 1);
+    assert_eq!(snapshot.rebate_by_type.get(&1), Some(&7_500));
+    assert_eq!(snapshot.rebate_cents, Some(7_500));
+    assert_eq!(
+        snapshot.total_cents, 225_000,
+        "赠品行不计金额，返利不影响应收"
+    );
+
+    let contract_catalog = catalog::with_contract_write(
+        two_product_unit_catalog(),
+        json!({
+            "business_type": "sysIcusIInheritIdIidI4102",
+            "rebate_unit": "sysIcusIInheritIdIidI4092",
+            "rebate_total": "sysIcusIInheritIdIidI4093",
+        }),
+    );
+    let settings = contract_catalog
+        .contract_write_settings()
+        .expect("测试合同配置应有效");
+    let detail = |line: &Line| settings.detail_bridge_values(line, &snapshot);
+    let normal = detail(line("正常"));
+    assert_eq!(normal["sysIcusIInheritIdIidI4092"], "15.00");
+    assert_eq!(normal["sysIcusIInheritIdIidI4093"], "75.00");
+    for business_type in ["促销", "样品", "赠送"] {
+        let values = detail(line(business_type));
+        assert_eq!(
+            values["sysIcusIInheritIdIidI4092"], "0.00",
+            "{business_type} 行不应有单件返利"
+        );
+        assert_eq!(
+            values["sysIcusIInheritIdIidI4093"], "0.00",
+            "{business_type} 行不应有合计返利"
+        );
+    }
+    let gift = detail(gifts[0]);
+    assert_eq!(gift["sysIcusIInheritIdIidI4092"], "0.00");
+    assert_eq!(gift["sysIcusIInheritIdIidI4093"], "0.00");
+}
+
+/// 0 元样品行不生成自动搭赠、不计返利；把该行改成正常价正常行后，
+/// 同一份规则仍按行产生 1 条赠品（规则按行匹配，不跨行汇总数量）。
+#[tokio::test]
+async fn zero_price_sample_line_generates_no_gift_and_no_rebate() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    insert_rebate_rule(&state.db, 7, 1, 1000).await;
+    insert_rebate_rule(&state.db, 7, 2, 1000).await;
+    insert_gift_rule(&state.db, 1, 368, 2, Some(368)).await;
+    insert_gift_rule(&state.db, 2, 369, 1, Some(368)).await;
+    let input = |sample_as_normal: bool| {
+        let mut input = two_line_input([Some(368), Some(369)]);
+        input.items = (0..4)
+            .map(|_| Item {
+                product_id: 1,
+                quantity: 1,
+                unit_id: Some(368),
+                business_type: Some("正常".into()),
+                ..Default::default()
+            })
+            .collect();
+        input.items.push(if sample_as_normal {
+            Item {
+                product_id: 1,
+                quantity: 5,
+                unit_id: Some(368),
+                business_type: Some("正常".into()),
+                ..Default::default()
+            }
+        } else {
+            Item {
+                product_id: 2,
+                quantity: 5,
+                unit_id: Some(369),
+                business_type: Some("样品".into()),
+                ..Default::default()
+            }
+        });
+        input
+    };
+    let sample = calculate(
+        &state,
+        &identity,
+        &input(false),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.1));
+    assert_eq!(sample.lines.len(), 5, "样品行数量达到门槛也不产生赠品");
+    assert!(
+        sample
+            .lines
+            .iter()
+            .all(|line| line.line_origin.as_deref() != Some("rule_gift")),
+        "0 元样品行不能作为搭赠来源"
+    );
+    let sample_line = sample
+        .lines
+        .iter()
+        .find(|line| line.business_type.as_deref() == Some("样品"))
+        .expect("样品行应保留在快照里");
+    assert_eq!(sample_line.price_cents, 0);
+    assert_eq!(sample_line.rebate_cents, Some(0));
+    assert_eq!(sample.rebate_by_type.get(&1), Some(&6_000));
+    assert_eq!(sample.rebate_cents, Some(6_000));
+
+    let priced = calculate(
+        &state,
+        &identity,
+        &input(true),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.1));
+    assert_eq!(priced.lines.len(), 6, "改成正常行后仍按原规则产生 1 条赠品");
+    let gifts = priced
+        .lines
+        .iter()
+        .filter(|line| line.line_origin.as_deref() == Some("rule_gift"))
+        .collect::<Vec<_>>();
+    assert_eq!(gifts.len(), 1);
+    assert_eq!(gifts[0].product_id, 2);
+    assert_eq!(gifts[0].quantity, 1);
+    assert_eq!(gifts[0].price_cents, 0);
+    assert_eq!(priced.rebate_by_type.get(&1), Some(&13_500));
+    assert_eq!(priced.rebate_cents, Some(13_500));
+}
+
+async fn business_type_rules_router() -> (Router, String) {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut identity = identity;
+    identity.admin = true;
+    // 本地测试身份不经过 accounts 角色覆盖，直接保留管理员审核权限。
+    identity.token = None;
+    insert_rebate_rule(&state.db, 7, 1, 1000).await;
+    insert_rebate_rule(&state.db, 7, 2, 1000).await;
+    insert_gift_rule(&state.db, 1, 368, 2, Some(368)).await;
+    insert_gift_rule(&state.db, 2, 369, 1, Some(368)).await;
+    let auth = state.auth.clone();
+    let token = auth.issue(identity).await;
+    let router = app(state, PathBuf::from("web/dist"));
+    (router, format!("sales_session={token}"))
+}
+
+fn business_type_rules_input() -> Value {
+    json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 7,
+        "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+        "items": [
+            {"product_id": 1, "quantity": 5, "unit_id": 368, "row_key": "normal-row",
+             "business_type": "正常"},
+            {"product_id": 2, "quantity": 5, "unit_id": 369, "row_key": "sample-row",
+             "business_type": "样品"}
+        ]
+    })
+}
+
+/// 只比较会影响返利/搭赠结论的字段，便于草稿、复制、退回重提逐项对齐。
+fn business_type_rules_summary(quote: &Value) -> Value {
+    let lines = quote["lines"]
+        .as_array()
+        .expect("试算结果应包含明细行")
+        .iter()
+        .map(|line| {
+            json!({
+                "product_id": line["product_id"],
+                "business_type": line["business_type"],
+                "gift": line["gift"],
+                "quantity": line["quantity"],
+                "price_cents": line["price_cents"],
+                "rebate_cents": line["rebate_cents"],
+                "line_origin": line["line_origin"],
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "total_cents": quote["total_cents"],
+        "rebate_cents": quote["rebate_cents"],
+        "rebate_by_type": quote["rebate_by_type"],
+        "lines": lines,
+    })
+}
+
+/// 草稿保存/恢复后重新试算，业务类型、行返利和自动搭赠结论必须不变。
+#[tokio::test]
+async fn draft_restore_keeps_business_type_rebate_and_gift_rules() {
+    let (router, cookie) = business_type_rules_router().await;
+    let input = business_type_rules_input();
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        quote["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|line| line["line_origin"] == "rule_gift")
+            .count(),
+        1,
+        "只有正常行触发搭赠"
+    );
+    let sample_line = quote["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["business_type"] == "样品")
+        .expect("样品行应保留");
+    assert_eq!(sample_line["rebate_cents"], 0);
+    assert_eq!(sample_line["price_cents"], 0);
+
+    let id = Uuid::new_v4();
+    let draft = json!({
+        "header": input["header"],
+        "customer_id": 7,
+        "customer_name": "单位客户",
+        "address": "",
+        "delivery_method": "pickup",
+        "freight_mode": null,
+        "remark": "",
+        "items": [
+            {"product_id": 1, "quantity": 5, "unit_id": 368, "row_key": "normal-row",
+             "business_type": "正常", "name": "原点荠菜卷", "code": "3.05.001.0001", "unit": "件"},
+            {"product_id": 2, "quantity": 5, "unit_id": 369, "row_key": "sample-row",
+             "business_type": "样品", "name": "原点芹菜卷", "code": "3.05.001.0002", "unit": "包"}
+        ],
+        "manual_terms": null
+    });
+    let path = format!("/api/order-drafts/{id}");
+    body_json(
+        put_with_cookie(
+            &router,
+            &path,
+            json!({"revision": null, "draft": draft}),
+            &cookie,
+        )
+        .await,
+    )
+    .await;
+    let loaded = body_json(respond_with_cookie(&router, &path, None, Some(&cookie)).await).await;
+    assert_eq!(loaded["draft"]["items"][0]["business_type"], "正常");
+    assert_eq!(loaded["draft"]["items"][1]["business_type"], "样品");
+    assert_eq!(loaded["draft"]["items"][1]["quantity"], 5);
+
+    let mut restored = loaded["draft"].clone();
+    restored["request_id"] = json!(Uuid::new_v4().to_string());
+    let restored_quote =
+        body_json(respond_with_cookie(&router, "/api/quote", Some(restored), Some(&cookie)).await)
+            .await;
+    assert_eq!(
+        business_type_rules_summary(&restored_quote),
+        business_type_rules_summary(&quote)
+    );
+}
+
+/// 复制开单（从快照销售行重建输入）和退回重提都必须得到同样的返利/搭赠结论。
+#[tokio::test]
+async fn copy_and_resubmit_keep_business_type_rebate_and_gift_rules() {
+    let (router, cookie) = business_type_rules_router().await;
+    let input = business_type_rules_input();
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 3);
+    assert_eq!(quote["rebate_cents"], 7_500);
+    assert_eq!(quote["rebate_by_type"], json!({"1": 7500}));
+
+    let item_from_line = |line: &Value| {
+        json!({
+            "product_id": line["product_id"],
+            "quantity": line["quantity"],
+            "row_key": line["row_key"],
+            "unit_id": line["unit_id"],
+            "business_type": line["business_type"],
+            "note": line["note"],
+            "points": line["points"],
+            "freight_unit_cents": line["freight_unit_cents"],
+        })
+    };
+    // 自动搭赠行在提交时按规则重算，复制输入只带销售行，避免把赠品行当正常行再送一遍。
+    let copied_items = quote["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|line| line["line_origin"] != "rule_gift")
+        .map(item_from_line)
+        .collect::<Vec<_>>();
+    let copied = json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 7,
+        "header": quote["header"],
+        "items": copied_items,
+        "manual_terms": quote["manual_terms"],
+    });
+    let copied_quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(copied.clone()), Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(
+        business_type_rules_summary(&copied_quote),
+        business_type_rules_summary(&quote),
+        "复制后返利与搭赠结论不变"
+    );
+
+    let mut create = input;
+    create["expected"] = quote.clone();
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let id = created["order"]["id"].as_str().unwrap().to_owned();
+    let root = format!("/api/orders/{id}");
+    assert_eq!(created["snapshot"]["rebate_cents"], 7_500);
+    assert_eq!(
+        created["snapshot"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|line| line["line_origin"] == "rule_gift")
+            .count(),
+        1
+    );
+
+    let returned = body_json(
+        respond_with_cookie(
+            &router,
+            &format!("{root}/actions"),
+            Some(json!("return")),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let revision = returned["order"]["return_revision"].as_i64().unwrap();
+    let mut revise = copied;
+    revise["request_id"] = json!(Uuid::new_v4().to_string());
+    revise["expected"] = copied_quote;
+    let resubmitted = body_json(
+        respond_with_cookie(
+            &router,
+            &format!("{root}/resubmit"),
+            Some(json!({"return_revision": revision, "input": revise})),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        business_type_rules_summary(&resubmitted["snapshot"]),
+        business_type_rules_summary(&quote),
+        "退回重提后返利与搭赠结论不变"
     );
 }

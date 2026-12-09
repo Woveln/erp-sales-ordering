@@ -665,10 +665,12 @@ struct GiftRecord {
 
 /// 按明细行（商品、销售单位、数量）解析搭赠档位：绑定了买入单位的档位只在该单位的行上命中，
 /// 未绑定单位的旧档位仍然对任何单位生效；不做单位换算。
+/// 元组的第 4 项表示该行是否参与搭赠：只有业务类型「正常」的行为 true，
+/// 其它类型既不生成搭赠，也不把自己的数量计入门槛。
 pub(super) async fn resolve_gifts(
     conn: &mut SqliteConnection,
     customer_id: i64,
-    items: &[(i64, i64, i64)],
+    items: &[(i64, i64, i64, bool)],
     day: NaiveDate,
 ) -> Result<Vec<Option<GiftHit>>> {
     let mut result = vec![None; items.len()];
@@ -676,7 +678,7 @@ pub(super) async fn resolve_gifts(
         return Ok(result);
     }
     let day = day.to_string();
-    let mut ids = items.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
+    let mut ids = items.iter().map(|(id, _, _, _)| *id).collect::<Vec<_>>();
     ids.sort_unstable();
     ids.dedup();
     let mut query = sqlx::QueryBuilder::new(
@@ -703,7 +705,10 @@ pub(super) async fn resolve_gifts(
             all.insert(row.product_id, row);
         }
     }
-    for (index, (product_id, unit_id, quantity)) in items.iter().enumerate() {
+    for (index, (product_id, unit_id, quantity, eligible)) in items.iter().enumerate() {
+        if !eligible {
+            continue;
+        }
         if let Some(row) = customer.get(product_id)
             && active(
                 row.enabled,
