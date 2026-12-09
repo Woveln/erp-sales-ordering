@@ -1,5 +1,9 @@
 import { useId, useState } from 'react'
 
+// 档案冷启动可能触发全量分页重建；这里只给档案下拉设置 30 秒超时，
+// 后端重建任务在客户端断开后仍会继续，重试不会从头整拉。
+const CATALOG_LOAD_TIMEOUT_MS = 30000
+
 export function CatalogSelect({
   useResource, kind, label, value = '', onChange, disabled = false,
   placeholder = '输入名称或编码检索', exclude = [], required = false,
@@ -12,7 +16,8 @@ export function CatalogSelect({
   const params = new URLSearchParams({ kind })
   if (open && query.trim()) params.set('search', query.trim())
   if (value) params.set('selected', value)
-  const { value: response, error, refresh } = useResource(open || value ? '/catalog?' + params : null)
+  const { value: response, error, refresh } = useResource(
+    open || value ? '/catalog?' + params : null, 0, CATALOG_LOAD_TIMEOUT_MS)
   const options = (response ?? []).filter(choice => !exclude.includes(choice.id) &&
     (choice.id !== value || query.trim().toLowerCase().split(/\s+/).every(term =>
       [choice.id, choice.label, choice.detail].some(text => text?.toLowerCase().includes(term)))))

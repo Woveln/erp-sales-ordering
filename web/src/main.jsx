@@ -151,7 +151,16 @@ function Badge({ state }) {
   return <span className={'badge ' + state}>{status[state] ?? state}</span>
 }
 
-function useResource(path, refreshKey = 0) {
+// 只有需要显式超时的资源才传 timeoutMs；其它 GET 保持原来的等待行为，
+// 避免 30 秒中止误伤订单、报表等正常但较慢的请求。
+export function resourceErrorMessage(error, timeoutMs = 0) {
+  if (error?.name === 'AbortError') {
+    return timeoutMs > 0 ? `加载超时（${Math.round(timeoutMs / 1000)} 秒），请重试` : '请求已取消'
+  }
+  return error?.message ?? '加载失败，请重试'
+}
+
+function useResource(path, refreshKey = 0, timeoutMs = 0) {
   const [value, setValue] = useState(null)
   const [error, setError] = useState('')
   const [version, setVersion] = useState(0)
@@ -163,14 +172,14 @@ function useResource(path, refreshKey = 0) {
     setValue(null)
     if (!path) return
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 30000)
+    const timeout = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null
     const timer = setTimeout(() => {
       api(path, undefined, 'GET', { signal: controller.signal })
         .then(data => { if (valid) { setValue(data); setResolvedKey(requestKey) } })
-        .catch(e => { if (valid) setError(e.name === 'AbortError' ? '加载超时（30 秒），请重试' : e.message) })
+        .catch(e => { if (valid) setError(resourceErrorMessage(e, timeoutMs)) })
     }, 140)
     return () => { clearTimeout(timer); clearTimeout(timeout); valid = false; controller.abort() }
-  }, [path, requestKey])
+  }, [path, requestKey, timeoutMs])
   return { value: resolvedKey === requestKey ? value : null, error, refresh: () => setVersion(v => v + 1) }
 }
 

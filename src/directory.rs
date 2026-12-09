@@ -11,16 +11,22 @@ use std::{
     collections::BTreeSet,
     future::Future,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, watch};
 
 const DEFAULT_TTL_SECS: u64 = 300;
 const DEFAULT_REBUILD_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_REFRESH_BACKOFF_SECS: u64 = 30;
 const REBUILD_TIMEOUT_ENV: &str = "SALES_CATALOG_REBUILD_TIMEOUT_SECS";
+const REFRESH_BACKOFF_ENV: &str = "SALES_CATALOG_REFRESH_BACKOFF_SECS";
+
+/// 冷启动重建结果通过 watch 交给请求；错误转成可克隆的文本，避免请求取消
+/// 连带取消真正在跑的重建任务。
+type RebuildResult = std::result::Result<Arc<Snapshot>, (StatusCode, String)>;
 
 pub(super) struct ProductChoice {
     pub id: i64,
@@ -45,37 +51,46 @@ struct Entry {
     refresh: Arc<Mutex<()>>,
     /// 切换智邦地址会清空快照；后台刷新完成时据此丢弃旧地址的结果。
     generation: AtomicU64,
+    /// 后台刷新失败的时间，用于退避，避免上游故障时每个过期请求都整拉。
+    last_failure: StdMutex<Option<Instant>>,
 }
 
 /// 智邦档案快照缓存：档案读请求固定以 gateway 身份（空会话）发起，快照只是
-/// 检索下拉用的本地缓存。过期后先返回旧快照，再由后台单飞刷新；只有冷启动
-/// （完全没有快照）才在请求内同步重建，并受总时限约束。
+/// 检索下拉用的本地缓存。过期后先返回旧快照，再由后台单飞刷新；冷启动
+/// （完全没有快照）把重建放到独立后台任务，请求只等待有限时间，客户端断开
+/// 不会取消整拉，重试也不会从第一页重新开始。
 pub(super) struct Directory {
     ttl_secs: AtomicU64,
     rebuild_timeout_secs: AtomicU64,
+    refresh_backoff_secs: AtomicU64,
     entry: Arc<Entry>,
+}
+
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |raw| {
+        raw.trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|secs| *secs > 0)
+            .unwrap_or_else(|| {
+                eprintln!("警告：{name} 须为正整数秒，使用默认 {default} 秒");
+                default
+            })
+    })
 }
 
 impl Default for Directory {
     fn default() -> Self {
-        let rebuild_timeout_secs = std::env::var(REBUILD_TIMEOUT_ENV).map_or(
-            DEFAULT_REBUILD_TIMEOUT_SECS,
-            |raw| {
-                raw.trim()
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|secs| *secs > 0)
-                    .unwrap_or_else(|| {
-                        eprintln!(
-                            "警告：{REBUILD_TIMEOUT_ENV} 须为正整数秒，使用默认 {DEFAULT_REBUILD_TIMEOUT_SECS} 秒"
-                        );
-                        DEFAULT_REBUILD_TIMEOUT_SECS
-                    })
-            },
-        );
         Self {
             ttl_secs: AtomicU64::new(DEFAULT_TTL_SECS),
-            rebuild_timeout_secs: AtomicU64::new(rebuild_timeout_secs),
+            rebuild_timeout_secs: AtomicU64::new(env_secs(
+                REBUILD_TIMEOUT_ENV,
+                DEFAULT_REBUILD_TIMEOUT_SECS,
+            )),
+            refresh_backoff_secs: AtomicU64::new(env_secs(
+                REFRESH_BACKOFF_ENV,
+                DEFAULT_REFRESH_BACKOFF_SECS,
+            )),
             entry: Arc::default(),
         }
     }
@@ -90,9 +105,23 @@ impl Directory {
         Duration::from_secs(self.rebuild_timeout_secs.load(Ordering::Relaxed))
     }
 
+    fn refresh_backoff(&self) -> Duration {
+        Duration::from_secs(self.refresh_backoff_secs.load(Ordering::Relaxed))
+    }
+
     #[cfg(test)]
     pub(super) fn set_ttl_secs(&self, seconds: u64) {
         self.ttl_secs.store(seconds, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_rebuild_timeout_secs(&self, seconds: u64) {
+        self.rebuild_timeout_secs.store(seconds, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_refresh_backoff_secs(&self, seconds: u64) {
+        self.refresh_backoff_secs.store(seconds, Ordering::Relaxed);
     }
 
     pub(super) async fn clear_snapshots(&self) {
@@ -124,29 +153,60 @@ impl Directory {
             return Ok(snapshot);
         }
 
-        let generation = self.entry.generation.load(Ordering::SeqCst);
-        let snapshot = Arc::new(
-            with_rebuild_deadline(
-                self.rebuild_timeout(),
+        // 冷启动重建放到独立任务里，请求只通过 watch 等待结果。这样浏览器
+        // abort 或连接断开不会取消下载；同一时间仍只有一个重建任务。
+        let entry = Arc::clone(&self.entry);
+        let generation = entry.generation.load(Ordering::SeqCst);
+        let timeout = self.rebuild_timeout();
+        let (sender, mut receiver) = watch::channel(None::<RebuildResult>);
+        tokio::spawn(async move {
+            let _guard = guard;
+            let result = match with_rebuild_deadline(
+                timeout,
                 live.download_directory(super::catalog::GATEWAY_SESSION),
             )
-            .await?,
-        );
-        let mut cached = self.entry.cached.write().await;
-        if self.entry.generation.load(Ordering::SeqCst) == generation {
-            *cached = Some(Cached {
-                at: Instant::now(),
-                snapshot: snapshot.clone(),
-            });
-        }
-        Ok(snapshot)
+            .await
+            {
+                Ok(snapshot) => {
+                    let snapshot = Arc::new(snapshot);
+                    let mut cached = entry.cached.write().await;
+                    if entry.generation.load(Ordering::SeqCst) == generation {
+                        *cached = Some(Cached {
+                            at: Instant::now(),
+                            snapshot: Arc::clone(&snapshot),
+                        });
+                    }
+                    drop(cached);
+                    let mut last_failure = match entry.last_failure.lock() {
+                        Ok(last_failure) => last_failure,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    *last_failure = None;
+                    Ok(snapshot)
+                }
+                Err(error) => Err((error.0, error.1.message)),
+            };
+            let _ = sender.send(Some(result));
+        });
+        wait_for_rebuild(&mut receiver, timeout).await
     }
 
     fn refresh_in_background(&self, live: Arc<LiveCatalog>) {
+        if self.in_refresh_backoff() {
+            return;
+        }
         let Ok(guard) = self.entry.refresh.clone().try_lock_owned() else {
             return;
         };
         self.spawn_refresh(live, guard);
+    }
+
+    fn in_refresh_backoff(&self) -> bool {
+        let last_failure = match self.entry.last_failure.lock() {
+            Ok(last_failure) => last_failure,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        last_failure.is_some_and(|at| at.elapsed() < self.refresh_backoff())
     }
 
     fn spawn_refresh(&self, live: Arc<LiveCatalog>, guard: OwnedMutexGuard<()>) {
@@ -154,6 +214,7 @@ impl Directory {
         let generation = entry.generation.load(Ordering::SeqCst);
         let ttl = self.interval();
         let timeout = self.rebuild_timeout();
+        let backoff = self.refresh_backoff();
         tokio::spawn(async move {
             let _guard = guard;
             let still_stale = entry
@@ -163,6 +224,17 @@ impl Directory {
                 .as_ref()
                 .is_none_or(|cached| cached.at.elapsed() >= ttl);
             if !still_stale {
+                return;
+            }
+            // 拿锁期间可能已有一次失败，重新确认退避窗口。
+            let backing_off = {
+                let last_failure = match entry.last_failure.lock() {
+                    Ok(last_failure) => last_failure,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                last_failure.is_some_and(|at| at.elapsed() < backoff)
+            };
+            if backing_off {
                 return;
             }
             match with_rebuild_deadline(
@@ -179,11 +251,23 @@ impl Directory {
                             snapshot: Arc::new(snapshot),
                         });
                     }
+                    drop(cached);
+                    let mut last_failure = match entry.last_failure.lock() {
+                        Ok(last_failure) => last_failure,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    *last_failure = None;
                 }
                 Err(error) => {
+                    let mut last_failure = match entry.last_failure.lock() {
+                        Ok(last_failure) => last_failure,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    *last_failure = Some(Instant::now());
                     eprintln!(
-                        "警告：智邦档案后台刷新失败，继续使用旧快照：{}",
-                        error.1.message
+                        "警告：智邦档案后台刷新失败，继续使用旧快照：{}；{} 秒内不再重试",
+                        error.1.message,
+                        backoff.as_secs()
                     );
                 }
             }
@@ -199,6 +283,33 @@ impl Directory {
             )
         })
     }
+}
+
+async fn wait_for_rebuild(
+    receiver: &mut watch::Receiver<Option<RebuildResult>>,
+    rebuild_timeout: Duration,
+) -> Result<Arc<Snapshot>> {
+    let wait = async {
+        loop {
+            if let Some(result) = receiver.borrow_and_update().clone() {
+                return result.map_err(|(status, message)| Error(status, message.into()));
+            }
+            if receiver.changed().await.is_err() {
+                return Err(Error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "智邦档案加载失败，请稍后重试".into(),
+                ));
+            }
+        }
+    };
+    tokio::time::timeout(rebuild_timeout + Duration::from_secs(1), wait)
+        .await
+        .map_err(|_| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "智邦档案正在加载，请稍后重试".into(),
+            )
+        })?
 }
 
 async fn with_rebuild_deadline<T>(
