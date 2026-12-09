@@ -773,6 +773,16 @@ fn parse_business_type_options(
     Ok((options, fetched_at, stale))
 }
 
+/// 失败负缓存是否仍然有效：基础窗口 15s，连续失败翻倍到 60s 封顶。
+fn negative_cache_active(state: &LogisticsCompaniesState, base: std::time::Duration) -> bool {
+    let Some(failed_at) = state.failed_at else {
+        return false;
+    };
+    let shift = state.consecutive_failures.saturating_sub(1).min(2);
+    let window = std::time::Duration::from_secs(base.as_secs().saturating_mul(1 << shift).min(60));
+    failed_at.elapsed() < window
+}
+
 fn cached_result(cached: &LogisticsCompaniesCache) -> LogisticsCompanies {
     LogisticsCompanies {
         options: cached.options.clone(),
@@ -1093,6 +1103,8 @@ struct LogisticsCompaniesState {
     cache: Option<LogisticsCompaniesCache>,
     /// 最近一次抓取失败时间；无成功值时的负缓存依据。
     failed_at: Option<tokio::time::Instant>,
+    /// 连续失败次数：负缓存按 15 → 30 → 60 秒退避，避免 Bridge 挂起时串行请求反复等满超时。
+    consecutive_failures: u32,
     /// 最近一次真正打到 Bridge 的强制刷新时间；用于限制 `refresh=1` 的频率。
     last_refresh_at: Option<tokio::time::Instant>,
 }
@@ -1866,11 +1878,7 @@ impl LiveCatalog {
             {
                 return cached_result(cached);
             }
-            if !refresh
-                && state
-                    .failed_at
-                    .is_some_and(|failed_at| failed_at.elapsed() < failure_ttl)
-            {
+            if !refresh && negative_cache_active(&state, failure_ttl) {
                 return stale_or_degraded(&mut state);
             }
         }
@@ -1895,11 +1903,7 @@ impl LiveCatalog {
             {
                 return cached_result(cached);
             }
-            if !refresh
-                && state
-                    .failed_at
-                    .is_some_and(|failed_at| failed_at.elapsed() < failure_ttl)
-            {
+            if !refresh && negative_cache_active(&state, failure_ttl) {
                 return stale_or_degraded(&mut state);
             }
             if refresh {
@@ -1929,6 +1933,7 @@ impl LiveCatalog {
                     stored_at: tokio::time::Instant::now(),
                 });
                 state.failed_at = None;
+                state.consecutive_failures = 0;
                 LogisticsCompanies {
                     options,
                     fetched_at,
@@ -1938,8 +1943,9 @@ impl LiveCatalog {
                 }
             }
             Err(_) => {
-                // 失败不续缓存 TTL：靠负缓存挡住短时间内的重复抓取，之后立即重试。
+                // 失败不续缓存 TTL：靠负缓存挡住重复抓取，连续失败时逐步拉长窗口。
                 state.failed_at = Some(tokio::time::Instant::now());
+                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
                 stale_or_degraded(&mut state)
             }
         }

@@ -137,7 +137,7 @@ test('staff drafts are private, revision-checked and consumed transactionally', 
   const path = '/api/order-drafts/' + id
   const draft = {
     customer_id: 1, customer_name: '禾川商贸（模拟）', address: '测试地址',
-    delivery_method: 'delivery', remark: '',
+    logistics_company: '顺丰速运', delivery_method: 'delivery', remark: '',
     items: [{ product_id: 1, quantity: 10, name: '荞麦窝窝头', code: 'DEMO-001', unit: '箱' }],
   }
   const save = (revision, data = draft) => http(sales, path, { revision, draft: data }, staff, 'PUT')
@@ -258,7 +258,7 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
     const input = { request_id: randomUUID(), customer_id: 1,
       header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 }, items: [{ product_id: 1, quantity }],
       remark: '写入联调 "报价" \\ 核对',
-      delivery_method: 'delivery', address: '苏州模拟收货点' }
+      logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点' }
     const quote = await api('/quote', input)
     assert.equal(quote.total_cents, 9200 * quantity)
     assert.equal(quote.rebate_cents, 184 * quantity)
@@ -326,7 +326,7 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
       discount_mode: 'amount', discount_value: 1000, invoice_plan: 'deferred',
       invoice_type: '单据专用票据', invoice_tax_rate: 13,
     },
-    address: '苏州全字段收货点', delivery_method: 'delivery',
+    address: '苏州全字段收货点', logistics_company: '顺丰速运', delivery_method: 'delivery',
     items: [{ product_id: 1, quantity: 10, auxiliary_quantity: '20', warehouse: '一号仓',
       storage_location: 'A-01', outbound_method: '正常出库', note: '按原味包装', points: 3 }],
     remark: '整单备注',
@@ -841,7 +841,7 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   const input = { request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
     items: [{ product_id: 1, quantity: 10 }],
-    remark: 'advisory 告警链路', delivery_method: 'delivery', address: '苏州模拟收货点' }
+    remark: 'advisory 告警链路', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点' }
   const quote = await api('/quote', input)
   const { order } = await api('/orders', { ...input, expected: quote })
   // 栈以 --drop-first-contract-response 启动时首个合同响应被断开；全量跑时
@@ -890,7 +890,7 @@ test('bridged detail columns round-trip and drop detection', {
       header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
       freight_mode: '公司承担客户代付',
       items: [{ product_id: 1, quantity: 10 }],
-      remark, delivery_method: 'delivery', address: '苏州模拟收货点' }
+      remark, logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点' }
     const quote = await api('/quote', input)
     const { order } = await api('/orders', { ...input, expected: quote })
     const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
@@ -949,7 +949,7 @@ test('contract add payload drops bridge-only detail columns while bridge keeps w
     freight_mode: '公司承担客户代付',
     // 手工行运费让本用例不依赖前面用例是否建过客户商品运费规则。
     items: [{ product_id: 1, quantity: 10, freight_unit_cents: 125 }],
-    remark: '七个桥接明细键全配', delivery_method: 'delivery', address: '苏州模拟收货点' }
+    remark: '七个桥接明细键全配', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点' }
   const quote = await api('/quote', input)
   const { order } = await api('/orders', { ...input, expected: quote })
   const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
@@ -967,7 +967,8 @@ test('contract add payload drops bridge-only detail columns while bridge keeps w
   const bridgeKeys = [
     'sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
     'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093',
-    'sysIcusIInheritIdIidI4088',
+    'sysIcusIInheritIdIidI4088', 'sysIcusIInheritIdIidI4089',
+    'sysIcusIInheritIdIidI4023',
   ]
   // 自动搭赠会让报文明细同时出现正常行和赠送行；4102（业务类型）是安全键，
   // 可以进 add（智邦静默忽略），既有行为保留。
@@ -997,6 +998,46 @@ test('contract add payload drops bridge-only detail columns while bridge keeps w
   assert.equal(row.sysIcusIInheritIdIidI4093, cents(sale.contract_detail.rebate_total_cents))
   assert.equal(row.sysIcusIInheritIdIidI4092, cents(sale.contract_detail.rebate_unit_cents))
   assert.equal(row.sysIcusIInheritIdIidI4088, '公司承担客户代付')
+  // 4023「物流公司」: 整单一个值，合同明细每一行（含搭赠行）都是同一个名称。
+  assert.ok(detail.contractlist.length >= 2, JSON.stringify(detail.contractlist))
+  for (const item of detail.contractlist) {
+    assert.equal(item.sysIcusIInheritIdIidI4023, '顺丰速运', JSON.stringify(item))
+  }
+  const savedRows = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
+  assert.equal(savedRows.length, detail.contractlist.length)
+  for (const saved of savedRows) {
+    assert.equal(saved.sysIcusIInheritIdIidI4023, '顺丰速运', JSON.stringify(saved))
+  }
+
+  // 自提单不显示、不提交、后端清空：即使请求里带了物流公司，也不会写 4023。
+  const pickupInput = { request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 2 }],
+    remark: '自提不写物流公司', logistics_company: '顺丰速运',
+    delivery_method: 'pickup', address: '' }
+  const pickupQuote = await api('/quote', pickupInput)
+  const { order: pickupOrder } = await api('/orders', { ...pickupInput, expected: pickupQuote })
+  const pickupApprove = await http(sales, `/api/orders/${pickupOrder.id}/actions`, 'approve', browser)
+  const pickupLinked = pickupApprove.status === 409
+    ? (await api(`/orders/${pickupOrder.id}/actions`, 'approve')).order
+    : pickupApprove.body.order
+  assert.equal(pickupLinked.state, 'approved')
+  const pickupDetail = (await ok(mock, paths.contractDetail,
+    { ord: Number(pickupLinked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+  for (const item of pickupDetail.contractlist) {
+    assert.ok(!item.sysIcusIInheritIdIidI4023,
+      '自提单不得写 4023：' + JSON.stringify(item))
+  }
+  const pickupRows = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
+  for (const saved of pickupRows) {
+    // Bridge 回放老版页面会把该列的现有空值一并提交，这里只要不是名称即可。
+    assert.equal(saved.sysIcusIInheritIdIidI4023 ?? '', '',
+      '自提单 Bridge 补写也不应带 4023：' + JSON.stringify(saved))
+  }
+  // 快照同样清空：退回重提/复制不会把自提单的旧值带回来。
+  const pickupSaved = await api(`/orders/${pickupOrder.id}`)
+  assert.ok(!pickupSaved.snapshot?.logistics_company,
+    JSON.stringify(pickupSaved.snapshot?.logistics_company))
 })
 
 
@@ -1017,7 +1058,7 @@ test('same product sale plus manual gift round-trips normal and gift business ty
       prices: [],
       gifts: [{ product_id: 1, quantity: 1, source_product_id: null, business_type: '赠送' }],
     },
-    remark: '同商品正常+赠送联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+    remark: '同商品正常+赠送联调', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
   }
   const quote = await api('/quote', input)
   const sameProduct = quote.lines.filter(line => line.product_id === 1)
@@ -1116,7 +1157,7 @@ test('same product sale and item gift keep manual price through copy', {
   const base = {
     customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
-    remark: '同商品正常+赠送调价联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+    remark: '同商品正常+赠送调价联调', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
   }
   const input = {
     ...base, request_id: randomUUID(),
@@ -1161,7 +1202,7 @@ test('existing manual gift and new item gift stay independent through copy', {
   const base = {
     customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
-    remark: '手工赠品与 items 赠品独立联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+    remark: '手工赠品与 items 赠品独立联调', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
   }
   const input = {
     ...base, request_id: randomUUID(),
@@ -1213,7 +1254,7 @@ test('existing manual gift and new item gift stay independent through copy', {
     revision: null,
     draft: {
       customer_id: 1, customer_name: '禾川商贸（模拟）', address: '苏州模拟收货点',
-      delivery_method: 'delivery', remark: '草稿收敛', items: draftItems,
+      logistics_company: '顺丰速运', delivery_method: 'delivery', remark: '草稿收敛', items: draftItems,
       ...(restored.manual_terms ? { manual_terms: restored.manual_terms } : {}),
     },
   }, browser, 'PUT')
@@ -1287,7 +1328,7 @@ test('zero price sample stays non-gift through contract copy draft and resubmit'
   const base = {
     customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
-    remark: '0 元样品联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+    remark: '0 元样品联调', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
   }
   const input = {
     ...base, request_id: randomUUID(),
@@ -1375,7 +1416,7 @@ test('all gift order restores from items and resubmits', {
   const base = {
     customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
-    remark: '全单赠送恢复联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+    remark: '全单赠送恢复联调', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
   }
   const input = {
     ...base, request_id: randomUUID(),
@@ -1422,7 +1463,7 @@ test('legacy header business_type config is accepted but never written or warned
   const input = { request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13, business_type: '促销' },
     items: [{ product_id: 1, quantity: 2 }],
-    remark: '头业务类型已移除', delivery_method: 'delivery', address: '苏州模拟收货点' }
+    remark: '头业务类型已移除', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点' }
   const quote = await api('/quote', input)
   const { order } = await api('/orders', { ...input, expected: quote })
   const firstApprove = await http(headerTypeSales, `/api/orders/${order.id}/actions`, 'approve', browser)
@@ -1462,7 +1503,7 @@ test('unit switch reprices lines by the chosen sales unit and persists unit on s
   const input = { request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
     items: [{ product_id: 1, quantity: 3, unit_id: 6 }],
-    remark: '多单位开单', delivery_method: 'delivery', address: '苏州模拟收货点' }
+    remark: '多单位开单', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点' }
   const quote = await api('/quote', input)
   const line = quote.lines.find(item => !item.gift)
   assert.equal(line.price_cents, 15000)
@@ -1501,7 +1542,7 @@ test('orders without an explicit unit keep the default unit and its scheme price
   const input = { request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
     items: [{ product_id: 1, quantity: 2 }],
-    remark: '默认单位下单', delivery_method: 'delivery', address: '苏州模拟收货点' }
+    remark: '默认单位下单', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点' }
   const quote = await api('/quote', input)
   const line = quote.lines.find(item => !item.gift)
   assert.equal(line.price_cents, 1234567)
@@ -1631,7 +1672,7 @@ test('per-line business type options feed ordering and round-trip through contra
       request_id: randomUUID(), customer_id: 1,
       header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
       items: [{ product_id: 1, quantity: 10, business_type: '非法选项PROOF' }],
-      remark: '非法业务类型拒绝联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+      remark: '非法业务类型拒绝联调', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
     }
     const invalidQuote = await http(sales, '/api/quote', invalid, browser)
     assert.equal(invalidQuote.status, 400, JSON.stringify(invalidQuote.body))
@@ -1649,7 +1690,7 @@ test('per-line business type options feed ordering and round-trip through contra
       { product_id: 1, quantity: 10, business_type: '正常' },
       { product_id: 3, quantity: 1, business_type: '促销' },
     ],
-    remark: '每行业务类型联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+    remark: '每行业务类型联调', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
   }
   const quote = await api('/quote', input)
   const sale = quote.lines.find(line => line.business_type === '促销')
@@ -1706,7 +1747,7 @@ test('per-line business type options feed ordering and round-trip through contra
       request_id: randomUUID(), customer_id: 1,
       header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
       items: [{ product_id: 1, quantity: 10, business_type: '促销' }],
-      remark: '历史脏快照审核拒绝联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+      remark: '历史脏快照审核拒绝联调', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
     }
     const dirtyQuote = await api('/quote', dirtyInput)
     const dirtyOrder = (await api('/orders', { ...dirtyInput, expected: dirtyQuote })).order

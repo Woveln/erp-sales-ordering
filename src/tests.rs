@@ -9909,6 +9909,8 @@ static LOGISTICS_REFRESH_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static LOGISTICS_BRIDGE_DOWN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+// 这些用例共享上面的计数器与开关，必须串行执行，避免并行测试互相重置状态。
+static LOGISTICS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn logistics_transport(path: &str, _: Value) -> Result<(StatusCode, Value)> {
     use std::sync::atomic::Ordering;
@@ -9916,16 +9918,16 @@ fn logistics_transport(path: &str, _: Value) -> Result<(StatusCode, Value)> {
         path.starts_with("/v1/logistics-companies?enabled_only=1"),
         "意外的 Bridge 路径：{path}"
     );
+    if path.ends_with("refresh=1") {
+        LOGISTICS_REFRESH_CALLS.fetch_add(1, Ordering::SeqCst);
+    } else {
+        LOGISTICS_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
     if LOGISTICS_BRIDGE_DOWN.load(Ordering::SeqCst) {
         return Err(Error(
             StatusCode::BAD_GATEWAY,
             "Bridge 未部署物流公司接口".into(),
         ));
-    }
-    if path.ends_with("refresh=1") {
-        LOGISTICS_REFRESH_CALLS.fetch_add(1, Ordering::SeqCst);
-    } else {
-        LOGISTICS_CALLS.fetch_add(1, Ordering::SeqCst);
     }
     let mut response = logistics_companies_response();
     response["fetched_at"] = json!(if path.ends_with("refresh=1") {
@@ -9939,6 +9941,7 @@ fn logistics_transport(path: &str, _: Value) -> Result<(StatusCode, Value)> {
 #[tokio::test]
 async fn logistics_companies_cache_degrades_and_passes_refresh_through() {
     use std::sync::atomic::Ordering;
+    let _guard = LOGISTICS_TEST_LOCK.lock().await;
     LOGISTICS_CALLS.store(0, Ordering::SeqCst);
     LOGISTICS_REFRESH_CALLS.store(0, Ordering::SeqCst);
     LOGISTICS_BRIDGE_DOWN.store(false, Ordering::SeqCst);
@@ -10336,6 +10339,7 @@ async fn draft_round_trips_logistics_company_and_legacy_body_still_loads() {
 #[tokio::test]
 async fn forced_refresh_is_rate_limited() {
     use std::sync::atomic::Ordering;
+    let _guard = LOGISTICS_TEST_LOCK.lock().await;
     LOGISTICS_CALLS.store(0, Ordering::SeqCst);
     LOGISTICS_REFRESH_CALLS.store(0, Ordering::SeqCst);
     LOGISTICS_BRIDGE_DOWN.store(false, Ordering::SeqCst);
@@ -10359,6 +10363,31 @@ async fn forced_refresh_is_rate_limited() {
     let refreshed_again = logistics_companies_for_state(&state, true).await;
     assert!(refreshed_again.from_upstream);
     assert_eq!(LOGISTICS_REFRESH_CALLS.load(Ordering::SeqCst), 2);
+}
+
+/// P2-B：连续失败时负缓存退避，但窗口过期后必须重新抓取（不能永久降级）。
+#[tokio::test]
+async fn logistics_failures_are_retried_after_negative_cache_expires() {
+    use std::sync::atomic::Ordering;
+    let _guard = LOGISTICS_TEST_LOCK.lock().await;
+    LOGISTICS_CALLS.store(0, Ordering::SeqCst);
+    LOGISTICS_REFRESH_CALLS.store(0, Ordering::SeqCst);
+    LOGISTICS_BRIDGE_DOWN.store(true, Ordering::SeqCst);
+    let (state, _) = two_product_state(catalog::test_catalog(logistics_transport)).await;
+    state.catalog.set_logistics_companies_failure_ttl(60);
+    let first = logistics_companies_for_state(&state, false).await;
+    assert!(first.degraded);
+    assert_eq!(LOGISTICS_CALLS.load(Ordering::SeqCst), 1);
+    // 负缓存窗口内不重复抓取。
+    let cached = logistics_companies_for_state(&state, false).await;
+    assert!(cached.degraded);
+    assert_eq!(LOGISTICS_CALLS.load(Ordering::SeqCst), 1);
+    // 把窗口调到 0 模拟过期：下一次读必须重新抓 Bridge。
+    state.catalog.set_logistics_companies_failure_ttl(0);
+    let retried = logistics_companies_for_state(&state, false).await;
+    assert!(retried.degraded);
+    assert_eq!(LOGISTICS_CALLS.load(Ordering::SeqCst), 2);
+    LOGISTICS_BRIDGE_DOWN.store(false, Ordering::SeqCst);
 }
 
 /// P2-3：持久化列表只在同一个 Bridge 地址下兜底，切实例后不采用旧列表。
