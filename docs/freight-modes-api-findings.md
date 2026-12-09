@@ -30,7 +30,7 @@
 | `!B__SysCusmf_0_11001_3972_0` | 订单确认返利金额 | Float | 自定义 |
 | `!B__SysCusmf_0_11001_3973_0` | 搭赠说明 | String | 自定义 |
 
-实测补充（2026-12）：`…506_0`（业务类型）虽出现在新增接口帮助中，但 `contract/add` 顶层写入返回 `Code 200` 后，`contract/detail` 顶层并不回写该键——写入被静默忽略，不能作为可靠回查依据；本系统已将其移出严格核对，改为建议性告警（默认配置不再发送）。
+实测补充（2026-12）：`…506_0`（业务类型）虽出现在新增接口帮助中，但 `contract/add` 顶层写入返回 `Code 200` 后，`contract/detail` 顶层并不回写该键——写入被静默忽略，不能作为可靠回查依据；本系统已将其移出严格核对；随后合同头业务类型从产品口径移除，旧配置仍可加载但不再发送、不再校验、不再告警。
 
 
 合同明细行（`contractList`）字段：`ProductName`、`ProductCode`、`ProductType`、`productUnitName`、`InvoiceTypeName`、`Num`、`Discount`、`TaxRate`、`Price`、`Concessions`、`Intro`、`DeliveryDate`、`Points`、`IsTax`。

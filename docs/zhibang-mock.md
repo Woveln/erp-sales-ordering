@@ -83,7 +83,7 @@ cargo run
 
 在 [销售开单联调页](http://127.0.0.1:3081/) 用 `mock` / `mock-password` 登录，再选客户和商品，试算价格、折扣、搭赠及返利。具备合同权限的员工提交后会直接生成智邦模拟合同。`admin` 是本地管理员，可以通过 Bridge 网关身份查看模拟档案，但没有智邦员工会话，不能提交智邦合同。销售开单经 Bridge 请求客户和产品列表；模拟终端与 Bridge 日志应显示登录、`custom/list.asp`、`product/billlist.asp`、合同新增和详情回读。选「禾川商贸（模拟）」和「荞麦窝窝头」10 箱按档案价应付 ¥920，换到另一客户同商品 10 箱应付 ¥980；镜像实例映射了单位 ID 时，已预置取价方案的客户 1 / 商品 1 优先使用镜像价。
 
-示例中的部门、业务类型、收货人、电话及商品明细字段键是 Mock 返回字段，只能用于本机模拟。部署到真实智邦时，必须替换为该实例合同新增 Help 中确认的字段键。模拟用例覆盖整单优惠、延后开票、仓库库位、辅助数量、出库方式、原生合同备注和积分读回。客户商品运费的用例核对规则修改后的订单快照，以及「运费参考」自定义字段（`!B__SysCusmf_0_11001_9003_0`）、「运费承担方式」自定义字段（`!B__SysCusmf_0_11001_9004_0`）和合同金额（`Money1`，只含商品应收）的回读；运费不再写入 `Extras`。
+示例中的部门、收货人、电话及商品明细字段键是 Mock 返回字段，只能用于本机模拟。部署到真实智邦时，必须替换为该实例合同新增 Help 中确认的字段键。模拟用例覆盖整单优惠、延后开票、仓库库位、辅助数量、出库方式、原生合同备注和积分读回；合同头业务类型与赠送标记 IsGift 不再由本系统上传。客户商品运费的用例核对规则修改后的订单快照，以及「运费参考」自定义字段（`!B__SysCusmf_0_11001_9003_0`）、「运费承担方式」自定义字段（`!B__SysCusmf_0_11001_9004_0`）和合同金额（`Money1`，只含商品应收）的回读；运费不再写入 `Extras`。
 
 如需搭赠和返利演示，在销售开单首次启动、数据库完成迁移之后，从项目根目录的另一终端执行以下命令。仅用于上面专用的模拟数据库，需要 Node.js 22.13+：
 
@@ -116,7 +116,7 @@ $contract = @{
   '!B__SysCusmf_0_11001_9002_0'='搭赠 1 行，数量及政策见赠品明细'
   contractList=@(
     @{ ProductCode='DEMO-001'; ProductName='荞麦窝窝头'; productUnitName='箱'; InvoiceTypeName='开单员填写的本单票据类型'; Num=10; Price=92; Discount=1; Concessions=0 },
-    @{ ProductCode='DEMO-001'; ProductName='荞麦窝窝头'; productUnitName='箱'; InvoiceTypeName='开单员填写的本单票据类型'; Num=2; Price=0; Discount=1; Concessions=0; Intro='搭赠' }
+    @{ ProductCode='DEMO-001'; ProductName='荞麦窝窝头'; productUnitName='箱'; InvoiceTypeName='开单员填写的本单票据类型'; Num=2; Price=0; Discount=1; Concessions=0; Intro='搭赠｜满10箱赠2箱' }
   )
 }
 $contract.contractList = ConvertTo-Json -InputObject $contract.contractList -Compress -Depth 10

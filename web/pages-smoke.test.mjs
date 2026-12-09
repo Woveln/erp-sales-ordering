@@ -121,8 +121,9 @@ test('OrderLinesTable 行内展开合同明细并保留行级错误紧贴', () =
   const html = ui.renderOrderLinesCompact()
   assert.match(html, /aria-expanded="true"/)
   assert.match(html, /id="line-detail-row-0"/)
-  for (const label of ['业务类型', '赠送标记', '单件返利', '合计返利', '单件运费', '合计运费', '运费支付方式', '物流公司'])
+  for (const label of ['业务类型', '单件返利', '合计返利', '单件运费', '合计运费', '运费支付方式', '物流公司'])
     assert.match(html, new RegExp(label))
+  assert.doesNotMatch(html, /赠送标记/)
   assert.match(html, /客户承担客户自付/)
 })
 
@@ -139,29 +140,40 @@ test('OrderLinesTable 行级错误紧贴对应行，且失败行价格不回退'
   assert.ok(main > -1 && problem > main && detail > problem, '行级错误必须紧跟主行，不能跑到明细区之外')
 })
 
-test('OrderLinesTable 搭赠行显示赠送标记且返利不计', () => {
+test('OrderLinesTable 搭赠行显示业务类型「赠送」且返利不计', () => {
   const html = ui.renderOrderLinesCompact()
   assert.match(html, /赠品勺/)
   assert.match(html, /class="gift-tag">搭赠/)
   assert.match(html, /不计返利/)
   assert.match(html, /G001 · 搭赠/)
   const gift = ui.renderOrderLinesGiftDetail()
-  assert.match(gift, /赠送标记<\/dt><dd>是/)
   assert.match(gift, /业务类型<\/dt><dd>赠送/)
+  assert.doesNotMatch(gift, /赠送标记/)
   assert.match(gift, /不计返利/)
   assert.match(gift, /满 10 箱赠 2 个/)
 })
 
-test('明细业务类型：选项来自接口，正常行默认正常、手工搭赠可改，自动搭赠只读赠送', () => {
+test('items 赠品行在主表渲染为赠品：0 价、不计返利、可展开明细', () => {
+  const html = ui.renderOrderLinesItemGift()
+  assert.match(html, /line-row line-gift-row is-open/)
+  assert.match(html, /P001 · 手工赠送/)
+  assert.match(html, /aria-label="餐盒 A业务类型"/)
+  assert.match(html, /<option value="赠送" selected="">赠送<\/option>/)
+  assert.match(html, /class="gift-tag">手工赠送/)
+  assert.match(html, /不计返利/)
+  assert.match(html, /aria-label="移除餐盒 A"/)
+  assert.match(html, /aria-expanded="true"/)
+  assert.doesNotMatch(html, /¥1,234\.50/)
+})
+
+test('明细业务类型：选项来自接口，正常行默认正常，自动搭赠只读赠送', () => {
   const html = ui.renderOrderLinesBusinessTypes()
-  // 表头多一列，正常行与手工搭赠行各有一个下拉，8 个智邦选项都在。
+  // 表头多一列，正常行有下拉，8 个智邦选项都在。
   assert.match(html, /<th scope="col">业务类型<\/th>/)
   for (const value of ['正常', '赠送', '样品', '促销', '客情关系', '补损', '市场活动', '展会样品'])
     assert.match(html, new RegExp('<option value="' + value + '"(?: selected="")?>' + value))
   assert.match(html, /aria-label="餐盒 A业务类型"/)
   assert.match(html, /<option value="正常" selected="">正常<\/option>/)
-  assert.match(html, /aria-label="手工赠品勺业务类型"/)
-  assert.match(html, /<option value="促销" selected="">促销<\/option>/)
   // 规则自动搭赠只读固定「赠送」，不提供可编辑下拉。
   assert.match(html, /<span class="line-business-type-readonly"[^>]*>赠送<\/span>/)
   assert.doesNotMatch(html, /aria-label="自动赠品盘业务类型"/)
@@ -172,28 +184,40 @@ test('草稿恢复 UI 入口保留每行业务类型与手工搭赠类型', () =
   assert.match(html, /草稿历史编号：SO-DRAFT-1/)
   // 草稿恢复的销售行按已存「促销」选中（SSR 尚未拉到选项，显示为保留的旧值）。
   assert.match(html, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
-  assert.match(html, /搭赠 1 行/)
-  assert.match(html, /搭赠业务类型：(<!-- -->)?补损/)
+  // 旧 manual_terms.gifts 已展开成独立 items 行，不再走手工调整摘要。
+  assert.match(html, /line-detail-legacy-gift-0/)
+  assert.match(html, /<option value="补损" disabled="" selected="">旧值：补损（不在当前选项）<\/option>/)
+  assert.doesNotMatch(html, /aria-label="手工调整摘要"/)
 })
 
 test('退回重提 UI 入口保留每行业务类型与手工搭赠类型', () => {
   const html = ui.renderOrderEditorReturnedRestore()
   assert.match(html, /原单号：SO-OLD-1 · 重提沿用原号/)
   assert.match(html, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
-  assert.match(html, /搭赠 1 行/)
-  assert.match(html, /搭赠业务类型：(<!-- -->)?补损/)
+  assert.match(html, /line-detail-legacy-gift-0/)
+  assert.match(html, /<option value="补损" disabled="" selected="">旧值：补损（不在当前选项）<\/option>/)
+  assert.doesNotMatch(html, /aria-label="手工调整摘要"/)
 })
 
 test('开单请求路径：恢复映射带 business_type，试算/提交/草稿都走同一构造', () => {
   const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
   const lineTypes = readFileSync(new URL('./src/line-business-types.js', import.meta.url), 'utf8')
   // 草稿/退回重提/复制共用的恢复映射在模块里保留每行 business_type。
-  assert.match(lineTypes, /business_type: restoredBusinessType\(line\)/)
-  assert.match(source, /const \[items, setItems\] = useState\(\(\) => restoredSalesItems\(draft\?\.items \?\? copyFrom\?\.snapshot\.lines/)
+  assert.match(lineTypes, /business_type: effectiveBusinessType\(\{ value: line\.business_type, gift: !!line\.gift \}\)/)
+  assert.match(source, /const \[items, setItems\] = useState\(\(\) => restoredSalesItems\(\s*draft\?\.items \?\? copyFrom\?\.snapshot\.lines \?\? \[\],/)
+  assert.match(source, /draft\?\.manual_terms \?\? copyFrom\?\.snapshot\.manual_terms/)
   // 试算与提交共用 input() 的 orderItemsInput(items)；草稿保存用同一行构造 salesItemInput。
   assert.match(source, /const itemInput = salesItemInput/)
   assert.match(source, /items: orderItemsInput\(items\)/)
   assert.match(source, /items: items\.map\(item => \(\{ \.\.\.salesItemInput\(item\)/)
+  // items 赠品行随行恢复；旧 manual_terms.gifts 单向展开成独立行。
+  assert.match(lineTypes, /if \(line\.line_origin === 'items'\) return true/)
+  assert.match(lineTypes, /return \[\.\.\.items, \.\.\.legacyItems\]/)
+  assert.match(source, /\(item\.row_key \?\? item\.product_id\) === rowKey/)
+  assert.match(source, /manualPriceForGiftSwitch\(previous, items, target\)/)
+  // 同一商品允许任意多行，添加路径不再按商品过滤或拦截。
+  assert.doesNotMatch(source, /duplicateSaleLineMessage/)
+  assert.doesNotMatch(source, /items\.filter\(item => item\.business_type !== '赠送'\)/)
 })
 
 test('复制开单从 repeated 恢复销售行与手工搭赠及其业务类型', () => {
@@ -204,11 +228,10 @@ test('复制开单从 repeated 恢复销售行与手工搭赠及其业务类型'
   // 销售行按快照已存值选中。
   assert.match(html, /aria-label="餐盒 A业务类型"/)
   assert.match(html, /<option value="正常" selected="">正常<\/option>/)
-  // 手工搭赠行及业务类型一并恢复，并在手工调整摘要里标出非默认类型。
-  assert.match(html, /aria-label="手工调整摘要"/)
-  assert.match(html, /搭赠 1 行/)
-  assert.match(html, /搭赠业务类型：(<!-- -->)?促销/)
-  assert.match(html, /客户临时议价/)
+  // 旧 gifts 展开成独立 items 行，业务类型随行恢复，不再重复出现在手工调整摘要。
+  assert.match(html, /line-detail-legacy-gift-0/)
+  assert.match(html, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
+  assert.doesNotMatch(html, /aria-label="手工调整摘要"/)
 })
 
 test('明细业务类型：历史值不在当前选项里时保留原值并提示，不静默改值', () => {
@@ -238,14 +261,24 @@ test('明细业务类型：degraded / stale / 请求失败都提示且不挡开�
   assert.match(failed, /重试/)
 })
 
-test('#21 回归：手工赠品行有移除入口，自动搭赠行没有', () => {
+test('#21 回归：items 赠品行有移除入口，自动搭赠行没有', () => {
   const html = ui.renderOrderLinesGiftRemoval()
-  assert.match(html, /aria-label="移除赠品手工赠品勺"/)
+  assert.match(html, /aria-label="移除手工赠品勺"/)
   assert.match(html, /手工赠品勺/)
   assert.match(html, /自动赠品盘/)
-  assert.doesNotMatch(html, /aria-label="移除赠品自动赠品盘"/)
-  assert.match(html, /手工搭赠，可点行尾移除/)
+  assert.doesNotMatch(html, /aria-label="移除自动赠品盘"/)
+  // items 赠品行仍可改业务类型；规则自动搭赠只读。
+  assert.match(html, /aria-label="手工赠品勺业务类型"/)
   assert.match(html, /规则自动搭赠/)
+})
+
+test('0 元样品仍是正常行：不显示搭赠、成交价 0 元', () => {
+  const html = ui.renderOrderLinesZeroPriceSample()
+  assert.match(html, /aria-label="样品盒业务类型"/)
+  assert.match(html, /<option value="样品" disabled="" selected="">旧值：样品（不在当前选项）<\/option>/)
+  assert.doesNotMatch(html, /class="gift-tag">搭赠/)
+  assert.match(html, /¥0\.00/)
+  assert.doesNotMatch(html, /line-row line-gift-row/)
 })
 
 test('用户要求：同一商品可以同时有销售行和赠品行，两行都渲染且无 key 冲突', () => {
@@ -262,19 +295,21 @@ test('用户要求：同一商品可以同时有销售行和赠品行，两行�
   assert.equal((html.match(/红糖馒头/g) ?? []).length >= 2, true)
   assert.equal((html.match(/line-gift-row/g) ?? []).length, 1)
   assert.match(html, /class="line-row"><td class="line-product"><strong>红糖馒头/)
-  assert.match(html, /aria-label="移除赠品红糖馒头"/)
-  // 行 key 不依赖 product_id 唯一（商品行用 row_key，赠品行用 gift- 前缀），不应出现重复 key 警告。
+  assert.match(html, /aria-label="移除红糖馒头"/)
+  // 两行都用各自的 row_key 作为身份，不应出现重复 key 警告。
   assert.equal(warnings.filter(warning => /same key|unique "key"/.test(warning)).length, 0)
 })
 
-test('质检 B1：同品自动搭赠与手工搭赠并存时，只有手工那条能撤且文案分开', () => {
+test('质检 B1：同品自动搭赠与 items 手工搭赠并存时，只有 items 那条能撤且文案分开', () => {
   const html = ui.renderOrderLinesAutoAndManualGiftSameProduct()
-  // 两条赠品行都渲染，移除入口只有手工那条（自动行 product_id 相同也不能命中）。
+  // 两条赠品行都渲染，移除入口只有 items 那条（自动行没有 row_key）。
   assert.equal((html.match(/line-gift-row/g) ?? []).length, 2)
-  assert.equal((html.match(/aria-label="移除赠品餐盒 A"/g) ?? []).length, 1)
-  assert.match(html, /手工搭赠，可点行尾移除/)
-  assert.match(html, /搭赠来源：满 10 箱赠 2 箱（规则自动搭赠，随商品数量自动增减，不能再手工移除）/)
-  assert.match(html, /手工搭赠，可点行尾移除/)
+  assert.equal((html.match(/aria-label="移除餐盒 A"/g) ?? []).length, 2)
+  assert.doesNotMatch(html, /aria-label="移除自动赠品盘"/)
+  assert.match(html, /搭赠来源：满 10 箱赠 2 箱（规则自动搭赠，随商品数量自动增减）/)
+  // 手工赠送行与规则搭赠行文案分开：items 那条是「手工赠送」，规则那条是「搭赠」。
+  assert.match(html, /class="gift-tag">手工赠送/)
+  assert.match(html, /class="gift-tag">搭赠/)
 })
 
 test('OrderLinesTable 未配置合同明细显示「未配置」而不是 0.00', () => {
@@ -309,6 +344,18 @@ test('#16 方案 B：一行未计价时合法行照常显示价格，失败行�
   assert.doesNotMatch(html, /搭赠明细暂不显示/)
 })
 
+test('第四轮复审：同商品一行错一行对，只错行显示错误', () => {
+  const html = ui.renderOrderLinesSameProductPartialError()
+  // 只有数量非法的正常行有错误提示与「待修复」。
+  assert.equal((html.match(/class="line-problem"/g) ?? []).length, 1)
+  assert.equal((html.match(/>待修复</g) ?? []).length, 1)
+  assert.match(html, /class="line-problem" role="alert">数量须大于 0/)
+  // 同商品的合法手工赠品行仍按「手工赠送」显示，并能展开合同明细。
+  assert.match(html, /class="gift-tag">手工赠送/)
+  assert.match(html, /class="line-detail-row"/)
+  assert.match(html, /合同明细|业务类型/)
+})
+
 test('#16 复审 P2-1：整单错误时自动搭赠也有占位，不是整块消失', () => {
   const html = ui.renderOrderLinesAutoGiftQuoteError()
   // 失败态每行给出「待试算」，同时搭赠区保留占位说明。
@@ -332,8 +379,11 @@ test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {
   // 单价框说明：手改的判定基准是「这一行试算默认价」，不是档案价（PR #15 阻断 2）。
   assert.match(html, /按试算结果/)
   assert.match(html, /与该行试算默认价不同会作为手工调价/)
-  // 还没选中商品、没有试算结果时不渲染字段表：那时每项都是「未配置」，会被读成已映射但留空。
-  assert.doesNotMatch(html, /业务类型/)
+  // 业务类型下拉常驻（默认正常）；还没选中商品、没有试算结果时不渲染字段表。
+  assert.match(html, /<label>业务类型<select>/)
+  assert.match(html, /<option value="正常" selected="">正常<\/option>/)
+  assert.match(html, /<option value="赠送">赠送<\/option>/)
+  assert.doesNotMatch(html, /赠送标记/)
   assert.doesNotMatch(html, /未配置/)
   // 「加入明细」不能用原生 disabled：禁用元素收不到点击，焦点会掉到 body（PR #26 质检 N3）。
   const foot = html.slice(html.indexOf('order-dialog-foot'))
@@ -396,7 +446,7 @@ test('客户账号只看到开单与查询组，管理组整组不渲染', () =>
 test('Issue #17 结算区只剩手工调整摘要，面板已从开单页移除', async () => {
   const html = ui.renderManualTermsSummary()
   assert.match(html, /手工调整/)
-  assert.match(html, /手改价 1 行 · 搭赠 1 行/)
+  assert.match(html, /手改价 1 行/)
   assert.match(html, /审批原因/)
   assert.match(html, /客户临时议价/)
   // 没有手改价/搭赠时整块不渲染，不留空壳。
@@ -407,7 +457,8 @@ test('Issue #17 结算区只剩手工调整摘要，面板已从开单页移除'
   assert.ok(!source.includes('function ManualTerms('), 'ManualTerms 组件应已删除')
   assert.ok(source.includes('<ManualTermsSummary'), '结算区应渲染手工调整摘要')
   assert.ok(source.includes('此单包含手工调价或搭赠，请由有权限的员工继续处理'), '无权限提示文案不能变')
-  assert.ok(source.includes('source_product_id: null'), '手工赠品固定按整单赠送')
+  assert.ok(!source.includes('manualGiftIds'), '不再按 product_id 识别手工赠品')
+  assert.ok(source.includes('gifts: []'), '赠品只走 items，不再写 manual_terms.gifts')
 })
 
 test('页脚展示产品名与构建版本号', () => {
@@ -454,6 +505,21 @@ test('#25 运费清单用名称显示，含未知回退与手动录入记录区�
   assert.match(empty, /还没有手动录入的运费记录/)
 })
 
+test('合同头业务类型已移除：更多信息无下拉，订单详情不显示', () => {
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  // 只保留逐行业务类型；合同头字段不再进入 header 状态、更多信息与订单详情。
+  assert.doesNotMatch(source, /header\.business_type/)
+  assert.doesNotMatch(source, /snapshot\.header\.business_type/)
+  assert.doesNotMatch(source, /<label>业务类型<select value=\{header\.business_type\}/)
+})
+
+test('添加商品弹窗：业务类型加载中回退正常/赠送并给提示', () => {
+  const html = ui.renderAddLineDialogTypesLoading()
+  assert.match(html, /正在读取业务类型选项/)
+  assert.match(html, /<option value="正常" selected="">正常<\/option>/)
+  assert.match(html, /<option value="赠送">赠送<\/option>/)
+})
+
 test('#25 添加商品弹窗有运费输入与手填说明', () => {
   const html = ui.renderAddLineDialog()
   assert.match(html, /运费（元\/单位）/)
@@ -468,6 +534,20 @@ test('#25 添加商品弹窗有运费输入与手填说明', () => {
   assert.match(dialogSource, /confirmLineGuard\(/)
   assert.match(dialogSource, /guard\.focus === 'freight'/)
   assert.match(dialogSource, /freightRef\.current\?\.focus\(\)/)
+  // 业务类型驱动赠送：选「赠送」作为 items 赠品行提交，价格输入禁用；0 元不改变业务类型。
+  assert.match(dialogSource, /businessType === DEFAULT_GIFT_BUSINESS_TYPE/)
+  assert.match(dialogSource, /enterGift\(/)
+  assert.doesNotMatch(dialogSource, /0 元视为赠送|自动切换到「赠送」/)
+  assert.match(dialogSource, /样品可为 0 元/)
+  assert.match(dialogSource, /0 元仅样品可提交/)
+  assert.match(dialogSource, /disabled=\{disabled \|\| !product \|\| !canManual \|\| gift\}/)
+  assert.match(dialogSource, /businessType/)
+  assert.match(dialogSource, /business_type: gift \? DEFAULT_GIFT_BUSINESS_TYPE : businessType/)
+  // 价格缺失（不是显式 0 价）不自动切赠送，避免把缺价商品当免费赠品。
+  assert.match(dialogSource, /found\.price_missing \? null/)
+  // 选品阶段不排除已在明细中的商品，也不再拦截同商品再次添加。
+  assert.doesNotMatch(dialogSource, /exclude=/)
+  assert.doesNotMatch(dialogSource, /duplicateSaleLineMessage/)
 })
 
 test('#25 开单页把 freight_unit_cents 带进 items 与草稿，且只在手填时发送', () => {
@@ -476,7 +556,8 @@ test('#25 开单页把 freight_unit_cents 带进 items 与草稿，且只在手�
   assert.match(lineTypes, /freight_unit_cents != null \? \{ freight_unit_cents: item\.freight_unit_cents \}/)
   assert.match(source, /const itemInput = salesItemInput/)
   assert.match(source, /freight_unit_cents: item\.freight_unit_cents \?\? null/)
-  assert.match(source, /function addLineFromDialog\(\{ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents: freightUnitCents/)
+  assert.match(source, /function addLineFromDialog\(\{ product: picked, quantity, unit_id, gift, business_type: businessType,/)
+  assert.match(source, /function previewLine\(\{ product: picked, quantity, unit_id, gift, business_type,/)
 })
 
 test('#30 运费清单有「批量导入」入口，弹窗含模板下载与文件/粘贴两步', () => {

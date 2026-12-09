@@ -199,6 +199,9 @@ struct Product {
     /// 可选销售单位与按单位档案价；未配置单位字典时为空。
     units: Vec<catalog::ProductUnit>,
     price_cents: i64,
+    /// 默认单位价格缺失或非法（缺键/解析失败/负数/超限）。这不是显式的 0 价：
+    /// 开单必须按「没有价格」拒绝并提示改选单位，不能按 0 元赠送兜底。
+    price_missing: bool,
     /// 价格来源："scheme"（客户专属价方案）或 "catalog"（档案价）。
     #[serde(skip_serializing_if = "Option::is_none")]
     price_source: Option<&'static str>,
@@ -270,10 +273,18 @@ impl Default for ContractHeader {
 
 #[derive(Clone, Deserialize, Serialize, Default, PartialEq)]
 #[serde(default)]
-struct Item {
+pub(crate) struct Item {
     product_id: i64,
     quantity: i64,
+    /// 草稿携带的商品展示字段；订单提交不使用，统一 DTO 后保留以兼容旧草稿。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    unit: String,
     /// 按单位开单：指定销售单位 ID；未传时沿用商品默认单位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     unit_id: Option<i64>,
     auxiliary_quantity: String,
     warehouse: String,
@@ -288,6 +299,100 @@ struct Item {
     /// 手填明细运费（整数分/单位，0 表示免运费）；未传时按客户运费规则。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     freight_unit_cents: Option<ManualCents>,
+    /// 前端行的稳定标识：同一商品允许正常行 + 多条赠品行，试算/快照按行回传，
+    /// 表格据此把每行与自己的试算结果对上，不按 product_id 猜测。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    row_key: Option<String>,
+    /// 旧 `manual_terms.gifts` 展开成 items 行时带上的显式赠送来源。
+    /// 旧手工搭赠的业务类型可能是「补损」等自定义值，不能只靠业务类型判断赠送。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_gift: bool,
+    /// 旧手工搭赠行保留的政策/来源商品；新行不写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_product_id: Option<i64>,
+}
+
+/// 行身份归一化：显式 `row_key` 去空白后必须非空、不超过 100 字且互不重复；
+/// 缺省行按原顺序补 `item-<index>`，避让已有/已生成的 key。旧 `manual_terms.gifts`
+/// 在这里单向展开成 items 赠品行，并清空 gifts；重复执行不会二次展开。
+pub(crate) fn normalize_items_and_terms(
+    items: &mut Vec<Item>,
+    terms: &mut Option<manual_terms::Terms>,
+) -> Result<()> {
+    let mut reserved = std::collections::HashSet::new();
+    for item in items.iter_mut() {
+        let key = item
+            .row_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        if let Some(key) = key {
+            if key.chars().count() > 100 || key.chars().any(char::is_control) {
+                return Err(Error::bad("明细行标识无效或重复，请刷新后重试"));
+            }
+            if !reserved.insert(key.to_owned()) {
+                return Err(Error::bad("明细行标识无效或重复，请刷新后重试"));
+            }
+            item.row_key = Some(key.to_owned());
+        } else {
+            item.row_key = None;
+        }
+    }
+    // 先在现有行上补齐身份，保证插入/删除/重排时未带 key 的旧行仍有稳定序号。
+    for (index, item) in items.iter_mut().enumerate() {
+        if item.row_key.is_some() {
+            continue;
+        }
+        let mut key = format!("item-{index}");
+        while reserved.contains(&key) {
+            key.push('_');
+        }
+        reserved.insert(key.clone());
+        item.row_key = Some(key);
+    }
+    if let Some(terms) = terms.as_mut() {
+        let gifts = std::mem::take(&mut terms.gifts);
+        for (index, gift) in gifts.into_iter().enumerate() {
+            let mut key = format!("legacy-gift-{index}");
+            while reserved.contains(&key) {
+                key.push('_');
+            }
+            reserved.insert(key.clone());
+            items.push(Item {
+                product_id: gift.product_id,
+                quantity: gift.quantity,
+                unit_id: gift.unit_id,
+                auxiliary_quantity: gift.auxiliary_quantity,
+                warehouse: gift.warehouse,
+                storage_location: gift.storage_location,
+                outbound_method: gift.outbound_method,
+                note: gift.note,
+                points: gift.points,
+                business_type: gift.business_type,
+                freight_unit_cents: gift.freight_unit_cents.map(ManualCents::Int),
+                row_key: Some(key),
+                legacy_gift: true,
+                policy: gift.policy.or_else(|| Some("手工搭赠".into())),
+                source_product_id: gift.source_product_id,
+                ..Default::default()
+            });
+        }
+    }
+    if terms.as_ref().is_some_and(|terms| terms.prices.is_empty()) {
+        *terms = None;
+    }
+    if items.len() > 100 {
+        return Err(Error::bad("商品明细须为 1 至 100 行"));
+    }
+    Ok(())
+}
+
+fn normalized_order_input(input: &OrderInput) -> Result<OrderInput> {
+    let mut normalized = input.clone();
+    normalize_items_and_terms(&mut normalized.items, &mut normalized.manual_terms)?;
+    Ok(normalized)
 }
 
 /// 手填运费的网络入参：JSON 整数是正常形态，小数/字符串留着在 `validate` 里
@@ -338,7 +443,7 @@ const FREIGHT_MODES: [&str; 4] = [
     "客户承担客户自付",
 ];
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct OrderInput {
     request_id: Uuid,
     customer_id: i64,
@@ -384,6 +489,10 @@ struct Line {
     #[serde(default)]
     discount_cents: i64,
     gift: bool,
+    /// 由旧 manual_terms.gifts 展开的赠品行；复制时要继续按赠品提交，
+    /// 即使它的业务类型是「促销」等自定义值。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_gift: bool,
     policy: Option<String>,
     source_product_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -443,12 +552,34 @@ struct Line {
     /// 行返利（分）：按快照时的返利规则计算并留档，合同明细按行取用；旧快照缺省为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rebate_cents: Option<i64>,
+    /// 前端行标识：同一商品多行时用于恢复和表格对位；旧快照没有该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    row_key: Option<String>,
+    /// 快照行来源：items 输入行 / 规则自动搭赠 / 旧 manual_terms.gifts 序列化行。
+    /// 旧快照没有该字段，前端只能按 row_key 与字段特征做一次兼容识别。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line_origin: Option<String>,
     /// 开单页预览：这一行将写入智邦合同的明细字段值（派生值，不参与价格快照与比较）。
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     contract_detail: Option<contract_write::ContractDetail>,
 }
 
 impl Line {
+    /// 手工赠送：由「赠送」业务类型加入的赠品行，提交时写入 `rule_source = "manual"`；
+    /// 规则自动搭赠保留规则来源。界面和合同文案据此区分两类赠品，统计口径不变。
+    pub(crate) fn is_manual_gift(&self) -> bool {
+        self.gift && self.rule_source.as_deref() == Some("manual")
+    }
+
+    /// 赠送来源标签：网页报表、Excel 导出和合同文案共用同一判定。
+    pub(crate) fn gift_origin_label(&self) -> &'static str {
+        if self.is_manual_gift() {
+            "手工赠送"
+        } else {
+            "搭赠"
+        }
+    }
+
     fn new(product: &Product, quantity: i64, gift: bool, unit_id: i64) -> Self {
         let chosen = product
             .units
@@ -465,6 +596,7 @@ impl Line {
             price_cents: if gift { 0 } else { product.price_cents },
             discount_cents: 0,
             gift,
+            legacy_gift: false,
             policy: None,
             source_product_id: None,
             rule_source: None,
@@ -491,6 +623,8 @@ impl Line {
             freight_unit_cents: None,
             freight_source: "none".into(),
             rebate_cents: None,
+            row_key: None,
+            line_origin: None,
             contract_detail: None,
         }
     }
@@ -638,10 +772,11 @@ fn validate(input: &OrderInput) -> Result<()> {
     }
     // 订单编号由系统按日生成，客户端传入的 order_number 仅为旧请求体兼容而保留。
     let header = &input.header;
+    // 合同头业务类型已从产品口径移除：字段保留只为旧快照/旧草稿反序列化，
+    // 不再校验、不写合同；这里也不再检查它的长度或白名单。
     for (value, limit, label) in [
         (&header.department, 100, "所属部门"),
         (&header.salesperson, 100, "销售人员"),
-        (&header.business_type, 40, "业务类型"),
         (&header.recipient, 100, "收货人"),
         (&header.recipient_phone, 50, "收货电话"),
     ] {
@@ -656,14 +791,6 @@ fn validate(input: &OrderInput) -> Result<()> {
     {
         return Err(Error::bad("开单日期格式须为 YYYY-MM-DD"));
     }
-    if !header.business_type.is_empty()
-        && !matches!(
-            header.business_type.as_str(),
-            "正常" | "促销" | "赠送" | "样品"
-        )
-    {
-        return Err(Error::bad("请选择有效的业务类型"));
-    }
     if header.discount_value < 0
         || (header.discount_mode == DiscountMode::Rate && header.discount_value > 10_000)
         || (header.discount_mode == DiscountMode::Amount && header.discount_value > 100_000_000_000)
@@ -673,24 +800,35 @@ fn validate(input: &OrderInput) -> Result<()> {
     Ok(())
 }
 
+/// 该行是否会在快照里成为赠品：只由业务类型「赠送」或旧 gifts 迁移标记决定。
+/// 0 元不是赠送信号（样品也可以是 0 元）；用于跳过已赠送行的自动搭赠校验。
+fn line_becomes_gift(item: &Item) -> bool {
+    item.legacy_gift
+        || item
+            .business_type
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| value == "赠送")
+}
+
 /// 行级校验：只和某一条明细有关的输入错误降级为 `line_errors`，
 /// 由试算跳过该行、其余行照常计价；提交路径再用这些错误整体拦截。
 /// 每条明细只取第一个问题，提示保持可操作。
 fn validate_lines(input: &OrderInput) -> Vec<LineError> {
     let mut errors = Vec::new();
-    let mut ids = std::collections::HashSet::new();
     for (index, item) in input.items.iter().enumerate() {
         // 明细级校验同样带行号，前端可定位到具体行。
-        let first_time = ids.insert(item.product_id);
-        if item.quantity < 1 || item.quantity > 100_000 || !first_time {
+        if item.quantity < 1 || item.quantity > 100_000 {
             errors.push(LineError::new(
                 index,
                 item.product_id,
                 "quantity_invalid",
-                "每个商品只录一次，数量须为 1 至 100000 的整数",
+                "数量须为 1 至 100000 的整数",
             ));
             continue;
         }
+        // 同一商品可以出现任意多行，业务类型各行独立；数量、文本、价格、
+        // 业务类型成员和 row_key 唯一性仍逐行校验。
         let mut text_problem = None;
         for (value, limit, label) in [
             (&item.warehouse, 100, "仓库"),
@@ -1072,6 +1210,10 @@ async fn calculate_with_history(
     }
     // 生成快照前先校验每行业务类型是否属于智邦最近成功的选项列表。
     validate_business_type_values(state, identity, input, historical_business_types).await?;
+    // 所有入口（试算/开单/合同/退回重提）都经过这里：旧 gifts 单向展开为 items，
+    // 缺省行补唯一 row_key。后续只认 items 一种编辑表示。
+    let normalized = normalized_order_input(input)?;
+    let input = &normalized;
     let mut header = input.header.clone();
     if header.date.trim().is_empty() {
         header.date = local_time().date_naive().to_string();
@@ -1171,6 +1313,12 @@ async fn calculate_with_history(
             continue;
         }
         if !products.contains_key(&item.product_id) {
+            if item.legacy_gift {
+                return Err(Error::bad(&format!(
+                    "手工搭赠的商品（ID {}）在智邦档案中已不存在，请移除后重试",
+                    item.product_id
+                )));
+            }
             push_line_error(
                 &mut line_errors,
                 &mut failed,
@@ -1181,7 +1329,9 @@ async fn calculate_with_history(
             );
             continue;
         }
-        if let Some(rule) = gifts[index].as_ref()
+        // 已按赠送处理的行不会再套自动搭赠，自动赠品缺失不应把这一行降级。
+        if !line_becomes_gift(item)
+            && let Some(rule) = gifts[index].as_ref()
             && !products.contains_key(&rule.gift_product_id)
         {
             push_line_error(
@@ -1197,22 +1347,19 @@ async fn calculate_with_history(
             );
         }
     }
-    if let Some(gift) = input.manual_terms.as_ref().and_then(|terms| {
-        terms
-            .gifts
-            .iter()
-            .find(|gift| !products.contains_key(&gift.product_id))
-    }) {
-        return Err(Error::bad(&format!(
-            "手工搭赠的商品（ID {}）在智邦档案中已不存在，请移除后重试",
-            gift.product_id
-        )));
-    }
+    let gift_business_type = state
+        .catalog
+        .contract_write_settings()
+        .map(|settings| settings.gift_business_type_value().to_owned())
+        .unwrap_or_else(|| "赠送".into());
     let mut total = 0;
     let mut freight_cents = 0;
     let mut product_rebate_bps = std::collections::BTreeMap::new();
     let mut product_rebate_per_unit_cents = std::collections::BTreeMap::new();
     let mut lines = Vec::new();
+    // 旧快照的手工调价只有 product_id：每件商品最多应用到一条未单独调价的行，
+    // 不能像过去那样扩散到同商品的所有明细行。
+    let mut legacy_priced_products = std::collections::HashSet::new();
     // 与 lines 一一对应的返利命中，整单优惠分摊、成交价确定后再落行返利。
     let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
     for (index, item) in input.items.iter().enumerate() {
@@ -1220,6 +1367,13 @@ async fn calculate_with_history(
             continue;
         }
         let p = &products[&item.product_id];
+        // 业务类型显式「赠送」的行是赠品，不需要商品价格；缺价只拦正常销售行。
+        let declared_gift = identity.customer().is_none()
+            && (item.legacy_gift
+                || normalized_business_type(item.business_type.as_deref()).as_deref()
+                    == Some(gift_business_type.as_str()));
+        // 只有「赠送」业务类型/旧迁移行可以绕过商品缺价；0 元不代表赠送。
+        let gift_intent = declared_gift;
         // 按单位开单：行价格取所选单位的档案价；指定单位价缺失或为零时只降级该行。
         let chosen_unit_id = item.unit_id.filter(|id| *id > 0).unwrap_or(p.unit_id);
         let mut sale = if chosen_unit_id != p.unit_id {
@@ -1256,7 +1410,7 @@ async fn calculate_with_history(
                     line
                 }
                 catalog::UnitSchemeLookup::Miss(reason) => {
-                    if unit.price_cents.is_none_or(|cents| cents <= 0) {
+                    if unit.price_cents.is_none() && !gift_intent {
                         push_line_error(
                             &mut line_errors,
                             &mut failed,
@@ -1271,6 +1425,8 @@ async fn calculate_with_history(
                     // 档案单位价成交：该行并未按默认单位的方案价计价，
                     // 即使数值恰好相等也按档案价来源留档并清空方案元数据，
                     // 同时带上「未覆盖该单位/已过期」的可操作说明。
+                    // 单位档案价为 0 时先落 0，随后按业务类型判断：正常/促销 400，
+                    // 样品/赠送放行。
                     line.price_cents = unit.price_cents.unwrap_or(0);
                     line.price_source = Some("catalog".to_owned());
                     line.price_note = Some(catalog::scheme_note(&reason, other_unit_price));
@@ -1283,31 +1439,47 @@ async fn calculate_with_history(
                 }
             }
         } else {
-            if p.price_cents == 0 {
+            // 默认单位价格缺失/非法：正常销售行保持原来的拒绝，提示改选单位；
+            // 显式赠送行不需要价格，其它类型的 0 价在下方按业务类型判定。
+            if p.price_missing && !gift_intent {
                 push_line_error(
                     &mut line_errors,
                     &mut failed,
                     index,
                     item.product_id,
                     "unit_price_missing",
-                    "该单位暂无价格，请改选单位；零价商品只能作为搭赠",
+                    "该单位暂无价格，请改选单位",
                 );
                 continue;
             }
             Line::new(p, item.quantity, false, chosen_unit_id)
         };
-        if sale.price_cents <= 0 {
+        sale.row_key = item.row_key.clone();
+        sale.line_origin = Some("items".into());
+        let legacy_gift = item.legacy_gift && identity.customer().is_none();
+        sale.legacy_gift = legacy_gift;
+        if legacy_gift {
+            // 旧手工搭赠迁移到 items：保留原业务类型/政策/来源，避免变成正常销售行。
+            sale.policy = item.policy.clone();
+            sale.source_product_id = item.source_product_id;
+        }
+        if declared_gift {
+            sale.price_cents = 0;
+        }
+        if sale.price_cents < 0 {
             push_line_error(
                 &mut line_errors,
                 &mut failed,
                 index,
                 item.product_id,
-                "unit_price_missing",
-                "销售商品缺少有效成交价，零价商品只能作为搭赠",
+                "unit_price_invalid",
+                "销售商品成交价不能为负数",
             );
             continue;
         }
-        if item.quantity < p.minimum_quantity || item.quantity % p.quantity_multiple != 0 {
+        if !item.legacy_gift
+            && (item.quantity < p.minimum_quantity || item.quantity % p.quantity_multiple != 0)
+        {
             push_line_error(
                 &mut line_errors,
                 &mut failed,
@@ -1321,12 +1493,29 @@ async fn calculate_with_history(
             );
             continue;
         }
-        if let Some(price) = input.manual_terms.as_ref().and_then(|terms| {
-            terms
-                .prices
-                .iter()
-                .find(|price| price.product_id == item.product_id)
-        }) {
+        let manual_price = if declared_gift {
+            None
+        } else if let Some(terms) = input.manual_terms.as_ref() {
+            // 新请求按 row_key 精确定位；同一商品的多行互不影响。
+            let row_price = item.row_key.as_deref().and_then(|row_key| {
+                terms
+                    .prices
+                    .iter()
+                    .find(|price| price.row_key.as_deref() == Some(row_key))
+            });
+            match row_price {
+                Some(price) => Some(price),
+                // 旧格式仍可读：只落到第一条没有自己调价的同商品行。
+                None if legacy_priced_products.insert(item.product_id) => terms
+                    .prices
+                    .iter()
+                    .find(|price| price.row_key.is_none() && price.product_id == item.product_id),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(price) = manual_price {
             sale.catalog_price_cents = Some(sale.price_cents);
             sale.price_cents = price.price_cents;
             // 手工调价后成交价来自调价授权，不再代表客户专属价方案。
@@ -1344,6 +1533,37 @@ async fn calculate_with_history(
             let business_type = normalized_business_type(item.business_type.as_deref());
             sale.business_type_verified = business_type.clone();
             sale.business_type = business_type;
+        }
+        // 0 元只允许「样品」或「赠送」：赠品稍后归一到 0；样品保留 0 且不是 gift。
+        let sample_line = sale.business_type.as_deref() == Some("样品");
+        if sale.price_cents == 0 && !declared_gift && !sample_line {
+            return Err(Error::bad(
+                "成交价需大于 0；如需 0 元请选择业务类型「样品」或「赠送」",
+            ));
+        }
+        // 「赠送」由业务类型表达。行保持在 items 里，
+        // 不再搬到 manual_terms.gifts：同一商品的正常行和赠品行各自独立。
+        if declared_gift {
+            sale.gift = true;
+            sale.price_cents = 0;
+            // 旧手工搭赠的自定义业务类型（如「补损」）保留；新赠品行统一写「赠送」。
+            let business_type = if item.legacy_gift {
+                sale.business_type
+                    .clone()
+                    .or_else(|| Some(gift_business_type.clone()))
+            } else {
+                Some(gift_business_type.clone())
+            };
+            sale.business_type = business_type.clone();
+            sale.business_type_verified = business_type;
+            // 业务类型「赠送」由员工手工决定，报表按人工搭赠归类；
+            // 自动搭赠行在下面单独生成，仍保留规则来源。
+            sale.rule_source = Some("manual".into());
+            // 新手工赠送行不再默认「0 元搭赠」：0 元只由业务类型「赠送」决定，
+            // 政策留空时合同只显示来源前缀，避免把价格和来源混成一个误导性政策。
+            if sale.policy.is_none() && item.legacy_gift {
+                sale.policy = Some("手工搭赠".into());
+            }
         }
         sale.warehouse.clone_from(&item.warehouse);
         sale.storage_location.clone_from(&item.storage_location);
@@ -1377,9 +1597,11 @@ async fn calculate_with_history(
         sale.freight_source = freight_source.into();
         sale.freight_cents = unit_cents * item.quantity;
         // 搭赠行先算好再和销售行一起提交：搭赠规则本身不合法时整行降级，
-        // 不能留下「有金额、没赠品」的半行结果。
+        // 不能留下「有金额、没赠品」的半行结果。已经是赠品的行不再套自动搭赠。
         let mut gift_line = None;
-        if let Some(rule) = gifts[index].as_ref() {
+        if !sale.gift
+            && let Some(rule) = gifts[index].as_ref()
+        {
             let uses = if rule.repeat {
                 (item.quantity / rule.buy_quantity).min(rule.max_uses.unwrap_or(i64::MAX))
             } else {
@@ -1429,6 +1651,7 @@ async fn calculate_with_history(
             line.policy = Some(rule.label.clone());
             line.source_product_id = Some(item.product_id);
             line.rule_source = Some(rule.source.clone());
+            line.line_origin = Some("rule_gift".into());
             line.warehouse.clone_from(&item.warehouse);
             line.storage_location.clone_from(&item.storage_location);
             line.outbound_method.clone_from(&item.outbound_method);
@@ -1446,7 +1669,12 @@ async fn calculate_with_history(
             gift_line = Some(line);
         }
         let amount = sale.price_cents * item.quantity;
-        let normal = rebates.lines[index].get(&rebate_types::NORMAL);
+        // 赠品行（业务类型「赠送」/旧 gifts 迁移）不计金额与返利；0 元样品照常计价。
+        let normal = if sale.gift {
+            None
+        } else {
+            rebates.lines[index].get(&rebate_types::NORMAL)
+        };
         total += amount;
         if let Some(hit) = normal {
             // 商品级兜底只由「全部单位」的规则写入：指定单位规则不能代表商品其它单位。
@@ -1463,29 +1691,6 @@ async fn calculate_with_history(
         line_hits.push(normal.cloned());
         lines.push(sale);
         if let Some(line) = gift_line {
-            freight_cents += line.freight_cents;
-            line_hits.push(None);
-            lines.push(line);
-        }
-    }
-    if let Some(terms) = &input.manual_terms {
-        for gift in &terms.gifts {
-            let mut line = Line::new(&products[&gift.product_id], gift.quantity, true, 0);
-            line.policy = Some("手工搭赠".into());
-            line.source_product_id = gift.source_product_id;
-            line.rule_source = Some("manual".into());
-            if identity.customer().is_none() {
-                let business_type = normalized_business_type(gift.business_type.as_deref());
-                line.business_type_verified = business_type.clone();
-                line.business_type = business_type;
-            }
-            line.freight_source = if freight_rates.contains_key(&gift.product_id) {
-                "rule".into()
-            } else {
-                "none".into()
-            };
-            line.freight_cents =
-                freight_rates.get(&gift.product_id).copied().unwrap_or(0) * gift.quantity;
             freight_cents += line.freight_cents;
             line_hits.push(None);
             lines.push(line);
@@ -2549,6 +2754,81 @@ async fn business_type_options(
     ))
 }
 
+/// 合同明细 Intro：来源前缀（「手工赠送」/「搭赠」）+ 政策只出现一次，用户
+/// 的真实备注接在后面。
+///
+/// 规则搭赠行的快照 `note` 固定是「搭赠｜<政策>」（见 `calculate()`），整段
+/// 塞进 Intro 会把前缀和政策写两遍；手工赠送行的备注也可能被用户写成
+/// 「手工赠送…」。两种情况都先剥掉备注里自带的来源前缀。行上没有政策、
+/// 备注里却写了「前缀｜政策」时沿用备注的政策。
+fn gift_intro(prefix: &str, policy: Option<&str>, note: &str) -> String {
+    let note = note.trim();
+    let (note_policy, note_tail) = split_source_prefix(prefix, policy, note);
+    let policy = policy
+        .map(str::trim)
+        .filter(|policy| !policy.is_empty())
+        .or(note_policy);
+    let mut intro = match policy {
+        Some(policy) => format!("{prefix}｜{policy}"),
+        None => prefix.to_owned(),
+    };
+    let mut extra = String::new();
+    // 备注里的政策与行上的政策不一致时保留备注原文，不丢信息。
+    if let Some(note_policy) = note_policy.filter(|note_policy| Some(*note_policy) != policy) {
+        extra.push_str(note_policy);
+        if !note_tail.is_empty() {
+            extra.push('；');
+        }
+    }
+    extra.push_str(note_tail);
+    if !extra.is_empty() {
+        intro.push('；');
+        intro.push_str(&extra);
+    }
+    intro
+}
+
+/// 从备注里剥掉来源标记，返回（备注里的政策, 其余备注）。
+///
+/// 只有真正的标记才算：「前缀」「前缀；备注」「前缀｜政策」。行上有政策时用
+/// 完整的「前缀｜<政策>」匹配边界（政策自己可能含「；」），匹配不上才退回按
+/// 第一个「；」拆；「搭赠品需单独装袋」这类只是以来源词开头的普通备注原样保留。
+fn split_source_prefix<'a>(
+    prefix: &str,
+    policy: Option<&'a str>,
+    note: &'a str,
+) -> (Option<&'a str>, &'a str) {
+    let Some(rest) = note.strip_prefix(prefix) else {
+        return (None, note);
+    };
+    if rest.is_empty() {
+        return (None, "");
+    }
+    // 「前缀；备注」：前缀单独作为来源标记。
+    if let Some(tail) = rest.strip_prefix('；') {
+        return (None, tail.trim());
+    }
+    let Some(rest) = rest.strip_prefix('｜') else {
+        // 「搭赠品需单独装袋」这类只是以来源词开头的普通备注，原样保留。
+        return (None, note);
+    };
+    if let Some(policy) = policy.map(str::trim).filter(|policy| !policy.is_empty())
+        && let Some(tail) = rest.strip_prefix(policy)
+    {
+        if tail.is_empty() {
+            return (Some(policy), "");
+        }
+        if let Some(tail) = tail.strip_prefix('；') {
+            return (Some(policy), tail.trim());
+        }
+    }
+    // 行上没政策，或备注里的政策与行上不一致：退回按第一个「；」拆。
+    match rest.split_once('；') {
+        Some((policy, tail)) => (Some(policy.trim()), tail.trim()),
+        None => (Some(rest.trim()), ""),
+    }
+}
+
 fn contract_payload(
     catalog: &Catalog,
     order: &Order,
@@ -2559,11 +2839,22 @@ fn contract_payload(
         .and_then(|settings| settings.invoice_name(&snapshot.header))
         .or(snapshot.header.invoice_type.as_deref())
         .unwrap_or_default();
-    let gift_count = snapshot.lines.iter().filter(|line| line.gift).count();
-    let gift_summary = if gift_count == 0 {
-        "无搭赠".into()
-    } else {
-        format!("搭赠 {gift_count} 行，数量及政策见赠品明细")
+    let manual_gift_count = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.is_manual_gift())
+        .count();
+    let rule_gift_count = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.gift && !line.is_manual_gift())
+        .count();
+    let gift_count = manual_gift_count + rule_gift_count;
+    let gift_summary = match (manual_gift_count, rule_gift_count) {
+        (0, 0) => "无搭赠".into(),
+        (manual, 0) => format!("手工赠送 {manual} 行，数量及政策见赠品明细"),
+        (0, rule) => format!("搭赠 {rule} 行，数量及政策见赠品明细"),
+        (manual, rule) => format!("手工赠送 {manual} 行，搭赠 {rule} 行，数量及政策见赠品明细"),
     };
     let rebate_cents = snapshot.confirmed_rebate();
     let title = if order.number.starts_with("SO-") {
@@ -2576,19 +2867,20 @@ fn contract_payload(
         "HTId":order.number,"Title":title,"CompanyName":snapshot.zhibang_name,
         "DeliveryAddress":snapshot.address,"Remark":order.remark.trim(),
         "contractList":snapshot.lines.iter().map(|line| {
-            let intro = if !line.note.trim().is_empty() {
-                line.note.trim().to_owned()
-            } else if line.gift {
-                let prefix = contract_settings
-                    .as_ref()
-                    .map(|settings| settings.gift_intro_prefix())
-                    .unwrap_or("搭赠");
-                line.policy
-                    .as_deref()
-                    .map(|p| format!("{prefix}｜{p}"))
-                    .unwrap_or_else(|| prefix.to_owned())
+            let intro = if line.gift {
+                let prefix = if line.is_manual_gift() {
+                    "手工赠送"
+                } else {
+                    contract_settings
+                        .as_ref()
+                        .map(|settings| settings.gift_intro_prefix())
+                        .unwrap_or("搭赠")
+                };
+                // 来源前缀和 policy 始终保留，用户备注只追加在后面，
+                // 不能因为填了备注就丢掉「手工赠送」/「搭赠｜policy」。
+                gift_intro(prefix, line.policy.as_deref(), &line.note)
             } else {
-                String::new()
+                line.note.trim().to_owned()
             };
             let mut item = json!({
                 "ProductName":line.name,"ProductCode":line.code,"productUnitName":line.unit,
@@ -2711,6 +3003,13 @@ fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Val
                 "freight_cents": line.freight_cents,
                 "rebate_cents": rebate,
                 "gift": line.gift,
+                "gift_origin": if line.is_manual_gift() {
+                    "manual"
+                } else if line.gift {
+                    "rule"
+                } else {
+                    ""
+                },
                 "fields": fields,
             })
         })

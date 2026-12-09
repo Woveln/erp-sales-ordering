@@ -4,13 +4,20 @@
 // 后端契约：试算/提交失败可带 `line_errors: [{ index, product_id, code, message }]`。
 // 该字段是可选增强，缺失时前端回退到顶层 `error` 字符串，两种响应都要能跑。
 
+/** 明细行的稳定身份：新行带 row_key，旧行沿用主表相同的 row-序号 回退。 */
+export function lineRowKey(item, index) {
+  const key = item?.row_key
+  return key == null || String(key).trim() === '' ? 'row-' + index : String(key)
+}
+
 /**
  * 把行级错误匹配到明细行。
- * 优先用 `index`（提交的 items 顺序）定位，并核对 product_id；
- * 对不上再按 product_id 查找；都定位不到才算整单错误。
+ * 优先用 `index`（提交的 items 顺序）定位并核对 product_id，再按该行的 row_key
+ * 落到唯一一行；同一商品多行时不能按 product_id 汇总，否则一条错行会连带另一条。
+ * 只有旧响应无法按 index 定位时才回退 product_id 的第一条。
  */
 export function collectLineErrors(lineErrors, items) {
-  const byProduct = new Map()
+  const byRow = new Map()
   const unplaced = []
   const errors = Array.isArray(lineErrors) ? lineErrors : []
   for (const raw of errors) {
@@ -18,18 +25,29 @@ export function collectLineErrors(lineErrors, items) {
     if (!message) continue
     const productId = Number(raw?.product_id)
     const index = Number(raw?.index)
-    const indexed = Number.isInteger(index) && index >= 0 && index < items.length ? items[index] : null
-    const item = indexed && Number(indexed.product_id) === productId
-      ? indexed
-      : items.find(entry => Number(entry.product_id) === productId)
+    const hasIndex = raw?.index != null && raw.index !== '' && Number.isInteger(index)
+    let item = null
+    let rowIndex = -1
+    if (hasIndex) {
+      // 只要响应带了整数 index，就按服务端行位置处理：越界或 product_id
+      // 不一致都说明响应与当前明细已错位，不能拿 product_id 猜到另一条行。
+      if (index >= 0 && index < items.length && Number(items[index].product_id) === productId) {
+        item = items[index]
+        rowIndex = index
+      }
+    } else {
+      // 只有旧响应没有 index 时才按 product_id 回退，且只取第一条同商品行。
+      rowIndex = items.findIndex(entry => Number(entry.product_id) === productId)
+      if (rowIndex >= 0) item = items[rowIndex]
+    }
     if (!item) {
       unplaced.push({ code: raw?.code ?? null, message })
       continue
     }
-    const id = Number(item.product_id)
-    if (!byProduct.has(id)) byProduct.set(id, { code: raw?.code ?? null, message })
+    const key = lineRowKey(item, rowIndex)
+    if (!byRow.has(key)) byRow.set(key, { code: raw?.code ?? null, message })
   }
-  return { byProduct, unplaced }
+  return { byRow, unplaced }
 }
 
 /**
@@ -42,7 +60,7 @@ export function topLevelErrorText(message, lineErrors, items = null) {
   const entries = Array.isArray(lineErrors) ? lineErrors : []
   // 与任一行级提示相同原因的顶层文案不再重复；items 传入时只排除「已落到行」的提示。
   // items 必须是数组：早期误把数量传进来会抛 TypeError，整块结算区提示一起消失。
-  const shown = Array.isArray(items) ? collectLineErrors(entries, items).byProduct : entries
+  const shown = Array.isArray(items) ? collectLineErrors(entries, items).byRow : entries
   const lineMessages = [...shown.values()].map(entry => entry.message)
   return summary && !lineMessages.includes(summary) ? summary : ''
 }
@@ -90,6 +108,30 @@ export function linePriceText({ quoteReady = false, quoteStatus = null, quoteLin
 }
 
 /**
+ * 赠品来源展示口径：快照/试算行的 `rule_source == "manual"` 是手工赠送，
+ * 其余赠品行来自搭赠规则（含旧快照没有来源字段的自动赠品）。
+ */
+export function isManualGift(line = null) {
+  return !!line?.gift && line?.rule_source === 'manual'
+}
+
+export function giftOriginLabel(line = null) {
+  return isManualGift(line) ? '手工赠送' : '搭赠'
+}
+
+/** 订单/试算摘要：手工赠送与规则搭赠分别按行计数，只有一类时另一类为 0。 */
+export function giftLineCounts(lines = []) {
+  let manual = 0
+  let rule = 0
+  for (const line of Array.isArray(lines) ? lines : []) {
+    if (!line?.gift) continue
+    if (isManualGift(line)) manual += 1
+    else rule += 1
+  }
+  return { manual, rule, total: manual + rule }
+}
+
+/**
  * 影响自动搭赠资格的输入上下文：客户、销售商品、数量与销售单位。
  * 整单优惠、地址、备注等不改变赠品资格，因此不进入上下文——只改这些时
  * 仍沿用上次成功试算的搭赠状态（#16 复审二）。
@@ -125,15 +167,14 @@ export function rememberedGiftCount({ lastGiftCount = null, lastGiftContext = nu
  * `lastGiftCount` 必须来自 `rememberedGiftCount`，不能直接用上一次成功试算的数字。
  */
 export function giftPlaceholderText({ quoteReady = false, quoteStatus = null, giftLines = [],
-  items = [], lineErrorsByProduct = null, manualGiftIds = null, lastGiftCount = null } = {}) {
+  items = [], lineErrorsByRow = null, lastGiftCount = null } = {}) {
   if (Array.isArray(giftLines) && giftLines.length) return ''
-  const failed = lineErrorsByProduct instanceof Map ? lineErrorsByProduct : new Map()
+  const failed = lineErrorsByRow instanceof Map ? lineErrorsByRow : new Map()
   if (quoteReady) {
-    const allFailed = items.length > 0 && items.every(item => failed.has(Number(item.product_id)))
+    const allFailed = items.length > 0 && items.every((item, index) => failed.has(lineRowKey(item, index)))
     return allFailed ? '试算未完成，搭赠明细暂不显示。' : ''
   }
   if (quoteStatus !== 'error') return ''
-  if (manualGiftIds instanceof Set && manualGiftIds.size > 0) return '试算未完成，搭赠明细暂不显示。'
   const remembered = Number.isFinite(lastGiftCount) ? lastGiftCount : null
   if (remembered != null) {
     return remembered > 0 ? '试算未完成，搭赠明细暂不显示。' : ''
@@ -193,7 +234,6 @@ export function priceSourceClass(quoteLine) {
  */
 export const CONTRACT_DETAIL_FIELDS = [
   ['business_type', '业务类型'],
-  ['gift_flag', '赠送标记'],
   ['rebate_unit_cents', '单件返利'],
   ['rebate_total_cents', '合计返利'],
   ['freight_unit_cents', '单件运费'],
@@ -297,11 +337,14 @@ export function giftUnitHint(product) {
 export function unitPriceOf(product, unitId) {
   const units = product?.units ?? []
   // 商品没有单位字典（或未选单位）时只能按默认单位档案价取值，不能当成「换了单位」判空。
-  if (unitId == null || unitId === '' || Number(unitId) === 0) return product?.price_cents ?? null
+  // price_missing 表示价格缺失/非法，不是显式 0 价：返回 null 让界面提示改选单位。
+  if (unitId == null || unitId === '' || Number(unitId) === 0) {
+    return product?.price_missing ? null : (product?.price_cents ?? null)
+  }
   const found = units.find(unit => Number(unit.unit_id) === Number(unitId))
   if (found) return found.price_cents ?? null
   const isDefault = Number(product?.unit_id) === Number(unitId) || !units.length
-  return isDefault ? (product?.price_cents ?? null) : null
+  return isDefault ? (product?.price_missing ? null : (product?.price_cents ?? null)) : null
 }
 
 /**
@@ -316,7 +359,7 @@ export function shouldRequestQuote({ gift = false, touched = false, priceCents =
 }
 
 /**
- * 赠送标记切换后的价格状态（PR #15 B4）：切到搭赠按商品默认单位、单价清空；
+ * 业务类型切到「赠送」后的价格状态（PR #15 B4）：按商品默认单位、单价清空；
  * 切回正常销售要恢复用户原先选的单位、单价回到该单位档案价，并清空手改判定与试算基准，
  * 让接下来那次正常试算重新按方案价/档案价报价。预览与错误由调用方一并重置。
  */
@@ -343,67 +386,59 @@ export function giftSwitchPlan({ next = false, product = null, unitId = '', unit
  */
 export function manualTermsSummary(manual = null) {
   const prices = Object.entries(manual?.prices ?? {}).filter(([, value]) => String(value ?? '').trim() !== '')
-  const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
-  const parts = []
-  if (prices.length) parts.push('手改价 ' + prices.length + ' 行')
-  if (gifts.length) parts.push('搭赠 ' + gifts.length + ' 行')
-  return { priceLines: prices.length, giftLines: gifts.length, total: prices.length + gifts.length, text: parts.join(' · ') }
+  return { priceLines: prices.length, giftLines: 0, total: prices.length, text: prices.length ? '手改价 ' + prices.length + ' 行' : '' }
 }
 
 /**
- * 手工赠品判定（#21 回归 + PR #22 B1）：撤掉「手工调价与搭赠」面板后，单据里只剩
- * 表单自己的 `manual_terms.gifts` 知道哪些搭赠是人工加的；规则算出来的自动搭赠只出现在
- * 试算返回的 `lines` 里，从不写进 `manual_terms.gifts`。因此用商品 ID 集合对位，
- * 再叠加行上的 rule_source === 'manual'：同一商品既有自动行又有手工行时只认手工那条。
+ * 手工调价在本地状态里的键：新记录按行 `row:<row_key>`，旧记录按商品 `product:<id>`。
+ * 同一商品允许多条正常行，价格不能再按 product_id 共享。
  */
-export function manualGiftIds(manual = null) {
-  const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
-  return new Set(gifts.map(gift => gift?.product_id).filter(id => id != null))
+export function manualPriceKey({ row_key: rowKey, product_id: productId } = {}) {
+  return rowKey ? 'row:' + rowKey : 'product:' + Number(productId)
 }
 
-export function canRemoveGiftLine(line, manualGiftIds = null) {
-  if (!line?.gift) return false
-  // 同一商品可能同时有规则自动搭赠和手工搭赠两条，光看商品 ID 会两条都命中。
-  // 试算返回的赠品行里，手工搭赠带 rule_source === 'manual'，规则自动搭赠没有这个值，
-  // 所以入口必须同时满足「行本身是手工来源」和「商品在 manual_terms.gifts 里」。
-  if (line.rule_source !== 'manual') return false
-  if (!(manualGiftIds instanceof Set)) return false
-  return manualGiftIds.has(line.product_id)
+export function productManualPriceKey(productId) {
+  return 'product:' + Number(productId)
 }
 
-/**
- * 添加商品弹窗的检索排除集（用户要求「买了 A 还想再送几件 A」）：
- * - 正常销售模式：排除已有销售行的商品，避免同一商品出现两条销售行；
- * - 搭赠模式：只排除已登记的手工搭赠，已购商品照样能搜到、能选，重复加同一赠品时由
- *   addLineFromDialog 替换那一条。
- */
-export function catalogExcludeFor({ gift = false, itemIds = [], giftIds = [] } = {}) {
-  const ids = gift ? giftIds : itemIds
-  return (Array.isArray(ids) ? ids : []).map(id => String(id))
+/** 把本地调价键还原成请求里的定位字段；行已被删除时返回 null。 */
+export function manualPriceTarget(key, items = []) {
+  const text = String(key ?? '')
+  if (text.startsWith('row:')) {
+    const rowKey = text.slice(4)
+    const item = (Array.isArray(items) ? items : []).find(entry => entry.row_key === rowKey)
+    return item ? { row_key: rowKey, product_id: Number(item.product_id) } : null
+  }
+  if (text.startsWith('product:')) return { product_id: Number(text.slice(8)) }
+  // 兼容旧内存态：没有前缀的键仍按 product_id 读取。
+  return { product_id: Number(text) }
 }
 
 /**
- * 正常销售模式下重复添加已在明细里的商品：不静默合并，直接告诉用户改原行数量或改用搭赠。
+ * 明细表把某行切成「赠送」时，只清理这一行自己的手工调价；
+ * 同商品其它正常行的价格互不影响。旧商品级记录只在该商品已无正常行时清理。
  */
-export const DUPLICATE_SALE_LINE_MESSAGE = '该商品已有销售行，请直接修改原行数量；如果想再送几件，请把「赠送标记」改为「是（搭赠）」再添加。'
-
-export function duplicateSaleLineMessage(productId, itemIds = []) {
-  const id = Number(productId)
-  const hit = (Array.isArray(itemIds) ? itemIds : []).some(itemId => Number(itemId) === id)
-  return hit ? DUPLICATE_SALE_LINE_MESSAGE : ''
-}
-
-/**
- * 撤掉一条手工赠品：只从 `manual_terms.gifts` 删除，试算由父组件的 change() 触发重算。
- * 手改价与赠品都清空时把审批原因一起复位，摘要整块消失，不留没有作用的原因。
- */
-export function removeManualGift(manual = null, productId = null) {
-  const gifts = (Array.isArray(manual?.gifts) ? manual.gifts : [])
-    .filter(gift => gift?.product_id !== productId)
-  const prices = manual?.prices ?? {}
-  const hasPrice = Object.values(prices).some(value => String(value ?? '').trim() !== '')
-  const reason = hasPrice || gifts.length ? (manual?.reason ?? '') : ''
-  return { ...manual, prices, gifts, reason }
+export function manualPriceForGiftSwitch(manual = null, items = [], target = null) {
+  if (!target || !manual?.prices) return manual
+  const prices = { ...manual.prices }
+  let changed = false
+  if (target.row_key) {
+    const rowKey = manualPriceKey(target)
+    if (rowKey in prices) {
+      delete prices[rowKey]
+      changed = true
+    }
+  }
+  const productKey = productManualPriceKey(target.product_id)
+  if (productKey in prices) {
+    const otherNormal = (Array.isArray(items) ? items : []).some(item =>
+      item !== target && Number(item.product_id) === Number(target.product_id) && item.business_type !== '赠送')
+    if (!otherNormal) {
+      delete prices[productKey]
+      changed = true
+    }
+  }
+  return changed ? { ...manual, prices } : manual
 }
 
 /**
@@ -469,18 +504,23 @@ export function freightInputState({ ruleUnitCents = null, ruleKnown = false, rul
  * 「加入明细」前的统一校验（Issue #25 B3）：按顺序给出第一条拦截原因和应该聚焦的输入。
  * 运费格式不合法时绝不静默按规则价落行，必须先改好输入。
  */
-export function confirmLineGuard({ product = null, gift = false, canManual = false, quantity = null,
-  priceCents = null, freightState = null, needsTerms = false, reason = '', duplicateMessage = '' } = {}) {
+export function confirmLineGuard({ product = null, gift = false, businessType = '', canManual = false,
+  quantity = null, priceCents = null, freightState = null, needsTerms = false, reason = '' } = {}) {
   if (!product) return { ok: false, error: '请先选择商品', focus: null }
-  if (duplicateMessage) return { ok: false, error: duplicateMessage, focus: null }
   if (!Number.isInteger(quantity) || quantity < 1) return { ok: false, error: '数量必须是大于 0 的整数', focus: 'quantity' }
-  if (gift && !canManual) return { ok: false, error: '当前账号没有手工搭赠权限', focus: null }
-  if (canManual && !gift && priceCents == null) return { ok: false, error: '请填写大于 0 的成交单价', focus: 'price' }
+  if (gift && !canManual) return { ok: false, error: '当前账号没有手工赠送权限', focus: null }
+  if (canManual && !gift && priceCents == null) {
+    return { ok: false, error: '请填写成交单价；0 元仅样品可提交', focus: 'price' }
+  }
+  if (!gift && priceCents === 0 && String(businessType).trim() !== '样品') {
+    return { ok: false, error: '正常/促销行成交价需大于 0；如需 0 元请选择业务类型「样品」或「赠送」',
+      focus: 'price' }
+  }
   if (!gift && freightState?.invalid) {
     return { ok: false, error: '运费格式不对：请填写非负数字，最多两位小数', focus: 'freight' }
   }
   if (needsTerms && !String(reason ?? '').trim()) {
-    return { ok: false, error: gift ? '请填写搭赠审批原因' : '手改单价需要填写审批原因', focus: 'reason' }
+    return { ok: false, error: gift ? '请填写手工赠送审批原因' : '手改单价需要填写审批原因', focus: 'reason' }
   }
   return { ok: true, error: '', focus: null }
 }

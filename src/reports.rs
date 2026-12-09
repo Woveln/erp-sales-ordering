@@ -402,7 +402,7 @@ pub(super) async fn export_orders(
             ("下单时间（北京时间）", 24.0),
             ("订单状态", 14.0),
             ("应付金额", 16.0),
-            ("搭赠", 11.0),
+            ("赠送", 11.0),
             ("智邦合同号", 44.0),
             ("合同状态", 18.0),
         ],
@@ -490,10 +490,10 @@ fn write_gift_details(
     month: &str,
     date_label: &str,
 ) -> Result<()> {
-    let caption = format!("{month}  |  当前筛选共 {} 条搭赠明细", rows.len());
+    let caption = format!("{month}  |  当前筛选共 {} 条赠送明细", rows.len());
     let sheet = style.sheet(
         workbook,
-        "搭赠明细",
+        "赠送明细",
         &caption,
         &[
             (date_label, 15.),
@@ -507,7 +507,8 @@ fn write_gift_details(
             ("单位", 10.),
             ("正品编码", 17.),
             ("关联正品", 24.),
-            ("搭赠政策", 28.),
+            ("赠送政策", 28.),
+            ("来源", 14.),
         ],
         rows.len(),
     )?;
@@ -532,6 +533,7 @@ fn write_gift_details(
             (9, item.source_code.as_str()),
             (10, item.source_name.as_str()),
             (11, item.line.policy.as_deref().unwrap_or_default()),
+            (12, item.line.gift_origin_label()),
         ] {
             sheet.write_string_with_format(row, col, value, &style.cell)?;
         }
@@ -697,8 +699,8 @@ pub(super) async fn export_month_end(
     }
     let summary = style.sheet(
         &mut workbook,
-        "搭赠数量汇总",
-        &format!("统计月份 {month}  |  按订单审核月份统计承诺搭赠数量"),
+        "赠送数量汇总",
+        &format!("统计月份 {month}  |  按订单审核月份统计承诺赠送数量"),
         &[
             ("统计月份", 15.),
             ("客户 ID", 19.),
@@ -706,7 +708,7 @@ pub(super) async fn export_month_end(
             ("赠品编码", 19.),
             ("赠品名称", 28.),
             ("单位", 10.),
-            ("搭赠数量", 16.),
+            ("赠送数量", 16.),
         ],
         grouped.len(),
     )?;
@@ -729,4 +731,80 @@ pub(super) async fn export_month_end(
     }
     write_gift_details(&mut workbook, &style, &gifts, &month, "审核日期")?;
     download(&mut workbook, &format!("month-end-{month}.xlsx"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Read};
+    use zip::ZipArchive;
+
+    fn gift_row(policy: Option<&str>, rule_source: Option<&str>) -> GiftRow {
+        GiftRow {
+            customer_id: 7,
+            order_id: "order-1".into(),
+            number: "SO-1".into(),
+            customer: "测试客户".into(),
+            date: "2026-12-01T00:00:00+08:00".into(),
+            state: "approved".into(),
+            zhibang_number: None,
+            source_code: "SALE".into(),
+            source_name: "正品".into(),
+            line: serde_json::from_value(serde_json::json!({
+                "product_id": 2, "code": "GIFT", "name": "赠品", "unit": "箱",
+                "quantity": 2, "price_cents": 0, "gift": true,
+                "policy": policy, "source_product_id": 1, "rule_source": rule_source
+            }))
+            .unwrap(),
+        }
+    }
+
+    fn shared_string_index(xml: &str, text: &str) -> usize {
+        xml.split("<si>")
+            .skip(1)
+            .position(|item| item.contains(text))
+            .unwrap_or_else(|| panic!("共享字符串缺少 {text}"))
+    }
+
+    fn cell_value(xml: &str, cell: &str) -> usize {
+        let start = xml
+            .find(&format!("r=\"{cell}\""))
+            .unwrap_or_else(|| panic!("缺少单元格 {cell}"));
+        let value_start = start + xml[start..].find("<v>").expect("单元格缺少值") + 3;
+        let value_end = value_start + xml[value_start..].find("</v>").expect("单元格缺少值");
+        xml[value_start..value_end].parse().unwrap()
+    }
+
+    /// 赠送明细导出（报表和月末共用）必须带「来源」列，手工赠送与规则搭赠分别标注。
+    #[test]
+    fn gift_details_export_labels_origin() {
+        let rows = vec![
+            gift_row(None, Some("manual")),
+            gift_row(Some("满10箱赠2箱"), Some("rule:1")),
+        ];
+        let mut workbook = Workbook::new();
+        let style = SheetStyle::new();
+        write_gift_details(&mut workbook, &style, &rows, "2026-12", "下单日期").unwrap();
+        let bytes = workbook.save_to_buffer().unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut sheet = String::new();
+        archive
+            .by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut sheet)
+            .unwrap();
+        let mut shared = String::new();
+        archive
+            .by_name("xl/sharedStrings.xml")
+            .unwrap()
+            .read_to_string(&mut shared)
+            .unwrap();
+        let header = shared_string_index(&shared, "来源");
+        let manual = shared_string_index(&shared, "手工赠送");
+        let rule = shared_string_index(&shared, "搭赠");
+        assert_eq!(cell_value(&sheet, "M3"), header);
+        assert_eq!(cell_value(&sheet, "M4"), manual);
+        assert_eq!(cell_value(&sheet, "M5"), rule);
+        assert!(sheet.contains("<autoFilter ref=\"A3:M5\""), "{sheet}");
+    }
 }

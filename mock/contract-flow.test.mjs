@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { paths, mockContractFields } from './zhibang.mjs'
+import { orderItemsInput, restoredSalesItems } from '../web/src/line-business-types.js'
 
 const repo = fileURLToPath(new URL('..', import.meta.url))
 const stackScript = join(repo, 'mock/e2e-stack.mjs')
@@ -191,8 +192,9 @@ test('manual terms require authorization and preserve the order pricing audit', 
   assert.equal(quote.total_cents, 80000)
   assert.equal(quote.rebate_cents, 1600)
   assert.equal(quote.lines[0].catalog_price_cents, 9200)
-  assert.equal(quote.lines.filter(line => line.gift).length, 2)
-  assert.equal(quote.lines.find(line => line.rule_source === 'manual').source_product_id, 1)
+  const manualGiftLine = quote.lines.find(line => line.row_key === 'legacy-gift-0')
+  assert.equal(manualGiftLine.gift, true)
+  assert.equal(manualGiftLine.source_product_id, 1)
   const submitted = (await ok(sales, '/api/orders', { ...input, expected: quote }, staff)).body
   const detail = (await ok(sales, '/api/orders/' + submitted.order.id, undefined, customer)).body
   assert.equal(detail.snapshot.manual_terms, undefined)
@@ -640,7 +642,7 @@ test('gift and rebate matrix preserves calculated snapshots through contract mid
       const detail = (await ok(mock, paths.contractDetail, { ord: Number(linked.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
       assert.equal(Math.round(detail.Money1 * 100), sample.total)
       assert.equal(Math.round(detail[mockContractFields.rebateAmount] * 100), sample.rebate)
-      assert.deepEqual(detail.contractlist.filter(line => line.Intro.startsWith('搭赠')).map(line => line.num1), sample.gifts)
+      assert.deepEqual(detail.contractlist.filter(line => /^(搭赠|手工赠送)/.test(line.Intro)).map(line => line.num1), sample.gifts)
       const saved = await api(root)
       assert.equal(saved.snapshot.rebate_cents, sample.rebate)
     }
@@ -846,11 +848,11 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   assert.ok(linked.zhibang_id)
 
   // 3) 回查告警：明细业务类型（4102）由 Bridge 老版保存页补写成功，不再告警；
-  //    其余明细自定义字段仍被 OpenAPI 静默忽略，保留告警记录。
+  //    赠送标记已停传，不再产生 IsGift 告警；其余未映射明细自定义字段仍保留告警。
   const preview = await api(`/orders/${order.id}/contract-preview`)
   const notes = preview.contract_write_notes
   assert.ok(Array.isArray(notes) && notes.length >= 1, JSON.stringify(notes))
-  assert(notes.some(note => note.includes('赠送标记（IsGift）')))
+  assert(!notes.some(note => note.includes('赠送标记') || note.includes('IsGift')), JSON.stringify(notes))
   assert(!notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')), JSON.stringify(notes))
   // 返利/运费/运费支付方式经 Bridge 2.0.2 按列补写后回读一致，不再落告警。
   assert(!notes.some(note => note.includes('合计运费（sysIcusIInheritIdIidI4091）')), JSON.stringify(notes))
@@ -990,9 +992,411 @@ test('contract add payload drops bridge-only detail columns while bridge keeps w
 })
 
 
-// 三层链路补充用例：header_fields.business_type=506_0 时（生产实测不回写）
-// mock 静默忽略该头字段 → 回查告警落库 kind=header_field，且订单仍成功关联。
-test('header business_type advisory warns on reconciliation without blocking linking', {
+// 同一商品 A 正常销售 + A 手工搭赠：两条明细并存，4102 回读「正常 / 赠送」，
+// 搭赠行 0 元；contract/add 报文不再带 IsGift，订单详情与合同预览也不再出现赠送标记。
+test('same product sale plus manual gift round-trips normal and gift business types', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const input = {
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 2, business_type: '正常' }],
+    manual_terms: {
+      reason: '同一商品正常销售再加一条赠送',
+      prices: [],
+      gifts: [{ product_id: 1, quantity: 1, source_product_id: null, business_type: '赠送' }],
+    },
+    remark: '同商品正常+赠送联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+  }
+  const quote = await api('/quote', input)
+  const sameProduct = quote.lines.filter(line => line.product_id === 1)
+  assert.equal(sameProduct.length, 2, JSON.stringify(quote.lines))
+  assert.equal(sameProduct.filter(line => line.gift).length, 1)
+  assert.equal(sameProduct.find(line => line.gift).price_cents, 0)
+  assert.equal(quote.total_cents, 18400)
+
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const firstApprove = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  const linked = firstApprove.status === 409
+    ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+    : firstApprove.body.order
+  assert.equal(linked.state, 'approved')
+  assert.ok(linked.zhibang_id)
+
+  // contract/add 报文：业务类型正常/赠送都在，IsGift 不再出现。
+  const recorded = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+  const sent = typeof recorded.contractList === 'string'
+    ? JSON.parse(recorded.contractList) : recorded.contractList
+  assert.equal(sent.length, 2, JSON.stringify(sent))
+  assert(sent.every(row => !Object.hasOwn(row, 'IsGift')), JSON.stringify(sent))
+  assert.deepEqual(sent.map(row => row.sysIcusIInheritIdIidI4102), ['正常', '赠送'])
+  // 桥接专用列只能走 Bridge，任何一行都不能进 contract/add（生产会让智邦 NRE）。
+  for (const row of sent) {
+    for (const field of ['sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
+      'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093', 'sysIcusIInheritIdIidI4088']) {
+      assert(!Object.hasOwn(row, field), `${field} 只能走 Bridge：${JSON.stringify(row)}`)
+    }
+  }
+
+  // 合同 4102 回读：同商品两行仍按各自业务类型落库，搭赠行 0 元。
+  const auth = (await ok(mock, paths.login, { datas: [
+    { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+    { id: 'serialnum', val: 'txt:sameproduct' },
+  ] })).body.header.session
+  const detail = (await ok(mock, paths.contractDetail,
+    { ord: Number(linked.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
+  const sale = quote.lines.find(line => !line.gift)
+  const rows = detail.contractlist.filter(row => row.Order1 === sale.code)
+  assert.equal(rows.length, 2, JSON.stringify(detail.contractlist))
+  const normalRow = rows.find(row => Number(row.num1) === 2)
+  const giftRow = rows.find(row => Number(row.num1) === 1)
+  assert.equal(normalRow.sysIcusIInheritIdIidI4102, '正常')
+  assert.equal(giftRow.sysIcusIInheritIdIidI4102, '赠送')
+  assert.equal(Number(giftRow.priceAfterTax), 0)
+  // 单件/合计返利随 4102 同一次补写、每行都写：正常行按快照返利，
+  // 赠品行没有返利也写 0.00；预览与补写同源，直接用报价预览核对。
+  const rebateText = value => (value / 100).toFixed(2)
+  const normalLine = quote.lines.find(line => !line.gift)
+  assert.equal(normalRow.sysIcusIInheritIdIidI4092,
+    rebateText(normalLine.contract_detail.rebate_unit_cents))
+  assert.equal(normalRow.sysIcusIInheritIdIidI4093,
+    rebateText(normalLine.contract_detail.rebate_total_cents))
+  assert.equal(giftRow.sysIcusIInheritIdIidI4092, '0.00')
+  assert.equal(giftRow.sysIcusIInheritIdIidI4093, '0.00')
+  // 优惠政策 4089 保持现状：不写规则名，实例默认空值不被覆盖。
+  assert.equal(normalRow.sysIcusIInheritIdIidI4089, '')
+
+  // 刷新订单与合同预览：快照两行业务类型保留，详情不再显示赠送标记。
+  const saved = await api(`/orders/${order.id}`)
+  assert.deepEqual(saved.snapshot.lines.map(line => [line.product_id, line.gift, line.business_type]),
+    [[1, false, '正常'], [1, true, '赠送']])
+  const preview = await api(`/orders/${order.id}/contract-preview`)
+  const fields = preview.detail_status.flatMap(line => line.fields)
+  assert(!fields.some(field => field.label === '赠送标记'), JSON.stringify(fields))
+  assert(!preview.contract_write_notes.some(note => note.includes('IsGift')), JSON.stringify(preview.contract_write_notes))
+})
+
+
+// 与复制订单/退回重提相同的恢复链：items 原样恢复（含 items 赠品行），
+// 旧 manual_terms.gifts 单向展开成 items 行；保存时只保留 items，清空 gifts。
+function restoredOrderInput(snapshot, base) {
+  const restored = {
+    ...base,
+    request_id: randomUUID(),
+    items: orderItemsInput(restoredSalesItems(snapshot.lines, snapshot.manual_terms)),
+  }
+  const prices = snapshot.manual_terms?.prices ?? []
+  if (prices.length) {
+    restored.manual_terms = { reason: snapshot.manual_terms.reason, prices, gifts: [] }
+  }
+  return restored
+}
+
+// 复审场景①：同商品正常行 + items 赠品行 + 手工调价 8000 分，复制后应收不变。
+test('same product sale and item gift keep manual price through copy', {
+  skip: skipCatalogRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const base = {
+    customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    remark: '同商品正常+赠送调价联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+  }
+  const input = {
+    ...base, request_id: randomUUID(),
+    items: [
+      { product_id: 1, quantity: 2, business_type: '正常', row_key: 'sale-a' },
+      { product_id: 1, quantity: 1, business_type: '赠送', row_key: 'gift-a' },
+    ],
+    manual_terms: { reason: '同商品正常行调价', prices: [{ product_id: 1, price_cents: 8000 }], gifts: [] },
+  }
+  const quote = await api('/quote', input)
+  assert.equal(quote.total_cents, 16000)
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const snapshot = (await api(`/orders/${order.id}`)).snapshot
+  assert.equal(snapshot.lines.filter(line => line.gift).length, 1)
+  assert.deepEqual(snapshot.manual_terms.prices, [{ product_id: 1, price_cents: 8000 }])
+  assert.deepEqual(snapshot.manual_terms.gifts, [])
+
+  const restored = restoredOrderInput(snapshot, base)
+  assert.deepEqual(restored.items.map(item => item.row_key), ['sale-a', 'gift-a'])
+  const restoredQuote = await api('/quote', restored)
+  assert.equal(restoredQuote.total_cents, 16000, JSON.stringify(restoredQuote.lines))
+  const copied = await api('/orders', { ...restored, request_id: randomUUID(), expected: restoredQuote })
+  const copiedSnapshot = (await api(`/orders/${copied.order.id}`)).snapshot
+  assert.equal(copiedSnapshot.total_cents, 16000)
+  assert.equal(copiedSnapshot.lines.find(line => !line.gift).price_cents, 8000)
+})
+
+
+// 复审场景②：同商品旧手工赠品 2 箱 + 新 items 赠品 2 箱（手填 125/箱、备注），
+// 两条赠品都保留；旧 gifts 展开一次后收敛成 items，复制不再重复。
+test('existing manual gift and new item gift stay independent through copy', {
+  skip: skipCatalogRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api'+path, data, browser).then(result => result.body)
+  const base = {
+    customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    remark: '手工赠品与 items 赠品独立联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+  }
+  const input = {
+    ...base, request_id: randomUUID(),
+    items: [
+      { product_id: 1, quantity: 2, business_type: '赠送', row_key: 'item-gift',
+        freight_unit_cents: 125, note: '赠品备注' },
+      { product_id: 3, quantity: 1, business_type: '正常', row_key: 'sale-3' },
+    ],
+    manual_terms: {
+      reason: '旧手工赠品 2 箱', prices: [],
+      gifts: [{ product_id: 1, quantity: 2, source_product_id: null, business_type: '促销' }],
+    },
+  }
+  const quote = await api('/quote', input)
+  const itemGift = quote.lines.find(line => line.row_key === 'item-gift')
+  assert.equal(itemGift.quantity, 2)
+  assert.equal(itemGift.freight_unit_cents, 125)
+  assert.equal(itemGift.freight_cents, 250)
+  const manualGift = quote.lines.find(line => line.row_key === 'legacy-gift-0')
+  assert.equal(manualGift.quantity, 2)
+  assert.equal(manualGift.freight_unit_cents, undefined)
+
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const snapshot = (await api(`/orders/${order.id}`)).snapshot
+  assert.deepEqual(snapshot.lines.filter(line => line.gift).map(line => line.quantity).sort(), [2, 2])
+  assert.equal(snapshot.manual_terms, undefined)
+  assert.deepEqual(snapshot.lines.filter(line => line.gift).map(line => line.row_key).sort(),
+    ['item-gift', 'legacy-gift-0'])
+
+  const restored = restoredOrderInput(snapshot, base)
+  // items 行原样保留，旧 gifts 展开成独立 legacy 行；保存时不再带 gifts。
+  assert.deepEqual(restored.items.map(item => item.row_key), ['item-gift', 'sale-3', 'legacy-gift-0'])
+  assert.equal(restored.manual_terms, undefined)
+  const restoredItem = restored.items.find(item => item.row_key === 'item-gift')
+  assert.equal(restoredItem.freight_unit_cents, 125)
+  assert.equal(restoredItem.note, '赠品备注')
+  const restoredLegacy = restored.items.find(item => item.row_key === 'legacy-gift-0')
+  assert.equal(restoredLegacy.business_type, '促销')
+  assert.equal(restoredLegacy.legacy_gift, true)
+  assert.equal(restoredLegacy.freight_unit_cents, undefined)
+  assert.equal(restoredLegacy.note, '')
+
+  // 草稿保存同样收敛：旧 gifts 已展开成 items，manual_terms 不再带 gifts。
+  const draftId = randomUUID()
+  const draftItems = restored.items.map(item => ({
+    ...item, name: '模拟商品', code: 'P001', unit: '箱',
+  }))
+  const savedDraft = await http(sales, '/api/order-drafts/' + draftId, {
+    revision: null,
+    draft: {
+      customer_id: 1, customer_name: '禾川商贸（模拟）', address: '苏州模拟收货点',
+      delivery_method: 'delivery', remark: '草稿收敛', items: draftItems,
+      ...(restored.manual_terms ? { manual_terms: restored.manual_terms } : {}),
+    },
+  }, browser, 'PUT')
+  assert.equal(savedDraft.status, 200, JSON.stringify(savedDraft.body))
+  const draft = (await ok(sales, '/api/order-drafts/' + draftId, undefined, browser)).body.draft
+  assert.equal(draft.items.length, 3)
+  assert.equal(draft.manual_terms, undefined)
+  assert.deepEqual(draft.items.map(item => item.row_key).sort(),
+    ['item-gift', 'legacy-gift-0', 'sale-3'])
+  assert.equal(draft.items.find(item => item.row_key === 'item-gift').note, '赠品备注')
+  assert.equal(draft.items.find(item => item.row_key === 'legacy-gift-0').business_type, '促销')
+  assert.equal(draft.items.find(item => item.row_key === 'legacy-gift-0').legacy_gift, true)
+  assert.equal(savedDraft.body.draft.items.length, 3)
+
+  const restoredQuote = await api('/quote', restored)
+  assert.deepEqual(restoredQuote.lines.filter(line => line.gift).map(line => line.quantity).sort(), [2, 2])
+  const restoredItemGift = restoredQuote.lines.find(line => line.row_key === 'item-gift')
+  assert.equal(restoredItemGift.freight_unit_cents, 125)
+  assert.equal(restoredItemGift.freight_cents, 250)
+  assert.equal(restoredItemGift.note, '赠品备注')
+  const restoredLegacyGift = restoredQuote.lines.find(line => line.row_key === 'legacy-gift-0')
+  assert.equal(restoredLegacyGift.gift, true)
+  assert.equal(restoredLegacyGift.business_type, '促销')
+  assert.equal(restoredLegacyGift.freight_cents, 0)
+  const copied = await api('/orders', { ...restored, request_id: randomUUID(), expected: restoredQuote })
+  const copiedSnapshot = (await api(`/orders/${copied.order.id}`)).snapshot
+  assert.deepEqual(copiedSnapshot.lines.filter(line => line.gift).map(line => line.quantity).sort(), [2, 2])
+  assert.equal(copiedSnapshot.manual_terms, undefined)
+  assert.deepEqual(copiedSnapshot.lines.filter(line => line.gift).map(line => line.row_key).sort(),
+    ['item-gift', 'legacy-gift-0'])
+
+  // 再复制一轮：快照只有 items，不再展开/重复。
+  const copiedAgain = restoredOrderInput(copiedSnapshot, base)
+  assert.deepEqual(copiedAgain.items.map(item => item.row_key), ['item-gift', 'sale-3', 'legacy-gift-0'])
+  assert.equal(copiedAgain.manual_terms, undefined)
+  const copiedAgainQuote = await api('/quote', copiedAgain)
+  assert.deepEqual(copiedAgainQuote.lines.filter(line => line.gift).map(line => line.quantity).sort(), [2, 2])
+  const copiedAgainOrder = await api('/orders', { ...copiedAgain, request_id: randomUUID(), expected: copiedAgainQuote })
+  const copiedAgainSnapshot = (await api(`/orders/${copiedAgainOrder.order.id}`)).snapshot
+  assert.equal(copiedAgainSnapshot.manual_terms, undefined)
+  assert.deepEqual(copiedAgainSnapshot.lines.filter(line => line.gift).map(line => line.row_key).sort(),
+    ['item-gift', 'legacy-gift-0'])
+
+  // 退回重提同样只恢复 items 一种表示，赠品行和手填运费/备注不丢。
+  await api(`/orders/${copiedAgainOrder.order.id}/actions`, 'return')
+  const returnedOrder = (await api(`/orders/${copiedAgainOrder.order.id}`)).order
+  const resubmitted = await http(sales, `/api/orders/${copiedAgainOrder.order.id}/resubmit`, {
+    return_revision: returnedOrder.return_revision,
+    input: { ...copiedAgain, request_id: randomUUID(), expected: copiedAgainQuote },
+  }, browser)
+  assert.equal(resubmitted.status, 200, JSON.stringify(resubmitted.body))
+  const resubmittedSnapshot = resubmitted.body.snapshot
+  assert.equal(resubmittedSnapshot.manual_terms, undefined)
+  assert.deepEqual(resubmittedSnapshot.lines.filter(line => line.gift).map(line => line.row_key).sort(),
+    ['item-gift', 'legacy-gift-0'])
+  const resubmittedItem = resubmittedSnapshot.lines.find(line => line.row_key === 'item-gift')
+  assert.equal(resubmittedItem.freight_unit_cents, 125)
+  assert.equal(resubmittedItem.note, '赠品备注')
+  assert.equal(resubmittedSnapshot.lines.find(line => line.row_key === 'legacy-gift-0')
+    .business_type, '促销')
+})
+
+
+// 0 元「样品」不是赠品：quote/create/合同 4102、赠品查询、复制/草稿/退回重提均保持。
+test('zero price sample stays non-gift through contract copy draft and resubmit', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const base = {
+    customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    remark: '0 元样品联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+  }
+  const input = {
+    ...base, request_id: randomUUID(),
+    items: [{ product_id: 1, quantity: 2, business_type: '样品', row_key: 'sample-row' }],
+    manual_terms: { reason: '0 元样品', prices: [{ product_id: 1, price_cents: 0 }], gifts: [] },
+  }
+  const quote = await api('/quote', input)
+  assert.equal(quote.total_cents, 0)
+  const sample = quote.lines.find(line => line.row_key === 'sample-row')
+  assert.equal(sample.gift, false)
+  assert.equal(sample.business_type, '样品')
+  assert.equal(sample.price_cents, 0)
+  assert.notEqual(sample.rule_source, 'manual')
+
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  const linked = first.status === 409
+    ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+    : first.body.order
+  assert.equal(linked.state, 'approved')
+  assert.ok(linked.zhibang_id)
+
+  const auth = (await ok(mock, paths.login, { datas: [
+    { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+    { id: 'serialnum', val: 'txt:zerosample' },
+  ] })).body.header.session
+  const detail = (await ok(mock, paths.contractDetail,
+    { ord: Number(linked.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
+  const row = detail.contractlist.find(line => line.Order1 === sample.code)
+  assert.equal(row.sysIcusIInheritIdIidI4102, '样品')
+  assert.equal(Number(row.priceAfterTax), 0)
+
+  for (const origin of ['manual', 'automatic']) {
+    const gifts = await api(`/gifts?gift_origin=${origin}&order=${linked.number}`)
+    assert.deepEqual(gifts, [], `${origin}: ${JSON.stringify(gifts)}`)
+  }
+
+  const saved = await api(`/orders/${order.id}`)
+  assert.equal(saved.snapshot.lines[0].gift, false)
+  assert.equal(saved.snapshot.lines[0].business_type, '样品')
+  assert.deepEqual(saved.snapshot.manual_terms.prices, [{ product_id: 1, price_cents: 0 }])
+
+  // 复制：恢复映射保留样品行 0 元语义。
+  const restored = restoredOrderInput(saved.snapshot, base)
+  const restoredQuote = await api('/quote', restored)
+  const restoredSample = restoredQuote.lines.find(line => line.business_type === '样品')
+  assert.equal(restoredSample.gift, false)
+  assert.equal(restoredSample.price_cents, 0)
+  const copied = await api('/orders', { ...restored, expected: restoredQuote })
+  const copiedDetail = await api(`/orders/${copied.order.id}`)
+  assert.equal(copiedDetail.snapshot.lines[0].gift, false)
+  assert.equal(copiedDetail.snapshot.lines[0].business_type, '样品')
+
+  // 草稿：0 元样品保存/读回不经过赠送。
+  const draftId = randomUUID()
+  const draftItems = restored.items.map(item => ({ ...item, name: '模拟商品', code: 'P001', unit: '箱' }))
+  const draftSaved = await http(sales, '/api/order-drafts/' + draftId, {
+    revision: null,
+    draft: { ...base, customer_name: '禾川商贸（模拟）', items: draftItems,
+      manual_terms: restored.manual_terms },
+  }, browser, 'PUT')
+  assert.equal(draftSaved.status, 200, JSON.stringify(draftSaved.body))
+  const draft = (await api('/order-drafts/' + draftId)).draft
+  assert.equal(draft.items[0].business_type, '样品')
+  assert.ok(!draft.items[0].legacy_gift)
+
+  // 退回重提：仍是 0 元样品，不进赠品分类。用复制出的 pending 单走退回流程。
+  await api(`/orders/${copied.order.id}/actions`, 'return')
+  const returned = (await api(`/orders/${copied.order.id}`)).order
+  const resubmitted = await api(`/orders/${copied.order.id}/resubmit`, {
+    return_revision: returned.return_revision,
+    input: { ...restored, request_id: randomUUID(), expected: restoredQuote },
+  })
+  assert.equal(resubmitted.snapshot.lines[0].gift, false)
+  assert.equal(resubmitted.snapshot.lines[0].business_type, '样品')
+})
+
+// 复审场景③：全单赠送时 items 仍有赠品行，复制与退回重提都能恢复并提交。
+test('all gift order restores from items and resubmits', {
+  skip: skipCatalogRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const base = {
+    customer_id: 1,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    remark: '全单赠送恢复联调', delivery_method: 'delivery', address: '苏州模拟收货点',
+  }
+  const input = {
+    ...base, request_id: randomUUID(),
+    items: [{ product_id: 1, quantity: 2, business_type: '赠送', row_key: 'only-gift' }],
+  }
+  const quote = await api('/quote', input)
+  assert.equal(quote.lines.filter(line => line.gift).length, 1)
+  assert.equal(quote.total_cents, 0)
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const snapshot = (await api(`/orders/${order.id}`)).snapshot
+  assert.equal(snapshot.lines.length, 1)
+  assert.equal(snapshot.lines[0].gift, true)
+  assert.equal(snapshot.manual_terms, undefined)
+
+  const restored = restoredOrderInput(snapshot, base)
+  assert.equal(restored.items.length, 1, '全单赠送恢复后不能是空 items')
+  assert.equal(restored.items[0].row_key, 'only-gift')
+  const restoredQuote = await api('/quote', restored)
+  assert.equal(restoredQuote.lines.filter(line => line.gift).length, 1)
+
+  const copied = await api('/orders', { ...restored, request_id: randomUUID(), expected: restoredQuote })
+  assert.equal(copied.order.state, 'pending')
+
+  const returned = (await api(`/orders/${order.id}/actions`, 'return')).order
+  assert.equal(returned.state, 'returned')
+  const resubmitted = await api(`/orders/${order.id}/resubmit`, {
+    return_revision: returned.return_revision,
+    input: { ...restored, request_id: randomUUID(), expected: restoredQuote },
+  })
+  assert.equal(resubmitted.order.state, 'pending')
+  assert.equal(resubmitted.snapshot.lines[0].gift, true)
+})
+
+
+// 三层链路补充用例：旧配置仍映射 header_fields.business_type=506_0 时，
+// 合同头业务类型已从产品口径移除——配置可加载，但不再写入、不再校验、不再告警。
+test('legacy header business_type config is accepted but never written or warned', {
   skip: skipFullRun,
 }, async () => {
   const signIn = await ok(headerTypeSales, '/api/auth/login',
@@ -1000,12 +1404,11 @@ test('header business_type advisory warns on reconciliation without blocking lin
   const browser = { Cookie: signIn.headers['set-cookie'][0].split(';')[0] }
   const api = (path, data) => ok(headerTypeSales, '/api' + path, data, browser).then(result => result.body)
   const input = { request_id: randomUUID(), customer_id: 1,
-    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13, business_type: '促销' },
     items: [{ product_id: 1, quantity: 2 }],
-    remark: '头业务类型建议性告警', delivery_method: 'delivery', address: '苏州模拟收货点' }
+    remark: '头业务类型已移除', delivery_method: 'delivery', address: '苏州模拟收货点' }
   const quote = await api('/quote', input)
   const { order } = await api('/orders', { ...input, expected: quote })
-  // 首个 add 响应被栈断开时，approve 返回 409 并提示回查；再次操作即成功关联。
   const firstApprove = await http(headerTypeSales, `/api/orders/${order.id}/actions`, 'approve', browser)
   const linked = firstApprove.status === 409
     ? (await api(`/orders/${order.id}/actions`, 'approve')).order
@@ -1013,13 +1416,11 @@ test('header business_type advisory warns on reconciliation without blocking lin
   assert.equal(linked.state, 'approved')
   assert.ok(linked.zhibang_id)
 
-  // 告警落库：kind=header_field、文案含「未回写合同头字段：业务类型」。
   const preview = await api(`/orders/${order.id}/contract-preview`)
   const notes = preview.contract_write_notes
   assert.ok(Array.isArray(notes), JSON.stringify(notes))
-  assert(notes.some(note => note.includes('智邦未回写合同头字段：业务类型（!B__SysCusmf_0_11001_506_0）')),
-    JSON.stringify(notes))
-  // 明细业务类型由 Bridge 补写成功；该实例未映射其它明细建议字段，关联不被拒绝。
+  assert(!notes.some(note => note.includes('未回写合同头字段')), JSON.stringify(notes))
+  assert.equal(preview.contract['!B__SysCusmf_0_11001_506_0'], undefined)
   assert(!notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')), JSON.stringify(notes))
   assert.equal(linked.state, 'approved')
 })

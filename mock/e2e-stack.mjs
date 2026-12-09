@@ -89,7 +89,7 @@ const CONTRACT_WRITE = {
     outbound_method: 'DeliveryMethod', points: 'Points',
     // 建议性（advisory）键：模拟原点实例真实明细键名 sysIcusIInheritIdIidI<id>，
     // 回查为空即触发回查告警。
-    business_type: 'sysIcusIInheritIdIidI4102', gift_flag: 'IsGift',
+    business_type: 'sysIcusIInheritIdIidI4102',
     freight_unit: 'sysIcusIInheritIdIidI4090', freight_total: 'sysIcusIInheritIdIidI4091',
     rebate_unit: 'sysIcusIInheritIdIidI4092', rebate_total: 'sysIcusIInheritIdIidI4093',
     discount_policy: 'sysIcusIInheritIdIidI4089',
@@ -277,7 +277,7 @@ async function start(options) {
     })
     started.sales = startSales(salesBin, salesOptions('sales', salesDb, CATALOG_FIELDS))
     started.mirror = startSales(salesBin, salesOptions('mirror', mirrorDb, MIRROR_CATALOG_FIELDS))
-    // 头业务类型实例：显式映射 506_0（生产实测不回写）用于验证建议性告警不阻断关联。
+    // 头业务类型实例：保留旧配置映射 506_0，用于验证合同头业务类型不再写入、也不告警。
     const headerTypeDb = join(runDir, 'header-type.sqlite')
     const headerTypeWrite = {
       ...CONTRACT_WRITE,

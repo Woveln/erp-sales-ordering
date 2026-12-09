@@ -6,9 +6,10 @@ import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, contractFieldStatusClass,
-  duplicateSaleLineMessage, giftContextKey,
-  lineContractTotals, linePriceState, manualGiftIds, canRemoveGiftLine, priceSourceClass, priceSourceHint,
-  quoteErrorText, rememberedGiftCount, removeManualGift, submitBlockReason } from './order-lines.js'
+  giftContextKey, giftLineCounts, giftOriginLabel,
+  lineContractTotals, linePriceState, priceSourceClass, priceSourceHint,
+  quoteErrorText, rememberedGiftCount, submitBlockReason,
+  manualPriceForGiftSwitch, manualPriceKey, manualPriceTarget, productManualPriceKey } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, WorkspaceNav, SidebarToggle } from './sidebar-nav.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
@@ -18,7 +19,7 @@ import { snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orde
 import { OrderEntryHelp } from './order-entry-help.jsx'
 import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
-import { businessTypeOptionsState, effectiveBusinessType, giftInput, orderItemsInput,
+import { businessTypeOptionsState, effectiveBusinessType, orderItemsInput,
   restoredSalesItems, salesItemInput, snapshotLineBusinessType, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
@@ -73,12 +74,31 @@ const moneyCents = value => {
   return match ? Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0')) : 0
 }
 const blankTerms = { reason: '', prices: {}, gifts: [] }
-const editTerms = terms => terms ? {
-  reason: terms.reason,
-  prices: Object.fromEntries(terms.prices.map(price => [price.product_id, (price.price_cents / 100).toFixed(2)])),
-  // Issue #17：手工赠品一律按整单赠送，不再提供「关联正品」，历史草稿里的关联也归一到 null。
-  gifts: terms.gifts.map(gift => ({ ...gift, source_product_id: null })),
-} : blankTerms
+const editTerms = (terms, items = []) => {
+  if (!terms) return blankTerms
+  const prices = {}
+  const entries = terms.prices ?? []
+  // 先登记按行调价，再映射旧的商品级调价：旧记录只落到还没有行价的同商品行，
+  // 不能把一个商品级价格盖到该商品的所有行上。
+  for (const price of entries) {
+    if (price.row_key) prices[manualPriceKey(price)] = (price.price_cents / 100).toFixed(2)
+  }
+  for (const price of entries) {
+    if (price.row_key) continue
+    const key = manualPriceKey(price)
+    if (key in prices) continue
+    const target = items.find(item => Number(item.product_id) === Number(price.product_id)
+      && !(manualPriceKey(item) in prices))
+    prices[target ? manualPriceKey(target) : key] = (price.price_cents / 100).toFixed(2)
+  }
+  return {
+    reason: terms.reason,
+    prices,
+    // 旧 manual_terms.gifts 已在 restoredSalesItems 里单向展开成 items 赠品行。
+    // 这里不再保留 gifts，下一次暂存/提交就只剩 items 一种表示。
+    gifts: [],
+  }
+}
 
 async function sessionFetch(path, options) {
   const response = await fetch('/api' + path, options)
@@ -164,7 +184,9 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [freightMode, setFreightMode] = useState(draft?.freight_mode ?? copyFrom?.snapshot.freight_mode ?? '')
   // 草稿恢复/复制/退回重提共用同一映射：每行 business_type 与手填运费原样恢复，
   // 旧数据没有业务类型时正常行按「正常」。row_key 缺失时补发，保证行身份稳定。
-  const [items, setItems] = useState(() => restoredSalesItems(draft?.items ?? copyFrom?.snapshot.lines ?? [])
+  const [items, setItems] = useState(() => restoredSalesItems(
+    draft?.items ?? copyFrom?.snapshot.lines ?? [],
+    draft?.manual_terms ?? copyFrom?.snapshot.manual_terms)
     .map(item => ({ ...item, row_key: item.row_key ?? newRowKey() })))
   const restoredKey = items.map(item => item.product_id).join(',')
   // 草稿恢复/复制开单时快照行不含销售单位字典，按商品重新拉取详情补全，
@@ -191,7 +213,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const priorHeader = draft?.header ?? copyFrom?.snapshot.header ?? {}
   const [header, setHeader] = useState(() => ({
     date: todayDate(), department: priorHeader.department ?? '',
-    salesperson: priorHeader.salesperson ?? username, business_type: priorHeader.business_type ?? '正常',
+    salesperson: priorHeader.salesperson ?? username,
     recipient: priorHeader.recipient ?? '', recipient_phone: priorHeader.recipient_phone ?? '',
     discount_mode: priorHeader.discount_mode ?? 'amount',
     discount_value: priorHeader.discount_value == null ? '' : (Number(priorHeader.discount_value) / 100).toFixed(2),
@@ -205,7 +227,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const carriedNumber = returned?.order.number ?? draft?.order_number ?? ''
   const copiedNumber = repeated?.order.number ?? ''
   const previousTerms = draft?.manual_terms ?? copyFrom?.snapshot.manual_terms
-  const [manual, setManual] = useState(() => editTerms(previousTerms))
+  const [manual, setManual] = useState(() => editTerms(previousTerms, items))
   const [quote, setQuote] = useState(null)
   const [quoteResultKey, setQuoteResultKey] = useState('')
   const [quoteStatus, setQuoteStatus] = useState('idle')
@@ -275,13 +297,20 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const address = addressEdit ?? record?.address ?? customer?.address ?? ''
   const totalQuantity = items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
   const manualInput = () => {
-    if (previousTerms && !canManual) return previousTerms
+    if (previousTerms && !canManual) {
+      // 旧 gifts 已迁移到 items；没有调价时不再返回空 gifts 的无效手工条款。
+      return previousTerms.prices.length ? { ...previousTerms, gifts: [] } : undefined
+    }
     if (!canManual) return undefined
-    const prices = Object.entries(manual.prices).filter(([, value]) => value.trim() !== '')
-      .map(([id, value]) => ({ product_id: Number(id), price_cents: moneyCents(value) }))
-    const gifts = manual.gifts.map(giftInput)
-    if (!prices.length && !gifts.length) return undefined
-    return { prices, gifts, reason: manual.reason }
+    const prices = Object.entries(manual.prices)
+      .filter(([, value]) => String(value ?? '').trim() !== '')
+      .map(([key, value]) => {
+        const target = manualPriceTarget(key, items)
+        return target ? { ...target, price_cents: moneyCents(String(value)) } : null
+      })
+      .filter(Boolean)
+    if (!prices.length) return undefined
+    return { prices, gifts: [], reason: manual.reason }
   }
   // items[] 只在用户真的手填了每单位运费时才带 freight_unit_cents，留空按规则计算。
   // business_type 始终带上：正常行缺省「正常」，与试算/提交共用同一份入参。
@@ -315,16 +344,14 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   // 请求失败时的行级错误仍走 state；两种来源都落到同一套行级显示。
   const quoteLineErrors = quoteReady && Array.isArray(quote?.line_errors) ? quote.line_errors : []
   const activeLineErrors = quoteReady ? quoteLineErrors : lineErrors
-  const { byProduct: lineErrorsByProduct, unplaced: unplacedLineErrors } = collectLineErrors(activeLineErrors, items)
-  const unpricedCount = lineErrorsByProduct.size
+  const { byRow: lineErrorsByRow, unplaced: unplacedLineErrors } = collectLineErrors(activeLineErrors, items)
+  const unpricedCount = lineErrorsByRow.size
   // 合计只累计可计价的行：还有未计价行时金额一律显示「待补全」，不给看似确定的合计。
   const quoteComplete = quoteReady && unpricedCount === 0 && unplacedLineErrors.length === 0
   const pricedQuantity = quoteReady
     ? quote.lines.filter(line => !line.gift).reduce((sum, line) => sum + Number(line.quantity || 0), 0)
     : totalQuantity
-  const giftQuantity = quoteReady
-    ? quote.lines.filter(line => line.gift).reduce((sum, line) => sum + Number(line.quantity || 0), 0)
-    : 0
+  const giftCounts = giftLineCounts(quoteReady ? quote.lines : [])
   // 自动搭赠资格只由客户 + 商品/数量/单位决定；只改整单优惠、地址等输入时上下文不变，
   // 保留上次成功试算的赠品记忆（#16 复审二）。
   const currentGiftContext = giftContextKey({ customerId: currentCustomer?.id ?? customerId, items })
@@ -364,7 +391,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         const result = await api('/quote', quoteInput)
         if (!active) return
         setQuote(result)
-        // 只记自动搭赠：手工搭赠由 manualGiftIds 单独判断，不受这里的上下文影响。
+        // 只记自动搭赠；items 里的赠品行按行身份展示，不占自动搭赠数量。
         setLastGiftCount(result.lines.filter(line => line.gift && line.rule_source !== 'manual').length)
         setLastGiftContext(currentGiftContext)
         setQuoteResultKey(quoteKey)
@@ -393,27 +420,33 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     setRequestId(newId())
   }
   // 弹窗预览：把「当前明细 + 待加入的一行」按同一套入参试算，右侧只读展示后端返回的合同明细字段。
-  async function previewLine({ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents, reason }) {
+  // 新产生的赠品也留在 items[]（business_type=赠送），manual_terms 只保留旧手工搭赠与手改价。
+  async function previewLine({ product: picked, quantity, unit_id, gift, business_type, price_cents,
+    freight_unit_cents, reason }) {
     if (!currentCustomer) throw new Error('请先选择订货客户')
     if (discount.error) throw new Error(discount.error)
     const id = Number(picked.id)
+    const previewKey = newRowKey()
     const base = manualInput() ?? { prices: [], gifts: [], reason: manual.reason }
-    const prices = base.prices.filter(entry => entry.product_id !== id)
-    const gifts = base.gifts.filter(entry => entry.product_id !== id)
-    const manualTerms = {
-      reason: reason || base.reason || '',
-      prices: gift ? prices : [...prices, ...(price_cents == null ? [] : [{ product_id: id, price_cents }])],
-      gifts: gift ? [...gifts, { product_id: id, quantity, source_product_id: null }] : gifts,
-    }
-    const nextItems = gift ? items : [...items.filter(item => Number(item.product_id) !== id),
-      { product_id: id, product: picked, quantity, unit_id, freight_unit_cents: freight_unit_cents ?? null, note: '', points: 0 }]
-    // 搭赠行不占 items：试算入参只带正常行，搭赠走 manual_terms.gifts，和提交时一致。
+    // 赠品行不新增/不改手工调价；正常行手改价按这一新行的 row_key 记录，
+    // 同商品其它行保留自己的价格。
+    const prices = gift || price_cents == null
+      ? base.prices
+      : [...base.prices, { row_key: previewKey, product_id: id, price_cents }]
+    const manualTerms = { reason: reason || base.reason || '', prices, gifts: [] }
+    const nextItems = [...items, {
+      product_id: id, product: picked, quantity, unit_id,
+      business_type: business_type || (gift ? '赠送' : '正常'),
+      freight_unit_cents: freight_unit_cents ?? null, note: '', points: 0, row_key: previewKey,
+    }]
     const result = await api('/quote', {
       ...input(), request_id: newId(), items: nextItems.map(lineInput),
-      manual_terms: manualTerms.prices.length || manualTerms.gifts.length ? manualTerms : undefined,
+      manual_terms: manualTerms.prices.length ? manualTerms : undefined,
     })
-    const preview = result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift
-      && (!gift || line.rule_source === 'manual')) ?? null
+    // row_key 是行的稳定身份：同一商品可同时有正常行和多条赠品行，不能按 product_id 猜。
+    const preview = result.lines.find(line => line.row_key === previewKey)
+      ?? result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift)
+      ?? null
     // 试算逐行降级后，这一行不合法时不会再整单 400：把它的行级原因交给弹窗显示，
     // 避免把「未计价」误读成「后端没有返回合同明细字段」。
     if (!preview) {
@@ -423,36 +456,32 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     }
     return preview
   }
-  function addLineFromDialog({ product: picked, quantity, unit_id, gift, price_cents, freight_unit_cents: freightUnitCents,
-  baseline_cents: baselineCents, reason }) {
+  function addLineFromDialog({ product: picked, quantity, unit_id, gift, business_type: businessType,
+    price_cents, freight_unit_cents: freightUnitCents, baseline_cents: baselineCents, reason }) {
     const id = Number(picked.id)
-    // 兜底：正常销售行已经在明细里就不再追加，避免绕过弹窗时静默替换成一行。
-    // 搭赠分支不拦：同一商品可以既有销售行又有一条手工搭赠，重复搭赠只替换那一条。
-    if (!gift) {
-      const duplicate = duplicateSaleLineMessage(id, items.map(item => item.product_id))
-      if (duplicate) { setError(duplicate); return }
-    }
     // 手改价按弹窗给的「该行试算默认价」基准判定（方案命中即方案价），不再拿所选单位档案价当基准：
     // 客户有方案价时把价格改回档案价，早先会被判成没改，调价被静默丢掉。
     const manualCents = price_cents != null && price_cents !== baselineCents ? price_cents : null
+    const rowKey = newRowKey()
     change(() => {
-      if (gift) {
-        setManual(previous => ({ ...previous, reason: reason || previous.reason,
-          gifts: [...previous.gifts.filter(entry => Number(entry.product_id) !== id),
-            { product_id: id, quantity, source_product_id: null }] }))
-        return
-      }
-      setItems(previous => [...previous.filter(item => Number(item.product_id) !== id),
-        { product_id: id, product: picked, quantity, unit_id, freight_unit_cents: freightUnitCents ?? null,
-          note: '', points: 0, row_key: newRowKey() }])
-      // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就清掉旧的调价记录，避免沿用上一行的手改价。
+      setItems(previous => [...previous, {
+        product_id: id, product: picked, quantity, unit_id,
+        business_type: businessType || (gift ? '赠送' : '正常'),
+        freight_unit_cents: freightUnitCents ?? null, note: '', points: 0, row_key: rowKey,
+      }])
+      // 赠品行不写 manual_terms，也不动同商品正常行已有的手改价。
+      if (gift) return
+      // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就只清这一行的调价记录，
+      // 不沿用上一行的手改价，也不影响同商品其它行。
+      const priceKey = manualPriceKey({ row_key: rowKey })
+      const staleProductKey = productManualPriceKey(id)
       if (manualCents != null) {
         setManual(previous => ({ ...previous, reason: reason || previous.reason,
-          prices: { ...previous.prices, [id]: (manualCents / 100).toFixed(2) } }))
+          prices: { ...previous.prices, [priceKey]: (manualCents / 100).toFixed(2) } }))
       } else {
         setManual(previous => {
-          if (previous.prices[id] == null && !(reason && !previous.reason)) return previous
-          const { [id]: dropped, ...prices } = previous.prices
+          const { [priceKey]: droppedRow, [staleProductKey]: droppedProduct, ...prices } = previous.prices
+          if (droppedRow == null && droppedProduct == null && !(reason && !previous.reason)) return previous
           return { ...previous, prices, reason: reason || previous.reason }
         })
       }
@@ -462,19 +491,16 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     setExpandedLines(previous => ({ ...previous, [key]: !previous[key] }))
   }
   function removeLine(item) {
+    // 只删除这一行自己的调价；同商品其它行（含赠品行）的价格不受影响。
+    const priceKey = manualPriceKey(item)
     change(() => {
       setItems(previous => previous.filter(entry => entry !== item))
-      const { [item.product_id]: removed, ...prices } = manual.prices
-      setManual({ ...manual, prices,
-        gifts: manual.gifts.map(gift => gift.source_product_id === item.product_id ? { ...gift, source_product_id: null } : gift) })
+      setManual(previous => {
+        if (!(priceKey in previous.prices)) return previous
+        const { [priceKey]: dropped, ...prices } = previous.prices
+        return { ...previous, prices, gifts: [] }
+      })
     })
-  }
-  // #21 回归：撤掉手工搭赠只从 manual_terms.gifts 删一行，change() 会触发重新试算，
-  // 金额、运费、返利与结算摘要随之更新；自动搭赠不在 gifts 里，所以点不到这里。
-  // 防守：同一商品可能同时有自动行与手工行，只有 rule_source === 'manual' 的行才允许撤。
-  function removeGiftLine(line) {
-    if (!canRemoveGiftLine(line, manualGiftIds(manual))) return
-    change(() => setManual(previous => removeManualGift(previous, line.product_id)))
   }
   async function submitOrder() {
     if (discount.error) { setError(discount.error); return }
@@ -536,21 +562,19 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     } catch (err) { setError(err.message) }
     finally { setBusy(false) }
   }
-  function updateLine(productId, patch) {
-    change(() => setItems(previous => previous.map(item => item.product_id === productId ? { ...item, ...patch } : item)))
+  function updateLine(rowKey, patch) {
+    // 业务类型改成「赠送」行内就地更新：该行仍留在 items[]，后端按赠送处理，
+    // 同一商品可以同时有正常行和赠品行；按 row_key 定位，不能按 product_id 一次改多行。
+    const target = items.find(item => (item.row_key ?? item.product_id) === rowKey)
+    change(() => {
+      setItems(previous =>
+        previous.map(item => (item.row_key ?? item.product_id) === rowKey ? { ...item, ...patch } : item))
+      // 同商品还有正常行时保留调价；只有全切成赠送后才清掉这条已无正常行承载的覆盖。
+      if (target && patch.business_type === '赠送') {
+        setManual(previous => manualPriceForGiftSwitch(previous, items, target))
+      }
+    })
   }
-  // 手工搭赠行的业务类型存在 manual_terms.gifts[] 里，随试算/提交一起带上；
-  // 没改过的行没有该字段，保持旧请求形状（后端按「赠送」处理）。
-  function updateGiftBusinessType(productId, value) {
-    change(() => setManual(previous => ({
-      ...previous,
-      gifts: previous.gifts.map(gift => Number(gift.product_id) === Number(productId)
-        ? { ...gift, business_type: value } : gift),
-    })))
-  }
-  const manualGiftBusinessTypes = new Map(manual.gifts
-    .filter(gift => String(gift.business_type ?? '').trim())
-    .map(gift => [Number(gift.product_id), String(gift.business_type).trim()]))
   return <div className="order-entry-lite">
     <div className="order-entry-meta">
       <span>开单日期：{header.date}（北京时间）</span>
@@ -602,10 +626,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         {unplacedLineErrors.length > 0 && <p className="error inline-line-error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
-            lineErrorsByProduct={lineErrorsByProduct} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
-            manualGiftIds={manualGiftIds(manual)} onRemoveGift={removeGiftLine}
+            lineErrorsByRow={lineErrorsByRow} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
             businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
-            giftBusinessTypes={manualGiftBusinessTypes} onChangeGiftBusinessType={updateGiftBusinessType}
             onRetryBusinessTypes={() => {
               setBusinessTypes(previous => ({ ...previous, loading: true }))
               setBusinessTypeRefresh(value => value + 1)
@@ -628,7 +650,6 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           <span className="muted">{[
             header.salesperson && '销售人员：' + header.salesperson,
             header.department && '部门：' + header.department,
-            header.business_type !== '正常' && '业务类型：' + header.business_type,
           ].filter(Boolean).join(' · ')}</span>
         </summary>
         <div className="form-grid">
@@ -636,11 +657,6 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
             onChange={event => change(() => setHeader({ ...header, department: event.target.value }))} /></label>
           <label>销售人员<input maxLength={100} value={header.salesperson} disabled={busy}
             onChange={event => change(() => setHeader({ ...header, salesperson: event.target.value }))} /></label>
-          <label>业务类型<select value={header.business_type} disabled={busy}
-            onChange={event => change(() => setHeader({ ...header, business_type: event.target.value }))}>
-            <option value="正常">正常</option><option value="促销">促销</option>
-            <option value="赠送">赠送</option><option value="样品">样品</option>
-          </select></label>
         </div>
       </details>
     </div>
@@ -706,7 +722,11 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           </select></label>
         </div>
         <dl><div><dt>计价商品</dt><dd>{pricedQuantity}</dd></div>
-          <div><dt>搭赠商品</dt><dd>{quoteComplete ? giftQuantity : '—'}</dd></div></dl>
+          {quoteComplete && giftCounts.manual > 0 &&
+            <div><dt>手工赠送</dt><dd>{giftCounts.manual} 行</dd></div>}
+          {quoteComplete && giftCounts.rule > 0 &&
+            <div><dt>搭赠</dt><dd>{giftCounts.rule} 行</dd></div>}
+          {quoteComplete && giftCounts.total === 0 && <div><dt>赠品</dt><dd>0 行</dd></div>}</dl>
         <div className="amount" role="status"><span className="amount-label">合同金额</span><strong>{quoteComplete ? yuan(quote.total_cents) : quoteReady ? '待补全' : '—'}</strong></div>
         {quoteReady && unpricedCount > 0 && <p className="error" role="status">
           未计价行不计入合计，合同金额待补全；修复后才能提交审核。</p>}
@@ -720,7 +740,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           onChange={next => change(() => setManual(next))} />}
         {(quoteStatus === 'waiting' || quoteStatus === 'loading') &&
           <p className="muted" role="status">正在根据当前开单内容更新价格与搭赠…</p>}
-        {!!lineErrorsByProduct.size && <p className="error" role="status">商品明细中有 {lineErrorsByProduct.size} 行需要处理，请查看对应行下方的提示。</p>}
+        {!!lineErrorsByRow.size && <p className="error" role="status">商品明细中有 {lineErrorsByRow.size} 行需要处理，请查看对应行下方的提示。</p>}
         {quoteReady && !invoiceReady && <p className="error" role="status">请选择本单票据类型及税率。</p>}
         {error && <p className="error" role="alert">{error}</p>}
         {quoteStatus === 'error' && canQuote && <button type="button" className="button secondary" disabled={busy}
@@ -738,8 +758,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     {helpOpen && <OrderEntryHelp onClose={() => setHelpOpen(false)} />}
     <AddLineDialog open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
       previewLine={previewLine} api={api} useResource={useResource} customerId={currentCustomer?.id}
-      exclude={items.map(item => String(item.product_id))} canManual={canManual}
-      giftExclude={manual.gifts.map(gift => String(gift.product_id))}
+      canManual={canManual}
+      businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
       defaultReason={manual.reason} disabled={busy || !currentCustomer} />
     </div>
   </div>
@@ -842,7 +862,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
   if (search.trim()) chips.push({ key: 'search', label: '搜索 ' + search.trim(), clear: () => setSearch('') })
   if (contractStatus) chips.push({ key: 'contract', label: '智邦合同 ' + contractLabels[contractStatus],
     clear: () => setContractStatus('') })
-  if (hasGifts) chips.push({ key: 'gift', label: hasGifts === 'true' ? '有搭赠' : '无搭赠',
+  if (hasGifts) chips.push({ key: 'gift', label: hasGifts === 'true' ? '有赠品' : '无赠品',
     clear: () => setHasGifts('') })
   if (customer) chips.push({ key: 'customer', label: '客户 ' + (customerName || customer),
     clear: () => { setCustomer(''); setCustomerName('') } })
@@ -933,9 +953,9 @@ function OrderList({ onOpen, refreshKey, identity }) {
             <option value="linked">已关联</option>
           </select>
         </Field>}
-        <Field label="搭赠" htmlFor="orders-gift" tip="按订单中是否包含赠品行筛选。">
+        <Field label="赠品" htmlFor="orders-gift" tip="按订单中是否包含赠品行（手工赠送或规则搭赠）筛选。">
           <select id="orders-gift" value={hasGifts} onChange={e => setHasGifts(e.target.value)}>
-            <option value="">全部</option><option value="true">有搭赠</option><option value="false">无搭赠</option>
+            <option value="">全部</option><option value="true">有赠品</option><option value="false">无赠品</option>
           </select>
         </Field>
         {staff && <CatalogSelect useResource={useResource} kind="customers" label="客户" value={customer}
@@ -1059,17 +1079,17 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
   ] : [
     { key: 'date', label: '下单日期', sortable: true, render: row => date(row.date) },
     { key: 'customer', label: '客户', sortable: true, render: row => row.customer },
-    { key: 'product', label: '赠品', sortable: true, render: row => <><strong>{row.line.name}</strong><small>{row.line.code}</small></> },
+    { key: 'product', label: '赠品', sortable: true, render: row => <><strong>{row.line.name}</strong><small>{row.line.code} · {giftOriginLabel(row.line)}</small></> },
     { key: 'quantity', label: '赠送数量', numeric: true, sortable: true, render: row => <>{row.line.quantity} {row.line.unit}</> },
     { key: 'source', label: '关联正品', sortable: true, render: row => <>{row.source_name || '—'}{row.source_code && <small>{row.source_code}</small>}</> },
-    { key: 'policy', label: '搭赠政策', sortable: true, render: row => row.line.policy ?? '—' },
+    { key: 'policy', label: '赠送政策', sortable: true, render: row => row.line.policy ?? '—' },
     { key: 'order', label: '订单编号', sortable: true, render: row => <>{orderLink(row.order_id, row.number)}{row.zhibang_number && <small>{row.zhibang_number}</small>}</> },
     { key: 'state', label: '订单状态', sortable: true, render: row => <Badge state={row.state} /> },
   ]
   const total = isRebate ? rows.reduce((sum, row) => sum + row.total_cents, 0) : 0
   return <section className="card report">
     <div className="report-toolbar">
-      <search className="report-fields" aria-label={isRebate ? '月度返利筛选' : '搭赠查询筛选'}>
+      <search className="report-fields" aria-label={isRebate ? '月度返利筛选' : '赠品查询筛选'}>
         {!isRebate && <DateRange idPrefix="gifts-date" from={filters.date_from ?? ''} to={filters.date_to ?? ''}
           onChange={({ from, to }) => { setFilters(f => ({ ...f, date_from: from, date_to: to })); setExportError('') }} />}
         <Field label={isRebate ? '统计月份' : '下单月份'} htmlFor={fieldId('month')}
@@ -1082,11 +1102,11 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
         {!isRebate && <>
           {textFilter('product', '赠品', '输入名称或编码')}
           {textFilter('source', '关联正品', '输入名称或编码')}
-          {textFilter('policy', '搭赠政策', '输入政策名称')}
-          <Field label="搭赠来源" htmlFor={fieldId('gift_origin')} tip="自动：按搭赠政策自动带出；手工：开单时人工添加。">
+          {textFilter('policy', '赠送政策', '输入政策名称')}
+          <Field label="赠送来源" htmlFor={fieldId('gift_origin')} tip="搭赠：按搭赠政策自动带出；手工赠送：开单时人工添加。">
             <select id={fieldId('gift_origin')} value={filters.gift_origin ?? ''}
               onChange={event => change('gift_origin', event.target.value)}>
-              <option value="">全部</option><option value="automatic">自动</option><option value="manual">手工</option>
+              <option value="">全部</option><option value="automatic">搭赠</option><option value="manual">手工赠送</option>
             </select>
           </Field>
           <Field label="订单状态" htmlFor={fieldId('state')}>
@@ -1110,7 +1130,7 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
       </div>
     </div>
     {(exportError || resource.error) && <p className="inline-alert error" role="alert">{exportError || resource.error}</p>}
-    <ReportTable key={queryString} label={isRebate ? '月度返利结果' : '搭赠查询结果'}
+    <ReportTable key={queryString} label={isRebate ? '月度返利结果' : '赠品查询结果'}
       rows={rows} columns={columns} sort={sort} onSort={sortBy}
       emptyMessage={resource.error ? '查询失败' : (resource.value ? '暂无符合条件的记录' : '正在加载…')}
       rowKey={(row, index) => isRebate ? row.customer_id : row.order_id + ':' + index}
@@ -1238,7 +1258,6 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
             <div className="detail-field"><dt>币种</dt><dd>人民币（CNY）</dd></div>
             {snapshot.header.department && <div className="detail-field"><dt>所属部门</dt><dd>{snapshot.header.department}</dd></div>}
             {snapshot.header.salesperson && <div className="detail-field"><dt>销售人员</dt><dd>{snapshot.header.salesperson}</dd></div>}
-            {snapshot.header.business_type && <div className="detail-field"><dt>业务类型</dt><dd>{snapshot.header.business_type}</dd></div>}
             {identity.staff && <div className="detail-field"><dt>开单人</dt>
               <dd>{order.source === 'customer' ? '客户自助' : '业务开单'}{order.created_by && ` · ${order.created_by}`}</dd></div>}
           </dl>
@@ -1293,10 +1312,10 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
           <th scope="col" className="numeric">行应收</th>
           {(snapshot.freight_cents ?? 0) > 0 && <th scope="col" className="numeric">行运费</th>}
           <th scope="col">备注</th><th scope="col">积分</th>
-          {identity.staff && <th scope="col">搭赠规则</th>}</tr></thead>
+          {identity.staff && <th scope="col">赠送政策</th>}</tr></thead>
         <tbody>{snapshot.lines.map((line, index) => <tr key={index}><td><strong>{line.name}</strong><small>{line.code}</small></td>
           <td>{line.model || '—'}</td>
-          <td>{line.gift ? <span className="badge approved">搭赠</span> : '销售'}</td>
+          <td>{line.gift ? <span className="badge approved">{giftOriginLabel(line)}</span> : '销售'}</td>
           <td>{snapshotLineBusinessType(line)}</td>
           <td>{line.quantity} {line.unit}</td>
           <td className="numeric">{yuan(line.price_cents)}</td><td className="numeric">{yuan(line.discount_cents)}</td>
@@ -1311,7 +1330,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
           {event.time.slice(0, 19).replace('T', ' ')} · {event.actor} · {status[event.action]}
         </li>)}</ul>
       </details>}
-      {identity.staff && snapshot.manual_terms && <p className="inline-alert">手工调价／搭赠审批原因 · {snapshot.manual_terms.reason}</p>}
+      {identity.staff && snapshot.manual_terms && <p className="inline-alert">手工调价／手工赠送审批原因 · {snapshot.manual_terms.reason}</p>}
       {!dialog && actions}
       {!dialog && noticeLine}
     </section>
@@ -1351,7 +1370,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
         {Array.isArray(preview.detail_status) && preview.detail_status.length > 0 && <table className="detail-status">
           <thead><tr><th>商品</th><th>业务类型</th><th>数量</th><th>单价</th><th>金额</th><th>运费</th><th>返利</th><th>智邦明细字段</th></tr></thead>
           <tbody>{preview.detail_status.map((line, index) => <tr key={index}>
-            <td>{line.product}{line.gift ? <span className="badge pending">搭赠</span> : null}</td>
+            <td>{line.product}{line.gift ? <span className="badge pending">{line.gift_origin === 'manual' ? '手工赠送' : '搭赠'}</span> : null}</td>
             <td>{line.business_type}</td>
             <td className="numeric">{line.quantity}</td>
             <td className="numeric">{yuan(line.price_cents)}</td>
