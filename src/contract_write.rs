@@ -1139,10 +1139,11 @@ impl Settings {
         let mut warnings = Vec::new();
         let rebate_header = policy_keys.is_some();
         let freight_header = policy_keys.is_some_and(|(_, _, freight, _)| freight.is_some());
+        // 非「正常」行统一记 0 返利，全单返利都是 0 时不应因未映射列发出返利提醒。
         let has_rebate = snapshot
             .lines
             .iter()
-            .any(|line| super::line_rebate_cents(snapshot, line).is_some());
+            .any(|line| super::line_rebate_cents(snapshot, line).is_some_and(|cents| cents != 0));
         if has_rebate {
             match (
                 self.detail_fields.rebate_unit.is_none(),

@@ -1629,11 +1629,14 @@ test('per-line business type options feed ordering and round-trip through contra
   const input = {
     request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
-    items: [{ product_id: 1, quantity: 10, business_type: '促销' }],
+    items: [
+      { product_id: 1, quantity: 10, business_type: '正常' },
+      { product_id: 3, quantity: 1, business_type: '促销' },
+    ],
     remark: '每行业务类型联调', delivery_method: 'delivery', address: '苏州模拟收货点',
   }
   const quote = await api('/quote', input)
-  const sale = quote.lines.find(line => !line.gift)
+  const sale = quote.lines.find(line => line.business_type === '促销')
   assert.equal(sale.business_type, '促销')
   assert.equal(sale.contract_detail.business_type, '促销')
   const gift = quote.lines.find(line => line.gift)
@@ -1649,7 +1652,7 @@ test('per-line business type options feed ordering and round-trip through contra
   assert.equal(linked.state, 'approved')
   assert.ok(linked.zhibang_id)
   const saved = await api(`/orders/${order.id}`)
-  assert.equal(saved.snapshot.lines.find(line => !line.gift).business_type, '促销')
+  assert.equal(saved.snapshot.lines.find(line => line.business_type === '促销').business_type, '促销')
 
   const auth = (await ok(mock, paths.login, { datas: [
     { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
@@ -1729,5 +1732,102 @@ test('per-line business type options feed ordering and round-trip through contra
     assert.deepEqual(afterDirtyAdd, beforeDirtyAdd, '脏快照不得进入 contract/add')
   } else {
     t.diagnostic('未托管 sales DB（外部 MOCK_TEST_* 环境），跳过历史脏快照审核/补建回归')
+  }
+})
+
+
+// 业务类型口径：只有「正常」行参与返利与搭赠。0 元样例行、促销行即使命中规则也写
+// 0.00 且不生成搭赠；正常行的合同明细仍按快照数值回写。
+test('only normal business type lines earn rebate and gifts on the contract', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const ruleApi = '/admin/rules/1/'
+  const rulePath = '/api' + ruleApi
+  const gift = (buyQuantity, giftProduct, label) => ({
+    product_id: giftProduct, buy_quantity: buyQuantity, quantity: 1, label, repeat: false,
+  })
+  try {
+    // 三个商品都配返利 + 满赠：正常行应各按自己规则返利/搭赠，非正常行一律不参与。
+    await api(ruleApi + '1', { rebate_bps: 200, gift: gift(3, 2, '正常行满3赠1'), enabled: true })
+    await api(ruleApi + '2', { rebate_bps: 300, gift: gift(4, 1, '样品行满4赠1'), enabled: true })
+    await api(ruleApi + '3', { rebate_bps: 400, gift: gift(3, 1, '促销行满3赠1'), enabled: true })
+
+    const input = {
+      request_id: randomUUID(),
+      customer_id: 1,
+      header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+      // 0 元只允许样品/赠送：给样品行的商品 2 手工定价 0。
+      manual_terms: {
+        reason: '0元样品验收', prices: [{ product_id: 2, price_cents: 0 }], gifts: [],
+      },
+      items: [
+        { product_id: 1, quantity: 3, business_type: '正常', row_key: 'normal-1' },
+        { product_id: 3, quantity: 2, business_type: '正常', row_key: 'normal-2' },
+        { product_id: 3, quantity: 3, business_type: '促销', row_key: 'promo-1' },
+        { product_id: 2, quantity: 4, business_type: '样品', row_key: 'sample-1' },
+      ],
+      remark: '业务类型返利搭赠验收',
+    }
+    const quote = await api('/quote', input)
+    // 正常 1：27600×200/10000=552；正常 3：22400×400/10000=896；促销/样品 0。
+    assert.equal(quote.total_cents, 27600 + 22400 + 33600)
+    assert.equal(quote.rebate_cents, 552 + 896)
+    assert.deepEqual(quote.rebate_by_type, { 1: 552 + 896 })
+    const gifts = quote.lines.filter(line => line.line_origin === 'rule_gift')
+    assert.equal(gifts.length, 1, '只有正常行触发搭赠：' + JSON.stringify(quote.lines))
+    assert.equal(gifts[0].product_id, 2)
+    assert.equal(gifts[0].quantity, 1)
+    const byRow = Object.fromEntries(quote.lines.map(line => [line.row_key, line]))
+    assert(byRow['normal-1'] && byRow['normal-2'], JSON.stringify(quote.lines))
+    assert.equal(byRow['normal-1'].rebate_cents, 552)
+    assert.equal(byRow['normal-2'].rebate_cents, 896)
+    assert.equal(byRow['promo-1'].rebate_cents, 0)
+    assert.equal(byRow['promo-1'].price_cents, 11200)
+    assert.equal(byRow['promo-1'].quantity, 3)
+    assert.equal((quote.line_errors ?? []).length, 0)
+    assert.equal(byRow['sample-1'].rebate_cents, 0)
+    assert.equal(byRow['sample-1'].price_cents, 0)
+
+    const { order } = await api('/orders', { ...input, expected: quote })
+    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    const approved = first.status === 409
+      ? { order: (await api(`/orders/${order.id}/actions`, 'approve')).order }
+      : first.body
+    assert.equal(approved.order.state, 'approved')
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:normalfirst' },
+    ] })).body.header.session
+    const detail = (await ok(mock, paths.contractDetail,
+      { ord: Number(approved.order.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
+    const rows = detail.contractlist
+    assert.equal(rows.length, 5, JSON.stringify(rows))
+    const text = value => (value / 100).toFixed(2)
+    const normalOne = rows.find(row => row.sysIcusIInheritIdIidI4102 === '正常' && Number(row.num1) === 3 && row.sysIcusIInheritIdIidI4092 !== '0.00')
+    const normalTwo = rows.find(row => row.sysIcusIInheritIdIidI4102 === '正常' && Number(row.num1) === 2)
+    const promo = rows.find(row => row.sysIcusIInheritIdIidI4102 === '促销')
+    const sample = rows.find(row => row.sysIcusIInheritIdIidI4102 === '样品')
+    const giftRow = rows.find(row => row.sysIcusIInheritIdIidI4102 === '赠送')
+    assert(normalOne && normalTwo && promo && sample && giftRow, JSON.stringify(rows))
+    assert.equal(normalOne.sysIcusIInheritIdIidI4092, text(Math.round(552 / 3)))
+    assert.equal(normalOne.sysIcusIInheritIdIidI4093, text(552))
+    assert.equal(normalTwo.sysIcusIInheritIdIidI4092, text(Math.round(896 / 2)))
+    assert.equal(normalTwo.sysIcusIInheritIdIidI4093, text(896))
+    for (const row of [promo, sample, giftRow]) {
+      assert.equal(row.sysIcusIInheritIdIidI4092, '0.00', JSON.stringify(row))
+      assert.equal(row.sysIcusIInheritIdIidI4093, '0.00', JSON.stringify(row))
+    }
+    assert.equal(Number(sample.priceAfterTax), 0)
+
+    const saved = await api(`/orders/${order.id}`)
+    assert.equal(saved.snapshot.rebate_cents, 552 + 896)
+    assert.equal(saved.snapshot.lines.filter(line => line.line_origin === 'rule_gift').length, 1)
+  } finally {
+    for (const product of [1, 2, 3]) {
+      await http(sales, rulePath + product, undefined, browser, 'DELETE')
+    }
   }
 })

@@ -580,6 +580,17 @@ impl Line {
         }
     }
 
+    /// 返利与搭赠只对业务类型「正常」的行生效；赠送、促销、样品等其它类型都不参与。
+    /// 未指定业务类型按「正常」处理（客户视图不下发内部业务类型）。
+    fn is_normal_for_rules(&self, normal_business_type: &str) -> bool {
+        !self.gift
+            && self
+                .business_type
+                .as_deref()
+                .unwrap_or(normal_business_type)
+                == normal_business_type
+    }
+
     fn new(product: &Product, quantity: i64, gift: bool, unit_id: i64) -> Self {
         let chosen = product
             .units
@@ -809,6 +820,33 @@ fn line_becomes_gift(item: &Item) -> bool {
             .as_deref()
             .map(str::trim)
             .is_some_and(|value| value == "赠送")
+}
+
+/// 输入行是否声明为赠送（业务类型「赠送」或旧 gifts 迁移行）。
+fn declares_gift(identity: &Identity, item: &Item, gift_business_type: &str) -> bool {
+    identity.customer().is_none()
+        && (item.legacy_gift
+            || normalized_business_type(item.business_type.as_deref()).as_deref()
+                == Some(gift_business_type))
+}
+
+/// 只有业务类型「正常」的行参与返利与自动搭赠：其它类型既不生成搭赠，
+/// 也不把自己的数量计入满赠/阶梯门槛，更不参与返利。客户视图按「正常」处理。
+fn item_participates_in_rules(
+    identity: &Identity,
+    item: &Item,
+    gift_business_type: &str,
+    normal_business_type: &str,
+) -> bool {
+    if declares_gift(identity, item, gift_business_type) {
+        return false;
+    }
+    let business_type = if identity.customer().is_some() {
+        None
+    } else {
+        normalized_business_type(item.business_type.as_deref())
+    };
+    business_type.as_deref().unwrap_or(normal_business_type) == normal_business_type
 }
 
 /// 行级校验：只和某一条明细有关的输入错误降级为 `line_errors`，
@@ -1225,6 +1263,23 @@ async fn calculate_with_history(
         header.business_type = "正常".into();
     }
     let day = local_time().date_naive();
+    // 返利与搭赠只看业务类型：只有「正常」行参与，赠送/促销/样品等其它类型既不生成
+    // 自动搭赠、不把数量计入档位门槛，也不参与返利。先按输入行算出归属，
+    // 让规则解析和行生成共用同一判断，试算/下单/草稿/复制/退回重提自然一致。
+    let (gift_business_type, normal_business_type) = match state.catalog.contract_write_settings() {
+        Some(settings) => (
+            settings.gift_business_type_value().to_owned(),
+            settings.normal_business_type_value().to_owned(),
+        ),
+        None => ("赠送".to_owned(), "正常".to_owned()),
+    };
+    let rule_eligible = input
+        .items
+        .iter()
+        .map(|item| {
+            item_participates_in_rules(identity, item, &gift_business_type, &normal_business_type)
+        })
+        .collect::<Vec<_>>();
     // 返利和搭赠都按「行」判断：规则绑定的单位必须与这行的销售单位一致，同单位数量才可比，
     // 不做单位换算。先取本次明细商品，未指定单位时按商品默认单位判断。
     let input_ids = input
@@ -1251,7 +1306,10 @@ async fn calculate_with_history(
         .items
         .iter()
         .zip(&line_refs)
-        .map(|(item, (product_id, unit_id))| (*product_id, *unit_id, item.quantity))
+        .zip(&rule_eligible)
+        .map(|((item, (product_id, unit_id)), eligible)| {
+            (*product_id, *unit_id, item.quantity, *eligible)
+        })
         .collect::<Vec<_>>();
     let mut policy_read = state.db.begin().await?;
     let rebates = rebate_gift_rules::resolve_rebates(
@@ -1347,11 +1405,6 @@ async fn calculate_with_history(
             );
         }
     }
-    let gift_business_type = state
-        .catalog
-        .contract_write_settings()
-        .map(|settings| settings.gift_business_type_value().to_owned())
-        .unwrap_or_else(|| "赠送".into());
     let mut total = 0;
     let mut freight_cents = 0;
     let mut product_rebate_bps = std::collections::BTreeMap::new();
@@ -1362,16 +1415,15 @@ async fn calculate_with_history(
     let mut legacy_priced_products = std::collections::HashSet::new();
     // 与 lines 一一对应的返利命中，整单优惠分摊、成交价确定后再落行返利。
     let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
+    // 与 lines 一一对应：该行是否按业务类型参与返利/搭赠规则。
+    let mut line_rule_eligible: Vec<bool> = Vec::new();
     for (index, item) in input.items.iter().enumerate() {
         if failed.contains(&index) {
             continue;
         }
         let p = &products[&item.product_id];
         // 业务类型显式「赠送」的行是赠品，不需要商品价格；缺价只拦正常销售行。
-        let declared_gift = identity.customer().is_none()
-            && (item.legacy_gift
-                || normalized_business_type(item.business_type.as_deref()).as_deref()
-                    == Some(gift_business_type.as_str()));
+        let declared_gift = declares_gift(identity, item, &gift_business_type);
         // 只有「赠送」业务类型/旧迁移行可以绕过商品缺价；0 元不代表赠送。
         let gift_intent = declared_gift;
         // 按单位开单：行价格取所选单位的档案价；指定单位价缺失或为零时只降级该行。
@@ -1600,6 +1652,7 @@ async fn calculate_with_history(
         // 不能留下「有金额、没赠品」的半行结果。已经是赠品的行不再套自动搭赠。
         let mut gift_line = None;
         if !sale.gift
+            && rule_eligible[index]
             && let Some(rule) = gifts[index].as_ref()
         {
             let uses = if rule.repeat {
@@ -1669,11 +1722,13 @@ async fn calculate_with_history(
             gift_line = Some(line);
         }
         let amount = sale.price_cents * item.quantity;
-        // 赠品行（业务类型「赠送」/旧 gifts 迁移）不计金额与返利；0 元样品照常计价。
-        let normal = if sale.gift {
-            None
-        } else {
+        // 赠品行（业务类型「赠送」/旧 gifts 迁移）不计金额与返利；
+        // 只有业务类型「正常」的行参与返利与自动搭赠，其它类型留 0。
+        let line_eligible = sale.is_normal_for_rules(&normal_business_type);
+        let normal = if line_eligible {
             rebates.lines[index].get(&rebate_types::NORMAL)
+        } else {
+            None
         };
         total += amount;
         if let Some(hit) = normal {
@@ -1689,10 +1744,12 @@ async fn calculate_with_history(
         }
         freight_cents += sale.freight_cents;
         line_hits.push(normal.cloned());
+        line_rule_eligible.push(line_eligible);
         lines.push(sale);
         if let Some(line) = gift_line {
             freight_cents += line.freight_cents;
             line_hits.push(None);
+            line_rule_eligible.push(false);
             lines.push(line);
         }
     }
@@ -1722,7 +1779,7 @@ async fn calculate_with_history(
     }
     allocate_discount(&mut lines, discount_cents, total);
     // 行返利必须在整单优惠分摊之后算：返利口径是「成交价×数量 − 分摊优惠」。
-    for (line, hit) in lines.iter_mut().zip(line_hits) {
+    for ((line, hit), eligible) in lines.iter_mut().zip(line_hits).zip(line_rule_eligible) {
         if let Some(hit) = hit {
             line.rebate_cents = Some(match hit.per_unit_cents {
                 Some(amount) => amount * line.quantity,
@@ -1730,14 +1787,19 @@ async fn calculate_with_history(
                     (line.price_cents * line.quantity - line.discount_cents) * hit.rate_bps / 10_000
                 }
             });
+        } else if !line.gift && !eligible {
+            // 非「正常」类型不参与返利：留 Some(0)，合同 4092/4093 写 0.00；
+            // 不能留 None，否则同商品正常行的商品级兜底会把这行也带出返利。
+            line.rebate_cents = Some(0);
         }
     }
     let mut rebate_policies = Vec::new();
     // 同一商品同一种类同一单位只保留一条，避免重复行把返利算两遍。
     let mut seen = std::collections::BTreeSet::new();
     for (index, entries) in rebates.lines.iter().enumerate() {
-        // 已降级的行没有成交金额，不把它的规则带进整单返利统计。
-        if failed.contains(&index) {
+        // 已降级的行没有成交金额，不把它的规则带进整单返利统计；
+        // 非「正常」类型也不参与返利，规则不进入统计。
+        if failed.contains(&index) || !rule_eligible[index] {
             continue;
         }
         let product_id = line_refs[index].0;
@@ -1760,6 +1822,7 @@ async fn calculate_with_history(
     let rebate_by_type = rebate_types::calculate(
         &lines,
         &rebate_policies,
+        &normal_business_type,
         &mut product_rebate_bps,
         &mut product_rebate_per_unit_cents,
     );
