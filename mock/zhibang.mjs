@@ -113,12 +113,13 @@ const BRIDGED_DETAIL_COLUMNS = [
   'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093',
   'sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
   'sysIcusIInheritIdIidI4023', 'sysIcusIInheritIdIidI4088',
+  // 优惠政策 4089 已改为单行文本，与其它自定义明细列一样只能经老版修改页补写。
+  'sysIcusIInheritIdIidI4089',
 ]
 const BUSINESS_TYPE_COLUMN = 'sysIcusIInheritIdIidI4102'
 // 合同新增页（view=Add）里供 Bridge 解析的下拉选项。业务类型是自定义字段，
 // 选项由智邦后台配置，dev 实例当前 8 项；Bridge 必须实时解析，不能硬编码。
 const BUSINESS_TYPE_OPTIONS = ['正常', '赠送', '样品', '促销', '客情关系', '补损', '市场活动', '展会样品']
-const DISCOUNT_POLICY_OPTIONS = ['无']
 const FREIGHT_MODE_OPTIONS = ['公司承担公司自付', '公司承担客户代付', '客户承担公司代付', '客户承担客户自付']
 const LEGACY_COLUMNS = [
   'id', 'ord', 'title', 'Order1', 'Unit', 'num1', 'money1', 'IsGift', BUSINESS_TYPE_COLUMN,
@@ -159,7 +160,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       field('productUnitName', '销售单位'),
       field('num1', '数量'),
       field(BUSINESS_TYPE_COLUMN, '业务类型', BUSINESS_TYPE_OPTIONS),
-      field('sysIcusIInheritIdIidI4089', '优惠政策', DISCOUNT_POLICY_OPTIONS),
+      field('sysIcusIInheritIdIidI4089', '优惠政策'),
     ]
     const page = {
       uistate: 'add', uistatetext: '合同新增',

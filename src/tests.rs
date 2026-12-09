@@ -2731,9 +2731,14 @@ async fn approved_order_preserves_gift_rebate_and_idempotency() {
     assert_eq!(gifts[0]["source_code"], "DEMO-001");
     let mut gift_file = workbook(&app, &format!("/api/gifts/export{gift_query}")).await;
     let sheet = xml(&mut gift_file, "xl/worksheets/sheet1.xml");
-    assert!(sheet.contains("<autoFilter ref=\"A3:M4\""));
-    assert!(sheet.contains("r=\"H4\"") && sheet.contains("<v>2</v>"));
-    assert!(sheet.contains("r=\"M4\""), "{sheet}");
+    // 同一商品同时命中客户规则和通用规则：两条赠品行各自导出。
+    assert!(sheet.contains("<autoFilter ref=\"A3:M5\""));
+    assert!(sheet.contains("r=\"H4\"") && sheet.contains("r=\"H5\""));
+    assert!(sheet.contains("<v>2</v>"));
+    assert!(
+        sheet.contains("r=\"M4\"") && sheet.contains("r=\"M5\""),
+        "{sheet}"
+    );
     assert!(sheet.contains("state=\"frozen\""));
     let shared = xml(&mut gift_file, "xl/sharedStrings.xml");
     assert!(
@@ -3826,8 +3831,15 @@ async fn admin_app() -> (Router, String, SqlitePool, Auth) {
 }
 
 async fn body_json(response: Response) -> Value {
-    assert_eq!(response.status(), StatusCode::OK);
-    serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 async fn quote_for(router: &Router, cookie: &str, quantity: i64) -> Value {
@@ -4061,7 +4073,7 @@ async fn gift_rules_respect_blocking_tiers_and_limits() {
     assert_eq!(quote["lines"][1]["product_id"], 1);
     assert_eq!(quote["lines"][1]["quantity"], 1);
 
-    // 客户搭赠整组阻断通用档：既使不自动搭赠也不回落。
+    // 客户规则「不自动搭赠」仍整组阻断通用档（保留原语义）。
     let blocked = save_rule(
         &router,
         &cookie,
@@ -4091,7 +4103,7 @@ async fn gift_rules_respect_blocking_tiers_and_limits() {
         1
     );
 
-    // 客户搭赠有效但未达门槛，同样不回落通用档。
+    // 客户规则有效但未达门槛：通用规则照常生效（不再整组接管）。
     save_rule(
         &router,
         &cookie,
@@ -4101,16 +4113,19 @@ async fn gift_rules_respect_blocking_tiers_and_limits() {
         ]}),
     )
     .await;
-    assert_eq!(
-        quote_for(&router, &cookie, 10).await["lines"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(quote["lines"][1]["policy"], "异品二档");
+    // 达到门槛后客户规则与通用规则各自出一行赠品：客户行在前，通用行在后；
+    // 每行的 4089 与自己的规则名对应，行标识互不相同。
     let quote = quote_for(&router, &cookie, 20).await;
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 3);
     assert_eq!(quote["lines"][1]["quantity"], 2);
     assert_eq!(quote["lines"][1]["policy"], "客户门槛");
+    assert_eq!(quote["lines"][1]["discount_policy"], "客户门槛");
+    assert_eq!(quote["lines"][2]["policy"], "异品二档");
+    assert_eq!(quote["lines"][2]["discount_policy"], "异品二档");
+    assert_ne!(quote["lines"][1]["row_key"], quote["lines"][2]["row_key"]);
 
     // 每满门槛赠送加单订单次数上限。
     save_rule(
@@ -4123,7 +4138,10 @@ async fn gift_rules_respect_blocking_tiers_and_limits() {
     )
     .await;
     let quote = quote_for(&router, &cookie, 100).await;
+    // 客户循环档 3 次 × 4 = 12；通用循环档 2 次 × 3 = 6，两条规则各自成行。
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 3);
     assert_eq!(quote["lines"][1]["quantity"], 12);
+    assert_eq!(quote["lines"][2]["quantity"], 6);
 
     // 停用客户规则后回落到通用档。
     save_rule(
@@ -4133,10 +4151,9 @@ async fn gift_rules_respect_blocking_tiers_and_limits() {
         json!({"scope":"customer","customer_id":1,"product_id":1,"enabled":false,"no_auto_gift":true,"tiers":[]}),
     )
     .await;
-    assert_eq!(
-        quote_for(&router, &cookie, 10).await["lines"][1]["quantity"],
-        3
-    );
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(quote["lines"][1]["quantity"], 3);
 
     assert_eq!(
         delete_with_cookie(&router, &format!("/api/admin/gift-rules/{all_id}"), &cookie)
@@ -4167,6 +4184,176 @@ async fn gift_rules_respect_blocking_tiers_and_limits() {
         let response = respond_with_cookie(&router, uri, None, Some(&staff)).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
+}
+
+#[tokio::test]
+async fn gift_lines_split_per_rule_and_carry_4089_policy() {
+    let (router, cookie, _, _) = admin_app().await;
+    // 同一商品 A 同时命中客户规则和通用规则，赠品同为 B：两条规则各出一行。
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"all","product_id":1,"enabled":true,"tiers":[
+            {"buy_quantity":5,"gift_product_id":2,"gift_quantity":1,"label":"通用满5赠1"}
+        ]}),
+    )
+    .await;
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"customer","customer_id":1,"product_id":1,"enabled":true,"tiers":[
+            {"buy_quantity":5,"gift_product_id":2,"gift_quantity":1,"label":"客户满5赠1"},
+            {"buy_quantity":10,"gift_product_id":2,"gift_quantity":3,"label":"客户满10赠3"}
+        ]}),
+    )
+    .await;
+
+    let quote = quote_for(&router, &cookie, 12).await;
+    let lines = quote["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 3);
+    // 客户规则先、通用规则后；同一规则多档仍只取最高档（客户规则只一行）。
+    assert_eq!(lines[1]["product_id"], 2);
+    assert_eq!(lines[1]["quantity"], 3);
+    assert_eq!(lines[1]["policy"], "客户满10赠3");
+    assert_eq!(lines[1]["discount_policy"], "客户满10赠3");
+    assert_eq!(lines[1]["rule_source"], "customer_product");
+    assert_eq!(lines[2]["product_id"], 2);
+    assert_eq!(lines[2]["quantity"], 1);
+    assert_eq!(lines[2]["policy"], "通用满5赠1");
+    assert_eq!(lines[2]["discount_policy"], "通用满5赠1");
+    assert_eq!(lines[2]["rule_source"], "product_default");
+    assert_ne!(lines[1]["row_key"], lines[2]["row_key"]);
+
+    // 手工赠送行：4089 固定写「手工赠送」，不写规则名。
+    let quote = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/quote",
+            Some(json!({
+                "request_id": Uuid::new_v4().to_string(),
+                "customer_id": 1,
+                "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+                "items": [
+                    {"product_id": 1, "quantity": 1},
+                    {"product_id": 2, "quantity": 1, "business_type": "赠送"}
+                ]
+            })),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let manual = quote["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["rule_source"] == "manual")
+        .expect("应有手工赠送行");
+    assert_eq!(manual["discount_policy"], "手工赠送");
+
+    // 正常行没有命中返利：4089 留空（字段省略）。样品/促销行同样不参与返利，
+    // 但 Demo 档案不支持校验业务类型选项，这里用无规则正常行覆盖空值口径。
+    let quote = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/quote",
+            Some(json!({
+                "request_id": Uuid::new_v4().to_string(),
+                "customer_id": 1,
+                "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+                "items": [{"product_id": 1, "quantity": 1}]
+            })),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        quote["lines"][0].get("discount_policy").is_none(),
+        "{}",
+        quote["lines"][0]
+    );
+    assert!(
+        quote["lines"][0]["policy"].is_null(),
+        "{}",
+        quote["lines"][0]
+    );
+}
+
+#[tokio::test]
+async fn normal_line_4089_lists_rebate_type_names() {
+    let (router, cookie, _, _) = admin_app().await;
+    // 无返利：4089 留空。
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert!(quote["lines"][0].get("discount_policy").is_none());
+
+    // 只命中一种返利：只写该类型名。
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_product","customer_id":1,"product_id":1,"type_id":1,"rate_bps":200,"enabled":true}),
+    )
+    .await;
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["lines"][0]["discount_policy"], "正常返利");
+
+    // 命中两种返利类型：按类型 ID 稳定排序，用英文逗号连接。
+    let kind = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-types",
+        json!({"name":"陈列费"}),
+    )
+    .await;
+    let kind_id = kind["id"].as_i64().unwrap();
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_product","customer_id":1,"product_id":1,"type_id":kind_id,"rate_bps":300,"enabled":true}),
+    )
+    .await;
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert_eq!(quote["lines"][0]["discount_policy"], "正常返利,陈列费");
+}
+
+#[test]
+fn viewer_snapshot_hides_4089_policy_names() {
+    let snapshot: Snapshot = serde_json::from_value(json!({
+        "customer_name": "订单客户", "zhibang_name": "订单客户", "address": "",
+        "rebate_bps": 0, "total_cents": 2400,
+        "lines": [
+            {"product_id": 1, "code": "SKU-1", "name": "测试商品", "unit": "箱",
+             "quantity": 2, "price_cents": 1200, "gift": false,
+             "policy": Value::Null, "discount_policy": "正常返利,陈列费",
+             "source_product_id": Value::Null},
+            {"product_id": 2, "code": "SKU-2", "name": "搭赠商品", "unit": "箱",
+             "quantity": 1, "price_cents": 0, "gift": true,
+             "policy": "客户满5赠1", "discount_policy": "客户满5赠1",
+             "source_product_id": 1}
+        ]
+    }))
+    .unwrap();
+    let viewed = snapshot.for_viewer(&Identity {
+        username: "customer".into(),
+        token: None,
+        admin: false,
+        review_finance: false,
+        access: crate::auth::AccountAccess {
+            customer_id: Some(1),
+        },
+    });
+    // 客户视图不暴露内部规则名/返利类型名。
+    assert!(
+        viewed
+            .lines
+            .iter()
+            .all(|line| line.discount_policy.is_none())
+    );
+    assert!(viewed.lines.iter().all(|line| line.policy.is_none()));
 }
 
 #[tokio::test]
@@ -4732,6 +4919,87 @@ async fn contract_preview_marks_bridged_detail_fields_as_pending_writeback() {
         fields.iter().all(|field| field["label"] != "赠送标记"),
         "{fields:?}"
     );
+}
+
+#[tokio::test]
+async fn contract_preview_marks_4089_as_pending_bridge_write() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let snapshot = json!({
+        "customer_name": "订单客户", "zhibang_name": "订单客户", "address": "",
+        "header": {"date": "2026-12-01", "invoice_type": "不开票", "invoice_tax_rate": 0},
+        "rebate_bps": 0, "rebate_cents": 0, "total_cents": 2400,
+        "lines": [
+            {"product_id": 1, "code": "SKU-1", "name": "测试商品", "unit": "箱",
+             "quantity": 2, "price_cents": 1200, "gift": false,
+             "policy": Value::Null, "discount_policy": "正常返利,陈列费",
+             "source_product_id": Value::Null},
+            {"product_id": 2, "code": "SKU-2", "name": "搭赠商品", "unit": "箱",
+             "quantity": 1, "price_cents": 0, "gift": true,
+             "policy": "买10送1", "discount_policy": "买10送1", "source_product_id": 1}
+        ]
+    });
+    sqlx::query(
+        "INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body,created_by)
+         VALUES('policy-4089','SO-4089',1,'approved','2026-12-01',?,2400,'{}','owner')",
+    )
+    .bind(snapshot.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "owner".into(),
+            token: Some("owner-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let cookie = format!("sales_session={token}");
+    let app = app(
+        AppState {
+            db,
+            catalog: catalog::with_contract_write(
+                catalog::test_catalog(|_, _| Ok((StatusCode::OK, json!({})))),
+                json!({
+                    "business_type": "sysIcusIInheritIdIidI4102",
+                    "discount_policy": "sysIcusIInheritIdIidI4089"
+                }),
+            ),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let preview = body_json(
+        respond_with_cookie(
+            &app,
+            "/api/orders/policy-4089/contract-preview",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    // 4089 不再进 contract/add：正常行和赠品行都不出现该键。
+    for line in preview["contract"]["contractList"].as_array().unwrap() {
+        assert!(line.get("sysIcusIInheritIdIidI4089").is_none());
+    }
+    let lines = preview["detail_status"].as_array().unwrap();
+    let status = |index: usize| {
+        lines[index]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["label"] == "优惠政策")
+            .and_then(|field| field["status"].as_str())
+            .unwrap_or_default()
+    };
+    // 优惠政策已改为单行文本，只经 Bridge 补写：状态是待补写，不是已写入。
+    assert_eq!(status(0), "已提交·待补写");
+    assert_eq!(status(1), "已提交·待补写");
 }
 
 #[test]

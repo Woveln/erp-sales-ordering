@@ -16,19 +16,22 @@ pub(super) const BUSINESS_TYPE_DBNAME: &str = "sysIcusIInheritIdIidI4102";
 
 /// 只经 Bridge 补写、绝不能进入 `contract/add` 报文明细的逻辑键。
 ///
-/// 智邦 OpenAPI 对 4102（业务类型）是静默忽略；但对单件/合计运费、
+/// 智邦 OpenAPI 对 4102（业务类型）与 4089（优惠政策）是静默忽略；但对单件/合计运费、
 /// 单件/合计返利和运费支付方式不是忽略，而是直接抛 NRE（生产实测 `Code 500`
-/// 「未将对象引用设置到对象的实例。」，78 字节，23ms）。因此这五列只能由
+/// 「未将对象引用设置到对象的实例。」，78 字节，23ms）。因此这些列只能由
 /// Bridge 老版「合同修改」页按 dbname 补写，add 报文中一律剔除。
 ///
 /// 新增同类“仅 Bridge”列时，把它加到这里，并在 `DetailFields::bridge_only_field`
 /// 里补上逻辑键到配置键的映射；不要只改写入列表。
-const BRIDGE_ONLY_DETAIL_KEYS: [&str; 5] = [
+const BRIDGE_ONLY_DETAIL_KEYS: [&str; 6] = [
     "freight_unit",
     "freight_total",
     "rebate_unit",
     "rebate_total",
     "freight_pay_mode",
+    // 4089「优惠政策」已改为单行文本，但 contract/add 仍会静默丢弃所有
+    // sysIcusIInheritIdIidI* 明细列，只能经 Bridge 合同修改页补写。
+    "discount_policy",
 ];
 
 /// 保存新配置时的严格错误：Bridge 合同修改页要求每行业务类型非空。
@@ -173,6 +176,7 @@ impl DetailFields {
             "rebate_unit" => self.rebate_unit.as_deref(),
             "rebate_total" => self.rebate_total.as_deref(),
             "freight_pay_mode" => self.freight_pay_mode.as_deref(),
+            "discount_policy" => self.discount_policy.as_deref(),
             _ => None,
         }
     }
@@ -283,7 +287,6 @@ pub(super) struct DetailValues {
     freight_total_cents: Option<i64>,
     rebate_unit_cents: Option<i64>,
     rebate_total_cents: Option<i64>,
-    discount_policy: Option<String>,
     freight_pay_mode: Option<String>,
     logistics_company: Option<String>,
 }
@@ -600,6 +603,7 @@ impl Settings {
             || self.detail_fields.freight_unit.is_some()
             || self.detail_fields.freight_total.is_some()
             || self.detail_fields.freight_pay_mode.is_some()
+            || self.detail_fields.discount_policy.is_some()
     }
 
     /// 该智邦明细键是否经 Bridge 老版「合同修改」页补写。
@@ -675,6 +679,12 @@ impl Settings {
                     .map(str::trim)
                     .filter(|mode| !mode.is_empty())
                     .map(str::to_owned),
+            ),
+            // 4089 单行文本：赠品行写规则名/手工赠送，正常行写返利类型名；
+            // 无内容的行不占位，避免把「没有政策」写成空串覆盖页面的旧值。
+            (
+                self.detail_fields.discount_policy.as_ref(),
+                line.discount_policy_text().map(str::to_owned),
             ),
         ] {
             if let (Some(field), Some(value)) = (field, value) {
@@ -1042,11 +1052,6 @@ impl Settings {
                 }
             }),
             rebate_total_cents: fields.rebate_total.as_ref().map(|_| rebate.unwrap_or(0)),
-            discount_policy: fields
-                .discount_policy
-                .as_ref()
-                .and(line.policy.as_deref())
-                .and_then(non_empty_text),
             freight_pay_mode: fields
                 .freight_pay_mode
                 .as_ref()
@@ -1114,11 +1119,8 @@ impl Settings {
                 unit_cents(rebate, line.quantity) * line.quantity - rebate
             );
         }
-        if let (Some(field), Some(policy)) =
-            (&fields.discount_policy, values.discount_policy.as_deref())
-        {
-            payload[field] = json!(policy);
-        }
+        // 优惠政策（4089）同样只经 Bridge 补写，不再写入 contract/add：
+        // 老版修改页能回读文本，OpenAPI 新增则静默丢弃所有自定义明细列。
         if let Some(object) = payload.as_object_mut() {
             for key in BRIDGE_ONLY_DETAIL_KEYS {
                 if let Some(field) = fields.bridge_only_field(key) {
@@ -2397,7 +2399,8 @@ mod tests {
         settings.fill_detail_fields(&mut gift_payload, &gift_line, &gift_context);
         assert_eq!(gift_payload["sysIcusIInheritIdIidI4102"], "赠送");
         assert!(gift_payload.get("IsGift").is_none());
-        assert_eq!(gift_payload["sysIcusIInheritIdIidI4089"], "买10送1");
+        // 4089 改为单行文本后只经 Bridge 补写，不能再进 contract/add。
+        assert!(gift_payload.get("sysIcusIInheritIdIidI4089").is_none());
         assert!(gift_payload.get("sysIcusIInheritIdIidI4090").is_none());
         assert!(gift_payload.get("sysIcusIInheritIdIidI4091").is_none());
         assert!(gift_payload.get("sysIcusIInheritIdIidI4092").is_none());
@@ -2458,6 +2461,9 @@ mod tests {
         // 赠品行没有返利，返利两列也按「每行都写」补 0.00。
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4092"], "0.00");
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4093"], "0.00");
+        // 旧快照没有 discount_policy：4089 回退到原 policy（规则名）。
+        assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4089"], "买10送1");
+        assert!(!rows[0].fields.contains_key("sysIcusIInheritIdIidI4089"));
 
         let bridge_missing = settings
             .bridged_detail_conflicts(&json!({"contractlist": [{"Id": 64}, {"Id": 65}]}), &rows);
@@ -2471,6 +2477,11 @@ mod tests {
             "合计返利",
             "sysIcusIInheritIdIidI4093"
         )));
+        assert!(bridge_missing.contains(&(
+            "detail_field_missing",
+            "优惠政策",
+            "sysIcusIInheritIdIidI4089"
+        )));
         let bridge_written = settings.bridged_detail_conflicts(
             &json!({"contractlist": [
                 {"Id": 64, "sysIcusIInheritIdIidI4090": "2.50",
@@ -2482,6 +2493,7 @@ mod tests {
                  "sysIcusIInheritIdIidI4091": "9.00",
                  "sysIcusIInheritIdIidI4092": "0.00",
                  "sysIcusIInheritIdIidI4093": "0.00",
+                 "sysIcusIInheritIdIidI4089": "买10送1",
                  "sysIcusIInheritIdIidI4088": "客户承担客户自付"}
             ]}),
             &rows,
@@ -2823,6 +2835,69 @@ mod tests {
     }
 
     #[test]
+    fn discount_policy_4089_is_bridge_only_for_normal_and_gift_lines() {
+        let settings = advisory_settings();
+        let sale = snapshot_line(json!({
+            "product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "公斤",
+            "quantity": 2, "price_cents": 1200, "gift": false,
+            "policy": Value::Null, "discount_policy": "正常返利,陈列费",
+            "source_product_id": Value::Null
+        }));
+        let gift = snapshot_line(json!({
+            "product_id": 2, "code": "TEST-B", "name": "搭赠商品", "unit": "箱",
+            "quantity": 1, "price_cents": 0, "gift": true,
+            "policy": "满5赠1", "discount_policy": "满5赠1", "source_product_id": 1
+        }));
+        let context = super::DetailContext {
+            freight_mode: None,
+            line_rebate_cents: Some(0),
+        };
+        let mut payload = json!({});
+        settings.fill_detail_fields(&mut payload, &sale, &context);
+        // 4089 已改为单行文本，只经 Bridge 补写，不能进 contract/add。
+        assert!(payload.get("sysIcusIInheritIdIidI4089").is_none());
+
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "",
+            "rebate_bps": 0, "total_cents": 2400,
+            "lines": [sale, gift]
+        }))
+        .unwrap();
+        let bridge =
+            |index: usize| settings.detail_bridge_values(&snapshot.lines[index], &snapshot);
+        assert_eq!(bridge(0)["sysIcusIInheritIdIidI4089"], "正常返利,陈列费");
+        assert_eq!(bridge(1)["sysIcusIInheritIdIidI4089"], "满5赠1");
+
+        let detail = json!({"contractlist": [
+            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "公斤", "Num": 2},
+            {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 1}
+        ]});
+        let rows = settings.detail_row_updates(&detail, &snapshot);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].fields["sysIcusIInheritIdIidI4089"],
+            "正常返利,陈列费"
+        );
+        assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4089"], "满5赠1");
+
+        let missing = settings.bridged_detail_conflicts(&detail, &rows);
+        assert!(missing.contains(&(
+            "detail_field_missing",
+            "优惠政策",
+            "sysIcusIInheritIdIidI4089"
+        )));
+        let saved = json!({"contractlist": [
+            {"Id": 64, "sysIcusIInheritIdIidI4089": "正常返利,陈列费"},
+            {"Id": 65, "sysIcusIInheritIdIidI4089": "满5赠1"}
+        ]});
+        let conflicts = settings.bridged_detail_conflicts(&saved, &rows);
+        assert!(
+            !conflicts.iter().any(|(_, label, _)| *label == "优惠政策"),
+            "{conflicts:?}"
+        );
+    }
+
+    #[test]
     fn detail_row_updates_carry_six_bridge_columns_per_line() {
         let settings = advisory_settings();
         let snapshot: super::Snapshot = serde_json::from_value(json!({
@@ -2862,6 +2937,9 @@ mod tests {
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4091"], "1.00");
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4092"], "0.00");
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4093"], "0.00");
+        // 这两行快照都没有 discount_policy/policy：4089 无值，不补写。
+        assert!(!rows[0].fields.contains_key("sysIcusIInheritIdIidI4089"));
+        assert!(!rows[1].fields.contains_key("sysIcusIInheritIdIidI4089"));
     }
 
     #[test]
