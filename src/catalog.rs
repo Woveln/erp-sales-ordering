@@ -209,6 +209,34 @@ impl Catalog {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_directory_ttl(&self, seconds: u64) {
+        if let Self::Live(live) = self {
+            live.directory().set_ttl_secs(seconds);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_directory_rebuild_timeout(&self, seconds: u64) {
+        if let Self::Live(live) = self {
+            live.directory().set_rebuild_timeout_secs(seconds);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_directory_refresh_backoff(&self, seconds: u64) {
+        if let Self::Live(live) = self {
+            live.directory().set_refresh_backoff_secs(seconds);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn clear_directory_snapshots(&self) {
+        if let Self::Live(live) = self {
+            live.directory().clear_snapshots().await;
+        }
+    }
+
     pub(super) fn zhibang_url(&self) -> Option<String> {
         match self {
             Self::Live(live) => live.url(),
@@ -577,7 +605,7 @@ impl Catalog {
         _token: Option<&str>,
     ) -> Result<Arc<super::directory::Snapshot>> {
         match self {
-            Self::Live(live) => live.directory().load(live).await,
+            Self::Live(live) => live.directory().load(Arc::clone(live)).await,
             Self::Demo => Ok(Arc::new(super::directory::Snapshot {
                 customers: self.customers(None, "").await?,
                 products: self
@@ -1295,7 +1323,12 @@ impl LiveCatalog {
     ) -> Result<(StatusCode, Value)> {
         #[cfg(test)]
         if let Some(transport) = self.transport {
-            return transport(path, data);
+            // 与生产 curl 一样放到阻塞池，避免测试替身同步阻塞 async worker，
+            // 也让超时/取消测试能观察真实的任务边界。
+            let path = path.to_owned();
+            return tokio::task::spawn_blocking(move || transport(&path, data))
+                .await
+                .map_err(|error| upstream(&format!("测试传输任务失败：{error}")))?;
         }
         let base = base
             .map(str::to_owned)
@@ -2098,7 +2131,9 @@ impl LiveCatalog {
                                 id,
                                 super::directory::ProductChoice {
                                     id,
-                                    code: self.text(table, row, "product_code")?,
+                                    // 编码为空只影响这一个商品：先按空值收下，
+                                    // 整页分页计数保持准确，随后再统一跳过。
+                                    code: self.product_code(table, row)?.unwrap_or_default(),
                                     name: self.text(table, row, "product_name")?,
                                     unit: self.product_unit(table, row)?,
                                 },
@@ -2108,6 +2143,24 @@ impl LiveCatalog {
                 },
             )
             .await?;
+        // 下单依赖商品编码；单行编码缺失不应让整份档案快照失败，跳过后由
+        // 运维日志提示上游补全，其它客户和商品照常可用。
+        let total_products = products.len();
+        let mut skipped = 0;
+        let products = products
+            .into_iter()
+            .filter_map(|product| {
+                if product.code.trim().is_empty() {
+                    skipped += 1;
+                    None
+                } else {
+                    Some(product)
+                }
+            })
+            .collect();
+        if skipped > 0 {
+            eprintln!("警告：智邦商品档案有 {skipped}/{total_products} 行缺少商品编码，已跳过");
+        }
         Ok(super::directory::Snapshot {
             customers,
             products,
@@ -2244,12 +2297,14 @@ impl LiveCatalog {
             table: usize,
             row: usize,
             id: i64,
+            code: String,
             unit_id: i64,
             units: Vec<ProductUnit>,
         }
         // 档案表按批拉取后保留在本地，组装阶段仍按原逻辑从同一行取字段。
         let mut tables: Vec<Table> = Vec::new();
         let mut rows: Vec<ProductRow> = Vec::new();
+        let mut skipped = 0;
         let chunks = if ids.is_empty() {
             vec![&[][..]]
         } else {
@@ -2282,6 +2337,12 @@ impl LiveCatalog {
                 if (!chunk.is_empty() && !chunk.contains(&id)) || rows.iter().any(|p| p.id == id) {
                     continue;
                 }
+                // 下单需要商品编码；空编码行与档案下拉共用同一容错语义，跳过该行
+                // 而不是让整次查询 502。列缺失仍由 product_code 按配置错误报错。
+                let Some(code) = self.product_code(&table, row)? else {
+                    skipped += 1;
+                    continue;
+                };
                 // Bridge 取价镜像优先；未命中、方案过期或未接入 Bridge 时回退档案价。
                 // unit_id 取整数单位键（unitjb），与取价镜像和销售单位字典同源；
                 // 未配置或该行缺失时按 0（不限单位）查询。
@@ -2305,11 +2366,18 @@ impl LiveCatalog {
                     table: table_index,
                     row: row_index,
                     id,
+                    code,
                     unit_id,
                     units,
                 });
             }
             tables.push(table);
+        }
+        if skipped > 0 {
+            eprintln!(
+                "警告：智邦商品查询有 {skipped}/{} 行缺少商品编码，已跳过",
+                rows.len() + skipped
+            );
         }
         // 并发取价：每批上限 PRICE_LOOKUP_CONCURRENCY，结果按行下标回填。
         // 取价任务只持有商品 ID 与单位键，不借用档案表。
@@ -2390,7 +2458,7 @@ impl LiveCatalog {
                 },
                 scheme,
                 price_note,
-                code: self.text(table, row, "product_code")?,
+                code: item.code,
                 name: self.text(table, row, "product_name")?,
                 unit: self.product_unit(table, row)?,
                 model: self
@@ -2515,6 +2583,23 @@ impl LiveCatalog {
         string(self.field(table, row, key)?)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| upstream(&format!("智邦列 {key} 缺少文本值")))
+    }
+
+    /// 商品编码允许单元格为空（跳过该行），但配置的列必须真实出现在响应里；
+    /// 列缺失说明字段映射配错，不能降级成空商品目录。
+    fn product_code(&self, table: &Table, row: &[Value]) -> Result<Option<String>> {
+        let column = self
+            .fields
+            .get("product_code")
+            .ok_or_else(|| upstream("智邦商品档案缺少 product_code 列映射"))?;
+        if !table.columns.iter().any(|name| name == column) {
+            return Err(upstream("智邦列表未返回所配置的列 product_code"));
+        }
+        Ok(table
+            .read(row, column)
+            .and_then(string)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()))
     }
 
     fn optional_text(&self, table: &Table, row: &[Value], key: &str) -> Option<String> {

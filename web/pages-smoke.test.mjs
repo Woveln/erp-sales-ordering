@@ -30,6 +30,14 @@ test('订单行内快照显示优惠后金额、零价赠品和缺失历史值',
   assert.match(ui.renderOrderSnapshotLines({}), /暂无历史商品快照/)
 })
 
+test('档案请求超时使用可读文案，其它错误保留后端说明', () => {
+  const aborted = Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })
+  assert.equal(ui.resourceErrorMessage(aborted, 30000), '加载超时（30 秒），请重试')
+  assert.equal(ui.resourceErrorMessage(aborted), '请求已取消')
+  assert.equal(ui.resourceErrorMessage(new Error('智邦档案加载超时（60 秒），请稍后重试'), 30000),
+    '智邦档案加载超时（60 秒），请稍后重试')
+})
+
 test('开单说明使用可命名原生弹窗，手工调整收起说明后仍保留审批原因', () => {
   const help = ui.renderOrderEntryHelp()
   assert.match(help, /<dialog/)
