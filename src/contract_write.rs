@@ -267,6 +267,8 @@ pub(super) struct Settings {
 }
 
 /// 行级明细字段的推导结果：映射缺失或没有数据的键为 `None`。
+/// 例外是返利两列：只要映射了 4092/4093，每行都给值（无返利/赠品行是 0），
+/// 避免合同明细里「空列」和「返利 0」混在一起。
 /// 合同写入（`fill_detail_fields`）与开单页预览（`ContractDetail`）共用这份推导。
 #[derive(Default)]
 pub(super) struct DetailValues {
@@ -625,13 +627,19 @@ impl Settings {
     /// 合计列不是智邦公式列：生产实测 4091/4093 写入什么就回读什么，智邦不会
     /// 按「数量 × 单件」重算。因此 4091 必须由本系统按快照行运费写全，
     /// 4093 按行返利合计写全，不能只写单件值等智邦自己算。
+    /// 返利两列映射后每行都写，无返利/赠品行写 "0.00"。
     pub(super) fn detail_bridge_values(
         &self,
         line: &Line,
         snapshot: &Snapshot,
     ) -> std::collections::BTreeMap<String, String> {
         let mut fields = std::collections::BTreeMap::new();
-        let rebate = super::line_rebate_cents(snapshot, line);
+        let rebate = super::line_rebate_cents(snapshot, line).unwrap_or(0);
+        let rebate_unit = if line.quantity > 0 {
+            unit_cents(rebate, line.quantity)
+        } else {
+            0
+        };
         for (field, value) in [
             // 没有运费就不占位：写 "0.00" 会让 ERP 里「未收运费」和「收 0 元」混在一起。
             (
@@ -643,15 +651,21 @@ impl Settings {
                 self.detail_fields.freight_total.as_ref(),
                 (line.freight_cents > 0).then(|| cents_text(line.freight_cents)),
             ),
+            // 返利两列映射后每行都写：无返利/赠品行写 "0.00"，不能留空；
+            // 单件 = 行返利 ÷ 数量，数量为 0 时给 0。
             (
                 self.detail_fields.rebate_unit.as_ref(),
-                rebate.and_then(|rebate| {
-                    (line.quantity > 0).then(|| cents_text(unit_cents(rebate, line.quantity)))
-                }),
+                self.detail_fields
+                    .rebate_unit
+                    .as_ref()
+                    .map(|_| cents_text(rebate_unit)),
             ),
             (
                 self.detail_fields.rebate_total.as_ref(),
-                rebate.map(cents_text),
+                self.detail_fields
+                    .rebate_total
+                    .as_ref()
+                    .map(|_| cents_text(rebate)),
             ),
             (
                 self.detail_fields.freight_pay_mode.as_ref(),
@@ -671,7 +685,8 @@ impl Settings {
     }
 
     /// 按合同详情行 Id 生成 Bridge 明细写入列表：业务类型沿用既有口径
-    /// （其它转换场景下未映射业务类型时回传页面当前值），其余列按需补写。
+    /// （其它转换场景下未映射业务类型时回传页面当前值），返利两列映射后每行必写，
+    /// 其余列按需补写。
     /// 启动加载的旧配置若缺少 4102 映射则整批跳过，避免 Bridge 拒绝。
     pub(super) fn detail_row_updates(
         &self,
@@ -977,6 +992,7 @@ impl Settings {
     }
 
     /// 行级明细字段的推导结果：映射缺失或没有数据的键为 `None`。
+    /// 返利两列例外：映射后每行都有值，无返利/赠品行给 0。
     /// 合同写入与开单页预览（`ContractDetail`）共用这一份推导，避免两处口径漂移。
     pub(super) fn detail_values(&self, line: &Line, context: &DetailContext<'_>) -> DetailValues {
         let fields = &self.detail_fields;
@@ -1016,12 +1032,16 @@ impl Settings {
                 .freight_total
                 .as_ref()
                 .and_then(|_| (line.freight_cents > 0).then_some(line.freight_cents)),
-            rebate_unit_cents: fields.rebate_unit.as_ref().and_then(|_| {
-                rebate
-                    .filter(|_| line.quantity > 0)
-                    .map(|cents| unit_cents(cents, line.quantity))
+            // 返利两列映射后每行都写：没有返利（含赠品行）写 0，不写成 null；
+            // 单件 = 行返利 ÷ 数量，数量为 0 时给 0，不做除零。
+            rebate_unit_cents: fields.rebate_unit.as_ref().map(|_| {
+                if line.quantity > 0 {
+                    unit_cents(rebate.unwrap_or(0), line.quantity)
+                } else {
+                    0
+                }
             }),
-            rebate_total_cents: fields.rebate_total.as_ref().and(rebate),
+            rebate_total_cents: fields.rebate_total.as_ref().map(|_| rebate.unwrap_or(0)),
             discount_policy: fields
                 .discount_policy
                 .as_ref()
@@ -2177,10 +2197,10 @@ mod tests {
         }
     }
 
-    /// 搭赠行、无返利规则行、运费为 0 的行按现写入口径给 null；
-    /// 规则命中且算出 0 仍写 0，不写成 null。
+    /// 搭赠行、无返利规则行的返利两列按口径写 0（不是 null）；
+    /// 运费、承担方式仍是无数据就不占位；规则命中且算出 0 仍写 0。
     #[test]
-    fn contract_detail_keeps_nulls_for_gift_and_zero_value_rows() {
+    fn contract_detail_writes_zero_rebate_for_gift_and_unrebated_rows() {
         let settings = advisory_settings();
         let gift = detail_line(2, 0, true);
         let detail = super::ContractDetail::derive(
@@ -2192,12 +2212,36 @@ mod tests {
             },
         );
         assert_eq!(detail.business_type.as_deref(), Some("赠送"));
-        assert_eq!(detail.rebate_unit_cents, None);
-        assert_eq!(detail.rebate_total_cents, None);
+        // 映射了返利列：赠品行没有返利也要写 0，不能留 null。
+        assert_eq!(detail.rebate_unit_cents, Some(0));
+        assert_eq!(detail.rebate_total_cents, Some(0));
         assert_eq!(detail.freight_unit_cents, None);
         assert_eq!(detail.freight_total_cents, None);
         // 没选运费承担方式时预览保持 null，不冒充已选。
         assert_eq!(detail.freight_pay_mode, None);
+        let gift_bridge =
+            settings.detail_bridge_values(&gift, &bridge_snapshot(vec![gift.clone()], None));
+        assert_eq!(gift_bridge["sysIcusIInheritIdIidI4092"], "0.00");
+        assert_eq!(gift_bridge["sysIcusIInheritIdIidI4093"], "0.00");
+
+        // 无返利规则、且数量为 0 的行：两列仍写 0，不做除法、不 panic。
+        let zero_quantity = detail_line(0, 0, false);
+        let detail = super::ContractDetail::derive(
+            Some(&settings),
+            &zero_quantity,
+            &super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: None,
+            },
+        );
+        assert_eq!(detail.rebate_unit_cents, Some(0));
+        assert_eq!(detail.rebate_total_cents, Some(0));
+        let zero_bridge = settings.detail_bridge_values(
+            &zero_quantity,
+            &bridge_snapshot(vec![zero_quantity.clone()], None),
+        );
+        assert_eq!(zero_bridge["sysIcusIInheritIdIidI4092"], "0.00");
+        assert_eq!(zero_bridge["sysIcusIInheritIdIidI4093"], "0.00");
 
         let freight = detail_line(3, 1200, false);
         let context = super::DetailContext {
@@ -2410,6 +2454,9 @@ mod tests {
         );
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4090"], "3.00");
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4091"], "9.00");
+        // 赠品行没有返利，返利两列也按「每行都写」补 0.00。
+        assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4092"], "0.00");
+        assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4093"], "0.00");
 
         let bridge_missing = settings
             .bridged_detail_conflicts(&json!({"contractlist": [{"Id": 64}, {"Id": 65}]}), &rows);
@@ -2432,6 +2479,8 @@ mod tests {
                  "sysIcusIInheritIdIidI4088": "客户承担客户自付"},
                 {"Id": 65, "sysIcusIInheritIdIidI4090": "3.00",
                  "sysIcusIInheritIdIidI4091": "9.00",
+                 "sysIcusIInheritIdIidI4092": "0.00",
+                 "sysIcusIInheritIdIidI4093": "0.00",
                  "sysIcusIInheritIdIidI4088": "客户承担客户自付"}
             ]}),
             &rows,
@@ -2577,7 +2626,7 @@ mod tests {
                 line_rebate_cents: None,
             },
         );
-        // 物流公司、运费支付方式、运费/返利都没有数据源：报文里不出现这些键。
+        // 物流公司、运费支付方式、运费没有数据源：报文里不出现这些键。
         for field in [
             "sysIcusIInheritIdIidI4023",
             "sysIcusIInheritIdIidI4088",
@@ -2594,14 +2643,18 @@ mod tests {
         ]});
         let rows = settings.detail_row_updates(&detail, &snapshot);
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].fields.is_empty());
-        // 样本合同：未填列回读是「键在、值为空串」，但本次没写就不参与判断。
+        // 返利两列映射后每行写 0.00；未写的运费/承担方式仍不出现。
+        assert_eq!(rows[0].fields.len(), 2);
+        // 未填列回读是「键在、值为空串」，但本次没写就不参与判断；
+        // 写了的返利列回读是 0.00，也不应报不一致。
         let saved = json!({"contractlist": [{
             "Id": 64,
             "sysIcusIInheritIdIidI4023": "",
             "sysIcusIInheritIdIidI4088": "",
             "sysIcusIInheritIdIidI4090": "0.00",
             "sysIcusIInheritIdIidI4091": "0.00",
+            "sysIcusIInheritIdIidI4092": "0.00",
+            "sysIcusIInheritIdIidI4093": "0.00",
             "sysIcusIInheritIdIidI4102": "正常",
             "IsGift": "否"
         }]});
@@ -2801,13 +2854,13 @@ mod tests {
             rows[0].fields["sysIcusIInheritIdIidI4088"],
             "客户承担客户自付"
         );
-        // 搭赠行不计返利，但运费照计。
+        // 搭赠行不计返利，但返利两列映射后每行都写 0.00；运费照计。
         assert_eq!(rows[1].row_id, 65);
         assert_eq!(rows[1].business_type, "赠送");
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4090"], "1.00");
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4091"], "1.00");
-        assert!(!rows[1].fields.contains_key("sysIcusIInheritIdIidI4092"));
-        assert!(!rows[1].fields.contains_key("sysIcusIInheritIdIidI4093"));
+        assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4092"], "0.00");
+        assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4093"], "0.00");
     }
 
     #[test]
@@ -2962,7 +3015,7 @@ mod tests {
     }
 
     #[test]
-    fn detail_row_updates_skip_absent_rebate_and_freight_columns() {
+    fn detail_row_updates_write_zero_rebate_and_skip_absent_freight_columns() {
         let settings = advisory_settings();
         let snapshot: super::Snapshot = serde_json::from_value(json!({
             "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
@@ -2979,13 +3032,12 @@ mod tests {
         ]});
         let rows = settings.detail_row_updates(&detail, &snapshot);
         assert_eq!(rows.len(), 1);
-        // 没有返利规则、没有运费、没选承担方式：这些列一个键都不出现，
-        // 不拿 "0.00" 占位，页面上的「未填」与「填了 0」不能混。
+        // 返利两列映射后每行必写：无返利写 0.00；运费/承担方式没有数据仍不占位。
+        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4092"], "0.00");
+        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4093"], "0.00");
         for field in [
             "sysIcusIInheritIdIidI4090",
             "sysIcusIInheritIdIidI4091",
-            "sysIcusIInheritIdIidI4092",
-            "sysIcusIInheritIdIidI4093",
             "sysIcusIInheritIdIidI4088",
         ] {
             assert!(!rows[0].fields.contains_key(field), "{field} 不应写入");
@@ -2993,7 +3045,7 @@ mod tests {
         // 业务类型仍按口径写入。
         assert_eq!(rows[0].business_type, "正常");
 
-        // 同样的数据走合同新增报文：也不占位。
+        // 同样的数据走合同新增报文：Bridge 专属列一个都不能出现。
         let line = snapshot_line(json!({
             "product_id": 1, "code": "TEST-A", "name": "无规则商品", "unit": "箱",
             "quantity": 2, "price_cents": 1200, "gift": false,

@@ -5216,9 +5216,10 @@ async fn quote_exposes_contract_detail_preview_per_line() {
     assert_eq!(detail["configured"], true, "{quote}");
     assert_eq!(detail["business_type"], "正常");
     assert!(detail.get("gift_flag").is_none(), "{detail}");
-    // 该夹具没有返利规则、也没有运费：不写合同就不显示。
-    assert!(detail["rebate_unit_cents"].is_null(), "{detail}");
-    assert!(detail["rebate_total_cents"].is_null(), "{detail}");
+    // 该夹具没有返利规则、也没有运费：返利两列映射后每行都写 0，
+    // 运费列无数据仍为 null。
+    assert_eq!(detail["rebate_unit_cents"], 0, "{detail}");
+    assert_eq!(detail["rebate_total_cents"], 0, "{detail}");
     assert!(detail["freight_unit_cents"].is_null(), "{detail}");
     assert!(detail["freight_total_cents"].is_null(), "{detail}");
     assert!(detail["freight_pay_mode"].is_null(), "{detail}");
@@ -5336,11 +5337,12 @@ fn contract_payload_keeps_bridge_only_detail_columns_out_of_add() {
         updates[0].fields["sysIcusIInheritIdIidI4088"],
         "客户承担客户自付"
     );
-    // 搭赠行照计运费、不计返利；3 件 × 300 分单件 = 900 分合计。
+    // 搭赠行照计运费、不产生返利；3 件 × 300 分单件 = 900 分合计。
     assert_eq!(updates[1].fields["sysIcusIInheritIdIidI4090"], "3.00");
     assert_eq!(updates[1].fields["sysIcusIInheritIdIidI4091"], "9.00");
-    assert!(!updates[1].fields.contains_key("sysIcusIInheritIdIidI4092"));
-    assert!(!updates[1].fields.contains_key("sysIcusIInheritIdIidI4093"));
+    // 返利两列映射后每行都写：赠品行无返利，补 0.00 而不是缺键。
+    assert_eq!(updates[1].fields["sysIcusIInheritIdIidI4092"], "0.00");
+    assert_eq!(updates[1].fields["sysIcusIInheritIdIidI4093"], "0.00");
 }
 
 /// 未配置合同明细映射时，预览整体标记为未配置，全部为 null。

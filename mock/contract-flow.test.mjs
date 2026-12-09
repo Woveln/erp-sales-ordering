@@ -1033,6 +1033,13 @@ test('same product sale plus manual gift round-trips normal and gift business ty
   assert.equal(sent.length, 2, JSON.stringify(sent))
   assert(sent.every(row => !Object.hasOwn(row, 'IsGift')), JSON.stringify(sent))
   assert.deepEqual(sent.map(row => row.sysIcusIInheritIdIidI4102), ['正常', '赠送'])
+  // 桥接专用列只能走 Bridge，任何一行都不能进 contract/add（生产会让智邦 NRE）。
+  for (const row of sent) {
+    for (const field of ['sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
+      'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093', 'sysIcusIInheritIdIidI4088']) {
+      assert(!Object.hasOwn(row, field), `${field} 只能走 Bridge：${JSON.stringify(row)}`)
+    }
+  }
 
   // 合同 4102 回读：同商品两行仍按各自业务类型落库，搭赠行 0 元。
   const auth = (await ok(mock, paths.login, { datas: [
@@ -1049,6 +1056,18 @@ test('same product sale plus manual gift round-trips normal and gift business ty
   assert.equal(normalRow.sysIcusIInheritIdIidI4102, '正常')
   assert.equal(giftRow.sysIcusIInheritIdIidI4102, '赠送')
   assert.equal(Number(giftRow.priceAfterTax), 0)
+  // 单件/合计返利随 4102 同一次补写、每行都写：正常行按快照返利，
+  // 赠品行没有返利也写 0.00；预览与补写同源，直接用报价预览核对。
+  const rebateText = value => (value / 100).toFixed(2)
+  const normalLine = quote.lines.find(line => !line.gift)
+  assert.equal(normalRow.sysIcusIInheritIdIidI4092,
+    rebateText(normalLine.contract_detail.rebate_unit_cents))
+  assert.equal(normalRow.sysIcusIInheritIdIidI4093,
+    rebateText(normalLine.contract_detail.rebate_total_cents))
+  assert.equal(giftRow.sysIcusIInheritIdIidI4092, '0.00')
+  assert.equal(giftRow.sysIcusIInheritIdIidI4093, '0.00')
+  // 优惠政策 4089 保持现状：不写规则名，实例默认空值不被覆盖。
+  assert.equal(normalRow.sysIcusIInheritIdIidI4089, '')
 
   // 刷新订单与合同预览：快照两行业务类型保留，详情不再显示赠送标记。
   const saved = await api(`/orders/${order.id}`)
