@@ -47,7 +47,7 @@
 
 在生产实例实测（2026-12，第四轮验收期间）：
 
-1. `POST /webapi/v3/sale/contract/add` 报文的明细行携带 `sysIcusIInheritIdIidI4102`（业务类型）、`sysIcusIInheritIdIidI4089`（优惠政策，智邦已改为单行文本）或 `IsGift` 时，接口返回 `Code 200`（成功），但随后 `contract/detail` 回查：4102 全部为空、4089 全部为空串、`IsGift` 全部为「否」——**上传值被静默忽略，无任何错误提示**。因此本系统已停止上传 `IsGift`（赠送由业务类型 4102 表达）；4102 与 4089 仍按原样组装，但真正落库依赖 Bridge 补写。
+1. `POST /webapi/v3/sale/contract/add` 报文的明细行携带 `sysIcusIInheritIdIidI4102`（业务类型）、`sysIcusIInheritIdIidI4089`（优惠政策，智邦已改为单行文本）或 `IsGift` 时，接口返回 `Code 200`（成功），但随后 `contract/detail` 回查：4102 全部为空、4089 全部为空串、`IsGift` 全部为「否」——**上传值被静默忽略，无任何错误提示**。因此本系统已停止上传 `IsGift`（赠送由业务类型 4102 表达）；4102 仍保留在 add 报文里（被智邦静默忽略，真正落库依赖 Bridge 补写），4089 已与五个金额列一样从 add 报文剔除、只能经 Bridge「合同修改」页补写。
 2. 用中文别名键（如「业务类型」）上传时报 `Code 500`。
 3. 旧版 mobile 合同新增接口同样写不进明细自定义字段；`/webapi/v3/sales/contract/detail/edit` 与 `detail/add` 在生产实例返回 `Code 500`，不可用。
 4. `approve`/`edit` 类 OpenAPI 只能审批或编辑既有字段，不能补写明细自定义字段。
