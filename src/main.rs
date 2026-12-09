@@ -2763,7 +2763,7 @@ async fn business_type_options(
 /// 备注里却写了「前缀｜政策」时沿用备注的政策。
 fn gift_intro(prefix: &str, policy: Option<&str>, note: &str) -> String {
     let note = note.trim();
-    let (note_policy, note_tail) = split_source_prefix(prefix, note);
+    let (note_policy, note_tail) = split_source_prefix(prefix, policy, note);
     let policy = policy
         .map(str::trim)
         .filter(|policy| !policy.is_empty())
@@ -2788,15 +2788,41 @@ fn gift_intro(prefix: &str, policy: Option<&str>, note: &str) -> String {
     intro
 }
 
-/// 从备注里剥掉「前缀」或「前缀｜政策」，返回（备注里的政策, 其余备注）。
-fn split_source_prefix<'a>(prefix: &str, note: &'a str) -> (Option<&'a str>, &'a str) {
+/// 从备注里剥掉来源标记，返回（备注里的政策, 其余备注）。
+///
+/// 只有真正的标记才算：「前缀」「前缀；备注」「前缀｜政策」。行上有政策时用
+/// 完整的「前缀｜<政策>」匹配边界（政策自己可能含「；」），匹配不上才退回按
+/// 第一个「；」拆；「搭赠品需单独装袋」这类只是以来源词开头的普通备注原样保留。
+fn split_source_prefix<'a>(
+    prefix: &str,
+    policy: Option<&'a str>,
+    note: &'a str,
+) -> (Option<&'a str>, &'a str) {
     let Some(rest) = note.strip_prefix(prefix) else {
         return (None, note);
     };
-    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return (None, "");
+    }
+    // 「前缀；备注」：前缀单独作为来源标记。
+    if let Some(tail) = rest.strip_prefix('；') {
+        return (None, tail.trim());
+    }
     let Some(rest) = rest.strip_prefix('｜') else {
-        return (None, rest.trim_start_matches('；').trim());
+        // 「搭赠品需单独装袋」这类只是以来源词开头的普通备注，原样保留。
+        return (None, note);
     };
+    if let Some(policy) = policy.map(str::trim).filter(|policy| !policy.is_empty())
+        && let Some(tail) = rest.strip_prefix(policy)
+    {
+        if tail.is_empty() {
+            return (Some(policy), "");
+        }
+        if let Some(tail) = tail.strip_prefix('；') {
+            return (Some(policy), tail.trim());
+        }
+    }
+    // 行上没政策，或备注里的政策与行上不一致：退回按第一个「；」拆。
     match rest.split_once('；') {
         Some((policy, tail)) => (Some(policy.trim()), tail.trim()),
         None => (Some(rest.trim()), ""),

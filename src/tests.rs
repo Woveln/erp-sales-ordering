@@ -5415,7 +5415,8 @@ fn contract_payload_separates_manual_gift_from_rule_gift() {
     });
     let sale = json!({
         "product_id": 1, "code": "SALE", "name": "销售商品", "unit": "箱",
-        "quantity": 10, "price_cents": 1000, "gift": false
+        "quantity": 10, "price_cents": 1000, "gift": false,
+        "note": "搭赠品需单独装袋"
     });
 
     let (both, count, summary) = payload(json!([sale, manual_gift, rule_gift]));
@@ -5428,6 +5429,8 @@ fn contract_payload_separates_manual_gift_from_rule_gift() {
     assert_eq!(rows[1]["sysIcusIInheritIdIidI4102"], "赠送");
     assert_eq!(rows[2]["sysIcusIInheritIdIidI4102"], "赠送");
     assert_eq!(rows[0]["sysIcusIInheritIdIidI4102"], "正常");
+    // 非赠品行只取备注，不走来源前缀逻辑（备注以来源词开头也原样保留）。
+    assert_eq!(rows[0]["Intro"], "搭赠品需单独装袋");
 
     let (manual_only, count, summary) = payload(json!([{
         "product_id": 2, "code": "G-MANUAL", "name": "手工赠品", "unit": "箱",
@@ -5524,6 +5527,38 @@ fn gift_intro_keeps_source_prefix_once() {
     assert_eq!(
         gift_intro("搭赠", Some("满5箱赠1箱"), "搭赠｜旧政策；按活动装袋"),
         "搭赠｜满5箱赠1箱；旧政策；按活动装袋"
+    );
+
+    // 复审 P2-1：只是以来源词开头的普通备注不能被当作标记剥掉。
+    assert_eq!(
+        gift_intro("搭赠", Some("满5箱赠1箱"), "搭赠品需单独装袋"),
+        "搭赠｜满5箱赠1箱；搭赠品需单独装袋"
+    );
+    assert_eq!(
+        gift_intro("搭赠", Some("满5箱赠1箱"), "搭赠费另计"),
+        "搭赠｜满5箱赠1箱；搭赠费另计"
+    );
+    assert_eq!(
+        gift_intro("手工赠送", None, "手工赠送品不退换"),
+        "手工赠送；手工赠送品不退换"
+    );
+    // 复审 P2-2：政策自身带中文分号时按完整政策匹配，不重复也不截断。
+    assert_eq!(
+        gift_intro("搭赠", Some("满5赠1；仅限本月"), "搭赠｜满5赠1；仅限本月"),
+        "搭赠｜满5赠1；仅限本月"
+    );
+    assert_eq!(
+        gift_intro(
+            "搭赠",
+            Some("满5赠1；仅限本月"),
+            "搭赠｜满5赠1；仅限本月；按活动装袋"
+        ),
+        "搭赠｜满5赠1；仅限本月；按活动装袋"
+    );
+    // 行上政策是另一条政策的前缀时不能误匹配（边界必须是「；」或结束）。
+    assert_eq!(
+        gift_intro("搭赠", Some("满5赠1"), "搭赠｜满5赠10；按活动装袋"),
+        "搭赠｜满5赠1；满5赠10；按活动装袋"
     );
 }
 
