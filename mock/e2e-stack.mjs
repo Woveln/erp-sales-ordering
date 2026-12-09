@@ -77,7 +77,7 @@ const CONTRACT_WRITE = {
   invoice_options: ['模拟票据', '模拟业务票据', '单据专用票据'].map(name => ({
     name, label: name + ' 13.00%', api_name: name, rate: 13,
   })),
-  detail_unit: 'Unit', detail_discount: 'Concessions',
+  detail_unit: 'UnitName', detail_discount: 'Concessions',
   header_fields: {
     department: 'DepartmentName',
     salesperson: 'SalesPersonName', recipient: 'DeliveryRecipient',

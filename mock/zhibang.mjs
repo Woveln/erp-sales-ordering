@@ -523,7 +523,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           ...line,
           Id: line.Id, Ord: contract.id,
           InvoiceType: InvoiceTypeName, Type1: ProductType,
-          Title: line.ProductName, Order1: line.ProductCode, Unit: line.productUnitName, num1: line.Num,
+          Title: line.ProductName, Order1: line.ProductCode,
+          // 智邦升级后 Unit 是单位 ID，单位名称在 UnitName；mock 同时保留两者，
+          // 让默认 detail_unit=UnitName 的回读校验在本地也能走到真实形状。
+          Unit: line.productUnitName, UnitName: line.productUnitName, num1: line.Num,
           priceAfterTax: line.Price, concessions: String(Concessions),
           ...(Points === undefined ? {} : { Jf: String(Points) }),
           taxRate: line.TaxRate, isTax: line.IsTax,

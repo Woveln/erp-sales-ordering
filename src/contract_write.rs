@@ -2068,7 +2068,8 @@ mod tests {
             "Htid": "TEST-CURL", "Intro4": "测试地址", "Intro5": "送货", "Intro2": "测试备注",
             "CateName": "测试销售员", "InvoiceMode": "0", "Money1": total,
             "contractlist": [{
-                "Order1": "TEST-A", "Unit": "公斤", "Type1": "测试型号",
+                // 智邦升级后的真实形状：Unit 是单位 ID，单位名称在 UnitName。
+                "Order1": "TEST-A", "Unit": "358", "UnitName": "公斤", "Type1": "测试型号",
                 "num1": "1.000000000000", "priceAfterTax": "12.000000000000",
                 "InvoiceType": "不开票", "taxRate": "0.000000000000",
                 "concessions": "0.000000000000", "Jf": "2.00000000"
@@ -3600,6 +3601,34 @@ mod tests {
         let detail = contract_detail("12.000000000000");
         assert!(settings.verify(&detail, &request, 1200, None).is_ok());
         assert!(settings.verify(&detail, &request, 1300, None).is_err());
+    }
+
+    #[test]
+    fn default_detail_unit_reads_unit_name_after_zhibang_upgrade() {
+        let settings = Settings::configure(Some(
+            include_str!("../zhibang-contract-defaults.json").into(),
+        ))
+        .unwrap()
+        .unwrap();
+        let request = contract_request();
+        let mut detail = contract_detail("12.000000000000");
+        detail["contractlist"][0]["Unit"] = json!("358");
+        detail["contractlist"][0]["UnitName"] = json!("公斤");
+        assert!(
+            settings.verify(&detail, &request, 1200, None).is_ok(),
+            "默认 detail_unit=UnitName 应在 Unit 为单位 ID 时仍按单位名称核对通过"
+        );
+
+        // 单位名称确实不一致时仍拒绝关联。
+        detail["contractlist"][0]["UnitName"] = json!("箱");
+        assert!(settings.verify(&detail, &request, 1200, None).is_err());
+
+        // 详情没有 UnitName 时回退到 Unit；此时 Unit 是 ID，应判为不一致而不是放行。
+        detail["contractlist"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("UnitName");
+        assert!(settings.verify(&detail, &request, 1200, None).is_err());
     }
 
     #[test]

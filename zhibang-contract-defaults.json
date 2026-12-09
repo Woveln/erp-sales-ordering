@@ -113,7 +113,7 @@
   "deferred_invoice_status": 2,
   "detail_total": "Money1",
   "detail_price": "priceAfterTax",
-  "detail_unit": "Unit",
+  "detail_unit": "UnitName",
   "detail_discount": "Concessions",
   "header_fields": {
     "salesperson": "SeleManName"
