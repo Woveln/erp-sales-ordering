@@ -188,6 +188,7 @@ export function giftPlaceholderText({ quoteReady = false, quoteStatus = null, gi
  */
 export function submitBlockReason({ quoteReady = false, quoteStatus = null, unpricedCount = 0,
   unplacedCount = 0, invoiceReady = true, busy = false, needsAddress = false,
+  needsLogistics = false, logisticsReason = '',
   loadingProfile = false, lockedManual = false } = {}) {
   if (busy) return '正在处理，请稍候'
   if (unpricedCount > 0) return '商品明细中有 ' + unpricedCount + ' 行未计价，请先修复后再提交'
@@ -198,6 +199,7 @@ export function submitBlockReason({ quoteReady = false, quoteStatus = null, unpr
   if (!invoiceReady) return '请选择本单票据类型及税率'
   if (loadingProfile) return '正在读取客户资料，请稍候'
   if (needsAddress) return '请填写本次订单的收货地址'
+  if (needsLogistics) return logisticsReason || '请选择物流公司'
   if (lockedManual) return '此单包含手工调价或搭赠，请由有权限的员工继续处理'
   return ''
 }

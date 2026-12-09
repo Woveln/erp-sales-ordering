@@ -460,6 +460,10 @@ struct OrderInput {
     delivery_method: Option<DeliveryMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     freight_mode: Option<String>,
+    /// 整单物流公司名称（智邦物流公司档案项）。只对送货单生效，写入合同明细 4023；
+    /// 旧请求/旧草稿没有该字段时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    logistics_company: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<drafts::Reference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -671,6 +675,10 @@ struct Snapshot {
     delivery_method: Option<DeliveryMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     freight_mode: Option<String>,
+    /// 整单物流公司名称：送货时取智邦物流公司档案项，自提时为空；
+    /// 旧快照没有该字段时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    logistics_company: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manual_terms: Option<manual_terms::Terms>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -744,6 +752,7 @@ impl Snapshot {
     /// 派生值：只在返回给开单页的视图里填充，不写回订单快照。
     fn attach_contract_detail(&mut self, settings: Option<&contract_write::Settings>) {
         let freight_mode = self.freight_mode.clone();
+        let logistics_company = self.logistics_company.clone();
         let rebates = self
             .lines
             .iter()
@@ -753,6 +762,7 @@ impl Snapshot {
             let context = contract_write::DetailContext {
                 freight_mode: freight_mode.as_deref(),
                 line_rebate_cents: rebate,
+                logistics_company: logistics_company.as_deref(),
             };
             line.contract_detail = Some(contract_write::ContractDetail::derive(
                 settings, line, &context,
@@ -803,6 +813,16 @@ fn validate(input: &OrderInput) -> Result<()> {
         && !FREIGHT_MODES.contains(&mode.as_str())
     {
         return Err(Error::bad("运费承担方式无效，请重新选择"));
+    }
+    if let Some(company) = &input.logistics_company
+        && company.trim().chars().count() > 50
+    {
+        return Err(Error::bad("物流公司不可超过 50 字"));
+    }
+    if let Some(company) = &input.logistics_company
+        && company.chars().any(char::is_control)
+    {
+        return Err(Error::bad("物流公司包含控制字符，请重新选择"));
     }
     // 订单编号由系统按日生成，客户端传入的 order_number 仅为旧请求体兼容而保留。
     let header = &input.header;
@@ -1091,6 +1111,69 @@ async fn business_type_options_for_state(
     options
 }
 
+/// 物流公司最近成功选项的持久化键：进程重启/切 Bridge 丢失内存缓存后，
+/// 仍能用服务端上次核验过的档案列表做 stale 校验，而不是直接信任客户端声明。
+const LOGISTICS_COMPANIES_SETTING_KEY: &str = "zhibang_logistics_companies";
+
+#[derive(Deserialize, Serialize)]
+struct StoredLogisticsCompanies {
+    options: Vec<catalog::LogisticsCompanyOption>,
+    #[serde(default)]
+    fetched_at: Option<String>,
+}
+
+/// 读物流公司选项：优先进程内缓存；成功抓取后把列表持久化到 system_settings。
+/// 没拿到成功值（degraded）时回退上次持久化的成功列表并标 stale，
+/// 这样重启/切换 Bridge 后历史合法值仍可校验。持久化失败不影响开单。
+async fn logistics_companies_for_state(
+    state: &AppState,
+    refresh: bool,
+) -> catalog::LogisticsCompanies {
+    let mut companies = state.catalog.logistics_companies(refresh).await;
+    if !companies.degraded {
+        if companies.from_upstream {
+            let stored = StoredLogisticsCompanies {
+                options: companies.options.clone(),
+                fetched_at: companies.fetched_at.clone(),
+            };
+            if let Ok(raw) = serde_json::to_string(&stored) {
+                let _ = zhibang_settings::persist(&state.db, LOGISTICS_COMPANIES_SETTING_KEY, &raw)
+                    .await;
+            }
+        }
+        return companies;
+    }
+    if let Ok(Some(raw)) =
+        zhibang_settings::stored(&state.db, LOGISTICS_COMPANIES_SETTING_KEY).await
+        && let Ok(stored) = serde_json::from_str::<StoredLogisticsCompanies>(&raw)
+        && !stored.options.is_empty()
+    {
+        companies.options = stored.options;
+        companies.fetched_at = stored.fetched_at;
+        companies.stale = true;
+        companies.degraded = false;
+    }
+    companies
+}
+
+/// 物流公司取值校验：选项列表可用时，非空值必须属于智邦当前启用的公司；
+/// 列表降级（Bridge 未部署/未配好）时允许不选也允许保留已选值，不阻断开单。
+async fn validate_logistics_company_value(state: &AppState, value: Option<&str>) -> Result<()> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let companies = logistics_companies_for_state(state, false).await;
+    if companies.degraded {
+        return Ok(());
+    }
+    if !companies.options.iter().any(|option| option.value == value) {
+        return Err(Error::bad(&format!(
+            "物流公司「{value}」不在智邦当前档案内，请重新选择"
+        )));
+    }
+    Ok(())
+}
+
 /// 业务类型选项校验：只校验显式传入的行值（销售行与手工搭赠行）。
 ///
 /// - 与快照 `business_type_verified` 一致的**历史已校验值**直接放行（审核/
@@ -1308,6 +1391,19 @@ async fn calculate_with_history(
     {
         return Err(Error::bad("送货订单须填写 1 至 200 字的收货地址"));
     }
+    // 自提单不保留物流公司：不显示、不提交，快照也不留存（返回重提/复制仍一致）。
+    let logistics_company = match input.delivery_method {
+        Some(DeliveryMethod::Pickup) => None,
+        _ => input
+            .logistics_company
+            .as_deref()
+            .map(str::trim)
+            .filter(|company| !company.is_empty())
+            .map(str::to_owned),
+    };
+    // 选项列表可用时，非空值必须属于智邦当前启用的物流公司；列表降级时只保留
+    // 长度/控制字符校验，不因 Bridge 不可用而阻断开单。
+    validate_logistics_company_value(state, logistics_company.as_deref()).await?;
     // 生成快照前先校验每行业务类型是否属于智邦最近成功的选项列表。
     validate_business_type_values(state, identity, input, historical_business_types).await?;
     // 所有入口（试算/开单/合同/退回重提）都经过这里：旧 gifts 单向展开为 items，
@@ -1924,6 +2020,7 @@ async fn calculate_with_history(
         address,
         delivery_method: input.delivery_method,
         freight_mode: input.freight_mode.clone(),
+        logistics_company,
         manual_terms: input.manual_terms.clone(),
         rebate_bps,
         header,
@@ -2907,6 +3004,18 @@ async fn business_type_options(
     ))
 }
 
+/// 智邦物流公司下拉选项：登录即可调（开单页所有员工都能用），客户视图不暴露。
+/// 选项实时来自 Bridge 的物流公司档案，Bridge 失败时降级为空列表而不返回 5xx。
+async fn logistics_companies(
+    _identity: Identity,
+    State(state): State<AppState>,
+    Query(params): Query<BusinessTypeOptionsQuery>,
+) -> Result<Json<catalog::LogisticsCompanies>> {
+    Ok(Json(
+        logistics_companies_for_state(&state, params.refresh == Some(1)).await,
+    ))
+}
+
 /// 合同明细 Intro：来源前缀（「手工赠送」/「搭赠」）+ 政策只出现一次，用户
 /// 的真实备注接在后面。
 ///
@@ -3049,6 +3158,7 @@ fn contract_payload(
             let context = contract_write::DetailContext {
                 freight_mode: snapshot.freight_mode.as_deref(),
                 line_rebate_cents: line_rebate_cents(snapshot, line),
+                logistics_company: snapshot.logistics_company.as_deref(),
             };
             if let Some(settings) = contract_settings {
                 settings.fill_detail_fields(&mut item, line, &context);
@@ -3403,6 +3513,7 @@ fn app(state: AppState, web: PathBuf) -> Router {
         .route("/api/quote", post(quote))
         .route("/api/invoice-options", get(invoice_options))
         .route("/api/business-type-options", get(business_type_options))
+        .route("/api/logistics-companies", get(logistics_companies))
         .route("/api/rebate-types", get(rebate_types::staff_list))
         .route("/api/sales-contracts", post(create_contract_order))
         .route("/api/order-drafts", get(drafts::list))

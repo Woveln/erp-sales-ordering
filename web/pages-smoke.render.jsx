@@ -223,7 +223,8 @@ const restoreManualTerms = { reason: '客户临时议价', prices: [], gifts: [
 export function renderOrderEditorDraftRestore() {
   const draftEntry = { id: 'draft-1', revision: 'rev-1', draft: {
     order_number: 'SO-DRAFT-1', customer_id: 1, customer_name: '禾川商贸（模拟）',
-    address: '测试地址', delivery_method: 'delivery', freight_mode: '', remark: '',
+    address: '测试地址', delivery_method: 'delivery', freight_mode: '',
+    logistics_company: '顺丰速运', remark: '',
     header: { salesperson: '张三', business_type: '正常' },
     items: [restoreSourceLine], manual_terms: restoreManualTerms,
   } }
@@ -239,6 +240,17 @@ export function renderOrderEditorReturnedRestore() {
       lines: [restoreSourceLine], manual_terms: restoreManualTerms,
     } }
   return renderToString(<OrderEditor returned={returned} canManual customerId={null}
+    onSaved={() => {}} onCancel={() => {}} />)
+}
+
+// 自提不显示物流公司，也不提交该字段。
+export function renderOrderEditorPickup() {
+  const draftEntry = { id: 'draft-pickup', revision: 'rev-pickup', draft: {
+    customer_id: 1, customer_name: '禾川商贸（模拟）', address: '',
+    delivery_method: 'pickup', freight_mode: '', logistics_company: '顺丰速运', remark: '',
+    header: { salesperson: '张三' }, items: [restoreSourceLine], manual_terms: null,
+  } }
+  return renderToString(<OrderEditor draftEntry={draftEntry} canDraft canManual customerId={null}
     onSaved={() => {}} onCancel={() => {}} />)
 }
 

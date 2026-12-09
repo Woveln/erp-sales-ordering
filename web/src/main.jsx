@@ -21,6 +21,8 @@ import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
 import { businessTypeOptionsState, effectiveBusinessType, orderItemsInput,
   restoredSalesItems, salesItemInput, snapshotLineBusinessType, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
+import { logisticsChoices, logisticsCompaniesState, logisticsCompanyInput, logisticsNotice,
+  logisticsSelection } from './logistics-company.js'
 import { ReportTable } from './report-table.jsx'
 import { FreightManagement } from './freight-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
@@ -182,6 +184,9 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [addressEdit, setAddressEdit] = useState(draft?.address ?? copyFrom?.snapshot.address ?? null)
   const [deliveryMethod, setDeliveryMethod] = useState(draft?.delivery_method ?? copyFrom?.snapshot.delivery_method ?? 'delivery')
   const [freightMode, setFreightMode] = useState(draft?.freight_mode ?? copyFrom?.snapshot.freight_mode ?? '')
+  // 整单物流公司（仅送货）：草稿/复制/退回重提都恢复已存值；旧数据没有该字段时为空。
+  const [logisticsCompany, setLogisticsCompany] = useState(
+    draft?.logistics_company ?? copyFrom?.snapshot.logistics_company ?? '')
   // 草稿恢复/复制/退回重提共用同一映射：每行 business_type 与手填运费原样恢复，
   // 旧数据没有业务类型时正常行按「正常」。row_key 缺失时补发，保证行身份稳定。
   const [items, setItems] = useState(() => restoredSalesItems(
@@ -268,6 +273,24 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       })
     return () => { active = false }
   }, [businessTypeRefresh])
+  // 物流公司下拉：页面加载拉一次智邦档案；失败/为空只提示可先不选，不挡开单。
+  // 重试带 refresh=1 让后端跳过 300 秒缓存，重新向智邦取一次。
+  const [logistics, setLogistics] = useState(() => ({
+    options: [], loading: true, degraded: false, stale: false, error: '',
+  }))
+  const [logisticsRefresh, setLogisticsRefresh] = useState(0)
+  useEffect(() => {
+    let active = true
+    setLogistics(previous => ({ ...previous, loading: true, error: '' }))
+    api('/logistics-companies' + (logisticsRefresh > 0 ? '?refresh=1' : ''))
+      .then(data => {
+        if (active) setLogistics({ ...logisticsCompaniesState(data), loading: false })
+      })
+      .catch(err => {
+        if (active) setLogistics({ ...logisticsCompaniesState(null, { error: err.message }), loading: false })
+      })
+    return () => { active = false }
+  }, [logisticsRefresh])
   // 新单、草稿、复制和退回重提均使用北京时间当日；跨日后重新试算。
   useEffect(() => {
     if (busy) return
@@ -295,6 +318,14 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const loadingProfile = !!selectedId && !profile.value && !profile.error
   const delivery = deliveryMethod === 'delivery'
   const address = addressEdit ?? record?.address ?? customer?.address ?? ''
+  // 列表可用时送货必选物流公司；列表降级/加载中不阻断，值不在档案内则要求重选。
+  const logisticsState = logisticsSelection({
+    value: logisticsCompany, options: logistics.options,
+    degraded: logistics.degraded, loading: logistics.loading,
+  })
+  const logisticsNoticeState = logisticsNotice(logistics)
+  const logisticsBlockReason = delivery && (logisticsState.missing || logisticsState.invalid)
+    ? logisticsState.hint : ''
   const totalQuantity = items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
   const manualInput = () => {
     if (previousTerms && !canManual) {
@@ -328,6 +359,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     header: headerInput(), address: delivery ? address : '',
     delivery_method: deliveryMethod || undefined,
     freight_mode: freightMode || undefined,
+    logistics_company: logisticsCompanyInput(delivery, logisticsCompany),
     items: orderItemsInput(items), remark,
     manual_terms: manualInput(),
   })
@@ -359,6 +391,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const submitReason = submitBlockReason({
     quoteReady, quoteStatus, unpricedCount, unplacedCount: unplacedLineErrors.length,
     invoiceReady, busy, needsAddress: delivery && !address.trim(), loadingProfile,
+    needsLogistics: !!logisticsBlockReason, logisticsReason: logisticsState.hint,
     lockedManual: !canManual && !!previousTerms,
   })
 
@@ -551,7 +584,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         header: headerInput(),
         customer_id: customer ? Number(customer.id) : null, customer_name: customer?.label ?? '',
         address: delivery ? address : '', delivery_method: deliveryMethod || null,
-        freight_mode: freightMode || null, remark,
+        freight_mode: freightMode || null,
+        logistics_company: delivery ? logisticsCompany.trim() || null : null, remark,
           items: items.map(item => ({ ...salesItemInput(item),
             freight_unit_cents: item.freight_unit_cents ?? null,
             name: item.product.name, code: item.product.code, unit: item.product.unit })),
@@ -600,6 +634,19 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
             onChange={e => change(() => setDeliveryMethod(e.target.value))}>
             {Object.entries(deliveryMethods).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select></label>
+          {delivery && <label>物流公司<select value={logisticsCompany} disabled={!currentCustomer || busy}
+            onChange={e => change(() => setLogisticsCompany(e.target.value))}>
+            <option value="">{logisticsState.required ? '请选择' : '未选择'}</option>
+            {logisticsChoices(logistics.options, logisticsCompany).map(option => <option key={option.value}
+              value={option.value} disabled={option.historical}>{option.label}</option>)}
+          </select></label>}
+          {delivery && logisticsNoticeState.text && <div className={'wide-field business-type-notice logistics-company-notice is-' + logisticsNoticeState.tone}
+            role={logisticsNoticeState.tone === 'error' ? 'alert' : 'status'}>
+            {logisticsNoticeState.text}
+            {logisticsNoticeState.retry && <button type="button" className="text-button"
+              disabled={logistics.loading}
+              onClick={() => setLogisticsRefresh(value => value + 1)}>重试</button>}
+          </div>}
           <label>运费承担方式<select value={freightMode} disabled={!currentCustomer || busy}
             onChange={e => change(() => setFreightMode(e.target.value))}>
             <option value="">未选择</option>
@@ -1234,7 +1281,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
   const noticeLine = (errorAction || notice) && <p className={'inline-alert ' + (errorAction ? 'error' : 'success')} role={errorAction ? 'alert' : 'status'}>{errorAction || notice}</p>
   // 摘要区分组展示：空组不渲染，智邦合同状态归一为 number / uncertain / pending。
   const hasDeliveryInfo = Boolean(snapshot.header.recipient || snapshot.header.recipient_phone
-    || snapshot.delivery_method || snapshot.address)
+    || snapshot.delivery_method || snapshot.address || snapshot.logistics_company)
   const contractMeta = order.zhibang_number
     ?? (order.contract_submitted ? 'uncertain' : (order.state === 'approved' ? 'pending' : ''))
   const summaryHead = dialog
@@ -1289,6 +1336,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
             {snapshot.header.recipient && <div className="detail-field"><dt>收货人</dt><dd>{snapshot.header.recipient}</dd></div>}
             {snapshot.header.recipient_phone && <div className="detail-field"><dt>收货电话</dt><dd>{snapshot.header.recipient_phone}</dd></div>}
             {snapshot.delivery_method && <div className="detail-field"><dt>交付方式</dt><dd>{deliveryMethods[snapshot.delivery_method]}</dd></div>}
+            {snapshot.logistics_company && <div className="detail-field"><dt>物流公司</dt><dd>{snapshot.logistics_company}</dd></div>}
             {snapshot.address && <div className="detail-field is-wide"><dt>收货地址</dt><dd>{snapshot.address}</dd></div>}
           </dl>
         </section>}

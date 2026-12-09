@@ -31,6 +31,9 @@ struct Draft {
     delivery_method: Option<DeliveryMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     freight_mode: Option<String>,
+    /// 整单物流公司（仅送货单）；旧草稿没有该字段时为 None，可正常读取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    logistics_company: Option<String>,
     remark: String,
     items: Vec<Item>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +59,13 @@ impl Draft {
             .is_some_and(|mode| !FREIGHT_MODES.contains(&mode))
         {
             return Err(Error::bad("运费承担方式无效，请重新选择"));
+        }
+        if self.logistics_company.as_deref().is_some_and(|company| {
+            company.trim().is_empty()
+                || company.trim().chars().count() > 50
+                || company.chars().any(char::is_control)
+        }) {
+            return Err(Error::bad("物流公司无效，请重新选择"));
         }
         let mut row_identities = HashSet::new();
         for (index, item) in self.items.iter().enumerate() {
@@ -196,6 +206,10 @@ pub(super) async fn save(
         revision,
         mut draft,
     } = input;
+    // 自提单不保留物流公司：不显示、不提交，草稿也不留存。
+    if draft.delivery_method == Some(DeliveryMethod::Pickup) {
+        draft.logistics_company = None;
+    }
     draft.validate()?;
     if let Some(terms) = &draft.manual_terms {
         terms.validate(&identity, &draft.items)?;

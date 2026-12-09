@@ -23,7 +23,7 @@ pub(super) const BUSINESS_TYPE_DBNAME: &str = "sysIcusIInheritIdIidI4102";
 ///
 /// 新增同类“仅 Bridge”列时，把它加到这里，并在 `DetailFields::bridge_only_field`
 /// 里补上逻辑键到配置键的映射；不要只改写入列表。
-const BRIDGE_ONLY_DETAIL_KEYS: [&str; 6] = [
+const BRIDGE_ONLY_DETAIL_KEYS: [&str; 7] = [
     "freight_unit",
     "freight_total",
     "rebate_unit",
@@ -32,6 +32,8 @@ const BRIDGE_ONLY_DETAIL_KEYS: [&str; 6] = [
     // 4089「优惠政策」已改为单行文本，但 contract/add 仍会静默丢弃所有
     // sysIcusIInheritIdIidI* 明细列，只能经 Bridge 合同修改页补写。
     "discount_policy",
+    // 4023「物流公司」：整单一个值逐行写入，同样只能经 Bridge 合同修改页补写。
+    "logistics_company",
 ];
 
 /// 保存新配置时的严格错误：Bridge 合同修改页要求每行业务类型非空。
@@ -71,6 +73,9 @@ pub(super) struct DetailContext<'a> {
     pub freight_mode: Option<&'a str>,
     /// 行级返利（分）：按快照返利口径计算；搭赠行为 None。
     pub line_rebate_cents: Option<i64>,
+    /// 整单物流公司名称（4023）：送货时来自智邦档案，自提为 None；
+    /// 合同明细每行写同一个值。
+    pub logistics_company: Option<&'a str>,
 }
 
 /// Bridge 明细保存里被跳过或需留意的列：列名写错时没有这条信息，回读只会
@@ -177,6 +182,7 @@ impl DetailFields {
             "rebate_total" => self.rebate_total.as_deref(),
             "freight_pay_mode" => self.freight_pay_mode.as_deref(),
             "discount_policy" => self.discount_policy.as_deref(),
+            "logistics_company" => self.logistics_company.as_deref(),
             _ => None,
         }
     }
@@ -604,6 +610,7 @@ impl Settings {
             || self.detail_fields.freight_total.is_some()
             || self.detail_fields.freight_pay_mode.is_some()
             || self.detail_fields.discount_policy.is_some()
+            || self.detail_fields.logistics_company.is_some()
     }
 
     /// 该智邦明细键是否经 Bridge 老版「合同修改」页补写。
@@ -626,7 +633,7 @@ impl Settings {
     }
 
     /// 行级 Bridge 写入值：与 `detail_values` 同一口径的两位小数文本。
-    /// 物流公司暂无数据源，映射保留但不写入值。
+    /// 物流公司是整单一个值（名称），映射后每行写同一个值。
     ///
     /// 合计列不是智邦公式列：生产实测 4091/4093 写入什么就回读什么，智邦不会
     /// 按「数量 × 单件」重算。因此 4091 必须由本系统按快照行运费写全，
@@ -685,6 +692,16 @@ impl Settings {
             (
                 self.detail_fields.discount_policy.as_ref(),
                 line.discount_policy_text().map(str::to_owned),
+            ),
+            // 4023 物流公司：整单一个值，每行写同一个名称；没选就不占位。
+            (
+                self.detail_fields.logistics_company.as_ref(),
+                snapshot
+                    .logistics_company
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|company| !company.is_empty())
+                    .map(str::to_owned),
             ),
         ] {
             if let (Some(field), Some(value)) = (field, value) {
@@ -1057,8 +1074,12 @@ impl Settings {
                 .as_ref()
                 .and(context.freight_mode)
                 .and_then(non_empty_text),
-            // logistics_company：本地快照无物流公司数据源，映射保留但恒无值。
-            logistics_company: None,
+            // 物流公司是整单值：映射了 4023 且有值才显示/写入。
+            logistics_company: fields
+                .logistics_company
+                .as_ref()
+                .and(context.logistics_company)
+                .and_then(non_empty_text),
         }
     }
 
@@ -1241,6 +1262,16 @@ impl Settings {
         }
         if snapshot.discount_cents > 0 && self.detail_discount.is_none() {
             return Err(Error::bad("智邦合同尚未映射明细优惠字段"));
+        }
+        // 选了物流公司就必须配置 4023 映射：不能静默丢掉这个整单值。
+        if snapshot
+            .logistics_company
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|company| !company.is_empty())
+            && self.detail_fields.logistics_company.is_none()
+        {
+            return Err(Error::bad("智邦合同尚未映射物流公司明细字段"));
         }
         if header.invoice_plan == super::InvoicePlan::Deferred
             && self.deferred_invoice_mode.is_none()
@@ -2075,6 +2106,7 @@ mod tests {
         let context = super::DetailContext {
             freight_mode: None,
             line_rebate_cents: Some(100),
+            logistics_company: None,
         };
         // 3 件、行返利 100 分：单件四舍五入 33 分，合计保留快照原值 100 分。
         let values = settings.detail_values(&three, &context);
@@ -2100,6 +2132,7 @@ mod tests {
         let context = super::DetailContext {
             freight_mode: None,
             line_rebate_cents: Some(3000),
+            logistics_company: None,
         };
         let values = settings.detail_values(&two, &context);
         assert_eq!(values.rebate_unit_cents, Some(1500));
@@ -2153,6 +2186,7 @@ mod tests {
         let context = super::DetailContext {
             freight_mode: None,
             line_rebate_cents: Some(100),
+            logistics_company: None,
         };
         let detail = super::ContractDetail::derive(Some(&settings), &line, &context);
         assert!(detail.configured, "已配置映射时必须标记 configured");
@@ -2212,6 +2246,7 @@ mod tests {
             &super::DetailContext {
                 freight_mode: None,
                 line_rebate_cents: None,
+                logistics_company: None,
             },
         );
         assert_eq!(detail.business_type.as_deref(), Some("赠送"));
@@ -2235,6 +2270,7 @@ mod tests {
             &super::DetailContext {
                 freight_mode: None,
                 line_rebate_cents: None,
+                logistics_company: None,
             },
         );
         assert_eq!(detail.rebate_unit_cents, Some(0));
@@ -2250,6 +2286,7 @@ mod tests {
         let context = super::DetailContext {
             freight_mode: Some("客户承担公司代付"),
             line_rebate_cents: Some(0),
+            logistics_company: None,
         };
         let detail = super::ContractDetail::derive(Some(&settings), &freight, &context);
         assert_eq!(detail.freight_unit_cents, Some(400));
@@ -2298,6 +2335,7 @@ mod tests {
         let context = super::DetailContext {
             freight_mode: Some("公司承担公司自付"),
             line_rebate_cents: Some(100),
+            logistics_company: None,
         };
         let unset = super::ContractDetail::derive(None, &line, &context);
         assert!(!unset.configured);
@@ -2334,6 +2372,7 @@ mod tests {
         let context = super::DetailContext {
             freight_mode: Some("公司承担公司自付"),
             line_rebate_cents: Some(100),
+            logistics_company: None,
         };
         let partial = settings_with_detail_fields(json!({
             "business_type": "sysIcusIInheritIdIidI4102",
@@ -2368,6 +2407,7 @@ mod tests {
         let context = super::DetailContext {
             freight_mode: Some("客户承担客户自付"),
             line_rebate_cents: Some(240),
+            logistics_company: None,
         };
         let mut payload = json!({});
         settings.fill_detail_fields(&mut payload, &sale_line, &context);
@@ -2394,6 +2434,7 @@ mod tests {
         let gift_context = super::DetailContext {
             freight_mode: None,
             line_rebate_cents: None,
+            logistics_company: None,
         };
         let mut gift_payload = json!({});
         settings.fill_detail_fields(&mut gift_payload, &gift_line, &gift_context);
@@ -2529,6 +2570,7 @@ mod tests {
         let context = super::DetailContext {
             freight_mode: None,
             line_rebate_cents: Some(480),
+            logistics_company: None,
         };
         let mut payload = json!({});
         settings.fill_detail_fields(&mut payload, &line, &context);
@@ -2637,6 +2679,7 @@ mod tests {
             &super::DetailContext {
                 freight_mode: None,
                 line_rebate_cents: None,
+                logistics_company: None,
             },
         );
         // 物流公司、运费支付方式、运费没有数据源：报文里不出现这些键。
@@ -2672,6 +2715,180 @@ mod tests {
             "IsGift": "否"
         }]});
         assert!(settings.bridged_detail_conflicts(&saved, &rows).is_empty());
+    }
+
+    fn logistics_settings() -> Settings {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"] = json!({
+            "business_type": "sysIcusIInheritIdIidI4102",
+            "logistics_company": "sysIcusIInheritIdIidI4023"
+        });
+        Settings::configure(Some(config.to_string()))
+            .unwrap()
+            .unwrap()
+    }
+
+    /// 物流公司 4023：整单一个值写进合同明细每行（销售行与搭赠行同值），
+    /// 但只能经 Bridge 合同修改页补写，绝不能出现在 contract/add 报文里。
+    #[test]
+    fn logistics_company_is_written_to_every_bridge_row_and_never_to_add() {
+        let settings = logistics_settings();
+        let sale = snapshot_line(json!({
+            "product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "公斤",
+            "quantity": 2, "price_cents": 1200, "gift": false,
+            "policy": Value::Null, "source_product_id": Value::Null,
+            "freight_cents": 0
+        }));
+        let gift = snapshot_line(json!({
+            "product_id": 2, "code": "TEST-B", "name": "搭赠商品", "unit": "箱",
+            "quantity": 3, "price_cents": 0, "gift": true,
+            "policy": "买10送1", "source_product_id": 1,
+            "freight_cents": 0
+        }));
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "logistics_company": "顺丰速运",
+            "rebate_bps": 0, "total_cents": 2400, "lines": [sale, gift]
+        }))
+        .unwrap();
+        assert_eq!(
+            settings.mapped_detail_labels(),
+            vec![
+                ("业务类型", "sysIcusIInheritIdIidI4102"),
+                ("物流公司", "sysIcusIInheritIdIidI4023"),
+            ]
+        );
+        for line in &snapshot.lines {
+            let context = super::DetailContext {
+                freight_mode: None,
+                line_rebate_cents: None,
+                logistics_company: snapshot.logistics_company.as_deref(),
+            };
+            // 开单页预览与写入同源：两行都看到整单的物流公司。
+            assert_eq!(
+                settings
+                    .detail_values(line, &context)
+                    .logistics_company
+                    .as_deref(),
+                Some("顺丰速运")
+            );
+            let mut payload = json!({});
+            settings.fill_detail_fields(&mut payload, line, &context);
+            assert!(
+                payload.get("sysIcusIInheritIdIidI4023").is_none(),
+                "4023 只能走 Bridge，不能进 contract/add"
+            );
+        }
+
+        let detail = json!({"contractlist": [
+            {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "公斤", "Num": 2},
+            {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 3}
+        ]});
+        let rows = settings.detail_row_updates(&detail, &snapshot);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.fields["sysIcusIInheritIdIidI4023"], "顺丰速运");
+        }
+        assert_eq!(rows[0].business_type, "正常");
+        assert_eq!(rows[1].business_type, "赠送");
+
+        // 回读同值：无告警；缺键/空串/值不一致分别报三态。
+        let saved = json!({"contractlist": [
+            {"Id": 64, "sysIcusIInheritIdIidI4102": "正常",
+             "sysIcusIInheritIdIidI4023": "顺丰速运"},
+            {"Id": 65, "sysIcusIInheritIdIidI4102": "赠送",
+             "sysIcusIInheritIdIidI4023": "顺丰速运"}
+        ]});
+        assert!(settings.bridged_detail_conflicts(&saved, &rows).is_empty());
+
+        let missing = json!({"contractlist": [
+            {"Id": 64, "sysIcusIInheritIdIidI4102": "正常"},
+            {"Id": 65, "sysIcusIInheritIdIidI4102": "赠送",
+             "sysIcusIInheritIdIidI4023": "顺丰速运"}
+        ]});
+        assert!(
+            settings
+                .bridged_detail_conflicts(&missing, &rows)
+                .contains(&(
+                    "detail_field_missing",
+                    "物流公司",
+                    "sysIcusIInheritIdIidI4023"
+                ))
+        );
+
+        let empty = json!({"contractlist": [
+            {"Id": 64, "sysIcusIInheritIdIidI4102": "正常",
+             "sysIcusIInheritIdIidI4023": ""},
+            {"Id": 65, "sysIcusIInheritIdIidI4102": "赠送",
+             "sysIcusIInheritIdIidI4023": "顺丰速运"}
+        ]});
+        assert!(settings.bridged_detail_conflicts(&empty, &rows).contains(&(
+            "detail_field_empty",
+            "物流公司",
+            "sysIcusIInheritIdIidI4023"
+        )));
+
+        let different = json!({"contractlist": [
+            {"Id": 64, "sysIcusIInheritIdIidI4102": "正常",
+             "sysIcusIInheritIdIidI4023": "京东物流"},
+            {"Id": 65, "sysIcusIInheritIdIidI4102": "赠送",
+             "sysIcusIInheritIdIidI4023": "顺丰速运"}
+        ]});
+        assert!(
+            settings
+                .bridged_detail_conflicts(&different, &rows)
+                .contains(&("detail_field", "物流公司", "sysIcusIInheritIdIidI4023"))
+        );
+
+        // 没选物流公司：Bridge 行里不出现 4023，也不占位。
+        let without: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 0,
+            "lines": [{"product_id": 1, "code": "TEST-A", "name": "测试商品",
+                       "unit": "公斤", "quantity": 2, "price_cents": 1200, "gift": false}]
+        }))
+        .unwrap();
+        let rows = settings.detail_row_updates(
+            &json!({"contractlist": [
+                {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "公斤", "Num": 2}
+            ]}),
+            &without,
+        );
+        assert!(!rows[0].fields.contains_key("sysIcusIInheritIdIidI4023"));
+    }
+
+    /// 选了物流公司却没映射 4023：提交前必须明确拒绝，不能静默丢整单值。
+    #[test]
+    fn unmapped_logistics_company_is_rejected_before_submit() {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_fields"] = json!({
+            "points": "Points",
+            "business_type": "sysIcusIInheritIdIidI4102"
+        });
+        let settings = Settings::configure(Some(config.to_string()))
+            .unwrap()
+            .unwrap();
+        let mut snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "logistics_company": "顺丰速运",
+            "rebate_bps": 0, "total_cents": 1200,
+            "header": {"invoice_type": "不开票", "invoice_tax_rate": 0},
+            "lines": [{"product_id": 1, "code": "TEST-A", "name": "测试商品",
+                       "unit": "公斤", "quantity": 2, "price_cents": 1200, "gift": false}]
+        }))
+        .unwrap();
+        let error = settings
+            .validate_order_mappings(&snapshot)
+            .expect_err("未映射 4023 必须拒绝");
+        assert_eq!(error.1, "智邦合同尚未映射物流公司明细字段");
+
+        // 自提/未选值不触发该检查。
+        snapshot.logistics_company = None;
+        settings
+            .validate_order_mappings(&snapshot)
+            .expect("没有物流公司时不应要求 4023 映射");
     }
 
     #[test]
@@ -2739,6 +2956,7 @@ mod tests {
                 &super::DetailContext {
                     freight_mode: None,
                     line_rebate_cents: None,
+                    logistics_company: None,
                 },
             );
             assert_eq!(detail.business_type.as_deref(), Some(expected));
@@ -2749,6 +2967,7 @@ mod tests {
                 &super::DetailContext {
                     freight_mode: None,
                     line_rebate_cents: None,
+                    logistics_company: None,
                 },
             );
             assert_eq!(payload[BUSINESS_TYPE_DBNAME], expected);
@@ -2817,6 +3036,7 @@ mod tests {
             &super::DetailContext {
                 freight_mode: None,
                 line_rebate_cents: None,
+                logistics_company: None,
             },
         );
         assert_eq!(sent_row[BUSINESS_TYPE_DBNAME], "促销");
@@ -2851,6 +3071,7 @@ mod tests {
         let context = super::DetailContext {
             freight_mode: None,
             line_rebate_cents: Some(0),
+            logistics_company: None,
         };
         let mut payload = json!({});
         settings.fill_detail_fields(&mut payload, &sale, &context);
@@ -3137,6 +3358,7 @@ mod tests {
             &super::DetailContext {
                 freight_mode: None,
                 line_rebate_cents: None,
+                logistics_company: None,
             },
         );
         assert!(payload.get("sysIcusIInheritIdIidI4090").is_none());
@@ -3312,6 +3534,7 @@ mod tests {
         let context = super::DetailContext {
             freight_mode: None,
             line_rebate_cents: None,
+            logistics_company: None,
         };
         let mut payload = json!({});
         settings.fill_detail_fields(&mut payload, &line, &context);
