@@ -233,6 +233,7 @@ async fn document_invoice_type_is_chosen_per_order_and_ignores_product_tax_field
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
         freight_mode: None,
+        logistics_company: None,
         draft: None,
         manual_terms: None,
         expected: None,
@@ -969,6 +970,7 @@ async fn default_unit_missing_price_is_rejected_not_turned_into_gift() {
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
         freight_mode: None,
+        logistics_company: None,
         draft: None,
         manual_terms: None,
         expected: None,
@@ -1170,6 +1172,7 @@ async fn item_gift_stays_in_items_for_restore() {
         address: input.address.clone(),
         delivery_method: input.delivery_method,
         freight_mode: input.freight_mode.clone(),
+        logistics_company: None,
         draft: None,
         manual_terms: None,
         expected: None,
@@ -1288,6 +1291,7 @@ async fn unit_scheme_price_wins_for_selected_unit() {
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
         freight_mode: None,
+        logistics_company: None,
         manual_terms: None,
         draft: None,
         expected: None,
@@ -1448,6 +1452,7 @@ async fn unit_pricing_branches_honor_selected_units() {
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
         freight_mode: None,
+        logistics_company: None,
         draft: None,
         manual_terms: None,
         expected: None,
@@ -1572,6 +1577,7 @@ async fn equal_unit_price_still_records_catalog_source() {
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
         freight_mode: None,
+        logistics_company: None,
         manual_terms: None,
         draft: None,
         expected: None,
@@ -1671,6 +1677,7 @@ async fn auto_gift_line_uses_gift_product_default_unit() {
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
         freight_mode: None,
+        logistics_company: None,
         manual_terms: None,
         draft: None,
         expected: None,
@@ -3832,6 +3839,7 @@ async fn created_orders_use_daily_system_numbers_and_ignore_client_value() {
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
         freight_mode: None,
+        logistics_company: None,
         draft: None,
         manual_terms: None,
         expected: None,
@@ -5963,8 +5971,28 @@ fn business_type_options_response() -> Value {
     })
 }
 
+fn logistics_companies_response() -> Value {
+    json!({
+        "ok": true,
+        "count": 5,
+        "enabled_count": 3,
+        "companies": [
+            {"id": 11, "name": "顺丰速运", "code": "SF", "importance": 1, "enabled": true, "manual": false, "connected": true},
+            {"id": 12, "name": "京东物流", "code": "JD", "importance": 2, "enabled": true, "manual": false, "connected": true},
+            {"id": 13, "name": "自有车队", "code": "SELF", "importance": 3, "enabled": true, "manual": true, "connected": false},
+            {"id": 14, "name": "已停用物流", "code": "OLD", "importance": 9, "enabled": false, "manual": false, "connected": false},
+            {"id": 15, "name": "   ", "code": "BLANK", "importance": 9, "enabled": true, "manual": false, "connected": false}
+        ],
+        "fetched_at": "2026-12-09T21:00:00+08:00",
+        "stale": false
+    })
+}
+
 fn two_product_unit_catalog() -> Catalog {
     catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/logistics-companies") {
+            return Ok((StatusCode::OK, logistics_companies_response()));
+        }
         if path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options") {
             return Ok((StatusCode::OK, business_type_options_response()));
         }
@@ -6043,6 +6071,7 @@ fn two_line_input(unit_ids: [Option<i64>; 2]) -> OrderInput {
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
         freight_mode: None,
+        logistics_company: None,
         draft: None,
         manual_terms: None,
         expected: None,
@@ -6742,6 +6771,7 @@ async fn same_product_sale_and_item_gift_keep_manual_price_on_restore() {
         address: input.address.clone(),
         delivery_method: input.delivery_method,
         freight_mode: input.freight_mode.clone(),
+        logistics_company: None,
         draft: None,
         manual_terms: snapshot.manual_terms.clone(),
         expected: None,
@@ -7113,6 +7143,7 @@ async fn all_gift_order_stays_in_items_and_can_restore() {
         address: input.address.clone(),
         delivery_method: input.delivery_method,
         freight_mode: input.freight_mode.clone(),
+        logistics_company: None,
         draft: None,
         manual_terms: None,
         expected: None,
@@ -8912,6 +8943,7 @@ fn unit_rule_input(items: Vec<Item>) -> OrderInput {
         address: String::new(),
         delivery_method: Some(DeliveryMethod::Pickup),
         freight_mode: None,
+        logistics_company: None,
         manual_terms: None,
         draft: None,
         expected: None,
@@ -10525,4 +10557,584 @@ async fn copy_and_resubmit_keep_business_type_rebate_and_gift_rules() {
         business_type_rules_summary(&quote),
         "退回重提后返利与搭赠结论不变"
     );
+}
+
+// 物流公司下拉：Bridge 档案接口的 300 秒缓存、refresh 透传、失败降级与取值校验。
+static LOGISTICS_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOGISTICS_REFRESH_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static LOGISTICS_BRIDGE_DOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+// 这些用例共享上面的计数器与开关，必须串行执行，避免并行测试互相重置状态。
+static LOGISTICS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn logistics_transport(path: &str, _: Value) -> Result<(StatusCode, Value)> {
+    use std::sync::atomic::Ordering;
+    assert!(
+        path.starts_with("/v1/logistics-companies?enabled_only=1"),
+        "意外的 Bridge 路径：{path}"
+    );
+    if path.ends_with("refresh=1") {
+        LOGISTICS_REFRESH_CALLS.fetch_add(1, Ordering::SeqCst);
+    } else {
+        LOGISTICS_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    if LOGISTICS_BRIDGE_DOWN.load(Ordering::SeqCst) {
+        return Err(Error(
+            StatusCode::BAD_GATEWAY,
+            "Bridge 未部署物流公司接口".into(),
+        ));
+    }
+    let mut response = logistics_companies_response();
+    response["fetched_at"] = json!(if path.ends_with("refresh=1") {
+        "2026-12-09T22:00:00+08:00"
+    } else {
+        "2026-12-09T21:00:00+08:00"
+    });
+    Ok((StatusCode::OK, response))
+}
+
+#[tokio::test]
+async fn logistics_companies_cache_degrades_and_passes_refresh_through() {
+    use std::sync::atomic::Ordering;
+    let _guard = LOGISTICS_TEST_LOCK.lock().await;
+    LOGISTICS_CALLS.store(0, Ordering::SeqCst);
+    LOGISTICS_REFRESH_CALLS.store(0, Ordering::SeqCst);
+    LOGISTICS_BRIDGE_DOWN.store(false, Ordering::SeqCst);
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: Some("zb-token".into()),
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let customer = auth
+        .issue(Identity {
+            username: "shop-1".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: auth::AccountAccess {
+                customer_id: Some(1),
+            },
+        })
+        .await;
+    let catalog = catalog::test_catalog(logistics_transport);
+    catalog.set_logistics_companies_failure_ttl(15);
+    // 本用例验证 refresh 透传，关掉限频；限频另有专门用例。
+    catalog.set_logistics_companies_refresh_interval(0);
+    let router = app(
+        AppState {
+            db,
+            catalog: catalog.clone(),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let cookie = format!("sales_session={token}");
+    let customer_cookie = format!("sales_session={customer}");
+
+    // 首次请求打 Bridge；只返回启用的公司，停用和空名行被过滤。
+    let first = body_json(
+        respond_with_cookie(&router, "/api/logistics-companies", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(
+        first["options"],
+        json!([
+            {"value": "顺丰速运", "label": "顺丰速运"},
+            {"value": "京东物流", "label": "京东物流"},
+            {"value": "自有车队", "label": "自有车队"}
+        ])
+    );
+    assert_eq!(first["fetched_at"], "2026-12-09T21:00:00+08:00");
+    assert_eq!(first.get("stale"), None);
+    assert_eq!(first.get("degraded"), None);
+    let second = body_json(
+        respond_with_cookie(&router, "/api/logistics-companies", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(second, first);
+    assert_eq!(LOGISTICS_CALLS.load(Ordering::SeqCst), 1);
+
+    // TTL 到期后重新打 Bridge（默认 300 秒，这里压到 0 触发重取）。
+    catalog.set_logistics_companies_ttl(0);
+    let refetched = body_json(
+        respond_with_cookie(&router, "/api/logistics-companies", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(refetched, first);
+    assert_eq!(LOGISTICS_CALLS.load(Ordering::SeqCst), 2);
+
+    // refresh=1 绕过缓存并透传 Bridge。
+    let refreshed = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/logistics-companies?refresh=1",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(refreshed["fetched_at"], "2026-12-09T22:00:00+08:00");
+    assert_eq!(LOGISTICS_REFRESH_CALLS.load(Ordering::SeqCst), 1);
+
+    // Bridge 故障：保留上次成功值并标 stale:true，HTTP 仍 200。
+    LOGISTICS_BRIDGE_DOWN.store(true, Ordering::SeqCst);
+    let stale = respond_with_cookie(
+        &router,
+        "/api/logistics-companies?refresh=1",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::OK);
+    let stale = body_json(stale).await;
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["fetched_at"], "2026-12-09T22:00:00+08:00");
+    assert_eq!(stale["options"].as_array().unwrap().len(), 3);
+    assert!(stale["degraded"].is_null() || stale.get("degraded").is_none());
+
+    // 与业务类型选项一致：客户账号不提供物流公司下拉，读接口要求员工权限。
+    let denied = respond_with_cookie(
+        &router,
+        "/api/logistics-companies",
+        None,
+        Some(&customer_cookie),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn logistics_companies_degrade_to_empty_list_when_bridge_never_succeeded() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let router = app(
+        AppState {
+            db,
+            catalog: catalog::test_catalog(|_, _| {
+                Err(Error(StatusCode::NOT_FOUND, "Bridge 未提供该接口".into()))
+            }),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let cookie = format!("sales_session={token}");
+    let response =
+        respond_with_cookie(&router, "/api/logistics-companies", None, Some(&cookie)).await;
+    // 从没成功过也不能 5xx 挡开单：空列表 + degraded，前端只提示不阻断。
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body["options"], json!([]));
+    assert!(body.get("stale").is_none());
+}
+
+/// 空档案按失败处理（回退上次成功值或降级），不能把「没有公司」当成可用列表。
+#[tokio::test]
+async fn empty_logistics_archive_is_a_degraded_failure() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let router = app(
+        AppState {
+            db,
+            catalog: catalog::test_catalog(|path, _| {
+                assert!(path.starts_with("/v1/logistics-companies"));
+                Ok((StatusCode::OK, json!({"ok": true, "companies": []})))
+            }),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let cookie = format!("sales_session={token}");
+    let body = body_json(
+        respond_with_cookie(&router, "/api/logistics-companies", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(body["degraded"], true);
+    assert_eq!(body["options"], json!([]));
+}
+
+fn delivery_input(company: &str) -> OrderInput {
+    let mut input = two_line_input([Some(368), Some(368)]);
+    input.delivery_method = Some(DeliveryMethod::Delivery);
+    input.address = "上海市测试路 1 号".into();
+    input.logistics_company = Some(company.into());
+    input
+}
+
+#[tokio::test]
+async fn logistics_company_is_stored_on_delivery_and_cleared_on_pickup() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let snapshot = calculate(
+        &state,
+        &identity,
+        &delivery_input("顺丰速运"),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.1));
+    assert_eq!(snapshot.logistics_company.as_deref(), Some("顺丰速运"));
+
+    // 自提：前端不显示也不提交，后端仍防御性清空。
+    let mut pickup = delivery_input("顺丰速运");
+    pickup.delivery_method = Some(DeliveryMethod::Pickup);
+    pickup.address.clear();
+    let snapshot = calculate(&state, &identity, &pickup, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.1));
+    assert_eq!(snapshot.logistics_company, None);
+
+    // 旧请求没有该字段：快照同样为空。
+    let mut legacy = delivery_input("");
+    legacy.logistics_company = None;
+    let snapshot = calculate(&state, &identity, &legacy, catalog::CatalogRead::Cached)
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.1));
+    assert_eq!(snapshot.logistics_company, None);
+}
+
+#[tokio::test]
+async fn logistics_company_outside_the_archive_is_rejected() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let error = calculate(
+        &state,
+        &identity,
+        &delivery_input("不存在的物流"),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .err()
+    .expect("不在档案内的物流公司必须拒绝");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.1,
+        "物流公司「不存在的物流」不在智邦当前档案内，请重新选择"
+    );
+
+    // 长度超过 50 字与控制字符在进入选项校验前就拒绝。
+    let too_long = "物".repeat(51);
+    let error = calculate(
+        &state,
+        &identity,
+        &delivery_input(&too_long),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .err()
+    .expect("超长物流公司必须拒绝");
+    assert_eq!(error.1, "物流公司不可超过 50 字");
+    let error = calculate(
+        &state,
+        &identity,
+        &delivery_input("顺丰\u{7}速运"),
+        catalog::CatalogRead::Cached,
+    )
+    .await
+    .err()
+    .expect("控制字符必须拒绝");
+    assert_eq!(error.1, "物流公司包含控制字符，请重新选择");
+}
+
+#[tokio::test]
+async fn logistics_company_is_accepted_when_the_archive_is_unavailable() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db,
+        catalog: catalog::test_catalog(|path, _| {
+            assert!(path.starts_with("/v1/logistics-companies"));
+            Err(Error(StatusCode::NOT_FOUND, "Bridge 未提供该接口".into()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    // Bridge 不可用/未部署时列表降级：允许保留已选值，不因无法校验而阻断开单。
+    validate_logistics_company_value(&state, Some("临时手填物流"))
+        .await
+        .unwrap();
+    validate_logistics_company_value(&state, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn draft_round_trips_logistics_company_and_legacy_body_still_loads() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    let header = json!({"invoice_type": "模拟票据", "invoice_tax_rate": 13});
+    let item = json!({
+        "product_id": 1, "quantity": 2, "name": "荞麦窝窝头",
+        "code": "DEMO-001", "unit": "件"
+    });
+    let id = Uuid::new_v4().to_string();
+    let path = format!("/api/order-drafts/{id}");
+    let saved = body_json(
+        put_with_cookie(
+            &router,
+            &path,
+            json!({
+                "revision": null,
+                "draft": {
+                    "header": header,
+                    "customer_id": 1, "customer_name": "禾川商贸（演示）", "address": "上海测试路 1 号",
+                    "delivery_method": "delivery", "freight_mode": null,
+                    "logistics_company": "顺丰速运", "remark": "",
+                    "items": [item], "manual_terms": null
+                }
+            }),
+            &cookie,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(saved["draft"]["logistics_company"], "顺丰速运");
+
+    // 自提草稿不保留物流公司。
+    let pickup_id = Uuid::new_v4().to_string();
+    let pickup = body_json(
+        put_with_cookie(
+            &router,
+            &format!("/api/order-drafts/{pickup_id}"),
+            json!({
+                "revision": null,
+                "draft": {
+                    "header": header,
+                    "customer_id": 1, "customer_name": "禾川商贸（演示）", "address": "",
+                    "delivery_method": "pickup", "freight_mode": null,
+                    "logistics_company": "顺丰速运", "remark": "",
+                    "items": [item], "manual_terms": null
+                }
+            }),
+            &cookie,
+        )
+        .await,
+    )
+    .await;
+    assert!(pickup["draft"].get("logistics_company").is_none());
+
+    // 超长值拒绝。
+    let rejected = put_with_cookie(
+        &router,
+        &format!("/api/order-drafts/{}", Uuid::new_v4()),
+        json!({
+            "revision": null,
+            "draft": {
+                "header": header,
+                "customer_id": 1, "customer_name": "禾川商贸（演示）", "address": "",
+                "delivery_method": "delivery", "freight_mode": null,
+                "logistics_company": "物".repeat(51), "remark": "",
+                "items": [item], "manual_terms": null
+            }
+        }),
+        &cookie,
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    // 旧草稿没有该字段也能读、能再保存。
+    let legacy_id = Uuid::new_v4().to_string();
+    let legacy = json!({
+        "customer_id": 1, "customer_name": "旧客户", "address": "", "remark": "",
+        "items": [{"product_id": 1, "quantity": 1, "name": "荞麦窝窝头",
+                   "code": "DEMO-001", "unit": "件"}]
+    });
+    sqlx::query("INSERT INTO order_drafts(id,owner,revision,updated_at,body) VALUES(?,?,?,?,?)")
+        .bind(&legacy_id)
+        .bind("tester")
+        .bind(Uuid::new_v4().to_string())
+        .bind("2026-12-01T00:00:00+08:00")
+        .bind(legacy.to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+    let legacy_path = format!("/api/order-drafts/{legacy_id}");
+    let loaded =
+        body_json(respond_with_cookie(&router, &legacy_path, None, Some(&cookie)).await).await;
+    assert!(loaded["draft"].get("logistics_company").is_none());
+    let resaved = put_with_cookie(
+        &router,
+        &legacy_path,
+        json!({"revision": loaded["revision"], "draft": legacy}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(resaved.status(), StatusCode::OK);
+}
+
+/// P1-1：`refresh=1` 在限频窗口内按普通读处理，不重复打 Bridge。
+#[tokio::test]
+async fn forced_refresh_is_rate_limited() {
+    use std::sync::atomic::Ordering;
+    let _guard = LOGISTICS_TEST_LOCK.lock().await;
+    LOGISTICS_CALLS.store(0, Ordering::SeqCst);
+    LOGISTICS_REFRESH_CALLS.store(0, Ordering::SeqCst);
+    LOGISTICS_BRIDGE_DOWN.store(false, Ordering::SeqCst);
+    let (state, _) = two_product_state(catalog::test_catalog(logistics_transport)).await;
+    state.catalog.set_logistics_companies_refresh_interval(60);
+    let first = logistics_companies_for_state(&state, false).await;
+    assert!(!first.degraded);
+    assert_eq!(LOGISTICS_CALLS.load(Ordering::SeqCst), 1);
+
+    let refreshed = logistics_companies_for_state(&state, true).await;
+    assert!(refreshed.from_upstream);
+    assert_eq!(LOGISTICS_REFRESH_CALLS.load(Ordering::SeqCst), 1);
+
+    // 紧接着再强制刷新：限频窗口内按普通读处理，直接返回缓存。
+    let limited = logistics_companies_for_state(&state, true).await;
+    assert!(!limited.from_upstream, "限频窗口内不应真打 Bridge");
+    assert_eq!(LOGISTICS_REFRESH_CALLS.load(Ordering::SeqCst), 1);
+
+    // 限频窗口为 0 后才允许强制刷新。
+    state.catalog.set_logistics_companies_refresh_interval(0);
+    let refreshed_again = logistics_companies_for_state(&state, true).await;
+    assert!(refreshed_again.from_upstream);
+    assert_eq!(LOGISTICS_REFRESH_CALLS.load(Ordering::SeqCst), 2);
+}
+
+/// P2-B：连续失败时负缓存退避，但窗口过期后必须重新抓取（不能永久降级）。
+#[tokio::test]
+async fn logistics_failures_are_retried_after_negative_cache_expires() {
+    use std::sync::atomic::Ordering;
+    let _guard = LOGISTICS_TEST_LOCK.lock().await;
+    LOGISTICS_CALLS.store(0, Ordering::SeqCst);
+    LOGISTICS_REFRESH_CALLS.store(0, Ordering::SeqCst);
+    LOGISTICS_BRIDGE_DOWN.store(true, Ordering::SeqCst);
+    let (state, _) = two_product_state(catalog::test_catalog(logistics_transport)).await;
+    state.catalog.set_logistics_companies_failure_ttl(60);
+    let first = logistics_companies_for_state(&state, false).await;
+    assert!(first.degraded);
+    assert_eq!(LOGISTICS_CALLS.load(Ordering::SeqCst), 1);
+    // 负缓存窗口内不重复抓取。
+    let cached = logistics_companies_for_state(&state, false).await;
+    assert!(cached.degraded);
+    assert_eq!(LOGISTICS_CALLS.load(Ordering::SeqCst), 1);
+    // 把窗口调到 0 模拟过期：下一次读必须重新抓 Bridge。
+    state.catalog.set_logistics_companies_failure_ttl(0);
+    let retried = logistics_companies_for_state(&state, false).await;
+    assert!(retried.degraded);
+    assert_eq!(LOGISTICS_CALLS.load(Ordering::SeqCst), 2);
+    LOGISTICS_BRIDGE_DOWN.store(false, Ordering::SeqCst);
+}
+
+/// P2-3：持久化列表只在同一个 Bridge 地址下兜底，切实例后不采用旧列表。
+#[tokio::test]
+async fn persisted_logistics_companies_only_fall_back_for_same_bridge() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let success = AppState {
+        db: db.clone(),
+        catalog: catalog::test_catalog(|path, _| {
+            assert!(path.starts_with("/v1/logistics-companies"));
+            Ok((StatusCode::OK, logistics_companies_response()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let fresh = logistics_companies_for_state(&success, false).await;
+    assert!(!fresh.degraded);
+    assert!(
+        zhibang_settings::stored(&db, LOGISTICS_COMPANIES_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_some(),
+        "成功列表应写入 system_settings"
+    );
+
+    // 同地址重启 + Bridge 故障：持久化列表兜底为 stale。
+    let restarted = AppState {
+        db: db.clone(),
+        catalog: catalog::test_catalog(|_, _| {
+            Err(Error(StatusCode::BAD_GATEWAY, "Bridge 物流接口故障".into()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let stale = logistics_companies_for_state(&restarted, false).await;
+    assert!(!stale.degraded);
+    assert!(stale.stale);
+    assert!(
+        stale
+            .options
+            .iter()
+            .any(|option| option.value == "顺丰速运")
+    );
+
+    // 换成另一套智邦地址后，旧实例的列表不能当作新实例的合法值。
+    let switched_catalog = catalog::test_catalog(|_, _| {
+        Err(Error(
+            StatusCode::BAD_GATEWAY,
+            "新实例 Bridge 尚未就绪".into(),
+        ))
+    });
+    switched_catalog
+        .set_zhibang_url("http://10.0.0.9:8099")
+        .await
+        .unwrap();
+    let switched = AppState {
+        db,
+        catalog: switched_catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let degraded = logistics_companies_for_state(&switched, false).await;
+    assert!(degraded.degraded);
+    assert!(degraded.options.is_empty());
+}
+
+/// P1-2：列表可用时，送货单写入口不能绕过「必须选物流公司」。
+#[tokio::test]
+async fn delivery_write_requires_logistics_company_when_archive_available() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = delivery_input("");
+    input.logistics_company = None;
+    let error = create_order(identity, state, input)
+        .await
+        .expect_err("送货单缺少物流公司必须拒绝");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(error.1, "请选择物流公司");
+}
+
+/// P1-3：选了物流公司但未映射 4023 时，建单阶段就报错，不能等审核才卡住。
+#[tokio::test]
+async fn logistics_company_mapping_is_checked_before_pending_order() {
+    let catalog = catalog::with_contract_write(
+        two_product_unit_catalog(),
+        json!({"business_type": "sysIcusIInheritIdIidI4102"}),
+    );
+    let (state, identity) = two_product_state(catalog).await;
+    let error = create_order(identity, state, delivery_input("顺丰速运"))
+        .await
+        .expect_err("未映射 4023 时必须拒绝建单");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(error.1, "智邦合同尚未映射物流公司明细字段");
 }

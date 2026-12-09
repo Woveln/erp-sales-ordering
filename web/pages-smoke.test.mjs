@@ -196,6 +196,16 @@ test('草稿恢复 UI 入口保留每行业务类型与手工搭赠类型', () =
   assert.match(html, /line-detail-legacy-gift-0/)
   assert.match(html, /<option value="补损" disabled="" selected="">旧值：补损（不在当前选项）<\/option>/)
   assert.doesNotMatch(html, /aria-label="手工调整摘要"/)
+  // 送货草稿的物流公司随行恢复：选项还没加载时也显示为旧值，不会被静默清空。
+  // P2-5：档案还没加载时只按原值展示，不误标「不在当前档案」。
+  assert.match(html, /<option value="顺丰速运" selected="">顺丰速运<\/option>/)
+  assert.doesNotMatch(html, /不在当前档案/)
+})
+
+test('自提单不显示物流公司', () => {
+  const html = ui.renderOrderEditorPickup()
+  assert.doesNotMatch(html, /物流公司/)
+  assert.match(html, /<option value="pickup" selected="">自提<\/option>/)
 })
 
 test('退回重提 UI 入口保留每行业务类型与手工搭赠类型', () => {

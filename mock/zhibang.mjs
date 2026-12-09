@@ -145,6 +145,37 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // 三层 e2e 用：记录最后一次 contract/add 的原始报文，供测试直接断言
   // 桥接专用明细列没有进 add（mock 会静默丢弃这些键，不能只看回读）。
   let lastContractAdd = null
+  let lastDetailSave = null
+
+  // 智邦「设置物流公司」页 + ?jax=zb 列表回调的最小夹具，协议按 zhibang-bridge
+  // src/logistics.rs：Bridge 先 GET 页面拿 PageInitParams 的 listview，再 POST 列表回调。
+  const LOGISTICS_ROWS = [
+    [974, '苏州尹维奇', '', 389, 1],
+    [975, '顺丰速运', '91310000SF', 12, 0],
+    [976, '京东物流', '91310000JD', 11, 0],
+    [977, '自有车队（手动）', '', 3, 0],
+    [978, '已停用物流', '', 99, 1],
+  ]
+  function logisticsPage() {
+    return '<html><head><script>window.PageInitParams[0]=' + JSON.stringify({
+      title: '设置物流公司',
+      listview: { id: 'MainList', viewstate: 'GZ$mock-viewstate-0001', loadstate: 'noload', headers: [], rows: [] },
+    }) + ';</script></head><body>物流公司</body></html>'
+  }
+  function logisticsList(form) {
+    const columns = ['id', 'sort1', 'creditCode', 'gate1', 'isStop', 'Stoptxt', 'Stopbtn', 'Stopbtntips', 'delShow', 'detailShow']
+    const page = JSON.parse(form.__ListViewPageInfo ?? '{}')
+    const pageindex = integer(page.pageindex) ?? 1
+    if (pageindex > 1) return { status: 200, body: { headers: [], rows: [], page: { recordcount: 0, pagesize: 500, pageindex, pagecount: 1 } } }
+    const rows = LOGISTICS_ROWS.map(([id, name, code, gate1, isStop]) => [
+      id, name, code, gate1, isStop, '启用', '停用', '您确定要停用此物流公司吗？', '', 'none',
+    ])
+    return { status: 200, body: {
+      headers: columns.map(dbname => ({ dbname, title: dbname })),
+      rows,
+      page: { recordcount: rows.length, pagesize: 500, pageindex: 1, pagecount: 1 },
+    } }
+  }
 
   // 合同新增页：window.PageInitParams[0] 的字段定义里，下拉字段带 source.options
   // （v → value、n → label）。Bridge 只读这一页解析选项，所以这里刻意保留
@@ -297,6 +328,13 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       return reply(200, { result: 0, message: sign },
         { headers: { 'Set-Cookie': 'MockLogin=1; Path=/' } })
     }
+    if (path === '/SYSN/view/store/sent/ExpressCompany.ashx') {
+      const saved = /(?:^|;\s*)MockWebSession=([^;]+)/.exec(String(headers.cookie ?? ''))?.[1]
+      if (!saved || !webSessions.has(saved)) return rawReply('<html>请先登录</html>')
+      if (method === 'GET' && query.get('jax') !== 'zb') return rawReply(logisticsPage())
+      if (method === 'POST' && query.get('jax') === 'zb') { const list = logisticsList(body); return reply(list.status, list.body) }
+      return reply(405, { Msg: 'Expected GET or POST' })
+    }
     if (path === paths.webCheckin && method === 'POST') {
       if (!pendingSigns.delete(String(body.sign ?? ''))) {
         return rawReply('登录失败：sign 已失效')
@@ -330,6 +368,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       if (!timestamp || body.__billsavetimestamp !== timestamp) {
         return rawReply('<ajaxscript>(app||parent.app).PopMessage("无法保存，系统检测到重复提交。")</ajaxscript>')
       }
+      lastDetailSave = legacyContractList(body).map(row => ({ id: row.id, ...Object.fromEntries(Object.entries(row).filter(([k]) => k.startsWith('sysIcus'))) }))
       for (const row of legacyContractList(body)) {
         const line = contract.items.find(item => String(item.Id) === String(row.id))
         if (!line) {
@@ -508,6 +547,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   }
   // e2e 测试钩子：返回最后一次 contract/add 收到的原始报文。
   handle.lastContractAdd = () => lastContractAdd
+  handle.lastDetailSave = () => lastDetailSave
   // 页面结构变化模式开关：给三层 e2e 制造 Bridge 502 / 开单侧降级。
   handle.setAddPageBroken = value => { addPageIsBroken = value === true }
   handle.addPageBroken = () => addPageIsBroken
@@ -559,6 +599,11 @@ function serve() {
     }
     // e2e 测试钩子：切换合同新增页失败模式（无 PageInitParams），用于 Bridge 502
     // 与开单侧降级用例；GET 不带 on 时只读当前状态。
+    if (req.method === 'GET' && url.pathname === '/__test/last-detail-save') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ rows: mock.lastDetailSave() }))
+      return
+    }
     if (req.method === 'GET' && url.pathname === '/__test/add-page-broken') {
       const on = url.searchParams.get('on')
       if (on !== null) mock.setAddPageBroken(on === '1' || on === 'true')

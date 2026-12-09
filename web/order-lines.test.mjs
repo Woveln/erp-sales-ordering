@@ -17,6 +17,8 @@ import { FALLBACK_BUSINESS_TYPES, businessTypeChoices, businessTypeNotice,
   normalizeBusinessTypeOptions, orderItemsInput, restoredBusinessType, restoredSalesItems,
   salesItemInput, snapshotLineBusinessType
 } from './src/line-business-types.js'
+import { logisticsChoices, logisticsCompaniesState, logisticsCompanyInput, logisticsNotice,
+  logisticsSelection, normalizeLogisticsCompanies } from './src/logistics-company.js'
 
 const items = [
   { product_id: 11 },
@@ -249,6 +251,12 @@ test('#16 方案 B：提交按钮在未计价时保持禁用并给出可读原�
   assert.equal(submitBlockReason({ quoteReady: false, quoteStatus: 'error' }), '试算未完成，请先重新试算')
   assert.equal(submitBlockReason({ quoteReady: false, quoteStatus: 'loading' }), '正在更新订单试算，请稍候')
   assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', busy: true }), '正在处理，请稍候')
+  // 送货必选物流公司：列表可用但没选时阻断；值不在档案内给出具体原因。
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', needsLogistics: true }),
+    '请选择物流公司')
+  assert.equal(submitBlockReason({ quoteReady: true, quoteStatus: 'ready', needsLogistics: true,
+    logisticsReason: '物流公司「旧物流」不在智邦当前档案内，请重新选择' }),
+  '物流公司「旧物流」不在智邦当前档案内，请重新选择')
 })
 
 test('priceSourceHint 把方案名/有效期与回退原因收进悬浮提示', () => {
@@ -916,4 +924,92 @@ test('订单/试算摘要：手工赠送与搭赠分开计数', () => {
   assert.deepEqual(giftLineCounts([{ gift: true, rule_source: 'rule:1' }]),
     { manual: 0, rule: 1, total: 1 })
   assert.deepEqual(giftLineCounts([]), { manual: 0, rule: 0, total: 0 })
+})
+
+
+test('物流公司：接口响应规整、去重与降级状态', () => {
+  assert.deepEqual(normalizeLogisticsCompanies(['顺丰速运', { value: ' 京东物流 ', label: '京东' },
+    { value: '' }, '顺丰速运']), [
+    { value: '顺丰速运', label: '顺丰速运' },
+    { value: '京东物流', label: '京东' },
+  ])
+  // 正常响应保留 fetched_at / stale。
+  const live = logisticsCompaniesState({
+    options: [{ value: '顺丰速运', label: '顺丰速运' }],
+    fetched_at: '2026-12-09T21:00:00+08:00', stale: true,
+  })
+  assert.deepEqual(live.options.map(option => option.value), ['顺丰速运'])
+  assert.equal(live.stale, true)
+  assert.equal(live.degraded, false)
+  assert.equal(live.fetchedAt, '2026-12-09T21:00:00+08:00')
+  // 空列表或请求失败都按降级处理：没有兜底选项，页面只提示可先不选。
+  for (const state of [logisticsCompaniesState(null, { error: 'Bridge 未部署该接口' }),
+    logisticsCompaniesState({ options: [] }), logisticsCompaniesState({ degraded: true })]) {
+    assert.equal(state.degraded, true)
+    assert.deepEqual(state.options, [])
+  }
+})
+
+test('物流公司：历史值补旧值选项、必选与失效值阻断', () => {
+  const options = [{ value: '顺丰速运', label: '顺丰速运' }, { value: '京东物流', label: '京东物流' }]
+  // 已存值不在档案内：下拉里仍能看到原值，但标记为旧值。
+  assert.deepEqual(logisticsChoices(options, '旧物流'), [
+    { value: '旧物流', label: '旧值：旧物流（不在当前档案）', historical: true },
+    { value: '顺丰速运', label: '顺丰速运' },
+    { value: '京东物流', label: '京东物流' },
+  ])
+  assert.equal(logisticsChoices(options, '顺丰速运').length, 2)
+  // P2-5：档案还没加载或处于降级时只保留原值展示，不标「不在当前档案」。
+  assert.deepEqual(logisticsChoices([], '顺丰速运', { loading: true }), [
+    { value: '顺丰速运', label: '顺丰速运', historical: false },
+  ])
+  assert.deepEqual(logisticsChoices([], '顺丰速运', { degraded: true }), [
+    { value: '顺丰速运', label: '顺丰速运', historical: false },
+  ])
+
+  // 列表可用：送货必须选；选中档案内公司即合法。
+  assert.deepEqual(logisticsSelection({ options, value: '' }),
+    { value: '', required: true, missing: true, invalid: false, hint: '请选择物流公司' })
+  assert.equal(logisticsSelection({ options, value: '顺丰速运' }).missing, false)
+  // 选了但不在当前档案：提交前要求重选，文案与后端 400 一致。
+  const invalid = logisticsSelection({ options, value: '旧物流' })
+  assert.equal(invalid.invalid, true)
+  assert.equal(invalid.missing, false)
+  assert.equal(invalid.hint, '物流公司「旧物流」不在智邦当前档案内，请重新选择')
+  // P2-1：首屏读取档案期间也必选，并提示正在读取；降级/空列表不阻断。
+  assert.deepEqual(logisticsSelection({ options: [], value: '', loading: true }),
+    { value: '', required: true, missing: true, invalid: false, hint: '正在读取物流公司档案，请稍候' })
+  assert.equal(logisticsSelection({ options, value: '', loading: true }).required, true)
+  assert.equal(logisticsSelection({ options: [], value: '', degraded: true }).required, false)
+  // P2-5：降级/未加载时不把已选值判为失效。
+  assert.equal(logisticsSelection({ options: [], value: '手填物流', degraded: true }).invalid, false)
+  assert.equal(logisticsSelection({ options: [], value: '手填物流', loading: true }).invalid, false)
+  // P2-4：超长值不再被静默截断，直接标 invalid 并提示。
+  const tooLong = logisticsSelection({ options, value: '物'.repeat(51) })
+  assert.equal(tooLong.invalid, true)
+  assert.equal(tooLong.hint, '物流公司名称不可超过 50 字，请重新选择')
+})
+
+test('物流公司：提示按加载/失败/降级/最近成功值分级', () => {
+  assert.deepEqual(logisticsNotice({ loading: true }),
+    { tone: 'loading', text: '正在读取智邦物流公司档案…', retry: false })
+  const failed = logisticsNotice({ error: 'Bridge 未部署该接口' })
+  assert.equal(failed.tone, 'error')
+  assert.equal(failed.retry, true)
+  assert.ok(failed.text.includes('可先不选继续开单'))
+  const degraded = logisticsNotice({ degraded: true })
+  assert.equal(degraded.tone, 'degraded')
+  assert.equal(degraded.retry, true)
+  // P2-2：stale 也可重试（配合后端强制刷新限频）。
+  assert.deepEqual(logisticsNotice({ stale: true }),
+    { tone: 'stale', text: '使用的是最近一次成功获取的物流公司档案，可点重试刷新。', retry: true })
+  assert.equal(logisticsNotice({}).text, '')
+})
+
+test('物流公司：自提不提交，送货提交去空白后的名称', () => {
+  assert.equal(logisticsCompanyInput(false, '顺丰速运'), undefined)
+  assert.equal(logisticsCompanyInput(true, '  '), undefined)
+  assert.equal(logisticsCompanyInput(true, ' 顺丰速运 '), '顺丰速运')
+  // P2-4：不截断，超长值交给 selection 标 invalid（后端也会 400）。
+  assert.equal(logisticsCompanyInput(true, '物'.repeat(60)), '物'.repeat(60))
 })
