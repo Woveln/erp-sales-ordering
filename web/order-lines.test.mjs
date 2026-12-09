@@ -969,9 +969,10 @@ test('物流公司：历史值补旧值选项、必选与失效值阻断', () =>
   assert.equal(invalid.invalid, true)
   assert.equal(invalid.missing, false)
   assert.equal(invalid.hint, '物流公司「旧物流」不在智邦当前档案内，请重新选择')
-  // 降级/加载中不阻断，也不因空列表要求必选。
+  // 降级/空列表不阻断；已有列表时即使正在刷新也保持必选。
   assert.equal(logisticsSelection({ options: [], value: '', degraded: true }).required, false)
-  assert.equal(logisticsSelection({ options, value: '', loading: true }).required, false)
+  assert.equal(logisticsSelection({ options: [], value: '', loading: true }).required, false)
+  assert.equal(logisticsSelection({ options, value: '', loading: true }).required, true)
   // 降级时允许保留已选值。
   assert.equal(logisticsSelection({ options: [], value: '手填物流', degraded: true }).invalid, false)
 })

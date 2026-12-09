@@ -67,7 +67,7 @@ export function logisticsChoices(options, value = '') {
 
 /**
  * 整单物流公司的展示与校验状态：
- * - required: 列表可用（非加载、非降级）时送货必须选；
+ * - required: 列表可用（拿到了档案、非降级）时送货必须选；刷新期间沿用已有列表；
  * - missing: 必选但没选；
  * - invalid: 选了值但不在当前档案内，提交前要重新选择；
  * - hint: 给结算区/提交阻断用的中文原因。
@@ -75,7 +75,7 @@ export function logisticsChoices(options, value = '') {
 export function logisticsSelection({ value = '', options = [], degraded = false, loading = false } = {}) {
   const stored = value == null ? '' : String(value).trim()
   const normalized = normalizeLogisticsCompanies(options)
-  const required = !loading && !degraded && normalized.length > 0
+  const required = !degraded && normalized.length > 0
   const missing = required && !stored
   const invalid = required && !!stored && !normalized.some(option => option.value === stored)
   return {
