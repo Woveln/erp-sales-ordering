@@ -48,6 +48,9 @@ test('mock logs requests without credentials and models catalog, contracts and d
     assert.equal(detail.body.Data[field], contract[field])
   }
   assert.deepEqual(detail.body.Data.contractlist.map(line => line.num1), [10, 2])
+  // 升级后的详情同时返回单位 ID/名称两列；Unit 保留旧值，UnitName 供默认配置回读。
+  assert.equal(detail.body.Data.contractlist[0].Unit, '箱')
+  assert.equal(detail.body.Data.contractlist[0].UnitName, '箱')
   assert.equal(detail.body.Data.contractlist[1].Intro, '搭赠')
   assert.equal(detail.body.Data.contractlist[0].sysIcusIInheritIdIidI4090, '')
   assert.equal(detail.body.Data.contractlist[1].IsGift, '否')
