@@ -106,6 +106,8 @@ impl ProductDefaults {
             })
             .max_by_key(|tier| (tier.buy_quantity, tier.buy_unit_id.is_some()))
             .map(|tier| super::rebate_gift_rules::GiftHit {
+                // 测试助手直接按档位命中，没有 gift_rules_v2 行 ID。
+                rule_id: 0,
                 label: tier.label.clone(),
                 buy_quantity: tier.buy_quantity,
                 gift_product_id: tier.gift_product_id,

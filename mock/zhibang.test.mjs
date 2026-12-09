@@ -150,7 +150,12 @@ test('contract add page exposes dropdown options and supports a broken-page mode
   const freightMode = parsed.groups[0].fields.find(row => row.dbname === '!B__SysCusmf_0_11001_3974_0')
   assert.equal(freightMode.source.options.length, 4)
   const policy = parsed.contractlist.headers.find(row => row.dbname === 'sysIcusIInheritIdIidI4089')
-  assert.deepEqual(policy.source.options.map(option => option.v), ['无'])
+  // 优惠政策已改为单行文本，不再有下拉选项。
+  assert.equal(policy.source, undefined)
+  const policyColumn = parsed.groups[1].fields[0].source.columns
+    .find(column => column.dbname === 'sysIcusIInheritIdIidI4089')
+  assert.equal(policyColumn.uitype, 'text')
+  assert.equal(policyColumn.source, undefined)
 
   // 页面结构变化：没有 PageInitParams，Bridge 应报 upstream_error / 502。
   handle.setAddPageBroken(true)

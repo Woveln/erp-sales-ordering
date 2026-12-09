@@ -493,6 +493,11 @@ struct Line {
     /// 即使它的业务类型是「促销」等自定义值。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     legacy_gift: bool,
+    /// 合同明细 4089「优惠政策」文本（只在本系统与合同明细使用）：
+    /// 搭赠行为规则名，手工赠送行为「手工赠送」，正常销售行为触发的返利类型名。
+    /// 旧快照没有该字段；合同组装回退到 `policy` 保持旧行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discount_policy: Option<String>,
     policy: Option<String>,
     source_product_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -580,6 +585,21 @@ impl Line {
         }
     }
 
+    /// 合同明细 4089 文本：新快照按行留档（赠品规则名/手工赠送/返利类型名），
+    /// 旧快照没有该字段时回退到原 `policy`，保持升级前的合同行为。
+    pub(crate) fn discount_policy_text(&self) -> Option<&str> {
+        self.discount_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                self.policy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+            })
+    }
+
     /// 返利与搭赠只对业务类型「正常」的行生效；赠送、促销、样品等其它类型都不参与。
     /// 未指定业务类型按「正常」处理（客户视图不下发内部业务类型）。
     fn is_normal_for_rules(&self, normal_business_type: &str) -> bool {
@@ -608,6 +628,7 @@ impl Line {
             discount_cents: 0,
             gift,
             legacy_gift: false,
+            discount_policy: None,
             policy: None,
             source_product_id: None,
             rule_source: None,
@@ -699,6 +720,8 @@ impl Snapshot {
             self.customer_category = None;
             for line in &mut self.lines {
                 line.policy = None;
+                // 4089 政策文本含内部规则名/返利类型名，客户视图不下发。
+                line.discount_policy = None;
                 line.rule_source = None;
                 line.rebate_cents = None;
                 line.catalog_price_cents = None;
@@ -1203,6 +1226,45 @@ fn push_line_error(
     errors.push(LineError::new(index, product_id, code, message));
 }
 
+/// 赠品行标识：`gift-<规则行 ID>-<来源行 key>`，截到 100 字并与已有标识避让。
+/// 同一商品命中多条规则时，规则行 ID 保证每行赠品有稳定且唯一的行标识。
+fn gift_row_key(
+    rule_id: i64,
+    source: &str,
+    used: &mut std::collections::HashSet<String>,
+) -> String {
+    let base = format!("gift-{rule_id}-{source}");
+    let mut key = base.chars().take(100).collect::<String>();
+    let mut attempt = 1;
+    while used.contains(&key) {
+        let suffix = format!("~{attempt}");
+        let budget = 100usize.saturating_sub(suffix.chars().count());
+        key = format!("{}{suffix}", base.chars().take(budget).collect::<String>());
+        attempt += 1;
+    }
+    used.insert(key.clone());
+    key
+}
+
+/// 合同明细 4089 的返利政策文本：按返利种类 ID 稳定排序，取类型名去重后
+/// 用英文逗号连接；没有命中任何返利种类时返回 None（4089 留空）。
+fn rebate_policy_text(
+    hits: &std::collections::HashMap<i64, rebate_gift_rules::RebateHit>,
+    names: &std::collections::BTreeMap<i64, String>,
+) -> Option<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let text = names
+        .iter()
+        .filter(|(type_id, _)| hits.contains_key(type_id))
+        .filter_map(|(_, name)| {
+            let name = name.trim();
+            (!name.is_empty() && seen.insert(name.to_owned())).then_some(name)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    (!text.is_empty()).then_some(text)
+}
+
 /// 提交路径不允许未计价行：试算可以逐行降级用于展示，但提交必须全部行可计价。
 fn ensure_all_lines_priced(snapshot: &Snapshot) -> Result<()> {
     if snapshot.line_errors.is_empty() {
@@ -1322,6 +1384,11 @@ async fn calculate_with_history(
     .await?;
     let gifts =
         rebate_gift_rules::resolve_gifts(&mut policy_read, customer.id, &gift_refs, day).await?;
+    let rebate_type_names = rebate_types::types(&mut policy_read)
+        .await?
+        .into_iter()
+        .map(|item| (item.id, item.name))
+        .collect::<std::collections::BTreeMap<_, _>>();
     let freight_rates = freight::for_customer(&mut policy_read, customer.id).await?;
     policy_read.commit().await?;
     let rebate_bps = rebates.fallback_bps;
@@ -1336,15 +1403,9 @@ async fn calculate_with_history(
     for (index, item) in input.items.iter().enumerate() {
         if !failed.contains(&index) {
             ids.push(item.product_id);
+            ids.extend(gifts[index].iter().map(|rule| rule.gift_product_id));
         }
     }
-    ids.extend(
-        gifts
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !failed.contains(index))
-            .filter_map(|(_, rule)| rule.as_ref().map(|rule| rule.gift_product_id)),
-    );
     if let Some(terms) = &input.manual_terms {
         ids.extend(terms.gifts.iter().map(|gift| gift.product_id));
     }
@@ -1388,21 +1449,23 @@ async fn calculate_with_history(
             continue;
         }
         // 已按赠送处理的行不会再套自动搭赠，自动赠品缺失不应把这一行降级。
-        if !line_becomes_gift(item)
-            && let Some(rule) = gifts[index].as_ref()
-            && !products.contains_key(&rule.gift_product_id)
-        {
-            push_line_error(
-                &mut line_errors,
-                &mut failed,
-                index,
-                item.product_id,
-                "gift_product_missing",
-                &format!(
-                    "搭赠规则指定的赠品（ID {}）在智邦档案中已不存在，请调整搭赠规则或移除此行",
-                    rule.gift_product_id
-                ),
-            );
+        if !line_becomes_gift(item) {
+            for rule in &gifts[index] {
+                if !products.contains_key(&rule.gift_product_id) {
+                    push_line_error(
+                        &mut line_errors,
+                        &mut failed,
+                        index,
+                        item.product_id,
+                        "gift_product_missing",
+                        &format!(
+                            "搭赠规则指定的赠品（ID {}）在智邦档案中已不存在，请调整搭赠规则或移除此行",
+                            rule.gift_product_id
+                        ),
+                    );
+                    break;
+                }
+            }
         }
     }
     let mut total = 0;
@@ -1417,6 +1480,12 @@ async fn calculate_with_history(
     let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
     // 与 lines 一一对应：该行是否按业务类型参与返利/搭赠规则。
     let mut line_rule_eligible: Vec<bool> = Vec::new();
+    // 赠品行标识：gift-<规则行 ID>-<来源行 key>；先收齐输入行标识，保证生成后仍唯一。
+    let mut used_row_keys = input
+        .items
+        .iter()
+        .filter_map(|item| item.row_key.clone())
+        .collect::<std::collections::HashSet<_>>();
     for (index, item) in input.items.iter().enumerate() {
         if failed.contains(&index) {
             continue;
@@ -1611,6 +1680,8 @@ async fn calculate_with_history(
             // 业务类型「赠送」由员工手工决定，报表按人工搭赠归类；
             // 自动搭赠行在下面单独生成，仍保留规则来源。
             sale.rule_source = Some("manual".into());
+            // 4089 只写来源，不写历史 policy（旧数据可能是「手工搭赠」）。
+            sale.discount_policy = Some("手工赠送".into());
             // 新手工赠送行不再默认「0 元搭赠」：0 元只由业务类型「赠送」决定，
             // 政策留空时合同只显示来源前缀，避免把价格和来源混成一个误导性政策。
             if sale.policy.is_none() && item.legacy_gift {
@@ -1650,81 +1721,100 @@ async fn calculate_with_history(
         sale.freight_cents = unit_cents * item.quantity;
         // 搭赠行先算好再和销售行一起提交：搭赠规则本身不合法时整行降级，
         // 不能留下「有金额、没赠品」的半行结果。已经是赠品的行不再套自动搭赠。
-        let mut gift_line = None;
-        if !sale.gift
-            && rule_eligible[index]
-            && let Some(rule) = gifts[index].as_ref()
-        {
-            let uses = if rule.repeat {
-                (item.quantity / rule.buy_quantity).min(rule.max_uses.unwrap_or(i64::MAX))
-            } else {
-                1
-            };
-            let Some(quantity) = uses
-                .checked_mul(rule.gift_quantity)
-                .filter(|n| *n <= 100_000)
-            else {
-                push_line_error(
-                    &mut line_errors,
-                    &mut failed,
-                    index,
-                    item.product_id,
-                    "gift_quantity",
-                    "搭赠数量超出上限",
-                );
-                continue;
-            };
-            let gift_product = &products[&rule.gift_product_id];
-            // 赠品行用档位指定的礼品单位；没指定时跟随赠品商品自身的默认单位。
-            let gift_unit_id = match rule.gift_unit_id {
-                Some(unit_id) => {
-                    if !gift_product
-                        .units
-                        .iter()
-                        .any(|unit| unit.unit_id == unit_id)
-                    {
-                        push_line_error(
-                            &mut line_errors,
-                            &mut failed,
-                            index,
-                            item.product_id,
-                            "gift_unit_invalid",
-                            &format!(
-                                "搭赠规则指定的赠品单位（ID {}）不属于赠品「{}」的销售单位",
-                                unit_id, gift_product.name
-                            ),
-                        );
-                        continue;
+        // 同一商品可能同时命中多条搭赠规则：每条规则各生成一行赠品，行标识按
+        // 「gift-<规则行 ID>-<来源行 key>」区分，合同 4089 与各自规则名对应。
+        let mut gift_lines = Vec::new();
+        let mut gift_failed = false;
+        if !sale.gift && rule_eligible[index] {
+            for rule in &gifts[index] {
+                let uses = if rule.repeat {
+                    (item.quantity / rule.buy_quantity).min(rule.max_uses.unwrap_or(i64::MAX))
+                } else {
+                    1
+                };
+                let Some(quantity) = uses
+                    .checked_mul(rule.gift_quantity)
+                    .filter(|n| *n <= 100_000)
+                else {
+                    push_line_error(
+                        &mut line_errors,
+                        &mut failed,
+                        index,
+                        item.product_id,
+                        "gift_quantity",
+                        "搭赠数量超出上限",
+                    );
+                    gift_failed = true;
+                    break;
+                };
+                let gift_product = &products[&rule.gift_product_id];
+                // 赠品行用档位指定的礼品单位；没指定时跟随赠品商品自身的默认单位。
+                let gift_unit_id = match rule.gift_unit_id {
+                    Some(unit_id) => {
+                        if !gift_product
+                            .units
+                            .iter()
+                            .any(|unit| unit.unit_id == unit_id)
+                        {
+                            push_line_error(
+                                &mut line_errors,
+                                &mut failed,
+                                index,
+                                item.product_id,
+                                "gift_unit_invalid",
+                                &format!(
+                                    "搭赠规则指定的赠品单位（ID {}）不属于赠品「{}」的销售单位",
+                                    unit_id, gift_product.name
+                                ),
+                            );
+                            gift_failed = true;
+                            break;
+                        }
+                        unit_id
                     }
-                    unit_id
-                }
-                None => gift_product.unit_id,
-            };
-            let mut line = Line::new(gift_product, quantity, true, gift_unit_id);
-            line.policy = Some(rule.label.clone());
-            line.source_product_id = Some(item.product_id);
-            line.rule_source = Some(rule.source.clone());
-            line.line_origin = Some("rule_gift".into());
-            line.warehouse.clone_from(&item.warehouse);
-            line.storage_location.clone_from(&item.storage_location);
-            line.outbound_method.clone_from(&item.outbound_method);
-            line.note = format!("搭赠｜{}", rule.label);
-            line.freight_source = if freight_rates.contains_key(&rule.gift_product_id) {
-                "rule".into()
-            } else {
-                "none".into()
-            };
-            line.freight_cents = freight_rates
-                .get(&rule.gift_product_id)
-                .copied()
-                .unwrap_or(0)
-                * quantity;
-            gift_line = Some(line);
+                    None => gift_product.unit_id,
+                };
+                let mut line = Line::new(gift_product, quantity, true, gift_unit_id);
+                line.policy = Some(rule.label.clone());
+                line.discount_policy = Some(rule.label.clone());
+                line.source_product_id = Some(item.product_id);
+                line.rule_source = Some(rule.source.clone());
+                line.line_origin = Some("rule_gift".into());
+                line.row_key = Some(gift_row_key(
+                    rule.rule_id,
+                    item.row_key.as_deref().unwrap_or("row"),
+                    &mut used_row_keys,
+                ));
+                line.warehouse.clone_from(&item.warehouse);
+                line.storage_location.clone_from(&item.storage_location);
+                line.outbound_method.clone_from(&item.outbound_method);
+                line.note = format!("搭赠｜{}", rule.label);
+                line.freight_source = if freight_rates.contains_key(&rule.gift_product_id) {
+                    "rule".into()
+                } else {
+                    "none".into()
+                };
+                line.freight_cents = freight_rates
+                    .get(&rule.gift_product_id)
+                    .copied()
+                    .unwrap_or(0)
+                    * quantity;
+                gift_lines.push(line);
+            }
+        }
+        // 任一规则不合法时整行降级，不能留下「有金额、没赠品」的半行结果。
+        if gift_failed {
+            continue;
         }
         let amount = sale.price_cents * item.quantity;
         // 赠品行（业务类型「赠送」/旧 gifts 迁移）不计金额与返利；
         // 只有业务类型「正常」的行参与返利与自动搭赠，其它类型留 0。
         let line_eligible = sale.is_normal_for_rules(&normal_business_type);
+        // 4089 政策文本：正常行写本行触发的返利类型名，按类型 ID 稳定排序并去重；
+        // 赠品行在上方按规则名/手工赠送单独写入。
+        if line_eligible {
+            sale.discount_policy = rebate_policy_text(&rebates.lines[index], &rebate_type_names);
+        }
         let normal = if line_eligible {
             rebates.lines[index].get(&rebate_types::NORMAL)
         } else {
@@ -1746,7 +1836,7 @@ async fn calculate_with_history(
         line_hits.push(normal.cloned());
         line_rule_eligible.push(line_eligible);
         lines.push(sale);
-        if let Some(line) = gift_line {
+        for line in gift_lines {
             freight_cents += line.freight_cents;
             line_hits.push(None);
             line_rule_eligible.push(false);
@@ -3023,7 +3113,7 @@ fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Val
         .iter()
         .zip(sent_rows.iter())
         .map(|(line, sent)| {
-            // 桥接专用列（运费/返利/运费支付方式）已不再进 contract/add，预览状态
+            // 桥接列（运费/返利/运费支付方式/优惠政策）已不再进 contract/add，预览状态
             // 按 Bridge 补写请求里实际会写的值判断，避免显示成「未写入」。
             let bridged = settings
                 .map(|settings| settings.detail_bridge_values(line, snapshot))

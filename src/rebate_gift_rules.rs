@@ -641,6 +641,8 @@ fn rebate_hit(row: &RebateRecord, source: &str) -> RebateHit {
 
 #[derive(Clone)]
 pub(super) struct GiftHit {
+    /// 命中的规则行 ID：同一商品的多条规则各生成一行赠品时，用它区分行标识。
+    pub(super) rule_id: i64,
     pub(super) label: String,
     pub(super) buy_quantity: i64,
     pub(super) gift_product_id: i64,
@@ -654,6 +656,7 @@ pub(super) struct GiftHit {
 
 #[derive(FromRow)]
 struct GiftRecord {
+    id: i64,
     scope: String,
     product_id: i64,
     no_auto_gift: bool,
@@ -667,13 +670,18 @@ struct GiftRecord {
 /// 未绑定单位的旧档位仍然对任何单位生效；不做单位换算。
 /// 元组的第 4 项表示该行是否参与搭赠：只有业务类型「正常」的行为 true，
 /// 其它类型既不生成搭赠，也不把自己的数量计入门槛。
+///
+/// 同一商品可能同时命中「指定客户」和「所有客户」两条规则：两条各自命中就各返回
+/// 一个命中（每条规则内部仍只取命中的最高档），调用方按命中逐条生成赠品行。
+/// 指定客户规则设置「不自动搭赠」时仍整组阻断通用规则；客户规则有效但未达门槛时
+/// 通用规则照常生效。
 pub(super) async fn resolve_gifts(
     conn: &mut SqliteConnection,
     customer_id: i64,
     items: &[(i64, i64, i64, bool)],
     day: NaiveDate,
-) -> Result<Vec<Option<GiftHit>>> {
-    let mut result = vec![None; items.len()];
+) -> Result<Vec<Vec<GiftHit>>> {
+    let mut result = vec![Vec::new(); items.len()];
     if items.is_empty() {
         return Ok(result);
     }
@@ -682,7 +690,7 @@ pub(super) async fn resolve_gifts(
     ids.sort_unstable();
     ids.dedup();
     let mut query = sqlx::QueryBuilder::new(
-        "SELECT scope,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on
+        "SELECT id,scope,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on
          FROM gift_rules_v2 WHERE product_id IN (",
     );
     let mut separated = query.separated(",");
@@ -717,8 +725,13 @@ pub(super) async fn resolve_gifts(
                 &day,
             )
         {
-            result[index] = select_tier(row, *unit_id, *quantity);
-            continue;
+            // 「不自动搭赠」是明确的整组关闭：不再考虑通用规则。
+            if row.no_auto_gift {
+                continue;
+            }
+            if let Some(hit) = select_tier(row, *unit_id, *quantity) {
+                result[index].push(hit);
+            }
         }
         if let Some(row) = all.get(product_id)
             && active(
@@ -727,8 +740,9 @@ pub(super) async fn resolve_gifts(
                 row.ends_on.as_deref(),
                 &day,
             )
+            && let Some(hit) = select_tier(row, *unit_id, *quantity)
         {
-            result[index] = select_tier(row, *unit_id, *quantity);
+            result[index].push(hit);
         }
     }
     Ok(result)
@@ -748,6 +762,7 @@ fn select_tier(row: &GiftRecord, unit_id: i64, quantity: i64) -> Option<GiftHit>
         // 同一门槛下，指定单位的档位优先于「全部单位」的档位。
         .max_by_key(|tier| (tier.buy_quantity, tier.buy_unit_id.is_some()))
         .map(|tier| GiftHit {
+            rule_id: row.id,
             label: tier.label.clone(),
             buy_quantity: tier.buy_quantity,
             gift_product_id: tier.gift_product_id,

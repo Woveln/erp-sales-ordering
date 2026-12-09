@@ -601,8 +601,9 @@ test('gift and rebate matrix preserves calculated snapshots through contract mid
     { name: '门槛前', quantity: 2, rule: rule(333, { gift }), total: 18400, rebate: 613, gifts: [] },
     { name: '正好门槛', quantity: 3, rule: rule(333, { gift }), total: 27600, rebate: 919, gifts: [2] },
     { name: '循环取整', quantity: 8, rule: rule(333, { gift }), total: 73600, rebate: 2451, gifts: [4] },
-    { name: '循环上限', quantity: 10, rule: rule(333, { gift: { ...gift, max_uses: 2 } }), total: 92000, rebate: 3064, gifts: [4] },
-    { name: '仅赠一次', quantity: 10, rule: rule(0, { gift: { ...gift, repeat: false } }), total: 92000, rebate: 0, gifts: [2] },
+    // 通用档（商品 1 买 10 赠 2）与客户档同时命中：每条规则各出一行，客户行在前。
+    { name: '循环上限', quantity: 10, rule: rule(333, { gift: { ...gift, max_uses: 2 } }), total: 92000, rebate: 3064, gifts: [4, 2] },
+    { name: '仅赠一次', quantity: 10, rule: rule(0, { gift: { ...gift, repeat: false } }), total: 92000, rebate: 0, gifts: [2, 2] },
     { name: '单位定额', quantity: 4, rule: rule(0, { rebate_per_unit_cents: 125, gift }), total: 36800, rebate: 500, gifts: [2] },
     { name: '有效期外回退', quantity: 10, rule: rule(9000, { ends_on: '2000-01-01', gift }), total: 92000, rebate: 1840, gifts: [2] },
     { name: '混合商品统一舍入', quantity: 1, rule: rule(333), secondRule: rule(333),
@@ -645,6 +646,11 @@ test('gift and rebate matrix preserves calculated snapshots through contract mid
       assert.deepEqual(detail.contractlist.filter(line => /^(搭赠|手工赠送)/.test(line.Intro)).map(line => line.num1), sample.gifts)
       const saved = await api(root)
       assert.equal(saved.snapshot.rebate_cents, sample.rebate)
+      // 4089 与快照逐行一致：赠品行是规则名/手工赠送，正常行是返利类型名。
+      assert.deepEqual(
+        detail.contractlist.map(row => row.sysIcusIInheritIdIidI4089 ?? ''),
+        saved.snapshot.lines.map(line => line.discount_policy ?? ''),
+        sample.name)
     }
   } finally {
     for (const id of [1, 3]) {
@@ -693,8 +699,8 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.equal(rates[0].product_name, '杂粮发糕')
     assert.equal(rates[0].product_code, 'DEMO-003')
     const quote = await api('/quote', input)
-    // 125×10（正品）+101×2（正品）+500（自动搭赠 1 件）。
-    assert.equal(quote.freight_cents, 1952)
+    // 125×10（正品）+101×2（正品）+500（客户档搭赠 1 件）+250（通用档搭赠 2 件）。
+    assert.equal(quote.freight_cents, 2202)
     assert.equal(quote.freight_mode, '公司承担客户代付')
     assert.equal(quote.total_cents, originalQuote.total_cents)
     assert.equal(quote.rebate_cents, originalQuote.rebate_cents)
@@ -710,7 +716,7 @@ test('customer-product freight is frozen at order creation and written to the co
     const { order: linked } = await api(`/orders/${order.id}/actions`, 'approve')
     const preview = await api(`/orders/${order.id}/contract-preview`)
     assert.equal(preview.contract.Extras, undefined)
-    assert.equal(preview.contract[mockContractFields.freightAmount], 19.52)
+    assert.equal(preview.contract[mockContractFields.freightAmount], 22.02)
     assert.equal(preview.contract[mockContractFields.freightMode], '公司承担客户代付')
     const auth = (await ok(mock, paths.login, { datas: [
       { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
@@ -718,7 +724,7 @@ test('customer-product freight is frozen at order creation and written to the co
     ] })).body.header.session
     const detail = (await ok(mock, paths.contractDetail, { ord: Number(linked.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
     assert.equal(detail.Extras, undefined)
-    assert.equal(detail[mockContractFields.freightAmount], 19.52)
+    assert.equal(detail[mockContractFields.freightAmount], 22.02)
     assert.equal(detail[mockContractFields.freightMode], '公司承担客户代付')
     assert.equal(Math.round(detail.Money1 * 100), quote.total_cents)
   } finally {
@@ -851,12 +857,14 @@ test('price scheme hit flows through ordering and advisory detail fields warn on
   //    赠送标记已停传，不再产生 IsGift 告警；其余未映射明细自定义字段仍保留告警。
   const preview = await api(`/orders/${order.id}/contract-preview`)
   const notes = preview.contract_write_notes
-  assert.ok(Array.isArray(notes) && notes.length >= 1, JSON.stringify(notes))
+  assert.ok(Array.isArray(notes), JSON.stringify(notes))
   assert(!notes.some(note => note.includes('赠送标记') || note.includes('IsGift')), JSON.stringify(notes))
   assert(!notes.some(note => note.includes('业务类型（sysIcusIInheritIdIidI4102）')), JSON.stringify(notes))
   // 返利/运费/运费支付方式经 Bridge 2.0.2 按列补写后回读一致，不再落告警。
   assert(!notes.some(note => note.includes('合计运费（sysIcusIInheritIdIidI4091）')), JSON.stringify(notes))
   assert(!notes.some(note => note.includes('单件返利（sysIcusIInheritIdIidI4092）')), JSON.stringify(notes))
+  // 4089 已改走 Bridge 补写：同样不应再出现「优惠政策」回写告警。
+  assert(!notes.some(note => note.includes('优惠政策（sysIcusIInheritIdIidI4089）')), JSON.stringify(notes))
   // 默认配置不再映射合同头业务类型：不应产生合同头告警，关联照常成功。
   assert(!notes.some(note => note.includes('未回写合同头字段')))
   // 每行本地口径与映射状态：payload 已提交桥接列 → 状态为「已提交·待补写」，
@@ -1036,7 +1044,8 @@ test('same product sale plus manual gift round-trips normal and gift business ty
   // 桥接专用列只能走 Bridge，任何一行都不能进 contract/add（生产会让智邦 NRE）。
   for (const row of sent) {
     for (const field of ['sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
-      'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093', 'sysIcusIInheritIdIidI4088']) {
+      'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093', 'sysIcusIInheritIdIidI4088',
+      'sysIcusIInheritIdIidI4089']) {
       assert(!Object.hasOwn(row, field), `${field} 只能走 Bridge：${JSON.stringify(row)}`)
     }
   }
@@ -1066,8 +1075,10 @@ test('same product sale plus manual gift round-trips normal and gift business ty
     rebateText(normalLine.contract_detail.rebate_total_cents))
   assert.equal(giftRow.sysIcusIInheritIdIidI4092, '0.00')
   assert.equal(giftRow.sysIcusIInheritIdIidI4093, '0.00')
-  // 优惠政策 4089 保持现状：不写规则名，实例默认空值不被覆盖。
-  assert.equal(normalRow.sysIcusIInheritIdIidI4089, '')
+  // 优惠政策 4089 改为单行文本、经 Bridge 同一次补写：正常行写返利类型名，
+  // 手工赠送行写「手工赠送」，都与订单快照逐行一致。
+  assert.equal(normalRow.sysIcusIInheritIdIidI4089, normalLine.discount_policy)
+  assert.equal(giftRow.sysIcusIInheritIdIidI4089, '手工赠送')
 
   // 刷新订单与合同预览：快照两行业务类型保留，详情不再显示赠送标记。
   const saved = await api(`/orders/${order.id}`)
@@ -1131,6 +1142,11 @@ test('same product sale and item gift keep manual price through copy', {
   const copiedSnapshot = (await api(`/orders/${copied.order.id}`)).snapshot
   assert.equal(copiedSnapshot.total_cents, 16000)
   assert.equal(copiedSnapshot.lines.find(line => !line.gift).price_cents, 8000)
+  // 复制/重提不重算历史政策文本：行序、行标识与 4089 和原单一致。
+  assert.deepEqual(copiedSnapshot.lines.map(line => line.row_key), snapshot.lines.map(line => line.row_key))
+  assert.deepEqual(
+    copiedSnapshot.lines.map(line => line.discount_policy ?? ''),
+    snapshot.lines.map(line => line.discount_policy ?? ''))
 })
 
 
