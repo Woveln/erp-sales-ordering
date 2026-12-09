@@ -1120,6 +1120,9 @@ struct StoredLogisticsCompanies {
     options: Vec<catalog::LogisticsCompanyOption>,
     #[serde(default)]
     fetched_at: Option<String>,
+    /// 抓取时的 Bridge 地址：切换实例后旧列表不能当作新实例的合法值。
+    #[serde(default)]
+    bridge_url: Option<String>,
 }
 
 /// 读物流公司选项：优先进程内缓存；成功抓取后把列表持久化到 system_settings。
@@ -1135,6 +1138,7 @@ async fn logistics_companies_for_state(
             let stored = StoredLogisticsCompanies {
                 options: companies.options.clone(),
                 fetched_at: companies.fetched_at.clone(),
+                bridge_url: state.catalog.zhibang_url(),
             };
             if let Ok(raw) = serde_json::to_string(&stored) {
                 let _ = zhibang_settings::persist(&state.db, LOGISTICS_COMPANIES_SETTING_KEY, &raw)
@@ -1147,6 +1151,7 @@ async fn logistics_companies_for_state(
         zhibang_settings::stored(&state.db, LOGISTICS_COMPANIES_SETTING_KEY).await
         && let Ok(stored) = serde_json::from_str::<StoredLogisticsCompanies>(&raw)
         && !stored.options.is_empty()
+        && stored.bridge_url == state.catalog.zhibang_url()
     {
         companies.options = stored.options;
         companies.fetched_at = stored.fetched_at;
@@ -1170,6 +1175,51 @@ async fn validate_logistics_company_value(state: &AppState, value: Option<&str>)
         return Err(Error::bad(&format!(
             "物流公司「{value}」不在智邦当前档案内，请重新选择"
         )));
+    }
+    Ok(())
+}
+
+/// 送货单写入口的服务端必选校验：列表可用（非降级、非空）时必须选物流公司。
+/// 只读试算与审核不拦（避免老单卡死）；列表降级/为空时放行。
+/// 客户账号没有物流公司下拉（选项接口仅员工可读），不在这里阻断，仍由员工审核把关。
+async fn require_logistics_company_for_delivery(
+    state: &AppState,
+    identity: &Identity,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    if identity.customer().is_some() || snapshot.delivery_method != Some(DeliveryMethod::Delivery) {
+        return Ok(());
+    }
+    if snapshot
+        .logistics_company
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|company| !company.is_empty())
+    {
+        return Ok(());
+    }
+    let companies = logistics_companies_for_state(state, false).await;
+    if companies.degraded || companies.options.is_empty() {
+        return Ok(());
+    }
+    Err(Error::bad("请选择物流公司"))
+}
+
+/// 快照带物流公司时提前校验 4023 映射：建单/重提就报 400，不能等审核才发现
+/// 合同写不进去（否则订单会停在待审核且重提也无法推进）。
+fn validate_logistics_company_mapping(state: &AppState, snapshot: &Snapshot) -> Result<()> {
+    if snapshot
+        .logistics_company
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        return Ok(());
+    }
+    if let Some(settings) = state.catalog.contract_write_settings()
+        && !settings.maps_logistics_company()
+    {
+        return Err(Error::bad("智邦合同尚未映射物流公司明细字段"));
     }
     Ok(())
 }
@@ -2309,6 +2359,8 @@ async fn create_order(
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Fresh).await?;
     // 试算可以逐行降级，但提交必须全部行可计价：服务端重新算过，不信任客户端的部分价格。
     ensure_all_lines_priced(&snapshot)?;
+    require_logistics_company_for_delivery(&state, &identity, &snapshot).await?;
+    validate_logistics_company_mapping(&state, &snapshot)?;
     if input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
         return Err(Error::conflict(
             "价格、赠品或客户资料已变化，正在更新试算；请等待更新后重试",
@@ -2418,6 +2470,7 @@ async fn create_and_submit(
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Fresh).await?;
     // 试算可以逐行降级，但提交必须全部行可计价：服务端重新算过，不信任客户端的部分价格。
     ensure_all_lines_priced(&snapshot)?;
+    require_logistics_company_for_delivery(&state, &identity, &snapshot).await?;
     if input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
         return Err(Error::conflict(
             "价格、优惠、赠品或客户资料已变化，正在更新试算；请等待更新后重试",
@@ -2572,6 +2625,8 @@ async fn resubmit_order(
     )
     .await?;
     ensure_all_lines_priced(&snapshot)?;
+    require_logistics_company_for_delivery(&state, &identity, &snapshot).await?;
+    validate_logistics_company_mapping(&state, &snapshot)?;
     if edit.input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
         return Err(Error::conflict(
             "价格、赠品或客户资料已变化，正在更新试算；请等待更新后重试",
@@ -3004,13 +3059,15 @@ async fn business_type_options(
     ))
 }
 
-/// 智邦物流公司下拉选项：登录即可调（开单页所有员工都能用），客户视图不暴露。
+/// 智邦物流公司下拉选项：与业务类型选项一致，仅员工可读；客户账号没有开单下拉，
+/// 也不需要该数据。`refresh=1` 由 catalog 层限频，更密的刷新按普通读处理。
 /// 选项实时来自 Bridge 的物流公司档案，Bridge 失败时降级为空列表而不返回 5xx。
 async fn logistics_companies(
-    _identity: Identity,
+    identity: Identity,
     State(state): State<AppState>,
     Query(params): Query<BusinessTypeOptionsQuery>,
 ) -> Result<Json<catalog::LogisticsCompanies>> {
+    identity.require_staff()?;
     Ok(Json(
         logistics_companies_for_state(&state, params.refresh == Some(1)).await,
     ))

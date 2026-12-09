@@ -9967,6 +9967,8 @@ async fn logistics_companies_cache_degrades_and_passes_refresh_through() {
         .await;
     let catalog = catalog::test_catalog(logistics_transport);
     catalog.set_logistics_companies_failure_ttl(15);
+    // 本用例验证 refresh 透传，关掉限频；限频另有专门用例。
+    catalog.set_logistics_companies_refresh_interval(0);
     let router = app(
         AppState {
             db,
@@ -10041,15 +10043,15 @@ async fn logistics_companies_cache_degrades_and_passes_refresh_through() {
     assert_eq!(stale["options"].as_array().unwrap().len(), 3);
     assert!(stale["degraded"].is_null() || stale.get("degraded").is_none());
 
-    // 物流公司是开单页基础选项：登录客户也能读，不要求员工权限。
-    let allowed = respond_with_cookie(
+    // 与业务类型选项一致：客户账号不提供物流公司下拉，读接口要求员工权限。
+    let denied = respond_with_cookie(
         &router,
         "/api/logistics-companies",
         None,
         Some(&customer_cookie),
     )
     .await;
-    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -10328,4 +10330,126 @@ async fn draft_round_trips_logistics_company_and_legacy_body_still_loads() {
     )
     .await;
     assert_eq!(resaved.status(), StatusCode::OK);
+}
+
+/// P1-1：`refresh=1` 在限频窗口内按普通读处理，不重复打 Bridge。
+#[tokio::test]
+async fn forced_refresh_is_rate_limited() {
+    use std::sync::atomic::Ordering;
+    LOGISTICS_CALLS.store(0, Ordering::SeqCst);
+    LOGISTICS_REFRESH_CALLS.store(0, Ordering::SeqCst);
+    LOGISTICS_BRIDGE_DOWN.store(false, Ordering::SeqCst);
+    let (state, _) = two_product_state(catalog::test_catalog(logistics_transport)).await;
+    state.catalog.set_logistics_companies_refresh_interval(60);
+    let first = logistics_companies_for_state(&state, false).await;
+    assert!(!first.degraded);
+    assert_eq!(LOGISTICS_CALLS.load(Ordering::SeqCst), 1);
+
+    let refreshed = logistics_companies_for_state(&state, true).await;
+    assert!(refreshed.from_upstream);
+    assert_eq!(LOGISTICS_REFRESH_CALLS.load(Ordering::SeqCst), 1);
+
+    // 紧接着再强制刷新：限频窗口内按普通读处理，直接返回缓存。
+    let limited = logistics_companies_for_state(&state, true).await;
+    assert!(!limited.from_upstream, "限频窗口内不应真打 Bridge");
+    assert_eq!(LOGISTICS_REFRESH_CALLS.load(Ordering::SeqCst), 1);
+
+    // 限频窗口为 0 后才允许强制刷新。
+    state.catalog.set_logistics_companies_refresh_interval(0);
+    let refreshed_again = logistics_companies_for_state(&state, true).await;
+    assert!(refreshed_again.from_upstream);
+    assert_eq!(LOGISTICS_REFRESH_CALLS.load(Ordering::SeqCst), 2);
+}
+
+/// P2-3：持久化列表只在同一个 Bridge 地址下兜底，切实例后不采用旧列表。
+#[tokio::test]
+async fn persisted_logistics_companies_only_fall_back_for_same_bridge() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let success = AppState {
+        db: db.clone(),
+        catalog: catalog::test_catalog(|path, _| {
+            assert!(path.starts_with("/v1/logistics-companies"));
+            Ok((StatusCode::OK, logistics_companies_response()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let fresh = logistics_companies_for_state(&success, false).await;
+    assert!(!fresh.degraded);
+    assert!(
+        zhibang_settings::stored(&db, LOGISTICS_COMPANIES_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_some(),
+        "成功列表应写入 system_settings"
+    );
+
+    // 同地址重启 + Bridge 故障：持久化列表兜底为 stale。
+    let restarted = AppState {
+        db: db.clone(),
+        catalog: catalog::test_catalog(|_, _| {
+            Err(Error(StatusCode::BAD_GATEWAY, "Bridge 物流接口故障".into()))
+        }),
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let stale = logistics_companies_for_state(&restarted, false).await;
+    assert!(!stale.degraded);
+    assert!(stale.stale);
+    assert!(
+        stale
+            .options
+            .iter()
+            .any(|option| option.value == "顺丰速运")
+    );
+
+    // 换成另一套智邦地址后，旧实例的列表不能当作新实例的合法值。
+    let switched_catalog = catalog::test_catalog(|_, _| {
+        Err(Error(
+            StatusCode::BAD_GATEWAY,
+            "新实例 Bridge 尚未就绪".into(),
+        ))
+    });
+    switched_catalog
+        .set_zhibang_url("http://10.0.0.9:8099")
+        .await
+        .unwrap();
+    let switched = AppState {
+        db,
+        catalog: switched_catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let degraded = logistics_companies_for_state(&switched, false).await;
+    assert!(degraded.degraded);
+    assert!(degraded.options.is_empty());
+}
+
+/// P1-2：列表可用时，送货单写入口不能绕过「必须选物流公司」。
+#[tokio::test]
+async fn delivery_write_requires_logistics_company_when_archive_available() {
+    let (state, identity) = two_product_state(two_product_unit_catalog()).await;
+    let mut input = delivery_input("");
+    input.logistics_company = None;
+    let error = create_order(identity, state, input)
+        .await
+        .expect_err("送货单缺少物流公司必须拒绝");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(error.1, "请选择物流公司");
+}
+
+/// P1-3：选了物流公司但未映射 4023 时，建单阶段就报错，不能等审核才卡住。
+#[tokio::test]
+async fn logistics_company_mapping_is_checked_before_pending_order() {
+    let catalog = catalog::with_contract_write(
+        two_product_unit_catalog(),
+        json!({"business_type": "sysIcusIInheritIdIidI4102"}),
+    );
+    let (state, identity) = two_product_state(catalog).await;
+    let error = create_order(identity, state, delivery_input("顺丰速运"))
+        .await
+        .expect_err("未映射 4023 时必须拒绝建单");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(error.1, "智邦合同尚未映射物流公司明细字段");
 }

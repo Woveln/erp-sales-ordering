@@ -34,6 +34,10 @@ const LOGISTICS_COMPANIES_PATH: &str = "/v1/logistics-companies";
 const LOGISTICS_COMPANIES_TTL_SECS: u64 = 300;
 /// 从没成功过的失败结果短暂缓存：Bridge 未部署该接口时避免每次开单页都打一次 404。
 const LOGISTICS_COMPANIES_FAILURE_TTL_SECS: u64 = 15;
+/// Bridge 抓物流公司档案要翻页抓智邦页面，比普通接口慢，单独给更长的超时。
+const LOGISTICS_COMPANIES_TIMEOUT_SECS: u64 = 30;
+/// `refresh=1` 的最小间隔：更密的强制刷新按普通读处理，避免被拿来刷上游。
+const LOGISTICS_COMPANIES_REFRESH_MIN_INTERVAL_SECS: u64 = 15;
 
 /// 档案读请求统一以 gateway 身份发出：移动端接口约定的空字符串 session 表示
 /// 由 zhibang-bridge 代入网关凭据；员工会话只用于合同新增及其回查。
@@ -221,6 +225,14 @@ impl Catalog {
     pub(super) fn set_logistics_companies_failure_ttl(&self, seconds: u64) {
         if let Self::Live(live) = self {
             live.logistics_companies_failure_ttl_secs
+                .store(seconds, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_logistics_companies_refresh_interval(&self, seconds: u64) {
+        if let Self::Live(live) = self {
+            live.logistics_companies_refresh_interval_secs
                 .store(seconds, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -761,6 +773,31 @@ fn parse_business_type_options(
     Ok((options, fetched_at, stale))
 }
 
+fn cached_result(cached: &LogisticsCompaniesCache) -> LogisticsCompanies {
+    LogisticsCompanies {
+        options: cached.options.clone(),
+        fetched_at: cached.fetched_at.clone(),
+        stale: cached.stale,
+        degraded: false,
+        from_upstream: false,
+    }
+}
+
+/// 抓取失败/被单飞挡住时的返回：有上次成功值就标 stale，否则降级为空列表。
+fn stale_or_degraded(state: &mut LogisticsCompaniesState) -> LogisticsCompanies {
+    if let Some(cached) = state.cache.as_mut() {
+        cached.stale = true;
+        return LogisticsCompanies {
+            options: cached.options.clone(),
+            fetched_at: cached.fetched_at.clone(),
+            stale: true,
+            degraded: false,
+            from_upstream: false,
+        };
+    }
+    LogisticsCompanies::degraded()
+}
+
 /// 解析 Bridge `GET /v1/logistics-companies?enabled_only=1` 的 200 响应：
 /// `{ok:true, companies:[{id,name,code,importance,enabled,manual,connected}], fetched_at, stale}`。
 /// 只保留启用中、名称非空且不超过 50 字的公司，名称即 4023 的写入值；
@@ -784,7 +821,9 @@ fn parse_logistics_companies(
             .filter(|name| {
                 !name.is_empty()
                     && name.chars().count() <= 50
-                    && !name.chars().any(char::is_control)
+                    && !name
+                        .chars()
+                        .any(|c| c.is_control() || c == '\u{feff}' || c == '\u{a0}')
             })
         else {
             continue;
@@ -831,10 +870,14 @@ pub(super) struct LiveCatalog {
     business_type_options_failure_ttl_secs: std::sync::atomic::AtomicU64,
     /// 物流公司下拉选项状态：成功值 300 秒 TTL，冷启动失败另做短暂负缓存。
     logistics_companies: tokio::sync::Mutex<LogisticsCompaniesState>,
+    /// 单飞抓取锁：抓取期间不持有状态锁，读请求仍能拿到缓存/降级结果。
+    logistics_companies_fetch: tokio::sync::Mutex<()>,
     /// 缓存 TTL 秒数：生产固定 300，单测可调小以验证过期重取。
     logistics_companies_ttl_secs: std::sync::atomic::AtomicU64,
     /// 无成功值时的失败负缓存秒数：生产固定 15，单测可调小。
     logistics_companies_failure_ttl_secs: std::sync::atomic::AtomicU64,
+    /// 强制刷新最小间隔秒数：生产固定 15，单测可调小。
+    logistics_companies_refresh_interval_secs: std::sync::atomic::AtomicU64,
     directory: super::directory::Directory,
     shipment: Option<shipment::Configuration>,
     bridge_token: Option<String>,
@@ -1050,6 +1093,8 @@ struct LogisticsCompaniesState {
     cache: Option<LogisticsCompaniesCache>,
     /// 最近一次抓取失败时间；无成功值时的负缓存依据。
     failed_at: Option<tokio::time::Instant>,
+    /// 最近一次真正打到 Bridge 的强制刷新时间；用于限制 `refresh=1` 的频率。
+    last_refresh_at: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -1194,11 +1239,15 @@ fn test_catalog_policy_fields(
         scheme_rows_cache: Default::default(),
         business_type_options: Default::default(),
         logistics_companies: Default::default(),
+        logistics_companies_fetch: Default::default(),
         logistics_companies_ttl_secs: std::sync::atomic::AtomicU64::new(
             LOGISTICS_COMPANIES_TTL_SECS,
         ),
         logistics_companies_failure_ttl_secs: std::sync::atomic::AtomicU64::new(
             LOGISTICS_COMPANIES_FAILURE_TTL_SECS,
+        ),
+        logistics_companies_refresh_interval_secs: std::sync::atomic::AtomicU64::new(
+            LOGISTICS_COMPANIES_REFRESH_MIN_INTERVAL_SECS,
         ),
         business_type_options_ttl_secs: std::sync::atomic::AtomicU64::new(
             BUSINESS_TYPE_OPTIONS_TTL_SECS,
@@ -1367,11 +1416,15 @@ impl LiveCatalog {
             scheme_rows_cache: Default::default(),
             business_type_options: Default::default(),
             logistics_companies: Default::default(),
+            logistics_companies_fetch: Default::default(),
             logistics_companies_ttl_secs: std::sync::atomic::AtomicU64::new(
                 LOGISTICS_COMPANIES_TTL_SECS,
             ),
             logistics_companies_failure_ttl_secs: std::sync::atomic::AtomicU64::new(
                 LOGISTICS_COMPANIES_FAILURE_TTL_SECS,
+            ),
+            logistics_companies_refresh_interval_secs: std::sync::atomic::AtomicU64::new(
+                LOGISTICS_COMPANIES_REFRESH_MIN_INTERVAL_SECS,
             ),
             business_type_options_ttl_secs: std::sync::atomic::AtomicU64::new(
                 BUSINESS_TYPE_OPTIONS_TTL_SECS,
@@ -1573,6 +1626,17 @@ impl LiveCatalog {
 
     /// Bridge 取价镜像的 GET 通道：无请求体，仅查询参数；鉴权与信封翻译同 send_at。
     pub(super) async fn get_at(&self, path: &str, query: &str) -> Result<Value> {
+        self.get_at_with_timeout(path, query, REQUEST_TIMEOUT_SECS)
+            .await
+    }
+
+    /// 同 `get_at`，但允许调用方指定 curl 总超时（物流公司档案抓取较慢）。
+    async fn get_at_with_timeout(
+        &self,
+        path: &str,
+        query: &str,
+        timeout_secs: u64,
+    ) -> Result<Value> {
         #[cfg(test)]
         if let Some(transport) = self.transport {
             // 复用 POST 传输桩：把查询串并进路径，body 用 Null 占位。
@@ -1607,6 +1671,7 @@ impl LiveCatalog {
         }
         let input = config;
         let stdin_args = ["--config", "-"];
+        let timeout = timeout_secs.to_string();
         let (status, body) = tokio::task::spawn_blocking(move || {
             let mut child = Command::new("curl")
                 .args([
@@ -1619,7 +1684,7 @@ impl LiveCatalog {
                     "--connect-timeout",
                     "4",
                     "--max-time",
-                    "12",
+                    timeout.as_str(),
                     "--max-filesize",
                     "8388608",
                     "--get",
@@ -1768,8 +1833,10 @@ impl LiveCatalog {
     /// 物流公司下拉选项：优先进程内缓存（默认 300 秒），过期或 `refresh` 时实时读
     /// Bridge。失败降级为上次成功值（stale:true）或空列表（degraded:true），
     /// 绝不把 5xx 透给开单页。没有成功值时的失败结果做 15 秒负缓存。
+    ///
+    /// 抓取期间不持有状态锁：读请求（尤其开单校验）只短暂取锁读缓存，抓取本身由
+    /// 单独的单飞锁串行化；拿不到抓取权时直接返回现有值，绝不排队等上游。
     async fn logistics_companies(&self, refresh: bool) -> LogisticsCompanies {
-        let mut state = self.logistics_companies.lock().await;
         let ttl = std::time::Duration::from_secs(
             self.logistics_companies_ttl_secs
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -1778,45 +1845,82 @@ impl LiveCatalog {
             self.logistics_companies_failure_ttl_secs
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
-        if !refresh
-            && let Some(cached) = state.cache.as_ref()
-            && cached.stored_at.elapsed() < ttl
+        let refresh_interval = std::time::Duration::from_secs(
+            self.logistics_companies_refresh_interval_secs
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let mut refresh = refresh;
         {
-            return LogisticsCompanies {
-                options: cached.options.clone(),
-                fetched_at: cached.fetched_at.clone(),
-                stale: cached.stale,
-                degraded: false,
-                from_upstream: false,
-            };
-        }
-        if !refresh
-            && state
-                .failed_at
-                .is_some_and(|failed_at| failed_at.elapsed() < failure_ttl)
-        {
-            if let Some(cached) = state.cache.as_mut() {
-                cached.stale = true;
-                return LogisticsCompanies {
-                    options: cached.options.clone(),
-                    fetched_at: cached.fetched_at.clone(),
-                    stale: true,
-                    degraded: false,
-                    from_upstream: false,
-                };
+            let mut state = self.logistics_companies.lock().await;
+            if refresh
+                && state
+                    .last_refresh_at
+                    .is_some_and(|at| at.elapsed() < refresh_interval)
+            {
+                // 限频：刚强制刷新过，本次按普通读处理。
+                refresh = false;
             }
-            return LogisticsCompanies::degraded();
+            if !refresh
+                && let Some(cached) = state.cache.as_ref()
+                && cached.stored_at.elapsed() < ttl
+            {
+                return cached_result(cached);
+            }
+            if !refresh
+                && state
+                    .failed_at
+                    .is_some_and(|failed_at| failed_at.elapsed() < failure_ttl)
+            {
+                return stale_or_degraded(&mut state);
+            }
+        }
+        // 单飞：另一请求正在抓取时直接返回现有值，不排队等上游。
+        let Ok(_fetch) = self.logistics_companies_fetch.try_lock() else {
+            let mut state = self.logistics_companies.lock().await;
+            return stale_or_degraded(&mut state);
+        };
+        {
+            // 拿到抓取权后复查：可能刚有人抓完，或失败负缓存已生效。
+            let mut state = self.logistics_companies.lock().await;
+            if refresh
+                && state
+                    .last_refresh_at
+                    .is_some_and(|at| at.elapsed() < refresh_interval)
+            {
+                refresh = false;
+            }
+            if !refresh
+                && let Some(cached) = state.cache.as_ref()
+                && cached.stored_at.elapsed() < ttl
+            {
+                return cached_result(cached);
+            }
+            if !refresh
+                && state
+                    .failed_at
+                    .is_some_and(|failed_at| failed_at.elapsed() < failure_ttl)
+            {
+                return stale_or_degraded(&mut state);
+            }
+            if refresh {
+                state.last_refresh_at = Some(tokio::time::Instant::now());
+            }
         }
         let query = if refresh {
             "enabled_only=1&refresh=1"
         } else {
             "enabled_only=1"
         };
-        match self
-            .get_at(LOGISTICS_COMPANIES_PATH, query)
+        let fetched = self
+            .get_at_with_timeout(
+                LOGISTICS_COMPANIES_PATH,
+                query,
+                LOGISTICS_COMPANIES_TIMEOUT_SECS,
+            )
             .await
-            .and_then(|value| parse_logistics_companies(&value))
-        {
+            .and_then(|value| parse_logistics_companies(&value));
+        let mut state = self.logistics_companies.lock().await;
+        match fetched {
             Ok((options, fetched_at, stale)) => {
                 state.cache = Some(LogisticsCompaniesCache {
                     options: options.clone(),
@@ -1834,19 +1938,9 @@ impl LiveCatalog {
                 }
             }
             Err(_) => {
+                // 失败不续缓存 TTL：靠负缓存挡住短时间内的重复抓取，之后立即重试。
                 state.failed_at = Some(tokio::time::Instant::now());
-                if let Some(cached) = state.cache.as_mut() {
-                    cached.stale = true;
-                    cached.stored_at = tokio::time::Instant::now();
-                    return LogisticsCompanies {
-                        options: cached.options.clone(),
-                        fetched_at: cached.fetched_at.clone(),
-                        stale: true,
-                        degraded: false,
-                        from_upstream: false,
-                    };
-                }
-                LogisticsCompanies::degraded()
+                stale_or_degraded(&mut state)
             }
         }
     }

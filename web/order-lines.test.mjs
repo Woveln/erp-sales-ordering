@@ -959,6 +959,13 @@ test('物流公司：历史值补旧值选项、必选与失效值阻断', () =>
     { value: '京东物流', label: '京东物流' },
   ])
   assert.equal(logisticsChoices(options, '顺丰速运').length, 2)
+  // P2-5：档案还没加载或处于降级时只保留原值展示，不标「不在当前档案」。
+  assert.deepEqual(logisticsChoices([], '顺丰速运', { loading: true }), [
+    { value: '顺丰速运', label: '顺丰速运', historical: false },
+  ])
+  assert.deepEqual(logisticsChoices([], '顺丰速运', { degraded: true }), [
+    { value: '顺丰速运', label: '顺丰速运', historical: false },
+  ])
 
   // 列表可用：送货必须选；选中档案内公司即合法。
   assert.deepEqual(logisticsSelection({ options, value: '' }),
@@ -969,12 +976,18 @@ test('物流公司：历史值补旧值选项、必选与失效值阻断', () =>
   assert.equal(invalid.invalid, true)
   assert.equal(invalid.missing, false)
   assert.equal(invalid.hint, '物流公司「旧物流」不在智邦当前档案内，请重新选择')
-  // 降级/空列表不阻断；已有列表时即使正在刷新也保持必选。
-  assert.equal(logisticsSelection({ options: [], value: '', degraded: true }).required, false)
-  assert.equal(logisticsSelection({ options: [], value: '', loading: true }).required, false)
+  // P2-1：首屏读取档案期间也必选，并提示正在读取；降级/空列表不阻断。
+  assert.deepEqual(logisticsSelection({ options: [], value: '', loading: true }),
+    { value: '', required: true, missing: true, invalid: false, hint: '正在读取物流公司档案，请稍候' })
   assert.equal(logisticsSelection({ options, value: '', loading: true }).required, true)
-  // 降级时允许保留已选值。
+  assert.equal(logisticsSelection({ options: [], value: '', degraded: true }).required, false)
+  // P2-5：降级/未加载时不把已选值判为失效。
   assert.equal(logisticsSelection({ options: [], value: '手填物流', degraded: true }).invalid, false)
+  assert.equal(logisticsSelection({ options: [], value: '手填物流', loading: true }).invalid, false)
+  // P2-4：超长值不再被静默截断，直接标 invalid 并提示。
+  const tooLong = logisticsSelection({ options, value: '物'.repeat(51) })
+  assert.equal(tooLong.invalid, true)
+  assert.equal(tooLong.hint, '物流公司名称不可超过 50 字，请重新选择')
 })
 
 test('物流公司：提示按加载/失败/降级/最近成功值分级', () => {
@@ -987,7 +1000,9 @@ test('物流公司：提示按加载/失败/降级/最近成功值分级', () =>
   const degraded = logisticsNotice({ degraded: true })
   assert.equal(degraded.tone, 'degraded')
   assert.equal(degraded.retry, true)
-  assert.equal(logisticsNotice({ stale: true }).tone, 'stale')
+  // P2-2：stale 也可重试（配合后端强制刷新限频）。
+  assert.deepEqual(logisticsNotice({ stale: true }),
+    { tone: 'stale', text: '使用的是最近一次成功获取的物流公司档案，可点重试刷新。', retry: true })
   assert.equal(logisticsNotice({}).text, '')
 })
 
@@ -995,6 +1010,6 @@ test('物流公司：自提不提交，送货提交去空白后的名称', () =>
   assert.equal(logisticsCompanyInput(false, '顺丰速运'), undefined)
   assert.equal(logisticsCompanyInput(true, '  '), undefined)
   assert.equal(logisticsCompanyInput(true, ' 顺丰速运 '), '顺丰速运')
-  // 与后端一致：最多 50 字。
-  assert.equal(logisticsCompanyInput(true, '物'.repeat(60)).length, 50)
+  // P2-4：不截断，超长值交给 selection 标 invalid（后端也会 400）。
+  assert.equal(logisticsCompanyInput(true, '物'.repeat(60)), '物'.repeat(60))
 })

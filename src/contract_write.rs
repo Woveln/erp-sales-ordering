@@ -603,6 +603,12 @@ impl Settings {
     }
 
     /// 经 Bridge 补写的明细列（OpenAPI 静默忽略的自定义列）。
+    /// 是否映射了物流公司明细列（4023）。建单/重提时据此提前报错，
+    /// 避免订单停在待审核后才发现合同写不进去。
+    pub(super) fn maps_logistics_company(&self) -> bool {
+        self.detail_fields.logistics_company.is_some()
+    }
+
     fn bridged_detail_fields(&self) -> bool {
         self.detail_fields.rebate_unit.is_some()
             || self.detail_fields.rebate_total.is_some()
@@ -1269,7 +1275,7 @@ impl Settings {
             .as_deref()
             .map(str::trim)
             .is_some_and(|company| !company.is_empty())
-            && self.detail_fields.logistics_company.is_none()
+            && !self.maps_logistics_company()
         {
             return Err(Error::bad("智邦合同尚未映射物流公司明细字段"));
         }

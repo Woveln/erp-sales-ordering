@@ -636,8 +636,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           </select></label>
           {delivery && <label>物流公司<select value={logisticsCompany} disabled={!currentCustomer || busy}
             onChange={e => change(() => setLogisticsCompany(e.target.value))}>
-            <option value="">{logisticsState.required ? '请选择' : '未选择'}</option>
-            {logisticsChoices(logistics.options, logisticsCompany).map(option => <option key={option.value}
+            <option value="">{logistics.loading && !logistics.options.length ? '正在读取物流公司档案…' : (logisticsState.required ? '请选择' : '未选择')}</option>
+            {logisticsChoices(logistics.options, logisticsCompany, { loading: logistics.loading, degraded: logistics.degraded }).map(option => <option key={option.value}
               value={option.value} disabled={option.historical}>{option.label}</option>)}
           </select></label>}
           {delivery && logisticsNoticeState.text && <div className={'wide-field business-type-notice logistics-company-notice is-' + logisticsNoticeState.tone}

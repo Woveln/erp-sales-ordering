@@ -210,6 +210,11 @@ pub(super) async fn save(
     if draft.delivery_method == Some(DeliveryMethod::Pickup) {
         draft.logistics_company = None;
     }
+    // 草稿允许离线保存未核验的值，但保存前先去空白；空值直接清掉。
+    draft.logistics_company = draft
+        .logistics_company
+        .map(|company| company.trim().to_owned())
+        .filter(|company| !company.is_empty());
     draft.validate()?;
     if let Some(terms) = &draft.manual_terms {
         terms.validate(&identity, &draft.items)?;
