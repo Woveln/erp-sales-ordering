@@ -49,8 +49,8 @@ step 'node --test web/query.test.mjs web/pages-smoke.test.mjs web/order-lines.te
 node --test web/query.test.mjs web/pages-smoke.test.mjs web/order-lines.test.mjs web/order-discount.test.mjs web/orders-inline.test.mjs web/sidebar-state.test.mjs web/freight-records.test.mjs web/freight-import.test.mjs web/rule-units.test.mjs web/gift-split.test.mjs || fail '前端查询串、行级提示、赠品拆分与页面 SSR 冒烟'
 ok '前端查询串、行级提示与页面 SSR 冒烟'
 
-step 'node --test mock/zhibang.test.mjs'
-node --test mock/zhibang.test.mjs || fail 'mock/zhibang.test.mjs'
+step 'node --test mock/zhibang.test.mjs mock/architecture.test.mjs'
+node --test mock/zhibang.test.mjs mock/architecture.test.mjs || fail 'mock/zhibang.test.mjs / mock/architecture.test.mjs'
 ok 'mock/zhibang.test.mjs'
 
 step 'bash scripts/test-release-tags.sh（发布标签规则场景）'

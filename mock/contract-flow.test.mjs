@@ -2148,18 +2148,22 @@ test('confirming an existing unlinked contract links once without a second add',
 
   const detailBefore = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
   const lookup = await api(`/orders/${order.id}/contract-lookup`)
-  // 已提交未关联订单的回查返回 recovery 结果（定稿 §4）：found 形状不足以授权恢复，
-  // 服务端给出 verdict 与远端 Id。
+  // 已提交未关联订单的回查返回 recovery 结果（定稿 §4）：完全可自动核对的合同
+  // 只给 automatic_reconcile_available，人工确认入口必须拒绝，关联走正常提交入口。
   assert.equal(lookup.status, 'recovery', JSON.stringify(lookup))
-  assert.equal(lookup.verdict, 'manual_confirmation_available')
+  assert.equal(lookup.verdict, 'automatic_reconcile_available', JSON.stringify(lookup))
   assert.equal(String(lookup.remote_id), remoteId)
   const wrong = await http(sales, `/api/orders/${order.id}/contract-confirm`,
     { confirmed_remote_id: '999999', return_revision: order.return_revision }, browser)
   assert.equal(wrong.status, 409, JSON.stringify(wrong.body))
-  const confirmed = await api(`/orders/${order.id}/contract-confirm`, { confirmed_remote_id: remoteId, return_revision: order.return_revision })
+  const refused = await http(sales, `/api/orders/${order.id}/contract-confirm`,
+    { confirmed_remote_id: remoteId, return_revision: order.return_revision }, browser)
+  assert.equal(refused.status, 409, JSON.stringify(refused.body))
+  assert.match(JSON.stringify(refused.body), /正常提交入口|自动核对通过/)
+  const confirmed = await api(`/orders/${order.id}/actions`, 'approve')
   assert.equal(confirmed.order.state, 'approved')
   assert.equal(String(confirmed.order.zhibang_id), remoteId)
-  const confirmedAgain = await api(`/orders/${order.id}/contract-confirm`, { confirmed_remote_id: remoteId })
+  const confirmedAgain = await api(`/orders/${order.id}/contract-confirm`, { confirmed_remote_id: remoteId, return_revision: order.return_revision })
   assert.equal(String(confirmedAgain.order.zhibang_id), remoteId)
   const addAfter = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
   assert.deepEqual(addAfter, addBefore, '确认恢复不得再次 contract/add')
@@ -2172,6 +2176,114 @@ test('confirming an existing unlinked contract links once without a second add',
     const events = check.prepare("SELECT COUNT(*) AS n FROM order_events WHERE order_id=? AND action='approved'").get(order.id)
     assert.equal(Number(events.n), 1, '恢复只能记一次审核事件')
     const notes = check.prepare("SELECT COUNT(*) AS n FROM contract_write_notes WHERE order_id=? AND kind='recovery'").get(order.id)
-    assert.equal(Number(notes.n), 1, '恢复应留审计告警')
+    assert.equal(Number(notes.n), 0, '自动核对关联不应走人工恢复审计')
   } finally { check.close() }
+  let rule = null
+  try {
+    // 合法的 ManualOnly（冻结报文有标记、远端只缺后缀），五路并发确认。
+    rule = await api('/admin/gift-rules', {
+      scope: 'all', product_id: 1, enabled: true,
+      tiers: [{
+        buy_quantity: 10, gift_product_id: 2, gift_quantity: 2, label: '人工确认拆分',
+        split: [
+          { quantity: 1, business_type: '赠送' },
+          { quantity: 1, business_type: '促销' },
+        ],
+      }],
+    })
+    const input = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+      items: [{ product_id: 1, quantity: 10, business_type: '正常', row_key: 'manual-sale' }],
+      remark: 'MOCK-STRIP-MARKER 人工确认验收',
+    }
+    const quote = await api('/quote', input)
+    assert.equal((quote.line_errors ?? []).length, 0, JSON.stringify(quote.line_errors))
+    const { order: manualOrder } = await api('/orders', { ...input, expected: quote })
+    const first = await http(sales, `/api/orders/${manualOrder.id}/actions`, 'approve', browser)
+    // 首次提交自己创建合同后回查发现上游剥掉了后缀：不得自动关联，必须走人工确认入口。
+    assert.equal(first.status, 409, JSON.stringify(first.body))
+    assert.match(JSON.stringify(first.body), /核对并关联/)
+    const recorded = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    const sent = typeof recorded.contractList === 'string'
+      ? JSON.parse(recorded.contractList) : recorded.contractList
+    const marked = sent.filter(row => /〔开单行 \d{3}〕/.test(row.Intro ?? ''))
+    assert.equal(marked.length, 2, JSON.stringify(sent.map(row => row.Intro)))
+    const addBefore = recorded
+    const detailBefore = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
+    const lookup = await api(`/orders/${manualOrder.id}/contract-lookup`)
+    assert.equal(lookup.status, 'recovery', JSON.stringify(lookup))
+    assert.equal(lookup.verdict, 'manual_confirmation_available', JSON.stringify(lookup))
+    const remoteId = String(lookup.remote_id)
+    assert(remoteId && remoteId !== 'undefined', JSON.stringify(lookup))
+    assert.match(String(lookup.reason), /标记/)
+    const stale = await http(sales, `/api/orders/${manualOrder.id}/contract-confirm`,
+      { confirmed_remote_id: remoteId, return_revision: manualOrder.return_revision - 1 }, browser)
+    assert.equal(stale.status, 409, JSON.stringify(stale.body))
+    const current = await api(`/orders/${manualOrder.id}`)
+    const body = { confirmed_remote_id: remoteId, return_revision: current.order.return_revision }
+    const results = await Promise.all(Array.from({ length: 5 }, () =>
+      http(sales, `/api/orders/${manualOrder.id}/contract-confirm`, body, browser)))
+    const statuses = results.map(result => result.status)
+    assert(statuses.includes(200), JSON.stringify(results.map(result => result.body)))
+    assert(statuses.every(status => status === 200 || status === 409), JSON.stringify(statuses))
+    const linked = await api(`/orders/${manualOrder.id}`)
+    assert.equal(linked.order.state, 'approved')
+    assert.equal(String(linked.order.zhibang_id), remoteId)
+    const addAfter = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    assert.deepEqual(addAfter, addBefore, '人工确认不得再次 contract/add')
+    const detailAfter = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
+    assert.deepEqual(detailAfter, detailBefore, '人工确认不得自动补写合同明细')
+    const check = new DatabaseSync(join(stackDir, 'sales.sqlite'))
+    try {
+      const rebates = check.prepare('SELECT COUNT(*) AS n FROM rebate_entries WHERE order_id=?').get(manualOrder.id)
+      assert.equal(Number(rebates.n), 1, '五路确认只能记一次返利')
+      const events = check.prepare("SELECT COUNT(*) AS n FROM order_events WHERE order_id=? AND action='approved'").get(manualOrder.id)
+      assert.equal(Number(events.n), 1, '五路确认只能记一次审核事件')
+      const notes = check.prepare("SELECT COUNT(*) AS n FROM contract_write_notes WHERE order_id=? AND kind='recovery'").get(manualOrder.id)
+      assert.equal(Number(notes.n), 1, '人工确认必须留一条恢复审计')
+      const origin = check.prepare('SELECT manual_confirm_origin FROM contract_exports WHERE order_id=?').get(manualOrder.id)
+      assert.equal(origin.manual_confirm_origin, 'pending')
+    } finally { check.close() }
+
+  // 第三阶段：上游改写仓库 / 库位 / 优惠后的详情必须拒绝关联（普通提交与人工恢复
+  // 都不得 200），旧实现只比身份键与备注会把这类差异放过。
+  for (const scenario of [
+    { remark: 'MOCK-SWAP-WAREHOUSE 仓库互换', field: /仓库|与订单快照不一致|无法证明/ },
+    { remark: 'MOCK-SWAP-LOCATION 库位互换', field: /库位|与订单快照不一致|无法证明/ },
+    { remark: 'MOCK-SWAP-CONCESSIONS 优惠互换', field: /优惠|与订单快照不一致|无法证明/ },
+  ]) {
+    const input = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+      items: [{ product_id: 1, quantity: 1, business_type: '正常', row_key: `swap-${scenario.remark}` }],
+      remark: scenario.remark,
+    }
+    const quote = await api('/quote', input)
+    assert.equal((quote.line_errors ?? []).length, 0, JSON.stringify(quote.line_errors))
+    const { order } = await api('/orders', { ...input, expected: quote })
+    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    assert.equal(first.status, 409, `${scenario.remark}: ${JSON.stringify(first.body)}`)
+    assert.match(JSON.stringify(first.body), scenario.field, scenario.remark)
+    const again = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    assert.equal(again.status, 409, `${scenario.remark} 重试: ${JSON.stringify(again.body)}`)
+    const lookup = await api(`/orders/${order.id}/contract-lookup`)
+    if (lookup.status === 'recovery' && lookup.verdict === 'manual_confirmation_available') {
+      const confirm = await http(sales, `/api/orders/${order.id}/contract-confirm`,
+        { confirmed_remote_id: String(lookup.remote_id), return_revision: (await api(`/orders/${order.id}`)).order.return_revision }, browser)
+      assert.equal(confirm.status, 409, `${scenario.remark} 人工确认: ${JSON.stringify(confirm.body)}`)
+    } else {
+      assert.notEqual(lookup.verdict, 'automatic_reconcile_available', JSON.stringify(lookup))
+    }
+    const check = new DatabaseSync(join(stackDir, 'sales.sqlite'))
+    try {
+      const linked = check.prepare('SELECT zhibang_id FROM contract_exports WHERE order_id=?').get(order.id)
+      assert.equal(linked.zhibang_id, null, `${scenario.remark} 不得关联`)
+      const rebates = check.prepare('SELECT COUNT(*) AS n FROM rebate_entries WHERE order_id=?').get(order.id)
+      assert.equal(Number(rebates.n), 0, `${scenario.remark} 不得记返利`)
+    } finally { check.close() }
+  }
+  } finally {
+    if (rule?.id) await http(sales, `/api/admin/gift-rules/${rule.id}`, undefined, browser, 'DELETE')
+  }
 })

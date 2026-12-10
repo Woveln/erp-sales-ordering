@@ -2,6 +2,7 @@ mod accounts;
 mod audit;
 mod auth;
 mod catalog;
+mod contract_plan;
 mod contract_write;
 mod default_rules;
 mod directory;
@@ -3205,52 +3206,19 @@ fn gift_intro(prefix: &str, policy: Option<&str>, note: &str) -> String {
     contract_write::gift_intro(prefix, policy, note)
 }
 
-fn contract_payload(
-    catalog: &Catalog,
-    order: &Order,
-    snapshot: &Snapshot,
-) -> Result<(Value, usize, String)> {
-    let invoice_type = catalog
-        .contract_write_settings()
-        .and_then(|settings| settings.invoice_name(&snapshot.header))
-        .or(snapshot.header.invoice_type.as_deref())
-        .unwrap_or_default();
-    let (gift_count, gift_summary) = gift_payload_summary(snapshot);
+/// 合同头正文：除 contractList 外的全部头字段（含策略与头字段映射）。
+/// 唯一行构造在 `contract_plan`；这里只负责整单级信息。
+fn contract_header(catalog: &Catalog, order: &Order, snapshot: &Snapshot) -> Result<Value> {
+    let (_, gift_summary) = gift_payload_summary(snapshot);
     let rebate_cents = snapshot.confirmed_rebate();
     let title = if order.number.starts_with("SO-") {
         format!("销售合同 {}", order.number)
     } else {
         format!("{} 销售合同", order.number)
     };
-    let contract_settings = catalog.contract_write_settings();
     let mut contract = json!({
         "HTId":order.number,"Title":title,"CompanyName":snapshot.zhibang_name,
         "DeliveryAddress":snapshot.address,"Remark":order.remark.trim(),
-        "contractList":snapshot.lines.iter().map(|line| {
-            // 来源前缀和 policy 始终保留，用户备注只追加在后面；
-            // 合同明细回读配对也用同一函数生成期望 Intro。
-            let intro = contract_write::contract_line_intro(contract_settings, line);
-            let mut item = json!({
-                "ProductName":line.name,"ProductCode":line.code,"productUnitName":line.unit,
-                "InvoiceTypeName":invoice_type,
-                "Num":line.quantity,"Price":line.price_cents as f64 / 100.0,"Discount":1,
-                "Concessions":line.discount_cents as f64 / 100.0,"Intro":intro,
-            });
-            if let Some(model) = &line.model { item["ProductType"] = json!(model); }
-            if let Some(rate) = snapshot.header.invoice_tax_rate {
-                item["TaxRate"] = json!(rate);
-                item["IsTax"] = json!(1);
-            }
-            let context = contract_write::DetailContext {
-                freight_mode: snapshot.freight_mode.as_deref(),
-                line_rebate_cents: line_rebate_cents(snapshot, line),
-                logistics_company: snapshot.logistics_company.as_deref(),
-            };
-            if let Some(settings) = contract_settings {
-                settings.fill_detail_fields(&mut item, line, &context);
-            }
-            item
-        }).collect::<Vec<_>>()
     });
     if let Some(method) = snapshot.delivery_method {
         contract["DeliveryWay"] = json!(match method {
@@ -3268,12 +3236,84 @@ fn contract_payload(
     if let Some(settings) = catalog.contract_write_settings() {
         settings.fill_header_fields(&mut contract, &snapshot.header);
     }
-    contract_write::prepare_contract_detail_identity(
-        catalog.contract_write_settings(),
-        &mut contract,
+    Ok(contract)
+}
+
+/// 构造冻结就绪合同：唯一入口。预览、首建声明、未声明候选核对都走这里，
+/// 行内容、标记与严格期望因此只有一份推导（定稿 §1/§3.1）。
+pub(crate) fn prepare_contract(
+    catalog: &Catalog,
+    order: &Order,
+    snapshot: &Snapshot,
+) -> Result<contract_plan::PreparedContract> {
+    let settings = catalog.contract_write_settings().ok_or_else(|| {
+        Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "智邦合同写入尚未启用".into(),
+        )
+    })?;
+    prepare_contract_with(catalog, settings, order, snapshot)
+}
+
+/// 与 `prepare_contract` 同一构造，但由调用方给定配置：预览在未启用合同写入的
+/// 演示环境下使用内置默认映射，提交路径仍只接受实例配置。
+pub(crate) fn prepare_contract_with(
+    catalog: &Catalog,
+    settings: &contract_write::Settings,
+    order: &Order,
+    snapshot: &Snapshot,
+) -> Result<contract_plan::PreparedContract> {
+    let unmarked = build_unmarked(catalog, settings, order, snapshot)?;
+    unmarked.prepare_add(contract_plan::MarkerCapability::from_settings(settings))
+}
+
+/// 未声明但智邦已有同号合同的候选：用与首建完全相同的行构造，但不加标记。
+/// 只用于严格核对后本地关联，绝不 add，也不得据此发起 Bridge 补写。
+pub(crate) fn candidate_contract(
+    catalog: &Catalog,
+    settings: &contract_write::Settings,
+    order: &Order,
+    snapshot: &Snapshot,
+) -> Result<contract_plan::PreparedContract> {
+    let unmarked = build_unmarked(catalog, settings, order, snapshot)?;
+    Ok(unmarked.candidate())
+}
+
+fn build_unmarked(
+    catalog: &Catalog,
+    settings: &contract_write::Settings,
+    order: &Order,
+    snapshot: &Snapshot,
+) -> Result<contract_plan::UnmarkedContract> {
+    let stamp = contract_plan::OrderStamp {
+        order_id: order.id.clone(),
+        number: order.number.clone(),
+        revision: order.return_revision,
+        amount_cents: snapshot.contract_total_cents(),
+    };
+    let mut header = contract_header(catalog, order, snapshot)?;
+    // 合同头固定字段（日期、状态、币种、票据模式）只在这里填一次：预览与冻结
+    // 报文都来自同一份 header，重试时不会再按新日期生成。
+    let date = contract_write::contract_date(snapshot, order)?;
+    settings.fill(&mut header, date, &snapshot.header);
+    contract_plan::UnmarkedContract::build(contract_plan::NewContractInput {
+        settings,
         snapshot,
-    )?;
-    Ok((contract, gift_count, gift_summary))
+        stamp,
+        header,
+    })
+}
+
+/// 预览/测试包装：返回报文与赠品摘要。报文同样来自唯一构造，不另拼行。
+#[cfg(test)]
+fn contract_payload(
+    catalog: &Catalog,
+    order: &Order,
+    snapshot: &Snapshot,
+) -> Result<(Value, usize, String)> {
+    let (gift_count, gift_summary) = gift_payload_summary(snapshot);
+    let prepared = prepare_contract(catalog, order, snapshot)?;
+    Ok((prepared.payload(), gift_count, gift_summary))
 }
 
 pub(crate) fn gift_payload_summary(snapshot: &Snapshot) -> (usize, String) {
@@ -3416,25 +3456,29 @@ async fn contract_preview(
     } else {
         None
     };
-    let mut contract = match &stored {
+    let contract = match &stored {
         // 已冻结报文直接展示原文；不再按当前快照重新生成，避免规则/备注变化
         // 让「重试」预览失败或偷偷改动待写入内容。
         Some(stored) => serde_json::from_str(stored)?,
-        None => contract_payload(&state.catalog, &order, &snapshot)?.0,
-    };
-    if stored.is_none() {
-        state
-            .catalog
-            .require_contract_freight_mapping(snapshot.freight_cents)?;
-        state
-            .catalog
-            .require_contract_freight_mode_mapping(snapshot.freight_mode.as_deref())?;
-        if let Some(settings) = state.catalog.contract_write_settings() {
-            settings.validate_order_mappings(&snapshot)?;
-            let date = contract_write::contract_date(&snapshot, &order)?;
-            settings.fill(&mut contract, date, &snapshot.header);
+        None => {
+            state
+                .catalog
+                .require_contract_freight_mapping(snapshot.freight_cents)?;
+            state
+                .catalog
+                .require_contract_freight_mode_mapping(snapshot.freight_mode.as_deref())?;
+            let settings = match state.catalog.contract_write_settings() {
+                Some(settings) => {
+                    settings.validate_order_mappings(&snapshot)?;
+                    settings
+                }
+                // 演示/未配置环境：用内置默认映射生成只读预览，不按实例票种表校验。
+                None => contract_write::Settings::preview_settings()?,
+            };
+            prepare_contract_with(&state.catalog, settings, &order, &snapshot)?.payload()
         }
-    }
+    };
+
     let mut notes: Vec<String> = sqlx::query_scalar(
         "SELECT detail FROM contract_write_notes WHERE order_id=? ORDER BY created_at, rowid",
     )
@@ -3485,33 +3529,85 @@ async fn contract_lookup(
         .lookup_contract(identity.token.as_deref(), number, &snapshot.zhibang_name)
         .await?;
     // 已发起写入但本地未关联：补充恢复判定（定稿 §4）。found 只是候选，
-    // 恢复可用性由服务端结合冻结声明与逐行配对结论给出。
+    // 恢复可用性由服务端结合冻结声明与逐行核对结论给出；`blocked` 附原因。
     if order.contract_submitted
         && order.zhibang_id.is_none()
         && identity.token.is_some()
-        && let catalog::ContractLookup::Found { id, .. } = &result
+        && let catalog::ContractLookup::Found { id, number } = &result
     {
-        let export = sqlx::query_as::<_, (Option<String>,)>(
-            "SELECT submitted_line_plan FROM contract_exports WHERE order_id=?",
+        let export = sqlx::query_as::<_, (Option<String>, Option<String>)>(
+            "SELECT submitted_payload,submitted_line_plan FROM contract_exports WHERE order_id=?",
         )
         .bind(&order.id)
         .fetch_optional(&state.db)
-        .await?;
-        let saved_plan = export.and_then(|row| row.0);
-        let (verdict, reason): (&'static str, Option<&'static str>) = match saved_plan.as_deref() {
-            Some(raw) => match contract_write::plan_recovery_preview(raw) {
-                Ok(None) => ("manual_confirmation_available", None),
-                Ok(Some(reason)) => ("manual_confirmation_available", Some(reason)),
-                Err(()) => (
-                    "blocked",
-                    Some("冻结的逐行计划无法识别或与报文不一致，请人工核对后确认关联"),
-                ),
-            },
-            None => (
-                "manual_confirmation_available",
-                Some("旧记录无冻结逐行计划，按旧报文口径核对"),
-            ),
-        };
+        .await?
+        .unwrap_or((None, None));
+        let (verdict, reason): (&'static str, Option<String>) =
+            match (state.catalog.contract_write_settings(), export.0.as_deref()) {
+                (Some(settings), Some(payload_raw)) => {
+                    let stamp = contract_plan::OrderStamp {
+                        order_id: order.id.clone(),
+                        number: order.number.clone(),
+                        revision: order.return_revision,
+                        amount_cents: snapshot.contract_total_cents(),
+                    };
+                    let loaded = match export.1.as_deref() {
+                        Some(plan_raw) => contract_plan::LoadedDeclaration::load(
+                            payload_raw,
+                            plan_raw,
+                            &stamp,
+                            settings,
+                        ),
+                        None => match state.catalog.contract_list_columns() {
+                            Some(columns) => contract_plan::LoadedDeclaration::load_legacy(
+                                payload_raw,
+                                &stamp,
+                                settings,
+                                columns,
+                            ),
+                            None => {
+                                Err(Error::conflict("智邦合同列表读取列尚未配置，无法核对恢复"))
+                            }
+                        },
+                    };
+                    match loaded {
+                        Err(error) => ("blocked", Some(error.1.to_string())),
+                        Ok(declaration) => match contract_write::assess_contract(
+                            &state.catalog,
+                            settings,
+                            identity.token.as_deref(),
+                            &snapshot,
+                            &declaration,
+                            id,
+                            number,
+                        )
+                        .await
+                        {
+                            Err(error) => ("blocked", Some(error.1.to_string())),
+                            Ok(contract_plan::Verification::Blocked(reason)) => {
+                                ("blocked", Some(reason))
+                            }
+                            Ok(contract_plan::Verification::Automatic(_)) => {
+                                ("automatic_reconcile_available", None)
+                            }
+                            Ok(contract_plan::Verification::ManualOnly(proof)) => {
+                                match proof.restriction() {
+                                    Some(reason) => {
+                                        ("manual_confirmation_available", reason.map(str::to_owned))
+                                    }
+                                    None => (
+                                        "blocked",
+                                        Some(
+                                            "智邦合同明细存在无法人工确认的差异，请人工核对".into(),
+                                        ),
+                                    ),
+                                }
+                            }
+                        },
+                    }
+                }
+                _ => ("blocked", Some("智邦合同写入尚未启用，无法核对恢复".into())),
+            };
         return Ok(Json(catalog::ContractLookup::Recovery {
             remote_id: id.clone(),
             verdict,

@@ -2927,9 +2927,10 @@ async fn contract_lookup_checks_order_access_and_exact_match() {
         Some(&cookies[0]),
     )
     .await;
-    assert_eq!(preview.status(), StatusCode::OK);
-    let preview: Value =
-        serde_json::from_slice(&preview.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let preview_status = preview.status();
+    let preview_bytes = preview.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(preview_status, StatusCode::OK);
+    let preview: Value = serde_json::from_slice(&preview_bytes).unwrap();
     assert_eq!(
         preview["contract"]["!B__SysCusmf_0_11001_9001_0"],
         json!(12.34)
@@ -5736,6 +5737,7 @@ async fn contract_preview_reports_detail_status_and_write_notes() {
     sqlx::migrate!().run(&db).await.unwrap();
     let snapshot = json!({
         "customer_name": "订单客户", "zhibang_name": "订单客户", "address": "",
+        "header": {"invoice_type": "增值税专用发票（13%）", "invoice_tax_rate": 13, "date": "2026-12-01"},
         "rebate_bps": 0, "rebate_cents": 0, "total_cents": 2400, "freight_cents": 500,
         "freight_mode": "客户承担客户自付",
         "lines": [
@@ -5778,7 +5780,10 @@ async fn contract_preview_reports_detail_status_and_write_notes() {
     let app = app(
         AppState {
             db,
-            catalog: catalog::test_catalog(|_, _| Ok((StatusCode::OK, json!({})))),
+            catalog: catalog::with_contract_write(
+                catalog::test_catalog(|_, _| Ok((StatusCode::OK, json!({})))),
+                json!({}),
+            ),
             auth,
             order_number_prefix: "SO-".into(),
         },
@@ -6019,6 +6024,7 @@ async fn contract_preview_requires_freight_mapping_for_freight_orders() {
     sqlx::migrate!().run(&db).await.unwrap();
     let snapshot = json!({
         "customer_name": "Order customer", "zhibang_name": "Order customer", "address": "",
+        "header": {"invoice_type": "增值税专用发票（13%）", "invoice_tax_rate": 13, "date": "2026-12-01"},
         "rebate_bps": 0, "rebate_cents": 0, "total_cents": 1000, "freight_cents": 1952,
         "freight_mode": "客户承担公司代付",
         "lines": []
@@ -6053,9 +6059,10 @@ async fn contract_preview_requires_freight_mapping_for_freight_orders() {
             PathBuf::new(),
         )
     };
-    let unmapped = build(catalog::test_catalog_without_freight(|_, _| {
-        Ok((StatusCode::OK, json!({})))
-    }));
+    let unmapped = build(catalog::with_contract_write(
+        catalog::test_catalog_without_freight(|_, _| Ok((StatusCode::OK, json!({})))),
+        json!({"business_type": "sysIcusIInheritIdIidI4102"}),
+    ));
     let response = respond_with_cookie(
         &unmapped,
         "/api/orders/freight/contract-preview",
@@ -6068,9 +6075,10 @@ async fn contract_preview_requires_freight_mapping_for_freight_orders() {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["error"], "智邦合同尚未映射运费自定义字段");
 
-    let unmapped_mode = build(catalog::test_catalog_without_freight_mode(|_, _| {
-        Ok((StatusCode::OK, json!({})))
-    }));
+    let unmapped_mode = build(catalog::with_contract_write(
+        catalog::test_catalog_without_freight_mode(|_, _| Ok((StatusCode::OK, json!({})))),
+        json!({}),
+    ));
     let response = respond_with_cookie(
         &unmapped_mode,
         "/api/orders/freight/contract-preview",
@@ -6083,9 +6091,10 @@ async fn contract_preview_requires_freight_mapping_for_freight_orders() {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["error"], "智邦合同尚未映射运费承担方式自定义字段");
 
-    let mapped = build(catalog::test_catalog(|_, _| {
-        Ok((StatusCode::OK, json!({})))
-    }));
+    let mapped = build(catalog::with_contract_write(
+        catalog::test_catalog(|_, _| Ok((StatusCode::OK, json!({})))),
+        json!({}),
+    ));
     let preview = body_json(
         respond_with_cookie(
             &mapped,
@@ -6113,6 +6122,7 @@ async fn contract_preview_keeps_mode_local_without_policy_mapping() {
     sqlx::migrate!().run(&db).await.unwrap();
     let snapshot = json!({
         "customer_name": "Order customer", "zhibang_name": "Order customer", "address": "",
+        "header": {"invoice_type": "增值税专用发票（13%）", "invoice_tax_rate": 13, "date": "2026-12-01"},
         "rebate_bps": 0, "rebate_cents": 0, "total_cents": 1000, "freight_cents": 0,
         "freight_mode": "公司承担公司自付",
         "lines": []
@@ -6139,7 +6149,10 @@ async fn contract_preview_keeps_mode_local_without_policy_mapping() {
     let router = app(
         AppState {
             db: db.clone(),
-            catalog: catalog::test_catalog_without_policy(|_, _| Ok((StatusCode::OK, json!({})))),
+            catalog: catalog::with_contract_write(
+                catalog::test_catalog_without_policy(|_, _| Ok((StatusCode::OK, json!({})))),
+                json!({"business_type": "sysIcusIInheritIdIidI4102"}),
+            ),
             auth: auth.clone(),
             order_number_prefix: "SO-".into(),
         },
@@ -6556,7 +6569,8 @@ fn contract_payload_keeps_bridge_only_detail_columns_out_of_add() {
         created_by: None,
         source: "manual".into(),
     };
-    let (contract, _, _) = contract_payload(&catalog, &order, &snapshot).unwrap();
+    let prepared = crate::prepare_contract(&catalog, &order, &snapshot).unwrap();
+    let contract = prepared.payload();
     let rows = contract["contractList"]
         .as_array()
         .expect("报文明细必须是数组");
@@ -6582,31 +6596,26 @@ fn contract_payload_keeps_bridge_only_detail_columns_out_of_add() {
     assert!(rows[1].get("IsGift").is_none(), "{}", rows[1]);
     assert_eq!(rows[0]["Points"], 3);
 
-    // Bridge 补写请求：按合同详情行 Id 匹配快照行后，五列仍全部有值。
-    let detail = json!({"contractlist": [
-        {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
-         "priceAfterTax": "12.00", "Intro": ""},
-        {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 3,
-         "priceAfterTax": "0.00", "Intro": "搭赠｜买10送1"}
-    ]});
-    let settings = catalog.contract_write_settings().expect("已配置合同写入");
-    let updates = settings.detail_row_updates(&detail, &snapshot).unwrap();
-    assert_eq!(updates.len(), 2);
+    // Bridge 补写意图：冻结行直接携带实值列，不按远端行序推断。
+    let bridge = &prepared.lines()[0].bridge;
+    assert_eq!(bridge.business_type.as_deref(), Some("正常"));
     // 2 件、行运费 300 分、行返利 100 分：单件 150/50，合计按快照写全。
-    assert_eq!(updates[0].fields["sysIcusIInheritIdIidI4090"], "1.50");
-    assert_eq!(updates[0].fields["sysIcusIInheritIdIidI4091"], "3.00");
-    assert_eq!(updates[0].fields["sysIcusIInheritIdIidI4092"], "0.50");
-    assert_eq!(updates[0].fields["sysIcusIInheritIdIidI4093"], "1.00");
+    assert_eq!(bridge.fields["sysIcusIInheritIdIidI4090"], "1.50");
+    assert_eq!(bridge.fields["sysIcusIInheritIdIidI4091"], "3.00");
+    assert_eq!(bridge.fields["sysIcusIInheritIdIidI4092"], "0.50");
+    assert_eq!(bridge.fields["sysIcusIInheritIdIidI4093"], "1.00");
     assert_eq!(
-        updates[0].fields["sysIcusIInheritIdIidI4088"],
+        bridge.fields["sysIcusIInheritIdIidI4088"],
         "客户承担客户自付"
     );
     // 搭赠行照计运费、不产生返利；3 件 × 300 分单件 = 900 分合计。
-    assert_eq!(updates[1].fields["sysIcusIInheritIdIidI4090"], "3.00");
-    assert_eq!(updates[1].fields["sysIcusIInheritIdIidI4091"], "9.00");
+    let gift = &prepared.lines()[1].bridge;
+    assert_eq!(gift.business_type.as_deref(), Some("赠送"));
+    assert_eq!(gift.fields["sysIcusIInheritIdIidI4090"], "3.00");
+    assert_eq!(gift.fields["sysIcusIInheritIdIidI4091"], "9.00");
     // 返利两列映射后每行都写：赠品行无返利，补 0.00 而不是缺键。
-    assert_eq!(updates[1].fields["sysIcusIInheritIdIidI4092"], "0.00");
-    assert_eq!(updates[1].fields["sysIcusIInheritIdIidI4093"], "0.00");
+    assert_eq!(gift.fields["sysIcusIInheritIdIidI4092"], "0.00");
+    assert_eq!(gift.fields["sysIcusIInheritIdIidI4093"], "0.00");
 }
 
 /// 未配置合同明细映射时，预览整体标记为未配置，全部为 null。

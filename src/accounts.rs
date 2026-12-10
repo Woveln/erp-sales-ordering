@@ -125,6 +125,22 @@ pub(super) async fn admin_members(db: &SqlitePool) -> Result<Vec<String>> {
     )
 }
 
+/// 事务内重读角色：与声明校验共用同一连接，避免二次取池连接看到不同快照。
+pub(super) async fn roles_on(
+    conn: &mut sqlx::SqliteConnection,
+    username: &str,
+) -> Result<(bool, bool)> {
+    let row: Option<(String,)> = sqlx::query_as("SELECT role FROM accounts WHERE username=?")
+        .bind(username)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(match row.as_ref().map(|(role,)| role.as_str()) {
+        Some("admin") => (true, false),
+        Some("review_finance") => (false, true),
+        _ => (false, false),
+    })
+}
+
 /// 会话角色以数据库为准：token 来自智邦的账号按 accounts 表授予管理员或审核/财务角色。
 pub(super) async fn roles(db: &SqlitePool, username: &str) -> Result<(bool, bool)> {
     Ok(match find(db, username).await? {

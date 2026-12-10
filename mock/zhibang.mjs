@@ -531,7 +531,12 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           priceAfterTax: line.Price, concessions: String(Concessions),
           ...(Points === undefined ? {} : { Jf: String(Points) }),
           taxRate: line.TaxRate, isTax: line.IsTax,
-          IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',
+          IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否',
+          // 测试钩子：上游把系统追加的行标记后缀剥掉，只留下原文备注，
+          // 用于验证「仅缺冻结标记」的人工确认恢复路径。
+          Intro: contract.remark?.startsWith('MOCK-STRIP-MARKER')
+            ? (line.Intro ?? '').replace(/〔开单行 \d{3,}〕$/u, '')
+            : line.Intro ?? '',
         })).map(line => {
           // contract/add 静默忽略明细自定义列；只有老版保存页写过的值才回读得到。
           const row = { ...line,
@@ -544,6 +549,12 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
             IsGift: '否' }
           // 测试钩子：实例不接受该明细列时，详情里整个键都不出现。
           if ((contract.remark ?? '').includes(DROP_MARKER)) delete row[DROPPED_COLUMN]
+          // 测试钩子：上游把仓库 / 库位 / 优惠写成了别的值，用于验证逐行严格核对
+          // 不会因为身份键相同就自动关联。
+          const swap = contract.remark ?? ''
+          if (swap.startsWith('MOCK-SWAP-WAREHOUSE')) row.WarehouseName = `${row.WarehouseName ?? ''}改`
+          if (swap.startsWith('MOCK-SWAP-LOCATION')) row.LocationName = `${row.LocationName ?? ''}改`
+          if (swap.startsWith('MOCK-SWAP-CONCESSIONS')) row.concessions = '1.00'
           return row
         }),
       },

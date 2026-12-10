@@ -89,7 +89,7 @@ pub(super) enum ContractLookup {
         remote_id: String,
         verdict: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        reason: Option<&'static str>,
+        reason: Option<String>,
     },
 }
 
@@ -480,6 +480,30 @@ impl Catalog {
             None | Some((_, _, _, Some(_))) => Ok(()),
             Some(_) => Err(Error::bad("智邦合同尚未映射运费承担方式自定义字段")),
         }
+    }
+
+    /// 冻结逐行计划用的合同列表读取列（只读定位候选）。
+    pub(super) fn contract_list_columns(&self) -> Option<super::contract_plan::ListColumns> {
+        let Self::Live(live) = self else {
+            return None;
+        };
+        let columns = live.contract_columns.as_ref()?;
+        Some(super::contract_plan::ListColumns {
+            number: columns.number.clone(),
+            customer: columns.customer.clone(),
+            id: columns.id.clone(),
+        })
+    }
+
+    /// 冻结声明绑定的非凭据实例标识：规范化后的合同写入地址指纹。
+    /// 只用于检测声明与当前实例不匹配，不含任何凭据。
+    pub(super) fn contract_connection_fingerprint(&self) -> Option<String> {
+        let Self::Live(live) = self else {
+            return None;
+        };
+        let origin = live.contract_write_origin.as_deref()?;
+        let normalized = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+        Some(normalized)
     }
 
     pub(super) fn can_lookup_contracts(&self) -> bool {
