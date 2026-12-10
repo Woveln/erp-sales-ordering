@@ -229,6 +229,25 @@ pub(super) async fn upsert_product(
         return Err(Error::bad("请输入有效商品 ID"));
     }
     input.window.validate()?;
+    if input.tiers.iter().any(|tier| !tier.split.is_empty()) {
+        return Err(Error::bad(
+            "旧默认搭赠入口不支持赠品拆分，请使用统一搭赠规则入口 /api/admin/gift-rules",
+        ));
+    }
+    if let Some(tiers_json) = sqlx::query_scalar::<_, String>(
+        "SELECT tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?
+    {
+        let existing: Vec<rebate_gift_rules::Tier> = serde_json::from_str(&tiers_json)?;
+        if existing.iter().any(|tier| !tier.split.is_empty()) {
+            return Err(Error::conflict(
+                "该商品已配置拆分赠品规则，请使用统一搭赠规则入口修改",
+            ));
+        }
+    }
     let enabled = input.window.enabled;
     rebate_gift_rules::upsert_gift(
         db,
@@ -258,13 +277,19 @@ pub(super) async fn remove_product(
     if !rules::valid_id(id) {
         return Err(Error::bad("请输入有效商品 ID"));
     }
-    if let Some(row) = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT id,version FROM gift_rules_v2 WHERE scope='all' AND product_id=?",
+    if let Some(row) = sqlx::query_as::<_, (i64, i64, String)>(
+        "SELECT id,version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=?",
     )
     .bind(id)
     .fetch_optional(&db)
     .await?
     {
+        let existing: Vec<rebate_gift_rules::Tier> = serde_json::from_str(&row.2)?;
+        if existing.iter().any(|tier| !tier.split.is_empty()) {
+            return Err(Error::conflict(
+                "该商品已配置拆分赠品规则，请使用统一搭赠规则入口修改",
+            ));
+        }
         rebate_gift_rules::delete_gift(&mut *db.acquire().await?, row.0, &user.username).await?;
     }
     Ok(axum::http::StatusCode::NO_CONTENT)

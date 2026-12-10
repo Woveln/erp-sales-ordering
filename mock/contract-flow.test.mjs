@@ -1988,3 +1988,158 @@ test('a 10-for-2 gift tier splits into gift and promotion lines with their own 4
     if (rule?.id) await http(sales, `/api/admin/gift-rules/${rule.id}`, undefined, browser, 'DELETE')
   }
 })
+
+// 空名称 + 换序：两条赠品只有 4102 不同，靠首次提交冻结的备注标记配对。
+test('empty gift labels get frozen line markers and survive reversed detail order', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  let rule = null
+  try {
+    rule = await api('/admin/gift-rules', {
+      scope: 'all', product_id: 1, enabled: true,
+      tiers: [{
+        buy_quantity: 10, gift_product_id: 2, gift_quantity: 2, label: '同标签拆分',
+        split: [
+          { quantity: 1, business_type: '赠送' },
+          { quantity: 1, business_type: '促销' },
+        ],
+      }],
+    })
+    await ok(mock, '/__test/reverse-detail-rows?on=1', undefined)
+    const input = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+      items: [{ product_id: 1, quantity: 10, business_type: '正常', row_key: 'marker-sale' }],
+      remark: '空名称拆分标记验收',
+    }
+    const quote = await api('/quote', input)
+    assert.equal((quote.line_errors ?? []).length, 0, JSON.stringify(quote.line_errors))
+    const { order } = await api('/orders', { ...input, expected: quote })
+    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    const approved = first.status === 409
+      ? await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser).then(result => result.body)
+      : first.body
+    assert.equal(approved.order.state, 'approved')
+    const recorded = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    const sent = typeof recorded.contractList === 'string'
+      ? JSON.parse(recorded.contractList) : recorded.contractList
+    const giftIntros = sent.filter(row => row.sysIcusIInheritIdIidI4102 !== '正常')
+      .map(row => row.Intro)
+    assert.equal(giftIntros.length, 2, JSON.stringify(sent))
+    assert.notEqual(giftIntros[0], giftIntros[1], JSON.stringify(giftIntros))
+    assert.match(giftIntros[0], /〔开单行 00[23]〕/)
+    assert.match(giftIntros[1], /〔开单行 00[23]〕/)
+    const planned = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
+    const planGift = planned.find(row => row.sysIcusIInheritIdIidI4102 === '赠送')
+    const planPromo = planned.find(row => row.sysIcusIInheritIdIidI4102 === '促销')
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:markers' },
+    ] })).body.header.session
+    const detail = (await ok(mock, paths.contractDetail,
+      { ord: Number(approved.order.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
+    const giftRow = detail.contractlist.find(row => String(row.Id) === String(planGift.id))
+    const promoRow = detail.contractlist.find(row => String(row.Id) === String(planPromo.id))
+    assert(giftRow && promoRow, JSON.stringify(detail.contractlist))
+    assert.match(giftRow.Intro, /〔开单行 00[23]〕/)
+    assert.match(promoRow.Intro, /〔开单行 00[23]〕/)
+    assert.equal(giftRow.sysIcusIInheritIdIidI4102, '赠送')
+    assert.equal(promoRow.sysIcusIInheritIdIidI4102, '促销')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4089, '同标签拆分')
+    assert.equal(promoRow.sysIcusIInheritIdIidI4089, '同标签拆分')
+  } finally {
+    await ok(mock, '/__test/reverse-detail-rows?on=0', undefined)
+    if (rule?.id) await http(sales, `/api/admin/gift-rules/${rule.id}`, undefined, browser, 'DELETE')
+  }
+})
+
+// 首次提交前无法构造可回读身份：备注加行号超长时在 add 之前 400，不得先建合同。
+test('unmarkable same-key lines are rejected before contract add', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const note = '备'.repeat(195)
+  const input = {
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+    items: [
+      { product_id: 1, quantity: 1, business_type: '正常', row_key: 'long-note-normal', note },
+      { product_id: 1, quantity: 1, business_type: '促销', row_key: 'long-note-promo', note },
+    ],
+    remark: '超长备注预检',
+  }
+  const quote = await api('/quote', input)
+  assert.equal((quote.line_errors ?? []).length, 0, JSON.stringify(quote.line_errors))
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const addBefore = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+  const response = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  assert.equal(response.status, 400, JSON.stringify(response.body))
+  const message = JSON.stringify(response.body)
+  assert.match(message, /200/)
+  assert.match(message, /行/)
+  const addAfter = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+  assert.deepEqual(addAfter, addBefore, '预检失败不得调用 contract/add')
+  await http(sales, `/api/orders/${order.id}`, undefined, browser, 'DELETE')
+})
+
+// 已创建但本地未关联：显式确认只回查同一合同，不再次 add/记账。
+test('confirming an existing unlinked contract links once without a second add', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const input = {
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+    items: [{ product_id: 1, quantity: 2, business_type: '正常', row_key: 'recover-sale' }],
+    remark: '恢复关联验收',
+  }
+  const quote = await api('/quote', input)
+  const { order } = await api('/orders', { ...input, expected: quote })
+  const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  const approved = first.status === 409
+    ? { order: (await api(`/api/orders/${order.id}/actions`, 'approve')).order }
+    : first.body
+  const remoteId = String(approved.order.zhibang_id)
+  const addBefore = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+  const db = new DatabaseSync(join(stackDir, 'sales.sqlite'))
+  try {
+    db.exec('PRAGMA busy_timeout=5000')
+    db.prepare('UPDATE contract_exports SET zhibang_number=NULL, zhibang_id=NULL, linked_at=NULL WHERE order_id=?').run(order.id)
+    db.prepare("UPDATE orders SET state='pending', approved_at=NULL WHERE id=?").run(order.id)
+    db.prepare('DELETE FROM rebate_entries WHERE order_id=?').run(order.id)
+    db.prepare("DELETE FROM order_events WHERE order_id=? AND action='approved'").run(order.id)
+  } finally { db.close() }
+
+  const detailBefore = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
+  const lookup = await api(`/orders/${order.id}/contract-lookup`)
+  assert.equal(lookup.status, 'found', JSON.stringify(lookup))
+  assert.equal(String(lookup.id), remoteId)
+  const wrong = await http(sales, `/api/orders/${order.id}/contract-confirm`,
+    { confirmed_remote_id: '999999' }, browser)
+  assert.equal(wrong.status, 409, JSON.stringify(wrong.body))
+  const confirmed = await api(`/orders/${order.id}/contract-confirm`, { confirmed_remote_id: remoteId })
+  assert.equal(confirmed.order.state, 'approved')
+  assert.equal(String(confirmed.order.zhibang_id), remoteId)
+  const confirmedAgain = await api(`/orders/${order.id}/contract-confirm`, { confirmed_remote_id: remoteId })
+  assert.equal(String(confirmedAgain.order.zhibang_id), remoteId)
+  const addAfter = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+  assert.deepEqual(addAfter, addBefore, '确认恢复不得再次 contract/add')
+  const detailAfter = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
+  assert.deepEqual(detailAfter, detailBefore, '确认恢复不得自动补写合同明细')
+  const check = new DatabaseSync(join(stackDir, 'sales.sqlite'))
+  try {
+    const rebates = check.prepare('SELECT COUNT(*) AS n FROM rebate_entries WHERE order_id=?').get(order.id)
+    assert.equal(Number(rebates.n), 1, '恢复只能记一次返利')
+    const events = check.prepare("SELECT COUNT(*) AS n FROM order_events WHERE order_id=? AND action='approved'").get(order.id)
+    assert.equal(Number(events.n), 1, '恢复只能记一次审核事件')
+    const notes = check.prepare("SELECT COUNT(*) AS n FROM contract_write_notes WHERE order_id=? AND kind='recovery'").get(order.id)
+    assert.equal(Number(notes.n), 1, '恢复应留审计告警')
+  } finally { check.close() }
+})

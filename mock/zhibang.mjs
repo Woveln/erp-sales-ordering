@@ -146,6 +146,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // 桥接专用明细列没有进 add（mock 会静默丢弃这些键，不能只看回读）。
   let lastContractAdd = null
   let lastDetailSave = null
+  let reverseDetailRows = false
 
   // 智邦「设置物流公司」页 + ?jax=zb 列表回调的最小夹具，协议按 zhibang-bridge
   // src/logistics.rs：Bridge 先 GET 页面拿 PageInitParams 的 listview，再 POST 列表回调。
@@ -519,7 +520,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         Intro2: contract.remark,
         InvoiceMode: String(contract.invoiceMode),
         ...contract.policy, ...contract.headerFields,
-        contractlist: contract.items.map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => ({
+        contractlist: (reverseDetailRows ? [...contract.items].reverse() : contract.items).map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => ({
           ...line,
           Id: line.Id, Ord: contract.id,
           InvoiceType: InvoiceTypeName, Type1: ProductType,
@@ -554,6 +555,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // 页面结构变化模式开关：给三层 e2e 制造 Bridge 502 / 开单侧降级。
   handle.setAddPageBroken = value => { addPageIsBroken = value === true }
   handle.addPageBroken = () => addPageIsBroken
+  // 只交换详情返回顺序，不改合同储存、Id、备注或保存页行。
+  handle.setReverseDetailRows = value => { reverseDetailRows = value === true }
+  handle.reverseDetailRows = () => reverseDetailRows
   return handle
 }
 
@@ -605,6 +609,13 @@ function serve() {
     if (req.method === 'GET' && url.pathname === '/__test/last-detail-save') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ rows: mock.lastDetailSave() }))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/__test/reverse-detail-rows') {
+      const on = url.searchParams.get('on')
+      if (on !== null) mock.setReverseDetailRows(on === '1' || on === 'true')
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ reverse: mock.reverseDetailRows() }))
       return
     }
     if (req.method === 'GET' && url.pathname === '/__test/add-page-broken') {

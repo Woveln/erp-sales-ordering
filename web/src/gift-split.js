@@ -2,8 +2,6 @@
 // 方便 node --test 直接覆盖纯逻辑。拆分只影响赠品行，不改变档位门槛。
 export const MAX_SPLIT_ROWS = 10
 export const MAX_SPLIT_BUSINESS_TYPE = 20
-// Bridge/选项接口不可用时的兜底业务类型，至少覆盖常见的赠送/促销/样品。
-export const SPLIT_BUSINESS_TYPES = ['赠送', '促销', '样品']
 
 function parseInteger(text) {
   const value = String(text ?? '').trim()
@@ -11,13 +9,13 @@ function parseInteger(text) {
   return Number(value)
 }
 
-export function blankSplit() {
-  return { quantity: '', business_type: SPLIT_BUSINESS_TYPES[0], label: '' }
+export function blankSplit(businessType = '') {
+  return { quantity: '', business_type: businessType, label: '' }
 }
 
-export function addSplitRow(split) {
+export function addSplitRow(split, businessType = '') {
   const rows = Array.isArray(split) ? split : []
-  return rows.length >= MAX_SPLIT_ROWS ? rows : [...rows, blankSplit()]
+  return rows.length >= MAX_SPLIT_ROWS ? rows : [...rows, blankSplit(businessType)]
 }
 
 export function removeSplitRowAt(split, index) {

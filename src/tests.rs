@@ -1233,7 +1233,7 @@ async fn manual_gift_without_policy_keeps_neutral_contract_intro() {
         created_by: None,
         source: "manual".into(),
     };
-    let (contract, _, _) = contract_payload(&state.catalog, &order, &snapshot);
+    let (contract, _, _) = contract_payload(&state.catalog, &order, &snapshot).unwrap();
     assert_eq!(
         contract["contractList"][0]["Intro"],
         "手工赠送；客户要求印字"
@@ -5102,7 +5102,7 @@ async fn gift_split_generates_one_line_per_row_and_contract_4102() {
         source: "manual".into(),
     };
     let snapshot: Snapshot = serde_json::from_value(saved.clone()).unwrap();
-    let (contract, gift_count, _) = contract_payload(&contract_catalog, &order, &snapshot);
+    let (contract, gift_count, _) = contract_payload(&contract_catalog, &order, &snapshot).unwrap();
     assert_eq!(gift_count, 2);
     let rows = contract["contractList"].as_array().expect("合同明细");
     assert_eq!(rows.len(), 3, "{contract}");
@@ -6554,7 +6554,7 @@ fn contract_payload_keeps_bridge_only_detail_columns_out_of_add() {
         created_by: None,
         source: "manual".into(),
     };
-    let (contract, _, _) = contract_payload(&catalog, &order, &snapshot);
+    let (contract, _, _) = contract_payload(&catalog, &order, &snapshot).unwrap();
     let rows = contract["contractList"]
         .as_array()
         .expect("报文明细必须是数组");
@@ -6662,7 +6662,7 @@ fn contract_payload_separates_manual_gift_from_rule_gift() {
             "rebate_bps": 0, "total_cents": 0, "lines": lines
         }))
         .unwrap();
-        let (contract, count, summary) = contract_payload(&catalog, &order, &snapshot);
+        let (contract, count, summary) = contract_payload(&catalog, &order, &snapshot).unwrap();
         (contract, count, summary)
     };
     let manual_gift = json!({
@@ -6947,7 +6947,8 @@ async fn same_product_normal_and_promotion_lines_are_allowed() {
         created_by: None,
         source: "manual".into(),
     };
-    let (contract, gift_count, gift_summary) = contract_payload(&state.catalog, &order, &snapshot);
+    let (contract, gift_count, gift_summary) =
+        contract_payload(&state.catalog, &order, &snapshot).unwrap();
     assert_eq!(gift_count, 0);
     assert_eq!(gift_summary, "无搭赠");
     let rows = contract["contractList"].as_array().expect("合同明细");
@@ -11445,4 +11446,182 @@ async fn logistics_company_mapping_is_checked_before_pending_order() {
         .expect_err("未映射 4023 时必须拒绝建单");
     assert_eq!(error.0, StatusCode::BAD_REQUEST);
     assert_eq!(error.1, "智邦合同尚未映射物流公司明细字段");
+}
+
+#[tokio::test]
+async fn unified_gift_rule_allows_disabling_with_stale_split_types() {
+    let (router, cookie, _db, _auth) = admin_app().await;
+    let mut payload = serde_json::json!({
+        "scope": "all", "product_id": 1, "enabled": false,
+        "tiers": [{
+            "buy_quantity": 10, "gift_product_id": 2, "gift_quantity": 2,
+            "label": "停用历史拆分",
+            "split": [
+                {"quantity": 1, "business_type": "赠送", "label": "名A"},
+                {"quantity": 1, "business_type": "促销", "label": "名B"}
+            ]
+        }]
+    });
+    let saved = respond_with_cookie(
+        &router,
+        "/api/admin/gift-rules",
+        Some(payload.clone()),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    payload["enabled"] = serde_json::json!(true);
+    let rejected = respond_with_cookie(
+        &router,
+        "/api/admin/gift-rules",
+        Some(payload),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let body = rejected.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("档位 1"), "{body}");
+    assert!(body.contains("第 2 行"), "{body}");
+    assert!(body.contains("促销"), "{body}");
+}
+
+#[tokio::test]
+async fn legacy_default_rules_reject_and_do_not_overwrite_split_rules() {
+    let (_router, _cookie, db, _auth) = admin_app().await;
+    let mut conn = db.acquire().await.unwrap();
+    let split_tier = serde_json::json!([{
+        "buy_quantity": 10, "gift_product_id": 2, "gift_quantity": 2, "label": "拆分",
+        "split": [{"quantity": 2, "business_type": "赠送"}]
+    }]);
+    let split_product = default_rules::ProductInput {
+        window: default_rules::Window {
+            enabled: true,
+            starts_on: None,
+            ends_on: None,
+        },
+        tiers: serde_json::from_value(split_tier.clone()).unwrap(),
+    };
+    let rejected = default_rules::upsert_product(&mut conn, "tester", 1, split_product)
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.0, StatusCode::BAD_REQUEST);
+    assert!(rejected.1.contains("统一搭赠规则入口"));
+
+    sqlx::query(
+        "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+         VALUES('all',NULL,1,0,?,1,1,'manual','tester','2026-12-10T00:00:00+08:00')",
+    )
+    .bind(split_tier.to_string())
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let plain = default_rules::ProductInput {
+        window: default_rules::Window {
+            enabled: true,
+            starts_on: None,
+            ends_on: None,
+        },
+        tiers: serde_json::from_value(serde_json::json!([{
+            "buy_quantity": 10, "gift_product_id": 2, "gift_quantity": 1, "label": "旧单档"
+        }]))
+        .unwrap(),
+    };
+    let protected = default_rules::upsert_product(&mut conn, "tester", 1, plain)
+        .await
+        .unwrap_err();
+    assert_eq!(protected.0, StatusCode::CONFLICT);
+    assert!(protected.1.contains("拆分赠品"));
+}
+
+#[tokio::test]
+async fn legacy_rule_endpoint_rejects_split_payload_and_protects_existing_split_rule() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    let split_tier = serde_json::json!([{
+        "buy_quantity": 10, "gift_product_id": 2, "gift_quantity": 2, "label": "拆分",
+        "split": [{"quantity": 2, "business_type": "赠送"}]
+    }]);
+    sqlx::query(
+        "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+         VALUES('customer',7,1,0,?,1,1,'manual','tester','2026-12-10T00:00:00+08:00')",
+    )
+    .bind(split_tier.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    let payload = serde_json::json!({
+        "rebate_bps": 0,
+        "gift": {
+            "product_id": 2, "buy_quantity": 10, "quantity": 1, "label": "旧接口",
+            "split": [{"quantity": 1, "business_type": "赠送"}]
+        }
+    });
+    let rejected = respond_with_cookie(
+        &router,
+        "/api/admin/rules/7/1",
+        Some(payload),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let payload = serde_json::json!({
+        "rebate_bps": 0,
+        "gift": {"product_id": 2, "buy_quantity": 10, "quantity": 1, "label": "旧接口"}
+    });
+    let protected = respond_with_cookie(
+        &router,
+        "/api/admin/rules/7/1",
+        Some(payload),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(protected.status(), StatusCode::CONFLICT);
+    let body = protected.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("统一搭赠规则入口"));
+}
+
+#[tokio::test]
+async fn dropped_gift_rule_rows_do_not_poison_split_option_validation() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    for (scope, customer, tiers) in [
+        (
+            "customer",
+            Some(7),
+            serde_json::json!([{
+                "buy_quantity": 1, "gift_product_id": 2, "gift_quantity": 2, "label": "客户规则",
+                "split": [
+                    {"quantity": 1, "business_type": "赠送", "label": "名A"},
+                    {"quantity": 1, "business_type": "促销", "label": "名B"}
+                ]
+            }]),
+        ),
+        (
+            "all",
+            None,
+            serde_json::json!([{
+                "buy_quantity": 1, "gift_product_id": 2, "gift_quantity": 1,
+                "gift_unit_id": 999999, "label": "坏单位规则"
+            }]),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+             VALUES(?,?,1,0,?,1,1,'manual','tester','2026-12-10T00:00:00+08:00')",
+        )
+        .bind(scope)
+        .bind(customer)
+        .bind(tiers.to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let quote = quote_for(&router, &cookie, 10).await;
+    assert!(
+        quote["lines"].as_array().is_some_and(Vec::is_empty),
+        "{quote}"
+    );
+    assert!(
+        !quote["line_errors"].as_array().is_none_or(Vec::is_empty),
+        "{quote}"
+    );
 }

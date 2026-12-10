@@ -1112,6 +1112,31 @@ async fn business_type_options_for_state(
         options.stale = true;
         options.degraded = false;
     }
+    if options.degraded {
+        // 从未成功抓取时，服务端用该实例配置的正常/赠送默认值生成唯一集合；
+        // API 展示与保存/试算校验共用这份列表，不能各自硬编码。
+        let mut values = Vec::new();
+        if let Some(settings) = state.catalog.contract_write_settings() {
+            for value in [
+                settings.normal_business_type_value(),
+                settings.gift_business_type_value(),
+            ] {
+                let value = value.trim();
+                if !value.is_empty() && !values.iter().any(|item: &String| item == value) {
+                    values.push(value.to_owned());
+                }
+            }
+        }
+        if !values.is_empty() {
+            options.options = values
+                .into_iter()
+                .map(|value| catalog::BusinessTypeOption {
+                    label: value.clone(),
+                    value,
+                })
+                .collect();
+        }
+    }
     options
 }
 
@@ -1987,7 +2012,6 @@ async fn calculate_with_history(
                     if let Some(business_type) = business_type {
                         line.business_type = Some(business_type.clone());
                         line.business_type_verified = Some(business_type.clone());
-                        split_business_types.push(business_type);
                     }
                     line.source_product_id = Some(item.product_id);
                     line.rule_source = Some(rule.source.clone());
@@ -2030,6 +2054,13 @@ async fn calculate_with_history(
         // 任一规则不合法时整行降级，不能留下「有金额、没赠品」的半行结果。
         if gift_failed {
             continue;
+        }
+        // 只收集最终进入结果集的赠品行类型：整行降级时被丢弃的候选赠品
+        // 不能污染试算的选项校验（否则会因未保留的行整单 400）。
+        for line in &gift_lines {
+            if let Some(business_type) = line.business_type.as_ref() {
+                split_business_types.push(business_type.clone());
+            }
         }
         let amount = sale.price_cents * item.quantity;
         // 赠品行（业务类型「赠送」/旧 gifts 迁移）不计金额与返利；
@@ -3171,29 +3202,13 @@ fn contract_payload(
     catalog: &Catalog,
     order: &Order,
     snapshot: &Snapshot,
-) -> (Value, usize, String) {
+) -> Result<(Value, usize, String)> {
     let invoice_type = catalog
         .contract_write_settings()
         .and_then(|settings| settings.invoice_name(&snapshot.header))
         .or(snapshot.header.invoice_type.as_deref())
         .unwrap_or_default();
-    let manual_gift_count = snapshot
-        .lines
-        .iter()
-        .filter(|line| line.is_manual_gift())
-        .count();
-    let rule_gift_count = snapshot
-        .lines
-        .iter()
-        .filter(|line| line.gift && !line.is_manual_gift())
-        .count();
-    let gift_count = manual_gift_count + rule_gift_count;
-    let gift_summary = match (manual_gift_count, rule_gift_count) {
-        (0, 0) => "无搭赠".into(),
-        (manual, 0) => format!("手工赠送 {manual} 行，数量及政策见赠品明细"),
-        (0, rule) => format!("搭赠 {rule} 行，数量及政策见赠品明细"),
-        (manual, rule) => format!("手工赠送 {manual} 行，搭赠 {rule} 行，数量及政策见赠品明细"),
-    };
+    let (gift_count, gift_summary) = gift_payload_summary(snapshot);
     let rebate_cents = snapshot.confirmed_rebate();
     let title = if order.number.starts_with("SO-") {
         format!("销售合同 {}", order.number)
@@ -3246,7 +3261,32 @@ fn contract_payload(
     if let Some(settings) = catalog.contract_write_settings() {
         settings.fill_header_fields(&mut contract, &snapshot.header);
     }
-    (contract, gift_count, gift_summary)
+    contract_write::prepare_contract_detail_identity(
+        catalog.contract_write_settings(),
+        &mut contract,
+        snapshot,
+    )?;
+    Ok((contract, gift_count, gift_summary))
+}
+
+fn gift_payload_summary(snapshot: &Snapshot) -> (usize, String) {
+    let manual = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.is_manual_gift())
+        .count();
+    let rule = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.gift && !line.is_manual_gift())
+        .count();
+    let summary = match (manual, rule) {
+        (0, 0) => "无搭赠".into(),
+        (manual, 0) => format!("手工赠送 {manual} 行，数量及政策见赠品明细"),
+        (0, rule) => format!("搭赠 {rule} 行，数量及政策见赠品明细"),
+        (manual, rule) => format!("手工赠送 {manual} 行，搭赠 {rule} 行，数量及政策见赠品明细"),
+    };
+    (manual + rule, summary)
 }
 
 /// 行级返利（分）：按快照返利口径计算；搭赠行不计返利。
@@ -3356,16 +3396,26 @@ async fn contract_preview(
         return Err(Error::conflict("请先审核订单"));
     }
     let snapshot: Snapshot = serde_json::from_str(&order.snapshot)?;
-    let (mut contract, gift_count, gift_summary) =
-        contract_payload(&state.catalog, &order, &snapshot);
-    if order.contract_submitted {
-        let stored: String =
-            sqlx::query_scalar("SELECT submitted_payload FROM contract_exports WHERE order_id=?")
-                .bind(&id)
-                .fetch_one(&mut *conn)
-                .await?;
-        contract = serde_json::from_str(&stored)?;
+    let (gift_count, gift_summary) = gift_payload_summary(&snapshot);
+    let stored = if order.contract_submitted {
+        Some(
+            sqlx::query_scalar::<_, String>(
+                "SELECT submitted_payload FROM contract_exports WHERE order_id=?",
+            )
+            .bind(&id)
+            .fetch_one(&mut *conn)
+            .await?,
+        )
     } else {
+        None
+    };
+    let mut contract = match &stored {
+        // 已冻结报文直接展示原文；不再按当前快照重新生成，避免规则/备注变化
+        // 让「重试」预览失败或偷偷改动待写入内容。
+        Some(stored) => serde_json::from_str(stored)?,
+        None => contract_payload(&state.catalog, &order, &snapshot)?.0,
+    };
+    if stored.is_none() {
         state
             .catalog
             .require_contract_freight_mapping(snapshot.freight_cents)?;
@@ -3418,7 +3468,7 @@ async fn contract_lookup(
         let mut conn = state.db.acquire().await?;
         read_order(&mut conn, &id, &identity).await?
     };
-    if order.state != "approved" {
+    if order.state != "approved" && !order.contract_submitted {
         return Err(Error::conflict("请先审核订单"));
     }
     let snapshot: Snapshot = serde_json::from_str(&order.snapshot)?;
@@ -3601,6 +3651,10 @@ fn app(state: AppState, web: PathBuf) -> Router {
         .route(
             "/api/orders/{id}/contract-submit",
             post(contract_write::submit),
+        )
+        .route(
+            "/api/orders/{id}/contract-confirm",
+            post(contract_write::confirm),
         )
         .route("/api/orders/{id}/contract-link", post(link_contract))
         .route("/api/gifts", get(reports::gifts))

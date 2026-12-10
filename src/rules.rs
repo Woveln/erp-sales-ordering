@@ -29,6 +29,9 @@ struct GiftInput {
     #[serde(default = "enabled_by_default")]
     repeat: bool,
     max_uses: Option<i64>,
+    /// 旧单档接口不接收拆分配置；显式传非空数组时拒绝，避免静默忽略。
+    #[serde(default)]
+    split: serde_json::Value,
 }
 
 fn enabled_by_default() -> bool {
@@ -181,6 +184,28 @@ pub(super) async fn save(
     if matches!((input.starts_on, input.ends_on), (Some(start),Some(end)) if start>end) {
         return Err(Error::bad("生效日期不能晚于截止日期"));
     }
+    if input.gift.as_ref().is_some_and(|rule| {
+        !rule.split.is_null() && rule.split.as_array().is_none_or(|rows| !rows.is_empty())
+    }) {
+        return Err(Error::bad(
+            "旧规则接口不支持赠品拆分，请使用统一搭赠规则入口 /api/admin/gift-rules",
+        ));
+    }
+    if let Some(tiers_json) = sqlx::query_scalar::<_, String>(
+        "SELECT tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=? AND product_id=?",
+    )
+    .bind(customer_id)
+    .bind(product_id)
+    .fetch_optional(&db)
+    .await?
+    {
+        let existing: Vec<Tier> = serde_json::from_str(&tiers_json)?;
+        if existing.iter().any(|tier| !tier.split.is_empty()) {
+            return Err(Error::conflict(
+                "该客户商品已配置拆分赠品规则，请使用统一搭赠规则入口修改",
+            ));
+        }
+    }
     let gift = match input.gift.as_ref() {
         Some(rule)
             if valid_id(rule.product_id)
@@ -243,6 +268,21 @@ pub(super) async fn remove(
     Path((customer_id, product_id)): Path<(i64, i64)>,
 ) -> Result<StatusCode> {
     require_admin(user)?;
+    if let Some(tiers_json) = sqlx::query_scalar::<_, String>(
+        "SELECT tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=? AND product_id=?",
+    )
+    .bind(customer_id)
+    .bind(product_id)
+    .fetch_optional(&db)
+    .await?
+    {
+        let existing: Vec<Tier> = serde_json::from_str(&tiers_json)?;
+        if existing.iter().any(|tier| !tier.split.is_empty()) {
+            return Err(Error::conflict(
+                "该客户商品已配置拆分赠品规则，请使用统一搭赠规则入口修改",
+            ));
+        }
+    }
     rebate_gift_rules::remove_customer_product(&mut *db.acquire().await?, customer_id, product_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)

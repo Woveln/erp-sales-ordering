@@ -126,6 +126,110 @@ pub(super) fn contract_line_intro(settings: Option<&Settings>, line: &Line) -> S
 /// 塞进 Intro 会把前缀和政策写两遍；手工赠送行的备注也可能被用户写成
 /// 「手工赠送…」。两种情况都先剥掉备注里自带的来源前缀。行上没有政策、
 /// 备注里却写了「前缀｜政策」时沿用备注的政策。
+/// 首次提交前为合同明细建立可回读身份：同一商品编码、单位、数量、价格的
+/// 多行若备注相同但写回内容不同，就在 `Intro` 末尾追加本次报文的行号标记
+/// （例如「〔开单行 002〕」）。标记写入冻结报文后不再变化，重试沿用原报文，
+/// 因此详情换序也能按备注精确配对。无法构造唯一身份时返回可操作的 400。
+pub(super) fn prepare_contract_detail_identity(
+    settings: Option<&Settings>,
+    payload: &mut Value,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    let Some(rows) = payload
+        .get_mut("contractList")
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    if rows.len() != snapshot.lines.len() {
+        return Err(Error::conflict(
+            "合同明细行数与订单快照不一致，请刷新后重新提交",
+        ));
+    }
+    let mut groups = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (index, row) in rows.iter().enumerate() {
+        let code = clean_text(&row["ProductCode"]).unwrap_or_default();
+        let unit = clean_text(&row["productUnitName"]).unwrap_or_default();
+        let quantity = catalog::whole_quantity(&row["Num"]).unwrap_or_default();
+        let price = catalog::hundredths(&row["Price"]).unwrap_or_default();
+        groups
+            .entry(format!("{code}\u{1}{unit}\u{1}{quantity}\u{1}{price}"))
+            .or_default()
+            .push(index);
+    }
+    for indexes in groups.values() {
+        if indexes.len() < 2 {
+            continue;
+        }
+        let mut by_intro = std::collections::BTreeMap::<String, Vec<usize>>::new();
+        for index in indexes {
+            let intro = clean_text(&rows[*index]["Intro"])
+                .unwrap_or_default()
+                .to_owned();
+            by_intro.entry(intro).or_default().push(*index);
+        }
+        for same_intro in by_intro.values() {
+            if same_intro.len() < 2 {
+                continue;
+            }
+            // 写回内容完全一致的行不需要标记，配对顺序不影响结果。
+            let signature = |index: usize| {
+                let mut row = rows[index].clone();
+                if let Some(object) = row.as_object_mut() {
+                    object.remove("Intro");
+                }
+                row.to_string()
+            };
+            let first = signature(same_intro[0]);
+            if same_intro.iter().all(|index| signature(*index) == first) {
+                continue;
+            }
+            for index in same_intro {
+                let base = clean_text(&rows[*index]["Intro"])
+                    .unwrap_or_default()
+                    .to_owned();
+                let intro = format!("{base}〔开单行 {:03}〕", index + 1);
+                if intro.chars().count() > 200 {
+                    return Err(Error::bad(&format!(
+                        "第 {} 行（{}）的合同备注加行号后超过 200 字，请缩短备注后重新提交",
+                        index + 1,
+                        snapshot.lines[*index].code
+                    )));
+                }
+                rows[*index]["Intro"] = json!(intro);
+            }
+        }
+    }
+    // 标记之后仍同键同备注且写回意图不同：说明无法构造可回读身份。
+    for indexes in groups.values() {
+        let mut seen = std::collections::BTreeMap::<String, String>::new();
+        for index in indexes {
+            let intro = clean_text(&rows[*index]["Intro"])
+                .unwrap_or_default()
+                .to_owned();
+            let mut row = rows[*index].clone();
+            if let Some(object) = row.as_object_mut() {
+                object.remove("Intro");
+            }
+            let signature = row.to_string();
+            if let Some(previous) = seen.insert(intro, signature.clone())
+                && previous != signature
+            {
+                let side = settings
+                    .map(|settings| settings.line_business_type(&snapshot.lines[*index]))
+                    .unwrap_or_default();
+                return Err(Error::bad(&format!(
+                    "第 {} 行（{}）在智邦合同明细中无法区分（业务类型「{}」），请为两行填写不同的简短备注后重新提交",
+                    index + 1,
+                    snapshot.lines[*index].code,
+                    side
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn gift_intro(prefix: &str, policy: Option<&str>, note: &str) -> String {
     let note = note.trim();
     let (note_policy, note_tail) = split_source_prefix(prefix, policy, note);
@@ -649,29 +753,56 @@ impl Settings {
             .is_some_and(|field| field == BUSINESS_TYPE_DBNAME)
     }
 
-    /// 合同详情行 Id 与快照行的配对：优先用商品编码+单位+数量，其次只按编码；
-    /// 同键多行时用合同明细回读的 `Intro` 精确消歧（拆分行各自名称会写进 Intro），
-    /// 仍无法区分且写回内容不同则报冲突，不能按返回顺序猜行。
-    fn detail_row_matches(&self, detail: &Value, snapshot: &Snapshot) -> Result<Vec<(i64, usize)>> {
+    /// 合同详情行与快照行的配对：按完整可回读身份（商品编码、单位、数量、价格）
+    /// 分组，再用合同明细 `Intro` 精确消歧。`Intro` 可能带首次提交冻结的
+    /// 「〔开单行 NNN〕」标记，因此优先使用冻结报文里的期望值；没有报文时退回
+    /// 快照推导值。无法安全区分且写回内容不同则返回冲突，绝不按返回顺序猜行，
+    /// 也不按商品编码单键回退。
+    fn detail_row_matches(
+        &self,
+        detail: &Value,
+        snapshot: &Snapshot,
+        expected_intros: Option<&[String]>,
+    ) -> Result<Vec<(i64, usize)>> {
         let Some(rows) = detail.get("contractlist").and_then(Value::as_array) else {
             return Ok(Vec::new());
         };
         let mut used = vec![false; snapshot.lines.len()];
         let mut matches = Vec::new();
+        let mut seen_ids = std::collections::BTreeSet::new();
         for row in rows {
             let Some(row_id) =
                 catalog::integer(&row["Id"]).or_else(|| catalog::integer(&row["id"]))
             else {
                 continue;
             };
-            let Some(code) = clean_text(&row["ProductCode"]).or_else(|| clean_text(&row["Order1"]))
+            if row_id <= 0 || !seen_ids.insert(row_id) {
+                return Err(Error::conflict(
+                    "智邦合同明细行 ID 缺失、非法或重复，无法安全配对；请刷新合同详情后重试",
+                ));
+            }
+            let Some(code) = clean_text(&row["Order1"]).or_else(|| clean_text(&row["ProductCode"]))
             else {
                 continue;
             };
-            let unit = clean_text(&row["productUnitName"]).or_else(|| clean_text(&row["Unit"]));
-            let quantity = catalog::whole_quantity(&row["Num"])
-                .or_else(|| catalog::whole_quantity(&row["num1"]));
-            let mut candidates = snapshot
+            let configured_unit = self
+                .detail_unit
+                .as_deref()
+                .and_then(|field| clean_text(&row[field]));
+            let unit = configured_unit
+                .or_else(|| clean_text(&row["UnitName"]))
+                .or_else(|| clean_text(&row["productUnitName"]))
+                .or_else(|| {
+                    clean_text(&row["Unit"]).filter(|text| {
+                        !text.is_empty() && !text.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                });
+            let quantity = catalog::whole_quantity(&row["num1"])
+                .or_else(|| catalog::whole_quantity(&row["Num"]));
+            let price = catalog::hundredths(&row[self.detail_price.as_str()])
+                .or_else(|| catalog::hundredths(&row["priceAfterTax"]))
+                .or_else(|| catalog::hundredths(&row["Price"]));
+            let candidates = snapshot
                 .lines
                 .iter()
                 .enumerate()
@@ -680,67 +811,44 @@ impl Settings {
                         && line.code == code
                         && unit.is_none_or(|unit| line.unit == unit)
                         && quantity.is_none_or(|quantity| line.quantity == quantity)
+                        && price.is_none_or(|price| line.price_cents == price)
                 })
                 .map(|(index, _)| index)
                 .collect::<Vec<_>>();
             if candidates.is_empty() {
-                candidates = snapshot
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, line)| !used[*index] && line.code == code)
-                    .map(|(index, _)| index)
-                    .collect();
-            }
-            if candidates.is_empty() {
                 continue;
             }
-            let intro = clean_text(&row["Intro"]).or_else(|| clean_text(&row["intro"]));
-            let exact = match intro {
+            let actual_intro = clean_text(&row["Intro"]).or_else(|| clean_text(&row["intro"]));
+            let expected = |index: usize| {
+                expected_intros
+                    .and_then(|intros| intros.get(index))
+                    .cloned()
+                    .unwrap_or_else(|| self.line_contract_intro(&snapshot.lines[index]))
+            };
+            let exact = match actual_intro {
                 Some(intro) => candidates
                     .iter()
                     .copied()
-                    .filter(|index| self.line_contract_intro(&snapshot.lines[*index]) == intro)
+                    .filter(|index| expected(*index) == intro)
                     .collect::<Vec<_>>(),
                 None => Vec::new(),
             };
-            let price = detail_price_cents(row);
-            let by_price = candidates
-                .iter()
-                .copied()
-                .filter(|index| {
-                    price.is_none_or(|price| snapshot.lines[*index].price_cents == price)
-                })
-                .collect::<Vec<_>>();
-            let index = if exact.len() == 1 {
-                exact[0]
-            } else if by_price.len() == 1 {
-                by_price[0]
-            } else if candidates.len() == 1 {
-                candidates[0]
-            } else {
-                // 同名同键行写回内容完全一致时，配对顺序不影响结果；否则说明
-                // Intro/价格等已往返字段无法安全区分，宁可报冲突也不写错行。
-                let narrowed = if by_price.is_empty() {
-                    &candidates
-                } else {
-                    &by_price
-                };
-                let first = narrowed[0];
-                let same_writes = narrowed.iter().all(|index| {
-                    let left = &snapshot.lines[*index];
-                    let right = &snapshot.lines[first];
-                    self.line_business_type(left) == self.line_business_type(right)
-                        && self.detail_bridge_values(left, snapshot)
-                            == self.detail_bridge_values(right, snapshot)
-                });
-                if !same_writes {
-                    return Err(Error::conflict(&format!(
-                        "智邦合同明细第 {row_id} 行（商品编码 {code}）在订单快照中有多条同编码、同单位、同数量的行，且无法按备注区分；请人工核对后再提交"
-                    )));
-                }
-                first
-            };
+            let narrowed = if exact.is_empty() { candidates } else { exact };
+            let first = narrowed[0];
+            let same_writes = narrowed.iter().all(|index| {
+                let left = &snapshot.lines[*index];
+                let right = &snapshot.lines[first];
+                left.unit == right.unit
+                    && self.line_business_type(left) == self.line_business_type(right)
+                    && self.detail_bridge_values(left, snapshot)
+                        == self.detail_bridge_values(right, snapshot)
+            });
+            if narrowed.len() > 1 && !same_writes {
+                return Err(Error::conflict(&format!(
+                    "智邦合同明细第 {row_id} 行（商品编码 {code}）在订单快照中有多条商品编码、单位、数量和价格相同的行，且无法按备注区分；请人工核对后再提交"
+                )));
+            }
+            let index = first;
             used[index] = true;
             matches.push((row_id, index));
         }
@@ -866,10 +974,22 @@ impl Settings {
     /// （其它转换场景下未映射业务类型时回传页面当前值），返利两列映射后每行必写，
     /// 其余列按需补写。
     /// 启动加载的旧配置若缺少 4102 映射则整批跳过，避免 Bridge 拒绝。
+    #[cfg(test)]
     pub(super) fn detail_row_updates(
         &self,
         detail: &Value,
         snapshot: &Snapshot,
+    ) -> Result<Vec<DetailRowWrite>> {
+        self.detail_row_updates_with_expected(detail, snapshot, None)
+    }
+
+    /// 使用首次提交冻结合同报文生成配对期望值：`Intro` 里的
+    /// 「〔开单行 NNN〕」标记在重试时必须沿用原报文，不能按当前配置重新生成。
+    pub(super) fn detail_row_updates_with_expected(
+        &self,
+        detail: &Value,
+        snapshot: &Snapshot,
+        expected_payload: Option<&Value>,
     ) -> Result<Vec<DetailRowWrite>> {
         // 旧配置缺少 4102 映射：Bridge 会拒绝整批，直接跳过补写，等管理员修复配置。
         if self.bridged_detail_fields() && !self.bridges_business_type() {
@@ -878,9 +998,22 @@ impl Settings {
         if !self.bridges_business_type() && !self.bridged_detail_fields() {
             return Ok(Vec::new());
         }
+        let expected_intros = expected_payload.and_then(|payload| {
+            payload.get("contractList")?.as_array().map(|rows| {
+                rows.iter()
+                    .map(|row| clean_text(&row["Intro"]).unwrap_or_default().to_owned())
+                    .collect::<Vec<_>>()
+            })
+        });
         let rows = detail.get("contractlist").and_then(Value::as_array);
+        let matches = self.detail_row_matches(detail, snapshot, expected_intros.as_deref())?;
+        if expected_payload.is_some() && matches.len() != snapshot.lines.len() {
+            return Err(Error::conflict(
+                "智邦合同明细行数与订单快照不一致，无法安全配对；请刷新合同详情后重试",
+            ));
+        }
         let mut updates = Vec::new();
-        for (row_id, index) in self.detail_row_matches(detail, snapshot)? {
+        for (row_id, index) in matches {
             let line = &snapshot.lines[index];
             let business_type = if self.bridges_business_type() {
                 Some(self.line_business_type(line))
@@ -916,7 +1049,7 @@ impl Settings {
             return Ok(Vec::new());
         }
         Ok(self
-            .detail_row_matches(detail, snapshot)?
+            .detail_row_matches(detail, snapshot, None)?
             .into_iter()
             .map(|(row_id, index)| (row_id, self.line_business_type(&snapshot.lines[index])))
             .collect())
@@ -1466,6 +1599,37 @@ impl Settings {
         Ok(())
     }
 
+    /// 恢复已创建未关联的合同时，允许明细备注缺少首次提交冻结的
+    /// 「〔开单行 NNN〕」标记：核心字段仍逐项严格核对，只有 `Intro` 不参与。
+    pub(super) fn verify_recovery(
+        &self,
+        saved: &Value,
+        sent: &Value,
+        total_cents: i64,
+        policy_keys: Option<(&str, &str, Option<&str>, Option<&str>)>,
+    ) -> Result<()> {
+        fn without_intro(value: &Value) -> Value {
+            let mut value = value.clone();
+            for key in ["contractList", "contractlist"] {
+                if let Some(rows) = value.get_mut(key).and_then(Value::as_array_mut) {
+                    for row in rows {
+                        if let Some(object) = row.as_object_mut() {
+                            object.remove("Intro");
+                            object.remove("intro");
+                        }
+                    }
+                }
+            }
+            value
+        }
+        self.verify(
+            &without_intro(saved),
+            &without_intro(sent),
+            total_cents,
+            policy_keys,
+        )
+    }
+
     fn verify(
         &self,
         saved: &Value,
@@ -1711,47 +1875,6 @@ fn equivalent_values(sent: &[Value], saved: &[Value]) -> bool {
     true
 }
 
-/// 合同详情单价（元）换算成分：只用于同键明细行消歧，按两位小数四舍五入。
-fn detail_price_cents(row: &Value) -> Option<i64> {
-    if let Some(number) = row
-        .get("Price")
-        .or_else(|| row.get("priceAfterTax"))
-        .and_then(Value::as_f64)
-    {
-        return Some((number * 100.0).round() as i64);
-    }
-    let text = clean_text(&row["Price"]).or_else(|| clean_text(&row["priceAfterTax"]))?;
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    if whole.is_empty()
-        || !whole.chars().all(|character| character.is_ascii_digit())
-        || fraction
-            .chars()
-            .any(|character| !character.is_ascii_digit())
-    {
-        return None;
-    }
-    let mut cents = whole.parse::<i64>().ok()?.checked_mul(100)?;
-    let mut characters = fraction.chars();
-    let tenths = characters
-        .next()
-        .and_then(|digit| digit.to_digit(10))
-        .unwrap_or(0) as i64;
-    let hundredths = characters
-        .next()
-        .and_then(|digit| digit.to_digit(10))
-        .unwrap_or(0) as i64;
-    let next = characters
-        .next()
-        .and_then(|digit| digit.to_digit(10))
-        .unwrap_or(0);
-    cents += tenths * 10 + hundredths + i64::from(next >= 5);
-    Some(if negative { -cents } else { cents })
-}
-
 fn clean_text(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim)
 }
@@ -1834,7 +1957,15 @@ fn line_signatures<'a>(rows: &'a Value, keys: [&str; 6]) -> Option<Vec<ContractL
         .map(|line| {
             Some((
                 clean_text(&line[code])?,
-                clean_text(&line[unit]).or_else(|| clean_text(&line["Unit"]))?,
+                clean_text(&line[unit])
+                    .filter(|text| !text.bytes().all(|byte| byte.is_ascii_digit()))
+                    .or_else(|| clean_text(&line["UnitName"]))
+                    .or_else(|| clean_text(&line["productUnitName"]))
+                    .or_else(|| {
+                        clean_text(&line["Unit"]).filter(|text| {
+                            !text.is_empty() && !text.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                    })?,
                 clean_text(&line[model])
                     .or_else(|| clean_text(&line["ProductType"]))
                     .unwrap_or_default(),
@@ -1859,7 +1990,13 @@ fn discount_signatures<'a>(
         .map(|line| {
             Some((
                 clean_text(&line["ProductCode"]).or_else(|| clean_text(&line["Order1"]))?,
-                clean_text(&line["productUnitName"]).or_else(|| clean_text(&line["Unit"]))?,
+                clean_text(&line["productUnitName"])
+                    .or_else(|| clean_text(&line["UnitName"]))
+                    .or_else(|| {
+                        clean_text(&line["Unit"]).filter(|text| {
+                            !text.is_empty() && !text.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                    })?,
                 catalog::whole_quantity(&line["Num"])
                     .or_else(|| catalog::whole_quantity(&line["num1"]))?,
                 catalog::hundredths(contract_detail_value(line, discount_key)?)?,
@@ -1951,7 +2088,7 @@ async fn submit_order(
         catalog.require_contract_freight_mapping(snapshot.freight_cents)?;
         catalog.require_contract_freight_mode_mapping(snapshot.freight_mode.as_deref())?;
         settings.validate_order_mappings(&snapshot)?;
-        let (mut payload, _, _) = contract_payload(catalog, &order, &snapshot);
+        let (mut payload, _, _) = contract_payload(catalog, &order, &snapshot)?;
         let date = contract_date(&snapshot, &order)?;
         settings.fill(&mut payload, date, &snapshot.header);
         payload
@@ -2056,7 +2193,8 @@ async fn submit_order(
     detail_warnings.extend(settings.unmapped_detail_warnings(&snapshot, policy_keys));
     // 明细自定义列（业务类型、返利/运费、运费支付方式）：OpenAPI 静默忽略，
     // 需经 Bridge 按页面列名补写后再回读核对。
-    let detail_rows = settings.detail_row_updates(&detail, &snapshot)?;
+    let detail_rows =
+        settings.detail_row_updates_with_expected(&detail, &snapshot, Some(&payload))?;
     if !detail_rows.is_empty() {
         // Bridge 补写也是外部写入：合同已存在（无需 add）时同样在补写前校验快照。
         super::validate_snapshot_business_types(&state, &snapshot).await?;
@@ -2202,6 +2340,219 @@ async fn submit_order(
         .await?;
     }
     for message in &detail_warnings {
+        sqlx::query(
+            "INSERT INTO contract_write_notes(order_id,kind,detail,created_at) VALUES(?,?,?,?)",
+        )
+        .bind(&id)
+        .bind("detail_field")
+        .bind(message)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+    }
+    let response = visible_order(read_order(&mut tx, &id, &identity).await?, &identity)?;
+    tx.commit().await?;
+    Ok(Json(response))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ContractConfirm {
+    confirmed_remote_id: String,
+}
+
+/// 已创建但本地尚未关联的合同恢复入口。
+///
+/// 只在调用者明确给出远端 ID 时使用；只回查、不触发 contract/add。
+/// 核心字段仍按冻结报文严格核对，明细备注里的「〔开单行 NNN〕」标记允许缺失
+/// （这正是无法自动配对的常见历史场景）。无法安全补写的明细组跳过并写入
+/// 合同告警，要求在智邦页面人工核对补填。
+pub(super) async fn confirm(
+    identity: Identity,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<ContractConfirm>,
+) -> Result<Json<Value>> {
+    super::audit::order(
+        "contract_confirm",
+        id.clone(),
+        confirm_order(identity, state, id, input),
+    )
+    .await
+}
+
+async fn confirm_order(
+    identity: Identity,
+    state: AppState,
+    id: String,
+    input: ContractConfirm,
+) -> Result<Json<Value>> {
+    identity.require_staff()?;
+    let settings = state
+        .catalog
+        .contract_write_settings()
+        .ok_or_else(|| Error::bad("智邦合同写入尚未启用"))?;
+    let token = identity
+        .token
+        .as_deref()
+        .ok_or_else(|| Error::bad("请用有合同写入权限的智邦账号登录"))?;
+    let order = {
+        let mut conn = state.db.acquire().await?;
+        read_order(&mut conn, &id, &identity).await?
+    };
+    check_contract_manager(&identity, &order)?;
+    if !order.contract_submitted {
+        return Err(Error::conflict(
+            "该订单尚未发起合同写入，不能使用核对恢复入口",
+        ));
+    }
+    if !matches!(order.state.as_str(), "pending" | "approved") {
+        return Err(Error::conflict(
+            "订单状态已变化，不能使用核对恢复入口；请刷新后重试",
+        ));
+    }
+    if let (Some(number), Some(remote)) = (&order.zhibang_number, &order.zhibang_id) {
+        if remote == input.confirmed_remote_id.trim() {
+            return Ok(Json(visible_order(order, &identity)?));
+        }
+        return Err(Error::conflict(&format!(
+            "订单已关联智邦合同 {number}，与确认的远端 ID 不一致"
+        )));
+    }
+    let confirmed_remote_id = input.confirmed_remote_id.trim().to_owned();
+    if confirmed_remote_id.is_empty() || confirmed_remote_id.chars().count() > 50 {
+        return Err(Error::bad("请提供 50 字以内的智邦合同远端 ID"));
+    }
+    let saved: Option<String> =
+        sqlx::query_scalar("SELECT submitted_payload FROM contract_exports WHERE order_id=?")
+            .bind(&id)
+            .fetch_optional(&state.db)
+            .await?
+            .flatten();
+    let Some(saved) = saved else {
+        return Err(Error::conflict("该订单没有冻结的合同报文，无法核对恢复"));
+    };
+    let payload: Value = serde_json::from_str(&saved)?;
+    let snapshot: Snapshot = serde_json::from_str(&order.snapshot)?;
+    let lookup = state
+        .catalog
+        .lookup_contract(Some(token), &order.number, &snapshot.zhibang_name)
+        .await?;
+    let catalog::ContractLookup::Found {
+        number,
+        id: remote_id,
+    } = lookup
+    else {
+        let message = match lookup {
+            catalog::ContractLookup::NotFound => "智邦未找到这张合同，不能确认关联",
+            catalog::ContractLookup::Ambiguous => "智邦存在多个同编号合同，请人工核对",
+            catalog::ContractLookup::CustomerMismatch => "智邦同编号合同的客户与订单不一致",
+            _ => "智邦合同查询结果不完整，无法确认唯一合同",
+        };
+        return Err(Error::conflict(message));
+    };
+    if remote_id != confirmed_remote_id {
+        return Err(Error::conflict(&format!(
+            "智邦返回的合同远端 ID 为 {remote_id}，与确认的 {confirmed_remote_id} 不一致；请刷新后重新核对"
+        )));
+    }
+    let detail = state
+        .catalog
+        .contract_detail(Some(token), &remote_id)
+        .await?;
+    let policy_keys = state.catalog.contract_policy_keys();
+    settings.verify_recovery(
+        &detail,
+        &payload,
+        snapshot.contract_total_cents(),
+        policy_keys,
+    )?;
+    let mut warnings = settings.bridge_config_warnings();
+    warnings.extend(settings.unmapped_detail_warnings(&snapshot, policy_keys));
+    // 显式确认只用于人工核对恢复：不再自动补写明细，避免在无法确认配对时
+    // 把 4102/4089 写到错误行。可自动配对的行也要求操作者在智邦核对后手工补填。
+    match settings.detail_row_updates_with_expected(&detail, &snapshot, Some(&payload)) {
+        Ok(rows) if !rows.is_empty() => warnings.push(format!(
+            "人工核对恢复未自动补写合同明细（{} 行可配对）；请在智邦合同详情逐行核对业务类型、优惠政策与返利运费列",
+            rows.len()
+        )),
+        Ok(_) => warnings.push(
+            "人工核对恢复未自动补写合同明细；请在智邦合同详情逐行核对业务类型、优惠政策与返利运费列"
+                .to_owned(),
+        ),
+        Err(error) => warnings.push(format!(
+            "智邦合同明细无法自动配对：{}；请在智邦合同详情人工核对并补填",
+            error.1
+        )),
+    }
+    let now = local_time();
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let current = read_order(&mut tx, &id, &identity).await?;
+    if let Some(existing) = &current.zhibang_id {
+        if existing == &remote_id {
+            return Ok(Json(visible_order(current, &identity)?));
+        }
+        return Err(Error::conflict("订单已关联其他智邦合同"));
+    }
+    let duplicate: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM contract_exports WHERE zhibang_number=? OR zhibang_id=?)",
+    )
+    .bind(&number)
+    .bind(&remote_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if duplicate {
+        return Err(Error::conflict("该智邦合同已关联其他订单"));
+    }
+    if current.state == "pending" {
+        sqlx::query("UPDATE orders SET state='approved',approved_at=? WHERE id=?")
+            .bind(now.to_rfc3339())
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO order_events(order_id,actor,action,created_at) VALUES(?,?,'approved',?)",
+        )
+        .bind(&id)
+        .bind(&identity.username)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("INSERT OR IGNORE INTO contract_exports(order_id,external_number) VALUES(?,?)")
+        .bind(&id)
+        .bind(&order.number)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE contract_exports SET zhibang_number=?, zhibang_id=?, linked_at=? WHERE order_id=?",
+    )
+    .bind(&number)
+    .bind(&remote_id)
+    .bind(now.to_rfc3339())
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO rebate_entries(order_id,month,amount_cents,reason) VALUES(?,?,?,'订单确认返利')",
+    )
+    .bind(&id)
+    .bind(now.format("%Y-%m").to_string())
+    .bind(snapshot.confirmed_rebate())
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO contract_write_notes(order_id,kind,detail,created_at) VALUES(?,?,?,?)",
+    )
+    .bind(&id)
+    .bind("recovery")
+    .bind(format!(
+        "经人工确认恢复关联智邦合同 {number}（远端 ID {remote_id}）；操作者 {}。请在智邦合同详情核对明细行与自定义列。",
+        identity.username
+    ))
+    .bind(now.to_rfc3339())
+    .execute(&mut *tx)
+    .await?;
+    for message in &warnings {
         sqlx::query(
             "INSERT INTO contract_write_notes(order_id,kind,detail,created_at) VALUES(?,?,?,?)",
         )
@@ -3284,6 +3635,165 @@ mod tests {
 
     /// 老快照没有 business_type 字段：读回为 None，写入按正常/赠送默认值回退；
     /// 重新序列化也不补字段，避免把派生默认值写死进历史快照。
+    #[test]
+    fn recovery_verification_ignores_frozen_intro_markers_only() {
+        let settings = advisory_settings();
+        let mut request = contract_request();
+        request["contractList"][0]["Intro"] = json!("搭赠｜买十赠二〔开单行 002〕");
+        let detail = contract_detail("12.00");
+        let error = settings
+            .verify(&detail, &request, 1200, None)
+            .expect_err("缺标记时普通核对应失败");
+        assert_eq!(error.0, crate::StatusCode::CONFLICT);
+        settings
+            .verify_recovery(&detail, &request, 1200, None)
+            .expect("恢复核对应忽略标记");
+        request["contractList"][0]["Price"] = json!(13.0);
+        assert!(
+            settings
+                .verify_recovery(&detail, &request, 1200, None)
+                .is_err(),
+            "恢复核对仍须严格核对商品、数量与价格"
+        );
+    }
+
+    #[test]
+    fn empty_named_split_rows_get_frozen_markers_and_pair_after_reorder() {
+        let settings = advisory_settings();
+        let lines = vec![
+            snapshot_line(json!({
+                "product_id": 1, "code": "TEST-GIFT", "name": "测试商品", "unit": "箱",
+                "quantity": 1, "price_cents": 0, "gift": false, "note": "",
+                "business_type": "正常"
+            })),
+            snapshot_line(json!({
+                "product_id": 1, "code": "TEST-GIFT", "name": "测试商品", "unit": "箱",
+                "quantity": 1, "price_cents": 0, "gift": true, "note": "搭赠｜买十赠二",
+                "policy": "买十赠二", "discount_policy": "买十赠二", "business_type": "赠送"
+            })),
+            snapshot_line(json!({
+                "product_id": 1, "code": "TEST-GIFT", "name": "测试商品", "unit": "箱",
+                "quantity": 1, "price_cents": 0, "gift": true, "note": "搭赠｜买十赠二",
+                "policy": "买十赠二", "discount_policy": "买十赠二", "business_type": "促销"
+            })),
+        ];
+        let snapshot = bridge_snapshot(lines, None);
+        let mut payload = json!({"contractList": [
+            {"ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1, "Price": 0.0, "Intro": ""},
+            {"ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1, "Price": 0.0,
+             "Intro": "搭赠｜买十赠二", BUSINESS_TYPE_DBNAME: "赠送"},
+            {"ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1, "Price": 0.0,
+             "Intro": "搭赠｜买十赠二", BUSINESS_TYPE_DBNAME: "促销"}
+        ]});
+        super::prepare_contract_detail_identity(Some(&settings), &mut payload, &snapshot).unwrap();
+        assert_eq!(payload["contractList"][0]["Intro"], "");
+        assert!(
+            payload["contractList"][1]["Intro"]
+                .as_str()
+                .unwrap()
+                .ends_with("〔开单行 002〕")
+        );
+        assert!(
+            payload["contractList"][2]["Intro"]
+                .as_str()
+                .unwrap()
+                .ends_with("〔开单行 003〕")
+        );
+        // 详情换序且 Unit 是数字 ID，真实形状只靠 UnitName 配对。
+        let detail = json!({"contractlist": [
+            {"Id": 71, "Order1": "TEST-GIFT", "Unit": "909", "UnitName": "箱",
+             "num1": "1.000000000000", "priceAfterTax": "0.000000000000",
+             "Intro": payload["contractList"][2]["Intro"]},
+            {"Id": 70, "Order1": "TEST-GIFT", "Unit": "909", "UnitName": "箱",
+             "num1": "1.000000000000", "priceAfterTax": "0.000000000000",
+             "Intro": payload["contractList"][1]["Intro"]},
+            {"Id": 69, "Order1": "TEST-GIFT", "Unit": "909", "UnitName": "箱",
+             "num1": "1.000000000000", "priceAfterTax": "0.000000000000",
+             "Intro": payload["contractList"][0]["Intro"]}
+        ]});
+        let updates = settings
+            .detail_row_updates_with_expected(&detail, &snapshot, Some(&payload))
+            .unwrap();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0].row_id, 71);
+        assert_eq!(updates[0].business_type, "促销");
+        assert!(updates[0].fields.values().any(|value| value == "买十赠二"));
+        assert_eq!(updates[1].row_id, 70);
+        assert_eq!(updates[1].business_type, "赠送");
+    }
+
+    #[test]
+    fn normal_and_promotion_same_key_rows_are_marked_and_paired() {
+        let settings = advisory_settings();
+        let lines = vec![
+            snapshot_line(json!({
+                "product_id": 1, "code": "TEST-N", "name": "测试商品", "unit": "箱",
+                "quantity": 1, "price_cents": 1200, "gift": false, "note": "",
+                "business_type": "正常"
+            })),
+            snapshot_line(json!({
+                "product_id": 1, "code": "TEST-N", "name": "测试商品", "unit": "箱",
+                "quantity": 1, "price_cents": 1200, "gift": false, "note": "",
+                "business_type": "促销"
+            })),
+        ];
+        let snapshot = bridge_snapshot(lines, None);
+        let mut payload = json!({"contractList": [
+            {"ProductCode": "TEST-N", "productUnitName": "箱", "Num": 1, "Price": 12.0,
+             "Intro": "", BUSINESS_TYPE_DBNAME: "正常"},
+            {"ProductCode": "TEST-N", "productUnitName": "箱", "Num": 1, "Price": 12.0,
+             "Intro": "", BUSINESS_TYPE_DBNAME: "促销"}
+        ]});
+        super::prepare_contract_detail_identity(Some(&settings), &mut payload, &snapshot).unwrap();
+        assert_eq!(payload["contractList"][0]["Intro"], "〔开单行 001〕");
+        assert_eq!(payload["contractList"][1]["Intro"], "〔开单行 002〕");
+        let detail = json!({"contractlist": [
+            {"Id": 82, "Order1": "TEST-N", "Unit": "909", "UnitName": "箱",
+             "num1": "1", "priceAfterTax": "12.0", "Intro": "〔开单行 002〕"},
+            {"Id": 81, "Order1": "TEST-N", "Unit": "909", "UnitName": "箱",
+             "num1": "1", "priceAfterTax": "12.0", "Intro": "〔开单行 001〕"}
+        ]});
+        let updates = settings
+            .detail_row_updates_with_expected(&detail, &snapshot, Some(&payload))
+            .unwrap();
+        assert_eq!(updates[0].row_id, 82);
+        assert_eq!(updates[0].business_type, "促销");
+        assert_eq!(updates[1].row_id, 81);
+        assert_eq!(updates[1].business_type, "正常");
+    }
+
+    #[test]
+    fn unmarkable_same_key_rows_are_rejected_before_contract_add() {
+        let settings = advisory_settings();
+        let long_note = "备".repeat(195);
+        let lines = vec![
+            snapshot_line(json!({
+                "product_id": 1, "code": "TEST-GIFT", "name": "测试商品", "unit": "箱",
+                "quantity": 1, "price_cents": 0, "gift": true, "note": long_note,
+                "policy": "买十赠二", "discount_policy": "买十赠二", "business_type": "赠送"
+            })),
+            snapshot_line(json!({
+                "product_id": 1, "code": "TEST-GIFT", "name": "测试商品", "unit": "箱",
+                "quantity": 1, "price_cents": 0, "gift": true, "note": long_note,
+                "policy": "买十赠二", "discount_policy": "买十赠二", "business_type": "促销"
+            })),
+        ];
+        let snapshot = bridge_snapshot(lines, None);
+        let intro = super::contract_line_intro(Some(&settings), &snapshot.lines[0]);
+        let mut payload = json!({"contractList": [
+            {"ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1, "Price": 0.0,
+             "Intro": intro, BUSINESS_TYPE_DBNAME: "赠送"},
+            {"ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1, "Price": 0.0,
+             "Intro": intro, BUSINESS_TYPE_DBNAME: "促销"}
+        ]});
+        let error =
+            super::prepare_contract_detail_identity(Some(&settings), &mut payload, &snapshot)
+                .unwrap_err();
+        assert_eq!(error.0, crate::StatusCode::BAD_REQUEST);
+        assert!(error.1.message.contains("超过 200"));
+        assert!(error.1.message.contains("行（TEST-GIFT）"));
+    }
+
     #[test]
     fn old_snapshot_without_business_type_falls_back_to_normal_and_gift_defaults() {
         let settings = advisory_settings();

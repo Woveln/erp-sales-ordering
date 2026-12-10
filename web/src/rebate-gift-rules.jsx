@@ -9,7 +9,7 @@ import {
 import { UnitSelect, useProductUnits, useUnitNames } from './rule-units.jsx'
 import { normalizeBusinessTypeOptions } from './line-business-types.js'
 import {
-  MAX_SPLIT_ROWS, SPLIT_BUSINESS_TYPES, addSplitRow, removeSplitRowAt, splitPayload,
+  MAX_SPLIT_ROWS, addSplitRow, removeSplitRowAt, splitPayload,
   splitQuantityTotal, splitToForm, updateSplitRowAt, validateTierSplit,
 } from './gift-split.js'
 
@@ -1267,7 +1267,7 @@ function RebateTypesPanel({ useResource, api, typesResource, setNotice }) {
 export function TierFields({ useResource, api, productId, tiers, errors = {}, onChange }) {
   const base = useId()
   const unitNames = useUnitNames(api, [productId, ...tiers.map(tier => tier.gift_product?.id)])
-  const [businessTypes, setBusinessTypes] = useState(SPLIT_BUSINESS_TYPES)
+  const [businessTypes, setBusinessTypes] = useState([])
   const [optionsDegraded, setOptionsDegraded] = useState(true)
   useEffect(() => {
     let active = true
@@ -1278,12 +1278,12 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
       .then(data => {
         if (!active) return
         const values = normalizeBusinessTypeOptions(data?.options).map(option => option.value)
-        setBusinessTypes(values.length ? values : SPLIT_BUSINESS_TYPES)
+        setBusinessTypes(values)
         setOptionsDegraded(!values.length || !!data?.degraded)
       })
       .catch(() => {
         if (!active) return
-        setBusinessTypes(SPLIT_BUSINESS_TYPES)
+        setBusinessTypes([])
         setOptionsDegraded(true)
       })
     return () => { active = false }
@@ -1337,7 +1337,7 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
             删除档位 {index + 1}
           </button>
           {split.length === 0 && <button type="button" className="text-button"
-            onClick={() => updateSplit(index, addSplitRow([]))}>拆分赠品</button>}
+            onClick={() => updateSplit(index, addSplitRow([], businessTypes[0] ?? ''))}>拆分赠品</button>}
         </div>
         <div className="rg-tier-fields">
           <Field label="买入门槛" htmlFor={base + '-' + index + '-buy'}
@@ -1399,7 +1399,7 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
             <span className="rg-note">合计 {splitQuantityTotal(split)} / 应赠 {tier.gift_quantity || '—'}</span>
           </div>
           {optionsDegraded && <p className="rg-note" role="status">
-            智邦业务类型选项暂不可用，当前只显示可用/兜底选项；保存时仍按服务端有效选项校验。
+            智邦业务类型选项暂时无法加载；不会回退到硬编码选项，保存时仍按服务端有效选项校验。
           </p>}
           {split.map((row, rowIndex) => {
             const rowPrefix = prefix + 'split-' + rowIndex + '-'
@@ -1419,7 +1419,7 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
                   aria-invalid={rowTypeError ? 'true' : undefined}
                   onChange={event => updateSplitRow(index, rowIndex, 'business_type', event.target.value)}>
                   {!businessTypes.includes(row.business_type) &&
-                    <option value={row.business_type}>
+                    <option value={row.business_type} disabled>
                       {row.business_type ? row.business_type + '（当前不可用，请改选）' : '请选择业务类型'}
                     </option>}
                   {businessTypes.map(value => <option key={value} value={value}>{value}</option>)}
@@ -1442,7 +1442,7 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
           {errors[prefix + 'split-total'] && <p className="field-error" role="alert">{errors[prefix + 'split-total']}</p>}
           <div className="rg-tier-foot">
             <button type="button" className="button secondary" disabled={split.length >= MAX_SPLIT_ROWS}
-              onClick={() => updateSplit(index, addSplitRow(split))}><PlusIcon />添加拆分行</button>
+              onClick={() => updateSplit(index, addSplitRow(split, businessTypes[0] ?? ''))}><PlusIcon />添加拆分行</button>
             {split.length >= MAX_SPLIT_ROWS && <span className="rg-note">已达 {MAX_SPLIT_ROWS} 行上限。</span>}
           </div>
         </div>}

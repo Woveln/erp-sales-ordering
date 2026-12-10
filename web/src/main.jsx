@@ -1216,6 +1216,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
   const [preview, setPreview] = useState(null)
   const [lookup, setLookup] = useState(null)
   const [contract, setContract] = useState('')
+  const [confirmedRemote, setConfirmedRemote] = useState('')
   const [notice, setNotice] = useState('')
   const [fulfillmentRefresh, setFulfillmentRefresh] = useState(0)
   async function perform(suffix, body, success) {
@@ -1228,7 +1229,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
       if (suffix === 'contract-preview') setPreview(result)
       else if (suffix === 'contract-lookup') setLookup(result)
       else {
-        if (['contract-link', 'contract-submit'].includes(suffix)) {
+        if (['contract-link', 'contract-confirm', 'contract-submit'].includes(suffix)) {
           setLookup(null)
           setFulfillmentRefresh(version => version + 1)
         }
@@ -1237,7 +1238,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
       }
     } catch (e) {
       setError(e.message)
-      if (['actions', 'contract-submit'].includes(suffix)) refresh()
+      if (['actions', 'contract-confirm', 'contract-submit'].includes(suffix)) refresh()
     }
     finally { setBusy(false) }
   }
@@ -1396,22 +1397,31 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
       {!dialog && actions}
       {!dialog && noticeLine}
     </section>
-  const contractSection = order.state === 'approved' && identity.staff ? <section className={dialog ? 'order-dialog-section' : 'card'}>
+  const contractSection = identity.staff && (order.state === 'approved' || order.contract_submitted) ? <section className={dialog ? 'order-dialog-section' : 'card'}>
     <div className="card-title spread"><h2>智邦合同</h2>
       <InfoTip label="合同字段预览说明">字段预览展示将要提交到智邦的合同报文，可先核对客户、商品明细与返利口径再提交。</InfoTip></div>
       {can_manage_contract && !order.zhibang_number && approvalBlock(identity) &&
         <p className="inline-alert">{approvalBlock(identity)}</p>}
-      <div className="detail-actions"><button className="button secondary" disabled={busy}
-        onClick={() => preview ? setPreview(null) : perform('contract-preview')}>{preview ? '收起字段预览' : '查看字段预览'}</button>
+      {order.contract_submitted && !order.zhibang_number &&
+        <p className="inline-alert">合同已提交但尚未回写合同号。请先回查智邦合同；确认唯一合同后，使用下方入口核对并完成审核。</p>}
+      <div className="detail-actions">{order.state === 'approved' && <button className="button secondary" disabled={busy}
+        onClick={() => preview ? setPreview(null) : perform('contract-preview')}>{preview ? '收起字段预览' : '查看字段预览'}</button>}
         {identity.can_lookup_contract && <button className="button secondary" disabled={busy}
           onClick={() => perform('contract-lookup')}>回查智邦合同</button>}
-        {identity.can_submit_contract && can_manage_contract && !order.zhibang_number && <button className="button primary" disabled={busy}
+        {identity.can_submit_contract && can_manage_contract && order.state === 'approved' && !order.zhibang_number && <button className="button primary" disabled={busy}
           onClick={() => {
             if (order.contract_submitted || window.confirm('将这张订单提交为智邦销售合同？')) {
               perform('contract-submit', {}, '已在智邦读回合同并核对订单明细。')
             }
           }}>{order.contract_submitted ? '核对智邦合同状态' : '继续提交到智邦'}</button>}
-        {can_manage_contract && !order.zhibang_number && !order.contract_submitted && <form className="inline-form" onSubmit={e => {
+        {can_manage_contract && order.contract_submitted && !order.zhibang_number && lookup?.status === 'found' && <form className="inline-form" onSubmit={e => {
+          e.preventDefault(); perform('contract-confirm', { confirmed_remote_id: confirmedRemote.trim() }, '已核对并关联智邦合同。')
+        }}><input aria-label="智邦合同远端 ID" maxLength={50} required value={confirmedRemote}
+          placeholder="回查后填入智邦合同远端 ID" onChange={e => setConfirmedRemote(e.target.value)} />
+          {lookup?.id && <button type="button" className="button secondary" disabled={busy}
+            onClick={() => setConfirmedRemote(String(lookup.id))}>使用回查 ID</button>}
+          <button className="button primary" disabled={busy || !confirmedRemote.trim()}>核对合同并完成审核</button></form>}
+        {can_manage_contract && order.state === 'approved' && !order.zhibang_number && !order.contract_submitted && <form className="inline-form" onSubmit={e => {
           e.preventDefault(); perform('contract-link', { number: contract }, '合同编号已登记。')
         }}><input aria-label="智邦合同编号" maxLength={50} required value={contract}
           placeholder="输入已核对的智邦合同编号" onChange={e => setContract(e.target.value)} />
