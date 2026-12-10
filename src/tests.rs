@@ -5114,17 +5114,40 @@ async fn gift_split_generates_one_line_per_row_and_contract_4102() {
 
 #[tokio::test]
 async fn gift_split_business_type_is_rejected_when_options_are_unavailable() {
-    let (router, cookie, _, _) = admin_app().await;
-    save_rule(
+    let (router, cookie, db, _) = admin_app().await;
+    let payload = json!({"scope":"all","product_id":1,"enabled":true,"tiers":[{
+        "buy_quantity":10,"gift_product_id":2,"gift_quantity":1,"label":"买十赠一",
+        "split":[{"quantity":1,"business_type":"促销"}]
+    }]});
+    // 保存/启用时就要拒绝降级选项下不可用的类型，并指出档位与拆分行；
+    // 不能存下来等到命中订单时才 400。
+    let saved = respond_with_cookie(
         &router,
-        &cookie,
         "/api/admin/gift-rules",
-        json!({"scope":"all","product_id":1,"enabled":true,"tiers":[{
-            "buy_quantity":10,"gift_product_id":2,"gift_quantity":1,"label":"买十赠一",
-            "split":[{"quantity":1,"business_type":"促销"}]
-        }]}),
+        Some(payload),
+        Some(&cookie),
     )
     .await;
+    assert_eq!(saved.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&saved.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let text = body["error"].as_str().unwrap_or_default();
+    assert!(text.contains("档位 1"), "{body}");
+    assert!(text.contains("第 1 行"), "{body}");
+    assert!(text.contains("促销"), "{body}");
+
+    // 绕过保存校验写入历史/异常规则，试算仍需明确 400（保留兜底校验）。
+    sqlx::query(
+        "INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at) VALUES ('all',NULL,1,0,?,1,1,'manual','tester','2026-12-10T10:00:00+08:00')",
+    )
+    .bind(serde_json::to_string(&json!([{
+        "buy_quantity":10,"gift_product_id":2,"gift_quantity":1,"label":"买十赠一",
+        "split":[{"quantity":1,"business_type":"促销"}]
+    }]))
+    .unwrap())
+    .execute(&db)
+    .await
+    .unwrap();
     let response = respond_with_cookie(
         &router,
         "/api/quote",
@@ -5146,6 +5169,88 @@ async fn gift_split_business_type_is_rejected_when_options_are_unavailable() {
         text.contains("暂不可用") || text.contains("当前无法校验"),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn gift_split_quotes_do_not_exhaust_a_small_connection_pool() {
+    // 回归 P1：拆分业务类型校验若在持有 policy_read 事务时读取选项，
+    // 小连接池下并发试算会等连接池超时（HTTP 500 / pool timed out）。
+    let path = std::env::temp_dir().join(format!("sales-pool-{}.sqlite", Uuid::new_v4()));
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "tester".into(),
+            token: None,
+            admin: true,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let router = app(
+        AppState {
+            db: db.clone(),
+            catalog: Catalog::Demo,
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::from("web/dist"),
+    );
+    let cookie = format!("sales_session={token}");
+    // Demo 选项降级为 正常/赠送，只校验实际生成的赠品行；保存也必须通过。
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"all","product_id":1,"enabled":true,"tiers":[{
+            "buy_quantity":10,"gift_product_id":2,"gift_quantity":1,"label":"买十赠一",
+            "split":[{"quantity":1,"business_type":"赠送"}]
+        }]}),
+    )
+    .await;
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..24 {
+        let router = router.clone();
+        let cookie = cookie.clone();
+        set.spawn(async move {
+            let response = respond_with_cookie(
+                &router,
+                "/api/quote",
+                Some(json!({
+                    "request_id": Uuid::new_v4().to_string(),
+                    "customer_id": 1,
+                    "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+                    "items": [{"product_id": 1, "quantity": 10}]
+                })),
+                Some(&cookie),
+            )
+            .await;
+            response.status()
+        });
+    }
+    let statuses = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut statuses = Vec::new();
+        while let Some(result) = set.join_next().await {
+            statuses.push(result.unwrap());
+        }
+        statuses
+    })
+    .await
+    .expect("并发试算不应等待连接池超时");
+    assert_eq!(statuses.len(), 24);
+    assert!(statuses.iter().all(|status| *status == StatusCode::OK));
+    drop(router);
+    db.close().await;
+    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test]
@@ -6481,7 +6586,7 @@ fn contract_payload_keeps_bridge_only_detail_columns_out_of_add() {
         {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 3}
     ]});
     let settings = catalog.contract_write_settings().expect("已配置合同写入");
-    let updates = settings.detail_row_updates(&detail, &snapshot);
+    let updates = settings.detail_row_updates(&detail, &snapshot).unwrap();
     assert_eq!(updates.len(), 2);
     // 2 件、行运费 300 分、行返利 100 分：单件 150/50，合计按快照写全。
     assert_eq!(updates[0].fields["sysIcusIInheritIdIidI4090"], "1.50");

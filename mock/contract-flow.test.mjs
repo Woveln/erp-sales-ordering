@@ -1956,7 +1956,13 @@ test('a 10-for-2 gift tier splits into gift and promotion lines with their own 4
       assert(!Object.hasOwn(row, 'sysIcusIInheritIdIidI4089'), JSON.stringify(row))
     }
 
-    // Bridge 补写后的合同详情：两行赠品各自 4102 与 4089。
+    // Bridge 补写按原始明细 Id 配对：先用补写计划的 Id 找到详情行，
+    // 再核对该行自己的 Intro/4089，不能按刚补写的 4102 反查（否则写错行也能过）。
+    const planned = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
+    assert.equal(planned.length, 3, JSON.stringify(planned))
+    const giftPlan = planned.find(row => row.sysIcusIInheritIdIidI4102 === '赠送')
+    const promoPlan = planned.find(row => row.sysIcusIInheritIdIidI4102 === '促销')
+    assert(giftPlan && promoPlan, JSON.stringify(planned))
     const auth = (await ok(mock, paths.login, { datas: [
       { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
       { id: 'serialnum', val: 'txt:giftsplit' },
@@ -1965,12 +1971,16 @@ test('a 10-for-2 gift tier splits into gift and promotion lines with their own 4
       { ord: Number(approved.order.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
     const rows = detail.contractlist
     assert.equal(rows.length, 3, JSON.stringify(rows))
-    const giftRow = rows.find(row => row.sysIcusIInheritIdIidI4102 === '赠送')
-    const promoRow = rows.find(row => row.sysIcusIInheritIdIidI4102 === '促销')
+    const giftRow = rows.find(row => String(row.Id) === String(giftPlan.id))
+    const promoRow = rows.find(row => String(row.Id) === String(promoPlan.id))
     assert(giftRow && promoRow, JSON.stringify(rows))
+    assert.match(giftRow.Intro, /名A/)
     assert.equal(Number(giftRow.num1), 1)
+    assert.equal(giftRow.sysIcusIInheritIdIidI4102, '赠送')
     assert.equal(giftRow.sysIcusIInheritIdIidI4089, '名A')
+    assert.match(promoRow.Intro, /名B/)
     assert.equal(Number(promoRow.num1), 1)
+    assert.equal(promoRow.sysIcusIInheritIdIidI4102, '促销')
     assert.equal(promoRow.sysIcusIInheritIdIidI4089, '名B')
     assert.equal(Number(giftRow.priceAfterTax), 0)
     assert.equal(Number(promoRow.priceAfterTax), 0)

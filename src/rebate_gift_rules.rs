@@ -1267,7 +1267,7 @@ pub(super) async fn save_gift(
     Json(input): Json<GiftInput>,
 ) -> Result<Json<GiftRuleRow>> {
     rules::require_admin(user.clone())?;
-    let save = GiftSave {
+    let mut save = GiftSave {
         scope: input.scope,
         customer_id: input.customer_id,
         product_id: input.product_id,
@@ -1277,6 +1277,10 @@ pub(super) async fn save_gift(
         ends_on: parse_date(input.ends_on, "截止日期")?,
         tiers: input.tiers,
     };
+    // 先做与 upsert 相同的结构校验（含 trim），再按服务端有效选项校验拆分业务类型：
+    // 降级选项下不允许保存会被试算拒绝的值，错误文案带档位和拆分行。
+    checked_gift(&mut save)?;
+    super::validate_saved_split_business_types(&state, &save.tiers).await?;
     let mut conn = state.db.acquire().await?;
     let id = upsert_gift(&mut conn, save, &user.username, "manual").await?;
     let mut row = gift_row(&mut conn, id).await?;

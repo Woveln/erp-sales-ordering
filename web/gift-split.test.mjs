@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  blankSplit, splitPayload, splitQuantityTotal, splitToForm, validateTierSplit,
+  addSplitRow, blankSplit, removeSplitRowAt, splitPayload, splitQuantityTotal, splitToForm,
+  updateSplitRowAt, validateTierSplit,
 } from './src/gift-split.js'
 
 test('赠品拆分 payload：数量转整数、类型 trim、空名称用 null 表示沿用档位名', () => {
@@ -54,4 +55,29 @@ test('未填拆分时不产生任何拆分错误（保持旧界面原行为）',
   const errors = {}
   validateTierSplit(undefined, '2', 'tier-0-', errors)
   assert.deepEqual(errors, {})
+})
+
+test('拆分编辑器增删行与编辑回显：最多 10 行，删除/修改只影响目标行', () => {
+  let rows = []
+  rows = addSplitRow(rows)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].business_type, '赠送')
+  rows = updateSplitRowAt(rows, 0, 'quantity', '1')
+  rows = updateSplitRowAt(rows, 0, 'business_type', '促销')
+  rows = updateSplitRowAt(rows, 0, 'label', '名B')
+  rows = addSplitRow(rows)
+  rows = updateSplitRowAt(rows, 1, 'quantity', '1')
+  assert.deepEqual(splitToForm(rows), [
+    { quantity: '1', business_type: '促销', label: '名B' },
+    { quantity: '1', business_type: '赠送', label: '' },
+  ])
+  assert.deepEqual(splitPayload(rows), [
+    { quantity: 1, business_type: '促销', label: '名B' },
+    { quantity: 1, business_type: '赠送', label: null },
+  ])
+  rows = removeSplitRowAt(rows, 0)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].business_type, '赠送')
+  const full = Array.from({ length: 10 }, () => blankSplit())
+  assert.equal(addSplitRow(full).length, 10)
 })

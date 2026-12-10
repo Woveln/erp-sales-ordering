@@ -19,10 +19,12 @@ import { OrderSnapshotLines } from './src/order-snapshot-lines.jsx'
 export const renderOrderSnapshotLines = snapshot => renderToString(<OrderSnapshotLines snapshot={snapshot} />)
 
 export const renderOrderEntryHelp = () => renderToString(<OrderEntryHelp onClose={() => {}} />)
+export const renderGiftTierSplit = tiers => renderToString(<TierFields api={api}
+  useResource={okResource([])} productId="1" tiers={tiers} onChange={() => {}} />)
 export const renderCompactManualSummary = () => renderToString(<ManualTermsSummary compact
   value={{ prices: [{ product_id: 1, price_cents: 100 }], gifts: [], reason: '演示调整' }} onChange={() => {}} />)
 import { FreightManagement } from './src/freight-management.jsx'
-import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog } from './src/rebate-gift-rules.jsx'
+import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog, TierFields } from './src/rebate-gift-rules.jsx'
 import { UnitSelect } from './src/rule-units.jsx'
 import { FreightImportDialog, FreightImportPreview } from './src/freight-import.jsx'
 

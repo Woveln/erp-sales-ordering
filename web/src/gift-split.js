@@ -15,6 +15,20 @@ export function blankSplit() {
   return { quantity: '', business_type: SPLIT_BUSINESS_TYPES[0], label: '' }
 }
 
+export function addSplitRow(split) {
+  const rows = Array.isArray(split) ? split : []
+  return rows.length >= MAX_SPLIT_ROWS ? rows : [...rows, blankSplit()]
+}
+
+export function removeSplitRowAt(split, index) {
+  return (Array.isArray(split) ? split : []).filter((_, position) => position !== index)
+}
+
+export function updateSplitRowAt(split, index, key, value) {
+  return (Array.isArray(split) ? split : []).map((row, position) =>
+    position === index ? { ...row, [key]: value } : row)
+}
+
 export function splitToForm(split) {
   return (Array.isArray(split) ? split : []).map(row => ({
     quantity: row?.quantity === null || row?.quantity === undefined ? '' : String(row.quantity),

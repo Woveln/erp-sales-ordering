@@ -668,3 +668,24 @@ test('#59 UnitSelect 有单位字典时选中并展示名称', () => {
   assert.match(html, /<option value="369">包<\/option>/)
   assert.match(html, /只在该单位的销售行上按数量判断，不做换算。/)
 })
+
+test('搭赠档位拆分编辑器回显拆分行，旧档位不展开拆分区域', () => {
+  const tier = {
+    buy_quantity: '10', buy_unit_id: '', gift_product: { id: '2', label: '赠品' }, gift_unit_id: '',
+    gift_quantity: '2', label: '买十赠二', repeat: 'once', max_uses: '',
+    split: [{ quantity: '1', business_type: '赠送', label: '名A' },
+      { quantity: '1', business_type: '促销', label: '名B' }],
+  }
+  const html = ui.renderGiftTierSplit([tier]).replace(/<!-- -->/g, '')
+  assert.match(html, /赠品拆分（可选）/)
+  assert.match(html, /合计 2 \/ 应赠 2/)
+  assert.match(html, /value="名A"/)
+  assert.match(html, /value="名B"/)
+  assert.match(html, /<option value="赠送"/)
+  assert.match(html, /<option value="促销"/)
+  assert.match(html, /添加拆分行/)
+  const legacy = ui.renderGiftTierSplit([{ ...tier, split: [] }]).replace(/<!-- -->/g, '')
+  assert.doesNotMatch(legacy, /赠品拆分（可选）/)
+  assert.doesNotMatch(legacy, /添加拆分行/)
+  assert.match(legacy, /拆分赠品/)
+})

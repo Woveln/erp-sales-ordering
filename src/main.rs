@@ -133,6 +133,10 @@ impl Error {
     fn missing(message: &str) -> Self {
         Self(StatusCode::NOT_FOUND, message.into())
     }
+    /// 保存规则时把底层选项校验的原因并入带坐标的错误文案。
+    fn message(&self) -> &str {
+        &self.1.message
+    }
     fn conflict(message: &str) -> Self {
         Self(StatusCode::CONFLICT, message.into())
     }
@@ -1260,7 +1264,7 @@ async fn validate_business_type_values(
 }
 
 /// 同一成员校验的共享实现：输入已去空白、只含显式值。
-async fn validate_business_type_value_list(
+pub(crate) async fn validate_business_type_value_list(
     state: &AppState,
     requested: &[String],
     historical: &std::collections::BTreeSet<String>,
@@ -1301,6 +1305,39 @@ async fn validate_business_type_value_list(
         return Err(Error::bad(&format!(
             "业务类型「{value}」不在智邦当前可选项内，请重新选择"
         )));
+    }
+    Ok(())
+}
+
+/// 保存/启用搭赠规则时校验拆分行业务类型：复用订单试算的同一套有效选项口径，
+/// 错误带档位与拆分行坐标；保存时不校验会让降级选项下可保存、但命中订单 400。
+pub(crate) async fn validate_saved_split_business_types(
+    state: &AppState,
+    tiers: &[rebate_gift_rules::Tier],
+) -> Result<()> {
+    let mut checked = std::collections::BTreeSet::new();
+    for (tier_index, tier) in tiers.iter().enumerate() {
+        for (row_index, row) in tier.split.iter().enumerate() {
+            let value = row.business_type.trim().to_owned();
+            if !checked.insert(value.clone()) {
+                continue;
+            }
+            if let Err(error) = validate_business_type_value_list(
+                state,
+                std::slice::from_ref(&value),
+                &Default::default(),
+            )
+            .await
+            {
+                return Err(Error::bad(&format!(
+                    "搭赠档位 {}「{}」第 {} 行：{}",
+                    tier_index + 1,
+                    tier.label,
+                    row_index + 1,
+                    error.message()
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -1530,15 +1567,6 @@ async fn calculate_with_history(
     .await?;
     let gifts =
         rebate_gift_rules::resolve_gifts(&mut policy_read, customer.id, &gift_refs, day).await?;
-    // 拆分行的业务类型会直接写进合同明细 4102：命中规则后按与手工行相同的口径
-    // 校验选项；选项降级或值不可用时明确 400，不能静默回退成「赠送」。
-    let split_business_types = gifts
-        .iter()
-        .flatten()
-        .flat_map(|rule| rule.split.iter())
-        .map(|row| row.business_type.trim().to_owned())
-        .collect::<Vec<_>>();
-    validate_business_type_value_list(state, &split_business_types, &Default::default()).await?;
     let rebate_type_names = rebate_types::types(&mut policy_read)
         .await?
         .into_iter()
@@ -1635,6 +1663,10 @@ async fn calculate_with_history(
     let mut line_hits: Vec<Option<rebate_gift_rules::RebateHit>> = Vec::new();
     // 与 lines 一一对应：该行是否按业务类型参与返利/搭赠规则。
     let mut line_rule_eligible: Vec<bool> = Vec::new();
+    // 拆分赠品行实际使用的业务类型：在这些行真正生成之后才校验选项。
+    // 校验会读写连接池（读取/持久化选项），不能放在仍持有 policy_read 事务时做，
+    // 否则小连接池下并发试算会把连接池耗死。
+    let mut split_business_types = Vec::new();
     // 赠品行标识：gift-<规则行 ID>-<来源行 key>；先收齐输入行标识，保证生成后仍唯一。
     let mut used_row_keys = input
         .items
@@ -1954,7 +1986,8 @@ async fn calculate_with_history(
                     line.discount_policy = Some(label.clone());
                     if let Some(business_type) = business_type {
                         line.business_type = Some(business_type.clone());
-                        line.business_type_verified = Some(business_type);
+                        line.business_type_verified = Some(business_type.clone());
+                        split_business_types.push(business_type);
                     }
                     line.source_product_id = Some(item.product_id);
                     line.rule_source = Some(rule.source.clone());
@@ -2035,6 +2068,9 @@ async fn calculate_with_history(
             lines.push(line);
         }
     }
+    // 拆分行的业务类型会直接写进合同明细 4102：只校验实际生成的赠品行，
+    // 且此时读取策略的事务已提交。选项降级或值不可用时明确 400，不能静默回退。
+    validate_business_type_value_list(state, &split_business_types, &Default::default()).await?;
     if lines.len() > 200 {
         return Err(Error::bad("销售和搭赠明细合计不可超过 200 行"));
     }
@@ -3126,72 +3162,9 @@ async fn logistics_companies(
 /// 塞进 Intro 会把前缀和政策写两遍；手工赠送行的备注也可能被用户写成
 /// 「手工赠送…」。两种情况都先剥掉备注里自带的来源前缀。行上没有政策、
 /// 备注里却写了「前缀｜政策」时沿用备注的政策。
+#[cfg(test)]
 fn gift_intro(prefix: &str, policy: Option<&str>, note: &str) -> String {
-    let note = note.trim();
-    let (note_policy, note_tail) = split_source_prefix(prefix, policy, note);
-    let policy = policy
-        .map(str::trim)
-        .filter(|policy| !policy.is_empty())
-        .or(note_policy);
-    let mut intro = match policy {
-        Some(policy) => format!("{prefix}｜{policy}"),
-        None => prefix.to_owned(),
-    };
-    let mut extra = String::new();
-    // 备注里的政策与行上的政策不一致时保留备注原文，不丢信息。
-    if let Some(note_policy) = note_policy.filter(|note_policy| Some(*note_policy) != policy) {
-        extra.push_str(note_policy);
-        if !note_tail.is_empty() {
-            extra.push('；');
-        }
-    }
-    extra.push_str(note_tail);
-    if !extra.is_empty() {
-        intro.push('；');
-        intro.push_str(&extra);
-    }
-    intro
-}
-
-/// 从备注里剥掉来源标记，返回（备注里的政策, 其余备注）。
-///
-/// 只有真正的标记才算：「前缀」「前缀；备注」「前缀｜政策」。行上有政策时用
-/// 完整的「前缀｜<政策>」匹配边界（政策自己可能含「；」），匹配不上才退回按
-/// 第一个「；」拆；「搭赠品需单独装袋」这类只是以来源词开头的普通备注原样保留。
-fn split_source_prefix<'a>(
-    prefix: &str,
-    policy: Option<&'a str>,
-    note: &'a str,
-) -> (Option<&'a str>, &'a str) {
-    let Some(rest) = note.strip_prefix(prefix) else {
-        return (None, note);
-    };
-    if rest.is_empty() {
-        return (None, "");
-    }
-    // 「前缀；备注」：前缀单独作为来源标记。
-    if let Some(tail) = rest.strip_prefix('；') {
-        return (None, tail.trim());
-    }
-    let Some(rest) = rest.strip_prefix('｜') else {
-        // 「搭赠品需单独装袋」这类只是以来源词开头的普通备注，原样保留。
-        return (None, note);
-    };
-    if let Some(policy) = policy.map(str::trim).filter(|policy| !policy.is_empty())
-        && let Some(tail) = rest.strip_prefix(policy)
-    {
-        if tail.is_empty() {
-            return (Some(policy), "");
-        }
-        if let Some(tail) = tail.strip_prefix('；') {
-            return (Some(policy), tail.trim());
-        }
-    }
-    // 行上没政策，或备注里的政策与行上不一致：退回按第一个「；」拆。
-    match rest.split_once('；') {
-        Some((policy, tail)) => (Some(policy.trim()), tail.trim()),
-        None => (Some(rest.trim()), ""),
-    }
+    contract_write::gift_intro(prefix, policy, note)
 }
 
 fn contract_payload(
@@ -3232,21 +3205,9 @@ fn contract_payload(
         "HTId":order.number,"Title":title,"CompanyName":snapshot.zhibang_name,
         "DeliveryAddress":snapshot.address,"Remark":order.remark.trim(),
         "contractList":snapshot.lines.iter().map(|line| {
-            let intro = if line.gift {
-                let prefix = if line.is_manual_gift() {
-                    "手工赠送"
-                } else {
-                    contract_settings
-                        .as_ref()
-                        .map(|settings| settings.gift_intro_prefix())
-                        .unwrap_or("搭赠")
-                };
-                // 来源前缀和 policy 始终保留，用户备注只追加在后面，
-                // 不能因为填了备注就丢掉「手工赠送」/「搭赠｜policy」。
-                gift_intro(prefix, line.policy.as_deref(), &line.note)
-            } else {
-                line.note.trim().to_owned()
-            };
+            // 来源前缀和 policy 始终保留，用户备注只追加在后面；
+            // 合同明细回读配对也用同一函数生成期望 Intro。
+            let intro = contract_write::contract_line_intro(contract_settings, line);
             let mut item = json!({
                 "ProductName":line.name,"ProductCode":line.code,"productUnitName":line.unit,
                 "InvoiceTypeName":invoice_type,

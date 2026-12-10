@@ -9,8 +9,8 @@ import {
 import { UnitSelect, useProductUnits, useUnitNames } from './rule-units.jsx'
 import { normalizeBusinessTypeOptions } from './line-business-types.js'
 import {
-  MAX_SPLIT_ROWS, SPLIT_BUSINESS_TYPES, blankSplit, splitPayload, splitQuantityTotal, splitToForm,
-  validateTierSplit,
+  MAX_SPLIT_ROWS, SPLIT_BUSINESS_TYPES, addSplitRow, removeSplitRowAt, splitPayload,
+  splitQuantityTotal, splitToForm, updateSplitRowAt, validateTierSplit,
 } from './gift-split.js'
 
 /* ------------------------------------------------------------------ *
@@ -1268,18 +1268,24 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
   const base = useId()
   const unitNames = useUnitNames(api, [productId, ...tiers.map(tier => tier.gift_product?.id)])
   const [businessTypes, setBusinessTypes] = useState(SPLIT_BUSINESS_TYPES)
+  const [optionsDegraded, setOptionsDegraded] = useState(true)
   useEffect(() => {
     let active = true
-    // 拆分行的业务类型最终写进合同明细 4102：优先用智邦当前选项；
-    // 取不到时至少保留 赠送/促销/样品，保证拆分编辑器可用。
+    // 拆分行的业务类型最终写进合同明细 4102：编辑器只展示服务端有效选项，
+    // 不能把兜底的 赠送/促销/样品 混进权威列表；降级时服务端只给默认项，
+    // 保存还会再校验一次，避免存下命中后才被试算拒绝的配置。
     api('/business-type-options')
       .then(data => {
         if (!active) return
         const values = normalizeBusinessTypeOptions(data?.options).map(option => option.value)
-        if (!values.length) return
-        setBusinessTypes([...values, ...SPLIT_BUSINESS_TYPES.filter(value => !values.includes(value))])
+        setBusinessTypes(values.length ? values : SPLIT_BUSINESS_TYPES)
+        setOptionsDegraded(!values.length || !!data?.degraded)
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!active) return
+        setBusinessTypes(SPLIT_BUSINESS_TYPES)
+        setOptionsDegraded(true)
+      })
     return () => { active = false }
   }, [api])
   function update(index, key, value) {
@@ -1298,11 +1304,10 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
     onChange(tiers.map((tier, position) => position === index ? { ...tier, split } : tier))
   }
   function updateSplitRow(index, rowIndex, key, value) {
-    const split = tiers[index].split ?? []
-    updateSplit(index, split.map((row, position) => position === rowIndex ? { ...row, [key]: value } : row))
+    updateSplit(index, updateSplitRowAt(tiers[index].split, rowIndex, key, value))
   }
   function removeSplitRow(index, rowIndex) {
-    updateSplit(index, (tiers[index].split ?? []).filter((_, position) => position !== rowIndex))
+    updateSplit(index, removeSplitRowAt(tiers[index].split, rowIndex))
   }
   return <div className="rg-tiers">
     <div className="rg-tier-head">
@@ -1331,6 +1336,8 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
           <button type="button" className="text-button danger-text" onClick={() => remove(index)}>
             删除档位 {index + 1}
           </button>
+          {split.length === 0 && <button type="button" className="text-button"
+            onClick={() => updateSplit(index, addSplitRow([]))}>拆分赠品</button>}
         </div>
         <div className="rg-tier-fields">
           <Field label="买入门槛" htmlFor={base + '-' + index + '-buy'}
@@ -1386,13 +1393,14 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
             {maxUsesError && <FieldError>{maxUsesError}</FieldError>}
           </Field>}
         </div>
-        <div className="rg-split">
+        {split.length > 0 && <div className="rg-split">
           <div className="rg-tier-head">
             <h3>赠品拆分（可选）</h3>
-            {split.length > 0 && <span className="rg-note">合计 {splitQuantityTotal(split)} / 应赠 {tier.gift_quantity || '—'}</span>}
+            <span className="rg-note">合计 {splitQuantityTotal(split)} / 应赠 {tier.gift_quantity || '—'}</span>
           </div>
-          <p className="rg-note">不拆分时赠品按一行「赠送」生成；拆分后每行有自己的数量和业务类型，
-            数量合计须等于每档赠送数量，合同明细按行写业务类型与名称。</p>
+          {optionsDegraded && <p className="rg-note" role="status">
+            智邦业务类型选项暂不可用，当前只显示可用/兜底选项；保存时仍按服务端有效选项校验。
+          </p>}
           {split.map((row, rowIndex) => {
             const rowPrefix = prefix + 'split-' + rowIndex + '-'
             const rowQuantityError = errors[rowPrefix + 'quantity']
@@ -1411,7 +1419,9 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
                   aria-invalid={rowTypeError ? 'true' : undefined}
                   onChange={event => updateSplitRow(index, rowIndex, 'business_type', event.target.value)}>
                   {!businessTypes.includes(row.business_type) &&
-                    <option value={row.business_type}>{row.business_type || '请选择业务类型'}</option>}
+                    <option value={row.business_type}>
+                      {row.business_type ? row.business_type + '（当前不可用，请改选）' : '请选择业务类型'}
+                    </option>}
                   {businessTypes.map(value => <option key={value} value={value}>{value}</option>)}
                 </select>
                 {rowTypeError && <FieldError>{rowTypeError}</FieldError>}
@@ -1432,10 +1442,10 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
           {errors[prefix + 'split-total'] && <p className="field-error" role="alert">{errors[prefix + 'split-total']}</p>}
           <div className="rg-tier-foot">
             <button type="button" className="button secondary" disabled={split.length >= MAX_SPLIT_ROWS}
-              onClick={() => updateSplit(index, [...split, blankSplit()])}><PlusIcon />添加拆分行</button>
+              onClick={() => updateSplit(index, addSplitRow(split))}><PlusIcon />添加拆分行</button>
             {split.length >= MAX_SPLIT_ROWS && <span className="rg-note">已达 {MAX_SPLIT_ROWS} 行上限。</span>}
           </div>
-        </div>
+        </div>}
       </div>
     })}
     <div className="rg-tier-foot">

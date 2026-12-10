@@ -106,6 +106,94 @@ pub(super) fn unit_cents(total_cents: i64, quantity: i64) -> i64 {
     sign * ((abs + quantity / 2) / quantity)
 }
 
+/// 合同明细 Intro：来源前缀（「手工赠送」/「搭赠」）+ 政策只出现一次，用户
+/// 的真实备注接在后面。开单写合同与回读配对共用同一口径。
+pub(super) fn contract_line_intro(settings: Option<&Settings>, line: &Line) -> String {
+    if !line.gift {
+        return line.note.trim().to_owned();
+    }
+    let prefix = if line.is_manual_gift() {
+        "手工赠送"
+    } else {
+        settings.map(Settings::gift_intro_prefix).unwrap_or("搭赠")
+    };
+    gift_intro(prefix, line.policy.as_deref(), &line.note)
+}
+
+/// 合同明细 Intro：来源前缀 + 政策只出现一次，用户的真实备注接在后面。
+///
+/// 规则搭赠行的快照 `note` 固定是「搭赠｜<政策>」（见 `calculate()`），整段
+/// 塞进 Intro 会把前缀和政策写两遍；手工赠送行的备注也可能被用户写成
+/// 「手工赠送…」。两种情况都先剥掉备注里自带的来源前缀。行上没有政策、
+/// 备注里却写了「前缀｜政策」时沿用备注的政策。
+pub(super) fn gift_intro(prefix: &str, policy: Option<&str>, note: &str) -> String {
+    let note = note.trim();
+    let (note_policy, note_tail) = split_source_prefix(prefix, policy, note);
+    let policy = policy
+        .map(str::trim)
+        .filter(|policy| !policy.is_empty())
+        .or(note_policy);
+    let mut intro = match policy {
+        Some(policy) => format!("{prefix}｜{policy}"),
+        None => prefix.to_owned(),
+    };
+    let mut extra = String::new();
+    // 备注里的政策与行上的政策不一致时保留备注原文，不丢信息。
+    if let Some(note_policy) = note_policy.filter(|note_policy| Some(*note_policy) != policy) {
+        extra.push_str(note_policy);
+        if !note_tail.is_empty() {
+            extra.push('；');
+        }
+    }
+    extra.push_str(note_tail);
+    if !extra.is_empty() {
+        intro.push('；');
+        intro.push_str(&extra);
+    }
+    intro
+}
+
+/// 从备注里剥掉来源标记，返回（备注里的政策, 其余备注）。
+///
+/// 只有真正的标记才算：「前缀」「前缀；备注」「前缀｜政策」。行上有政策时用
+/// 完整的「前缀｜<政策>」匹配边界（政策自己可能含「；」），匹配不上才退回按
+/// 第一个「；」拆；「搭赠品需单独装袋」这类只是以来源词开头的普通备注原样保留。
+fn split_source_prefix<'a>(
+    prefix: &str,
+    policy: Option<&'a str>,
+    note: &'a str,
+) -> (Option<&'a str>, &'a str) {
+    let Some(rest) = note.strip_prefix(prefix) else {
+        return (None, note);
+    };
+    if rest.is_empty() {
+        return (None, "");
+    }
+    // 「前缀；备注」：前缀单独作为来源标记。
+    if let Some(tail) = rest.strip_prefix('；') {
+        return (None, tail.trim());
+    }
+    let Some(rest) = rest.strip_prefix('｜') else {
+        // 「搭赠品需单独装袋」这类只是以来源词开头的普通备注，原样保留。
+        return (None, note);
+    };
+    if let Some(policy) = policy.map(str::trim).filter(|policy| !policy.is_empty())
+        && let Some(tail) = rest.strip_prefix(policy)
+    {
+        if tail.is_empty() {
+            return (Some(policy), "");
+        }
+        if let Some(tail) = tail.strip_prefix('；') {
+            return (Some(policy), tail.trim());
+        }
+    }
+    // 行上没政策，或备注里的政策与行上不一致：退回按第一个「；」拆。
+    match rest.split_once('；') {
+        Some((policy, tail)) => (Some(policy.trim()), tail.trim()),
+        None => (Some(rest.trim()), ""),
+    }
+}
+
 /// 单件返利与合计返利的偏差是否超出四舍五入可能造成的最大误差（数量 × 1 分）。
 pub(super) fn rebate_advisory_mismatch(unit_cents: i64, quantity: i64, total_cents: i64) -> bool {
     (unit_cents * quantity - total_cents).abs() > quantity
@@ -526,6 +614,12 @@ impl Settings {
         if value.is_empty() { "正常" } else { value }
     }
 
+    /// 快照行在合同明细 `Intro` 里的文本。规则搭赠/手工赠送复用同一口径，
+    /// 合同详情回读时据此消歧同商品、同单位、同数量的多行。
+    pub(super) fn line_contract_intro(&self, line: &Line) -> String {
+        contract_line_intro(Some(self), line)
+    }
+
     /// 一行实际写入智邦 4102 的业务类型：显式行值优先；未传或空白时按
     /// 搭赠「赠送」/ 正常「正常」默认值回退（旧快照没有该字段也走这里）。
     pub(super) fn line_business_type(&self, line: &Line) -> String {
@@ -556,10 +650,11 @@ impl Settings {
     }
 
     /// 合同详情行 Id 与快照行的配对：优先用商品编码+单位+数量，其次只按编码；
-    /// 匹配不到的行留给回读告警，不猜测。
-    fn detail_row_matches(&self, detail: &Value, snapshot: &Snapshot) -> Vec<(i64, usize)> {
+    /// 同键多行时用合同明细回读的 `Intro` 精确消歧（拆分行各自名称会写进 Intro），
+    /// 仍无法区分且写回内容不同则报冲突，不能按返回顺序猜行。
+    fn detail_row_matches(&self, detail: &Value, snapshot: &Snapshot) -> Result<Vec<(i64, usize)>> {
         let Some(rows) = detail.get("contractlist").and_then(Value::as_array) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut used = vec![false; snapshot.lines.len()];
         let mut matches = Vec::new();
@@ -576,30 +671,80 @@ impl Settings {
             let unit = clean_text(&row["productUnitName"]).or_else(|| clean_text(&row["Unit"]));
             let quantity = catalog::whole_quantity(&row["Num"])
                 .or_else(|| catalog::whole_quantity(&row["num1"]));
-            let index = snapshot
+            let mut candidates = snapshot
                 .lines
                 .iter()
                 .enumerate()
-                .position(|(index, line)| {
-                    !used[index]
+                .filter(|(index, line)| {
+                    !used[*index]
                         && line.code == code
                         && unit.is_none_or(|unit| line.unit == unit)
                         && quantity.is_none_or(|quantity| line.quantity == quantity)
                 })
-                .or_else(|| {
-                    snapshot
-                        .lines
-                        .iter()
-                        .enumerate()
-                        .position(|(index, line)| !used[index] && line.code == code)
-                });
-            let Some(index) = index else {
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                candidates = snapshot
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, line)| !used[*index] && line.code == code)
+                    .map(|(index, _)| index)
+                    .collect();
+            }
+            if candidates.is_empty() {
                 continue;
+            }
+            let intro = clean_text(&row["Intro"]).or_else(|| clean_text(&row["intro"]));
+            let exact = match intro {
+                Some(intro) => candidates
+                    .iter()
+                    .copied()
+                    .filter(|index| self.line_contract_intro(&snapshot.lines[*index]) == intro)
+                    .collect::<Vec<_>>(),
+                None => Vec::new(),
+            };
+            let price = detail_price_cents(row);
+            let by_price = candidates
+                .iter()
+                .copied()
+                .filter(|index| {
+                    price.is_none_or(|price| snapshot.lines[*index].price_cents == price)
+                })
+                .collect::<Vec<_>>();
+            let index = if exact.len() == 1 {
+                exact[0]
+            } else if by_price.len() == 1 {
+                by_price[0]
+            } else if candidates.len() == 1 {
+                candidates[0]
+            } else {
+                // 同名同键行写回内容完全一致时，配对顺序不影响结果；否则说明
+                // Intro/价格等已往返字段无法安全区分，宁可报冲突也不写错行。
+                let narrowed = if by_price.is_empty() {
+                    &candidates
+                } else {
+                    &by_price
+                };
+                let first = narrowed[0];
+                let same_writes = narrowed.iter().all(|index| {
+                    let left = &snapshot.lines[*index];
+                    let right = &snapshot.lines[first];
+                    self.line_business_type(left) == self.line_business_type(right)
+                        && self.detail_bridge_values(left, snapshot)
+                            == self.detail_bridge_values(right, snapshot)
+                });
+                if !same_writes {
+                    return Err(Error::conflict(&format!(
+                        "智邦合同明细第 {row_id} 行（商品编码 {code}）在订单快照中有多条同编码、同单位、同数量的行，且无法按备注区分；请人工核对后再提交"
+                    )));
+                }
+                first
             };
             used[index] = true;
             matches.push((row_id, index));
         }
-        matches
+        Ok(matches)
     }
 
     /// 经 Bridge 补写的明细列（OpenAPI 静默忽略的自定义列）。
@@ -725,17 +870,17 @@ impl Settings {
         &self,
         detail: &Value,
         snapshot: &Snapshot,
-    ) -> Vec<DetailRowWrite> {
+    ) -> Result<Vec<DetailRowWrite>> {
         // 旧配置缺少 4102 映射：Bridge 会拒绝整批，直接跳过补写，等管理员修复配置。
         if self.bridged_detail_fields() && !self.bridges_business_type() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if !self.bridges_business_type() && !self.bridged_detail_fields() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let rows = detail.get("contractlist").and_then(Value::as_array);
         let mut updates = Vec::new();
-        for (row_id, index) in self.detail_row_matches(detail, snapshot) {
+        for (row_id, index) in self.detail_row_matches(detail, snapshot)? {
             let line = &snapshot.lines[index];
             let business_type = if self.bridges_business_type() {
                 Some(self.line_business_type(line))
@@ -756,7 +901,7 @@ impl Settings {
                 fields: self.detail_bridge_values(line, snapshot),
             });
         }
-        updates
+        Ok(updates)
     }
 
     /// 按合同详情行 Id 生成业务类型写入列表：优先用商品编码+单位+数量匹配快照行，
@@ -766,14 +911,15 @@ impl Settings {
         &self,
         detail: &Value,
         snapshot: &Snapshot,
-    ) -> Vec<(i64, String)> {
+    ) -> Result<Vec<(i64, String)>> {
         if !self.bridges_business_type() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        self.detail_row_matches(detail, snapshot)
+        Ok(self
+            .detail_row_matches(detail, snapshot)?
             .into_iter()
             .map(|(row_id, index)| (row_id, self.line_business_type(&snapshot.lines[index])))
-            .collect()
+            .collect())
     }
 
     pub(super) fn mapped_detail_labels(&self) -> Vec<(&'static str, &str)> {
@@ -1565,6 +1711,47 @@ fn equivalent_values(sent: &[Value], saved: &[Value]) -> bool {
     true
 }
 
+/// 合同详情单价（元）换算成分：只用于同键明细行消歧，按两位小数四舍五入。
+fn detail_price_cents(row: &Value) -> Option<i64> {
+    if let Some(number) = row
+        .get("Price")
+        .or_else(|| row.get("priceAfterTax"))
+        .and_then(Value::as_f64)
+    {
+        return Some((number * 100.0).round() as i64);
+    }
+    let text = clean_text(&row["Price"]).or_else(|| clean_text(&row["priceAfterTax"]))?;
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty()
+        || !whole.chars().all(|character| character.is_ascii_digit())
+        || fraction
+            .chars()
+            .any(|character| !character.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut cents = whole.parse::<i64>().ok()?.checked_mul(100)?;
+    let mut characters = fraction.chars();
+    let tenths = characters
+        .next()
+        .and_then(|digit| digit.to_digit(10))
+        .unwrap_or(0) as i64;
+    let hundredths = characters
+        .next()
+        .and_then(|digit| digit.to_digit(10))
+        .unwrap_or(0) as i64;
+    let next = characters
+        .next()
+        .and_then(|digit| digit.to_digit(10))
+        .unwrap_or(0);
+    cents += tenths * 10 + hundredths + i64::from(next >= 5);
+    Some(if negative { -cents } else { cents })
+}
+
 fn clean_text(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim)
 }
@@ -1869,7 +2056,7 @@ async fn submit_order(
     detail_warnings.extend(settings.unmapped_detail_warnings(&snapshot, policy_keys));
     // 明细自定义列（业务类型、返利/运费、运费支付方式）：OpenAPI 静默忽略，
     // 需经 Bridge 按页面列名补写后再回读核对。
-    let detail_rows = settings.detail_row_updates(&detail, &snapshot);
+    let detail_rows = settings.detail_row_updates(&detail, &snapshot)?;
     if !detail_rows.is_empty() {
         // Bridge 补写也是外部写入：合同已存在（无需 add）时同样在补写前校验快照。
         super::validate_snapshot_business_types(&state, &snapshot).await?;
@@ -2494,7 +2681,7 @@ mod tests {
             {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 3,
              "sysIcusIInheritIdIidI4102": ""}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4090"], "2.50");
         assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4091"], "5.00");
@@ -2617,7 +2804,7 @@ mod tests {
         let detail = json!({"contractlist": [
             {"Id": 64, "ProductCode": "TEST-M", "productUnitName": "件", "Num": 1}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows.len(), 1);
         let saved = json!({"contractlist": [{
             "Id": 64, "sysIcusIInheritIdIidI4090": "9.00", "sysIcusIInheritIdIidI4091": "9.00"
@@ -2644,7 +2831,7 @@ mod tests {
         let detail = json!({"contractlist": [
             {"Id": 64, "ProductCode": "TEST-E", "productUnitName": "件", "Num": 1}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows.len(), 1);
         // 样本合同证明：未填的列是「键在、值为空串」，不是缺键。
         let saved = json!({"contractlist": [{
@@ -2704,7 +2891,7 @@ mod tests {
         let detail = json!({"contractlist": [
             {"Id": 64, "ProductCode": "TEST-U", "productUnitName": "件", "Num": 1}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows.len(), 1);
         // 返利两列映射后每行写 0.00；未写的运费/承担方式仍不出现。
         assert_eq!(rows[0].fields.len(), 2);
@@ -2792,7 +2979,7 @@ mod tests {
             {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "公斤", "Num": 2},
             {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 3}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows.len(), 2);
         for row in &rows {
             assert_eq!(row.fields["sysIcusIInheritIdIidI4023"], "顺丰速运");
@@ -2856,12 +3043,14 @@ mod tests {
                        "unit": "公斤", "quantity": 2, "price_cents": 1200, "gift": false}]
         }))
         .unwrap();
-        let rows = settings.detail_row_updates(
-            &json!({"contractlist": [
-                {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "公斤", "Num": 2}
-            ]}),
-            &without,
-        );
+        let rows = settings
+            .detail_row_updates(
+                &json!({"contractlist": [
+                    {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "公斤", "Num": 2}
+                ]}),
+                &without,
+            )
+            .unwrap();
         assert!(!rows[0].fields.contains_key("sysIcusIInheritIdIidI4023"));
     }
 
@@ -2921,7 +3110,7 @@ mod tests {
             {"Id": 66, "ProductCode": "UNKNOWN", "productUnitName": "箱", "Num": 1}
         ]});
         assert_eq!(
-            settings.business_type_updates(&detail, &snapshot),
+            settings.business_type_updates(&detail, &snapshot).unwrap(),
             vec![(64, "正常".to_owned()), (65, "赠送".to_owned())]
         );
 
@@ -2933,7 +3122,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!plain.bridges_business_type());
-        assert!(plain.business_type_updates(&detail, &snapshot).is_empty());
+        assert!(
+            plain
+                .business_type_updates(&detail, &snapshot)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// 显式行值（含手工改过的搭赠行）同时进入开单预览、contract/add 与 Bridge 补写；
@@ -2983,7 +3177,7 @@ mod tests {
             {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2},
             {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 1}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows[0].business_type, "促销");
         assert_eq!(rows[1].business_type, "样品");
     }
@@ -3002,10 +3196,12 @@ mod tests {
         };
         let snapshot = bridge_snapshot(vec![gift("赠送", "名A"), gift("促销", "名B")], None);
         let detail = json!({"contractlist": [
-            {"Id": 70, "ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1},
-            {"Id": 71, "ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1}
+            {"Id": 70, "ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1,
+             "Intro": "搭赠｜名A"},
+            {"Id": 71, "ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1,
+             "Intro": "搭赠｜名B"}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].row_id, 70);
         assert_eq!(rows[0].business_type, "赠送");
@@ -3025,6 +3221,65 @@ mod tests {
                 .map(String::as_str),
             Some("名B")
         );
+
+        // 回归 P1：智邦详情返回顺序交换时，仍按原始 Intro 对应到快照行，
+        // 而不是把 4102/4089 写进返回顺序的第一行。
+        let swapped = json!({"contractlist": [
+            {"Id": 71, "ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1,
+             "Intro": "搭赠｜名B"},
+            {"Id": 70, "ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1,
+             "Intro": "搭赠｜名A"}
+        ]});
+        let swapped_rows = settings.detail_row_updates(&swapped, &snapshot).unwrap();
+        assert_eq!(swapped_rows[0].row_id, 71);
+        assert_eq!(swapped_rows[0].business_type, "促销");
+        assert_eq!(
+            swapped_rows[0]
+                .fields
+                .get("sysIcusIInheritIdIidI4089")
+                .map(String::as_str),
+            Some("名B")
+        );
+        assert_eq!(swapped_rows[1].row_id, 70);
+        assert_eq!(swapped_rows[1].business_type, "赠送");
+        assert_eq!(
+            swapped_rows[1]
+                .fields
+                .get("sysIcusIInheritIdIidI4089")
+                .map(String::as_str),
+            Some("名A")
+        );
+    }
+
+    /// 同键赠品行没有任何可回读区分字段时，宁可返回冲突错误，也不能按顺序猜行。
+    #[test]
+    fn ambiguous_same_key_gift_rows_return_a_conflict() {
+        let settings = advisory_settings();
+        let snapshot = bridge_snapshot(
+            vec![
+                snapshot_line(json!({
+                    "product_id": 2, "code": "TEST-GIFT", "name": "搭赠商品", "unit": "箱",
+                    "quantity": 1, "price_cents": 0, "gift": true,
+                    "business_type": "赠送", "policy": "名A"
+                })),
+                snapshot_line(json!({
+                    "product_id": 2, "code": "TEST-GIFT", "name": "搭赠商品", "unit": "箱",
+                    "quantity": 1, "price_cents": 0, "gift": true,
+                    "business_type": "促销", "policy": "名B"
+                })),
+            ],
+            None,
+        );
+        let detail = json!({"contractlist": [
+            {"Id": 70, "ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1},
+            {"Id": 71, "ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1}
+        ]});
+        let error = match settings.detail_row_updates(&detail, &snapshot) {
+            Ok(rows) => panic!("应返回冲突，实际生成 {} 行", rows.len()),
+            Err(error) => error,
+        };
+        assert_eq!(error.0, crate::StatusCode::CONFLICT);
+        assert!(error.1.message.contains("无法按备注区分"), "{error:?}");
     }
 
     /// 老快照没有 business_type 字段：读回为 None，写入按正常/赠送默认值回退；
@@ -3053,7 +3308,7 @@ mod tests {
             {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2},
             {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 1}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows[0].business_type, "正常");
         assert_eq!(rows[1].business_type, "赠送");
         let serialized = serde_json::to_value(&snapshot).unwrap();
@@ -3139,7 +3394,7 @@ mod tests {
             {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "公斤", "Num": 2},
             {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 1}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows[0].fields["sysIcusIInheritIdIidI4089"],
@@ -3185,7 +3440,7 @@ mod tests {
             {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 1,
              "sysIcusIInheritIdIidI4102": ""}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].row_id, 64);
         assert_eq!(rows[0].business_type, "正常");
@@ -3376,7 +3631,7 @@ mod tests {
             {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
              "sysIcusIInheritIdIidI4102": ""}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows.len(), 1);
         // 返利两列映射后每行必写：无返利写 0.00；运费/承担方式没有数据仍不占位。
         assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4092"], "0.00");
@@ -3430,7 +3685,7 @@ mod tests {
             {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
              "sysIcusIInheritIdIidI4102": ""}
         ]});
-        let rows = settings.detail_row_updates(&detail, &snapshot);
+        let rows = settings.detail_row_updates(&detail, &snapshot).unwrap();
         assert_eq!(rows.len(), 1);
         // 规则命中、算出来是零：仍然写入 0.00，表示「按规则算是零」。
         assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4092"], "0.00");
@@ -3534,7 +3789,12 @@ mod tests {
             {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
              "sysIcusIInheritIdIidI4102": "正常"}
         ]});
-        assert!(settings.detail_row_updates(&detail, &snapshot).is_empty());
+        assert!(
+            settings
+                .detail_row_updates(&detail, &snapshot)
+                .unwrap()
+                .is_empty()
+        );
 
         // 合规配置启动不产生降级告警。
         let (valid, warning) = Settings::configure_for_startup(Some(
