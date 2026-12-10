@@ -573,7 +573,8 @@ impl Settings {
             else {
                 continue;
             };
-            let unit = clean_text(&row["productUnitName"]).or_else(|| clean_text(&row["Unit"]));
+            // 单位键与回读核对共用：升级后 Unit 是单位 ID，单位名称在 UnitName。
+            let unit = detail_unit_text(row, self.detail_unit.as_deref().unwrap_or("UnitName"));
             let quantity = catalog::whole_quantity(&row["Num"])
                 .or_else(|| catalog::whole_quantity(&row["num1"]));
             let index = snapshot
@@ -1394,6 +1395,9 @@ impl Settings {
                 "智邦合同编号、客户、总额、返利搭赠或运费承担方式与订单不一致，暂不关联",
             ));
         }
+        // 详情单位键优先用配置（升级后默认 UnitName）：`line_signatures` 与优惠核对
+        // 必须共用同一个键，避免一处按单位名称、另一处按 Unit 的单位 ID 比较。
+        let detail_unit = self.detail_unit.as_deref().unwrap_or("UnitName");
         let expected = line_signatures(
             &sent["contractList"],
             [
@@ -1409,7 +1413,7 @@ impl Settings {
             &saved["contractlist"],
             [
                 "Order1",
-                self.detail_unit.as_deref().unwrap_or("UnitName"),
+                detail_unit,
                 "Type1",
                 "num1",
                 &self.detail_price,
@@ -1445,7 +1449,7 @@ impl Settings {
                 "智邦合同税率或含税标记与订单不一致，暂不关联",
             ));
         }
-        let expected = discount_signatures(&sent["contractList"], "Concessions");
+        let expected = discount_signatures(&sent["contractList"], "Concessions", "productUnitName");
         if let Some(field) = self.detail_discount.as_deref()
             && expected
                 .as_ref()
@@ -1453,7 +1457,7 @@ impl Settings {
         {
             let expected =
                 expected.ok_or_else(|| Error::conflict("合同预览中的优惠明细无法核对"))?;
-            let actual = discount_signatures(&saved["contractlist"], field)
+            let actual = discount_signatures(&saved["contractlist"], field, detail_unit)
                 .ok_or_else(|| Error::conflict("智邦合同未返回优惠明细，暂不关联"))?;
             if actual != expected {
                 return Err(Error::conflict(
@@ -1639,6 +1643,15 @@ fn equivalent_value(actual: &Value, expected: &Value) -> bool {
 
 type ContractLineSignature<'a> = (&'a str, &'a str, &'a str, i64, i64, &'a str, &'a str);
 
+/// 合同明细行的单位名称：优先用配置/报文约定的键，再回退旧实例的字段。
+/// 智邦升级后 `contract/detail` 不再返回 `productUnitName`，`Unit` 变成单位 ID
+/// （如 `358`），单位名称只在 `UnitName`；直接读 `Unit` 会把 ID 当单位名参与核对。
+fn detail_unit_text<'a>(line: &'a Value, unit_key: &str) -> Option<&'a str> {
+    [unit_key, "UnitName", "productUnitName", "Unit"]
+        .into_iter()
+        .find_map(|key| clean_text(&line[key]))
+}
+
 fn line_signatures<'a>(rows: &'a Value, keys: [&str; 6]) -> Option<Vec<ContractLineSignature<'a>>> {
     let [code, unit, model, qty, price, invoice_type] = keys;
     let mut lines = rows
@@ -1647,7 +1660,7 @@ fn line_signatures<'a>(rows: &'a Value, keys: [&str; 6]) -> Option<Vec<ContractL
         .map(|line| {
             Some((
                 clean_text(&line[code])?,
-                clean_text(&line[unit]).or_else(|| clean_text(&line["Unit"]))?,
+                detail_unit_text(line, unit)?,
                 clean_text(&line[model])
                     .or_else(|| clean_text(&line["ProductType"]))
                     .unwrap_or_default(),
@@ -1665,6 +1678,7 @@ fn line_signatures<'a>(rows: &'a Value, keys: [&str; 6]) -> Option<Vec<ContractL
 fn discount_signatures<'a>(
     rows: &'a Value,
     discount_key: &str,
+    unit_key: &str,
 ) -> Option<Vec<(&'a str, &'a str, i64, i64)>> {
     let mut lines = rows
         .as_array()?
@@ -1672,7 +1686,7 @@ fn discount_signatures<'a>(
         .map(|line| {
             Some((
                 clean_text(&line["ProductCode"]).or_else(|| clean_text(&line["Order1"]))?,
-                clean_text(&line["productUnitName"]).or_else(|| clean_text(&line["Unit"]))?,
+                detail_unit_text(line, unit_key)?,
                 catalog::whole_quantity(&line["Num"])
                     .or_else(|| catalog::whole_quantity(&line["num1"]))?,
                 catalog::hundredths(contract_detail_value(line, discount_key)?)?,
@@ -3629,6 +3643,105 @@ mod tests {
             .unwrap()
             .remove("UnitName");
         assert!(settings.verify(&detail, &request, 1200, None).is_err());
+    }
+
+    /// 回归：升级后合同详情明细没有 `productUnitName`，`Unit` 是单位 ID（如 `358`），
+    /// 单位名称在 `UnitName`。优惠明细核对曾只读 `productUnitName` → `Unit`，
+    /// 把单位 ID 当成单位名与发送侧的单位名称比较，非零整单优惠的订单固定 409。
+    #[test]
+    fn discount_verification_reads_unit_name_after_zhibang_upgrade() {
+        let settings = Settings::configure(Some(
+            include_str!("../zhibang-contract-defaults.json").into(),
+        ))
+        .unwrap()
+        .unwrap();
+        let mut request = contract_request();
+        request["contractList"][0]["Concessions"] = json!(1.2);
+        // 升级后的真实形状：`Unit` 是单位 ID，没有 `productUnitName`，名称只在 `UnitName`。
+        let mut detail = contract_detail("10.800000000000");
+        detail["contractlist"][0]["concessions"] = json!("1.200000000000");
+        assert!(
+            settings.verify(&detail, &request, 1080, None).is_ok(),
+            "整单优惠回读应按 UnitName 的单位名称核对，不能拿 Unit 的单位 ID 比较"
+        );
+
+        // 优惠金额不一致仍拒绝关联，修复单位键不能放宽金额核对。
+        detail["contractlist"][0]["concessions"] = json!("1.100000000000");
+        let error = settings.verify(&detail, &request, 1080, None).unwrap_err();
+        assert_eq!(error.0.as_u16(), 409);
+        assert_eq!(error.1, "智邦合同整单优惠与开单内容不一致，暂不关联");
+
+        // 单位名称确实不一致时同样拒绝，不能因为优惠金额一致就放行。
+        detail["contractlist"][0]["concessions"] = json!("1.200000000000");
+        detail["contractlist"][0]["UnitName"] = json!("箱");
+        let error = settings.verify(&detail, &request, 1080, None).unwrap_err();
+        assert_eq!(error.0.as_u16(), 409);
+        assert!(error.1.contains("商品、单位"), "{}", error.1);
+    }
+
+    /// 自定义 `detail_unit` 的旧实例继续兼容：详情只返回 `Unit` 单位名时按它核对，
+    /// 配置键缺失时回退到旧字段 `productUnitName`。
+    #[test]
+    fn discount_verification_keeps_custom_detail_unit_compatibility() {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+        config["detail_unit"] = json!("Unit");
+        let settings = Settings::configure(Some(config.to_string()))
+            .unwrap()
+            .unwrap();
+        let mut request = contract_request();
+        request["contractList"][0]["Concessions"] = json!(1.2);
+        let mut detail = contract_detail("10.800000000000");
+        detail["contractlist"][0]["concessions"] = json!("1.200000000000");
+        {
+            // 旧实例：没有 productUnitName/UnitName，Unit 就是单位名称。
+            let row = detail["contractlist"][0].as_object_mut().unwrap();
+            row.remove("UnitName");
+            row.insert("Unit".to_owned(), json!("公斤"));
+        }
+        assert!(
+            settings.verify(&detail, &request, 1080, None).is_ok(),
+            "自定义 detail_unit=Unit 的旧实例应继续按 Unit 单位名称核对通过"
+        );
+
+        // 配置键在详情里缺失时回退到旧实例的 productUnitName。
+        {
+            let row = detail["contractlist"][0].as_object_mut().unwrap();
+            row.remove("Unit");
+            row.insert("productUnitName".to_owned(), json!("公斤"));
+        }
+        assert!(
+            settings.verify(&detail, &request, 1080, None).is_ok(),
+            "配置键缺失时应回退到旧字段 productUnitName，不能直接判不一致"
+        );
+    }
+
+    /// 同一处单位键读取也用于合同详情行与快照行的配对：升级后若仍优先读 `Unit`
+    /// （单位 ID），单位+数量条件永远不命中，只能按编码回退，遇到同商品多行时会错配
+    /// Bridge 补写的业务类型。
+    #[test]
+    fn detail_row_matches_uses_unit_name_when_unit_is_an_id() {
+        let settings = advisory_settings();
+        let snapshot: super::Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "rebate_bps": 0, "total_cents": 2400,
+            "lines": [
+                {"product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "公斤",
+                 "quantity": 2, "price_cents": 1200, "gift": false},
+                {"product_id": 1, "code": "TEST-A", "name": "测试商品", "unit": "公斤",
+                 "quantity": 1, "price_cents": 0, "gift": true}
+            ]
+        }))
+        .unwrap();
+        // 详情行顺序与快照相反：只有按 UnitName 单位名 + 数量匹配才能对上行。
+        let detail = json!({"contractlist": [
+            {"Id": 65, "ProductCode": "TEST-A", "Unit": "358", "UnitName": "公斤", "Num": 1},
+            {"Id": 64, "ProductCode": "TEST-A", "Unit": "358", "UnitName": "公斤", "Num": 2}
+        ]});
+        assert_eq!(
+            settings.business_type_updates(&detail, &snapshot),
+            vec![(65, "赠送".to_owned()), (64, "正常".to_owned())]
+        );
     }
 
     #[test]
