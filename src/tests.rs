@@ -4946,6 +4946,208 @@ async fn gift_lines_split_per_rule_and_carry_4089_policy() {
     );
 }
 
+#[test]
+fn gift_split_parses_validates_and_keeps_legacy_tiers() {
+    let tier = |split: Value| -> rebate_gift_rules::Tier {
+        serde_json::from_value(json!({
+            "buy_quantity": 10,
+            "gift_product_id": 2,
+            "gift_quantity": 2,
+            "label": "买十赠二",
+            "split": split
+        }))
+        .expect("tiers_json 应能解析 split")
+    };
+
+    // 空白会被 trim，空名称按缺省（沿用档位名称）处理。
+    let mut tiers = vec![tier(json!([
+        {"quantity": 1, "business_type": " 赠送 ", "label": " 名A "},
+        {"quantity": 1, "business_type": "促销", "label": "   "}
+    ]))];
+    rebate_gift_rules::checked_tiers(&mut tiers).unwrap();
+    assert_eq!(tiers[0].split[0].business_type, "赠送");
+    assert_eq!(tiers[0].split[0].label.as_deref(), Some("名A"));
+    assert_eq!(tiers[0].split[1].label, None);
+
+    // 旧 tiers_json 没有 split：保留为空，仍走原来的一行赠送。
+    let legacy: rebate_gift_rules::Tier = serde_json::from_value(json!({
+        "buy_quantity": 10,
+        "gift_product_id": 2,
+        "gift_quantity": 2,
+        "label": "买十赠二"
+    }))
+    .unwrap();
+    assert!(legacy.split.is_empty());
+
+    let error = |split: Value| {
+        let mut tiers = vec![tier(split)];
+        rebate_gift_rules::checked_tiers(&mut tiers)
+            .expect_err("非法拆分应被拒绝")
+            .1
+            .message
+    };
+    assert!(
+        error(json!([
+            {"quantity": 1, "business_type": "赠送"},
+            {"quantity": 2, "business_type": "促销"}
+        ]))
+        .contains("合计")
+    );
+    assert!(error(json!([{"quantity": 1, "business_type": "  "}])).contains("第 1 行业务类型"));
+    let too_many: Vec<Value> = (0..11)
+        .map(|_| json!({"quantity": 1, "business_type": "赠送"}))
+        .collect();
+    assert!(error(Value::Array(too_many)).contains("最多 10 行"));
+    assert!(error(json!([{"quantity": 0, "business_type": "赠送"}])).contains("第 1 行数量"));
+}
+
+#[tokio::test]
+async fn gift_split_generates_one_line_per_row_and_contract_4102() {
+    let catalog = catalog::with_contract_write(
+        two_product_unit_catalog(),
+        json!({"business_type": "sysIcusIInheritIdIidI4102"}),
+    );
+    let contract_catalog = catalog.clone();
+    let (state, mut identity) = two_product_state(catalog).await;
+    identity.admin = true;
+    identity.token = None;
+    let token = state.auth.issue(identity).await;
+    let router = app(state, PathBuf::from("web/dist"));
+    let cookie = format!("sales_session={token}");
+
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"all","product_id":1,"enabled":true,"tiers":[{
+            "buy_quantity":10,
+            "gift_product_id":2,
+            "gift_quantity":2,
+            "label":"买十赠二",
+            "split":[
+                {"quantity":1,"business_type":"赠送","label":"名A"},
+                {"quantity":1,"business_type":"促销","label":"名B"}
+            ]
+        }]}),
+    )
+    .await;
+
+    let input = json!({
+        "request_id": Uuid::new_v4().to_string(),
+        "customer_id": 7,
+        "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+        "items": [{"product_id":1,"quantity":10,"unit_id":368,"business_type":"正常","row_key":"normal-1"}]
+    });
+    let quote = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    assert!(quote.get("error").is_none(), "{quote}");
+    assert_eq!(quote["total_cents"], 150_000, "{quote}");
+    let lines = quote["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 3, "{quote}");
+    assert_eq!(lines[1]["product_id"], 2);
+    assert_eq!(lines[1]["quantity"], 1);
+    assert_eq!(lines[1]["gift"], true);
+    assert_eq!(lines[1]["price_cents"], 0);
+    assert_eq!(lines[1]["business_type"], "赠送");
+    assert_eq!(lines[1]["policy"], "名A");
+    assert_eq!(lines[1]["discount_policy"], "名A");
+    assert_eq!(lines[1]["row_key"], "gift-1-normal-1-1");
+    assert_eq!(lines[2]["product_id"], 2);
+    assert_eq!(lines[2]["quantity"], 1);
+    assert_eq!(lines[2]["gift"], true);
+    assert_eq!(lines[2]["price_cents"], 0);
+    assert_eq!(lines[2]["business_type"], "促销");
+    assert_eq!(lines[2]["policy"], "名B");
+    assert_eq!(lines[2]["discount_policy"], "名B");
+    assert_eq!(lines[2]["row_key"], "gift-1-normal-1-2");
+
+    // 真正下单：快照保留两行赠品及各自业务类型/名称，整单金额仍只有正常行。
+    let mut create = input;
+    create["expected"] = quote.clone();
+    let created =
+        body_json(respond_with_cookie(&router, "/api/orders", Some(create), Some(&cookie)).await)
+            .await;
+    let saved = &created["snapshot"];
+    assert_eq!(saved["total_cents"], 150_000, "{saved}");
+    let saved_lines = saved["lines"].as_array().unwrap();
+    assert_eq!(saved_lines.len(), 3, "{saved}");
+    assert_eq!(saved_lines[1]["quantity"], 1);
+    assert_eq!(saved_lines[1]["business_type"], "赠送");
+    assert_eq!(saved_lines[1]["business_type_verified"], "赠送");
+    assert_eq!(saved_lines[1]["policy"], "名A");
+    assert_eq!(saved_lines[1]["note"], "搭赠｜名A");
+    assert_eq!(saved_lines[2]["quantity"], 1);
+    assert_eq!(saved_lines[2]["business_type"], "促销");
+    assert_eq!(saved_lines[2]["business_type_verified"], "促销");
+    assert_eq!(saved_lines[2]["policy"], "名B");
+    assert_eq!(saved_lines[2]["note"], "搭赠｜名B");
+
+    let order = Order {
+        return_revision: 0,
+        id: "gift-split".into(),
+        number: "SO-GIFT-SPLIT".into(),
+        customer_id: 7,
+        state: "approved".into(),
+        created_at: "2026-12-10T10:00:00+08:00".into(),
+        approved_at: None,
+        snapshot: String::new(),
+        total_cents: 150_000,
+        remark: String::new(),
+        zhibang_number: None,
+        zhibang_id: None,
+        contract_submitted: false,
+        created_by: None,
+        source: "manual".into(),
+    };
+    let snapshot: Snapshot = serde_json::from_value(saved.clone()).unwrap();
+    let (contract, gift_count, _) = contract_payload(&contract_catalog, &order, &snapshot);
+    assert_eq!(gift_count, 2);
+    let rows = contract["contractList"].as_array().expect("合同明细");
+    assert_eq!(rows.len(), 3, "{contract}");
+    assert_eq!(rows[1]["sysIcusIInheritIdIidI4102"], "赠送");
+    assert!(rows[1]["Intro"].as_str().unwrap().contains("名A"));
+    assert_eq!(rows[2]["sysIcusIInheritIdIidI4102"], "促销");
+    assert!(rows[2]["Intro"].as_str().unwrap().contains("名B"));
+}
+
+#[tokio::test]
+async fn gift_split_business_type_is_rejected_when_options_are_unavailable() {
+    let (router, cookie, _, _) = admin_app().await;
+    save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"all","product_id":1,"enabled":true,"tiers":[{
+            "buy_quantity":10,"gift_product_id":2,"gift_quantity":1,"label":"买十赠一",
+            "split":[{"quantity":1,"business_type":"促销"}]
+        }]}),
+    )
+    .await;
+    let response = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 1,
+            "header": {"invoice_type": "模拟票据", "invoice_tax_rate": 13},
+            "items": [{"product_id": 1, "quantity": 10}]
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let text = body["error"].as_str().unwrap_or_default();
+    assert!(text.contains("促销"), "{body}");
+    assert!(
+        text.contains("暂不可用") || text.contains("当前无法校验"),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn normal_line_4089_lists_rebate_type_names() {
     let (router, cookie, _, _) = admin_app().await;
@@ -9024,6 +9226,7 @@ fn tier(
         max_uses: None,
         buy_unit_id,
         gift_unit_id,
+        split: Vec::new(),
     }
 }
 

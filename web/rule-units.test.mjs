@@ -29,6 +29,19 @@ test('#59 档位摘要带单位：买 10 箱 送 2 包', () => {
     buyUnits, giftUnits), '买 10 箱 送 2 包')
 })
 
+test('拆分的档位摘要按行展示业务类型、数量与名称', () => {
+  assert.equal(giftTierLine({
+    buy_quantity: 10, buy_unit_id: 368, gift_quantity: 2, gift_unit_id: 500,
+    split: [
+      { quantity: 1, business_type: '赠送', label: '名A' },
+      { quantity: 1, business_type: '促销', label: null },
+    ],
+  }, buyUnits, giftUnits), '买 10 箱 送 2 包（赠送 1 名A、促销 1）')
+  // 旧档位没有 split：摘要保持原样，不出现空括号。
+  assert.equal(giftTierLine({ buy_quantity: 10, gift_quantity: 2, split: [] }, buyUnits, giftUnits),
+    '买 10 送 2')
+})
+
 test('#59 任一侧未指定单位时该侧退回买 N / 送 N，不出现空括号', () => {
   assert.equal(giftTierLine({ buy_quantity: 10, buy_unit_id: null, gift_quantity: 2, gift_unit_id: 500 },
     buyUnits, giftUnits), '买 10 送 2 包')

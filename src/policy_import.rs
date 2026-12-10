@@ -569,6 +569,7 @@ async fn import_products(
             max_uses,
             buy_unit_id: None,
             gift_unit_id: None,
+            split: Vec::new(),
         };
         let (_, product) = match products.entry(id) {
             Entry::Vacant(entry) => entry.insert((
@@ -854,6 +855,7 @@ async fn import_gift_rules(
             max_uses,
             buy_unit_id: None,
             gift_unit_id: None,
+            split: Vec::new(),
         });
     }
     let count = groups.len();

@@ -1530,6 +1530,15 @@ async fn calculate_with_history(
     .await?;
     let gifts =
         rebate_gift_rules::resolve_gifts(&mut policy_read, customer.id, &gift_refs, day).await?;
+    // 拆分行的业务类型会直接写进合同明细 4102：命中规则后按与手工行相同的口径
+    // 校验选项；选项降级或值不可用时明确 400，不能静默回退成「赠送」。
+    let split_business_types = gifts
+        .iter()
+        .flatten()
+        .flat_map(|rule| rule.split.iter())
+        .map(|row| row.business_type.trim().to_owned())
+        .collect::<Vec<_>>();
+    validate_business_type_value_list(state, &split_business_types, &Default::default()).await?;
     let rebate_type_names = rebate_types::types(&mut policy_read)
         .await?
         .into_iter()
@@ -1920,32 +1929,69 @@ async fn calculate_with_history(
                     }
                     None => gift_product.unit_id,
                 };
-                let mut line = Line::new(gift_product, quantity, true, gift_unit_id);
-                line.policy = Some(rule.label.clone());
-                line.discount_policy = Some(rule.label.clone());
-                line.source_product_id = Some(item.product_id);
-                line.rule_source = Some(rule.source.clone());
-                line.line_origin = Some("rule_gift".into());
-                line.row_key = Some(gift_row_key(
-                    rule.rule_id,
-                    item.row_key.as_deref().unwrap_or("row"),
-                    &mut used_row_keys,
-                ));
-                line.warehouse.clone_from(&item.warehouse);
-                line.storage_location.clone_from(&item.storage_location);
-                line.outbound_method.clone_from(&item.outbound_method);
-                line.note = format!("搭赠｜{}", rule.label);
-                line.freight_source = if freight_rates.contains_key(&rule.gift_product_id) {
-                    "rule".into()
+                // 拆分档位按每行数量/业务类型/名称各生成一条赠品行；未拆分的
+                // 旧档位仍是一条默认「赠送」的赠品行，行标识也与旧版一致。
+                let split: Vec<(i64, Option<String>, String)> = if rule.split.is_empty() {
+                    vec![(quantity, None, rule.label.clone())]
                 } else {
-                    "none".into()
+                    rule.split
+                        .iter()
+                        .map(|row| {
+                            (
+                                uses * row.quantity,
+                                Some(row.business_type.clone()),
+                                row.label.clone().unwrap_or_else(|| rule.label.clone()),
+                            )
+                        })
+                        .collect()
                 };
-                line.freight_cents = freight_rates
-                    .get(&rule.gift_product_id)
-                    .copied()
-                    .unwrap_or(0)
-                    * quantity;
-                gift_lines.push(line);
+                let split_mode = !rule.split.is_empty();
+                for (split_index, (line_quantity, business_type, label)) in
+                    split.into_iter().enumerate()
+                {
+                    let mut line = Line::new(gift_product, line_quantity, true, gift_unit_id);
+                    line.policy = Some(label.clone());
+                    line.discount_policy = Some(label.clone());
+                    if let Some(business_type) = business_type {
+                        line.business_type = Some(business_type.clone());
+                        line.business_type_verified = Some(business_type);
+                    }
+                    line.source_product_id = Some(item.product_id);
+                    line.rule_source = Some(rule.source.clone());
+                    line.line_origin = Some("rule_gift".into());
+                    line.row_key = Some(if split_mode {
+                        gift_row_key(
+                            rule.rule_id,
+                            &format!(
+                                "{}-{}",
+                                item.row_key.as_deref().unwrap_or("row"),
+                                split_index + 1
+                            ),
+                            &mut used_row_keys,
+                        )
+                    } else {
+                        gift_row_key(
+                            rule.rule_id,
+                            item.row_key.as_deref().unwrap_or("row"),
+                            &mut used_row_keys,
+                        )
+                    });
+                    line.warehouse.clone_from(&item.warehouse);
+                    line.storage_location.clone_from(&item.storage_location);
+                    line.outbound_method.clone_from(&item.outbound_method);
+                    line.note = format!("搭赠｜{label}");
+                    line.freight_source = if freight_rates.contains_key(&rule.gift_product_id) {
+                        "rule".into()
+                    } else {
+                        "none".into()
+                    };
+                    line.freight_cents = freight_rates
+                        .get(&rule.gift_product_id)
+                        .copied()
+                        .unwrap_or(0)
+                        * line_quantity;
+                    gift_lines.push(line);
+                }
             }
         }
         // 任一规则不合法时整行降级，不能留下「有金额、没赠品」的半行结果。

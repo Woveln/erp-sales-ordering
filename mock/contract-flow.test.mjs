@@ -1888,3 +1888,93 @@ test('only normal business type lines earn rebate and gifts on the contract', {
     }
   }
 })
+
+// 一条 10 送 2 的档位可把赠品拆成两行：1 件「赠送」+ 1 件「促销」，
+// 每行 4102 写自己的业务类型，4089 写自己的名称，整单金额只算正常行。
+test('a 10-for-2 gift tier splits into gift and promotion lines with their own 4089 names', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  let rule = null
+  try {
+    rule = await api('/admin/gift-rules', {
+      scope: 'all', product_id: 1, enabled: true,
+      tiers: [{
+        buy_quantity: 10, gift_product_id: 2, gift_quantity: 2, label: '买十赠二',
+        split: [
+          { quantity: 1, business_type: '赠送', label: '名A' },
+          { quantity: 1, business_type: '促销', label: '名B' },
+        ],
+      }],
+    })
+    assert.equal(rule.tiers[0].split.length, 2, JSON.stringify(rule))
+    assert.equal(rule.tiers[0].split[0].business_type, '赠送')
+    assert.equal(rule.tiers[0].split[1].business_type, '促销')
+
+    const input = {
+      request_id: randomUUID(),
+      customer_id: 1,
+      header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+      items: [{ product_id: 1, quantity: 10, business_type: '正常', row_key: 'split-sale' }],
+      remark: '10送2拆分赠送+促销验收',
+    }
+    const quote = await api('/quote', input)
+    assert.equal((quote.line_errors ?? []).length, 0, JSON.stringify(quote.line_errors))
+    assert.equal(quote.total_cents, 92000, JSON.stringify(quote.lines))
+    const gifts = quote.lines.filter(line => line.line_origin === 'rule_gift')
+    assert.equal(gifts.length, 2, JSON.stringify(quote.lines))
+    assert.deepEqual(gifts.map(line => [line.product_id, line.quantity, line.business_type,
+      line.policy, line.discount_policy, line.price_cents]), [
+      [2, 1, '赠送', '名A', '名A', 0],
+      [2, 1, '促销', '名B', '名B', 0],
+    ])
+    assert.equal(new Set(gifts.map(line => line.row_key)).size, 2, JSON.stringify(gifts))
+
+    const { order } = await api('/orders', { ...input, expected: quote })
+    const saved = await api(`/orders/${order.id}`)
+    const savedGifts = saved.snapshot.lines.filter(line => line.line_origin === 'rule_gift')
+    assert.equal(savedGifts.length, 2, JSON.stringify(saved.snapshot.lines))
+    assert.deepEqual(savedGifts.map(line => [line.quantity, line.business_type, line.policy,
+      line.price_cents]), [[1, '赠送', '名A', 0], [1, '促销', '名B', 0]])
+    assert.equal(saved.snapshot.total_cents, 92000)
+
+    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    const approved = first.status === 409
+      ? { order: (await api(`/orders/${order.id}/actions`, 'approve')).order }
+      : first.body
+    assert.equal(approved.order.state, 'approved')
+
+    // contract/add 不带 4089；两行的 4102 由 contract/add 先写入。
+    const recorded = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    const sent = typeof recorded.contractList === 'string'
+      ? JSON.parse(recorded.contractList) : recorded.contractList
+    assert.equal(sent.length, 3, JSON.stringify(sent))
+    assert.deepEqual(sent.map(row => row.sysIcusIInheritIdIidI4102), ['正常', '赠送', '促销'])
+    for (const row of sent) {
+      assert(!Object.hasOwn(row, 'sysIcusIInheritIdIidI4089'), JSON.stringify(row))
+    }
+
+    // Bridge 补写后的合同详情：两行赠品各自 4102 与 4089。
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:giftsplit' },
+    ] })).body.header.session
+    const detail = (await ok(mock, paths.contractDetail,
+      { ord: Number(approved.order.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
+    const rows = detail.contractlist
+    assert.equal(rows.length, 3, JSON.stringify(rows))
+    const giftRow = rows.find(row => row.sysIcusIInheritIdIidI4102 === '赠送')
+    const promoRow = rows.find(row => row.sysIcusIInheritIdIidI4102 === '促销')
+    assert(giftRow && promoRow, JSON.stringify(rows))
+    assert.equal(Number(giftRow.num1), 1)
+    assert.equal(giftRow.sysIcusIInheritIdIidI4089, '名A')
+    assert.equal(Number(promoRow.num1), 1)
+    assert.equal(promoRow.sysIcusIInheritIdIidI4089, '名B')
+    assert.equal(Number(giftRow.priceAfterTax), 0)
+    assert.equal(Number(promoRow.priceAfterTax), 0)
+  } finally {
+    if (rule?.id) await http(sales, `/api/admin/gift-rules/${rule.id}`, undefined, browser, 'DELETE')
+  }
+})

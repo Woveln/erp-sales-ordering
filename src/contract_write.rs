@@ -2988,6 +2988,45 @@ mod tests {
         assert_eq!(rows[1].business_type, "样品");
     }
 
+    /// 拆分的搭赠行：每行用自己的 business_type 写 4102，用行名写 4089，
+    /// 即使两行商品编码、单位、数量完全相同也不能串行。
+    #[test]
+    fn split_gift_lines_write_their_own_business_type_and_discount_policy() {
+        let settings = advisory_settings();
+        let gift = |business_type: &str, policy: &str| {
+            snapshot_line(json!({
+                "product_id": 2, "code": "TEST-GIFT", "name": "搭赠商品", "unit": "箱",
+                "quantity": 1, "price_cents": 0, "gift": true,
+                "business_type": business_type, "policy": policy
+            }))
+        };
+        let snapshot = bridge_snapshot(vec![gift("赠送", "名A"), gift("促销", "名B")], None);
+        let detail = json!({"contractlist": [
+            {"Id": 70, "ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1},
+            {"Id": 71, "ProductCode": "TEST-GIFT", "productUnitName": "箱", "Num": 1}
+        ]});
+        let rows = settings.detail_row_updates(&detail, &snapshot);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].row_id, 70);
+        assert_eq!(rows[0].business_type, "赠送");
+        assert_eq!(
+            rows[0]
+                .fields
+                .get("sysIcusIInheritIdIidI4089")
+                .map(String::as_str),
+            Some("名A")
+        );
+        assert_eq!(rows[1].row_id, 71);
+        assert_eq!(rows[1].business_type, "促销");
+        assert_eq!(
+            rows[1]
+                .fields
+                .get("sysIcusIInheritIdIidI4089")
+                .map(String::as_str),
+            Some("名B")
+        );
+    }
+
     /// 老快照没有 business_type 字段：读回为 None，写入按正常/赠送默认值回退；
     /// 重新序列化也不补字段，避免把派生默认值写死进历史快照。
     #[test]

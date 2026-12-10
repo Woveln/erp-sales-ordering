@@ -15,6 +15,16 @@ pub(super) const SOURCE_CATEGORY: &str = "category_default";
 pub(super) const SOURCE_GIFT_CUSTOMER: &str = "customer_product";
 pub(super) const SOURCE_GIFT_ALL: &str = "product_default";
 
+/// 搭赠档位内的一行赠品拆分：同一档位的赠品可按数量/业务类型拆成多行，
+/// 每行的业务类型分别写入合同明细 4102。拆分只存于 `tiers_json`，不需要数据库迁移。
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub(super) struct TierSplit {
+    pub(super) quantity: i64,
+    pub(super) business_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) label: Option<String>,
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub(super) struct Tier {
     pub(super) buy_quantity: i64,
@@ -31,6 +41,9 @@ pub(super) struct Tier {
     /// 赠品行的单位；为空表示赠品商品的默认单位（旧规则行为）。
     #[serde(default)]
     pub(super) gift_unit_id: Option<i64>,
+    /// 可选的多行拆分；为空时沿用旧行为，生成一行默认「赠送」的赠品。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) split: Vec<TierSplit>,
 }
 
 impl Tier {
@@ -48,6 +61,42 @@ impl Tier {
             || self.gift_unit_id.is_some_and(|unit_id| unit_id <= 0)
         {
             return Err(Error::bad("档位数量、赠品、单位、名称或上限无效"));
+        }
+        if self.split.len() > 10 {
+            return Err(Error::bad("赠品拆分最多 10 行"));
+        }
+        let mut total = 0_i64;
+        for (index, row) in self.split.iter_mut().enumerate() {
+            let number = index + 1;
+            row.business_type = row.business_type.trim().to_owned();
+            row.label = row
+                .label
+                .take()
+                .map(|label| label.trim().to_owned())
+                .filter(|label| !label.is_empty());
+            if !(1..=100_000).contains(&row.quantity) {
+                return Err(Error::bad(&format!(
+                    "赠品拆分第 {number} 行数量须为 1 到 100000 的整数"
+                )));
+            }
+            if !(1..=20).contains(&row.business_type.chars().count())
+                || row.business_type.chars().any(char::is_control)
+            {
+                return Err(Error::bad(&format!(
+                    "赠品拆分第 {number} 行业务类型须为 1 至 20 个字符"
+                )));
+            }
+            if row.label.as_ref().is_some_and(|label| {
+                label.chars().count() > 120 || label.chars().any(char::is_control)
+            }) {
+                return Err(Error::bad(&format!(
+                    "赠品拆分第 {number} 行名称最多 120 个字符"
+                )));
+            }
+            total += row.quantity;
+        }
+        if !self.split.is_empty() && total != self.gift_quantity {
+            return Err(Error::bad("赠品拆分各行数量合计须等于每档赠送数量"));
         }
         Ok(())
     }
@@ -651,6 +700,8 @@ pub(super) struct GiftHit {
     pub(super) max_uses: Option<i64>,
     /// 赠品行使用的单位；为空表示赠品商品的默认单位。
     pub(super) gift_unit_id: Option<i64>,
+    /// 档位配置的赠品拆分行；为空表示旧行为的一行赠品。
+    pub(super) split: Vec<TierSplit>,
     pub(super) source: String,
 }
 
@@ -770,6 +821,7 @@ fn select_tier(row: &GiftRecord, unit_id: i64, quantity: i64) -> Option<GiftHit>
             repeat: tier.repeat,
             max_uses: tier.max_uses,
             gift_unit_id: tier.gift_unit_id,
+            split: tier.split.clone(),
             source: if row.scope == "customer" {
                 SOURCE_GIFT_CUSTOMER.into()
             } else {
@@ -859,6 +911,7 @@ pub(super) struct GiftTierRow {
     label: String,
     repeat: bool,
     max_uses: Option<i64>,
+    split: Vec<TierSplit>,
 }
 
 #[derive(Serialize)]
@@ -923,6 +976,7 @@ impl GiftRowRecord {
                     label: tier.label,
                     repeat: tier.repeat,
                     max_uses: tier.max_uses,
+                    split: tier.split,
                 })
                 .collect(),
             version: self.version,

@@ -892,6 +892,23 @@
   vertical-align: bottom;
 }
 .rg-tier-list { display: grid; gap: 0.125rem; text-align: start; }
+.rg-split {
+  display: grid;
+  gap: 0.5rem;
+  padding-block-start: 0.625rem;
+  border-block-start: 1px dashed var(--border);
+}
+.rg-split-row {
+  display: grid;
+  grid-template-columns: minmax(6rem, 0.55fr) minmax(8rem, 0.9fr) minmax(10rem, 1.35fr) auto;
+  align-items: end;
+  gap: 0.5rem;
+}
+.rg-split-remove { display: flex; align-items: end; padding-block-end: 0.125rem; }
+@media (max-width: 47.99rem) {
+  .rg-split-row { grid-template-columns: 1fr; }
+  .rg-split-remove { padding-block-end: 0; }
+}
 
 @media (max-width: 47.99rem) {
   .rg-dialog,

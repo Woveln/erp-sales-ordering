@@ -200,6 +200,7 @@ pub(super) async fn save(
                 max_uses: rule.max_uses,
                 buy_unit_id: None,
                 gift_unit_id: None,
+                split: Vec::new(),
             })
         }
         Some(_) => return Err(Error::bad("赠品 ID、买赠数量或规则名称无效")),

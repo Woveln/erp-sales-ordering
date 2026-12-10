@@ -7,6 +7,11 @@ import {
   unitDisplay, unitIdValue, unitNameOf,
 } from './rule-units.js'
 import { UnitSelect, useProductUnits, useUnitNames } from './rule-units.jsx'
+import { normalizeBusinessTypeOptions } from './line-business-types.js'
+import {
+  MAX_SPLIT_ROWS, SPLIT_BUSINESS_TYPES, blankSplit, splitPayload, splitQuantityTotal, splitToForm,
+  validateTierSplit,
+} from './gift-split.js'
 
 /* ------------------------------------------------------------------ *
  * 返利 / 搭赠规则页
@@ -136,7 +141,7 @@ function sortedTiers(rule) {
 function blankTier() {
   return {
     buy_quantity: '', buy_unit_id: '', gift_product: null, gift_unit_id: '',
-    gift_quantity: '1', label: '', repeat: 'once', max_uses: '',
+    gift_quantity: '1', label: '', repeat: 'once', max_uses: '', split: [],
   }
 }
 
@@ -152,6 +157,7 @@ function tierToForm(tier) {
     label: tier?.label ?? '',
     repeat: tier?.repeat ? 'repeat' : 'once',
     max_uses: tier?.max_uses === null || tier?.max_uses === undefined ? '' : String(tier.max_uses),
+    split: splitToForm(tier?.split),
   }
 }
 
@@ -167,6 +173,7 @@ function tierPayload(tier) {
     label: String(tier.label ?? '').trim(),
     repeat,
     max_uses: maxUses,
+    split: splitPayload(tier.split),
   }
 }
 
@@ -300,6 +307,7 @@ export function validateGiftForm(form) {
         errors[prefix + 'max_uses'] = '触发次数需为 1 到 100000 的整数，或留空表示不限制。'
       }
     }
+    validateTierSplit(tier.split, gift, prefix, errors)
   })
   return errors
 }
@@ -1259,6 +1267,21 @@ function RebateTypesPanel({ useResource, api, typesResource, setNotice }) {
 export function TierFields({ useResource, api, productId, tiers, errors = {}, onChange }) {
   const base = useId()
   const unitNames = useUnitNames(api, [productId, ...tiers.map(tier => tier.gift_product?.id)])
+  const [businessTypes, setBusinessTypes] = useState(SPLIT_BUSINESS_TYPES)
+  useEffect(() => {
+    let active = true
+    // 拆分行的业务类型最终写进合同明细 4102：优先用智邦当前选项；
+    // 取不到时至少保留 赠送/促销/样品，保证拆分编辑器可用。
+    api('/business-type-options')
+      .then(data => {
+        if (!active) return
+        const values = normalizeBusinessTypeOptions(data?.options).map(option => option.value)
+        if (!values.length) return
+        setBusinessTypes([...values, ...SPLIT_BUSINESS_TYPES.filter(value => !values.includes(value))])
+      })
+      .catch(() => {})
+    return () => { active = false }
+  }, [api])
   function update(index, key, value) {
     onChange(tiers.map((tier, position) => position === index ? { ...tier, [key]: value } : tier))
   }
@@ -1270,6 +1293,16 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
     onChange(tiers.map((tier, position) => position === index
       ? { ...tier, gift_product: choice, gift_unit_id: '' }
       : tier))
+  }
+  function updateSplit(index, split) {
+    onChange(tiers.map((tier, position) => position === index ? { ...tier, split } : tier))
+  }
+  function updateSplitRow(index, rowIndex, key, value) {
+    const split = tiers[index].split ?? []
+    updateSplit(index, split.map((row, position) => position === rowIndex ? { ...row, [key]: value } : row))
+  }
+  function removeSplitRow(index, rowIndex) {
+    updateSplit(index, (tiers[index].split ?? []).filter((_, position) => position !== rowIndex))
   }
   return <div className="rg-tiers">
     <div className="rg-tier-head">
@@ -1285,6 +1318,7 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
       const labelError = errors[prefix + 'label']
       const repeatError = errors[prefix + 'repeat']
       const maxUsesError = errors[prefix + 'max_uses']
+      const split = Array.isArray(tier.split) ? tier.split : []
       const buyUnits = unitNames[productId] ?? []
       const giftUnits = unitNames[tier.gift_product?.id] ?? []
       const buyUnitMissing = tier.buy_unit_id && buyUnits.length > 0 &&
@@ -1351,6 +1385,56 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
               onChange={event => update(index, 'max_uses', event.target.value)} />
             {maxUsesError && <FieldError>{maxUsesError}</FieldError>}
           </Field>}
+        </div>
+        <div className="rg-split">
+          <div className="rg-tier-head">
+            <h3>赠品拆分（可选）</h3>
+            {split.length > 0 && <span className="rg-note">合计 {splitQuantityTotal(split)} / 应赠 {tier.gift_quantity || '—'}</span>}
+          </div>
+          <p className="rg-note">不拆分时赠品按一行「赠送」生成；拆分后每行有自己的数量和业务类型，
+            数量合计须等于每档赠送数量，合同明细按行写业务类型与名称。</p>
+          {split.map((row, rowIndex) => {
+            const rowPrefix = prefix + 'split-' + rowIndex + '-'
+            const rowQuantityError = errors[rowPrefix + 'quantity']
+            const rowTypeError = errors[rowPrefix + 'business_type']
+            const rowLabelError = errors[rowPrefix + 'label']
+            const rowId = base + '-' + index + '-split-' + rowIndex
+            return <div className="rg-split-row" key={rowIndex}>
+              <Field label="数量" htmlFor={rowId + '-quantity'} hint="1 到 100000 的整数。">
+                <input id={rowId + '-quantity'} type="number" inputMode="numeric" min="1" max="100000"
+                  step="1" value={row.quantity} aria-invalid={rowQuantityError ? 'true' : undefined}
+                  onChange={event => updateSplitRow(index, rowIndex, 'quantity', event.target.value)} />
+                {rowQuantityError && <FieldError>{rowQuantityError}</FieldError>}
+              </Field>
+              <Field label="业务类型" htmlFor={rowId + '-type'}>
+                <select id={rowId + '-type'} value={row.business_type}
+                  aria-invalid={rowTypeError ? 'true' : undefined}
+                  onChange={event => updateSplitRow(index, rowIndex, 'business_type', event.target.value)}>
+                  {!businessTypes.includes(row.business_type) &&
+                    <option value={row.business_type}>{row.business_type || '请选择业务类型'}</option>}
+                  {businessTypes.map(value => <option key={value} value={value}>{value}</option>)}
+                </select>
+                {rowTypeError && <FieldError>{rowTypeError}</FieldError>}
+              </Field>
+              <Field label="名称（可选）" htmlFor={rowId + '-label'} hint="留空时沿用档位名称。">
+                <input id={rowId + '-label'} type="text" maxLength={MAX_LABEL} value={row.label}
+                  aria-invalid={rowLabelError ? 'true' : undefined}
+                  onChange={event => updateSplitRow(index, rowIndex, 'label', event.target.value)} />
+                {rowLabelError && <FieldError>{rowLabelError}</FieldError>}
+              </Field>
+              <div className="rg-split-remove">
+                <button type="button" className="text-button danger-text"
+                  onClick={() => removeSplitRow(index, rowIndex)}>删除拆分行 {rowIndex + 1}</button>
+              </div>
+            </div>
+          })}
+          {errors[prefix + 'split'] && <p className="field-error" role="alert">{errors[prefix + 'split']}</p>}
+          {errors[prefix + 'split-total'] && <p className="field-error" role="alert">{errors[prefix + 'split-total']}</p>}
+          <div className="rg-tier-foot">
+            <button type="button" className="button secondary" disabled={split.length >= MAX_SPLIT_ROWS}
+              onClick={() => updateSplit(index, [...split, blankSplit()])}><PlusIcon />添加拆分行</button>
+            {split.length >= MAX_SPLIT_ROWS && <span className="rg-note">已达 {MAX_SPLIT_ROWS} 行上限。</span>}
+          </div>
         </div>
       </div>
     })}

@@ -115,6 +115,7 @@ impl ProductDefaults {
                 repeat: tier.repeat,
                 max_uses: tier.max_uses,
                 gift_unit_id: tier.gift_unit_id,
+                split: tier.split.clone(),
                 source: rebate_gift_rules::SOURCE_GIFT_ALL.into(),
             }))
     }

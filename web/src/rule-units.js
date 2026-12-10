@@ -24,12 +24,23 @@ function quantityText(value) {
   return text === '' ? '—' : text
 }
 
+// 拆分摘要：「（赠送 1 名A、促销 1）」；未配置拆分时不追加任何内容。
+function splitBrief(tier) {
+  const rows = Array.isArray(tier?.split) ? tier.split : []
+  if (!rows.length) return ''
+  return '（' + rows.map(row => {
+    const type = String(row?.business_type ?? '').trim()
+    const label = String(row?.label ?? '').trim()
+    return type + ' ' + quantityText(row?.quantity) + (label ? ' ' + label : '')
+  }).join('、') + '）'
+}
+
 // 单个档位的摘要：「买 10 箱 送 2 包」；任一侧未指定时退回「买 10」「送 2」。
 export function giftTierLine(tier, buyUnits, giftUnits) {
   const buyName = unitDisplay(buyUnits, tier?.buy_unit_id)
   const giftName = unitDisplay(giftUnits, tier?.gift_unit_id)
   return '买 ' + quantityText(tier?.buy_quantity) + (buyName ? ' ' + buyName : '') +
-    ' 送 ' + quantityText(tier?.gift_quantity) + (giftName ? ' ' + giftName : '')
+    ' 送 ' + quantityText(tier?.gift_quantity) + (giftName ? ' ' + giftName : '') + splitBrief(tier)
 }
 
 // 规则列表摘要：「3 档 · 买 10 箱 送 2 包、…」；unitNames 为 { 商品ID: units[] }。
