@@ -191,21 +191,6 @@ pub(super) async fn save(
             "旧规则接口不支持赠品拆分，请使用统一搭赠规则入口 /api/admin/gift-rules",
         ));
     }
-    if let Some(tiers_json) = sqlx::query_scalar::<_, String>(
-        "SELECT tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=? AND product_id=?",
-    )
-    .bind(customer_id)
-    .bind(product_id)
-    .fetch_optional(&db)
-    .await?
-    {
-        let existing: Vec<Tier> = serde_json::from_str(&tiers_json)?;
-        if existing.iter().any(|tier| !tier.split.is_empty()) {
-            return Err(Error::conflict(
-                "该客户商品已配置拆分赠品规则，请使用统一搭赠规则入口修改",
-            ));
-        }
-    }
     let gift = match input.gift.as_ref() {
         Some(rule)
             if valid_id(rule.product_id)
@@ -231,19 +216,48 @@ pub(super) async fn save(
         Some(_) => return Err(Error::bad("赠品 ID、买赠数量或规则名称无效")),
         None => None,
     };
-    rebate_gift_rules::save_customer_rule(
-        &mut *db.acquire().await?,
-        customer_id,
-        product_id,
-        input.rebate_bps,
-        input.rebate_per_unit_cents,
-        gift.clone(),
-        input.enabled,
-        input.starts_on,
-        input.ends_on,
-        &user.username,
-    )
-    .await?;
+    // 旧入口原子保护（定稿 §5）：BEGIN IMMEDIATE 拿写锁后重读 tiers_json，
+    // 同一连接完成写删与审计；统一入口先提交拆分时这里读到后 409。
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let result = async {
+        if let Some(tiers_json) = sqlx::query_scalar::<_, String>(
+            "SELECT tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=? AND product_id=?",
+        )
+        .bind(customer_id)
+        .bind(product_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let existing: Vec<Tier> = serde_json::from_str(&tiers_json)?;
+            if existing.iter().any(|tier| !tier.split.is_empty()) {
+                return Err(Error::conflict(
+                    "该客户商品已配置拆分赠品规则，请使用统一搭赠规则入口修改",
+                ));
+            }
+        }
+        rebate_gift_rules::save_customer_rule(
+            &mut tx,
+            customer_id,
+            product_id,
+            input.rebate_bps,
+            input.rebate_per_unit_cents,
+            gift.clone(),
+            input.enabled,
+            input.starts_on,
+            input.ends_on,
+            &user.username,
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => tx.commit().await?,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+    }
     Ok(Json(Rule {
         customer_id,
         product_id,
@@ -268,22 +282,36 @@ pub(super) async fn remove(
     Path((customer_id, product_id)): Path<(i64, i64)>,
 ) -> Result<StatusCode> {
     require_admin(user)?;
-    if let Some(tiers_json) = sqlx::query_scalar::<_, String>(
-        "SELECT tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=? AND product_id=?",
-    )
-    .bind(customer_id)
-    .bind(product_id)
-    .fetch_optional(&db)
-    .await?
-    {
-        let existing: Vec<Tier> = serde_json::from_str(&tiers_json)?;
-        if existing.iter().any(|tier| !tier.split.is_empty()) {
-            return Err(Error::conflict(
-                "该客户商品已配置拆分赠品规则，请使用统一搭赠规则入口修改",
-            ));
+    // 旧入口原子保护：写锁后重读 tiers_json，拆分规则拒绝删除（定稿 §5）。
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let result = async {
+        if let Some(tiers_json) = sqlx::query_scalar::<_, String>(
+            "SELECT tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=? AND product_id=?",
+        )
+        .bind(customer_id)
+        .bind(product_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let existing: Vec<Tier> = serde_json::from_str(&tiers_json)?;
+            if existing.iter().any(|tier| !tier.split.is_empty()) {
+                return Err(Error::conflict(
+                    "该客户商品已配置拆分赠品规则，请使用统一搭赠规则入口修改",
+                ));
+            }
+        }
+        rebate_gift_rules::remove_customer_product(&mut tx, customer_id, product_id).await?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            tx.commit().await?;
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
         }
     }
-    rebate_gift_rules::remove_customer_product(&mut *db.acquire().await?, customer_id, product_id)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
 }

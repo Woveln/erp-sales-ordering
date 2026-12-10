@@ -40,6 +40,7 @@ const env = {
   bridge: process.env.MOCK_TEST_BRIDGE_URL,
   mirror: process.env.MOCK_TEST_MIRROR_SALES_URL,
   headerTypeSales: process.env.MOCK_TEST_HEADER_TYPE_SALES_URL,
+  budgetedSales: process.env.MOCK_TEST_BUDGETED_SALES_URL,
   coldBridge: process.env.MOCK_TEST_COLD_BRIDGE_URL,
 }
 let stackSkip = ''
@@ -55,6 +56,7 @@ if (!env.sales) {
       sales: manifest.sales, mock: manifest.mock, log: manifest.log,
       bridge: manifest.bridge, mirror: manifest.mirror,
       headerTypeSales: manifest.header_type_sales, coldBridge: manifest.cold_bridge,
+      budgetedSales: manifest.budgeted_sales,
     })
   } else {
     stackSkip = (started.stderr || started.stdout || '未知错误').trim()
@@ -84,9 +86,12 @@ const coldBridge = env.coldBridge
 const mirrorSales = env.mirror
 // 头业务类型实例：ZHIBANG_CONTRACT_WRITE.header_fields 显式映射 506_0 的独立 sales 实例。
 const headerTypeSales = env.headerTypeSales
+// 小标记预算实例：detail_intro_marker_max_utf8_bytes=128 的独立 sales 实例，
+// 用于「备注加标记超预算 → add 前 400」的能力负例；共享实例 2048 字节作对照。
+const budgetedSales = env.budgetedSales
 const skipCatalogRun = sales && mock && log
   ? false : (stackSkip ? '临时三层环境未就绪：' + stackSkip : '未设置 MOCK_TEST_* 环境变量')
-const skipFullRun = sales && mock && log && bridge && mirrorSales && headerTypeSales
+const skipFullRun = sales && mock && log && bridge && mirrorSales && headerTypeSales && budgetedSales
   ? false : (stackSkip ? '临时三层环境未就绪：' + stackSkip : '未设置 MOCK_TEST_* 环境变量')
 // 强制模式不允许任何一层缺失：缺环境变量同样直接失败，而不是悄悄跳过。
 if (requireBridge && skipFullRun) throw bridgeRequiredError(skipFullRun)
@@ -2063,8 +2068,12 @@ test('unmarkable same-key lines are rejected before contract add', {
   const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
   const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
   const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  // 定稿 §2 能力开关按 UTF-8 字节计预算：本地行备注上限 200 字，195 个汉字
+  // （585 字节）加「〔开单行 NNN〕」必然超过专用实例的 128 字节预算。
+  // 预算负例走 budgetedSales（128 字节）；共享实例（2048 字节）同单可正常
+  // 加标记提交，证明拒绝只来自预算而不是备注本身。
   const note = '备'.repeat(195)
-  const input = {
+  const buildInput = () => ({
     request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
     items: [
@@ -2072,19 +2081,39 @@ test('unmarkable same-key lines are rejected before contract add', {
       { product_id: 1, quantity: 1, business_type: '促销', row_key: 'long-note-promo', note },
     ],
     remark: '超长备注预检',
-  }
-  const quote = await api('/quote', input)
-  assert.equal((quote.line_errors ?? []).length, 0, JSON.stringify(quote.line_errors))
-  const { order } = await api('/orders', { ...input, expected: quote })
+  })
+  const budgetLogin = await ok(budgetedSales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const budgetBrowser = { Cookie: budgetLogin.headers['set-cookie'][0].split(';')[0] }
+  const budgetApi = (path, data) => ok(budgetedSales, '/api' + path, data, budgetBrowser).then(result => result.body)
+  const budgetQuote = await budgetApi('/quote', buildInput())
+  assert.equal((budgetQuote.line_errors ?? []).length, 0, JSON.stringify(budgetQuote.line_errors))
+  const { order } = await budgetApi('/orders', { ...buildInput(), expected: budgetQuote })
   const addBefore = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
-  const response = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+  const response = await http(budgetedSales, `/api/orders/${order.id}/actions`, 'approve', budgetBrowser)
   assert.equal(response.status, 400, JSON.stringify(response.body))
   const message = JSON.stringify(response.body)
-  assert.match(message, /200/)
-  assert.match(message, /行/)
+  assert.match(message, /超过本实例的明细备注上限/)
+  assert.match(message, /行（DEMO-001）/)
   const addAfter = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
   assert.deepEqual(addAfter, addBefore, '预检失败不得调用 contract/add')
-  await http(sales, `/api/orders/${order.id}`, undefined, browser, 'DELETE')
+  await http(budgetedSales, `/api/orders/${order.id}`, undefined, budgetBrowser, 'DELETE')
+
+  // 对照：同一订单在 2048 字节预算的共享实例上成功提交并加标记。
+  const quote = await api('/quote', buildInput())
+  assert.equal((quote.line_errors ?? []).length, 0, JSON.stringify(quote.line_errors))
+  const { order: shared } = await api('/orders', { ...buildInput(), expected: quote })
+  const firstApprove = await http(sales, `/api/orders/${shared.id}/actions`, 'approve', browser)
+  const approved = firstApprove.status === 409
+    ? await http(sales, `/api/orders/${shared.id}/actions`, 'approve', browser).then(result => result.body)
+    : firstApprove.body
+  assert.equal(approved.order.state, 'approved', JSON.stringify(approved))
+  const recorded = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+  const sent = typeof recorded.contractList === 'string'
+    ? JSON.parse(recorded.contractList) : recorded.contractList
+  const intros = sent.filter(row => row.Intro.includes('备')).map(row => row.Intro)
+  assert.equal(intros.length, 2, JSON.stringify(sent))
+  assert(intros.every(intro => intro.includes('〔开单行 ')), JSON.stringify(intros))
+  await http(sales, `/api/orders/${shared.id}`, undefined, browser, 'DELETE')
 })
 
 // 已创建但本地未关联：显式确认只回查同一合同，不再次 add/记账。
@@ -2104,7 +2133,7 @@ test('confirming an existing unlinked contract links once without a second add',
   const { order } = await api('/orders', { ...input, expected: quote })
   const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
   const approved = first.status === 409
-    ? { order: (await api(`/api/orders/${order.id}/actions`, 'approve')).order }
+    ? { order: (await api(`/orders/${order.id}/actions`, 'approve')).order }
     : first.body
   const remoteId = String(approved.order.zhibang_id)
   const addBefore = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
@@ -2119,12 +2148,15 @@ test('confirming an existing unlinked contract links once without a second add',
 
   const detailBefore = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
   const lookup = await api(`/orders/${order.id}/contract-lookup`)
-  assert.equal(lookup.status, 'found', JSON.stringify(lookup))
-  assert.equal(String(lookup.id), remoteId)
+  // 已提交未关联订单的回查返回 recovery 结果（定稿 §4）：found 形状不足以授权恢复，
+  // 服务端给出 verdict 与远端 Id。
+  assert.equal(lookup.status, 'recovery', JSON.stringify(lookup))
+  assert.equal(lookup.verdict, 'manual_confirmation_available')
+  assert.equal(String(lookup.remote_id), remoteId)
   const wrong = await http(sales, `/api/orders/${order.id}/contract-confirm`,
-    { confirmed_remote_id: '999999' }, browser)
+    { confirmed_remote_id: '999999', return_revision: order.return_revision }, browser)
   assert.equal(wrong.status, 409, JSON.stringify(wrong.body))
-  const confirmed = await api(`/orders/${order.id}/contract-confirm`, { confirmed_remote_id: remoteId })
+  const confirmed = await api(`/orders/${order.id}/contract-confirm`, { confirmed_remote_id: remoteId, return_revision: order.return_revision })
   assert.equal(confirmed.order.state, 'approved')
   assert.equal(String(confirmed.order.zhibang_id), remoteId)
   const confirmedAgain = await api(`/orders/${order.id}/contract-confirm`, { confirmed_remote_id: remoteId })

@@ -168,8 +168,18 @@ pub(super) async fn save_category(
     Json(input): Json<CategoryInput>,
 ) -> Result<axum::http::StatusCode> {
     rules::require_admin(user.clone())?;
-    upsert_category(&mut *db.acquire().await?, &user.username, input).await?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    // 旧入口原子保护：类别返利写删同样走 BEGIN IMMEDIATE 单事务（定稿 §5）。
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    match upsert_category(&mut tx, &user.username, input).await {
+        Ok(()) => {
+            tx.commit().await?;
+            Ok(axum::http::StatusCode::NO_CONTENT)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
 }
 
 pub(super) async fn upsert_category(
@@ -215,8 +225,19 @@ pub(super) async fn save_product(
     Json(input): Json<ProductInput>,
 ) -> Result<axum::http::StatusCode> {
     rules::require_admin(user.clone())?;
-    upsert_product(&mut *db.acquire().await?, &user.username, id, input).await?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    // 旧入口原子保护（定稿 §5）：先 BEGIN IMMEDIATE 拿写锁，再在同一连接读
+    // tiers_json 检查拆分并完成写删与审计；统一入口先提交拆分时这里读到后 409。
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    match upsert_product(&mut tx, &user.username, id, input).await {
+        Ok(()) => {
+            tx.commit().await?;
+            Ok(axum::http::StatusCode::NO_CONTENT)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
 }
 
 pub(super) async fn upsert_product(
@@ -277,22 +298,37 @@ pub(super) async fn remove_product(
     if !rules::valid_id(id) {
         return Err(Error::bad("请输入有效商品 ID"));
     }
-    if let Some(row) = sqlx::query_as::<_, (i64, i64, String)>(
-        "SELECT id,version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=?",
-    )
-    .bind(id)
-    .fetch_optional(&db)
-    .await?
-    {
-        let existing: Vec<rebate_gift_rules::Tier> = serde_json::from_str(&row.2)?;
-        if existing.iter().any(|tier| !tier.split.is_empty()) {
-            return Err(Error::conflict(
-                "该商品已配置拆分赠品规则，请使用统一搭赠规则入口修改",
-            ));
+    // 旧入口原子保护：写锁后重读 tiers_json，拆分规则拒绝删除（定稿 §5）。
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let result = async {
+        if let Some(row) = sqlx::query_as::<_, (i64, i64, String)>(
+            "SELECT id,version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let existing: Vec<rebate_gift_rules::Tier> = serde_json::from_str(&row.2)?;
+            if existing.iter().any(|tier| !tier.split.is_empty()) {
+                return Err(Error::conflict(
+                    "该商品已配置拆分赠品规则，请使用统一搭赠规则入口修改",
+                ));
+            }
+            rebate_gift_rules::delete_gift(&mut tx, row.0, &user.username).await?;
         }
-        rebate_gift_rules::delete_gift(&mut *db.acquire().await?, row.0, &user.username).await?;
+        Ok(())
     }
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    .await;
+    match result {
+        Ok(()) => {
+            tx.commit().await?;
+            Ok(axum::http::StatusCode::NO_CONTENT)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
 }
 
 pub(super) async fn list(

@@ -73,11 +73,24 @@ struct ContractPolicyFields {
 #[derive(serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum ContractLookup {
-    Found { number: String, id: String },
+    Found {
+        number: String,
+        id: String,
+    },
     NotFound,
     Ambiguous,
     CustomerMismatch,
     Incomplete,
+    /// 已发起写入但本地未关联时的恢复回查结果（仅员工可见）：
+    /// `manual_confirmation_available` 表示唯一同号同客合同已找到，可走
+    /// 显式确认关联；`automatic_reconcile_available` 表示可自动核对完成；
+    /// `blocked` 附原因。`found` 形状本身不足以授权恢复（定稿 §4）。
+    Recovery {
+        remote_id: String,
+        verdict: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+    },
 }
 
 #[derive(serde::Serialize)]
@@ -1174,6 +1187,33 @@ pub(super) fn with_contract_write(mut catalog: Catalog, detail_fields: Value) ->
     let mut config: Value = serde_json::from_str(include_str!("../zhibang-contract-defaults.json"))
         .expect("内置合同默认配置");
     config["detail_fields"] = detail_fields;
+    // 测试目录默认启用明细备注行标记能力（与隔离 Mock 同口径）；
+    // 需要禁用能力的用例用 with_contract_write_capability 显式关闭。
+    config["detail_intro_marker_max_utf8_bytes"] = json!(2048);
+    live.contract_write = super::contract_write::Settings::configure(Some(config.to_string()))
+        .expect("测试写入配置应有效");
+    catalog
+}
+
+#[cfg(test)]
+pub(super) fn with_contract_write_capability(
+    mut catalog: Catalog,
+    detail_fields: Value,
+    marker_bytes: Option<usize>,
+) -> Catalog {
+    let Catalog::Live(live) = &mut catalog else {
+        unreachable!("测试目录固定为 Live");
+    };
+    let live = std::sync::Arc::get_mut(live).expect("测试目录刚构造，只有一份引用");
+    let origin = "http://mock.invalid";
+    live.base = std::sync::RwLock::new(origin.to_owned());
+    live.contract_write_origin = Some(origin.to_owned());
+    let mut config: Value = serde_json::from_str(include_str!("../zhibang-contract-defaults.json"))
+        .expect("内置合同默认配置");
+    config["detail_fields"] = detail_fields;
+    config["detail_intro_marker_max_utf8_bytes"] = marker_bytes
+        .map(|bytes| json!(bytes))
+        .unwrap_or(Value::Null);
     live.contract_write = super::contract_write::Settings::configure(Some(config.to_string()))
         .expect("测试写入配置应有效");
     catalog
@@ -2413,7 +2453,7 @@ impl LiveCatalog {
         }
         let mut customers = Vec::new();
         for row in &table.rows {
-            let id_col = self.field(&table, row, "customer_id")?;
+            let id_col = self.field(table, row, "customer_id")?;
             let current = integer(id_col)
                 .filter(|i| super::rules::valid_id(*i))
                 .ok_or_else(|| upstream("智邦客户 ID 格式无效"))?;

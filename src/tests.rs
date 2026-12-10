@@ -249,8 +249,7 @@ async fn document_invoice_type_is_chosen_per_order_and_ignores_product_tax_field
     .expect("prices and gifts can be previewed before choosing an invoice type");
     assert_eq!(preview_without_invoice.header.invoice_type, None);
     let missing = require_invoice_type(&input(None).header)
-        .err()
-        .expect("a document invoice type is still required before submission");
+        .expect_err("a document invoice type is still required before submission");
     assert_eq!(missing.0, StatusCode::BAD_REQUEST);
     assert!(missing.1.message.contains("票据类型"));
 
@@ -1229,6 +1228,7 @@ async fn manual_gift_without_policy_keeps_neutral_contract_intro() {
         remark: String::new(),
         zhibang_number: None,
         zhibang_id: None,
+        submitted_line_plan: None,
         contract_submitted: false,
         created_by: None,
         source: "manual".into(),
@@ -5097,6 +5097,7 @@ async fn gift_split_generates_one_line_per_row_and_contract_4102() {
         remark: String::new(),
         zhibang_number: None,
         zhibang_id: None,
+        submitted_line_plan: None,
         contract_submitted: false,
         created_by: None,
         source: "manual".into(),
@@ -6550,6 +6551,7 @@ fn contract_payload_keeps_bridge_only_detail_columns_out_of_add() {
         remark: String::new(),
         zhibang_number: None,
         zhibang_id: None,
+        submitted_line_plan: None,
         contract_submitted: false,
         created_by: None,
         source: "manual".into(),
@@ -6582,8 +6584,10 @@ fn contract_payload_keeps_bridge_only_detail_columns_out_of_add() {
 
     // Bridge 补写请求：按合同详情行 Id 匹配快照行后，五列仍全部有值。
     let detail = json!({"contractlist": [
-        {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2},
-        {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 3}
+        {"Id": 64, "ProductCode": "TEST-A", "productUnitName": "箱", "Num": 2,
+         "priceAfterTax": "12.00", "Intro": ""},
+        {"Id": 65, "ProductCode": "TEST-B", "productUnitName": "箱", "Num": 3,
+         "priceAfterTax": "0.00", "Intro": "搭赠｜买10送1"}
     ]});
     let settings = catalog.contract_write_settings().expect("已配置合同写入");
     let updates = settings.detail_row_updates(&detail, &snapshot).unwrap();
@@ -6652,6 +6656,7 @@ fn contract_payload_separates_manual_gift_from_rule_gift() {
         remark: String::new(),
         zhibang_number: None,
         zhibang_id: None,
+        submitted_line_plan: None,
         contract_submitted: false,
         created_by: None,
         source: "manual".into(),
@@ -6893,9 +6898,10 @@ async fn normal_item_with_gift_business_type_is_treated_as_gift() {
 /// 同一商品允许任意多行：正常 + 促销两行分别计价，4102 各按自身业务类型。
 #[tokio::test]
 async fn same_product_normal_and_promotion_lines_are_allowed() {
-    let catalog = catalog::with_contract_write(
+    let catalog = catalog::with_contract_write_capability(
         two_product_unit_catalog(),
         json!({"business_type": "sysIcusIInheritIdIidI4102"}),
+        Some(2048),
     );
     let (state, identity) = two_product_state(catalog).await;
     let mut input = two_line_input([Some(368), Some(368)]);
@@ -6943,6 +6949,7 @@ async fn same_product_normal_and_promotion_lines_are_allowed() {
         remark: String::new(),
         zhibang_number: None,
         zhibang_id: None,
+        submitted_line_plan: None,
         contract_submitted: false,
         created_by: None,
         source: "manual".into(),

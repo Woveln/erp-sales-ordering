@@ -1414,12 +1414,17 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
               perform('contract-submit', {}, '已在智邦读回合同并核对订单明细。')
             }
           }}>{order.contract_submitted ? '核对智邦合同状态' : '继续提交到智邦'}</button>}
-        {can_manage_contract && order.contract_submitted && !order.zhibang_number && lookup?.status === 'found' && <form className="inline-form" onSubmit={e => {
-          e.preventDefault(); perform('contract-confirm', { confirmed_remote_id: confirmedRemote.trim() }, '已核对并关联智邦合同。')
+        {/* 恢复确认（定稿 §4）：仅已提交未关联、服务端判定 manual_confirmation_available、
+            且待审核订单满足 can_review 时展示；确认只关联，不补写明细。 */}
+        {can_manage_contract && order.contract_submitted && !order.zhibang_number
+          && lookup?.status === 'recovery' && lookup.verdict === 'manual_confirmation_available'
+          && (order.state !== 'pending' || can_review) && <form className="inline-form" onSubmit={e => {
+          e.preventDefault(); perform('contract-confirm', { confirmed_remote_id: confirmedRemote.trim(), return_revision: order.return_revision }, '已核对并关联智邦合同。未自动补写的明细请在智邦合同详情人工补填。')
         }}><input aria-label="智邦合同远端 ID" maxLength={50} required value={confirmedRemote}
           placeholder="回查后填入智邦合同远端 ID" onChange={e => setConfirmedRemote(e.target.value)} />
-          {lookup?.id && <button type="button" className="button secondary" disabled={busy}
-            onClick={() => setConfirmedRemote(String(lookup.id))}>使用回查 ID</button>}
+          {lookup?.remote_id && <button type="button" className="button secondary" disabled={busy}
+            onClick={() => setConfirmedRemote(String(lookup.remote_id))}>使用回查 ID</button>}
+          {lookup?.reason && <small>{lookup.reason}</small>}
           <button className="button primary" disabled={busy || !confirmedRemote.trim()}>核对合同并完成审核</button></form>}
         {can_manage_contract && order.state === 'approved' && !order.zhibang_number && !order.contract_submitted && <form className="inline-form" onSubmit={e => {
           e.preventDefault(); perform('contract-link', { number: contract }, '合同编号已登记。')
@@ -1433,6 +1438,11 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
         ambiguous: '查到多份同编号合同，请到智邦人工核对。',
         customer_mismatch: '合同客户名称与订单快照不同，请到智邦人工核对。',
         incomplete: '当前结果无法确认是否完整，请到智邦人工核对。',
+        recovery: lookup.verdict === 'manual_confirmation_available'
+          ? `已找到唯一同号同客合同（内部 ID ${lookup.remote_id}），可人工确认关联。${lookup.reason ?? ''}`
+          : lookup.verdict === 'automatic_reconcile_available'
+            ? '合同可自动核对完成，请使用核对智邦合同状态入口。'
+            : `无法恢复关联：${lookup.reason ?? '请到智邦人工核对。'}`,
       }[lookup.status]}</p>}
       {preview && <div className="preview">
         <p>订单确认返利 {yuan(preview.local_policy_summary.order_rebate_cents)} · {preview.local_policy_summary.gift_summary}</p>

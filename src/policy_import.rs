@@ -156,7 +156,9 @@ async fn apply(
     snapshot: Option<&Snapshot>,
 ) -> Result<usize> {
     let directory = DirectoryIndex::new(snapshot);
-    let mut transaction = db.begin().await?;
+    // 批量导入的兼容入口（category/product）内含旧写保护：与旧 JSON 入口一致，
+    // 先拿写锁再读规则状态，避免与统一入口并发时序不确定（定稿 §5）。
+    let mut transaction = db.begin_with("BEGIN IMMEDIATE").await?;
     let count = match kind {
         "category" => import_categories(&mut transaction, rows, actor).await?,
         "product" => import_products(&mut transaction, rows, actor, &directory).await?,
@@ -1009,7 +1011,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.1.contains("第 4 行"), "{}", error.1);
-        let policies = rebate_types::for_customer(&mut *db.acquire().await.unwrap(), 5890)
+        let policies = rebate_types::for_customer(&mut db.acquire().await.unwrap(), 5890)
             .await
             .unwrap();
         assert_eq!(policies.len(), 2);

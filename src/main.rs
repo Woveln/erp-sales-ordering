@@ -708,6 +708,10 @@ struct Snapshot {
     /// 正常订单快照不写该字段（空数组不序列化），旧快照读回时默认为空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     line_errors: Vec<LineError>,
+    /// 冻结合同时订单的 return_revision：恢复入口用它与订单当前修订比对。
+    /// 旧快照缺省 None（按 0 处理）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_revision: Option<i64>,
 }
 
 impl Snapshot {
@@ -791,12 +795,14 @@ struct Order {
     zhibang_number: Option<String>,
     zhibang_id: Option<String>,
     contract_submitted: bool,
+    #[sqlx(default)]
+    submitted_line_plan: Option<String>,
     created_by: Option<String>,
     source: String,
 }
 
 const ORDER_FIELDS: &str =
-    "SELECT o.*, e.zhibang_number, e.zhibang_id, e.submitted_payload IS NOT NULL AS contract_submitted
+    "SELECT o.*, e.zhibang_number, e.zhibang_id, e.submitted_payload IS NOT NULL AS contract_submitted, e.submitted_line_plan
      FROM orders o LEFT JOIN contract_exports e ON e.order_id = o.id";
 
 fn local_time() -> chrono::DateTime<FixedOffset> {
@@ -2196,6 +2202,7 @@ async fn calculate_with_history(
         freight_cents,
         lines,
         line_errors,
+        return_revision: None,
     })
 }
 
@@ -3269,7 +3276,7 @@ fn contract_payload(
     Ok((contract, gift_count, gift_summary))
 }
 
-fn gift_payload_summary(snapshot: &Snapshot) -> (usize, String) {
+pub(crate) fn gift_payload_summary(snapshot: &Snapshot) -> (usize, String) {
     let manual = snapshot
         .lines
         .iter()
@@ -3291,7 +3298,7 @@ fn gift_payload_summary(snapshot: &Snapshot) -> (usize, String) {
 
 /// 行级返利（分）：按快照返利口径计算；搭赠行不计返利。
 /// 优先单件返利（数量 x 单件），其次比例返利（(行应收-行优惠) x 比例）。
-fn line_rebate_cents(snapshot: &Snapshot, line: &Line) -> Option<i64> {
+pub(crate) fn line_rebate_cents(snapshot: &Snapshot, line: &Line) -> Option<i64> {
     if line.gift {
         return None;
     }
@@ -3477,6 +3484,40 @@ async fn contract_lookup(
         .catalog
         .lookup_contract(identity.token.as_deref(), number, &snapshot.zhibang_name)
         .await?;
+    // 已发起写入但本地未关联：补充恢复判定（定稿 §4）。found 只是候选，
+    // 恢复可用性由服务端结合冻结声明与逐行配对结论给出。
+    if order.contract_submitted
+        && order.zhibang_id.is_none()
+        && identity.token.is_some()
+        && let catalog::ContractLookup::Found { id, .. } = &result
+    {
+        let export = sqlx::query_as::<_, (Option<String>,)>(
+            "SELECT submitted_line_plan FROM contract_exports WHERE order_id=?",
+        )
+        .bind(&order.id)
+        .fetch_optional(&state.db)
+        .await?;
+        let saved_plan = export.and_then(|row| row.0);
+        let (verdict, reason): (&'static str, Option<&'static str>) = match saved_plan.as_deref() {
+            Some(raw) => match contract_write::plan_recovery_preview(raw) {
+                Ok(None) => ("manual_confirmation_available", None),
+                Ok(Some(reason)) => ("manual_confirmation_available", Some(reason)),
+                Err(()) => (
+                    "blocked",
+                    Some("冻结的逐行计划无法识别或与报文不一致，请人工核对后确认关联"),
+                ),
+            },
+            None => (
+                "manual_confirmation_available",
+                Some("旧记录无冻结逐行计划，按旧报文口径核对"),
+            ),
+        };
+        return Ok(Json(catalog::ContractLookup::Recovery {
+            remote_id: id.clone(),
+            verdict,
+            reason,
+        }));
+    }
     Ok(Json(result))
 }
 

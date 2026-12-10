@@ -97,6 +97,10 @@ const CONTRACT_WRITE = {
     logistics_company: 'sysIcusIInheritIdIidI4023',
   },
   contract_list_json_text: true,
+  // 隔离 Mock 实例显式启用明细备注行标记能力：已验证 Mock 合同详情完整返回
+  // 原备注 +「〔开单行 NNN〕」后缀，保守容量 2048 字节。真实实例未取得
+  // 往返保真证据前不得照抄（定稿 §2）。
+  detail_intro_marker_max_utf8_bytes: 2048,
 }
 const SHIPMENT_FIELDS = {
   id: 'shipment_id', number: 'shipment_number', actual_date: 'actual_date',
@@ -291,6 +295,18 @@ async function start(options) {
       log: log('header-type'), errorLog: errorLog('header-type'), salesPort: 0,
       contractWrite: headerTypeWrite,
     })
+    // 小标记预算实例：定稿 §2 预算负例专用（128 字节 < 195 字备注 + 标记），
+    // 共享实例仍保持 2048 字节，两条路径互为对照。
+    const budgetedWrite = {
+      ...CONTRACT_WRITE,
+      detail_intro_marker_max_utf8_bytes: 128,
+    }
+    const budgetedDb = join(runDir, 'budgeted.sqlite')
+    started.budgeted = startSales(salesBin, {
+      db: budgetedDb, catalogFields: CATALOG_FIELDS, adminHash, bridgeBase,
+      log: log('budgeted'), errorLog: errorLog('budgeted'), salesPort: 0,
+      contractWrite: budgetedWrite,
+    })
     const salesBase = await waitFor('sales', async () => {
       const parsed = salesUrl(log('sales'), 'sales')
       if (!parsed) return null
@@ -309,14 +325,21 @@ async function start(options) {
       await healthy(parsed.url, '/api/health')
       return parsed.url
     })
+    const budgetedBase = await waitFor('budgeted', async () => {
+      const parsed = salesUrl(log('budgeted'), 'budgeted')
+      if (!parsed) return null
+      await healthy(parsed.url, '/api/health')
+      return parsed.url
+    })
 
     seed(salesDb, adminHash, customerHash)
     seed(mirrorDb, adminHash, customerHash)
     seed(headerTypeDb, adminHash, customerHash)
+    seed(budgetedDb, adminHash, customerHash)
 
     const manifest = {
       data_dir: runDir, sales: salesBase, mirror: mirrorBase,
-      header_type_sales: headerTypeBase,
+      header_type_sales: headerTypeBase, budgeted_sales: budgetedBase,
       mock: mockBase, bridge: bridgeBase, cold_bridge: coldBridgeBase,
       log: log('mock'), bridge_log: log('bridge'), cold_bridge_log: log('cold-bridge'),
       sales_log: log('sales'), mirror_log: log('mirror'),
