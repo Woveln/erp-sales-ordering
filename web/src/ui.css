@@ -56,10 +56,13 @@
 .manual-tip h4 { margin: 0; color: var(--accent); font-size: 0.875rem; }
 .manual-contact { padding: var(--card-space); font-size: 0.875rem; }
 .rg-dialog.manual-preview { inline-size: 96vw; max-inline-size: 96vw; max-block-size: 94svh; }
-.manual-preview .rg-dialog-body { display: block; padding: 0; overflow: hidden; }
-.manual-preview-scroll { max-block-size: 65svh; overflow: auto; overscroll-behavior: contain; padding: 1rem; }
+/* 弹窗本体是 auto/minmax(0,1fr)/auto 的 grid：中间层用可收缩的 flex 列，
+   内层滚动区按实际可用高度收缩，矮屏（如 390×320）也能滚到图片底部。 */
+.manual-preview .rg-dialog-body { display: flex; flex-direction: column; min-block-size: 0; padding: 0; overflow: hidden; }
+.manual-preview-scroll { flex: 1 1 auto; min-block-size: 0; overflow: auto; overscroll-behavior: contain; padding: 1rem; }
 .manual-preview-scroll:focus-visible { outline-offset: -3px; }
 .manual-preview-image { display: block; max-inline-size: none; block-size: auto; }
+.manual-image-missing { margin: 0; padding: 2rem 1rem; border: 1px dashed var(--border); border-radius: var(--control-radius); background: var(--surface-subtle); color: var(--muted); font-size: 0.875rem; text-align: center; }
 @media (max-width: 47.99rem) {
   .manual-topic-button { inline-size: 100%; }
   .manual-step-copy, .manual-topics { padding: 1rem; }

@@ -2,7 +2,11 @@ import { useId, useState } from 'react'
 import { Modal } from './rebate-gift-rules.jsx'
 
 const assets = typeof __MANUAL_ASSETS__ === 'undefined' ? {} : __MANUAL_ASSETS__
-export const manualImageSource = stem => assets[stem] ?? '/manual/' + stem + '.png'
+// 图片地址只取自构建期的内容指纹映射；缺失时返回 null，由页面给出可读占位，
+// 不猜测可能 404 的裸路径。
+export const manualImageSource = stem => assets[stem] ?? null
+
+const missingImageText = '示意图暂不可用，按上方文字步骤操作即可。'
 
 const images = {
   entry: { stem: 'gift-split-01-entry', alt: '搭赠规则页的两类商品搭赠入口与新增按钮', width: 1440, height: 900 },
@@ -14,12 +18,12 @@ const images = {
 
 const orderStep = {
   title: '开单自动带出两行赠品',
-  text: '在「开销售单」选好客户，添加正常销售商品并达到门槛，明细表会自动带出两行独立 0 元赠品，分别显示「赠送」与「促销」，不计入合同金额与返利；核对无误后点击提交。',
+  text: '在「开销售单」选好客户，添加正常销售商品并达到门槛，例如本例「买 10 送 2」：赠品实际行数按配置的拆分段数和命中规则生成，本例 2 行分别显示「赠送」与「促销」，均为 0 元且不计入合同金额与返利；核对无误后点击提交。',
   image: images.order,
 }
 const detailStep = {
   title: '查看订单详情与核对状态',
-  text: '审核生成智邦合同后，打开订单详情可看到合同已核对，两行赠品分别记录各自业务类型、备注与赠送政策。',
+  text: '点击「开单并生成智邦合同」提交（或经审核通过）后，在订单详情可查看合同已核对状态，两行赠品分别记录各自业务类型、备注与赠送政策。',
   image: images.detail,
 }
 
@@ -73,8 +77,8 @@ export const MANUAL_TOPICS = [
         title: '客户自助使用说明',
         intro: '从选购商品到查看进度，两步了解日常订货。',
         steps: [
-          { title: '选择商品并提交订单', text: '在「开销售单」（商品订购）选择商品与数量，核对信息后提交订单。' },
-          { title: '查看订单进度与商品明细', text: '在「订单管理」（我的订单）随时查看订单进度与商品明细。' },
+          { title: '选择商品并提交订单', text: '在「商品订购」选择商品与数量，核对信息后提交订单。' },
+          { title: '查看订单进度与商品明细', text: '在「我的订单」随时查看订单进度与商品明细。' },
         ],
         contact: '如有价格或订单疑问，请联系对应业务员。',
       },
@@ -130,15 +134,8 @@ function ManualLibrary({ topics }) {
             <h3><span className="manual-step-number">步骤 {index + 1}</span><span aria-hidden="true"> · </span>{step.title}</h3>
             <p>{step.text}</p>
           </div>
-          {step.image && <figure className="manual-figure">
-            <button type="button" className="manual-image-button" aria-haspopup="dialog"
-              aria-label={'查看大图：' + step.title} onClick={() => setPreviewStem(step.image.stem)}>
-              <img src={manualImageSource(step.image.stem)} alt={step.image.alt}
-                width={step.image.width} height={step.image.height}
-                loading={index === 0 ? 'eager' : 'lazy'} decoding="async" />
-              <span className="manual-image-hint">点击查看大图</span>
-            </button>
-          </figure>}
+          {step.image && <ManualFigure image={step.image} eager={index === 0}
+            onPreview={() => setPreviewStem(step.image.stem)} />}
         </li>)}
       </ol>
       {topic.tips && <section className="manual-tips">
@@ -156,13 +153,29 @@ function ManualLibrary({ topics }) {
   </div>
 }
 
+// 列表与预览共用同一份地址解析：没有映射时只给占位，不产出坏链。
+function ManualFigure({ image, eager, onPreview }) {
+  const src = manualImageSource(image.stem)
+  return <figure className="manual-figure">{src
+    ? <button type="button" className="manual-image-button" aria-haspopup="dialog"
+        aria-label={'查看大图：' + image.alt} onClick={onPreview}>
+        <img src={src} alt={image.alt} width={image.width} height={image.height}
+          loading={eager ? 'eager' : 'lazy'} decoding="async" />
+        <span className="manual-image-hint">点击查看大图</span>
+      </button>
+    : <p className="manual-image-missing" role="note">{missingImageText}</p>}</figure>
+}
+
 export function ManualImagePreview({ step, onClose }) {
+  const src = manualImageSource(step.image.stem)
   return <Modal title={step.title} description="可滚动查看完整画面，按 Esc 或点击关闭按钮返回。"
     className="manual-preview" onClose={onClose}
     footer={<button type="button" className="button secondary" onClick={onClose}>返回手册</button>}>
     <div className="manual-preview-scroll" tabIndex={0} role="region" aria-label="大图内容，可滚动查看">
-      <img src={manualImageSource(step.image.stem)} alt={step.image.alt}
-        width={step.image.width} height={step.image.height} className="manual-preview-image" />
+      {src
+        ? <img src={src} alt={step.image.alt} width={step.image.width}
+            height={step.image.height} className="manual-preview-image" />
+        : <p className="manual-image-missing" role="note">{missingImageText}</p>}
     </div>
   </Modal>
 }

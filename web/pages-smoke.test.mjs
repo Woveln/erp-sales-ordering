@@ -1061,6 +1061,17 @@ function assertManualPng(src) {
   assert.ok(inflateSync(Buffer.concat(data)).length > 0)
 }
 
+// SSR 里出现的每张截图都必须来自构建期内容指纹映射，且文件真的在 web/dist/manual/ 里。
+function assertManualImages(html) {
+  const sources = imageSources(html)
+  assert.ok(sources.length > 0, '手册页应渲染截图')
+  for (const src of sources) {
+    assert.match(src, /^\/manual\/gift-split-\d{2}-[a-z]+\.[0-9a-f]{12}\.png$/, src + ' 必须是带 12 位内容哈希的站内路径')
+    assert.ok(existsSync(new URL('./dist' + src, import.meta.url)), src + ' 必须真实存在于 web/dist/manual/')
+  }
+  return sources
+}
+
 test('手册图片按 SHA-256 内容指纹输出，重建移除旧哈希且五张 PNG 完整有效', async () => {
   const run = () => promisify(execFile)(process.execPath, ['build.mjs'], { cwd: new URL('.', import.meta.url) })
   await run()
@@ -1108,7 +1119,7 @@ test('管理员手册完整五步与五张站内哈希截图，包含三条实�
   for (const text of ['进入搭赠规则', '勾选「拆分赠品行」并设置各段', '确认列表「含拆分」标识',
     '开单自动带出两行赠品', '查看订单详情与核对状态', '选项同步', '维护入口', '恢复单行', '2–10 段'])
     assert.ok(html.includes(text), text)
-  const sources = imageSources(html)
+  const sources = assertManualImages(html)
   assert.equal(sources.length, 5)
   assert.deepEqual(sources.map(src => src.split('/').at(-1).split('.')[0]), manualStems)
   sources.forEach(assertManualPng)
@@ -1126,7 +1137,7 @@ test('内部开单员只显示开单与详情两步、图四与图五，不出�
   assert.match(html, /步骤 1.*?开单查看自动拆出的赠品行/)
   assert.match(html, /步骤 2.*?订单详情核对每行赠品与合同状态/)
   assert.doesNotMatch(html, /进入搭赠规则|设置各段|含拆分|选项同步|维护入口|恢复单行|步骤 3/)
-  const sources = imageSources(html)
+  const sources = assertManualImages(html)
   assert.deepEqual(sources.map(src => src.split('/').at(-1).split('.')[0]), manualStems.slice(3))
   sources.forEach(assertManualPng)
   assert.doesNotMatch(html, /gift-split-0[123]/)
@@ -1138,6 +1149,10 @@ test('外部客户及未提供身份时仅显示客户说明，不包含任何�
     assert.match(html, /客户自助使用说明/)
     assert.match(html, /选择商品并提交订单/)
     assert.match(html, /查看订单进度与商品明细/)
+    // 客户视角用侧栏实际菜单名，不出现员工侧的「开销售单」「订单管理」。
+    assert.match(html, /在「商品订购」选择商品与数量/)
+    assert.match(html, /在「我的订单」随时查看订单进度/)
+    assert.doesNotMatch(html, /开销售单|订单管理/)
     assert.match(html, /联系对应业务员/)
     assert.equal((html.match(/class="card manual-step"/g) ?? []).length, 2)
     assert.doesNotMatch(html, /智邦|4102|4089|返利|搭赠规则|拆分赠品行|业务类型|<img|\/manual\/|gift-split|实用提示/)
@@ -1165,10 +1180,41 @@ test('手册预览复用可命名原生 Modal，提供关闭、返回按钮和�
   assertManualPng(imageSources(html)[0])
 })
 
-test('不注入资源映射的 Node 渲染环境仍有安全的站内回退路径', async () => {
-  const result = await build({ entryPoints: [new URL('./src/help-manual.jsx', import.meta.url).pathname],
-    write: false, bundle: true, format: 'esm', jsx: 'automatic', logLevel: 'silent' })
-  const fallback = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].text).toString('base64'))
-  assert.equal(fallback.manualImageSource('gift-split-01-entry'), '/manual/gift-split-01-entry.png')
+test('矮屏大图预览的中间层按可用高度收缩，不再固定 65svh', () => {
+  const css = readFileSync(new URL('./src/ui.css', import.meta.url), 'utf8')
+  const rule = selector => new RegExp(selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{([^}]*)\\}')
+    .exec(css)?.[1] ?? ''
+  // 固定 65svh 在 390×320 类矮屏下会超出弹窗可用高度，被 overflow: hidden 裁掉且滚不到底。
+  assert.doesNotMatch(css, /65svh/)
+  const body = rule('.manual-preview .rg-dialog-body')
+  assert.match(body, /display: flex/)
+  assert.match(body, /flex-direction: column/)
+  assert.match(body, /min-block-size: 0/)
+  const scroll = rule('.manual-preview-scroll')
+  assert.match(scroll, /flex: 1 1 auto/)
+  assert.match(scroll, /min-block-size: 0/)
+  assert.match(scroll, /overflow: auto/)
+})
+
+test('不注入资源映射时不输出必 404 的裸路径，改给可读占位', async () => {
+  const result = await build({
+    stdin: { contents: "export * from './src/help-manual.jsx'\nexport { createElement } from 'react'\nexport { renderToString } from 'react-dom/server'",
+      resolveDir: new URL('.', import.meta.url).pathname, sourcefile: 'manual-fallback.jsx', loader: 'jsx' },
+    write: false, bundle: true, format: 'esm', jsx: 'automatic', platform: 'node', packages: 'external', logLevel: 'silent',
+  })
+  // 写成文件而不是 data URL：react / react-dom/server 留给 Node 解析，避免把 stream 等内置模块强行打包。
+  const bundleUrl = new URL('./.smoke/' + process.pid + '/manual-fallback.mjs', import.meta.url)
+  writeFileSync(bundleUrl, result.outputFiles[0].text)
+  const fallback = await import(bundleUrl.href)
+  assert.equal(fallback.manualImageSource('gift-split-01-entry'), null)
   assert.equal(fallback.manualTopicsFor({ staff: false }).length, 1)
+  const render = identity => fallback.renderToString(fallback.createElement(fallback.HelpManual, { identity }))
+  for (const [identity, placeholders] of [[manualAdmin, 5], [manualStaff, 2]]) {
+    const html = render(identity)
+    assert.equal((html.match(/class="manual-image-missing"/g) ?? []).length, placeholders)
+    assert.match(html, /示意图暂不可用，按上方文字步骤操作即可。/)
+    // 缺映射时既不输出裸路径，也不留下空的图片按钮。
+    assert.doesNotMatch(html, /<img|\/manual\/|gift-split|aria-haspopup="dialog"/)
+    assert.deepEqual(imageSources(html), [])
+  }
 })
