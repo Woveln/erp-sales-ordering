@@ -1462,7 +1462,7 @@ export function GiftSplitFields({ split = [], total = 0, errors = {}, options = 
 }
 
 export function TierFields({ useResource, api, productId, tiers, errors = {}, onChange, splitTypes = null,
-  onToggleSplit = null, splitTypesOverride = null }) {
+  onToggleSplit = null, splitTypesOverride = null, busy = false }) {
   const base = useId()
   const unitNames = useUnitNames(api, [productId, ...tiers.map(tier => tier.gift_product?.id)])
   const effectiveSplitTypes = splitTypesOverride ?? splitTypes
@@ -1483,7 +1483,8 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
       ? { ...tier, gift_product: choice, gift_unit_id: '' }
       : tier))
   }
-  return <div className="rg-tiers">
+  // fieldset disabled 会禁用内部全部表单控件（含档案选择与档位删除），保存期间避免并发改档位。
+  return <fieldset className="rg-tiers rg-tier-fieldset" disabled={busy || undefined} aria-busy={busy || undefined}>
     <div className="rg-tier-head">
       <h3>搭赠档位</h3>
       <span className="rg-note">最多 {MAX_TIERS} 档，当前 {tiers.length} 档</span>
@@ -1594,7 +1595,7 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
       {tiers.length >= MAX_TIERS && <span className="rg-note">已达 {MAX_TIERS} 档上限。</span>}
     </div>
     <p className="rg-note">多个档位同时达标时，仅使用买入门槛最高的一档。</p>
-  </div>
+  </fieldset>
 }
 
 /**
@@ -2072,13 +2073,13 @@ export function GiftCustomerDialog({
             <input type="radio" name={formId + '-arrangement'} checked={arrangement === ARRANGEMENT_TIERS}
               onChange={() => change('no_auto_gift', false)} />
             <span><strong>按本页档位赠送</strong>
-              <small>生效期内由这里的档位接管该客户商品的自动搭赠。</small></span>
+              <small>生效期内与通用商品搭赠分别命中、可叠加；选择「不自动搭赠」会阻断通用档位。</small></span>
           </label>
           <label className={'rg-choice' + (arrangement === ARRANGEMENT_NONE ? ' is-active' : '')}>
             <input type="radio" name={formId + '-arrangement'} checked={arrangement === ARRANGEMENT_NONE}
               onChange={() => change('no_auto_gift', true)} />
             <span><strong>不自动搭赠</strong>
-              <small>明确约定该客户购买此商品时不参与任何自动搭赠。</small></span>
+              <small>明确约定该客户购买此商品时不参与任何自动搭赠，包括下方通用档位。</small></span>
           </label>
         </div>
         <p className="rg-note">{COPY.giftCustomerDisable}</p>

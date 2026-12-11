@@ -10,11 +10,13 @@ export { resourceErrorMessage } from './src/main.jsx'
 import { FALLBACK_BUSINESS_TYPES } from './src/line-business-types.js'
 import { AddLineDialog } from './src/order-line-dialog.jsx'
 import { Brand, SidebarToggle, WorkspaceHelpLink, WorkspaceNav } from './src/sidebar-nav.jsx'
-import { defaultPage, pageTabs, pageTitle, resolvePage, resolveTab, visibleNavigationItems } from './src/navigation.js'
-import { DraftBox, DraftList, draftCountText, draftBoxSummary } from './src/draft-box.jsx'
+import { defaultPage, pageDeclaresTabs, pageTabs, pageTitle, resolvePage, resolveTab,
+  visibleNavigationItems } from './src/navigation.js'
+import { DraftBox, DraftList, draftEditorKey, draftCountText, draftBoxSummary } from './src/draft-box.jsx'
 import { CustomerPoliciesPage, CustomerPolicyPanel, ProductPolicyEditor, GeneralPolicyPanel, CustomerPolicyPanel as _CustomerPolicyPanel, RebateLinesEditor, GiftPolicySection, FreightPolicySection, PolicySourceSummary, AllProductsRebateEditor, buildPolicyPayload, applyRebateResponse, policyPathError, conflictDiffText, customerPolicyEntries, giftFormFromRule, giftSignature, parseMoneyCents, rebateCoordinate, rebateDraftFromRule, blankRebateDraft, ruleStateText, validateRebateDraft,
-  duplicateRebateCoordinates, POLICY_TABS } from './src/customer-policies.jsx'
+  duplicateRebateCoordinates, policyConflictItems, nextRebateRowKey, POLICY_TABS } from './src/customer-policies.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
+import { createSingleFlight } from './src/session-refresh.js'
 import { ManualTermsSummary } from './src/manual-summary.jsx'
 import { OrderEntryHelp } from './src/order-entry-help.jsx'
 import { HelpManual, ManualImagePreview, manualTopicsFor } from './src/help-manual.jsx'
@@ -522,6 +524,14 @@ export function renderFreightManagementLegacyRecords() {
   return renderToString(<FreightManagement api={api} useResource={useResource} />)
 }
 
+export function renderFreightManagementSeeded(seed = { customer_id: 1, product_id: 2 }) {
+  const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual')
+    ? { entries: [] } : String(path).startsWith('/admin/freight') ? { rates: [] } : [],
+    error: null, refresh: () => {} })
+  return renderToString(<FreightManagement embedded initialFilters={seed} api={api}
+    useResource={useResource} />)
+}
+
 export function renderFreightManagementEmpty() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual') ? { records: [] }
     : String(path).startsWith('/admin/freight') ? { rates: [] } : [], error: null, refresh: () => {} })
@@ -767,7 +777,7 @@ export function renderDraftBoxFor(state = {}) {
     onRetry={() => {}} onContinue={() => {}} onDelete={() => {}} onClose={() => {}} />)
 }
 
-export { draftCountText, draftBoxSummary }
+export { draftCountText, draftBoxSummary, draftEditorKey, pageDeclaresTabs, createSingleFlight }
 
 const policyTypes = [{ id: 1, name: '正常返利' }, { id: 2, name: '陈列费' }]
 const policyUnits = [{ unit_id: 368, name: '箱' }, { unit_id: 369, name: '包' }]
@@ -801,6 +811,56 @@ export function renderProductPolicyEditor() {
     categoryState="ready" categoryLabelText="餐饮渠道" allRebate={null} types={policyTypes}
     api={api} useResource={useResource} onSaved={() => {}} onBack={() => {}} onDirtyChange={() => {}}
     onOpenFreightTab={() => {}} onConflictRefresh={() => {}} />)
+}
+
+export function renderFreightPolicyZero() {
+  return renderToString(<FreightPolicySection customerId="1" productId="2" useResource={() => ({
+    value: { rates: [{ unit_cents: 0 }] }, error: null, refresh: () => {} })} busy={false}
+    value={{ value: '0.00', baseline: { unit_cents: 0 }, error: '' }}
+    onChange={() => {}} onHydrate={() => {}} onServerValue={() => {}} onSectionError={() => {}}
+    onReadOk={() => {}} onOpenFreightTab={() => {}} />)
+}
+
+export function renderFreightPolicyChangedCollapsed() {
+  return renderToString(<FreightPolicySection customerId="1" productId="2" useResource={() => ({
+    value: { rates: [{ unit_cents: 120 }] }, error: null, refresh: () => {} })} busy={false}
+    value={{ value: '2.00', baseline: { unit_cents: 120 }, error: '' }}
+    onChange={() => {}} onHydrate={() => {}} onServerValue={() => {}} onSectionError={() => {}}
+    onReadOk={() => {}} onOpenFreightTab={() => {}} />)
+}
+
+export function renderRebateLinesWithNewRow() {
+  return renderToString(<RebateLinesEditor drafts={[ui_new_draft]} deleted={[]} onChange={() => {}}
+    onDelete={() => {}} onRestore={() => {}} units={policyUnits} types={policyTypes}
+    errors={{}} busy={false} />)
+}
+
+const ui_new_draft = ui_blank_new()
+
+function ui_blank_new() {
+  return { ...blankRebateDraft(1, 0, nextRebateRowKey(1)), value: '' }
+}
+
+export function renderProductPolicyEditorUnconfigured() {
+  const useResource = path => ({ value: String(path).startsWith('/admin/freight')
+    ? { rates: [] } : [], error: null, refresh: () => {} })
+  return renderToString(<ProductPolicyEditor customer={{ id: '1', label: '禾川商贸' }}
+    product={{ id: '2', label: '红糖馒头' }} rebateRows={[]} giftRows={[]}
+    allGift={null} categoryState="ready" categoryLabelText="餐饮渠道" allRebate={null}
+    allRebateState="ready" types={policyTypes} api={api} useResource={useResource}
+    onSaved={() => {}} onBack={() => {}} onDirtyChange={() => {}} onConflictRefresh={() => {}} />)
+}
+
+export function renderPolicySourceWithBlock() {
+  return renderToString(<PolicySourceSummary categoryState="ready" categoryLabelText="餐饮渠道"
+    categoryRule={{ id: 41, rate_bps: 100, enabled: true, starts_on: null, ends_on: null }}
+    allRebate={{ id: 51, rate_bps: 200, enabled: true, starts_on: null, ends_on: null }}
+    allRebateState="ready"
+    allGift={{ id: 31, product_id: 2, no_auto_gift: false, enabled: true, starts_on: null, ends_on: null,
+      tiers: [{ buy_quantity: 10, gift_product_id: 3, gift_quantity: 2, label: '买十送二' }] }}
+    productRebates={policyRebates.slice(0, 1)}
+    giftBaseline={{ id: 21, product_id: 2, no_auto_gift: true, enabled: true, starts_on: null,
+      ends_on: null, version: 4, tiers: [] }} />)
 }
 
 export function renderAllProductsEditor() {
@@ -840,4 +900,5 @@ export function renderPolicySourceSummary() {
 export { POLICY_TABS, buildPolicyPayload, applyRebateResponse, policyPathError, conflictDiffText,
   customerPolicyEntries, giftFormFromRule, giftSignature, parseMoneyCents, rebateCoordinate,
   rebateDraftFromRule, blankRebateDraft, ruleStateText, validateRebateDraft, duplicateRebateCoordinates,
+  policyConflictItems, nextRebateRowKey,
   policyTypes, policyUnits, policyRebates, policyGift }

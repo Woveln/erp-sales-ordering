@@ -6,6 +6,11 @@ import { Modal } from './rebate-gift-rules.jsx'
 // can_open_order 的账号；无此权限时组件不发任何 /order-drafts 请求。
 export const canUseDrafts = identity => Boolean(identity?.staff && identity?.can_open_order)
 
+/** 每次从草稿箱恢复都用新的编辑实例 key：同一 draft.id 再次打开也会重建表单与 revision。 */
+export function draftEditorKey(draft, instance) {
+  return 'draft-' + (draft?.id ?? '') + '-' + Number(instance || 0)
+}
+
 export function draftCountText(count) {
   // 读取未成功时（count 为 null）只显示「草稿箱」，不用 0 冒充已知数量。
   return count === null || count === undefined ? '草稿箱' : '草稿箱 (' + count + ')'

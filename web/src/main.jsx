@@ -33,9 +33,10 @@ import { PersonnelPage } from './personnel.jsx'
 import { Tabs } from './rebate-gift-rules.jsx'
 import { CustomerPoliciesPage } from './customer-policies.jsx'
 import { HelpManual } from './help-manual.jsx'
-import { DraftBox, canUseDrafts, draftCountText, useOwnerDrafts } from './draft-box.jsx'
-import { defaultPage, pageLabel, pageTabs, pageTitle, resolvePage, resolveTab,
+import { DraftBox, canUseDrafts, draftCountText, draftEditorKey, useOwnerDrafts } from './draft-box.jsx'
+import { defaultPage, pageDeclaresTabs, pageLabel, pageTabs, pageTitle, resolvePage, resolveTab,
   visibleNavigationItems } from './navigation.js'
+import { createSingleFlight } from './session-refresh.js'
 
 const status = { pending: '待审核', approved: '已审核', returned: '已退回', cancelled: '已取消' }
 const contractLabels = { pending: '待关联', uncertain: '写入结果待确认', linked: '已关联' }
@@ -111,6 +112,10 @@ async function sessionFetch(path, options) {
   if (response.status === 401 && path !== '/auth/login' && path !== '/auth/session') {
     window.dispatchEvent(new Event('sales-session-expired'))
   }
+  // 保护资源的角色 403 统一在这一层通知会话重读；Excel 下载与业务删除同样走这里。
+  if (response.status === 403 && path !== '/auth/session') {
+    window.dispatchEvent(new Event('sales-forbidden'))
+  }
   return response
 }
 
@@ -125,7 +130,6 @@ async function api(path, data, method = data === undefined ? 'GET' : 'POST', opt
   })
   if (!res.ok) {
     const problem = await res.json().catch(() => null)
-    if (res.status === 403) window.dispatchEvent(new Event('sales-forbidden'))
     const error = new Error(problem?.error ?? ('请求失败 (' + res.status + ')'))
     // 行级错误是可选契约：后端未带 line_errors 时保持旧行为，只显示顶层 error。
     if (Array.isArray(problem?.line_errors)) error.lineErrors = problem.line_errors
@@ -583,6 +587,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       if (canSubmitContract && !returned) {
         try {
           const existing = await api('/orders/' + requestId)
+          if (draftRef.revision) onDraftChanged?.()
           onSaved(existing)
           return
         } catch { /* The order was not durably created; keep the original error below. */ }
@@ -830,7 +835,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           onClick={submitOrder}>
           {canSubmitContract && !returned ? '开单并生成智邦合同' : returned ? '重新提交审核' : '提交审核'} <Icon name="arrow" /></button>
         {onCancel && <button className="button secondary" disabled={busy} onClick={onCancel}>
-          {draftEntry ? '返回草稿列表' : '返回订单详情'}</button>}
+          {draftEntry ? '退出草稿编辑' : '返回订单详情'}</button>}
       </section>
     </aside>
     {helpOpen && <OrderEntryHelp onClose={() => setHelpOpen(false)} />}
@@ -1548,19 +1553,38 @@ function App() {
   const [identity, setIdentity] = useState(null)
   const [checking, setChecking] = useState(true)
   const [notice, setNotice] = useState('')
+  const sessionSeq = useRef(0)
+  const sessionRun = useRef(null)
+  if (!sessionRun.current) sessionRun.current = createSingleFlight()
+  // 会话刷新单飞：多个 403 共享一次 /auth/session；会话代次保证旧响应不能覆盖新身份。
+  const refreshSession = useCallback(() => {
+    // 会话代次按真正发起的刷新任务计，而不是按调用次数：并发 403 与用户重试共享
+    // 同一个在途请求，成功结果仍要落到当前身份上，不能因重复点击被判为过期响应。
+    return sessionRun.current(async () => {
+      const seq = ++sessionSeq.current
+      try {
+        const response = await sessionFetch('/auth/session')
+        if (!response.ok) throw new Error('无法更新登录状态，请稍后重试。')
+        const next = await response.json()
+        if (seq === sessionSeq.current) setIdentity(next)
+        window.dispatchEvent(new CustomEvent('sales-session-refreshed', { detail: { ok: true } }))
+        return next
+      } catch (error) {
+        window.dispatchEvent(new CustomEvent('sales-session-refreshed',
+          { detail: { ok: false, error: error.message } }))
+        throw error
+      }
+    })
+  }, [])
   useEffect(() => {
     let active = true
     const expired = () => {
+      sessionSeq.current += 1
       setIdentity(null)
       setNotice('会话已过期，请重新登录。')
     }
-    // 保护页收到 403：清掉当前内容，重拉身份后由 navigation.js 重算导航与挂载。
-    const forbidden = () => {
-      sessionFetch('/auth/session').then(async response => {
-        if (!active || !response.ok) return
-        setIdentity(await response.json())
-      }).catch(() => { /* 保持当前身份，页面已因 403 清空 */ })
-    }
+    // 保护页收到 403：清掉当前内容，单飞重拉身份后由 navigation.js 重算导航与挂载。
+    const forbidden = () => { refreshSession().catch(() => {}) }
     window.addEventListener('sales-session-expired', expired)
     window.addEventListener('sales-forbidden', forbidden)
     sessionFetch('/auth/session').then(async response => {
@@ -1573,7 +1597,7 @@ function App() {
       window.removeEventListener('sales-session-expired', expired)
       window.removeEventListener('sales-forbidden', forbidden)
     }
-  }, [])
+  }, [refreshSession])
   async function signOut() {
     try {
       await api('/auth/logout', {})
@@ -1583,21 +1607,28 @@ function App() {
   }
   if (checking) return <main className="sign-in" role="status">正在检查登录状态…</main>
   if (!identity) return <SignIn notice={notice} onLogin={user => { setNotice(''); setIdentity(user) }} />
-  return <Workspace key={identity.username} identity={identity} signOut={signOut} notice={notice} />
+  return <Workspace key={identity.username} identity={identity} signOut={signOut} notice={notice}
+    onRetrySession={refreshSession} />
 }
 
-export function Workspace({ identity, signOut, notice, initialPage = null, initialTab = null }) {
+export function Workspace({ identity, signOut, notice, initialPage = null, initialTab = null, onRetrySession = null }) {
   const [page, setPage] = useState(() => resolvePage(initialPage, identity) || defaultPage(identity))
   const [tab, setTab] = useState(initialTab)
   const [orderId, setOrderId] = useState(null)
   const [returned, setReturned] = useState(null)
   const [repeated, setRepeated] = useState(null)
   const [draft, setDraft] = useState(null)
+  const [draftInstance, setDraftInstance] = useState(0)
   const [draftOpen, setDraftOpen] = useState(false)
   const [draftActionError, setDraftActionError] = useState('')
+  const [draftBusy, setDraftBusy] = useState(false)
+  const draftAction = useRef(0)
   const [forbidden, setForbidden] = useState(false)
+  const [forbiddenError, setForbiddenError] = useState('')
+  const [refreshingSession, setRefreshingSession] = useState(false)
   const [orderDirty, setOrderDirty] = useState(false)
   const [policyDirty, setPolicyDirty] = useState(false)
+  const [policyBusy, setPolicyBusy] = useState(false)
   const [reportRefresh, setReportRefresh] = useState(0)
   const [menuOpen, setMenuOpen] = useState(false)
   const canDraft = canUseDrafts(identity)
@@ -1637,10 +1668,19 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
     setOrderId(null); setReturned(null); setRepeated(null); setDraft(null)
     setOrderDirty(false)
   }, [page, pageKey])
-  // 合并页零可用 Tab（例如两项权限同时被收回）退出到首个业务页。
+  // 只有声明了 Tab 的合并页才把零可用 Tab 视为父页失权；普通页零 Tab 是正常状态，
+  // 由 resolvePage 统一做页面级权限回退。
   useEffect(() => {
-    if (pageKey !== 'help' && tabs.length === 0) setPage(defaultPage(identity))
+    if (pageDeclaresTabs(pageKey) && tabs.length === 0) setPage(defaultPage(identity))
   }, [pageKey, tabs.length, identity])
+  // 身份权限变化时同步收口编辑模式与草稿箱，避免旧弹窗继续使用已失权动作。
+  useEffect(() => {
+    if (!canDraft && draftOpen) setDraftOpen(false)
+    if (!identity.can_open_order && (returned || repeated || draft)) {
+      setOrderId(null); setReturned(null); setRepeated(null); setDraft(null)
+      setOrderDirty(false)
+    }
+  }, [identity.can_open_order, identity.staff, canDraft, draftOpen, returned, repeated, draft])
   useEffect(() => {
     if (previousTitle.current === title) return
     previousTitle.current = title
@@ -1652,13 +1692,22 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
     previousPage.current = pageKey
     heading.current?.focus()
   }, [pageKey])
-  // 保护页收到 403：先清空当前内容，等 App 重拉 /auth/session 后按新权限重算导航与挂载。
+  // 保护页收到 403：先清空当前内容，保持遮罩直到会话刷新成功并按新权限重算导航与挂载；
+  // 刷新失败时遮罩留着重试，而不是直接放行旧视图。
   useEffect(() => {
-    const onForbidden = () => setForbidden(true)
+    const onForbidden = () => { setForbidden(true); setForbiddenError('') }
+    const onRefreshed = event => {
+      setRefreshingSession(false)
+      if (event.detail?.ok) { setForbidden(false); setForbiddenError('') }
+      else setForbiddenError(event.detail?.error ?? '会话更新失败，请重试。')
+    }
     window.addEventListener('sales-forbidden', onForbidden)
-    return () => window.removeEventListener('sales-forbidden', onForbidden)
+    window.addEventListener('sales-session-refreshed', onRefreshed)
+    return () => {
+      window.removeEventListener('sales-forbidden', onForbidden)
+      window.removeEventListener('sales-session-refreshed', onRefreshed)
+    }
   }, [])
-  useEffect(() => { setForbidden(false) }, [identity])
   useEffect(() => {
     const desktop = window.matchMedia('(min-width: 48rem)')
     const closeOnDesktop = event => { if (event.matches) closeMenu() }
@@ -1671,21 +1720,45 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
     setMenuOpen(true)
   }
 
-  function leaveOrderContext() {
-    setOrderId(null); setReturned(null); setRepeated(null); setDraft(null); setOrderDirty(false)
-    setPolicyDirty(false)
+  function invalidateDraftActions() {
+    draftAction.current += 1
+    setDraftBusy(false)
   }
-  function confirmLeave(target) {
-    if (!orderDirty || target === 'new') return true
+  function leaveOrderContext() {
+    invalidateDraftActions()
+    setOrderId(null); setReturned(null); setRepeated(null); setDraft(null); setOrderDirty(false)
+    setPolicyDirty(false); setPolicyBusy(false)
+  }
+  function cancelOrderContext() {
+    if (orderDirty && !window.confirm('当前开单内容尚未保存，退出会丢弃这些输入，确定继续？')) return
+    leaveOrderContext()
+  }
+  function retrySession() {
+    setRefreshingSession(true)
+    setForbiddenError('')
+    Promise.resolve(onRetrySession?.()).catch(error => {
+      setForbiddenError(error.message)
+      setRefreshingSession(false)
+    })
+  }
+  function confirmLeave() {
+    if (!orderDirty) return true
     return window.confirm('当前开单内容尚未保存，离开会丢弃这些输入，确定继续？')
   }
   const go = next => {
     const target = resolvePage(next, identity)
-    if (!confirmLeave(target)) return
+    if (policyBusy || draftBusy) return
+    // 点当前侧栏只保留当前视图；只有正处在草稿/退回/复制编辑里时才允许退出。
+    if (target === pageKey && !(returned || repeated || draft)) return
+    if (!confirmLeave()) return
+    if (pageKey === 'policies' && policyDirty && target !== 'policies' &&
+      !window.confirm('当前联合配置有未保存的修改，离开会丢弃这些输入，确定继续？')) return
+    invalidateDraftActions()
     setPage(target); setTab(null); leaveOrderContext()
   }
   const open = id => setOrderId(id)
   function changeTab(next) {
+    if (policyBusy || draftBusy) return
     if (pageKey === 'policies' && policyDirty &&
       !window.confirm('当前联合配置有未保存的修改，切换页签会丢弃这些输入，确定继续？')) return
     setTab(next)
@@ -1694,29 +1767,42 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
   }
 
   async function continueDraft(entry) {
+    if (draftBusy) return
     if (orderDirty && !window.confirm('当前开单内容尚未保存，打开草稿会替换这些输入，确定继续？')) return
+    const token = ++draftAction.current
     setDraftActionError('')
+    setDraftBusy(true)
     try {
       const latest = await api('/order-drafts/' + entry.id)
+      if (token !== draftAction.current) return
       setPage('new'); setTab(null)
       setOrderId(null); setReturned(null); setRepeated(null)
+      // 每次恢复都用新的编辑实例：即使同一草稿再次打开，也用最新 GET 的 revision 与内容重建表单。
       setDraft(latest)
+      setDraftInstance(value => value + 1)
       setDraftOpen(false)
       setOrderDirty(false)
     } catch (err) {
-      setDraftActionError(err.message)
+      if (token === draftAction.current) setDraftActionError(err.message)
       ownerDrafts.refresh()
+    } finally {
+      if (token === draftAction.current) setDraftBusy(false)
     }
   }
   async function removeDraft(entry) {
+    if (draftBusy) return
     if (!window.confirm('作废这份草稿？')) return
+    const token = ++draftAction.current
     setDraftActionError('')
+    setDraftBusy(true)
     try {
       await api('/order-drafts/' + entry.id + '/' + entry.revision, undefined, 'DELETE')
       ownerDrafts.refresh()
     } catch (err) {
-      setDraftActionError(err.message)
+      if (token === draftAction.current) setDraftActionError(err.message)
       ownerDrafts.refresh()
+    } finally {
+      if (token === draftAction.current) setDraftBusy(false)
     }
   }
 
@@ -1766,16 +1852,18 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
         {notice && <p className="inline-alert error" role="alert">{notice}</p>}
         <div className="page-header"><h1 ref={heading} id="page-title" tabIndex={-1}>{title}</h1>
           {canDraft && pageKey === 'new' && <button type="button" className="button secondary draft-box-trigger"
-            aria-haspopup="dialog" onClick={() => { setDraftActionError(''); setDraftOpen(true); ownerDrafts.refresh() }}>
+            aria-haspopup="dialog" onClick={() => { invalidateDraftActions(); setDraftActionError(''); setDraftOpen(true); ownerDrafts.refresh() }}>
             <Icon name="draft" />{draftCountText(ownerDrafts.count)}
           </button>}
           {identity.can_open_order && pageKey !== 'new' && pageKey !== 'orders' &&
             <button className="button primary" onClick={() => go('new')}><Icon name="plus" />{labels.new ?? '开销售单'}</button>}
         </div>
-        {forbidden ? <section className="card" role="alert">
+        {forbidden ? <section className="card" role="alert" aria-busy={refreshingSession || undefined}>
           <h2>无权访问当前内容</h2>
-          <p className="muted">服务端拒绝了本次请求，已清空当前内容并按账号最新权限重算导航。</p>
-          <button type="button" className="button secondary" onClick={() => setForbidden(false)}>重试</button>
+          <p className="muted">服务端拒绝了本次请求，已清空当前内容；正在按账号最新权限重算导航。</p>
+          {forbiddenError && <p className="inline-alert error" role="alert">{forbiddenError}</p>}
+          <button type="button" className="button secondary" disabled={refreshingSession}
+            onClick={retrySession}>{refreshingSession ? '正在更新会话…' : '重试'}</button>
         </section> : <>
           {tabs.length > 1 && pageKey !== 'policies' && <Tabs tabs={tabs} value={activeTab}
             onChange={changeTab} label={pageLabel(pageKey, identity)} idPrefix={pageKey}
@@ -1785,17 +1873,17 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
             onSaved={saved => { setOrderDirty(false); setPage('orders'); open(saved.order.id) }} />}
           {editorMode === 'returned' && <OrderEditor key={'returned-' + returned.order.return_revision}
             returned={returned} customerId={identity.customer_id} {...commonEditor}
-            onCancel={() => leaveOrderContext()} onSaved={() => {
+            onCancel={cancelOrderContext} onSaved={() => {
               setOrderDirty(false); leaveOrderContext(); setReportRefresh(value => value + 1)
             }} />}
           {editorMode === 'repeated' && <OrderEditor key={'repeated-' + repeated.order.id}
             repeated={repeated} customerId={identity.customer_id} canDraft={canDraft} {...commonEditor}
-            onCancel={() => leaveOrderContext()} onSaved={saved => {
+            onCancel={cancelOrderContext} onSaved={saved => {
               setOrderDirty(false); leaveOrderContext(); setPage('orders'); setOrderId(saved.order.id)
             }} />}
-          {editorMode === 'draft' && <OrderEditor key={'draft-' + draft.id} draftEntry={draft}
-            canDraft={canDraft} {...commonEditor}
-            onCancel={() => leaveOrderContext()} onSaved={saved => {
+          {editorMode === 'draft' && <OrderEditor key={draftEditorKey(draft, draftInstance)}
+            draftEntry={draft} canDraft={canDraft} {...commonEditor}
+            onCancel={cancelOrderContext} onSaved={saved => {
               setOrderDirty(false); leaveOrderContext(); setPage('orders'); setOrderId(saved.order.id)
             }} />}
           {orderId && !returned && !repeated && !draft && <OrderDialog key={orderId} id={orderId} identity={identity}
@@ -1804,16 +1892,28 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
             onClose={() => { setOrderId(null); setReportRefresh(value => value + 1) }} />}
           {!orderContextActive && pageKey === 'orders' && <OrderList onOpen={open} refreshKey={reportRefresh} identity={identity} />}
           {!orderContextActive && pageKey === 'price-schemes' && <PriceSchemes identity={identity} useResource={useResource} api={api} />}
-          {!orderContextActive && pageKey === 'reports' && activeTab && <ReportPage key={activeTab} page={activeTab} onOpen={open}
-            refreshKey={reportRefresh} canExportMonthEnd={identity.can_view_rebates} />}
+          {!orderContextActive && pageKey === 'reports' && activeTab && (tabs.length > 1
+            ? <div role="tabpanel" id={'reports-panel-' + activeTab}
+              aria-labelledby={'reports-tab-' + activeTab}>
+              <ReportPage key={activeTab} page={activeTab} onOpen={open}
+                refreshKey={reportRefresh} canExportMonthEnd={identity.can_view_rebates} />
+            </div>
+            : <ReportPage key={activeTab} page={activeTab} onOpen={open}
+              refreshKey={reportRefresh} canExportMonthEnd={identity.can_view_rebates} />)}
           {!orderContextActive && pageKey === 'policies' && activeTab && <CustomerPoliciesPage tab={activeTab}
             onTabChange={next => { setTab(next); setPolicyDirty(false); setReportRefresh(value => value + 1) }}
-            onPolicyDirtyChange={setPolicyDirty}
+            onPolicyDirtyChange={setPolicyDirty} onPolicyBusyChange={setPolicyBusy}
             useResource={useResource} api={api} sessionFetch={sessionFetch} identity={identity} />}
-          {!orderContextActive && pageKey === 'system' && activeTab === 'personnel' && <PersonnelPage
-            api={api} useResource={useResource} identity={identity} />}
-          {!orderContextActive && pageKey === 'system' && activeTab === 'settings' && <ZhibangSettings
-            useResource={useResource} api={api} />}
+          {!orderContextActive && pageKey === 'system' && activeTab === 'personnel' && (tabs.length > 1
+            ? <div role="tabpanel" id="system-panel-personnel" aria-labelledby="system-tab-personnel">
+              <PersonnelPage api={api} useResource={useResource} identity={identity} />
+            </div>
+            : <PersonnelPage api={api} useResource={useResource} identity={identity} />)}
+          {!orderContextActive && pageKey === 'system' && activeTab === 'settings' && (tabs.length > 1
+            ? <div role="tabpanel" id="system-panel-settings" aria-labelledby="system-tab-settings">
+              <ZhibangSettings useResource={useResource} api={api} />
+            </div>
+            : <ZhibangSettings useResource={useResource} api={api} />)}
           {pageKey === 'help' && <HelpManual identity={identity} />}
         </>}
         <footer className="app-footer">
@@ -1824,9 +1924,11 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
     </div>
     <DraftBox open={draftOpen && canDraft} count={ownerDrafts.count} drafts={ownerDrafts.drafts}
       error={ownerDrafts.error} loading={ownerDrafts.loading} actionError={draftActionError}
-      busy={ownerDrafts.loading}
+      busy={ownerDrafts.loading || draftBusy}
       onRetry={() => { setDraftActionError(''); ownerDrafts.refresh() }}
-      onContinue={continueDraft} onDelete={removeDraft} onClose={() => setDraftOpen(false)} />
+      onContinue={continueDraft} onDelete={removeDraft} onClose={() => {
+        invalidateDraftActions(); setDraftOpen(false)
+      }} />
   </div>
 }
 

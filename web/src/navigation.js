@@ -77,6 +77,11 @@ export function pageTabs(key, identity = {}) {
   return (page.tabs ?? []).filter(tab => tab.visible(identity))
 }
 
+/** 页面是否声明了 Tab（普通页零 Tab 是正常状态，不能据此判定失权）。 */
+export function pageDeclaresTabs(key) {
+  return Boolean(pageOf(key)?.tabs?.length)
+}
+
 function firstBusinessPage(identity = {}) {
   const pages = visibleNavigationPages(identity)
   // 未知/失权页面回退首个可用业务页：优先开单，其次订单。

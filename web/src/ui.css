@@ -1052,3 +1052,6 @@
   border: 0 !important;
   white-space: nowrap !important;
 }
+
+/* 用 fieldset 承载档位表单：保存期间一次性禁用内部所有控件，不改变现有网格布局。 */
+.rg-tier-fieldset { border: 0; margin: 0; padding: 0; min-inline-size: 0; }

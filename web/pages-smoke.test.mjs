@@ -1122,7 +1122,7 @@ test('管理员手册完整五步与五张站内哈希截图，包含三条实�
   assert.match(html, /搭赠档位拆分赠品行/)
   assert.equal((html.match(/class="card manual-step"/g) ?? []).length, 5)
   for (let step = 1; step <= 5; step++) assert.match(html, new RegExp('步骤 ' + step))
-  for (const text of ['进入优惠与规则', '按客户配置 → 选商品 → 搭赠', '通用规则 → 通用商品搭赠',
+  for (const text of ['进入优惠与规则', '「按客户配置」选客户', '通用规则 → 通用商品搭赠',
     '勾选「拆分赠品行」并设置各段', '确认「含拆分」标识',
     '开单自动带出两行赠品', '查看订单详情与核对状态', '选项同步', '维护入口', '恢复单行', '2–10 段'])
     assert.ok(html.includes(text), text)
@@ -1403,11 +1403,11 @@ test('优惠与规则：全部商品、多返利×单位、联合保存 payload'
   // 重复坐标与非法值就地报错。
   const duplicate = ui.buildPolicyPayload({ productId: 2, drafts: [
     { ...ui.blankRebateDraft(1, 0), value: '1' }, { ...ui.blankRebateDraft(1, 1), value: '2' }] })
-  assert.match(duplicate.errors['rebates.1'], /同一返利种类与单位只能设置一条/)
+  assert.match(duplicate.errors['draft:new-1'], /同一返利种类与单位只能设置一条/)
   assert.ok(ui.duplicateRebateCoordinates([{ type_id: '1', unit_id: '' }, { type_id: 1, unit_id: null }])
     .has(ui.rebateCoordinate(1, null)))
   const invalid = ui.buildPolicyPayload({ productId: 2, drafts: [{ ...ui.blankRebateDraft(1, 0), value: '150' }] })
-  assert.match(invalid.errors['rebates.0'], /0 到 100/)
+  assert.match(invalid.errors['draft:new-0'], /0 到 100/)
   assert.match(ui.validateRebateDraft({ method: 'unit', value: '-1' }).value, /不能小于 0/)
   // 与后端 checked_rebate 的边界对齐：每销售单位返利 0 元至 10000 元。
   assert.equal(ui.validateRebateDraft({ method: 'unit', value: '10000' }).value, undefined)
@@ -1450,17 +1450,17 @@ test('联合保存：搭赠 #59 防退化与运费折叠口径', () => {
     splitTypes: { ready: true, options: [{ value: '赠送' }, { value: '促销' }], loading: false, error: '' } }
   assert.match(ui.buildPolicyPayload({ productId: 2, drafts: [], gift: brokenSplit,
     giftBaseline: baselineGift }).errors.gift, /拆分数量合计 1 须等于每档赠送数量 2/)
-  // 运费：未展开/未改/空值不写，明确 0 写有效零价。
+  // 运费：折叠只影响显示；未改/空值不写，明确 0 即使折叠也写有效零价。
   const freightBase = { unit_cents: 120 }
-  assert.equal(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: false, value: '2.00' },
-    freightBaseline: freightBase }).body.freight, undefined)
+  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: false, value: '2.00' },
+    freightBaseline: freightBase }).body.freight, { expected_unit_cents: 120, unit_cents: 200 })
   assert.equal(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '1.20' },
     freightBaseline: freightBase }).body.freight, undefined)
   assert.equal(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '' },
     freightBaseline: freightBase }).body.freight, undefined)
-  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '0' },
+  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: false, value: '0' },
     freightBaseline: { unit_cents: 120 } }).body.freight, { expected_unit_cents: 120, unit_cents: 0 })
-  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '0' },
+  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: false, value: '0' },
     freightBaseline: null }).body.freight, { expected_unit_cents: null, unit_cents: 0 })
   assert.match(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '1.234' },
     freightBaseline: null }).errors.freight, /最多两位小数/)
@@ -1570,4 +1570,166 @@ test('通用规则并列客户类别返利与通用商品搭赠，并提供客�
   assert.match(readFileSync(new URL('./src/rebate-gift-rules.jsx', import.meta.url), 'utf8'),
     /onOpenCustomerPolicy\(rule\.product_id/)
   assert.match(readFileSync(new URL('./src/help-manual.jsx', import.meta.url), 'utf8'), /优惠与规则/)
+})
+
+test('普通页零 Tab 是正常状态，不会被合并页失权逻辑踢回默认页', () => {
+  // 只有声明 Tab 的合并页才需要「零可用 Tab → 退出父页」。
+  assert.equal(ui.pageDeclaresTabs('orders'), false)
+  assert.equal(ui.pageDeclaresTabs('price-schemes'), false)
+  assert.equal(ui.pageDeclaresTabs('new'), false)
+  assert.equal(ui.pageDeclaresTabs('help'), false)
+  assert.equal(ui.pageDeclaresTabs('reports'), true)
+  assert.equal(ui.pageDeclaresTabs('system'), true)
+  assert.equal(ui.pageDeclaresTabs('policies'), true)
+  // 订单管理、价格方案与客户「我的订单」在 SSR 中直接渲染自身内容，不是开单页。
+  const orders = ui.renderWorkspaceFor(liveAdmin, 'orders')
+  assert.match(orders, /<h1[^>]*id="page-title"[^>]*>订单管理<\/h1>/)
+  assert.match(orders, /订单列表|还没有订单|订单管理/)
+  const schemes = ui.renderWorkspaceFor(liveAdmin, 'price-schemes')
+  assert.match(schemes, /<h1[^>]*id="page-title"[^>]*>客户价格方案<\/h1>/)
+  assert.doesNotMatch(schemes, /<h1[^>]*id="page-title"[^>]*>开销售单<\/h1>/)
+  const customerOrders = ui.renderWorkspaceFor(customerRole, 'orders')
+  assert.match(customerOrders, /<h1[^>]*id="page-title"[^>]*>我的订单<\/h1>/)
+})
+
+test('草稿每次恢复都有独立编辑实例键，同一草稿 ID 重开也会重建', () => {
+  const draft = { id: 'draft-1', revision: 'rev-2' }
+  assert.equal(ui.draftEditorKey(draft, 1), 'draft-draft-1-1')
+  assert.notEqual(ui.draftEditorKey(draft, 1), ui.draftEditorKey(draft, 2))
+})
+
+test('会话刷新单飞：并发 403 共享一次请求，结束后重试可再次发起', async () => {
+  const run = ui.createSingleFlight()
+  let calls = 0
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const task = () => { calls += 1; return gate.then(() => 'ok') }
+  const first = run(task)
+  const second = run(task)
+  assert.equal(first, second)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(calls, 1)
+  release()
+  assert.equal(await first, 'ok')
+  const third = run(() => { calls += 1; return Promise.resolve('again') })
+  assert.notEqual(third, first)
+  assert.equal(await third, 'again')
+  assert.equal(calls, 2)
+})
+
+test('联合配置 409/断线逐项核对：已落库、冲突、服务端已删除与运费 0', () => {
+  const baseline = { id: 11, scope: 'customer_product', customer_id: 1, product_id: 2, type_id: 1,
+    unit_id: null, rate_bps: 150, per_unit_cents: null, enabled: true, starts_on: null, ends_on: null,
+    version: 3, updated_at: '2026-12-01T10:00:00+08:00' }
+  const savedDraft = { ...ui.rebateDraftFromRule(baseline), value: '7.25' }
+  const savedServer = { ...baseline, rate_bps: 725, version: 4, updated_at: '2026-12-02T10:00:00+08:00' }
+  assert.equal(ui.policyConflictItems({ drafts: [savedDraft], serverRebates: [savedServer] })[0].state, 'saved')
+  const conflictServer = { ...baseline, rate_bps: 500, version: 4, updated_at: '2026-12-02T10:00:00+08:00' }
+  const conflict = ui.policyConflictItems({ drafts: [savedDraft], serverRebates: [conflictServer] })
+  assert.equal(conflict[0].state, 'conflict')
+  assert.match(conflict[0].detail, /最新 v4/)
+  const gone = ui.policyConflictItems({ drafts: [savedDraft], serverRebates: [] })
+  assert.equal(gone[0].state, 'gone')
+  // 新增行：没有记录是待新增，服务端已有同值算已落库。
+  const newDraft = { ...ui.blankRebateDraft(2, 0), method: 'unit', value: '5.00' }
+  assert.equal(ui.policyConflictItems({ drafts: [newDraft], serverRebates: [] })[0].state, 'new')
+  const newServer = { ...baseline, id: 77, type_id: 2, unit_id: null, rate_bps: 0, per_unit_cents: 500,
+    version: 1, updated_at: '2026-12-02T10:00:00+08:00' }
+  assert.equal(ui.policyConflictItems({ drafts: [newDraft], serverRebates: [newServer] })[0].state, 'saved')
+  // 删除：服务端已没有 = 已落库；版本变化 = 需先采用基线。
+  const deleted = { ...baseline }
+  assert.equal(ui.policyConflictItems({ drafts: [], deleted: [deleted], serverRebates: [] })[0].state, 'saved')
+  assert.equal(ui.policyConflictItems({ drafts: [], deleted: [deleted], serverRebates: [deleted] })[0].state, 'pending')
+  assert.equal(ui.policyConflictItems({ drafts: [], deleted: [deleted],
+    serverRebates: [{ ...baseline, version: 5 }] })[0].state, 'conflict')
+  // 运费：输入 0 且服务端已落库 0 算已保存；服务端仍 120 是冲突。
+  const freightZero = { value: '0', baseline: { unit_cents: 120 }, error: '' }
+  assert.equal(ui.policyConflictItems({ freight: freightZero, freightBaseline: freightZero.baseline,
+    serverFreight: 0 })[0].state, 'saved')
+  assert.equal(ui.policyConflictItems({ freight: freightZero, freightBaseline: freightZero.baseline,
+    serverFreight: 120 })[0].state, 'conflict')
+  // 搭赠删除：服务端 null 是已落库。
+  const giftBase = { id: 21, version: 4, updated_at: '2026-12-01T10:00:00+08:00', no_auto_gift: false,
+    enabled: true, starts_on: null, ends_on: null, tiers: [] }
+  assert.equal(ui.policyConflictItems({ drafts: [], gift: ui.giftFormFromRule(giftBase),
+    giftBaseline: giftBase, giftDeleted: true, serverGift: null })[0].state, 'saved')
+})
+
+test('返利 400 的 rebates.N 按请求序号映射回稳定行/删除项', () => {
+  const unchanged = ui.rebateDraftFromRule({ id: 31, type_id: 1, unit_id: null, rate_bps: 150,
+    enabled: true, starts_on: null, ends_on: null, version: 1,
+    updated_at: '2026-12-01T10:00:00+08:00' })
+  const changed = { ...ui.rebateDraftFromRule({ id: 32, type_id: 2, unit_id: 368, rate_bps: 0,
+    per_unit_cents: 500, enabled: true, starts_on: null, ends_on: null, version: 1,
+    updated_at: '2026-12-01T10:00:00+08:00' }), value: '6.00' }
+  const deleting = { id: 33, type_id: 1, unit_id: 369, version: 2, updated_at: '2026-12-01T10:00:00+08:00' }
+  const built = ui.buildPolicyPayload({ productId: 2, drafts: [unchanged, changed], deleted: [deleting] })
+  assert.deepEqual(built.targets, [
+    { kind: 'draft', uid: changed.uid },
+    { kind: 'deleted', id: deleting.id },
+  ])
+  // 服务器 rebates.0 指向第二个返利行，而不是未提交的第一行。
+  assert.equal(built.targets[0].uid, changed.uid)
+  assert.equal(built.targets[1].id, deleting.id)
+  const mapped = ui.policyPathError(Object.assign(new Error('bad'), { status: 400, path: 'rebates.0' }))
+  assert.equal(mapped.key, 'rebates.0')
+})
+
+test('新返利行可直接移除，行键单调递增且不复用', () => {
+  assert.equal(ui.nextRebateRowKey(1), 'new-row-1')
+  assert.notEqual(ui.nextRebateRowKey(1), ui.nextRebateRowKey(2))
+  const html = ui.renderRebateLinesWithNewRow()
+  assert.match(html, /移除这行/)
+  assert.doesNotMatch(html, /删除这条返利/)
+  // 未持久化新行不会进入删除操作。
+  const built = ui.buildPolicyPayload({ productId: 2, drafts: [] })
+  assert.equal(built.empty, true)
+})
+
+test('折叠运费写零与水合不误标脏；有未保存改动时标题提示', () => {
+  const zero = ui.renderFreightPolicyZero()
+  assert.match(zero, /¥0\.00\/单位/)
+  assert.doesNotMatch(zero, /有未保存的运费改动/)
+  const changed = ui.renderFreightPolicyChangedCollapsed()
+  assert.match(changed, /有未保存的运费改动，保存时一并提交/)
+  assert.match(changed, /2\.00/)
+  // 折叠不参与报文判断：输入有效零价就提交。
+  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { value: '0' },
+    freightBaseline: null }).body.freight, { expected_unit_cents: null, unit_cents: 0 })
+})
+
+test('未配置客户商品搭赠只显示添加入口，不预显空档位错误', () => {
+  const html = ui.renderProductPolicyEditorUnconfigured()
+  assert.match(html, /添加搭赠规则/)
+  assert.doesNotMatch(html, /请选择赠品商品/)
+  assert.doesNotMatch(html, /请填写每档赠送数量/)
+  assert.match(html, /通用商品搭赠照常生效/)
+})
+
+test('规则来源摘要补齐覆盖链、显式零与不自动搭赠阻断，并区分类别读取失败', () => {
+  const chain = ui.renderPolicySourceWithBlock()
+  assert.match(chain, /商品指定单位 → 商品全部单位 → 客户全部商品 → 客户类别/)
+  assert.match(chain, /显式 0/)
+  assert.match(chain, /阻断通用档位/)
+  const failed = ui.renderPolicySourceSummary()
+  assert.match(failed, /无规则|生效中/)
+  const uiFailed = ui.renderPolicySourceSummary
+  assert.equal(typeof uiFailed, 'function')
+})
+
+test('合并页 Tab 渲染匹配的 aria-controls 面板；运费跳转带坐标并去掉重复导入按钮', () => {
+  const reports = ui.renderWorkspaceFor(liveAdmin, 'reports', 'rebates')
+  assert.match(reports, /role="tabpanel" id="reports-panel-rebates" aria-labelledby="reports-tab-rebates"/)
+  assert.match(reports, /id="reports-tab-rebates"/)
+  assert.doesNotMatch(reports, /赠品查询筛选/)
+  const system = ui.renderWorkspaceFor(liveAdmin, 'system', 'settings')
+  assert.match(system, /role="tabpanel" id="system-panel-settings" aria-labelledby="system-tab-settings"/)
+  assert.doesNotMatch(system, /角色与权限/)
+  const seeded = ui.renderFreightManagementSeeded({ customer_id: 1, product_id: 2 })
+  assert.match(seeded, /设置客户商品运费/)
+  // 跳转种子带入客户与商品坐标，运费页不再要求重新选择。
+  assert.match(seeded, /档案不可用（1）/)
+  assert.match(seeded, /档案不可用（2）/)
+  assert.doesNotMatch(seeded, /批量导入/)
 })

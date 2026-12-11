@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { adoptConfirmText, customerDisplayName, manualRecordRow, productDisplayName } from './freight-records.js'
 import { FreightImportDialog } from './freight-import.jsx'
@@ -7,11 +7,14 @@ const rulePath = '/admin/freight'
 const manualPath = '/admin/freight/manual'
 const price = cents => (cents / 100).toFixed(2)
 
-export function FreightManagement({ api, useResource, sessionFetch }) {
-  const [customer, setCustomer] = useState('')
-  const [product, setProduct] = useState('')
+const seedValue = (input, key) => input?.[key] === null || input?.[key] === undefined
+  ? '' : String(input[key])
+
+export function FreightManagement({ api, useResource, sessionFetch, initialFilters = null, embedded = false }) {
+  const [customer, setCustomer] = useState(() => seedValue(initialFilters, 'customer_id'))
+  const [product, setProduct] = useState(() => seedValue(initialFilters, 'product_id'))
   const [amount, setAmount] = useState('')
-  const [filters, setFilters] = useState({})
+  const [filters, setFilters] = useState(() => initialFilters ?? {})
   const [offset, setOffset] = useState(0)
   const [recordsOffset, setRecordsOffset] = useState(0)
   const [refresh, setRefresh] = useState(0)
@@ -19,6 +22,14 @@ export function FreightManagement({ api, useResource, sessionFetch }) {
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [importOpen, setImportOpen] = useState(false)
+  // 从客户×商品联合配置跳进来时带入精确坐标；先显示该组合的运费规则。
+  useEffect(() => {
+    if (!initialFilters) return
+    setCustomer(seedValue(initialFilters, 'customer_id'))
+    setProduct(seedValue(initialFilters, 'product_id'))
+    setFilters({ ...initialFilters })
+    setOffset(0)
+  }, [initialFilters?.customer_id, initialFilters?.product_id])
   const query = new URLSearchParams({ ...filters, offset })
   const { value: page, error: listError } = useResource(`${rulePath}?${query}`, refresh)
   // 手动录入记录：开单时手填的每单位运费，可一键采纳成正式规则（Issue #25）。
@@ -96,8 +107,8 @@ export function FreightManagement({ api, useResource, sessionFetch }) {
           </div>
           <div className="rule-actions">
             <button className="button primary" type="submit">保存运费规则</button>
-            <button className="button secondary" type="button" disabled={busy}
-              onClick={() => setImportOpen(true)}>批量导入</button>
+            {!embedded && <button className="button secondary" type="button" disabled={busy}
+              onClick={() => setImportOpen(true)}>批量导入</button>}
             <button className="button secondary" type="button" disabled={!customer && !product}
               onClick={() => filter({ ...(customer && { customer_id: customer }), ...(product && { product_id: product }) })}>按所选档案筛选</button>
             {Object.keys(filters).length > 0 && <button className="button secondary" type="button"
@@ -163,10 +174,10 @@ export function FreightManagement({ api, useResource, sessionFetch }) {
           onClick={() => setRecordsOffset(manualPage.next_offset)}>下一页</button>
       </div>}
     </section>
-    <FreightImportDialog open={importOpen} onClose={() => setImportOpen(false)} api={api}
+    {!embedded && <FreightImportDialog open={importOpen} onClose={() => setImportOpen(false)} api={api}
       sessionFetch={sessionFetch} disabled={busy} onImported={() => {
         setRefresh(value => value + 1)
         setNotice('批量导入完成，运费规则清单已刷新。')
-      }} />
+      }} />}
   </div>
 }
