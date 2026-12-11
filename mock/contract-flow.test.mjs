@@ -938,6 +938,8 @@ test('bridged detail columns round-trip and drop detection', {
 // 智邦升级后的真实回读形状：contract/detail 明细不再返回发送侧固定键 productUnitName，
 // Unit 变成与名称不同的单位 ID，单位名称只在 UnitName。本用例把 mock 切到该形状后
 // 提交带非零整单优惠的合同，验证关联核对读的是 UnitName（旧读法会 409），
+// 两行同为商品 1（同编码、仅数量/业务类型不同）且回读顺序与提交相反，
+// 按数量定位实际 row_id 校验各列，避免按编码回退蒙混错配（旧 Bridge 单位读法会写反）。
 // 并核验 4102 / 4089 / 4090–4093 的 Bridge 补写仍按行落到正确明细行。
 test('upgraded contract detail shape keeps discount linking and bridged rows per line', {
   skip: skipFullRun,
@@ -945,7 +947,7 @@ test('upgraded contract detail shape keeps discount linking and bridged rows per
   const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
   const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
   const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
-  // 只在本用例内切换形状，结束后恢复默认夹具，避免影响其它用例。
+  // 只在本用例内切换形状（升级态回读含倒序），finally 恢复默认夹具，避免影响其它用例。
   const shape = await ok(mock, '/__test/upgrade-detail-shape?on=1')
   assert.equal(shape.body.upgraded, true)
   try {
@@ -956,7 +958,7 @@ test('upgraded contract detail shape keeps discount linking and bridged rows per
       freight_mode: '公司承担客户代付',
       items: [
         { product_id: 1, quantity: 9, business_type: '正常', row_key: 'upgrade-sale', freight_unit_cents: 125 },
-        { product_id: 3, quantity: 2, business_type: '赠送', row_key: 'upgrade-gift' },
+        { product_id: 1, quantity: 2, business_type: '赠送', row_key: 'upgrade-gift' },
       ],
       remark: '升级后详情形状联调', logistics_company: '顺丰速运',
       delivery_method: 'delivery', address: '苏州模拟收货点',
@@ -987,18 +989,41 @@ test('upgraded contract detail shape keeps discount linking and bridged rows per
       assert.notEqual(row.Unit, row.UnitName)
     }
     // 非零整单优惠按 UnitName 关联成功，逐行优惠金额与发送报文一致。
+    // 回读顺序与提交相反且两行同编码：按数量把回读行与发送行配对后比较金额。
     const sent = JSON.parse((await ok(mock, '/__test/last-contract-add')).body.body.contractList)
-    assert.deepEqual(
-      detail.contractlist.map(row => Math.round(Number(row.concessions) * 100)),
-      sent.map(row => Math.round(row.Concessions * 100)))
+    assert.deepEqual(sent.map(row => row.Num), [9, 2])
+    assert.deepEqual(detail.contractlist.map(row => row.num1), [2, 9])
+    const sentCentsByQuantity = new Map(sent.map(row =>
+      [row.Num, Math.round(row.Concessions * 100)]))
+    for (const row of detail.contractlist) {
+      assert.equal(Math.round(Number(row.concessions) * 100),
+        sentCentsByQuantity.get(Number(row.num1)), JSON.stringify(row))
+    }
     assert.equal(Math.round(detail.contractlist.reduce((sum, row) =>
       sum + Number(row.concessions) * 100, 0)), 1000)
 
     const saleQuote = quote.lines.find(line => line.product_id === 1 && !line.gift)
-    const giftQuote = quote.lines.find(line => line.product_id === 3 && line.gift)
-    const saleRow = detail.contractlist.find(row => row.Order1 === 'DEMO-001')
-    const giftRow = detail.contractlist.find(row => row.Order1 === 'DEMO-003')
+    const giftQuote = quote.lines.find(line => line.product_id === 1 && line.gift)
+    // 同编码两行不能按 Order1 区分：按数量定位实际 row_id，赠品行（2）排在回读首位、
+    // 正常行（9）在后，row_id 与提交顺序相反；旧 Bridge 配对（读 Unit 单位 ID）会写反。
+    const saleRow = detail.contractlist.find(row => Number(row.num1) === 9)
+    const giftRow = detail.contractlist.find(row => Number(row.num1) === 2)
     assert.ok(saleRow && giftRow, JSON.stringify(detail.contractlist))
+    assert.equal(saleRow.Order1, 'DEMO-001')
+    assert.equal(giftRow.Order1, 'DEMO-001')
+    assert.notEqual(saleRow.Id, giftRow.Id)
+    assert.ok(detail.contractlist[0].Id === giftRow.Id && detail.contractlist[1].Id === saleRow.Id,
+      JSON.stringify(detail.contractlist.map(row => row.Id)))
+    // 按实际 row_id 核 Bridge 补写落点（last-detail-save 按行 ID 记录）。
+    const savedRows = (await ok(mock, '/__test/last-detail-save')).body.rows
+    const savedById = new Map(savedRows.map(row => [String(row.id), row]))
+    assert.ok(savedById.get(String(saleRow.Id)) && savedById.get(String(giftRow.Id)),
+      JSON.stringify(savedRows))
+    assert.equal(savedById.get(String(saleRow.Id))?.sysIcusIInheritIdIidI4102, '正常')
+    assert.equal(savedById.get(String(giftRow.Id))?.sysIcusIInheritIdIidI4102, '赠送')
+    assert.equal(savedById.get(String(saleRow.Id))?.sysIcusIInheritIdIidI4090, '1.25')
+    assert.equal(savedById.get(String(saleRow.Id))?.sysIcusIInheritIdIidI4091, '11.25')
+    assert.equal(savedById.get(String(giftRow.Id))?.sysIcusIInheritIdIidI4089, '手工赠送')
     const cents = value => (value / 100).toFixed(2)
     // 业务类型与优惠政策按行走，赠品行与正常行各自落自己的值。
     assert.equal(saleRow.sysIcusIInheritIdIidI4102, '正常')

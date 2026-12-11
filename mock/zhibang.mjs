@@ -526,7 +526,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         Intro2: contract.remark,
         InvoiceMode: String(contract.invoiceMode),
         ...contract.policy, ...contract.headerFields,
-        contractlist: contract.items.map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => {
+        // 升级态回读顺序与提交顺序相反，用于验证按数量/单位配对行 ID；关闭开关恢复提交顺序。
+        contractlist: (upgradeDetailIsOn ? [...contract.items].reverse() : contract.items)
+          .map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => {
           const row = {
             ...line,
             Id: line.Id, Ord: contract.id,

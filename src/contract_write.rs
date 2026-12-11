@@ -1660,8 +1660,8 @@ const SENT_DETAIL_UNIT_KEY: &str = "productUnitName";
 enum UnitKey<'a> {
     /// `contract/add` 报文：单位名称固定写在 [`SENT_DETAIL_UNIT_KEY`]。
     Sent,
-    /// `contract/detail` 回读：默认 `UnitName`（旧实例回退 `Unit`）；
-    /// 显式自定义列只读该键。
+    /// `contract/detail` 回读：默认 `UnitName`（仅缺失/非字符串时回退旧实例的
+    /// `Unit` 文本）；显式自定义列只读该键。
     Detail(&'a str),
 }
 
@@ -1671,6 +1671,10 @@ enum UnitKey<'a> {
 /// 非字符串（数字/布尔/对象/数组）、空串或纯空白一律返回 `None`，由调用方保持
 /// 严格核对的 409 门禁。**禁止**回退到 `UnitName` / `productUnitName` / `Unit`——
 /// 别名恰好等于发送单位时，回退会把父提交的拒绝关联放宽成通过。
+///
+/// 默认映射（未配置或配置为 `UnitName`）：`UnitName` 已存在且为字符串时只读它，
+/// 空串/纯空白返回 `None` 保持 409，不回退 `Unit`（与基线门禁一致）；仅当
+/// `UnitName` 缺失或非字符串（`null`/数字等）才回退旧实例的 `Unit` 文本。
 fn unit_text<'a>(line: &'a Value, key: UnitKey<'_>) -> Option<&'a str> {
     match key {
         UnitKey::Sent => clean_text(&line[SENT_DETAIL_UNIT_KEY]).filter(|text| !text.is_empty()),
@@ -1679,10 +1683,16 @@ fn unit_text<'a>(line: &'a Value, key: UnitKey<'_>) -> Option<&'a str> {
             if !unit_key.is_empty() && unit_key != DEFAULT_DETAIL_UNIT_KEY {
                 return clean_text(&line[unit_key]).filter(|text| !text.is_empty());
             }
-            // 默认/遗留详情映射：先读升级后的 `UnitName`，旧实例只有 `Unit` 文本时回退。
-            clean_text(&line[DEFAULT_DETAIL_UNIT_KEY])
-                .filter(|text| !text.is_empty())
-                .or_else(|| clean_text(&line["Unit"]).filter(|text| !text.is_empty()))
+            // 默认/遗留详情映射：`UnitName` 已存在且为字符串时只读它（空串/纯空白
+            // 返回 None，不回退 `Unit`，保持 409 门禁）；仅缺失或非字符串时才回退
+            // 旧实例只有 `Unit` 文本的读法（与基线 `and_then(Value::as_str)` 一致）。
+            match line.get(DEFAULT_DETAIL_UNIT_KEY) {
+                Some(Value::String(text)) => {
+                    let text = text.trim();
+                    (!text.is_empty()).then_some(text)
+                }
+                _ => clean_text(&line["Unit"]).filter(|text| !text.is_empty()),
+            }
         }
     }
 }
@@ -3776,6 +3786,57 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.0.as_u16(), 409, "{configured:?}");
             assert!(error.1.contains("商品、单位"), "{}", error.1);
+
+            // UnitName 已存在但为空串/纯空白时不回退到 Unit（即使 Unit 等于发送单位
+            // 也保持 409 门禁，与基线一致）；行签名与优惠签名都必须拒绝。
+            for blank in ["", " \t ", "   "] {
+                let mut blank_detail = contract_detail("12.000000000000");
+                blank_detail["contractlist"][0]["Unit"] = json!("公斤");
+                blank_detail["contractlist"][0]["UnitName"] = json!(blank);
+                assert_eq!(
+                    super::line_signatures(
+                        &blank_detail["contractlist"],
+                        ["Order1", "Type1", "num1", "priceAfterTax", "InvoiceType"],
+                        super::UnitKey::Detail(settings.detail_unit_key()),
+                    ),
+                    None,
+                    "{configured:?} UnitName={blank:?} 不得回退 Unit"
+                );
+                assert_eq!(
+                    super::discount_signatures(
+                        &blank_detail["contractlist"],
+                        "concessions",
+                        super::UnitKey::Detail(settings.detail_unit_key()),
+                    ),
+                    None,
+                    "{configured:?} UnitName={blank:?} 优惠签名不得回退 Unit"
+                );
+                let error = settings
+                    .verify(&blank_detail, &request, 1200, None)
+                    .unwrap_err();
+                assert_eq!(error.0.as_u16(), 409, "{configured:?} UnitName={blank:?}");
+                assert!(error.1.contains("商品、单位"), "{}", error.1);
+            }
+
+            // UnitName 缺失或非字符串时才回退 Unit（基线 as_str 既有行为）；
+            // 带首尾空白的正确单位名 trim 后正常通过。缺键回退已在上面覆盖。
+            for value in [Value::Null, json!(358), json!(true)] {
+                let mut fallback = contract_detail("12.000000000000");
+                fallback["contractlist"][0]["Unit"] = json!("公斤");
+                fallback["contractlist"][0]["UnitName"] = value;
+                assert!(
+                    settings.verify(&fallback, &request, 1200, None).is_ok(),
+                    "{configured:?} UnitName 非字符串时应回退 Unit"
+                );
+            }
+            {
+                let mut spaced = contract_detail("12.000000000000");
+                spaced["contractlist"][0]["UnitName"] = json!(" 公斤 ");
+                assert!(
+                    settings.verify(&spaced, &request, 1200, None).is_ok(),
+                    "{configured:?} UnitName 带首尾空白应 trim 后通过"
+                );
+            }
 
             // 非零整单优惠：单位按 UnitName 命中时通过，金额不一致仍 409。
             request["contractList"][0]["Concessions"] = json!(1.2);

@@ -193,6 +193,8 @@ test('upgraded contract detail shape drops productUnitName and uses unit ids', (
   const detail = post(paths.contractDetail, { ord }, headers).body.Data
   assert.deepEqual(detail.contractlist.map(line => line.Unit), ['358', '358'])
   assert.deepEqual(detail.contractlist.map(line => line.UnitName), ['箱', '箱'])
+  // 升级态详情顺序与提交相反（提交为 Num 10、2，回读为 2、10）。
+  assert.deepEqual(detail.contractlist.map(line => line.num1), [2, 10])
   assert(detail.contractlist.every(line => !Object.hasOwn(line, 'productUnitName')))
   // 关闭开关恢复默认夹具形状：Unit 和 UnitName 都是名称，productUnitName 仍在。
   handle.setUpgradeDetailShape(false)
@@ -200,5 +202,6 @@ test('upgraded contract detail shape drops productUnitName and uses unit ids', (
   assert.equal(legacy.contractlist[0].Unit, '箱')
   assert.equal(legacy.contractlist[0].UnitName, '箱')
   assert.equal(legacy.contractlist[0].productUnitName, '箱')
+  assert.equal(legacy.contractlist[0].num1, 10)
   assert.equal(handle.upgradeDetailShape(), false)
 })
