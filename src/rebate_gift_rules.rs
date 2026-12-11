@@ -3,11 +3,12 @@ use axum::{
     Json,
     extract::{FromRequest, Path, Query, Request, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 严格 JSON 提取器：把 axum 默认的英文 422/400 反序列化错误映射成中文 400。
 /// 拆分档位等结构由强类型字段解析，`quantity: 1.5` 这类错误必须返回可读中文
@@ -1319,9 +1320,15 @@ pub(super) async fn save_rebate(
         starts_on: parse_date(input.starts_on, "生效日期")?,
         ends_on: parse_date(input.ends_on, "截止日期")?,
     };
-    let mut conn = state.db.acquire().await?;
-    let id = upsert_rebate(&mut conn, save, &user.username, "manual").await?;
-    let mut row = rebate_row(&mut conn, id).await?;
+    // 单条保存是「读现有版本 + 写新版本 + 审计」多条语句，包进短写事务（BEGIN IMMEDIATE），
+    // 避免与聚合端点或其它入口交错后生成重复版本/错位审计。名称回填在释放连接后做。
+    let mut row = {
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let id = upsert_rebate(&mut tx, save, &user.username, "manual").await?;
+        let row = rebate_row(&mut tx, id).await?;
+        tx.commit().await?;
+        row
+    };
     let customer_ids = row.customer_id.into_iter().collect::<Vec<_>>();
     let product_ids = row.product_id.into_iter().collect::<Vec<_>>();
     let names = resolve_names(&state, &customer_ids, &product_ids).await;
@@ -1364,9 +1371,14 @@ pub(super) async fn save_gift(
     // 该 helper 会经连接池读写 system_settings，持有写连接时调用可能耗尽连接池。
     checked_gift(&mut save)?;
     super::validate_gift_split_options(&state, &save.tiers, save.enabled).await?;
-    let mut conn = state.db.acquire().await?;
-    let id = upsert_gift(&mut conn, save, &user.username, "manual").await?;
-    let mut row = gift_row(&mut conn, id).await?;
+    // 单条保存同样是读现有版本 + 写 + 审计的多语句，包进短写事务。
+    let mut row = {
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let id = upsert_gift(&mut tx, save, &user.username, "manual").await?;
+        let row = gift_row(&mut tx, id).await?;
+        tx.commit().await?;
+        row
+    };
     let customer_ids = row.customer_id.into_iter().collect::<Vec<_>>();
     let product_ids = distinct_ids(
         std::iter::once(row.product_id).chain(row.tiers.iter().map(|tier| tier.gift_product_id)),
@@ -1382,7 +1394,10 @@ pub(super) async fn remove_rebate(
     Path(id): Path<i64>,
 ) -> Result<StatusCode> {
     rules::require_admin(user.clone())?;
-    delete_rebate(&mut *db.acquire().await?, id, &user.username).await?;
+    // 删除也要读版本再删 + 审计，包进短写事务，避免与聚合端点交错。
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    delete_rebate(&mut tx, id, &user.username).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1392,8 +1407,586 @@ pub(super) async fn remove_gift(
     Path(id): Path<i64>,
 ) -> Result<StatusCode> {
     rules::require_admin(user.clone())?;
-    delete_gift(&mut *db.acquire().await?, id, &user.username).await?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    delete_gift(&mut tx, id, &user.username).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- 客户优惠组合保存：单一 SQLite 事务聚合返利 / 搭赠 / 运费 ----
+
+/// 已读基线：`id + version + updated_at` 三字段一起比对（表是 `INTEGER PRIMARY KEY`，
+/// 删除后 ID 可能被重用，只看 ID 会把新行当成旧行）。
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Stamp {
+    id: i64,
+    version: i64,
+    updated_at: String,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum OpKind {
+    Save,
+    Delete,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RebateValue {
+    rate_bps: i64,
+    per_unit_cents: Option<i64>,
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PolicyRebateOp {
+    type_id: i64,
+    unit_id: Option<i64>,
+    op: OpKind,
+    expected: Option<Stamp>,
+    value: Option<RebateValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GiftValue {
+    no_auto_gift: bool,
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+    tiers: Vec<Tier>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PolicyGiftOp {
+    op: OpKind,
+    expected: Option<Stamp>,
+    value: Option<GiftValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PolicyFreight {
+    expected_unit_cents: Option<i64>,
+    unit_cents: i64,
+}
+
+/// `product_id` 必须显式出现：`Option<i64>` 字段缺省时 serde 会当 `None`，
+/// 那样商品级保存漏传字段会被静默写成「客户全部商品」返利，所以用非 Option 的包装强制要求。
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum RequiredProductId {
+    All,
+    Product(i64),
+}
+
+/// 组合保存请求：坐标由路径 `customer_id` 与 `product_id` 推导，客户端不传 scope/actor/source。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CustomerPolicyInput {
+    product_id: RequiredProductId,
+    #[serde(default)]
+    rebates: Vec<PolicyRebateOp>,
+    #[serde(default)]
+    gift: Option<PolicyGiftOp>,
+    #[serde(default)]
+    freight: Option<PolicyFreight>,
+}
+
+#[derive(Serialize)]
+pub(super) struct PolicyRebateResult {
+    type_id: i64,
+    unit_id: Option<i64>,
+    rule: Option<RebateRuleRow>,
+}
+
+#[derive(Serialize)]
+pub(super) struct CustomerPolicyResponse {
+    customer_id: i64,
+    product_id: Option<i64>,
+    rebates: Vec<PolicyRebateResult>,
+    /// 外层 None = 本次未操作搭赠（字段省略）；Some(None) = 删除后为 null。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gift: Option<Option<GiftRuleRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    freight: Option<super::freight::RateView>,
+}
+
+fn checked_stamp(stamp: &Stamp) -> Result<()> {
+    if !rules::valid_id(stamp.id)
+        || stamp.version < 1
+        || stamp.updated_at.trim().is_empty()
+        || stamp.updated_at.chars().count() > 64
+        || stamp.updated_at.chars().any(char::is_control)
+    {
+        return Err(Error::bad("基线版本无效，请重新读取后再保存"));
+    }
+    Ok(())
+}
+
+/// 组合保存的已校验、已归一化操作。校验全部发生在借写连接之前。
+struct PreparedPolicies {
+    product_id: Option<i64>,
+    rebates: Vec<PreparedRebate>,
+    gift: Option<PreparedGift>,
+    freight: Option<PolicyFreight>,
+}
+
+struct PreparedRebate {
+    type_id: i64,
+    unit_id: Option<i64>,
+    action: PreparedAction<RebateSave>,
+}
+
+struct PreparedGift {
+    action: PreparedAction<GiftSave>,
+}
+
+/// 保存携带已归一的值，删除携带已读基线行 ID。
+enum PreparedAction<S> {
+    Save { expected: Option<Stamp>, value: S },
+    Delete { expected: Stamp, id: i64 },
+}
+
+fn rebate_stamp_sql(scope: &str) -> &'static str {
+    match scope {
+        "customer_all" => {
+            "SELECT id,version,updated_at FROM rebate_rules
+             WHERE scope='customer_all' AND customer_id=? AND type_id=1"
+        }
+        _ => {
+            "SELECT id,version,updated_at FROM rebate_rules
+             WHERE scope='customer_product' AND customer_id=? AND product_id=? AND type_id=?
+             AND COALESCE(unit_id,0)=COALESCE(?,0)"
+        }
+    }
+}
+
+async fn rebate_stamp(
+    conn: &mut SqliteConnection,
+    scope: &str,
+    customer_id: i64,
+    product_id: Option<i64>,
+    type_id: i64,
+    unit_id: Option<i64>,
+) -> Result<Option<Stamp>> {
+    let row = if scope == "customer_all" {
+        sqlx::query_as::<_, (i64, i64, String)>(rebate_stamp_sql(scope))
+            .bind(customer_id)
+            .fetch_optional(&mut *conn)
+            .await?
+    } else {
+        sqlx::query_as::<_, (i64, i64, String)>(rebate_stamp_sql(scope))
+            .bind(customer_id)
+            .bind(product_id)
+            .bind(type_id)
+            .bind(unit_id)
+            .fetch_optional(&mut *conn)
+            .await?
+    };
+    Ok(row.map(|(id, version, updated_at)| Stamp {
+        id,
+        version,
+        updated_at,
+    }))
+}
+
+async fn gift_stamp(
+    conn: &mut SqliteConnection,
+    customer_id: i64,
+    product_id: i64,
+) -> Result<Option<Stamp>> {
+    let row = sqlx::query_as::<_, (i64, i64, String)>(
+        "SELECT id,version,updated_at FROM gift_rules_v2
+         WHERE scope='customer' AND customer_id=? AND product_id=?",
+    )
+    .bind(customer_id)
+    .bind(product_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(id, version, updated_at)| Stamp {
+        id,
+        version,
+        updated_at,
+    }))
+}
+
+fn same_stamp(current: Option<&Stamp>, expected: Option<&Stamp>) -> bool {
+    match (current, expected) {
+        (None, None) => true,
+        (Some(current), Some(expected)) => {
+            current.id == expected.id
+                && current.version == expected.version
+                && current.updated_at == expected.updated_at
+        }
+        _ => false,
+    }
+}
+
+fn conflict_at(path: &str, message: &str) -> Error {
+    Error::conflict(message).at(path)
+}
+
+/// 归一 + 校验全部段：空操作、重复返利坐标、scope 不匹配、非法 ID/金额/日期都在这里
+/// 400；不触碰数据库连接。
+fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<PreparedPolicies> {
+    let product_id = match input.product_id {
+        RequiredProductId::All => None,
+        RequiredProductId::Product(id) => Some(id),
+    };
+    if let Some(product_id) = product_id
+        && !rules::valid_id(product_id)
+    {
+        return Err(Error::bad("请输入有效的销售商品 ID").at("product_id"));
+    }
+    if input.rebates.is_empty() && input.gift.is_none() && input.freight.is_none() {
+        return Err(Error::bad("请至少提交一项规则修改"));
+    }
+    let coordinate_product = match product_id {
+        Some(product_id) => product_id,
+        None => {
+            // 客户全部商品范围没有商品坐标：只接受 `type_id=1, unit_id=null` 的返利。
+            if input.gift.is_some() {
+                return Err(Error::bad("客户全部商品范围不支持搭赠，请先选择商品").at("gift"));
+            }
+            if input.freight.is_some() {
+                return Err(Error::bad("客户全部商品范围不支持运费，请先选择商品").at("freight"));
+            }
+            if let Some((index, _)) = input
+                .rebates
+                .iter()
+                .enumerate()
+                .find(|(_, op)| op.type_id != rebate_types::NORMAL || op.unit_id.is_some())
+            {
+                return Err(Error::bad("客户全部商品只支持正常返利（不绑定销售单位）")
+                    .at(&format!("rebates.{index}")));
+            }
+            0
+        }
+    };
+    let mut seen = HashSet::new();
+    let mut rebates = Vec::with_capacity(input.rebates.len());
+    for (index, op) in input.rebates.into_iter().enumerate() {
+        let path = format!("rebates.{index}");
+        if !rules::valid_id(op.type_id) || op.unit_id.is_some_and(|unit_id| unit_id <= 0) {
+            return Err(Error::bad("返利种类或销售单位无效").at(&path));
+        }
+        if !seen.insert((op.type_id, op.unit_id)) {
+            return Err(Error::bad("同一返利种类与销售单位只能提交一次").at(&path));
+        }
+        let action = match op.op {
+            OpKind::Save => {
+                let value = op
+                    .value
+                    .ok_or_else(|| Error::bad("保存返利规则须提供规则内容").at(&path))?;
+                if let Some(expected) = op.expected.as_ref() {
+                    checked_stamp(expected).map_err(|error| error.at(&path))?;
+                }
+                let save = RebateSave {
+                    scope: if product_id.is_some() {
+                        "customer_product".into()
+                    } else {
+                        "customer_all".into()
+                    },
+                    category: None,
+                    customer_id: Some(customer_id),
+                    product_id,
+                    unit_id: op.unit_id,
+                    type_id: op.type_id,
+                    rate_bps: value.rate_bps,
+                    per_unit_cents: value.per_unit_cents,
+                    enabled: value.enabled,
+                    starts_on: parse_date(value.starts_on, "生效日期")
+                        .map_err(|error| error.at(&path))?,
+                    ends_on: parse_date(value.ends_on, "截止日期")
+                        .map_err(|error| error.at(&path))?,
+                };
+                checked_rebate(&save).map_err(|error| error.at(&path))?;
+                PreparedAction::Save {
+                    expected: op.expected,
+                    value: save,
+                }
+            }
+            OpKind::Delete => {
+                if op.value.is_some() {
+                    return Err(Error::bad("删除返利规则不能同时提交规则内容").at(&path));
+                }
+                let expected = op
+                    .expected
+                    .ok_or_else(|| Error::bad("删除返利规则须提供已读基线版本").at(&path))?;
+                checked_stamp(&expected).map_err(|error| error.at(&path))?;
+                PreparedAction::Delete {
+                    id: expected.id,
+                    expected,
+                }
+            }
+        };
+        rebates.push(PreparedRebate {
+            type_id: op.type_id,
+            unit_id: op.unit_id,
+            action,
+        });
+    }
+    let gift = input
+        .gift
+        .map(|op| -> Result<PreparedGift> {
+            let action = match op.op {
+                OpKind::Save => {
+                    let value = op
+                        .value
+                        .ok_or_else(|| Error::bad("保存搭赠规则须提供规则内容").at("gift"))?;
+                    if let Some(expected) = op.expected.as_ref() {
+                        checked_stamp(expected).map_err(|error| error.at("gift"))?;
+                    }
+                    let mut save = GiftSave {
+                        scope: "customer".into(),
+                        customer_id: Some(customer_id),
+                        product_id: coordinate_product,
+                        no_auto_gift: value.no_auto_gift,
+                        enabled: value.enabled,
+                        starts_on: parse_date(value.starts_on, "生效日期")
+                            .map_err(|error| error.at("gift"))?,
+                        ends_on: parse_date(value.ends_on, "截止日期")
+                            .map_err(|error| error.at("gift"))?,
+                        tiers: value.tiers,
+                    };
+                    checked_gift(&mut save).map_err(|error| error.at("gift"))?;
+                    PreparedAction::Save {
+                        expected: op.expected,
+                        value: save,
+                    }
+                }
+                OpKind::Delete => {
+                    if op.value.is_some() {
+                        return Err(Error::bad("删除搭赠规则不能同时提交规则内容").at("gift"));
+                    }
+                    let expected = op
+                        .expected
+                        .ok_or_else(|| Error::bad("删除搭赠规则须提供已读基线版本").at("gift"))?;
+                    checked_stamp(&expected).map_err(|error| error.at("gift"))?;
+                    PreparedAction::Delete {
+                        id: expected.id,
+                        expected,
+                    }
+                }
+            };
+            Ok(PreparedGift { action })
+        })
+        .transpose()?;
+    if let Some(freight) = input.freight.as_ref()
+        && !(0..=1_000_000).contains(&freight.unit_cents)
+    {
+        return Err(Error::bad("每单位运费须为 0 至 10000 元").at("freight"));
+    }
+    Ok(PreparedPolicies {
+        product_id,
+        rebates,
+        gift,
+        freight: input.freight,
+    })
+}
+
+/// `PUT /api/admin/customer-policies/{customer_id}`：一次确认、一次提交。
+///
+/// 校验顺序：结构归一 → 拆分选项成员校验（经连接池，绝不持有写连接）→
+/// `BEGIN IMMEDIATE` → 逐坐标比对全部 `expected`（任一不匹配 409 全批回滚）→
+/// 复用共享写入/删除与 `rule_audit` → 同连接读回权威行 → commit 后才响应。
+/// 事务内不访问 Bridge、目录或第二条池连接。
+pub(super) async fn save_customer_policies(
+    user: Identity,
+    State(state): State<AppState>,
+    Path(customer_id): Path<i64>,
+    StrictJson(input): StrictJson<CustomerPolicyInput>,
+) -> Result<Response> {
+    rules::require_admin(user.clone())?;
+    if !rules::valid_id(customer_id) {
+        return Err(Error::bad("请选择有效的智邦客户"));
+    }
+    let mut prepared = prepare_policies(customer_id, input)?;
+    // 结构归一后再做拆分业务类型的启用校验：该 helper 会经连接池读写 system_settings，
+    // 必须在借写连接之前完成，否则单连接池会死锁。只校验本次写入的搭赠。
+    if let Some(gift) = prepared.gift.as_ref()
+        && let PreparedAction::Save { value, .. } = &gift.action
+    {
+        super::validate_gift_split_options(&state, &value.tiers, value.enabled)
+            .await
+            .map_err(|error| error.at("gift"))?;
+    }
+    let actor = user.username.clone();
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    // 1) 先按坐标校验全部 expected：任一条不匹配，整批回滚，不写任何表。
+    for (index, op) in prepared.rebates.iter().enumerate() {
+        let path = format!("rebates.{index}");
+        let scope = if prepared.product_id.is_some() {
+            "customer_product"
+        } else {
+            "customer_all"
+        };
+        let current = rebate_stamp(
+            &mut tx,
+            scope,
+            customer_id,
+            prepared.product_id,
+            op.type_id,
+            op.unit_id,
+        )
+        .await?;
+        let expected = match &op.action {
+            PreparedAction::Save { expected, .. } => expected.as_ref(),
+            PreparedAction::Delete { expected, .. } => Some(expected),
+        };
+        if !same_stamp(current.as_ref(), expected) {
+            return Err(conflict_at(
+                &path,
+                "返利规则已被其他操作修改，请重新读取后再保存",
+            ));
+        }
+    }
+    if let Some(gift) = prepared.gift.as_ref()
+        && prepared.product_id.is_some()
+    {
+        let current = gift_stamp(&mut tx, customer_id, prepared.product_id.unwrap()).await?;
+        let expected = match &gift.action {
+            PreparedAction::Save { expected, .. } => expected.as_ref(),
+            PreparedAction::Delete { expected, .. } => Some(expected),
+        };
+        if !same_stamp(current.as_ref(), expected) {
+            return Err(conflict_at(
+                "gift",
+                "搭赠规则已被其他操作修改，请重新读取后再保存",
+            ));
+        }
+    }
+    if let (Some(freight), Some(product_id)) = (prepared.freight.as_ref(), prepared.product_id) {
+        let current = super::freight::current_unit_cents(&mut tx, customer_id, product_id).await?;
+        if current != freight.expected_unit_cents {
+            return Err(conflict_at(
+                "freight",
+                "运费规则已被其他操作修改，请重新读取后再保存",
+            ));
+        }
+    }
+    // 2) 再按请求顺序写入/删除，审计一律 source=manual、actor=当前登录身份。
+    let mut rebate_results = Vec::with_capacity(prepared.rebates.len());
+    for (index, op) in prepared.rebates.iter_mut().enumerate() {
+        let path = format!("rebates.{index}");
+        let rule = match &mut op.action {
+            PreparedAction::Save { value, .. } => {
+                value.customer_id = Some(customer_id);
+                let id = upsert_rebate(&mut tx, take_save(value), &actor, "manual")
+                    .await
+                    .map_err(|error| error.at(&path))?;
+                Some(
+                    rebate_row(&mut tx, id)
+                        .await
+                        .map_err(|error| error.at(&path))?,
+                )
+            }
+            PreparedAction::Delete { id, .. } => {
+                delete_rebate(&mut tx, *id, &actor)
+                    .await
+                    .map_err(|error| error.at(&path))?;
+                None
+            }
+        };
+        rebate_results.push(PolicyRebateResult {
+            type_id: op.type_id,
+            unit_id: op.unit_id,
+            rule,
+        });
+    }
+    let gift_result = match prepared.gift.as_mut() {
+        Some(gift) => Some(match &mut gift.action {
+            PreparedAction::Save { value, .. } => {
+                value.customer_id = prepared.product_id.map(|_| customer_id);
+                let id = upsert_gift(&mut tx, take_gift(value), &actor, "manual")
+                    .await
+                    .map_err(|error| error.at("gift"))?;
+                Some(
+                    gift_row(&mut tx, id)
+                        .await
+                        .map_err(|error| error.at("gift"))?,
+                )
+            }
+            PreparedAction::Delete { id, .. } => {
+                delete_gift(&mut tx, *id, &actor)
+                    .await
+                    .map_err(|error| error.at("gift"))?;
+                None
+            }
+        }),
+        None => None,
+    };
+    let freight_result = match (prepared.freight.as_ref(), prepared.product_id) {
+        (Some(freight), Some(product_id)) => {
+            super::freight::upsert_unit_cents(&mut tx, customer_id, product_id, freight.unit_cents)
+                .await
+                .map_err(|error| error.at("freight"))?;
+            let stored = super::freight::current_unit_cents(&mut tx, customer_id, product_id)
+                .await
+                .map_err(|error| error.at("freight"))?
+                .ok_or_else(|| {
+                    Error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "运费规则写入后读回失败".into(),
+                    )
+                })?;
+            if stored != freight.unit_cents {
+                return Err(Error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "运费规则写入后读回不一致".into(),
+                ));
+            }
+            Some(super::freight::stored_view(customer_id, product_id, stored))
+        }
+        _ => None,
+    };
+    // 3) 提交前已在同一事务读回权威行；commit 成功后才应答。
+    tx.commit().await?;
+    Ok(Json(CustomerPolicyResponse {
+        customer_id,
+        product_id: prepared.product_id,
+        rebates: rebate_results,
+        gift: gift_result,
+        freight: freight_result,
+    })
+    .into_response())
+}
+
+/// 把已校验的返利值交给共享写入函数：字段全为标量，按值复制一份即可。
+fn take_save(value: &mut RebateSave) -> RebateSave {
+    RebateSave {
+        scope: value.scope.clone(),
+        category: value.category.clone(),
+        customer_id: value.customer_id,
+        product_id: value.product_id,
+        unit_id: value.unit_id,
+        type_id: value.type_id,
+        rate_bps: value.rate_bps,
+        per_unit_cents: value.per_unit_cents,
+        enabled: value.enabled,
+        starts_on: value.starts_on,
+        ends_on: value.ends_on,
+    }
+}
+
+fn take_gift(value: &mut GiftSave) -> GiftSave {
+    GiftSave {
+        scope: value.scope.clone(),
+        customer_id: value.customer_id,
+        product_id: value.product_id,
+        no_auto_gift: value.no_auto_gift,
+        enabled: value.enabled,
+        starts_on: value.starts_on,
+        ends_on: value.ends_on,
+        tiers: std::mem::take(&mut value.tiers),
+    }
 }
 
 #[cfg(test)]

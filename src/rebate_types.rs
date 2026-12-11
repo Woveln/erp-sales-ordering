@@ -188,8 +188,11 @@ pub(super) async fn save(
     Json(input): Json<NewRate>,
 ) -> Result<StatusCode> {
     rules::require_admin(user)?;
+    // 旧返利政策入口也是「读现有版本 + 写 + 审计」多条语句，包进短写事务，
+    // 避免与组合保存或其它入口交错后生成重复版本。
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     put_rate(
-        &mut *db.acquire().await?,
+        &mut tx,
         customer_id,
         product_id,
         kind,
@@ -197,6 +200,7 @@ pub(super) async fn save(
         input.per_unit_cents,
     )
     .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -212,14 +216,16 @@ pub(super) async fn remove(
     Path((customer_id, product_id, kind)): Path<(i64, i64, i64)>,
 ) -> Result<StatusCode> {
     rules::require_admin(user)?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "DELETE FROM rebate_rules WHERE scope='customer_product' AND customer_id=? AND product_id=? AND type_id=?",
     )
     .bind(customer_id)
     .bind(product_id)
     .bind(kind)
-    .execute(&db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -12683,3 +12683,1057 @@ async fn logistics_company_mapping_is_checked_before_pending_order() {
     assert_eq!(error.0, StatusCode::BAD_REQUEST);
     assert_eq!(error.1, "智邦合同尚未映射物流公司明细字段");
 }
+
+// ---- item 54：客户优惠组合保存（PUT /api/admin/customer-policies/{customer_id}）----
+
+async fn policy_put(app: &Router, cookie: &str, customer_id: i64, body: Value) -> Response {
+    put_with_cookie(
+        app,
+        &format!("/api/admin/customer-policies/{customer_id}"),
+        body,
+        cookie,
+    )
+    .await
+}
+
+async fn policy_error(
+    app: &Router,
+    cookie: &str,
+    customer_id: i64,
+    body: Value,
+) -> (StatusCode, Value) {
+    let response = policy_put(app, cookie, customer_id, body).await;
+    let status = response.status();
+    let body = body_json_lossy(response).await;
+    (status, body)
+}
+
+async fn body_json_lossy(response: Response) -> Value {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn customer_policy_requires_admin_and_rejects_malformed_operations() {
+    let (router, cookie, _db, auth) = admin_app().await;
+    let body = json!({"product_id": 1, "rebates": [{
+        "type_id": 1, "unit_id": null, "op": "save", "expected": null,
+        "value": {"rate_bps": 100, "per_unit_cents": null, "enabled": true,
+                  "starts_on": null, "ends_on": null}
+    }]});
+    let staff = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let staff = format!("sales_session={staff}");
+    assert_eq!(
+        policy_put(&router, &staff, 1, body.clone()).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let kind = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-types",
+        json!({"name":"组合校验种类"}),
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    let save_op = |type_id: i64, unit_id: Value, value: Value| {
+        json!({"type_id": type_id, "unit_id": unit_id, "op": "save", "expected": null,
+               "value": value})
+    };
+    let rebate = |rate_bps: i64, per_unit_cents: Value| {
+        json!({"rate_bps": rate_bps, "per_unit_cents": per_unit_cents, "enabled": true,
+               "starts_on": null, "ends_on": null})
+    };
+    let cases: Vec<(Value, &str, Option<&str>)> = vec![
+        (json!({"product_id": 1}), "至少提交一项", None),
+        (
+            json!({"product_id": 1, "rebates": [], "gift": null, "freight": null}),
+            "至少提交一项",
+            None,
+        ),
+        (json!({"rebates": []}), "请求体格式不正确", None),
+        (
+            json!({"product_id": 1, "scope": "customer_product"}),
+            "请求体格式不正确",
+            None,
+        ),
+        (
+            json!({"product_id": 0, "rebates": [save_op(1, json!(null), rebate(100, json!(null)))]}),
+            "销售商品",
+            Some("product_id"),
+        ),
+        (
+            json!({"product_id": 1, "rebates": [
+                save_op(1, json!(null), rebate(100, json!(null))),
+                save_op(1, json!(null), rebate(200, json!(null)))
+            ]}),
+            "只能提交一次",
+            Some("rebates.1"),
+        ),
+        (
+            json!({"product_id": 1, "rebates": [save_op(1, json!(null), rebate(10_001, json!(null)))]}),
+            "返利比例",
+            Some("rebates.0"),
+        ),
+        (
+            json!({"product_id": 1, "rebates": [save_op(1, json!(null), rebate(100, json!(125)))]}),
+            "不能同时设置比例",
+            Some("rebates.0"),
+        ),
+        (
+            json!({"product_id": 1, "rebates": [save_op(1, json!(null), json!({
+                "rate_bps": 100, "per_unit_cents": null, "enabled": true,
+                "starts_on": "2026-02-30", "ends_on": null
+            }))]}),
+            "有效日期",
+            Some("rebates.0"),
+        ),
+        (
+            json!({"product_id": 1, "rebates": [save_op(1, json!(0), rebate(100, json!(null)))]}),
+            "销售单位无效",
+            Some("rebates.0"),
+        ),
+        (
+            json!({"product_id": 1, "freight": {"expected_unit_cents": null, "unit_cents": 1_000_001}}),
+            "每单位运费",
+            Some("freight"),
+        ),
+        (
+            json!({"product_id": 1, "freight": {"expected_unit_cents": null, "unit_cents": -1}}),
+            "每单位运费",
+            Some("freight"),
+        ),
+        (
+            json!({"product_id": null, "gift": {"op": "save", "expected": null, "value": {
+                "no_auto_gift": true, "enabled": true, "starts_on": null, "ends_on": null, "tiers": []
+            }}}),
+            "不支持搭赠",
+            Some("gift"),
+        ),
+        (
+            json!({"product_id": null, "freight": {"expected_unit_cents": null, "unit_cents": 0}}),
+            "不支持运费",
+            Some("freight"),
+        ),
+        (
+            json!({"product_id": null, "rebates": [save_op(kind, json!(null), rebate(100, json!(null)))]}),
+            "只支持正常返利",
+            Some("rebates.0"),
+        ),
+        (
+            json!({"product_id": 1, "rebates": [{
+                "type_id": 1, "unit_id": null, "op": "delete", "expected": null
+            }]}),
+            "删除返利规则须提供",
+            Some("rebates.0"),
+        ),
+        (
+            json!({"product_id": 1, "rebates": [{
+                "type_id": 1, "unit_id": null, "op": "delete",
+                "expected": {"id": 1, "version": 1, "updated_at": ""}
+            }]}),
+            "基线版本无效",
+            Some("rebates.0"),
+        ),
+        (
+            json!({"product_id": 1, "gift": {
+                "op": "delete",
+                "expected": {"id": 1, "version": 1, "updated_at": "2026-12-01T00:00:00+08:00"},
+                "value": {"no_auto_gift": true, "enabled": true, "starts_on": null,
+                          "ends_on": null, "tiers": []}
+            }}),
+            "不能同时提交规则内容",
+            Some("gift"),
+        ),
+        (
+            json!({"product_id": 1, "rebates": [{
+                "type_id": 1, "unit_id": null, "op": "save", "expected": null,
+                "value": {"rate_bps": 100, "per_unit_cents": null, "enabled": true,
+                          "starts_on": null, "ends_on": null}, "source": "manual"
+            }]}),
+            "请求体格式不正确",
+            None,
+        ),
+    ];
+    for (payload, message, path) in cases {
+        let (status, body) = policy_error(&router, &cookie, 1, payload.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains(message),
+            "{payload}: {}",
+            body["error"]
+        );
+        if let Some(path) = path {
+            assert_eq!(body["path"], path, "{payload}: {body}");
+        }
+    }
+    // 畸形结构（如分数字段）也必须是中文 400，不是英文 422。
+    let (status, body) = policy_error(
+        &router,
+        &cookie,
+        1,
+        json!({"product_id": 1, "rebates": [save_op(1, json!(null), json!({"rate_bps": 1.5, "per_unit_cents": null, "enabled": true, "starts_on": null, "ends_on": null}))]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("请求体格式不正确"));
+}
+
+#[tokio::test]
+async fn customer_all_policy_saves_versions_and_rejects_stale_baselines() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    let value = json!({"rate_bps": 500, "per_unit_cents": null, "enabled": true,
+                       "starts_on": null, "ends_on": null});
+    let saved = body_json(
+        policy_put(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id": null, "rebates": [{
+                "type_id": 1, "unit_id": null, "op": "save", "expected": null,
+                "value": value
+            }]}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(saved["customer_id"], 1);
+    assert_eq!(saved["product_id"], Value::Null);
+    assert_eq!(saved["rebates"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["rebates"][0]["type_id"], 1);
+    assert_eq!(saved["rebates"][0]["rule"]["scope"], "customer_all");
+    assert_eq!(saved["rebates"][0]["rule"]["version"], 1);
+    assert_eq!(saved["rebates"][0]["rule"]["rate_bps"], 500);
+    assert_eq!(saved["rebates"][0]["rule"]["type_name"], "正常返利");
+    // 未操作的搭赠/运费字段省略，而不是返回 null。
+    assert!(saved.get("gift").is_none(), "{saved}");
+    assert!(saved.get("freight").is_none(), "{saved}");
+    assert_eq!(quote_for(&router, &cookie, 10).await["rebate_cents"], 4600);
+
+    let stamp = saved["rebates"][0]["rule"].clone();
+    let stamp_of = |rule: &Value| json!({"id": rule["id"], "version": rule["version"], "updated_at": rule["updated_at"]});
+    let updated = body_json(
+        policy_put(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id": null, "rebates": [{
+                "type_id": 1, "unit_id": null, "op": "save", "expected": stamp_of(&stamp),
+                "value": {"rate_bps": 200, "per_unit_cents": null, "enabled": true,
+                          "starts_on": null, "ends_on": null}
+            }]}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(updated["rebates"][0]["rule"]["version"], 2);
+    assert_eq!(updated["rebates"][0]["rule"]["id"], stamp["id"]);
+    assert_eq!(quote_for(&router, &cookie, 10).await["rebate_cents"], 1840);
+
+    // 用旧基线再写：409，且版本/内容不变。
+    let (status, body) = policy_error(
+        &router,
+        &cookie,
+        1,
+        json!({"product_id": null, "rebates": [{
+            "type_id": 1, "unit_id": null, "op": "save", "expected": stamp_of(&stamp),
+            "value": {"rate_bps": 900, "per_unit_cents": null, "enabled": true,
+                      "starts_on": null, "ends_on": null}
+        }]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["path"], "rebates.0");
+    let (version, rate): (i64, i64) = sqlx::query_as(
+        "SELECT version,rate_bps FROM rebate_rules WHERE scope='customer_all' AND customer_id=1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((version, rate), (2, 200));
+
+    // 删除：返回 rule:null，并把删除写入审计。
+    let deleted = body_json(
+        policy_put(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id": null, "rebates": [{
+                "type_id": 1, "unit_id": null, "op": "delete",
+                "expected": stamp_of(&updated["rebates"][0]["rule"])
+            }]}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(deleted["rebates"][0]["rule"], Value::Null);
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rebate_rules WHERE scope='customer_all'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+    let actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM rule_audit WHERE kind='rebate' ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(actions, vec!["save", "save", "delete"]);
+
+    // expected:null 明确表示「新增」；坐标已有行时必须 409，不能静默覆盖。
+    policy_put(
+        &router,
+        &cookie,
+        1,
+        json!({"product_id": null, "rebates": [{
+            "type_id": 1, "unit_id": null, "op": "save", "expected": null,
+            "value": {"rate_bps": 100, "per_unit_cents": null, "enabled": true,
+                      "starts_on": null, "ends_on": null}
+        }]}),
+    )
+    .await;
+    let (status, body) = policy_error(
+        &router,
+        &cookie,
+        1,
+        json!({"product_id": null, "rebates": [{
+            "type_id": 1, "unit_id": null, "op": "save", "expected": null,
+            "value": {"rate_bps": 300, "per_unit_cents": null, "enabled": true,
+                      "starts_on": null, "ends_on": null}
+        }]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["path"], "rebates.0");
+}
+
+#[tokio::test]
+async fn customer_product_policy_combines_rebate_gift_and_freight() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    let kind = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-types",
+        json!({"name":"组合陈列费"}),
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    let payload = json!({
+        "product_id": 1,
+        "rebates": [
+            {"type_id": 1, "unit_id": null, "op": "save", "expected": null,
+             "value": {"rate_bps": 300, "per_unit_cents": null, "enabled": true,
+                       "starts_on": null, "ends_on": null}},
+            {"type_id": kind, "unit_id": 7, "op": "save", "expected": null,
+             "value": {"rate_bps": 0, "per_unit_cents": 125, "enabled": true,
+                       "starts_on": null, "ends_on": null}}
+        ],
+        "gift": {"op": "save", "expected": null, "value": {
+            "no_auto_gift": false, "enabled": true, "starts_on": null, "ends_on": null,
+            "tiers": [{"buy_quantity": 12, "gift_product_id": 2, "gift_quantity": 2,
+                       "label": "组合满12赠2", "repeat": false}]
+        }},
+        "freight": {"expected_unit_cents": null, "unit_cents": 0}
+    });
+    let saved = body_json(policy_put(&router, &cookie, 1, payload).await).await;
+    assert_eq!(saved["customer_id"], 1);
+    assert_eq!(saved["product_id"], 1);
+    // 返利按请求顺序返回，并各自回填 ID/版本/时间。
+    assert_eq!(
+        saved["rebates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["type_id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, kind]
+    );
+    assert_eq!(saved["rebates"][0]["rule"]["scope"], "customer_product");
+    assert_eq!(saved["rebates"][0]["rule"]["version"], 1);
+    assert_eq!(saved["rebates"][1]["rule"]["unit_id"], 7);
+    assert_eq!(saved["rebates"][1]["rule"]["per_unit_cents"], 125);
+    assert_eq!(saved["gift"]["scope"], "customer");
+    assert_eq!(saved["gift"]["version"], 1);
+    assert_eq!(saved["gift"]["tiers"][0]["buy_quantity"], 12);
+    // 运费 0 是有效规则，必须回填为 0，而不是退回「未设置」。
+    assert_eq!(saved["freight"]["unit_cents"], 0);
+    assert_eq!(saved["freight"]["customer_id"], 1);
+    assert_eq!(saved["freight"]["product_id"], 1);
+    // 名称由前端按目录展示；组合应答不额外访问 Bridge。
+    assert!(saved["freight"].get("customer_name").is_none());
+
+    let quote = quote_for(&router, &cookie, 12).await;
+    // 12 箱 × 9200 分，正常返利 3%；指定单位 7 的定额不命中默认单位 0。
+    assert_eq!(quote["total_cents"], 110_400);
+    assert_eq!(quote["rebate_by_type"], json!({"1": 3312}));
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(quote["lines"][1]["quantity"], 2);
+    assert_eq!(quote["lines"][1]["policy"], "组合满12赠2");
+    assert_eq!(quote["freight_cents"], 0);
+
+    // 只改运费：返利/搭赠段省略，仍按各自基线校验通过。
+    let freight_saved = body_json(
+        policy_put(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id": 1, "freight": {"expected_unit_cents": 0, "unit_cents": 125}}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(freight_saved["freight"]["unit_cents"], 125);
+    assert!(freight_saved.get("gift").is_none());
+    assert_eq!(freight_saved["rebates"], json!([]));
+    let quote = quote_for(&router, &cookie, 12).await;
+    assert_eq!(
+        quote["freight_cents"], 1500,
+        "12 箱正品 × 125 分，赠品商品无规则"
+    );
+
+    // 运费基线过期：409 定位 freight，金额不变。
+    let (status, body) = policy_error(
+        &router,
+        &cookie,
+        1,
+        json!({"product_id": 1, "freight": {"expected_unit_cents": 0, "unit_cents": 500}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["path"], "freight");
+    let cents: i64 =
+        sqlx::query_scalar("SELECT unit_cents FROM customer_product_freight WHERE customer_id=1")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(cents, 125);
+
+    // 删除搭赠：返回 gift:null；返利与运费保持不动。
+    let deleted_gift = body_json(
+        policy_put(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id": 1, "gift": {
+                "op": "delete",
+                "expected": {"id": saved["gift"]["id"], "version": saved["gift"]["version"],
+                             "updated_at": saved["gift"]["updated_at"]}
+            }}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(deleted_gift["gift"], Value::Null);
+    assert_eq!(deleted_gift["rebates"], json!([]));
+    assert!(deleted_gift.get("freight").is_none());
+    let gifts: i64 = sqlx::query_scalar("SELECT count(*) FROM gift_rules_v2")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(gifts, 0);
+    assert_eq!(
+        quote_for(&router, &cookie, 12).await["lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 删除指定单位返利：rule 为 null，另一条返利仍在。
+    let deleted_rebate = body_json(
+        policy_put(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id": 1, "rebates": [{
+                "type_id": kind, "unit_id": 7, "op": "delete",
+                "expected": {"id": saved["rebates"][1]["rule"]["id"],
+                             "version": saved["rebates"][1]["rule"]["version"],
+                             "updated_at": saved["rebates"][1]["rule"]["updated_at"]}
+            }]}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(deleted_rebate["rebates"][0]["rule"], Value::Null);
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rebate_rules WHERE scope='customer_product' AND customer_id=1 AND product_id=1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 1);
+    // 审计覆盖返利新增/删除、搭赠新增/删除，actor 为当前登录身份、source 为 manual。
+    let audit: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT kind,action,payload FROM rule_audit ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|(kind, action, _)| kind == "rebate" && action == "save")
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|(kind, action, _)| kind == "rebate" && action == "delete")
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|(kind, action, _)| kind == "gift" && action == "save")
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|(kind, action, _)| kind == "gift" && action == "delete")
+    );
+    let updated_by: Vec<String> =
+        sqlx::query_scalar("SELECT updated_by FROM rebate_rules WHERE scope='customer_product'")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(updated_by, vec!["tester".to_owned()]);
+}
+
+#[tokio::test]
+async fn customer_policy_rolls_the_whole_batch_back_when_a_late_segment_fails() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    // 先落一条基线返利（版本 1、审计 1 条）。
+    let saved = body_json(
+        policy_put(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id": 1, "rebates": [{
+                "type_id": 1, "unit_id": null, "op": "save", "expected": null,
+                "value": {"rate_bps": 300, "per_unit_cents": null, "enabled": true,
+                          "starts_on": null, "ends_on": null}
+            }]}),
+        )
+        .await,
+    )
+    .await;
+    let stamp = &saved["rebates"][0]["rule"];
+    // 在最后一段（运费）注入 SQL 失败：返利/搭赠已写过，但必须整批回滚。
+    sqlx::query(
+        "CREATE TRIGGER policy_test_fail_freight BEFORE INSERT ON customer_product_freight
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, body) = policy_error(
+        &router,
+        &cookie,
+        1,
+        json!({
+            "product_id": 1,
+            "rebates": [{
+                "type_id": 1, "unit_id": null, "op": "save",
+                "expected": {"id": stamp["id"], "version": stamp["version"],
+                             "updated_at": stamp["updated_at"]},
+                "value": {"rate_bps": 900, "per_unit_cents": null, "enabled": true,
+                          "starts_on": null, "ends_on": null}
+            }],
+            "gift": {"op": "save", "expected": null, "value": {
+                "no_auto_gift": false, "enabled": true, "starts_on": null, "ends_on": null,
+                "tiers": [{"buy_quantity": 5, "gift_product_id": 2, "gift_quantity": 1,
+                           "label": "失败回滚赠品"}]
+            }},
+            "freight": {"expected_unit_cents": null, "unit_cents": 125}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["path"], "freight");
+    let (version, rate): (i64, i64) =
+        sqlx::query_as("SELECT version,rate_bps FROM rebate_rules WHERE scope='customer_product'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!((version, rate), (1, 300), "返利写入必须随整批回滚");
+    let gifts: i64 = sqlx::query_scalar("SELECT count(*) FROM gift_rules_v2")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(gifts, 0, "搭赠写入必须随整批回滚");
+    let freight: i64 = sqlx::query_scalar("SELECT count(*) FROM customer_product_freight")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(freight, 0, "失败段自身不得留下部分写入");
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM rule_audit")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(audits, 1, "审计必须随整批回滚，只剩基线那一条");
+    sqlx::query("DROP TRIGGER policy_test_fail_freight")
+        .execute(&db)
+        .await
+        .unwrap();
+    // 注入移除后同一请求成功，证明 409/500 不是永久状态。
+    let retried = policy_put(
+        &router,
+        &cookie,
+        1,
+        json!({
+            "product_id": 1,
+            "rebates": [{
+                "type_id": 1, "unit_id": null, "op": "save",
+                "expected": {"id": stamp["id"], "version": stamp["version"],
+                             "updated_at": stamp["updated_at"]},
+                "value": {"rate_bps": 900, "per_unit_cents": null, "enabled": true,
+                          "starts_on": null, "ends_on": null}
+            }],
+            "freight": {"expected_unit_cents": null, "unit_cents": 125}
+        }),
+    )
+    .await;
+    assert_eq!(retried.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn customer_policy_same_baseline_allows_only_one_concurrent_writer() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    let saved = body_json(
+        policy_put(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id": 1, "rebates": [{
+                "type_id": 1, "unit_id": null, "op": "save", "expected": null,
+                "value": {"rate_bps": 300, "per_unit_cents": null, "enabled": true,
+                          "starts_on": null, "ends_on": null}
+            }]}),
+        )
+        .await,
+    )
+    .await;
+    let stamp = &saved["rebates"][0]["rule"];
+    let request = |rate: i64| {
+        let router = &router;
+        let cookie = &cookie;
+        let expected = json!({"id": stamp["id"], "version": stamp["version"],
+                              "updated_at": stamp["updated_at"]});
+        async move {
+            let response = policy_put(
+                router,
+                cookie,
+                1,
+                json!({"product_id": 1, "rebates": [{
+                    "type_id": 1, "unit_id": null, "op": "save", "expected": expected,
+                    "value": {"rate_bps": rate, "per_unit_cents": null, "enabled": true,
+                              "starts_on": null, "ends_on": null}
+                }]}),
+            )
+            .await;
+            response.status()
+        }
+    };
+    let (first, second) = tokio::join!(request(400), request(500));
+    assert_eq!(
+        [first, second]
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "同基线并发只能有一个写成功：{first:?} {second:?}"
+    );
+    assert_eq!(
+        [first, second]
+            .iter()
+            .filter(|status| **status == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "另一个必须是 409：{first:?} {second:?}"
+    );
+    let (version, rate): (i64, i64) =
+        sqlx::query_as("SELECT version,rate_bps FROM rebate_rules WHERE scope='customer_product'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(version, 2);
+    assert!(rate == 400 || rate == 500);
+
+    // 搭赠同样只允许一个新增提交成功。
+    let gift = |no_auto_gift: bool| {
+        let tiers = if no_auto_gift {
+            json!([])
+        } else {
+            json!([{"buy_quantity": 5, "gift_product_id": 2, "gift_quantity": 1,
+                    "label": "并发赠品档"}])
+        };
+        json!({"product_id": 1, "gift": {"op": "save", "expected": null, "value": {
+            "no_auto_gift": no_auto_gift, "enabled": true, "starts_on": null, "ends_on": null,
+            "tiers": tiers
+        }}})
+    };
+    let (first, second) = tokio::join!(
+        policy_put(&router, &cookie, 1, gift(true)),
+        policy_put(&router, &cookie, 1, gift(false)),
+    );
+    let statuses = [first.status(), second.status()];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "{statuses:?}"
+    );
+    let gifts: i64 = sqlx::query_scalar("SELECT count(*) FROM gift_rules_v2")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(gifts, 1);
+}
+
+/// 单连接池下的启动顺序验证：拆分选项校验必须在借写连接之前完成，否则会等连接池超时。
+/// 有持久化 4102 缓存 → stale 列表可校验并保存成功；无缓存且上游失败 → 400 拒绝，
+/// 同批返利/运费一条也不落库。
+#[tokio::test]
+async fn customer_policy_split_validation_never_holds_the_single_write_connection() {
+    fn split_gift(enabled: bool) -> Value {
+        json!({"op": "save", "expected": null, "value": {
+            "no_auto_gift": false, "enabled": enabled, "starts_on": null, "ends_on": null,
+            "tiers": [{"buy_quantity": 10, "gift_product_id": 2, "gift_quantity": 2,
+                       "label": "降级拆分验证", "repeat": false,
+                       "split": [{"quantity": 1, "business_type": "赠送"},
+                                 {"quantity": 1, "business_type": "促销"}]}]
+        }})
+    }
+    fn body(enabled: bool) -> Value {
+        json!({
+            "product_id": 1,
+            "rebates": [{"type_id": 1, "unit_id": null, "op": "save", "expected": null,
+                         "value": {"rate_bps": 300, "per_unit_cents": null, "enabled": true,
+                                   "starts_on": null, "ends_on": null}}],
+            "gift": split_gift(enabled),
+            "freight": {"expected_unit_cents": null, "unit_cents": 0}
+        })
+    }
+    let pool = || {
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+    };
+    let auth = Auth::new(String::new(), false);
+    let token = auth
+        .issue(Identity {
+            username: "tester".into(),
+            token: None,
+            admin: true,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let cookie = format!("sales_session={token}");
+    // 上游永远不会成功：只能靠 system_settings 里的上次成功列表。
+    let failing_catalog = || {
+        catalog::test_catalog(|path, _| {
+            Err(Error(
+                StatusCode::BAD_GATEWAY,
+                format!("选项服务不可用：{path}").into(),
+            ))
+        })
+    };
+
+    let db = pool().await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    zhibang_settings::persist(
+        &db,
+        BUSINESS_TYPE_OPTIONS_SETTING_KEY,
+        &json!({
+            "options": [{"value": "正常", "label": "正常"}, {"value": "赠送", "label": "赠送"},
+                        {"value": "促销", "label": "促销"}],
+            "fetched_at": "2026-12-01T00:00:00+08:00"
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let router = app(
+        AppState {
+            db: db.clone(),
+            catalog: failing_catalog(),
+            auth: auth.clone(),
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::from("web/dist"),
+    );
+    let saved = policy_put(&router, &cookie, 1, body(true)).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    // 单条旧入口同样在单连接池下完成短事务写入（名称回填在释放连接之后）。
+    let legacy = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"customer_product","customer_id":2,"product_id":1,"type_id":1,
+               "rate_bps":100,"enabled":true}),
+    )
+    .await;
+    assert_eq!(legacy["version"], 1);
+
+    // 无持久化缓存：降级必须 400 拒绝启用拆分，且同批返利/运费不落库。
+    let fresh = pool().await.unwrap();
+    sqlx::migrate!().run(&fresh).await.unwrap();
+    let router = app(
+        AppState {
+            db: fresh.clone(),
+            catalog: failing_catalog(),
+            auth,
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::from("web/dist"),
+    );
+    let (status, rejected) = policy_error(&router, &cookie, 1, body(true)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["path"], "gift");
+    assert!(rejected["error"].as_str().unwrap().contains("无法校验"));
+    for table in ["rebate_rules", "gift_rules_v2", "customer_product_freight"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&fresh)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "{table} 不得留下部分写入");
+    }
+    // 停用状态只校验结构：降级下仍可原样保存历史拆分值。
+    let disabled = policy_put(&router, &cookie, 1, body(false)).await;
+    assert_eq!(disabled.status(), StatusCode::OK);
+}
+
+/// 旧入口与三类 CSV 的既有契约不受组合端点影响（回归）。
+#[tokio::test]
+async fn legacy_rule_apis_and_all_three_csv_imports_keep_their_contracts() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    // 旧组合入口（rules.rs）：POST/DELETE 仍按原负载工作。
+    let legacy = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rules/1/1",
+        json!({"rebate_bps":300,"gift":{"product_id":2,"buy_quantity":5,"quantity":1,
+               "label":"旧组合入口"},"enabled":true}),
+    )
+    .await;
+    assert_eq!(legacy["rebate_bps"], 300);
+    assert_eq!(
+        quote_for(&router, &cookie, 5).await["lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        delete_with_cookie(&router, "/api/admin/rules/1/1", &cookie)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    // 旧返利政策入口（rebate_types.rs）现在走短事务，但负载/状态码不变。
+    assert_eq!(
+        respond_with_cookie(
+            &router,
+            "/api/admin/rebate-policies/1/1/1",
+            Some(json!({"rate_bps":200,"per_unit_cents":null})),
+            Some(&cookie)
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    let policies = body_json(
+        respond_with_cookie(&router, "/api/admin/rebate-policies", None, Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(policies[0]["rate_bps"], 200);
+    assert_eq!(
+        delete_with_cookie(&router, "/api/admin/rebate-policies/1/1/1", &cookie)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    // 独立返利/搭赠接口与删除的既有语义。
+    let rebate = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-rules",
+        json!({"scope":"category","category":"经销商","type_id":1,"rate_bps":200,"enabled":true}),
+    )
+    .await;
+    assert_eq!(rebate["version"], 1);
+    assert_eq!(
+        delete_with_cookie(
+            &router,
+            &format!("/api/admin/rebate-rules/{}", rebate["id"]),
+            &cookie
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    let gift = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/gift-rules",
+        json!({"scope":"all","product_id":3,"enabled":true,"tiers":[
+            {"buy_quantity":3,"gift_product_id":2,"gift_quantity":1,"label":"旧通用档"}
+        ]}),
+    )
+    .await;
+    assert_eq!(gift["version"], 1);
+    assert_eq!(
+        delete_with_cookie(
+            &router,
+            &format!("/api/admin/gift-rules/{}", gift["id"]),
+            &cookie
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    // 运费独立接口。
+    assert_eq!(
+        put_with_cookie(
+            &router,
+            "/api/admin/freight/3/2",
+            json!({"unit_cents": 250}),
+            &cookie
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        delete_with_cookie(&router, "/api/admin/freight/3/2", &cookie)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // 三类 CSV：返利、搭赠、运费走各自原路径与模板/预览/确认行为。
+    let rebate_csv = "适用范围,客户类别,客户编号,客户名称,销售商品编号,销售商品名称,返利种类,返利方式,返利值,启用规则,生效日,截止日\n\
+客户指定商品,,C001,禾川商贸（演示）,DEMO-001,荞麦窝窝头,正常返利,成交额比例,5,是,,\n";
+    let imported = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/policy-import/rebate-rules",
+            Some(json!({"csv": rebate_csv})),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(imported["count"], 1);
+    let gift_csv = "适用范围,客户编号,客户名称,销售商品编号,销售商品名称,自动搭赠安排,买入门槛,赠品商品编号,赠品商品名称,每档赠送数量,规则名称,赠送方式,单订单最多触发次数,启用规则,生效日,截止日\n\
+指定客户,C001,禾川商贸（演示）,DEMO-001,荞麦窝窝头,按本页档位赠送,10,DEMO-002,红糖馒头,1,CSV导入档,每满门槛赠一次,,是,,\n";
+    let imported = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/policy-import/gift-rules",
+            Some(json!({"csv": gift_csv})),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(imported["count"], 1);
+    let customers: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gift_rules_v2 WHERE scope='customer' AND customer_id=1 AND product_id=1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(customers, 1);
+    // 拆分坐标保护仍对旧 CSV 生效：同坐标已有拆分规则时整批 400 且带行号。
+    sqlx::query("UPDATE gift_rules_v2 SET tiers_json=? WHERE scope='customer' AND customer_id=1 AND product_id=1")
+        .bind(json!([{"buy_quantity":10,"gift_product_id":2,"gift_quantity":2,"label":"拆分保护","repeat":false,
+                     "max_uses":null,"buy_unit_id":null,"gift_unit_id":null,
+                     "split":[{"quantity":1,"business_type":"赠送"},{"quantity":1,"business_type":"促销"}]}]).to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+    let blocked = respond_with_cookie(
+        &router,
+        "/api/admin/policy-import/gift-rules",
+        Some(json!({"csv": gift_csv})),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
+    let blocked = body_json_lossy(blocked).await;
+    assert!(
+        blocked["error"].as_str().unwrap().contains("拆分搭赠规则"),
+        "{blocked}"
+    );
+    // 运费 CSV：模板 → 预览 → 确认。
+    let template = respond_with_cookie(
+        &router,
+        "/api/admin/freight/import/template",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(template.status(), StatusCode::OK);
+    assert!(
+        template.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("text/csv")
+    );
+    let freight_csv = "customer_code,customer_name,product_code,product_name,unit_price\n\
+C001,禾川商贸（演示）,DEMO-003,杂粮发糕,6.50\n";
+    let preview = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/freight/import/preview",
+            Some(json!({"content": freight_csv})),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(preview["summary"]["new"], 1);
+    let confirmed = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/freight/import/confirm",
+            Some(json!({"content": freight_csv})),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(confirmed["created"], 1);
+    assert_eq!(confirmed["errors"], json!([]));
+    let rate = body_json(
+        respond_with_cookie(
+            &router,
+            "/api/admin/freight?customer_id=1&product_id=3",
+            None,
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(rate["rates"][0]["unit_cents"], 650);
+}
