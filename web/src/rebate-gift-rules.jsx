@@ -630,7 +630,7 @@ export function ListFilters({
 }
 
 export function LoadError({ message, onRetry }) {
-  return <section className="card">
+  return <section className="card card-body">
     <p className="inline-alert error rg-error" role="alert">{message}
       {onRetry && <button type="button" className="text-button" onClick={onRetry}>重试</button>}
     </p>
@@ -1316,7 +1316,7 @@ export function RebateTypesPanel({ useResource, api, typesResource, setNotice })
 
     <section className="card rg-form-card">
       <div className="card-title"><h2>新增返利种类</h2></div>
-      <form className="rg-form" onSubmit={submit} noValidate>
+      <form className="card-body rg-form" onSubmit={submit} noValidate>
         <div className="rg-form-grid">
           <Field label="新返利种类名称" htmlFor={nameId} hint="最多 40 个字符；同名种类只保留一个。">
             <input id={nameId} type="text" maxLength={40} autoComplete="off" value={name}
@@ -1906,7 +1906,7 @@ export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShow
                   {giftSplitBrief(tier) && <><br />{giftSplitBrief(tier)}</>}
                 </span>)}
               </span>} align="start">
-                <span className="rg-tier-brief">{giftTierBrief(rule, unitNames)}
+                <span className="rg-tier-brief"><span className="rg-tier-text">{giftTierBrief(rule, unitNames)}</span>
                   {sortedTiers(rule).some(tier => tier.split?.length) &&
                     <span className="badge">含拆分</span>}</span>
               </Tooltip></td>
@@ -2202,7 +2202,7 @@ function GiftCustomerPanel({ useResource, api, sessionFetch, setNotice }) {
                     {giftSplitBrief(tier) && <><br />{giftSplitBrief(tier)}</>}
                   </span>)}
                 </span>} align="start">
-                  <span className="rg-tier-brief">{giftTierBrief(rule, unitNames)}
+                  <span className="rg-tier-brief"><span className="rg-tier-text">{giftTierBrief(rule, unitNames)}</span>
                     {sortedTiers(rule).some(tier => tier.split?.length) &&
                       <span className="badge">含拆分</span>}</span>
                 </Tooltip>}</td>

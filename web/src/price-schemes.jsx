@@ -55,7 +55,7 @@ export function PriceSchemes({ identity, useResource, api }) {
         <p className="muted">只读查询智邦客户价格方案镜像，下单取价仍以智邦实时返回为准。</p>
         {data?.refreshed_at && <p className="muted">镜像更新时间：{data.refreshed_at.replace('T', ' ').replace('Z', ' UTC')}</p>}
       </div>
-      <div className="report-fields">
+      <div className="card-body"><div className="report-fields">
         <SearchField label="关键字" placeholder="客户名称 / 编号 / 商品名称 / 编号 / 型号"
           value={filters.query ?? ''} onChange={value => filter({ query: value || undefined })} />
         <label className="check-field"><input type="checkbox" checked={filters.only_active === 'true'}
@@ -67,6 +67,7 @@ export function PriceSchemes({ identity, useResource, api }) {
         {error && <p className="inline-alert error" role="alert">{error}</p>}
       </div>}
       {error && !isAdmin && <p className="inline-alert error" role="alert">{error}</p>}
+      </div>
       <div className="table-scroll" role="region" aria-label="客户价格方案" tabIndex={0}>
         <table><thead><tr>
           <th scope="col">客户</th>
@@ -97,12 +98,14 @@ export function PriceSchemes({ identity, useResource, api }) {
           </tr>)}
         </tbody></table>
       </div>
-      {data && data.total > 0 && <p className="muted">共 {data.total} 行，第 {data.page}/{Math.max(1, Math.ceil(data.total / data.page_size))} 页</p>}
-      {data && data.total > 0 && <div className="filters rule-actions">
+      {data && data.total > 0 && <div className="card-body">
+        <p className="muted" role="status">共 {data.total} 行，第 {data.page}/{Math.max(1, Math.ceil(data.total / data.page_size))} 页</p>
+        <div className="actions">
         <button className="button secondary" type="button" disabled={data.page <= 1}
           onClick={() => setPage(value => value - 1)}>上一页</button>
         <button className="button secondary" type="button" disabled={data.page * data.page_size >= data.total}
           onClick={() => setPage(value => value + 1)}>下一页</button>
+        </div>
       </div>}
     </section>
   </div>

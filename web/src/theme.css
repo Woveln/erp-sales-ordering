@@ -368,8 +368,8 @@ textarea { block-size: auto; }
 .line-picker .muted { font-size: 0.75rem; }
 
 /* ---------- 订单详情：宽内容只在自身区域横向滚动，不让整个弹窗左右晃 ---------- */
-/* 字段预览里的 8 列明细表 + JSON 会把 dialog body 撑宽，横向滚动后左侧内容被推出可视区。 */
-.order-dialog-body { overflow-x: hidden; }
+/* 明细表在 table-scroll/preview 内横滚，正文可收缩，不靠裁切掩盖溢出。 */
+.order-dialog-body { min-inline-size: 0; }
 .preview { overflow-x: auto; }
 .preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .detail-status { min-inline-size: 40rem; }
@@ -440,7 +440,7 @@ textarea { block-size: auto; }
 .order-entry-lite .order-entry-more > summary .muted {
   margin-inline-start: 0.75rem; font-size: 0.8125rem; font-weight: 400;
 }
-.order-entry-lite .order-entry-more > .form-grid { padding-block-start: 0; }
+.order-entry-lite .order-entry-more > .form-grid { padding-block-start: var(--card-space); }
 .order-entry-lite .order-entry-remark { display: grid; gap: 0.5rem; padding-block-start: 1rem; }
 .order-entry-lite .order-entry-remark textarea {
   min-block-size: var(--control-height); resize: vertical;

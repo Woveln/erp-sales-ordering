@@ -1,11 +1,25 @@
-// 桌面端侧边栏收起状态。用户 2026-12-06 更正后的口径：每次打开页面都从收起开始，
-// 不读也不写「展开」记忆；页面内手动展开只在本次挂载期间有效，刷新或重新挂载回到收起。
-export const LEGACY_SIDEBAR_KEY = 'workspace:sidebar-collapsed'
+// 沿用既有 key：'0' 展开、'1' 收起；未设置或无法访问存储时默认展开。
+// 只控制桌面图标栏，移动端抽屉有独立的开关状态，始终默认关闭。
+export const SIDEBAR_STORAGE_KEY = 'workspace:sidebar-collapsed'
 
-// 旧版本把用户的展开选择写在 localStorage 里（'0' 展开、'1' 收起）。这里一律忽略，
-// 无论存储里有什么（包括旧的「展开」记录）初始化都是收起。
-export function initialSidebarCollapsed() {
-  return true
+function sidebarStorage(storage) {
+  return storage === undefined ? (typeof window === 'undefined' ? null : window.localStorage) : storage
+}
+
+export function initialSidebarCollapsed(storage) {
+  try {
+    return sidebarStorage(storage)?.getItem(SIDEBAR_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function persistSidebarCollapsed(collapsed, storage) {
+  try {
+    sidebarStorage(storage)?.setItem(SIDEBAR_STORAGE_KEY, collapsed ? '1' : '0')
+  } catch {
+    // 禁用存储（例如隐私模式）不应阻止本次页面内的切换。
+  }
 }
 
 export function workspaceClass(collapsed) {

@@ -13,7 +13,7 @@ import { collectLineErrors, contractDetailFields, contractDetailOf, contractFiel
   manualPriceForGiftSwitch, manualPriceKey, manualPriceTarget, productManualPriceKey } from './order-lines.js'
 import { AddLineDialog } from './order-line-dialog.jsx'
 import { Brand, SidebarToggle, WorkspaceHelpLink, WorkspaceNav } from './sidebar-nav.jsx'
-import { initialSidebarCollapsed, workspaceClass } from './sidebar-state.js'
+import { initialSidebarCollapsed, persistSidebarCollapsed, workspaceClass } from './sidebar-state.js'
 import { ManualTermsSummary } from './manual-summary.jsx'
 import { OrderSnapshotLines } from './order-snapshot-lines.jsx'
 import { snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orders-inline.js'
@@ -717,7 +717,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       <section className="card">
         <div className="card-title spread"><h2 id="product-lines">商品明细<span className="required-mark" aria-label="必填">*</span></h2>
           <span className="item-count">{items.length} 种商品</span></div>
-        {unplacedLineErrors.length > 0 && <p className="error inline-line-error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
+        {unplacedLineErrors.length > 0 && <p className="inline-alert error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable canReadStaffOptions={canReadStaffOptions} items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
             lineErrorsByRow={lineErrorsByRow} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
@@ -739,7 +739,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           className={remarkExpanded ? 'is-expanded' : undefined} onFocus={() => setRemarkExpanded(true)}
           placeholder="填写需要记录在合同中的内容" value={remark} onChange={e => change(() => setRemark(e.target.value))} /></label>
       </section>
-      <details className="card order-entry-more">
+      <details className="card card-details order-entry-more">
         <summary>更多信息
           <span className="muted">{[
             header.salesperson && '销售人员：' + header.salesperson,
@@ -1582,7 +1582,7 @@ function App() {
   }, [controller])
   if (session.phase === 'booting') return <main className="sign-in" role="status">正在检查登录状态…</main>
   if (session.phase === 'signingOut') return <main className="sign-in" role="status">
-    <section className="card"><h1>正在退出登录</h1><p>{session.notice || '退出完成前不能重新登录。'}</p>
+    <section className="card card-body"><h1>正在退出登录</h1><p>{session.notice || '退出完成前不能重新登录。'}</p>
       {session.notice && <button className="button secondary" onClick={controller.logout}>重试退出</button>}</section>
   </main>
   if (!session.identity) return <SignIn notice={session.notice} onLogin={controller.login} />
@@ -1615,9 +1615,9 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
   const pageKey = resolvePage(page, identity)
   const tabs = pageTabs(pageKey, identity)
   const activeTab = resolveTab(pageKey, tab, identity)
-  // 桌面端侧边栏每次打开都是收起态（68px 图标栏），把宽度让给明细表。手动展开只在本页
-  // 本次挂载内有效，刷新或重新进入开单页回到收起，也不写任何记忆。移动端用抽屉导航，不受影响。
+  // 桌面默认展开，沿用旧 key 保存手动选择；移动抽屉的 menuOpen 独立默认关闭。
   const [sidebarCollapsed, setSidebarCollapsed] = useState(initialSidebarCollapsed)
+  useEffect(() => { persistSidebarCollapsed(sidebarCollapsed) }, [sidebarCollapsed])
   const toggleSidebar = () => setSidebarCollapsed(previous => !previous)
   const drawer = useRef(null)
   const closeMenuButton = useRef(null)
@@ -1818,14 +1818,14 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
             <button className="button primary" onClick={() => go('new')}><Icon name="plus" />{labels.new ?? '开销售单'}</button>}
         </div>
         <div className="sensitive-region">
-        {denial?.blocked && <section className="card sensitive-mask" role="alert" aria-busy={denial.status === 'checking'}>
+        {denial?.blocked && <section className="card card-body sensitive-mask" role="alert" aria-busy={denial.status === 'checking'}>
           <h2>当前区域暂不可用</h2>
           <p>{denial.status === 'checking' ? '正在核对账号最新权限；编辑输入仍保留。' : denial.error}</p>
           <button type="button" className="button secondary" disabled={denial.status === 'checking'}
             onClick={() => onRetryResource?.(resourceKey)}>重新核对并重试</button>
         </section>}
         <div inert={denial?.blocked ? '' : undefined} aria-hidden={denial?.blocked || undefined}
-          className={denial?.blocked ? 'sensitive-obscured' : undefined}>
+          className={'page-panels' + (denial?.blocked ? ' sensitive-obscured' : '')}>
           {tabs.length > 1 && pageKey !== 'policies' && <Tabs tabs={tabs} value={activeTab}
             onChange={changeTab} label={pageLabel(pageKey, identity)} idPrefix={pageKey}
             activateOnFocus={false} />}

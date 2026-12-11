@@ -160,6 +160,62 @@ test('ZhibangSettings 渲染设置页', () => {
   assert.match(ui.renderZhibangSettings(), /测试连接/)
 })
 
+test('卡片正文契约：按客户配置、全部商品和联合编辑均使用统一 card-body', () => {
+  const overview = ui.renderCustomerPoliciesTab()
+  assert.match(overview, /class="card-body"><p class="rg-note">按客户设置优先于客户类别/)
+  assert.match(overview, /class="rg-form-action"><button[^>]*>设置全部商品返利/)
+  const all = ui.renderAllProductsEditor()
+  assert.match(all, /<form class="card-body"[^>]*><div class="rg-form-grid">/)
+  assert.match(all, /class="rg-form-action"><button[^>]*>返回<\/button><button[^>]*>保存设置/)
+  const editor = ui.renderProductPolicyEditor()
+  assert.match(editor, /class="card card-body rg-form-card"/)
+  assert.match(editor, /<div class="card-body"><p class="rg-note">规则来源/)
+  assert.match(editor, /<div class="card-body"><p[^>]*role="alert"|<div class="card-body"><div class="rg-fieldset">/)
+  assert.match(editor, /<section class="card card-body"><div class="rg-form-action">/)
+  assert.match(ui.renderProductPolicyEditorUnconfigured(), /class="card-body"><div class="actions"><button[^>]*>添加搭赠规则/)
+})
+
+test('折叠卡片标题与正文分离，运费默认关闭且保留可读摘要', () => {
+  const freight = ui.renderFreightPolicyZero()
+  assert.match(freight, /<details class="card-details"><summary>每单位运费/)
+  assert.match(freight, /<\/summary><div class="card-body">/)
+  assert.doesNotMatch(freight, /<details[^>]* open=/)
+  assert.match(ui.renderZhibangSettings(), /<details class="card-details"><summary class="card-title">/)
+  assert.match(ui.renderOrderEditorPickup(), /<details class="card card-details order-entry-more">/)
+})
+
+test('价格方案筛选与分页、草稿操作有独立正文或 actions，数据表仍可横滚', () => {
+  const prices = ui.renderPriceSchemesData()
+  assert.match(prices, /class="card-body"><div class="report-fields">/)
+  assert.match(prices, /class="card-body"><p class="muted" role="status">共 /)
+  assert.match(prices, /class="actions"><button[^>]*>上一页/)
+  assert.match(prices, /class="table-scroll" role="region" aria-label="客户价格方案"/)
+  const drafts = ui.renderDraftListFor({ drafts: [{ id: 'layout-draft', customer_name: '模拟客户', item_count: 2, updated_at: '2026-12-01T10:00:00+08:00' }] })
+  assert.match(drafts, /<td><div class="actions"><button[^>]*>继续编辑<\/button><button[^>]*>删除/)
+  assert.match(ui.renderFreightImportDialog(), /class="order-dialog-body freight-import-body"/)
+})
+
+test('布局样式契约：统一 padding/gap、可换行按钮组、不换行导入标签及独立徽标', () => {
+  const css = readFileSync(new URL('./src/ui.css', import.meta.url), 'utf8')
+  assert.match(css, /\.card-body\s*\{[^}]*gap: var\(--section-gap\);[^}]*padding: var\(--card-space\);/)
+  assert.match(css, /\.actions, \.rg-form-action\s*\{[^}]*flex-wrap: wrap;[^}]*gap: var\(--action-gap\);/)
+  assert.match(css, /\.card-details > summary\s*\{[^}]*padding: 1rem var\(--card-space\);[^}]*list-style-position: inside;/)
+  assert.match(css, /\.policy-import-menu label\s*\{[^}]*flex: none;[^}]*white-space: nowrap;/)
+  assert.match(css, /\.rg-tier-brief\s*\{[^}]*display: inline-flex;[^}]*gap: var\(--action-gap\);/)
+  assert.match(css, /\.rg-tier-text\s*\{[^}]*min-inline-size: 0;[^}]*text-overflow: ellipsis;/)
+  assert.match(css, /\.order-dialog-body\.freight-import-body\s*\{[^}]*padding: var\(--card-space\);/)
+  assert.match(css, /\.order-dialog-heading\s*\{[^}]*flex: 1 1 0;/, '标题应在关闭按钮旁换行，而不是把关闭按钮挤到下一行')
+  assert.match(css, /\.order-dialog-section > \.table-scroll > table\s*\{ min-inline-size: 52rem; \}/, '窄屏详情表在本地滚动，不能把商品和金额压成碎字')
+  const baseCss = readFileSync(new URL('./src/style.css', import.meta.url), 'utf8')
+  assert.match(baseCss, /\.order-lines\s*\{ min-inline-size: 54rem;/, '桌面侧栏展开后仍保留开单表格的可读列宽')
+  assert.match(css, /\.page-panels[^}]*grid-template-columns: minmax\(0, 1fr\);[^}]*gap: var\(--section-gap\);/, '查询 tabpanel 不得被数据表的最小宽度撑开')
+  const source = readFileSync(new URL('./src/customer-policies.jsx', import.meta.url), 'utf8')
+  assert.match(source, /className="rg-tier-text">\{giftTierBrief\(entry, unitNames\)\}<\/span>/)
+  const rules = readFileSync(new URL('./src/rebate-gift-rules.jsx', import.meta.url), 'utf8')
+  assert.equal((rules.match(/className="rg-tier-text"/g) ?? []).length, 2, '通用与客户搭赠列表都应分离摘要文字与徽标')
+  assert.match(rules, /<form className="card-body rg-form"/)
+})
+
 test('ZhibangSettings 连接测试按 Bridge 三态提示', () => {
   // 200：受鉴权的 GET /v1/session 返回 200，Bridge 可达且令牌有效。
   assert.match(ui.zhibangTestText({ reachable: true, token_valid: true, http_status: 200 }), /连接可达，Bridge 令牌有效（HTTP 200）/)
@@ -473,8 +529,8 @@ test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {
   assert.doesNotMatch(foot, /<button[^>]*\sdisabled/)
 })
 
-test('侧栏平铺六项：顺序固定、收起态保留可访问名称与悬浮提示', () => {
-  const collapsed = ui.renderWorkspaceSidebarDefault()
+test('侧栏默认展开且平铺六项，手动收起态保留可访问名称与悬浮提示', () => {
+  const collapsed = ui.renderNavFor(staffIdentity, { collapsed: true })
   assert.match(collapsed, /class="workspace is-sidebar-collapsed"/)
   assert.match(collapsed, /aria-expanded="false"/)
   assert.match(collapsed, /aria-controls="workspace-nav-panel"/)
@@ -497,9 +553,9 @@ test('侧栏平铺六项：顺序固定、收起态保留可访问名称与悬�
   assert.match(collapsed, /<span class="logo" aria-hidden="true">原<\/span>/)
   assert.match(collapsed, /<strong>原点销售开单<\/strong>/)
   const tips = [...collapsed.matchAll(/<span class="rail-tip" aria-hidden="true">([^<]+)<\/span>/g)].map(match => match[1])
-  assert.deepEqual(tips, ['展开侧边栏', '展开侧边栏'])
+  assert.deepEqual(tips, ['展开侧边栏'])
 
-  const expanded = ui.renderWorkspaceSidebarExpandedInSession()
+  const expanded = ui.renderWorkspaceSidebarDefault()
   assert.match(expanded, /class="workspace"/)
   assert.doesNotMatch(expanded, /is-sidebar-collapsed/)
   assert.match(expanded, /aria-expanded="true"/)
@@ -513,6 +569,18 @@ test('侧栏平铺六项：顺序固定、收起态保留可访问名称与悬�
   const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
   assert.match(source, /<Brand collapsed=\{sidebarCollapsed\} onToggle=\{toggleSidebar\} \/>/)
   assert.match(source, /<SidebarToggle collapsed=\{sidebarCollapsed\} onToggle=\{toggleSidebar\} \/>/)
+  assert.match(source, /persistSidebarCollapsed\(sidebarCollapsed\)/)
+  const workspace = ui.renderWorkspaceFor(staffIdentity)
+  assert.match(workspace, /^<div class="workspace">/)
+  assert.match(workspace, /class="icon-button nav-toggle sidebar-toggle"[^>]*aria-expanded="true"/)
+  // 桌面展开不等于移动抽屉打开，SSR 不得带 open 属性。
+  const mobileMenu = workspace.match(/<dialog[^>]*id="workspace-menu"[^>]*>/)?.[0]
+  assert.ok(mobileMenu)
+  assert.doesNotMatch(mobileMenu, /\sopen(?:=|\s|>)/)
+  assert.match(workspace, /class="icon-button nav-toggle menu-toggle"[^>]*aria-expanded="false"/)
+  const css = readFileSync(new URL('./src/style.css', import.meta.url), 'utf8')
+  assert.match(css, /\.nav-toggle\.sidebar-toggle\s*\{[^}]*display: none;/, '移动端桌面按钮不能被通用 icon-button 样式覆盖')
+  assert.match(css, /@media \(min-width: 48rem\)[\s\S]*\.nav-toggle\.sidebar-toggle\s*\{ display: grid; \}/)
   // 底部手册入口独立于业务页序列，且移动抽屉底部同样可以进入。
   assert.match(source, /<WorkspaceHelpLink page=\{pageKey\} collapsed=\{sidebarCollapsed\} onNavigate=\{go\} \/>/)
   assert.match(source, /<WorkspaceHelpLink page=\{pageKey\} onNavigate=\{next =>/)

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { LEGACY_SIDEBAR_KEY, initialSidebarCollapsed, sidebarToggleLabel, workspaceClass } from './src/sidebar-state.js'
+import { SIDEBAR_STORAGE_KEY, initialSidebarCollapsed, persistSidebarCollapsed,
+  sidebarToggleLabel, workspaceClass } from './src/sidebar-state.js'
 
 function memoryStorage(initial = {}) {
   const data = { ...initial }
@@ -11,26 +12,53 @@ function memoryStorage(initial = {}) {
   }
 }
 
-test('侧边栏每次打开都是收起态：无存储记录时初始化收起', () => {
-  // 用户 2026-12-06 更正：默认收起，之后每次打开都默认收起。
-  assert.equal(initialSidebarCollapsed(), true)
-  assert.equal(initialSidebarCollapsed(memoryStorage()), true)
-  assert.equal(initialSidebarCollapsed(null), true)
+test('桌面侧边栏无偏好或无浏览器环境时默认展开', () => {
+  assert.equal(initialSidebarCollapsed(), false)
+  assert.equal(initialSidebarCollapsed(memoryStorage()), false)
+  assert.equal(initialSidebarCollapsed(null), false)
 })
 
-test('侧边栏不记忆展开：localStorage 里有旧的展开记录时初始化仍是收起', () => {
-  const legacyExpanded = memoryStorage({ [LEGACY_SIDEBAR_KEY]: '0' })
-  assert.equal(initialSidebarCollapsed(legacyExpanded), true)
-  // 旧记录原样保留也不影响结果，且初始化不会去写存储。
-  assert.equal(legacyExpanded.data[LEGACY_SIDEBAR_KEY], '0')
-  assert.equal(initialSidebarCollapsed(memoryStorage({ [LEGACY_SIDEBAR_KEY]: '1' })), true)
-  assert.equal(initialSidebarCollapsed(memoryStorage({ [LEGACY_SIDEBAR_KEY]: 'yes' })), true)
+test('沿用既有 key，只有明确的 1 收起，0 与无效记录均展开', () => {
+  assert.equal(SIDEBAR_STORAGE_KEY, 'workspace:sidebar-collapsed')
+  const expanded = memoryStorage({ [SIDEBAR_STORAGE_KEY]: '0' })
+  assert.equal(initialSidebarCollapsed(expanded), false)
+  assert.equal(expanded.data[SIDEBAR_STORAGE_KEY], '0', '初始化不改写用户偏好')
+  assert.equal(initialSidebarCollapsed(memoryStorage({ [SIDEBAR_STORAGE_KEY]: '1' })), true)
+  for (const value of ['', 'yes', 'true', 'false', '2']) {
+    assert.equal(initialSidebarCollapsed(memoryStorage({ [SIDEBAR_STORAGE_KEY]: value })), false)
+  }
 })
 
-test('侧边栏初始化不依赖、也不会抛错于存储访问', () => {
+test('手动折叠和展开都持久化，刷新或重新挂载保持用户的选择', () => {
+  const storage = memoryStorage()
+  persistSidebarCollapsed(true, storage)
+  assert.equal(storage.data[SIDEBAR_STORAGE_KEY], '1')
+  assert.equal(initialSidebarCollapsed(storage), true)
+  persistSidebarCollapsed(false, storage)
+  assert.equal(storage.data[SIDEBAR_STORAGE_KEY], '0')
+  assert.equal(initialSidebarCollapsed(storage), false)
+})
+
+test('存储读写被拒绝不影响默认展开和页面内切换', () => {
   const broken = { getItem() { throw new Error('denied') }, setItem() { throw new Error('denied') } }
-  assert.equal(initialSidebarCollapsed(broken), true)
-  assert.doesNotThrow(() => initialSidebarCollapsed(broken))
+  assert.equal(initialSidebarCollapsed(broken), false)
+  assert.doesNotThrow(() => persistSidebarCollapsed(true, broken))
+  assert.doesNotThrow(() => persistSidebarCollapsed(false, null))
+  assert.doesNotThrow(() => persistSidebarCollapsed(false))
+})
+
+test('浏览器 localStorage getter 抛出 SecurityError 时仍可初始化与切换', () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    get localStorage() { throw new Error('SecurityError') },
+  } })
+  try {
+    assert.equal(initialSidebarCollapsed(), false)
+    assert.doesNotThrow(() => persistSidebarCollapsed(true))
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'window', previous)
+    else delete globalThis.window
+  }
 })
 
 test('侧边栏外壳类名与按钮文案', () => {
