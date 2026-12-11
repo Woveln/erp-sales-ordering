@@ -1409,6 +1409,9 @@ test('优惠与规则：全部商品、多返利×单位、联合保存 payload'
   const invalid = ui.buildPolicyPayload({ productId: 2, drafts: [{ ...ui.blankRebateDraft(1, 0), value: '150' }] })
   assert.match(invalid.errors['rebates.0'], /0 到 100/)
   assert.match(ui.validateRebateDraft({ method: 'unit', value: '-1' }).value, /不能小于 0/)
+  // 与后端 checked_rebate 的边界对齐：每销售单位返利 0 元至 10000 元。
+  assert.equal(ui.validateRebateDraft({ method: 'unit', value: '10000' }).value, undefined)
+  assert.match(ui.validateRebateDraft({ method: 'unit', value: '10000.01' }).value, /0 至 10000 元/)
 })
 
 test('联合保存：搭赠 #59 防退化与运费折叠口径', () => {
@@ -1461,6 +1464,11 @@ test('联合保存：搭赠 #59 防退化与运费折叠口径', () => {
     freightBaseline: null }).body.freight, { expected_unit_cents: null, unit_cents: 0 })
   assert.match(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '1.234' },
     freightBaseline: null }).errors.freight, /最多两位小数/)
+  // 与后端 0..=1_000_000 分边界对齐。
+  assert.equal(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '10000' },
+    freightBaseline: null }).errors.freight, undefined)
+  assert.match(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '10000.01' },
+    freightBaseline: null }).errors.freight, /0 至 10000 元/)
   assert.equal(ui.parseMoneyCents('0'), 0)
   assert.equal(ui.parseMoneyCents('1.2'), 120)
 })

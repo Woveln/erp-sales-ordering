@@ -97,7 +97,7 @@ export function validateRebateDraft(draft) {
     if (!Number.isFinite(value)) errors.value = '请填写有效数字。'
     else if (draft.method === 'unit') {
       if (value < 0) errors.value = '每销售单位返利不能小于 0。'
-      else if (value > 100000) errors.value = '每销售单位返利金额超出上限，请核对。'
+      else if (value > 10000) errors.value = '每销售单位返利应为 0 至 10000 元。'
     } else if (value < 0 || value > 100) errors.value = '返利比例需在 0 到 100 之间。'
   }
   if (draft?.starts_on && draft?.ends_on && draft.ends_on < draft.starts_on) {
@@ -241,6 +241,7 @@ export function buildPolicyPayload({
   if (freight && freight.open && !freight.error) {
     const cents = parseMoneyCents(freight.value)
     if (Number.isNaN(cents)) errors.freight = '请填写最多两位小数的每单位运费。'
+    else if (cents !== null && (cents < 0 || cents > 1_000_000)) errors.freight = '每单位运费须为 0 至 10000 元。'
     // 已成功读出基线（含「未设规则」的 null）且金额确有变化才写；未读取成功不提交。
     else if (cents !== null && freightBaseline !== undefined) {
       const stored = freightBaseline?.unit_cents ?? null
@@ -799,8 +800,11 @@ export function ProductPolicyEditor({
         }))
       }
       if (response.gift !== undefined) {
+        // 200 的礼物段是权威行：保存时回填服务端归一化后的档位，删除时恢复未配置表单，
+        // 避免下一次保存拿旧表单把刚删除的规则又新增回来。
         setGiftDeleted(false)
         setGiftBaselineState(response.gift)
+        setGift(giftFormFromRule(response.gift))
       }
       onDirtyChange?.(false)
       setSaved('设置已保存，已按服务端最新版本更新基线。')
