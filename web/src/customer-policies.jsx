@@ -61,11 +61,11 @@ export function AllProductsRebateEditor({ customer, api, onSaved, onBack, onDirt
   const draft = state.draft?.rebates[0] ?? rebateForm(null)
   const baseline = state.baseline?.rebates[0]
   const deleting = Boolean(baseline && !state.draft?.rebates.length)
-  const busy = !editor.ready || Boolean(guard && guard.getSnapshot().phase !== 'idle')
+  const locked = !editor.ready || Boolean(guard && guard.getSnapshot().phase !== 'idle')
   const change = patch => editor.edit(D => ({ ...D, rebates: [{ ...draft, ...patch }] }))
   return <div className="column">
     <section className="card rg-intro"><div className="card-title">
-      <button type="button" className="text-button" disabled={busy} onClick={onBack}>返回客户总览</button>
+      <button type="button" className="text-button" disabled={locked} onClick={onBack}>返回客户总览</button>
       <h2>全部商品返利</h2><p className="muted">客户“{customer.label ?? customer.id}”的全部商品使用同一正常返利比例。</p>
     </div><p className="rg-note">{COPY.customerNote}</p></section>
     <section className="card rg-form-card"><form onSubmit={event => { event.preventDefault(); void editor.save() }} noValidate>
@@ -73,21 +73,21 @@ export function AllProductsRebateEditor({ customer, api, onSaved, onBack, onDirt
       <div className="rg-form-grid">
         <Field label="返利比例（%）" htmlFor="all-rebate-value" hint="0 到 100，可保留两位小数；同类正常返利会覆盖客户类别设置。">
           <input id="all-rebate-value" type="number" min="0" max="100" step="0.01" value={draft.value}
-            disabled={busy || deleting} onChange={event => change({ value: event.target.value })} /></Field>
+            disabled={locked || deleting} onChange={event => change({ value: event.target.value })} /></Field>
         <Field label="生效日" htmlFor="all-rebate-start" hint="留空表示立即生效。">
-          <input id="all-rebate-start" type="date" value={draft.starts_on} disabled={busy || deleting}
+          <input id="all-rebate-start" type="date" value={draft.starts_on} disabled={locked || deleting}
             onChange={event => change({ starts_on: event.target.value })} /></Field>
         <Field label="截止日（含）" htmlFor="all-rebate-end" hint="截止当天仍然有效；留空表示长期有效。">
-          <input id="all-rebate-end" type="date" value={draft.ends_on} disabled={busy || deleting}
+          <input id="all-rebate-end" type="date" value={draft.ends_on} disabled={locked || deleting}
             onChange={event => change({ ends_on: event.target.value })} /></Field>
       </div>
-      <label className="check-field"><input type="checkbox" checked={draft.enabled} disabled={busy || deleting}
+      <label className="check-field"><input type="checkbox" checked={draft.enabled} disabled={locked || deleting}
         onChange={event => change({ enabled: event.target.checked })} /> 启用规则</label>
-      {baseline && <label className="check-field"><input type="checkbox" checked={deleting} disabled={busy}
+      {baseline && <label className="check-field"><input type="checkbox" checked={deleting} disabled={locked}
         onChange={event => editor.edit(D => ({ ...D, rebates: event.target.checked ? [] : [rebateForm(baseline)] }))} /> 删除这条全部商品返利</label>}
       <p className="rg-note">全部商品返利只使用正常返利，不区分单位。</p>
-      <div className="rg-form-action"><button type="button" className="button secondary" disabled={busy} onClick={onBack}>返回</button>
-        <button type="submit" className="button primary" disabled={busy}>{state.phase === 'saving' ? '正在保存…' : '保存设置'}</button></div>
+      <div className="rg-form-action"><button type="button" className="button secondary" disabled={locked} onClick={onBack}>返回</button>
+        <button type="submit" className="button primary" disabled={locked}>{state.phase === 'saving' ? '正在保存…' : '保存设置'}</button></div>
     </form></section>
   </div>
 }
@@ -195,7 +195,7 @@ export function ProductPolicyEditor({ customer, product, allGift, categoryRule, 
     onSaved, onDirtyChange, onBusyChange, validate: (diff, state) => validatePolicyGift(diff, state.draft, product.id, splitTypes) })
   const { state, diff } = editor
   const B = state.baseline ?? policySnapshot(), D = state.draft ?? policyDraft(B)
-  const busy = !editor.ready || Boolean(guard && guard.getSnapshot().phase !== 'idle')
+  const locked = !editor.ready || Boolean(guard && guard.getSnapshot().phase !== 'idle')
   const drafts = D.rebates.map(row => ({ ...row, rule: B.rebates.find(rule => coordinate(rule) === coordinate(row)) ?? null }))
   const deleted = B.rebates.filter(rule => !D.rebates.some(row => coordinate(rule) === coordinate(row)))
   const change = (index, patch) => editor.edit(next => {
@@ -207,26 +207,26 @@ export function ProductPolicyEditor({ customer, product, allGift, categoryRule, 
     return next
   })
   return <div className="column">
-    <section className="card rg-intro"><div className="card-title"><button type="button" className="text-button" disabled={busy} onClick={onBack}>返回客户总览</button>
+    <section className="card rg-intro"><div className="card-title"><button type="button" className="text-button" disabled={locked} onClick={onBack}>返回客户总览</button>
       <h2>客户 + 指定商品联合配置</h2><p className="muted">客户与商品只在顶部选择一次；返利、搭赠与运费在同一次保存中提交。</p></div>
       <p className="rg-note">{COPY.sourceNote}</p><PolicySourceSummary categoryState={categoryState} categoryRule={categoryRule} categoryLabelText={categoryLabelText}
         allRebate={allRebate} allRebateState={allRebateState} allGift={allGift} productRebates={B.rebates} giftBaseline={B.gift} /></section>
-    <RebateLinesEditor drafts={drafts} deleted={deleted} onChange={change} busy={busy} types={types} units={unitsState.units} errors={state.errors}
+    <RebateLinesEditor drafts={drafts} deleted={deleted} onChange={change} busy={locked} types={types} units={unitsState.units} errors={state.errors}
       onDelete={row => editor.edit(next => ({ ...next, rebates: next.rebates.filter(item => item.uid !== row.uid) }))}
       onRestore={rule => editor.edit(next => ({ ...next, rebates: [...next.rebates, rebateForm(rule)] }))} />
     {D.gift.state !== 'absent' ? <GiftPolicySection form={{ ...D.gift.form, productId: product.id }} baseline={B.gift} splitTypes={splitTypes}
-      api={api} useResource={useResource} busy={busy} deleted={D.gift.state === 'deleted'} error={state.errors.gift}
+      api={api} useResource={useResource} busy={locked} deleted={D.gift.state === 'deleted'} error={state.errors.gift}
       onDelete={value => editor.edit(next => ({ ...next, gift: { ...next.gift, state: value ? 'deleted' : 'present' } }))}
       onFormChange={form => editor.edit(next => ({ ...next, gift: { state: 'present', form } }))} />
       : <section className="card rg-form-card"><div className="card-title"><h2>客户商品搭赠</h2><p className="muted">该客户与商品尚未配置搭赠；通用商品搭赠照常生效。需要专属档位或明确阻断时再添加。</p></div>
-        <button type="button" className="button secondary" disabled={busy} onClick={() => editor.edit(next => ({ ...next, gift: { ...next.gift, state: 'present' } }))}>添加搭赠规则</button></section>}
+        <button type="button" className="button secondary" disabled={locked} onClick={() => editor.edit(next => ({ ...next, gift: { ...next.gift, state: 'present' } }))}>添加搭赠规则</button></section>}
     <FreightPolicySection baseline={B.freight} readStatus={state.readStatus.status} error={state.errors.read}
-      value={{ ...D.freight, changed: Boolean(diff.body.freight) }} busy={busy} onRetry={editor.reload}
+      value={{ ...D.freight, changed: Boolean(diff.body.freight) }} busy={locked} onRetry={editor.reload}
       onChange={freight => editor.edit(next => ({ ...next, freight }))}
       onOpenFreightTab={() => onOpenFreightTab?.({ customer_id: customer.id, product_id: product.id })} />
     <section className="card"><PolicyEditorStatus editor={editor} /><div className="rg-form-action">
-      <button type="button" className="button secondary" disabled={busy} onClick={onBack}>返回</button>
-      <button type="button" className="button primary" disabled={busy} onClick={editor.save}>{state.phase === 'saving' ? '正在保存…' : '保存设置'}</button>
+      <button type="button" className="button secondary" disabled={locked} onClick={onBack}>返回</button>
+      <button type="button" className="button primary" disabled={locked} onClick={editor.save}>{state.phase === 'saving' ? '正在保存…' : '保存设置'}</button>
     </div></section>
   </div>
 }

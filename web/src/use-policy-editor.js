@@ -49,8 +49,10 @@ export function usePolicyEditor({ customerId, productId = null, api, initial = n
   }, [controller, refreshKey])
   const diff = diffPolicy(state.baseline, state.draft)
   const ready = state.phase === 'ready' && state.readStatus.status === 'success'
-  return { state, diff, ready, controller,
-    edit(update) { if (!guard || guard.getSnapshot().phase === 'idle') controller.edit(update) },
+  // A page latch held by another action also freezes edits; page navigation and reload use this snapshot.
+  const locked = ['loading', 'rechecking', 'saving'].includes(state.phase) || Boolean(guard && guard.getSnapshot().phase !== 'idle')
+  return { state, diff, ready, locked, controller,
+    edit(update) { if (!locked) controller.edit(update) },
     adopt: controller.adopt,
     async reload() {
       const release = guard?.acquire('reloading')
