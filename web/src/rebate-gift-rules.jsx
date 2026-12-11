@@ -238,11 +238,21 @@ export function tierPayload(tier) {
   return payload
 }
 
+/**
+ * 保存报文里的档位：与界面一致——「不自动搭赠」时档位表单隐藏且不提交 tiers（空数组），
+ * 其余模式按档位编辑态序列化。提交守卫与请求体共用这一处判断，避免隐藏的表单草稿拦住保存。
+ */
+export function giftSubmitTiers(form) {
+  if (form?.no_auto_gift) return []
+  return (form?.tiers ?? []).map(tierPayload)
+}
+
 function withoutTierErrors(errors) {
   let changed = false
   const next = { ...errors }
   Object.keys(next).forEach(key => {
-    if (key.startsWith('tier-') || key === 'tiers' || key === 'duplicate') {
+    // split_enabled 由档位拆分状态推导，档位、商品或搭赠安排一变就失效，一并清掉。
+    if (key.startsWith('tier-') || key === 'tiers' || key === 'duplicate' || key === 'split_enabled') {
       delete next[key]
       changed = true
     }
@@ -1610,6 +1620,10 @@ function toggleSplit(tier, enable, firstOption = '') {
  */
 export function giftSplitEnabledSubmitError(form, splitTypes) {
   if (!form?.enabled) return ''
+  // 与保存报文一致（见 giftSubmitTiers）：「不自动搭赠」时档位表单隐藏、不提交 tiers，
+  // 草稿里残留的拆分档位不参与校验；否则降级/空选项或失效历史值会把这条
+  // 本来用于阻断通用搭赠的路径一并挡住，规则无法改为「不自动搭赠」。
+  if (form?.no_auto_gift) return ''
   const tiers = form?.tiers ?? []
   if (!tiers.some(tier => Array.isArray(tier.split) && tier.split.length)) return ''
   if (!splitTypes || splitTypes.loading) {
@@ -1735,7 +1749,7 @@ export function GiftAllDialog({
         enabled: form.enabled,
         starts_on: form.starts_on || null,
         ends_on: form.ends_on || null,
-        tiers: form.tiers.map(tierPayload),
+        tiers: giftSubmitTiers(form),
       })
       onSaved(editingId ? '商品搭赠规则已更新' : '商品搭赠规则已保存')
     } catch (err) {
@@ -1995,7 +2009,7 @@ export function GiftCustomerDialog({
         enabled: form.enabled,
         starts_on: form.starts_on || null,
         ends_on: form.ends_on || null,
-        tiers: form.no_auto_gift ? [] : form.tiers.map(tierPayload),
+        tiers: giftSubmitTiers(form),
       })
       onSaved(editingId ? '客户商品搭赠已更新' : '客户商品搭赠已保存')
     } catch (err) {
@@ -2070,7 +2084,9 @@ export function GiftCustomerDialog({
         ? <p className="rg-guidance">保存后，该客户购买此商品时不会自动搭赠；停用或删除本规则后恢复通用商品搭赠。</p>
         : renderTierFields()}
       {errors.duplicate && <p className="field-error" role="alert">{errors.duplicate}</p>}
-      {errors.split_enabled && <p className="field-error" role="alert">{errors.split_enabled}</p>}
+      {/* 档位表单隐藏时不再展示拆分校验结果，避免误导成「不自动搭赠」也要拆分选项。 */}
+      {!form.no_auto_gift && errors.split_enabled
+        && <p className="field-error" role="alert">{errors.split_enabled}</p>}
       {rule && <SystemFields rule={rule} />}
       {serverError && <p className="inline-alert error" role="alert">{serverError}</p>}
     </form>

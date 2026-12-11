@@ -25,7 +25,7 @@ import { FreightManagement } from './src/freight-management.jsx'
 import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog, GiftAllDialog } from './src/rebate-gift-rules.jsx'
 // 拆分纯函数供单测直接断言；显式 re-export 防止 esbuild tree-shake 掉未在页面里使用的导入。
 export { tierToForm, tierPayload, splitToForm, splitPayload, giftSplitTotal, giftSplitBrief,
-  giftSplitTypesState, validateGiftForm, giftSplitEnabledSubmitError } from './src/rebate-gift-rules.jsx'
+  giftSplitTypesState, validateGiftForm, giftSplitEnabledSubmitError, giftSubmitTiers } from './src/rebate-gift-rules.jsx'
 import { UnitSelect } from './src/rule-units.jsx'
 import { FreightImportDialog, FreightImportPreview } from './src/freight-import.jsx'
 
@@ -675,6 +675,17 @@ export function renderGiftCustomerDialogSplitStaleHistorical() {
   return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
     rows={[]} rule={historical} onClose={() => {}} onSaved={() => {}}
     splitTypesOverride={{ ...splitTypesReady, stale: true, retry: () => {} }} />)
+}
+
+// P2 复核：已有拆分档位的旧规则改成「不自动搭赠」——档位表单隐藏、不展示拆分校验错误。
+// 拆分档位属于历史草稿，降级选项也不应影响这条路径的保存（提交守卫跳过拆分校验）。
+export function renderGiftCustomerDialogNoAutoGiftSplitDraft() {
+  const noAuto = { ...splitRule, id: 12, no_auto_gift: true }
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={noAuto} onClose={() => {}} onSaved={() => {}}
+    initialErrors={{ split_enabled: '业务类型选项暂不可用（请求失败 (500)），不能保存启用拆分的规则；可取消拆分或停用保存。' }}
+    splitTypesOverride={{ options: [], ready: false, stale: false, loading: false,
+      error: '请求失败 (500)', degraded: true, retry: () => {} }} />)
 }
 
 export function renderUnitSelect() {
