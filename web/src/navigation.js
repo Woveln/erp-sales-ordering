@@ -12,12 +12,14 @@ export const navigationGroups = [
       ['freight', '客户商品运费', 'rules']],
   },
   { title: '管理', items: [['personnel', '人员管理', 'user'], ['settings', '系统设置', 'settings']] },
+  { title: '帮助', items: [['help', '使用手册', 'help']] },
 ]
 
 export const navigationItems = navigationGroups.flatMap(group => group.items)
 
 export function canSeeNavItem(key, identity = {}) {
   const staff = !!identity.staff
+  if (key === 'help') return true
   if (key === 'new') return !!identity.can_open_order
   if (key === 'drafts') return staff && !!identity.can_open_order
   if (key === 'rebate-rules' || key === 'gift-rules' || key === 'freight') return !!identity.can_manage_rules

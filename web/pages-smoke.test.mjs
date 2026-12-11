@@ -1,13 +1,20 @@
-import { test } from 'node:test'
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { inflateSync } from 'node:zlib'
+import { build } from 'esbuild'
 import { APP_VERSION } from './src/version.js'
-import { buildPages } from './pages-smoke.helper.mjs'
+import { canSeeNavItem, navigationGroups, visibleNavigationGroups } from './src/navigation.js'
+import { buildPages, stop } from './pages-smoke.helper.mjs'
 
 // SSR 渲染冒烟：页面模块必须在服务端可独立渲染，缺失 import（如 SearchField）
 // 会在这一步以 ReferenceError 暴露，避免上线白屏。
 const [bundle] = await buildPages(['pages-smoke.render.jsx'])
 const ui = await import(bundle)
+after(stop)
 
 test('订单行内快照显示优惠后金额、零价赠品和缺失历史值', () => {
   const html = ui.renderOrderSnapshotLines({ lines: [
@@ -417,9 +424,9 @@ test('侧边栏默认渲染为收起态，分组标题、悬浮标签与无障�
   assert.match(collapsed, /aria-expanded="false"/)
   assert.match(collapsed, /aria-controls="workspace-nav-panel"/)
 
-  // 侧栏按业务流程分组：开单 / 查询 / 规则 / 管理，组名在 aria-label，视觉标题不重复朗读。
+  // 侧栏按业务流程分组：开单 / 查询 / 规则 / 管理 / 帮助，组名在 aria-label，视觉标题不重复朗读。
   const groups = [...collapsed.matchAll(/class="nav-group" role="group" aria-label="([^"]+)"/g)].map(match => match[1])
-  assert.deepEqual(groups, ['开单', '查询', '规则', '管理'])
+  assert.deepEqual(groups, ['开单', '查询', '规则', '管理', '帮助'])
   assert.match(collapsed, /<p class="nav-group-title" aria-hidden="true">开单<\/p>/)
   assert.match(collapsed, /<p class="nav-group-title" aria-hidden="true">管理<\/p>/)
 
@@ -449,10 +456,10 @@ test('侧边栏默认渲染为收起态，分组标题、悬浮标签与无障�
   assert.match(source, /<SidebarToggle collapsed=\{sidebarCollapsed\} onToggle=\{toggleSidebar\} \/>/)
 })
 
-test('客户账号只看到开单与查询组，管理组整组不渲染', () => {
+test('客户账号看到开单、查询与帮助组，管理组整组不渲染', () => {
   const html = ui.renderWorkspaceSidebarCustomer()
   const groups = [...html.matchAll(/class="nav-group" role="group" aria-label="([^"]+)"/g)].map(match => match[1])
-  assert.deepEqual(groups, ['开单', '查询'])
+  assert.deepEqual(groups, ['开单', '查询', '帮助'])
   assert.doesNotMatch(html, /aria-label="管理"/)
   assert.doesNotMatch(html, /aria-label="规则"/)
   assert.match(html, /商品订购/)
@@ -1023,4 +1030,145 @@ test('#59 P2 「不自动搭赠」弹窗隐藏档位表单与拆分错误，保�
   assert.match(html, /<input type="radio"[^>]*checked=""/)
   assert.match(html, /<button type="submit"[^>]*>保存客户商品搭赠<\/button>/)
   assert.doesNotMatch(html, /<button type="submit"[^>]*disabled/)
+})
+
+// ---------- 内置使用手册：静态资源、导航与三类账号 ----------
+const manualAdmin = { role: 'admin', staff: true, can_manage_rules: true }
+const manualStaff = { role: 'staff', staff: true, can_manage_rules: false }
+const manualCustomer = { role: 'customer', staff: false, can_manage_rules: false }
+const imageSources = html => [...html.matchAll(/<img\b[^>]*\bsrc="([^"]+)"/g)].map(match => match[1])
+const withoutComments = html => html.replace(/<!--.*?-->/g, '')
+const manualStems = ['gift-split-01-entry', 'gift-split-02-config', 'gift-split-03-saved',
+  'gift-split-04-order', 'gift-split-05-detail']
+
+function assertManualPng(src) {
+  assert.match(src, /^\/manual\/gift-split-\d{2}-[a-z]+\.[0-9a-f]{12}\.png$/)
+  const content = readFileSync(new URL('./dist' + src, import.meta.url))
+  assert.ok(content.length > 0)
+  assert.deepEqual(content.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  assert.equal(content.toString('ascii', 12, 16), 'IHDR')
+  assert.equal(content.readUInt32BE(16), 1440)
+  assert.ok(content.readUInt32BE(20) >= 900)
+  assert.equal(content.toString('ascii', content.length - 8, content.length - 4), 'IEND')
+  const data = []
+  for (let offset = 8; offset < content.length;) {
+    const length = content.readUInt32BE(offset)
+    assert.ok(offset + length + 12 <= content.length)
+    if (content.toString('ascii', offset + 4, offset + 8) === 'IDAT')
+      data.push(content.subarray(offset + 8, offset + 8 + length))
+    offset += length + 12
+  }
+  assert.ok(inflateSync(Buffer.concat(data)).length > 0)
+}
+
+test('手册图片按 SHA-256 内容指纹输出，重建移除旧哈希且五张 PNG 完整有效', async () => {
+  const run = () => promisify(execFile)(process.execPath, ['build.mjs'], { cwd: new URL('.', import.meta.url) })
+  await run()
+  const oldAsset = new URL('./dist/manual/gift-split-01-entry.000000000000.png', import.meta.url)
+  writeFileSync(oldAsset, 'obsolete')
+  await run()
+  assert.equal(existsSync(oldAsset), false)
+  const files = readdirSync(new URL('./dist/manual/', import.meta.url)).filter(file => file.endsWith('.png')).sort()
+  assert.equal(files.length, 5)
+  const browserBundle = readFileSync(new URL('./dist/' + readdirSync(new URL('./dist/', import.meta.url))
+    .find(file => /^main\.[0-9a-f]+\.js$/.test(file)), import.meta.url), 'utf8')
+  for (const stem of manualStems) {
+    const original = readFileSync(new URL('./assets/manual/' + stem + '.png', import.meta.url))
+    const hash = createHash('sha256').update(original).digest('hex').slice(0, 12)
+    const src = `/manual/${stem}.${hash}.png`
+    assert.ok(files.includes(`${stem}.${hash}.png`))
+    assert.deepEqual(readFileSync(new URL('./dist' + src, import.meta.url)), original)
+    assertManualPng(src)
+    assert.ok(browserBundle.includes(src), '浏览器必须请求带内容哈希的站内图片')
+  }
+})
+
+test('帮助是独立末尾分组，所有登录角色均可见且带书本图标', () => {
+  assert.deepEqual(navigationGroups.at(-1), { title: '帮助', items: [['help', '使用手册', 'help']] })
+  for (const identity of [manualAdmin, manualStaff, manualCustomer]) {
+    assert.equal(canSeeNavItem('help', identity), true)
+    assert.deepEqual(visibleNavigationGroups(identity).at(-1), navigationGroups.at(-1))
+  }
+  for (const html of [ui.renderWorkspaceSidebarDefault(), ui.renderWorkspaceSidebarCustomer()]) {
+    assert.match(html, /aria-label="帮助"/)
+    assert.match(html, /title="使用手册"/)
+    assert.match(html, /aria-label="使用手册"/)
+    assert.match(html, /<svg width="18" height="18"[^>]*aria-hidden="true"><path d="M12 5C9/)
+  }
+  const main = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  assert.match(main, /page === 'help' && <HelpManual identity=\{identity\}/)
+})
+
+test('管理员手册完整五步与五张站内哈希截图，包含三条实用提示', () => {
+  const html = withoutComments(ui.renderHelpManual(manualAdmin))
+  assert.match(html, /专题手册/)
+  assert.match(html, /搭赠档位拆分赠品行/)
+  assert.equal((html.match(/class="card manual-step"/g) ?? []).length, 5)
+  for (let step = 1; step <= 5; step++) assert.match(html, new RegExp('步骤 ' + step))
+  for (const text of ['进入搭赠规则', '勾选「拆分赠品行」并设置各段', '确认列表「含拆分」标识',
+    '开单自动带出两行赠品', '查看订单详情与核对状态', '选项同步', '维护入口', '恢复单行', '2–10 段'])
+    assert.ok(html.includes(text), text)
+  const sources = imageSources(html)
+  assert.equal(sources.length, 5)
+  assert.deepEqual(sources.map(src => src.split('/').at(-1).split('.')[0]), manualStems)
+  sources.forEach(assertManualPng)
+  assert.equal((html.match(/aria-haspopup="dialog"/g) ?? []).length, 5)
+  assert.equal((html.match(/alt="[^"]+"/g) ?? []).length, 5)
+  assert.equal((html.match(/loading="lazy"/g) ?? []).length, 4)
+  // 按能力判断，而不是把角色名称写死为 admin。
+  assert.equal(ui.renderHelpManual({ ...manualAdmin, role: 'staff' }), ui.renderHelpManual(manualAdmin))
+})
+
+test('内部开单员只显示开单与详情两步、图四与图五，不出现配置步骤和图片', () => {
+  const html = withoutComments(ui.renderHelpManual(manualStaff))
+  assert.match(html, /搭赠拆分赠品行（开单查看）/)
+  assert.equal((html.match(/class="card manual-step"/g) ?? []).length, 2)
+  assert.match(html, /步骤 1.*?开单查看自动拆出的赠品行/)
+  assert.match(html, /步骤 2.*?订单详情核对每行赠品与合同状态/)
+  assert.doesNotMatch(html, /进入搭赠规则|设置各段|含拆分|选项同步|维护入口|恢复单行|步骤 3/)
+  const sources = imageSources(html)
+  assert.deepEqual(sources.map(src => src.split('/').at(-1).split('.')[0]), manualStems.slice(3))
+  sources.forEach(assertManualPng)
+  assert.doesNotMatch(html, /gift-split-0[123]/)
+})
+
+test('外部客户及未提供身份时仅显示客户说明，不包含任何内部术语与截图', () => {
+  for (const identity of [manualCustomer, undefined, null, {}, { staff: false, can_manage_rules: true }]) {
+    const html = withoutComments(ui.renderHelpManual(identity))
+    assert.match(html, /客户自助使用说明/)
+    assert.match(html, /选择商品并提交订单/)
+    assert.match(html, /查看订单进度与商品明细/)
+    assert.match(html, /联系对应业务员/)
+    assert.equal((html.match(/class="card manual-step"/g) ?? []).length, 2)
+    assert.doesNotMatch(html, /智邦|4102|4089|返利|搭赠规则|拆分赠品行|业务类型|<img|\/manual\/|gift-split|实用提示/)
+    assert.deepEqual(imageSources(html), [])
+  }
+})
+
+test('整份手册源码、三角色文案与图片预览均不包含禁用词', () => {
+  const forbidden = /测试|验收|验证|PASS|作废|清理|demo|mock/i
+  for (const file of ['./src/help-manual.jsx', './manual-assets.mjs'])
+    assert.doesNotMatch(readFileSync(new URL(file, import.meta.url), 'utf8'), forbidden)
+  for (const identity of [manualAdmin, manualStaff, manualCustomer])
+    assert.doesNotMatch(ui.renderHelpManual(identity), forbidden)
+  assert.doesNotMatch(ui.renderManualImagePreview(), forbidden)
+})
+
+test('手册预览复用可命名原生 Modal，提供关闭、返回按钮和键盘可滚动大图', () => {
+  const html = ui.renderManualImagePreview()
+  assert.match(html, /<dialog class="rg-dialog manual-preview"[^>]*aria-labelledby=/)
+  assert.match(html, /aria-label="关闭弹窗"/)
+  assert.match(html, /返回手册/)
+  assert.match(html, /按 Esc/)
+  assert.match(html, /tabindex="0" role="region" aria-label="大图内容，可滚动查看"/)
+  assert.equal(imageSources(html).length, 1)
+  assertManualPng(imageSources(html)[0])
+})
+
+test('不注入资源映射的 Node 渲染环境仍有安全的站内回退路径', async () => {
+  const result = await build({ entryPoints: [new URL('./src/help-manual.jsx', import.meta.url).pathname],
+    write: false, bundle: true, format: 'esm', jsx: 'automatic', logLevel: 'silent' })
+  const fallback = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].text).toString('base64'))
+  assert.equal(fallback.manualImageSource('gift-split-01-entry'), '/manual/gift-split-01-entry.png')
+  assert.equal(fallback.manualTopicsFor({ staff: false }).length, 1)
 })

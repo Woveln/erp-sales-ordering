@@ -6,6 +6,13 @@ export function RailTip({ text }) {
   return <span className="rail-tip" aria-hidden="true">{text}</span>
 }
 
+function HelpIcon() {
+  return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M12 5C9 3 5 3 3 4v15c3-1 6-1 9 1m0-15c3-2 7-2 9-1v15c-3-1-6-1-9 1V5Z" />
+  </svg>
+}
+
 // 主导航：按分组渲染，收起后只剩图标与分隔线，用 title / aria-label 和悬浮标签保留名称。
 export function WorkspaceNav({ groups = [], page, labels = {}, collapsed = false, onNavigate }) {
   return <nav className="workspace-nav" aria-label="主导航">
@@ -15,7 +22,7 @@ export function WorkspaceNav({ groups = [], page, labels = {}, collapsed = false
         const text = labels[key] ?? label
         return <button type="button" aria-current={key === page ? 'page' : undefined}
           key={key} title={collapsed ? text : undefined} aria-label={collapsed ? text : undefined}
-          onClick={() => onNavigate(key)}><Icon name={icon} /><span className="nav-label">{text}</span></button>
+          onClick={() => onNavigate(key)}>{icon === 'help' ? <HelpIcon /> : <Icon name={icon} />}<span className="nav-label">{text}</span></button>
       })}
     </div>)}
   </nav>
