@@ -223,6 +223,11 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   }
 
   function legacyPage(contract, timestamp) {
+    // 详情乱序模式：备注含 MOCK-SHUFFLE-DETAILS 时按行 ID 倒序返回（真实智邦不保证顺序，
+    // 三层用例据此验证「按行 ID 配对补写」不依赖详情数组位置）。
+    const items = (contract.remark ?? '').includes('MOCK-SHUFFLE-DETAILS')
+      ? [...contract.items].sort((a, b) => b.Id - a.Id)
+      : contract.items
     const page = {
       ord: contract.id, tempord: -1, uistate: 'modify', uistatetext: '合同修改',
       savetimestamp: timestamp,
@@ -236,14 +241,14 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       contractlist: {
         id: 'contractlist',
         headers: LEGACY_COLUMNS.map(dbname => ({ dbname, cansave: true })),
-        rows: contract.items.map(line => [
+        rows: items.map(line => [
           line.Id, contract.id, line.ProductName, line.ProductCode,
           line.productUnitName, line.Num, line.Price, '否', line.businessType ?? '',
         ]),
       },
     }
     // 明细行单元格按 dbname 取当前值，让 Bridge 只 patch 传入列、其余列原样回传。
-    page.contractlist.rows = contract.items.map(line => LEGACY_COLUMNS.map(dbname => {
+    page.contractlist.rows = items.map(line => LEGACY_COLUMNS.map(dbname => {
       if (dbname === BUSINESS_TYPE_COLUMN) return line.businessType ?? ''
       if (BRIDGED_DETAIL_COLUMNS.includes(dbname)) return (line.detail ?? {})[dbname] ?? ''
       return {
@@ -519,7 +524,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         Intro2: contract.remark,
         InvoiceMode: String(contract.invoiceMode),
         ...contract.policy, ...contract.headerFields,
-        contractlist: contract.items.map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => ({
+        // 详情乱序模式：备注含 MOCK-SHUFFLE-DETAILS 时按行 ID 倒序返回，验证按行 ID 配对。
+        contractlist: ((contract.remark ?? '').includes('MOCK-SHUFFLE-DETAILS')
+          ? [...contract.items].sort((a, b) => b.Id - a.Id)
+          : contract.items).map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => ({
           ...line,
           Id: line.Id, Ord: contract.id,
           InvoiceType: InvoiceTypeName, Type1: ProductType,

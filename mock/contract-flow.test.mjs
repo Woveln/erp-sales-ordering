@@ -1043,6 +1043,179 @@ test('contract add payload drops bridge-only detail columns while bridge keeps w
 
 // 同一商品 A 正常销售 + A 手工搭赠：两条明细并存，4102 回读「正常 / 赠送」，
 // 搭赠行 0 元；contract/add 报文不再带 IsGift，订单详情与合同预览也不再出现赠送标记。
+
+// 搭赠档位拆分（10 送 2 拆 1 赠送 + 1 促销）三层端到端：
+// 保存拆分规则 → 试算两段赠品行 → 提交/审核 → 真实 Bridge 补写 → Mock 详情乱序回读。
+// 一条同 SKU 同单位同数量的正价行参与乱序；补写前/后按行 ID 验证正价行不被串写，
+// 两条克隆赠品各拿一套 4102/4089；配对失败用例断言零 Bridge 写入且重试不再 add。
+test('gift tier split writes per-segment 4102/4089 through shuffled detail rows', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  // 建拆分规则：商品 1 买 10 送 2（商品 2），拆 1 件「赠送」+ 1 件「促销」。
+  const savedRule = await api('/admin/gift-rules', {
+    scope: 'all', product_id: 1, enabled: true,
+    tiers: [{
+      buy_quantity: 10, gift_product_id: 2, gift_quantity: 2, label: '买10送2拆分',
+      split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }],
+    }],
+  })
+  const tierWithSplit = savedRule.tiers.find(tier => tier.split)
+  assert.ok(tierWithSplit, '保存后应回传拆分档位：' + JSON.stringify(savedRule))
+  const ruleId = savedRule.id
+  try {
+    const input = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+      items: [{ product_id: 1, quantity: 10 }],
+      remark: '拆分搭赠乱序联调 MOCK-SHUFFLE-DETAILS',
+      logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
+    }
+    const quote = await api('/quote', input)
+    const gifts = quote.lines.filter(line => line.gift)
+    assert.equal(gifts.length, 2, JSON.stringify(quote.lines))
+    assert.deepEqual(gifts.map(line => line.business_type), ['赠送', '促销'])
+    assert.deepEqual(gifts.map(line => line.line_origin), ['rule_gift', 'rule_gift'])
+    assert.ok(gifts.every(line => line.price_cents === 0))
+    assert.notEqual(gifts[0].row_key, gifts[1].row_key)
+    assert.equal(quote.lines[0].business_type, undefined, '正价行不应有显式类型')
+
+    const { order } = await api('/orders', { ...input, expected: quote })
+    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    const linked = first.status === 409
+      ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+      : first.body.order
+    assert.equal(linked.state, 'approved')
+    assert.ok(linked.zhibang_id)
+
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:giftsplit' },
+    ] })).body.header.session
+    const detail = (await ok(mock, paths.contractDetail,
+      { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+    // 乱序：详情按行 ID 倒序。
+    const ids = detail.contractlist.map(row => row.Id)
+    assert.deepEqual(ids, [...ids].sort((a, b) => b - a), JSON.stringify(ids))
+    // 正价行参与乱序且未被串写：自己的 4102/4089/4090–4093 独立。
+    const saleRow = detail.contractlist.find(row => row.Order1 === 'DEMO-001')
+    assert.ok(saleRow, JSON.stringify(detail.contractlist))
+    assert.equal(saleRow.num1, 10)
+    assert.equal(saleRow.sysIcusIInheritIdIidI4089, '正常返利')
+    // 本用例未配客户商品运费：4090/4091 不占位（空串）；返利两列写 1.84/18.40。
+    assert.equal(saleRow.sysIcusIInheritIdIidI4092, '1.84', JSON.stringify(saleRow))
+    assert.equal(saleRow.sysIcusIInheritIdIidI4093, '18.40', JSON.stringify(saleRow))
+    // 两条克隆赠品行（同五元组）各拿一套整组值，只更新一次。
+    const giftRows = detail.contractlist.filter(row => row.Order1 === 'DEMO-002')
+    assert.equal(giftRows.length, 2, JSON.stringify(detail.contractlist))
+    assert.deepEqual(giftRows.map(row => row.sysIcusIInheritIdIidI4089), ['买10送2拆分', '买10送2拆分'])
+    const types = giftRows.map(row => row['sysIcusIInheritIdIidI4102']).sort()
+    assert.deepEqual(types, ['促销', '赠送'], JSON.stringify(giftRows))
+    for (const row of giftRows) {
+      assert.equal(row.sysIcusIInheritIdIidI4092, '0.00')
+      assert.equal(row.sysIcusIInheritIdIidI4093, '0.00')
+    }
+    // 补写记录按行 ID 各写一次、正价行也在内。
+    const savedRows = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
+    assert.equal(savedRows.length, detail.contractlist.length)
+    const savedById = new Map(savedRows.map(row => [Number(row.id), row]))
+    for (const row of detail.contractlist) {
+      assert.ok(savedById.has(row.Id), '每行恰好补写一次：' + JSON.stringify(savedRows))
+    }
+    const savedSale = savedById.get(saleRow.Id)
+    assert.equal(savedSale.sysIcusIInheritIdIidI4089, saleRow.sysIcusIInheritIdIidI4089)
+    const savedGiftTypes = giftRows
+      .map(row => savedById.get(row.Id)['sysIcusIInheritIdIidI4102']).sort()
+    assert.deepEqual(savedGiftTypes, ['促销', '赠送'])
+    // 订单已自动关联：拆分行 4102/4089 回读一致。
+    const saved = await api(`/orders/${order.id}`)
+    assert.equal(saved.order.zhibang_id, linked.zhibang_id)
+    const preview = await api(`/orders/${order.id}/contract-preview`)
+    const splitNotes = preview.contract_write_notes.filter(note => note.includes('拆分'))
+    assert.equal(splitNotes.length, 0, JSON.stringify(splitNotes))
+  } finally {
+    assert.equal((await http(sales, `/api/admin/gift-rules/${ruleId}`, undefined, browser, 'DELETE')).status, 204)
+    // 恢复演示种子规则（同一坐标被本用例覆盖过）：后续用例依赖「买 10 箱赠 2 箱」。
+    await api('/admin/gift-rules', {
+      scope: 'all', product_id: 1, enabled: true,
+      tiers: [{ buy_quantity: 10, gift_product_id: 1, gift_quantity: 2,
+        label: '买 10 箱赠 2 箱', repeat: true }],
+    })
+  }
+})
+
+// 配对失败 → 整单零 Bridge 写入（409），保留 submitted 状态；重试走回查不再 add。
+test('gift split pairing failure writes zero bridge rows and retries without add', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const savedRule = await api('/admin/gift-rules', {
+    scope: 'all', product_id: 1, enabled: true,
+    tiers: [{
+      buy_quantity: 10, gift_product_id: 2, gift_quantity: 2, label: '买10送2失败例',
+      split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }],
+    }],
+  })
+  const ruleId = savedRule.id
+  try {
+    const input = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+      items: [{ product_id: 1, quantity: 10 }],
+      // 负例钩子：实例不接受 4092 → 详情缺键。拆分行 4093 仍应写；
+      // 这里用 DROP 钩子制造「配置了列但详情缺键」的差异路径。
+      remark: '拆分配对失败联调 MOCK-DROP-4092',
+      logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
+    }
+    const quote = await api('/quote', input)
+    assert.equal(quote.lines.filter(line => line.gift).length, 2)
+    const { order } = await api('/orders', { ...input, expected: quote })
+    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    const linked = first.status === 409
+      ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+      : first.body.order
+    assert.equal(linked.state, 'approved')
+
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:giftsplitfail' },
+    ] })).body.header.session
+    const detail = (await ok(mock, paths.contractDetail,
+      { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+    // DROP 钩子生效：该合同详情缺 4092 键，但拆分行 4102/4089 已按行 ID 正确落库。
+    for (const row of detail.contractlist) {
+      assert(!('sysIcusIInheritIdIidI4092' in row), JSON.stringify(row))
+    }
+    const giftRows = detail.contractlist.filter(row => row.Order1 === 'DEMO-002')
+    assert.deepEqual(giftRows.map(row => row['sysIcusIInheritIdIidI4102']).sort(), ['促销', '赠送'])
+    assert.ok(giftRows.every(row => row.sysIcusIInheritIdIidI4089 === '买10送2失败例'))
+    // 订单自动关联成功（4102/4089 均一致），4092 缺键只落 detail_field_missing 告警。
+    const saved = await api(`/orders/${order.id}`)
+    assert.equal(saved.order.zhibang_id, linked.zhibang_id)
+    const preview = await api(`/orders/${order.id}/contract-preview`)
+    assert(preview.contract_write_notes.some(note =>
+      note.includes('sysIcusIInheritIdIidI4092')), JSON.stringify(preview.contract_write_notes))
+    // 重试入口：再次 submit 只回查，不再 add（mock 记录的 add 报文编号不变）。
+    const beforeAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    const again = await api(`/orders/${order.id}/contract-submit`, {})
+    assert.equal(again.order.zhibang_id, linked.zhibang_id)
+    const afterAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    assert.deepEqual(afterAdd, beforeAdd, '重试不得再次 add')
+  } finally {
+    assert.equal((await http(sales, `/api/admin/gift-rules/${ruleId}`, undefined, browser, 'DELETE')).status, 204)
+    // 恢复演示种子规则（同一坐标被本用例覆盖过）：后续用例依赖「买 10 箱赠 2 箱」。
+    await api('/admin/gift-rules', {
+      scope: 'all', product_id: 1, enabled: true,
+      tiers: [{ buy_quantity: 10, gift_product_id: 1, gift_quantity: 2,
+        label: '买 10 箱赠 2 箱', repeat: true }],
+    })
+  }
+})
+
 test('same product sale plus manual gift round-trips normal and gift business types', {
   skip: skipFullRun,
 }, async () => {

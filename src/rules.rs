@@ -29,6 +29,9 @@ struct GiftInput {
     #[serde(default = "enabled_by_default")]
     repeat: bool,
     max_uses: Option<i64>,
+    /// 旧入口只维护未拆分规则：收到 split 直接 400。
+    #[serde(default)]
+    split: Option<serde_json::Value>,
 }
 
 fn enabled_by_default() -> bool {
@@ -181,6 +184,9 @@ pub(super) async fn save(
     if matches!((input.starts_on, input.ends_on), (Some(start),Some(end)) if start>end) {
         return Err(Error::bad("生效日期不能晚于截止日期"));
     }
+    if input.gift.as_ref().is_some_and(|gift| gift.split.is_some()) {
+        return Err(Error::bad("旧接口不支持拆分档位，请到「搭赠规则」中操作"));
+    }
     let gift = match input.gift.as_ref() {
         Some(rule)
             if valid_id(rule.product_id)
@@ -200,13 +206,23 @@ pub(super) async fn save(
                 max_uses: rule.max_uses,
                 buy_unit_id: None,
                 gift_unit_id: None,
+                split: None,
             })
         }
         Some(_) => return Err(Error::bad("赠品 ID、买赠数量或规则名称无效")),
         None => None,
     };
+    // 短事务内先检查拆分坐标再改返利和搭赠：命中已有拆分规则整批 409，不做部分写入。
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    rebate_gift_rules::require_no_split_at_coord(
+        &mut tx,
+        "customer",
+        Some(customer_id),
+        product_id,
+    )
+    .await?;
     rebate_gift_rules::save_customer_rule(
-        &mut *db.acquire().await?,
+        &mut tx,
         customer_id,
         product_id,
         input.rebate_bps,
@@ -218,6 +234,7 @@ pub(super) async fn save(
         &user.username,
     )
     .await?;
+    tx.commit().await?;
     Ok(Json(Rule {
         customer_id,
         product_id,
@@ -242,7 +259,15 @@ pub(super) async fn remove(
     Path((customer_id, product_id)): Path<(i64, i64)>,
 ) -> Result<StatusCode> {
     require_admin(user)?;
-    rebate_gift_rules::remove_customer_product(&mut *db.acquire().await?, customer_id, product_id)
-        .await?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    rebate_gift_rules::require_no_split_at_coord(
+        &mut tx,
+        "customer",
+        Some(customer_id),
+        product_id,
+    )
+    .await?;
+    rebate_gift_rules::remove_customer_product(&mut tx, customer_id, product_id).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -15,6 +15,13 @@ pub(super) const SOURCE_CATEGORY: &str = "category_default";
 pub(super) const SOURCE_GIFT_CUSTOMER: &str = "customer_product";
 pub(super) const SOURCE_GIFT_ALL: &str = "product_default";
 
+/// 拆分档位的一段：同一档位的赠品按此分段生成多行，各写自己的业务类型。
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub(super) struct GiftSplit {
+    pub(super) quantity: i64,
+    pub(super) business_type: String,
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub(super) struct Tier {
     pub(super) buy_quantity: i64,
@@ -31,6 +38,9 @@ pub(super) struct Tier {
     /// 赠品行的单位；为空表示赠品商品的默认单位（旧规则行为）。
     #[serde(default)]
     pub(super) gift_unit_id: Option<i64>,
+    /// 拆分明细：缺省/null 等同未拆分旧档；显式时 2–10 段、合计等于 gift_quantity。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) split: Option<Vec<GiftSplit>>,
 }
 
 impl Tier {
@@ -48,6 +58,30 @@ impl Tier {
             || self.gift_unit_id.is_some_and(|unit_id| unit_id <= 0)
         {
             return Err(Error::bad("档位数量、赠品、单位、名称或上限无效"));
+        }
+        if let Some(split) = self.split.as_mut() {
+            if !(2..=10).contains(&split.len()) {
+                return Err(Error::bad("拆分档位须为 2 至 10 段"));
+            }
+            let mut total: i64 = 0;
+            for segment in split.iter_mut() {
+                segment.business_type = segment.business_type.trim().to_owned();
+                if segment.quantity < 1
+                    || segment.business_type.is_empty()
+                    || segment.business_type.chars().count() > 50
+                    || segment.business_type.chars().any(char::is_control)
+                {
+                    return Err(Error::bad(
+                        "拆分档位每段数量须为正整数，业务类型须为 1 至 50 字且不含控制字符",
+                    ));
+                }
+                total = total
+                    .checked_add(segment.quantity)
+                    .ok_or_else(|| Error::bad("拆分档位数量合计须等于赠送数量"))?;
+            }
+            if total != self.gift_quantity {
+                return Err(Error::bad("拆分档位数量合计须等于赠送数量"));
+            }
         }
         Ok(())
     }
@@ -324,6 +358,74 @@ fn checked_gift(input: &mut GiftSave) -> Result<()> {
     }
     checked_tiers(&mut input.tiers)?;
     checked_dates(input.starts_on, input.ends_on)
+}
+
+/// 档位是否带拆分明细。
+pub(super) fn tier_has_split(tier: &Tier) -> bool {
+    tier.split.as_ref().is_some_and(|split| !split.is_empty())
+}
+
+/// 一组档位里全部拆分段的业务类型（去首尾空白、按出现顺序去重）。
+pub(super) fn split_business_types(tiers: &[Tier]) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    for tier in tiers {
+        if let Some(split) = &tier.split {
+            for segment in split {
+                let value = segment.business_type.trim().to_owned();
+                if !value.is_empty() && !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+        }
+    }
+    values
+}
+
+fn tiers_have_split(tiers_json: &str) -> bool {
+    serde_json::from_str::<Vec<Tier>>(tiers_json)
+        .map(|tiers| tiers.iter().any(tier_has_split))
+        .unwrap_or(false)
+}
+
+/// 旧入口坐标保护：该坐标已存拆分档位时，旧 JSON/DELETE 不能覆盖或删除，返回 409。
+pub(super) async fn coord_has_split(
+    conn: &mut SqliteConnection,
+    scope: &str,
+    customer_id: Option<i64>,
+    product_id: i64,
+) -> Result<bool> {
+    let tiers_json: Option<String> = if scope == "all" {
+        sqlx::query_scalar(
+            "SELECT tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=?",
+        )
+        .bind(product_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=? AND product_id=?",
+        )
+        .bind(customer_id)
+        .bind(product_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    };
+    Ok(tiers_json.as_deref().is_some_and(tiers_have_split))
+}
+
+/// 旧入口写入前检查：命中拆分坐标整批返回 409，提示转到「搭赠规则」操作。
+pub(super) async fn require_no_split_at_coord(
+    conn: &mut SqliteConnection,
+    scope: &str,
+    customer_id: Option<i64>,
+    product_id: i64,
+) -> Result<()> {
+    if coord_has_split(conn, scope, customer_id, product_id).await? {
+        return Err(Error::conflict(
+            "该商品已有拆分搭赠规则，请到「搭赠规则」中操作",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn upsert_gift(
@@ -651,6 +753,8 @@ pub(super) struct GiftHit {
     pub(super) max_uses: Option<i64>,
     /// 赠品行使用的单位；为空表示赠品商品的默认单位。
     pub(super) gift_unit_id: Option<i64>,
+    /// 命中档位的拆分明细（未拆分旧档为 None）；试算按段生成赠品行。
+    pub(super) split: Option<Vec<GiftSplit>>,
     pub(super) source: String,
 }
 
@@ -770,6 +874,7 @@ fn select_tier(row: &GiftRecord, unit_id: i64, quantity: i64) -> Option<GiftHit>
             repeat: tier.repeat,
             max_uses: tier.max_uses,
             gift_unit_id: tier.gift_unit_id,
+            split: tier.split.clone(),
             source: if row.scope == "customer" {
                 SOURCE_GIFT_CUSTOMER.into()
             } else {
@@ -859,6 +964,8 @@ pub(super) struct GiftTierRow {
     label: String,
     repeat: bool,
     max_uses: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    split: Option<Vec<GiftSplit>>,
 }
 
 #[derive(Serialize)]
@@ -923,6 +1030,7 @@ impl GiftRowRecord {
                     label: tier.label,
                     repeat: tier.repeat,
                     max_uses: tier.max_uses,
+                    split: tier.split.clone(),
                 })
                 .collect(),
             version: self.version,
@@ -1213,7 +1321,7 @@ pub(super) async fn save_gift(
     Json(input): Json<GiftInput>,
 ) -> Result<Json<GiftRuleRow>> {
     rules::require_admin(user.clone())?;
-    let save = GiftSave {
+    let mut save = GiftSave {
         scope: input.scope,
         customer_id: input.customer_id,
         product_id: input.product_id,
@@ -1223,6 +1331,10 @@ pub(super) async fn save_gift(
         ends_on: parse_date(input.ends_on, "截止日期")?,
         tiers: input.tiers,
     };
+    // 先做结构校验（trim 拆分业务类型），再在获取写连接前做启用状态的选项成员校验；
+    // 该 helper 会经连接池读写 system_settings，持有写连接时调用可能耗尽连接池。
+    checked_gift(&mut save)?;
+    super::validate_gift_split_options(&state, &save.tiers, save.enabled).await?;
     let mut conn = state.db.acquire().await?;
     let id = upsert_gift(&mut conn, save, &user.username, "manual").await?;
     let mut row = gift_row(&mut conn, id).await?;

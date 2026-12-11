@@ -455,6 +455,20 @@ fn row_error(line: u64, error: Error) -> Error {
     }
 }
 
+/// 测试入口：与 `import` 相同的批事务应用路径，目录快照由测试直接给定。
+#[cfg(test)]
+pub(super) async fn import_for_test(
+    db: &SqlitePool,
+    actor: &str,
+    kind: &str,
+    csv: &str,
+    snapshot: &Snapshot,
+) -> Result<usize> {
+    let columns = columns(kind)?;
+    let rows = parse(csv, columns)?;
+    apply(db, actor, kind, rows, Some(snapshot)).await
+}
+
 pub(super) fn parse(input: &str, columns: &[&str]) -> Result<Vec<CsvRow>> {
     if input.len() > MAX_CSV_BYTES {
         return Err(Error::bad("CSV 文件最大 512 KB"));
@@ -569,6 +583,7 @@ async fn import_products(
             max_uses,
             buy_unit_id: None,
             gift_unit_id: None,
+            split: None,
         };
         let (_, product) = match products.entry(id) {
             Entry::Vacant(entry) => entry.insert((
@@ -854,10 +869,18 @@ async fn import_gift_rules(
             max_uses,
             buy_unit_id: None,
             gift_unit_id: None,
+            split: None,
         });
     }
     let count = groups.len();
     for ((scope, customer_id, product_id), group) in groups {
+        // 旧 CSV 只维护未拆分规则：命中已有拆分坐标带行号整批拒绝（400），事务回滚无部分写入。
+        if rebate_gift_rules::coord_has_split(conn, &scope, customer_id, product_id).await? {
+            return Err(row_error(
+                group.line,
+                Error::conflict("该商品已有拆分搭赠规则，请到「搭赠规则」中操作"),
+            ));
+        }
         rebate_gift_rules::upsert_gift(
             conn,
             rebate_gift_rules::GiftSave {
