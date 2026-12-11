@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { protectPolicyRequests } from './session-refresh.js'
 import { CatalogSelect } from './catalog-select.jsx'
-import { adoptConfirmText, customerDisplayName, manualRecordRow, productDisplayName } from './freight-records.js'
+import { adoptConfirmText, createFreightRuleList, customerDisplayName, manualRecordRow, productDisplayName } from './freight-records.js'
 import { FreightImportDialog } from './freight-import.jsx'
 
 const rulePath = '/admin/freight'
@@ -12,7 +12,7 @@ const seedValue = (input, key) => input?.[key] === null || input?.[key] === unde
   ? '' : String(input[key])
 
 export function FreightManagement({ api, useResource, sessionFetch, initialFilters = null, embedded = false,
-  guard = null, pageBusy = false }) {
+  guard = null, pageBusy = false, initialPage = null, refreshKey = 0 }) {
   ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const [customer, setCustomer] = useState(() => seedValue(initialFilters, 'customer_id'))
   const [product, setProduct] = useState(() => seedValue(initialFilters, 'product_id'))
@@ -22,7 +22,12 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
   const [recordsOffset, setRecordsOffset] = useState(0)
   const [refresh, setRefresh] = useState(0)
   const [working, setBusy] = useState(false)
-  const busy = working || pageBusy
+  const apiRef = useRef(api)
+  apiRef.current = api
+  const [rules] = useState(() => createFreightRuleList({ initialPage,
+    read: (path, options) => apiRef.current(path, undefined, 'GET', options) }))
+  const [list, setList] = useState(rules.getSnapshot)
+  const busy = working || pageBusy || list.phase !== 'ready'
   const formBaseline = useRef({ customer: seedValue(initialFilters, 'customer_id'), product: seedValue(initialFilters, 'product_id'), amount: '' })
   const live = useRef(null)
   const alive = useRef(true)
@@ -35,12 +40,17 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
     return true
   }
   useEffect(() => {
-    const unregister = guard?.register('freight-management', { dirty, reload: discard })
-    return () => { alive.current = false; unregister?.() }
-  }, [guard])
+    const unsubscribe = rules.subscribe(setList)
+    const unregister = guard?.register('freight-management', { dirty, reload: async () => {
+      await discard()
+      return rules.reload()
+    } })
+    return () => { alive.current = false; unregister?.(); unsubscribe(); rules.dispose() }
+  }, [guard, rules])
   useEffect(() => { guard?.changed() }, [customer, product, amount])
   async function selectCoordinate(action) {
     if (busy || (guard && !await guard.guardPolicyAction('切换运费编辑坐标'))) return
+    if (rules.getSnapshot().phase !== 'ready' || (guard && guard.getSnapshot().phase !== 'idle')) return
     action()
   }
   async function mutate(task, { discardInput = false } = {}) {
@@ -64,16 +74,23 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
     setFilters({ ...initialFilters })
     setOffset(0)
   }, [initialFilters?.customer_id, initialFilters?.product_id])
-  const query = new URLSearchParams({ ...filters, offset })
-  const { value: page, error: listError } = useResource(`${rulePath}?${query}`, refresh)
+  const listPath = `${rulePath}?${new URLSearchParams({ ...filters, offset })}`
+  const previousRefresh = useRef(refreshKey)
+  useEffect(() => {
+    // A mutation may already have started this exact read before React commits the filter change.
+    if (rules.getSnapshot().path !== listPath || previousRefresh.current !== refreshKey) void rules.reload(listPath)
+    previousRefresh.current = refreshKey
+  }, [rules, listPath, refreshKey])
+  const { page, error: listError } = list
   // 手动录入记录：开单时手填的每单位运费，可一键采纳成正式规则（Issue #25）。
   const { value: manualPage, error: manualError } = useResource(`${manualPath}?offset=${recordsOffset}`, refresh)
   // 后端字段是 entries；保留 records 兼容旧版本与测试替身。
   const manualRecords = manualPage?.entries ?? manualPage?.records ?? []
 
-  function filter(next) {
+  function filter(next, nextOffset = 0) {
     setFilters(next)
-    setOffset(0)
+    setOffset(nextOffset)
+    return rules.reload(`${rulePath}?${new URLSearchParams({ ...next, offset: nextOffset })}`)
   }
 
   async function save(event) {
@@ -91,9 +108,10 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
       if (!alive.current) return
       formBaseline.current = { customer, product, amount }
       guard?.changed()
-      filter({ customer_id: customer, product_id: product })
+      const nextFilters = { customer_id: customer, product_id: product }
+      const ok = await filter(nextFilters)
       setRefresh(value => value + 1)
-      setNotice('运费规则已保存。')
+      setNotice(ok ? '运费规则已保存。' : '运费规则已保存，但清单重读失败，请重试后再编辑。')
     })
   }
 
@@ -102,7 +120,8 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
     await mutate(async () => {
       await api(`${rulePath}/${row.customer_id}/${row.product_id}`, undefined, 'DELETE')
       if (!alive.current) return
-      setOffset(0); setRefresh(value => value + 1); setNotice('运费规则已删除。')
+      const ok = await filter(filters)
+      setRefresh(value => value + 1); setNotice(ok ? '运费规则已删除。' : '运费规则已删除，但清单重读失败，请重试后再编辑。')
     }, { discardInput: true })
   }
 
@@ -113,8 +132,16 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
     await mutate(async () => {
       await api(`${manualPath}/${row.id}/adopt`, undefined, 'POST')
       if (!alive.current) return
-      setRefresh(value => value + 1); setNotice('已按这条手动记录更新运费规则。')
+      const ok = await rules.reload()
+      setRefresh(value => value + 1); setNotice(ok ? '已按这条手动记录更新运费规则。' : '已更新运费规则，但清单重读失败，请重试后再编辑。')
     }, { discardInput: true })
+  }
+
+  async function retryList() {
+    if (pending.current || working || pageBusy) return
+    const release = guard?.acquire('reloading')
+    if (guard && !release) return
+    try { await rules.reload() } finally { release?.() }
   }
 
   return <div className="column">
@@ -147,6 +174,8 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
     </section>
     <section className="card">
       <div className="card-title"><h2>已配置的运费规则</h2></div>
+      {listError && <p className="inline-alert error" role="alert">{listError}；重读成功前暂不能编辑运费规则。
+        <button type="button" className="text-button" disabled={working || pageBusy} onClick={retryList}>重试完整读取</button></p>}
       <div className="table-scroll" role="region" aria-label="客户商品运费规则" tabIndex={0}>
         <table><thead><tr><th scope="col">客户名称</th><th scope="col">商品名称</th>
           <th scope="col" className="numeric">每单位运费（元）</th><th scope="col">操作</th></tr></thead>
@@ -157,18 +186,20 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
           <td>{productDisplayName(row)}</td>
           <td className="numeric">{price(row.unit_cents)}</td>
           <td><div className="rule-row-actions"><button className="text-button" disabled={busy} onClick={() => selectCoordinate(() => {
-            setCustomer(String(row.customer_id))
-            setProduct(String(row.product_id))
-            setAmount(price(row.unit_cents))
+            const current = rules.currentRule(row)
+            if (!current) return
+            setCustomer(String(current.customer_id))
+            setProduct(String(current.product_id))
+            setAmount(price(current.unit_cents))
           })}>编辑</button>
             <button className="text-button" disabled={busy} onClick={() => remove(row)}>删除</button></div></td>
         </tr>)}</tbody></table>
       </div>
       {page && (page.previous_offset != null || page.next_offset != null) && <div className="filters rule-actions">
-        <button className="button secondary" type="button" disabled={page.previous_offset == null}
-          onClick={() => setOffset(page.previous_offset)}>上一页</button>
-        <button className="button secondary" type="button" disabled={page.next_offset == null}
-          onClick={() => setOffset(page.next_offset)}>下一页</button>
+        <button className="button secondary" type="button" disabled={busy || page.previous_offset == null}
+          onClick={() => void filter(filters, page.previous_offset)}>上一页</button>
+        <button className="button secondary" type="button" disabled={busy || page.next_offset == null}
+          onClick={() => void filter(filters, page.next_offset)}>下一页</button>
       </div>}
     </section>
     <section className="card">
@@ -194,17 +225,19 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
         })}</tbody></table>
       </div>
       {manualPage && (manualPage.previous_offset != null || manualPage.next_offset != null) && <div className="filters rule-actions">
-        <button className="button secondary" type="button" disabled={manualPage.previous_offset == null}
+        <button className="button secondary" type="button" disabled={busy || manualPage.previous_offset == null}
           onClick={() => setRecordsOffset(manualPage.previous_offset)}>上一页</button>
-        <button className="button secondary" type="button" disabled={manualPage.next_offset == null}
+        <button className="button secondary" type="button" disabled={busy || manualPage.next_offset == null}
           onClick={() => setRecordsOffset(manualPage.next_offset)}>下一页</button>
       </div>}
     </section>
     {!embedded && <FreightImportDialog open={importOpen} onClose={() => setImportOpen(false)} api={api}
       sessionFetch={sessionFetch} disabled={busy} beforeCommit={() => !guard || guard.guardPolicyAction('确认运费导入')}
-      acquire={guard?.acquire} onImported={() => {
+      acquire={guard?.acquire} onImported={async () => {
+        await discard()
+        const ok = await rules.reload()
         setRefresh(value => value + 1)
-        setNotice('批量导入完成，运费规则清单已刷新。')
+        setNotice(ok ? '批量导入完成，运费规则清单已刷新。' : '导入已完成，但运费清单重读失败，请重试后再编辑。')
       }} />}
   </div>
 }

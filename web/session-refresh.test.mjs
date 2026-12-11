@@ -133,6 +133,80 @@ test('old business 401/403 events and delayed fetch responses are fenced at epoc
   assert.equal(c.getSnapshot().identity.username, 'admin'); assert.deepEqual(c.getSnapshot().resources, {})
 })
 
+test('P1-2 logout immediately aborts every in-flight business transport before exit/login resolves', async () => {
+  const exit = deferred(), signals = []
+  const c = await authenticated({ logout: () => exit.promise })
+  const fetch = createSessionFetch(c, (path, { signal }) => {
+    signals.push(signal)
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  })
+  const pending = ['/quote', '/orders', '/reports/export'].map(path => fetch(path).catch(error => error))
+  const leaving = c.logout()
+  assert.ok(signals.every(signal => signal.aborted), 'abort is synchronous, not a stale-response check')
+  assert.equal(c.getSnapshot().phase, 'signingOut')
+  assert.ok((await Promise.all(pending)).every(error => error.name === 'AbortError'))
+  exit.resolve(); await leaving; await c.login(admin)
+  assert.equal(c.requestTicket().signal.aborted, false)
+  assert.equal(c.getSnapshot().identity.username, 'admin')
+})
+
+test('P1-2 login and expiration rotate the business signal; a normal permission refresh does not', async () => {
+  const c = await authenticated()
+  const signals = []
+  const fetch = createSessionFetch(c, async (path, init) => { signals.push(init.signal); return { status: 200 } })
+  await fetch('/orders'); await c.refresh()
+  assert.equal(signals[0].aborted, false)
+  c.beginBoundary('expired')
+  assert.equal(signals[0].aborted, true)
+  await fetch('/anonymous-pending')
+  const duringAnonymous = signals[1]
+  await c.login(admin)
+  assert.equal(duringAnonymous.aborted, true)
+  await fetch('/new-orders')
+  assert.equal(signals[2].aborted, false)
+  assert.notEqual(signals[2], signals[0])
+})
+
+test('P1-2 re-login aborts an already-issued anonymous-generation request before new login completes', async () => {
+  const loginGate = deferred()
+  const c = await authenticated({ login: () => loginGate.promise })
+  await c.logout()
+  let signal
+  const pending = createSessionFetch(c, (path, init) => {
+    signal = init.signal
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  })('/old-generation').catch(error => error)
+  const login = c.login(admin)
+  assert.equal(c.getSnapshot().phase, 'authenticating')
+  assert.equal(signal.aborted, true)
+  assert.equal((await pending).name, 'AbortError')
+  loginGate.resolve(admin); assert.equal(await login, true)
+  assert.equal(c.requestTicket().signal.aborted, false)
+})
+
+test('P1-2 caller abort and epoch abort are combined without cancelling unrelated current requests', async () => {
+  const c = await authenticated(), caller = new AbortController(), signals = []
+  const fetch = createSessionFetch(c, (path, { signal }) => {
+    signals.push(signal)
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) reject(signal.reason)
+      else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+  })
+  const a = fetch('/with-caller', { signal: caller.signal }).catch(error => error)
+  const b = fetch('/without-caller').catch(error => error)
+  const reason = new DOMException('caller cancelled', 'AbortError')
+  caller.abort(reason)
+  assert.equal(signals[0].aborted, true); assert.equal(signals[1].aborted, false)
+  assert.equal(await a, reason)
+  await c.logout()
+  assert.equal(signals[1].aborted, true); assert.equal((await b).name, 'AbortError')
+  await c.login(admin)
+  const cancelled = fetch('/already-aborted', { signal: caller.signal }).catch(error => error)
+  assert.equal(await cancelled, reason)
+  assert.equal(c.requestTicket().signal.aborted, false)
+})
+
 test('current valid 401 expires session; login 401 is only a login error', async () => {
   const c = await authenticated({ login: async () => { throw Object.assign(new Error('密码错误'), { status: 401 }) } })
   await assert.rejects(createSessionFetch(c, async () => ({ status: 401 }))('/orders'), { name: 'AbortError' })

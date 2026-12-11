@@ -1,6 +1,8 @@
 /** Pure B (confirmed baseline) / D (raw local intent) / S (fresh latest) state machine. */
 const copy = value => structuredClone(value)
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+// JSON's NaN -> null conversion must not make invalid draft IDs/amounts equal to valid empty values.
+const comparableNumber = (_key, value) => typeof value === 'number' && !Number.isFinite(value) ? { invalidNumber: String(value) } : value
+const same = (a, b) => JSON.stringify(a, comparableNumber) === JSON.stringify(b, comparableNumber)
 const date = value => value ? String(value).slice(0, 10) : ''
 const enabled = rule => rule?.enabled !== false && rule?.enabled !== 0
 export const coordinate = row => String(Number(row.type_id) || 1) + ':' + (row.unit_id == null || row.unit_id === '' ? 'all' : row.unit_id)
@@ -15,7 +17,7 @@ export function moneyCents(value) {
 }
 export function rebateForm(rule, uid = null) {
   const unit = rule?.per_unit_cents != null
-  return { uid: uid ?? (rule?.id == null ? 'new' : 'saved-' + rule.id), type_id: String(rule?.type_id ?? 1),
+  return { uid: uid ?? (rule?.id == null ? 'new' : 'saved-' + rule.id), persistedId: rule?.id ?? null, type_id: String(rule?.type_id ?? 1),
     unit_id: rule?.unit_id == null ? '' : String(rule.unit_id), method: unit ? 'unit' : 'rate',
     value: rule ? String(Number(unit ? rule.per_unit_cents : rule.rate_bps) / 100) : '',
     enabled: rule ? enabled(rule) : true, starts_on: date(rule?.starts_on), ends_on: date(rule?.ends_on) }
@@ -50,9 +52,31 @@ export function giftValue(form) {
     })) }
 }
 const ruleValue = rule => rule ? rebateValue(rebateForm(rule)) : null
-const giftRuleValue = rule => rule ? giftValue(giftForm(rule)) : null
+// Match checked_tiers: Option<unit_id> (None first), then buy_quantity. Never sort split segments
+// or the raw form; incomplete/invalid draft coordinates keep their original order as well.
+const normalizedGiftValue = value => {
+  if (!value || !value.tiers.every(tier => Number.isInteger(tier.buy_quantity) && tier.buy_quantity > 0
+    && (tier.buy_unit_id == null || (Number.isInteger(tier.buy_unit_id) && tier.buy_unit_id > 0)))) return value
+  return { ...value, tiers: value.tiers.toSorted((a, b) => (a.buy_unit_id ?? 0) - (b.buy_unit_id ?? 0) || a.buy_quantity - b.buy_quantity) }
+}
+const giftRuleValue = rule => rule ? normalizedGiftValue(giftValue(giftForm(rule))) : null
 const sameVersion = (a, b) => same(stamp(a), stamp(b))
 const mapRows = rows => new Map((rows ?? []).map(row => [coordinate(row), row]))
+export const persistedRebateRule = (row, rules) => row.persistedId == null ? null
+  : rules.find(rule => rule.id === row.persistedId) ?? null
+
+/** One coordinate index for diff and reconciliation; placeholders/duplicates never overwrite intent. */
+export function normalizeRebateDrafts(rules, rows) {
+  const byCoordinate = new Map(), placeholders = [], duplicates = [], businessRows = []
+  for (const row of rows) {
+    if (!String(row.value ?? '').trim() && !persistedRebateRule(row, rules)) { placeholders.push(row); continue }
+    businessRows.push(row)
+    const key = coordinate(row)
+    if (byCoordinate.has(key)) duplicates.push(row)
+    else byCoordinate.set(key, row)
+  }
+  return { byCoordinate, placeholders, duplicates, businessRows }
+}
 export function policySnapshot({ rebates = [], gift = null, freight = undefined } = {}) {
   return copy({ rebates, gift, freight })
 }
@@ -66,14 +90,17 @@ export function policyDraft(snapshot) {
 export function diffPolicy(baseline, draft) {
   const errors = {}, targets = [], rebates = []
   if (!baseline || !draft) return { body: {}, targets, errors, empty: true, dirty: false }
-  const base = mapRows(baseline.rebates), local = mapRows(draft.rebates)
-  let rawDirty = false
-  const seen = new Set()
-  for (const row of draft.rebates) {
+  const base = mapRows(baseline.rebates)
+  const { byCoordinate: local, placeholders, duplicates, businessRows } = normalizeRebateDrafts(baseline.rebates, draft.rebates)
+  let rawDirty = placeholders.length > 0
+  for (const row of duplicates) {
+    const message = '同一返利种类与单位只能设置一条，请删除重复行。'
+    errors['draft:' + row.uid] = message
+    errors['draft:' + local.get(coordinate(row)).uid] = message
+  }
+  for (const row of businessRows) {
     const key = coordinate(row), old = base.get(key), value = rebateValue(row), raw = String(row.value ?? '').trim()
-    if (!raw && (!old || draft.rebates.some(other => other !== row && coordinate(other) === key))) { rawDirty = true; continue }
-    if (seen.has(key)) errors['draft:' + row.uid] = '同一返利种类与单位只能设置一条，请删除重复行。'
-    seen.add(key)
+    if (local.get(key) !== row) continue
     if (old && same(ruleValue(old), value) && raw) continue
     rawDirty = true
     if (!raw || !Number.isFinite(Number(raw))) errors['draft:' + row.uid] = '请填写有效的返利数字。'
@@ -91,7 +118,7 @@ export function diffPolicy(baseline, draft) {
   if (draft.gift.state === 'deleted' && baseline.gift) gift = { op: 'delete', expected: stamp(baseline.gift) }
   else if (draft.gift.state === 'present') {
     const value = giftValue(draft.gift.form)
-    if (!same(value, giftRuleValue(baseline.gift))) gift = { op: 'save', expected: stamp(baseline.gift), value }
+    if (!same(normalizedGiftValue(value), giftRuleValue(baseline.gift))) gift = { op: 'save', expected: stamp(baseline.gift), value }
   }
   const raw = String(draft.freight.value ?? '').trim(), cents = moneyCents(raw)
   let freight
@@ -128,15 +155,12 @@ const describe = (key, kind, B, D, S, fields = []) => ({ key, kind, B, D, S, fie
 
 /** Three-way merge by business coordinate, never by UID, array index or stale version. */
 export function reconcilePolicy(B, D, S) {
-  const draft = policyDraft(S), items = [], base = mapRows(B.rebates), local = mapRows(D.rebates), latest = mapRows(S.rebates)
+  const draft = policyDraft(S), items = [], base = mapRows(B.rebates), latest = mapRows(S.rebates)
+  const { byCoordinate: local, placeholders, duplicates } = normalizeRebateDrafts(B.rebates, D.rebates)
   draft.rebates = []
   for (const key of new Set([...base.keys(), ...local.keys(), ...latest.keys()])) {
     const b = base.get(key), d = local.get(key), s = latest.get(key)
     const bv = ruleValue(b), dv = d ? rebateValue(d) : null, sv = ruleValue(s)
-    // Blank new rows still protect incomplete input; a remote row at that coordinate wins over the placeholder.
-    if (!b && d && !String(d.value ?? '').trim()) {
-      draft.rebates.push(s ? rebateForm(s, d.uid) : copy(d)); continue
-    }
     if (same(dv, bv)) { if (s) draft.rebates.push(rebateForm(s, d?.uid)); continue }
     if (same(dv, sv)) {
       if (s) draft.rebates.push(rebateForm(s, d?.uid))
@@ -147,7 +171,7 @@ export function reconcilePolicy(B, D, S) {
       continue
     }
     if (!s) {
-      draft.rebates.push(copy(d)); items.push(describe(key, b ? 'gone' : 'new', bv, dv, null)); continue
+      draft.rebates.push({ ...copy(d), persistedId: null }); items.push(describe(key, b ? 'gone' : 'new', bv, dv, null)); continue
     }
     const merged = b ? mergeRebateFields(bv, dv, sv) : { value: dv, conflicts: ['coordinate'] }
     const row = rebateForm({ ...s, ...merged.value }, d.uid)
@@ -156,7 +180,8 @@ export function reconcilePolicy(B, D, S) {
     draft.rebates.push(row)
     items.push(describe(key, merged.conflicts.length ? 'conflict' : 'pending', bv, dv, sv, merged.conflicts))
   }
-  const bv = giftRuleValue(B.gift), dv = D.gift.state === 'present' ? giftValue(D.gift.form) : null, sv = giftRuleValue(S.gift)
+  draft.rebates.push(...copy([...duplicates, ...placeholders]))
+  const bv = giftRuleValue(B.gift), dv = D.gift.state === 'present' ? normalizedGiftValue(giftValue(D.gift.form)) : null, sv = giftRuleValue(S.gift)
   if (!same(bv, dv)) {
     if (same(dv, sv)) items.push(describe('gift', 'saved', bv, dv, sv))
     else if (!dv) {
@@ -167,7 +192,7 @@ export function reconcilePolicy(B, D, S) {
     } else {
       const merged = bv ? mergeFields(bv, dv, sv) : { value: dv, conflicts: ['coordinate'] }
       draft.gift = { state: 'present', form: giftForm({ ...S.gift, ...merged.value }) }
-      // tiers are an indivisible ordered field; keep their raw form when locally edited.
+      // tiers are one business field (outer order is immaterial); retain locally edited raw input.
       if (!bv || !same(bv.tiers, dv.tiers)) draft.gift.form.tiers = copy(D.gift.form.tiers)
       items.push(describe('gift', merged.conflicts.length ? 'conflict' : 'pending', bv, dv, sv, merged.conflicts))
     }
@@ -223,9 +248,10 @@ export function policyEditorReducer(state, action) {
   if (action.type === 'SAVE_OK' && state.phase === 'saving') {
     const baseline = copy(state.baseline), draft = copy(state.draft)
     for (const result of action.response.rebates ?? []) {
-      const key = coordinate(result), old = draft.rebates.find(row => coordinate(row) === key)
+      const { byCoordinate, placeholders } = normalizeRebateDrafts(baseline.rebates, draft.rebates)
+      const key = coordinate(result), old = byCoordinate.get(key)
       baseline.rebates = baseline.rebates.filter(row => coordinate(row) !== key)
-      draft.rebates = draft.rebates.filter(row => coordinate(row) !== key)
+      draft.rebates = draft.rebates.filter(row => coordinate(row) !== key || placeholders.includes(row))
       if (result.rule) { baseline.rebates.push(result.rule); draft.rebates.push(rebateForm(result.rule, old?.uid)) }
     }
     if (Object.hasOwn(action.response, 'gift')) {
@@ -325,6 +351,13 @@ export function createPolicyActionGuard({ confirmDiscard = () => true } = {}) {
       finally { release() }
     },
   }
+}
+
+/** Await active authorities once, then signal auxiliary/general lists without resetting editor generations. */
+export async function refreshImportedPolicies(guard, refreshLists) {
+  const ok = await guard.reloadEditors({ discard: true })
+  refreshLists()
+  return ok
 }
 
 /** Re-check before/after file awaits and immediately before POST; cancellation never calls commit. */

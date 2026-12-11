@@ -22,6 +22,7 @@ export function createSessionController({ readSession, login: loginRequest, logo
   const listeners = new Set()
   const checked = new Set()
   let boundaryAbort = null
+  let businessAbort = new AbortController()
   const publish = patch => {
     state = { ...state, ...patch }
     listeners.forEach(listener => listener(state))
@@ -32,6 +33,9 @@ export function createSessionController({ readSession, login: loginRequest, logo
   function beginBoundary(kind) {
     if (kind === 'login' && state.phase !== 'anonymous') return null
     if (kind === 'expired' && !['authenticated', 'booting'].includes(state.phase)) return null
+    // Abort before auth transport starts: a late old response must not reach browser Cookie handling.
+    businessAbort.abort(staleSessionError())
+    businessAbort = new AbortController()
     boundaryAbort?.abort()
     state.refreshFlight?.abort.abort()
     boundaryAbort = new AbortController()
@@ -132,6 +136,7 @@ export function createSessionController({ readSession, login: loginRequest, logo
 
   return {
     getSnapshot: () => state,
+    requestTicket: () => ({ epoch: state.epoch, identity: state.identity, signal: businessAbort.signal }),
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
     isCurrent, beginBoundary, bootstrap, login, logout, refresh, retryResource,
     handleResponse(status, ticket) {
@@ -145,8 +150,9 @@ export function createSessionController({ readSession, login: loginRequest, logo
 /** access/resource/capability are client metadata and never leak into RequestInit. */
 export function createSessionFetch(controller, transport) {
   return async (path, { access = 'local', resource = path, capability, ...options } = {}) => {
-    const { epoch, identity } = controller.getSnapshot()
-    const response = await transport(path, options)
+    const { epoch, identity, signal: epochSignal } = controller.requestTicket()
+    const signal = options.signal ? AbortSignal.any([epochSignal, options.signal]) : epochSignal
+    const response = await transport(path, { ...options, signal })
     if (!controller.isCurrent(epoch)) throw staleSessionError()
     controller.handleResponse(response.status, { epoch, identity, access, resource, capability })
     if (!controller.isCurrent(epoch)) throw staleSessionError()

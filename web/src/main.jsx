@@ -182,7 +182,7 @@ function useResource(path, refreshKey = 0, timeoutMs = 0, options = {}) {
   const [error, setError] = useState('')
   const [version, setVersion] = useState(0)
   const [resolvedKey, setResolvedKey] = useState('')
-  const { access = 'local', resource, capability } = options
+  const { access = 'local', resource, capability, signal: callerSignal } = options
   const requestKey = path + '/' + version + '/' + refreshKey
   useEffect(() => {
     let valid = true
@@ -192,12 +192,13 @@ function useResource(path, refreshKey = 0, timeoutMs = 0, options = {}) {
     const controller = new AbortController()
     const timeout = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null
     const timer = setTimeout(() => {
-      api(path, undefined, 'GET', { signal: controller.signal, access, resource, capability })
+      const signal = callerSignal ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal
+      api(path, undefined, 'GET', { signal, access, resource, capability })
         .then(data => { if (valid) { setValue(data); setResolvedKey(requestKey) } })
         .catch(e => { if (valid) setError(resourceErrorMessage(e, timeoutMs)) })
     }, 140)
     return () => { clearTimeout(timer); clearTimeout(timeout); valid = false; controller.abort() }
-  }, [path, requestKey, timeoutMs, access, resource, capability])
+  }, [path, requestKey, timeoutMs, access, resource, capability, callerSignal])
   return { value: resolvedKey === requestKey ? value : null, error, refresh: () => setVersion(v => v + 1) }
 }
 
@@ -452,10 +453,11 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     setQuoteStatus('waiting')
     setError('')
     setLineErrors([])
+    const abort = new AbortController()
     const timer = window.setTimeout(async () => {
       setQuoteStatus('loading')
       try {
-        const result = await api('/quote', quoteInput)
+        const result = await api('/quote', quoteInput, 'POST', { signal: abort.signal })
         if (!active) return
         setQuote(result)
         // 只记自动搭赠；items 里的赠品行按行身份展示，不占自动搭赠数量。
@@ -474,6 +476,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     return () => {
       active = false
       window.clearTimeout(timer)
+      abort.abort()
     }
   }, [quoteTriggerKey, quoteRetry])
 

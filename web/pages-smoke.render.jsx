@@ -17,6 +17,7 @@ import { CustomerPoliciesPage, CustomerPolicyPanel, ProductPolicyEditor, General
   duplicateRebateCoordinates, policyConflictItems, nextRebateRowKey, POLICY_TABS } from './src/customer-policies.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 import { createSingleFlight } from './src/session-refresh.js'
+import { createPolicyActionGuard, persistedRebateRule, rebateForm } from './src/policy-editor-state.js'
 import { ManualTermsSummary } from './src/manual-summary.jsx'
 import { OrderEntryHelp } from './src/order-entry-help.jsx'
 import { HelpManual, ManualImagePreview, manualTopicsFor } from './src/help-manual.jsx'
@@ -514,28 +515,28 @@ const freightManualPage = {
 export function renderFreightManagement() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual') ? freightManualPage
     : String(path).startsWith('/admin/freight') ? freightRatePage : [], error: null, refresh: () => {} })
-  return renderToString(<FreightManagement api={api} useResource={useResource} />)
+  return renderToString(<FreightManagement api={api} useResource={useResource} initialPage={freightRatePage} />)
 }
 
 export function renderFreightManagementLegacyRecords() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual')
     ? { records: freightManualPage.entries } : String(path).startsWith('/admin/freight') ? freightRatePage : [],
     error: null, refresh: () => {} })
-  return renderToString(<FreightManagement api={api} useResource={useResource} />)
+  return renderToString(<FreightManagement api={api} useResource={useResource} initialPage={freightRatePage} />)
 }
 
 export function renderFreightManagementSeeded(seed = { customer_id: 1, product_id: 2 }) {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual')
     ? { entries: [] } : String(path).startsWith('/admin/freight') ? { rates: [] } : [],
     error: null, refresh: () => {} })
-  return renderToString(<FreightManagement embedded initialFilters={seed} api={api}
+  return renderToString(<FreightManagement embedded initialFilters={seed} initialPage={{ rates: [] }} api={api}
     useResource={useResource} />)
 }
 
 export function renderFreightManagementEmpty() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual') ? { records: [] }
     : String(path).startsWith('/admin/freight') ? { rates: [] } : [], error: null, refresh: () => {} })
-  return renderToString(<FreightManagement api={api} useResource={useResource} />)
+  return renderToString(<FreightManagement api={api} useResource={useResource} initialPage={{ rates: [] }} />)
 }
 
 /* #59 规则单位与默认入口 */
@@ -800,11 +801,11 @@ const policyGift = {
     split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }] }],
 }
 
-export function renderProductPolicyEditor() {
+export function renderProductPolicyEditor(guard = null) {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight')
     ? { rates: [{ customer_id: 1, product_id: 2, unit_cents: 0 }] } : [], error: null, refresh: () => {} })
   return renderToString(<ProductPolicyEditor customer={{ id: '1', label: '禾川商贸' }}
-    product={{ id: '2', label: '红糖馒头' }} initialSnapshot={{ rebates: policyRebates, gift: policyGift, freight: 0 }}
+    product={{ id: '2', label: '红糖馒头' }} guard={guard} initialSnapshot={{ rebates: policyRebates, gift: policyGift, freight: 0 }}
     allGift={{ ...policyGift, scope: 'all', customer_id: null, customer_name: null, id: 31 }}
     categoryRule={{ id: 41, scope: 'category', category: '5', rate_bps: 100, enabled: true,
       starts_on: null, ends_on: null, version: 1 }}
@@ -840,6 +841,20 @@ export function renderRebateLinesWithNewRow() {
   return renderToString(<RebateLinesEditor drafts={[ui_new_draft]} deleted={[]} onChange={() => {}}
     onDelete={() => {}} onRestore={() => {}} units={policyUnits} types={policyTypes}
     errors={{}} busy={false} />)
+}
+
+export function renderRebateLinesOverlappingPlaceholder() {
+  const rules = [{ ...policyRebates[0], unit_id: null, rate_bps: 400 }, { ...policyRebates[1], unit_id: null, rate_bps: 700, per_unit_cents: null }]
+  const rows = [...rules.map(rule => rebateForm(rule)), rebateForm(null, 'new-overlap')]
+  const drafts = rows.map(row => ({ ...row, rule: persistedRebateRule(row, rules) }))
+  return renderToString(<RebateLinesEditor drafts={drafts} deleted={[]} onChange={() => {}}
+    onDelete={() => {}} onRestore={() => {}} units={policyUnits} types={policyTypes} busy={false} />)
+}
+
+export function renderPreviewLockedProductPolicyEditor() {
+  const guard = createPolicyActionGuard()
+  guard.acquire('previewing')
+  return renderProductPolicyEditor(guard)
 }
 
 const ui_new_draft = ui_blank_new()

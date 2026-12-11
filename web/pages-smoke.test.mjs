@@ -31,6 +31,32 @@ test('P1-A customer SSR hides staff selectors/retries while keeping historical t
   assert.doesNotMatch(ui.renderCustomerLineDialog(), /业务类型<select|赠送.*option/)
 })
 
+test('P1-1 overlapping new rebate placeholder keeps kind/unit editable while persisted rows stay locked', () => {
+  const html = ui.renderRebateLinesOverlappingPlaceholder()
+  assert.match(html, /id="rebate-type-0" disabled=""/)
+  assert.match(html, /id="rebate-type-1" disabled=""/)
+  assert.match(html, /id="rebate-type-2"><option/)
+  const tiers = html.split('class="rg-tier"')
+  assert.match(tiers[3], /<select[^>]*><option value="" selected="">全部单位/)
+  assert.doesNotMatch(tiers[3], /<select[^>]*disabled=""/)
+  assert.match(tiers[3], /移除这行/)
+})
+
+test('P2-1 page preview latch freezes all unified rule inputs, not only the import dialog', () => {
+  const html = ui.renderPreviewLockedProductPolicyEditor()
+  assert.match(html, /id="rebate-value-0"[^>]*disabled=""/)
+  assert.match(html, /id="policy-freight"[^>]*disabled=""/)
+  assert.match(html, /disabled="">保存设置/)
+})
+
+test('P1-3 parent import refresh signals auxiliary/general lists without advancing unified editor generation', () => {
+  const source = readFileSync(new URL('./src/customer-policies.jsx', import.meta.url), 'utf8')
+  assert.match(source, /refreshImportedPolicies\(guard, \(\) => setRefreshKey\(value => value \+ 1\)\)/)
+  assert.match(source, /initialTarget=\{target\} editorRefreshKey=\{editorRefreshKey\}/)
+  assert.match(source, /guard=\{guard\} refreshKey=\{editorRefreshKey\}/)
+  assert.match(source, /GeneralPolicyPanel[^>]*refreshKey=\{refreshKey\}/)
+})
+
 test('P1-E unknown/error freight never enables input; P2-B disabled/expired fallback copy', () => {
   for (const html of [ui.renderFreightPolicyUnknown(), ui.renderFreightPolicyError()]) {
     assert.match(html, /id="policy-freight"[^>]*disabled=""/)
