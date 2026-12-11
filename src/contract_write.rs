@@ -262,6 +262,13 @@ struct DetailEntry {
     row: Value,
 }
 
+/// 碰撞桶区分字段子分组返回：`(区分字段, 发送侧子组键→下标, 详情侧子组键→明细行)`。
+type DiscriminatingGroups = (
+    Vec<String>,
+    std::collections::BTreeMap<Vec<(String, String)>, Vec<usize>>,
+    std::collections::BTreeMap<Vec<(String, String)>, Vec<DetailEntry>>,
+);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {
@@ -917,11 +924,7 @@ impl Settings {
         sent_rows: &[Value],
         indices: &[usize],
         details: &[DetailEntry],
-    ) -> Option<(
-        Vec<String>,
-        std::collections::BTreeMap<Vec<(String, String)>, Vec<usize>>,
-        std::collections::BTreeMap<Vec<(String, String)>, Vec<DetailEntry>>,
-    )> {
+    ) -> Option<DiscriminatingGroups> {
         let mut sent_values = std::collections::BTreeMap::new();
         for &index in indices {
             sent_values.insert(index, self.native_values_sent(&sent_rows[index]));
