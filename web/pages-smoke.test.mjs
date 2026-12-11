@@ -668,3 +668,359 @@ test('#59 UnitSelect 有单位字典时选中并展示名称', () => {
   assert.match(html, /<option value="369">包<\/option>/)
   assert.match(html, /只在该单位的销售行上按数量判断，不做换算。/)
 })
+
+// ---------- item 46：搭赠档位拆分赠品行 ----------
+
+test('#46 客户搭赠弹窗回显已保存的拆分：两段、数量与业务类型选中值', () => {
+  const html = ui.renderGiftCustomerDialogWithSplit()
+  assert.match(html, /拆分赠品行/)
+  assert.match(html, /段 1 数量/)
+  assert.match(html, /段 2 数量/)
+  assert.match(html, /<option value="赠送" selected="">赠送<\/option>/)
+  assert.match(html, /<option value="促销" selected="">促销<\/option>/)
+  assert.match(html, /value="1"/)
+  // 只读选项来自服务端：8 个智邦选项里的「促销」在，硬编码兜底不会出现假项。
+  assert.match(html, /当前合计 <!-- -->2<!-- --> \/ 每档赠送 <!-- -->2/)
+  assert.match(html, /aria-label="档位 1拆分赠品行" checked=""/)
+})
+
+test('#46 所有客户搭赠弹窗复用同一拆分编辑区', () => {
+  const html = ui.renderGiftAllDialogWithSplit()
+  assert.match(html, /拆分赠品行/)
+  assert.match(html, /<option value="促销" selected="">促销<\/option>/)
+})
+
+test('#46 业务类型选项降级或失败时不出假选项、禁用拆分下拉并提供重试', () => {
+  const degraded = ui.renderGiftCustomerDialogSplitDegraded()
+  assert.match(degraded, /当前无法核验业务类型选项/)
+  assert.match(degraded, /重试/)
+  // 降级时下拉禁用；已存的段值仍回显为旧值，但不会补造「促销」等假选项，也没有空占位项。
+  assert.match(degraded, /<select id="[^"]*split-\d+-type" disabled="" aria-invalid="true"><option value="赠送" disabled="" selected="">旧值：赠送（不在当前选项）<\/option><\/select>/)
+  assert.match(degraded, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
+  assert.doesNotMatch(degraded, /<option value="促销" selected="">促销<\/option>/)
+  assert.doesNotMatch(degraded, /<option value=""[^>]*>无可用业务类型选项/)  // 仅从未存储过值时才出现
+  const failed = ui.renderGiftCustomerDialogSplitFailed()
+  assert.match(failed, /请求失败 \(500\)/)
+  assert.match(failed, /重试/)
+  assert.doesNotMatch(failed, /<option value="促销" selected="">促销<\/option>/)
+})
+
+test('#46 stale 提示最近一次成功选项，历史失效值回显旧值并警示可停用', () => {
+  const html = ui.renderGiftCustomerDialogSplitStaleHistorical()
+  assert.match(html, /使用的是最近一次成功获取的业务类型选项。/)
+  assert.match(html, /<option value="已失效类型"[^>]*>旧值：已失效类型（不在当前选项）<\/option>/)
+  assert.match(html, /业务类型「<!-- -->已失效类型<!-- -->」不在当前选项/)
+  assert.match(html, /保留原值只能停用保存/)
+  // 有效段照常显示。
+  assert.match(html, /<option value="促销" selected="">促销<\/option>/)
+})
+
+test('#46 拆分还原与序列化：编辑回显、取消拆分省略 split 字段', () => {
+  const tier = ui.tierToForm({
+    buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_unit_id: 369,
+    gift_quantity: 2, label: '买十送二拆分', repeat: false, max_uses: null,
+    split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }],
+  })
+  assert.deepEqual(tier.split, [
+    { quantity: '1', business_type: '赠送' }, { quantity: '1', business_type: '促销' },
+  ])
+  const payload = ui.tierPayload(tier)
+  assert.deepEqual(payload.split, [
+    { quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' },
+  ])
+  // 取消拆分（split: null / 空数组）直接省略字段，不传空数组或 null。
+  const cancelled = ui.tierPayload({ ...tier, split: null })
+  assert.equal('split' in cancelled, false)
+  assert.equal('split' in ui.tierPayload({ ...tier, split: [] }), false)
+  // 未拆分旧档的往返：payload 不出现 split。
+  assert.equal('split' in ui.tierPayload(ui.tierToForm({ buy_quantity: 10, gift_product_id: 3,
+    gift_quantity: 2, label: '旧档', repeat: false, max_uses: null })), false)
+  assert.deepEqual(ui.splitPayload(null), null)
+  assert.deepEqual(ui.splitPayload([]), null)
+})
+
+test('#46 拆分校验：严格正整数、2–10 段与合计等于赠送数量', () => {
+  const base = { scope: 'all', product: { id: '1' }, customer: null, no_auto_gift: false,
+    starts_on: '', ends_on: '', tiers: [] }
+  const tier = quantity => ({
+    buy_quantity: '10', buy_unit_id: '', gift_product: { id: '3' }, gift_unit_id: '',
+    gift_quantity: '2', label: '拆分档位', repeat: 'once', max_uses: '', split: quantity,
+  })
+  // 合计不符。
+  let errors = ui.validateGiftForm({ ...base, tiers: [tier([
+    { quantity: '1', business_type: '赠送' }, { quantity: '2', business_type: '促销' },
+  ])] })
+  assert.match(errors['tier-0-split'], /拆分数量合计 3 须等于每档赠送数量 2/)
+  // 只有 1 段。
+  errors = ui.validateGiftForm({ ...base, tiers: [tier([{ quantity: '2', business_type: '赠送' }])] })
+  assert.match(errors['tier-0-split'], /至少需要 2 段/)
+  // 11 段（段数上限）：合计不等先报合计，把 gift_quantity 也凑到 11 才暴露段数上限。
+  errors = ui.validateGiftForm({ ...base, tiers: [{ ...tier(Array.from({ length: 11 },
+    () => ({ quantity: '1', business_type: '赠送' }))), gift_quantity: '11' }] })
+  assert.match(errors['tier-0-split'], /最多 10 段/)
+  // 段数量为 0 / 非整数 / 空。
+  errors = ui.validateGiftForm({ ...base, tiers: [tier([
+    { quantity: '0', business_type: '赠送' }, { quantity: '2', business_type: '促销' },
+  ])] })
+  assert.match(errors['tier-0-split-0-quantity'], /每段数量需为正整数/)
+  errors = ui.validateGiftForm({ ...base, tiers: [tier([
+    { quantity: '1.5', business_type: '赠送' }, { quantity: '1', business_type: '促销' },
+  ])] })
+  assert.match(errors['tier-0-split-0-quantity'], /每段数量需为正整数/)
+  errors = ui.validateGiftForm({ ...base, tiers: [tier([
+    { quantity: '', business_type: '赠送' }, { quantity: '2', business_type: '促销' },
+  ])] })
+  assert.match(errors['tier-0-split-0-quantity'], /请填写该段数量/)
+  // 业务类型为空。
+  errors = ui.validateGiftForm({ ...base, tiers: [tier([
+    { quantity: '1', business_type: '  ' }, { quantity: '1', business_type: '促销' },
+  ])] })
+  assert.match(errors['tier-0-split-0-business_type'], /请选择该段业务类型/)
+  // 合法拆分：无拆分错误。
+  errors = ui.validateGiftForm({ ...base, tiers: [tier([
+    { quantity: '1', business_type: '赠送' }, { quantity: '1', business_type: '促销' },
+  ])] })
+  assert.equal(errors['tier-0-split'], undefined)
+  assert.equal(errors['tier-0-split-0-quantity'], undefined)
+})
+
+test('#46 拆分工具：合计、摘要与选项状态纯函数', () => {
+  assert.equal(ui.giftSplitTotal([{ quantity: '2', business_type: '赠送' },
+    { quantity: '3', business_type: '促销' }]), 5)
+  assert.equal(ui.giftSplitTotal([{ quantity: 'x', business_type: '赠送' }]), 0)
+  assert.equal(ui.giftSplitBrief({ split: [{ quantity: 1, business_type: '赠送' },
+    { quantity: 1, business_type: '促销' }] }), '拆分赠品行：1×赠送、1×促销')
+  assert.equal(ui.giftSplitBrief({}), '')
+  // 只认服务端真实选项：degraded/空/失败一律不可用，前端不提供硬编码兜底。
+  const ready = ui.giftSplitTypesState({ options: [{ value: '促销', label: '促销' }], degraded: false })
+  assert.equal(ready.ready, true)
+  assert.deepEqual(ready.options, [{ value: '促销', label: '促销' }])
+  const degraded = ui.giftSplitTypesState({ options: [], degraded: true })
+  assert.equal(degraded.ready, false)
+  assert.deepEqual(degraded.options, [])
+  const failed = ui.giftSplitTypesState(null, '请求失败 (500)')
+  assert.equal(ready.loading, false)
+  assert.equal(failed.ready, false)
+  assert.equal(failed.error, '请求失败 (500)')
+  assert.deepEqual(ui.giftSplitTypesState(null).options, [])
+  // stale 保留最近一次成功列表。
+  const stale = ui.giftSplitTypesState({ options: [{ value: '赠送', label: '赠送' }], stale: true })
+  assert.equal(stale.ready, true)
+  assert.equal(stale.stale, true)
+})
+
+test('#46 开单表格：拆分赠品两行各显示实际业务类型，row_key 作展开键', () => {
+  const html = ui.renderOrderLinesSplitGifts()
+  // 两行赠品各自显示：第一行赠送、第二行促销；不再是硬编码的固定「赠送」。
+  assert.match(html, /title="规则自动搭赠按本行业务类型写入合同[^"]*">赠送</)
+  assert.match(html, /title="规则自动搭赠按本行业务类型写入合同[^"]*">促销</)
+  // 继续按 gift 展示搭赠标识，row_key 作行展开键（第二行预展开）。
+  assert.equal((html.match(/class="gift-tag">搭赠/g) ?? []).length, 2)
+  assert.match(html, /id="line-detail-gift-1"/)
+  assert.match(html, /搭赠来源：买十送二拆分/)
+})
+
+// ---------- P2 复核：降级禁启用、提交拦截、逃生通道与段 id 唯一性 ----------
+
+function extractIds(html) {
+  return [...html.matchAll(/\sid="([^"]+)"/g)].map(match => match[1])
+}
+
+function extractForIds(html) {
+  return [...html.matchAll(/\sfor="([^"]+)"/g)].map(match => match[1])
+}
+
+test('#59 P2 降级 SSR：不可新勾选拆分，已拆分档位仍可取消，两套弹窗都有可见重试说明', () => {
+  const degraded = ui.renderGiftCustomerDialogSplitDegraded()
+  // 档位头部新增可见重试说明（与拆分编辑区各自一条），重试按钮可达。
+  assert.match(degraded, /业务类型选项暂不可用，不能新增拆分；已拆分档位可取消拆分或停用保存/)
+  assert.equal((degraded.match(/>重试<\/button>/g) ?? []).length, 2)
+  // 已拆分档位：勾选框保持可点（取消拆分是合法逃生通道），勾选态原样回显；
+  // 悬停提示说明为什么不能新增拆分，真正的启用拦截由提交守卫负责。
+  assert.match(degraded, /<label class="check-field rg-split-toggle" title="当前无法核验业务类型选项，暂不能新增拆分。"><input type="checkbox" aria-label="档位 1拆分赠品行" checked=""/)
+  // 未拆分档位：原生 disabled，不能新勾选制造新拆分（混合档位降级夹具）。
+  const mixed = ui.renderGiftCustomerDialogSplitMixedTiersDegraded()
+  assert.match(mixed, /<input type="checkbox" aria-label="档位 1拆分赠品行" checked=""\/>/)
+  assert.match(mixed, /<input type="checkbox" disabled="" aria-label="档位 2拆分赠品行"\/>/)
+
+  // 同一份降级输出在所有客户弹窗同样成立：说明、重试与禁用下拉都在。
+  const allDegraded = ui.renderGiftAllDialogSplitDegraded()
+  assert.match(allDegraded, /业务类型选项暂不可用，不能新增拆分；已拆分档位可取消拆分或停用保存/)
+  assert.equal((allDegraded.match(/>重试<\/button>/g) ?? []).length, 2)
+  assert.match(allDegraded, /请求失败 \(500\)/)
+  assert.match(allDegraded, /<select id="[^"]*split-\d+-type" disabled="" aria-invalid="true">/)
+
+  // 新建（未拆分）规则：降级时勾选框原生 disabled，不能新勾选制造新拆分；
+  // 说明与重试入口可见。
+  const newDegraded = ui.renderGiftCustomerDialogSplitDegradedNew()
+  assert.match(newDegraded, /业务类型选项暂不可用，不能新增拆分；已拆分档位可取消拆分或停用保存/)
+  assert.match(newDegraded, /当前无法核验业务类型选项/)
+  assert.match(newDegraded, /重试/)
+  assert.match(newDegraded, /<input type="checkbox" disabled="" aria-label="档位 1拆分赠品行"\/>/)
+})
+
+test('#59 P2 提交前拦截：启用含拆分时降级/为空/失效段都在客户端拦截，停用与无拆分不受影响', () => {
+  const enabledSplitForm = {
+    enabled: true, customer: { id: '1' }, product: { id: '2' }, no_auto_gift: false,
+    tiers: [{ buy_quantity: '10', buy_unit_id: '', gift_product: { id: '3' }, gift_unit_id: '',
+      gift_quantity: '2', label: '买十送二拆分', repeat: 'once', max_uses: '',
+      split: [{ quantity: '1', business_type: '赠送' }, { quantity: '1', business_type: '促销' }] }],
+  }
+  const readyTypes = { ready: true, loading: false, stale: false, error: '',
+    options: [{ value: '正常', label: '正常' }, { value: '赠送', label: '赠送' }, { value: '促销', label: '促销' }] }
+  const degradedTypes = { ready: false, loading: false, stale: false, degraded: true, error: '请求失败 (500)', options: [] }
+  const loadingTypes = { ready: false, loading: true, stale: false, error: '', options: [] }
+  // 合法选项 + 有效段：放行。
+  assert.equal(ui.giftSplitEnabledSubmitError(enabledSplitForm, readyTypes), '')
+  // 降级 / 加载中：拦截并给出停用或重试出口。
+  assert.match(ui.giftSplitEnabledSubmitError(enabledSplitForm, degradedTypes), /不能保存启用拆分的规则/)
+  assert.match(ui.giftSplitEnabledSubmitError(enabledSplitForm, degradedTypes), /取消拆分或停用保存/)
+  assert.match(ui.giftSplitEnabledSubmitError(enabledSplitForm, loadingTypes), /正在读取业务类型选项/)
+  assert.match(ui.giftSplitEnabledSubmitError(enabledSplitForm, loadingTypes), /停用保存或稍后重试/)
+  // 历史失效段值：启用保存被拦，指向具体档位与段。
+  const historical = { ...enabledSplitForm, tiers: [{ ...enabledSplitForm.tiers[0],
+    split: [{ quantity: '1', business_type: '已失效类型' }, { quantity: '1', business_type: '促销' }] }] }
+  assert.match(ui.giftSplitEnabledSubmitError(historical, readyTypes), /档位 1拆分段 1/)
+  assert.match(ui.giftSplitEnabledSubmitError(historical, readyTypes), /不在当前有效选项/)
+  // 逃生通道：停用保存、无拆分规则不受影响。
+  assert.equal(ui.giftSplitEnabledSubmitError({ ...enabledSplitForm, enabled: false }, degradedTypes), '')
+  assert.equal(ui.giftSplitEnabledSubmitError({ ...enabledSplitForm, tiers: [{ ...enabledSplitForm.tiers[0], split: null }] }, degradedTypes), '')
+
+  // 两个弹窗的 submit 都在 setBusy 之前调用该守卫，不发起无效启用请求。
+  const source = readFileSync(new URL('./src/rebate-gift-rules.jsx', import.meta.url), 'utf8')
+  assert.equal((source.match(/const splitBlock = giftSplitEnabledSubmitError\(form, splitTypesOverride \?\? splitTypes\)/g) ?? []).length, 2)
+  for (const match of source.matchAll(/const splitBlock = giftSplitEnabledSubmitError/g)) {
+    const busy = source.indexOf('setBusy(true)', match.index)
+    const guard = source.indexOf('nextErrors.split_enabled = splitBlock', match.index)
+    assert.ok(busy > match.index && guard > match.index && guard < busy, '守卫必须发生在发起请求之前')
+  }
+})
+
+test('#59 P2 逃生通道：停用态规则含历史失效拆分值仍回显，可保持停用保存', () => {
+  const html = ui.renderGiftCustomerDialogSplitDisabledHistorical()
+  // 历史失效值回显旧值，且选项可用时下拉不禁用。
+  assert.match(html, /<option value="已停用类型" disabled="" selected="">旧值：已停用类型（不在当前选项）<\/option>/)
+  assert.match(html, /保留原值只能停用保存/)
+  assert.doesNotMatch(html, /<select id="[^"]*split-type" disabled/)
+  // 规则处于停用态：启用勾选框未选中，保持停用保存不被提交守卫拦截。
+  assert.doesNotMatch(html, /<input type="checkbox" checked=""[^>]*aria-label="启用规则|aria-label="启用规则"[^>]*checked/)})
+
+test('#59 P2 段控件 DOM id 唯一：段序号纳入 id/for，label 与错误提示一一对应', () => {
+  const html = ui.renderGiftCustomerDialogMultiTierSplit()
+  // 两档各两段：数量与业务类型控件共 8 个，id 全部互不重复。
+  const ids = extractIds(html)
+  const duplicates = ids.filter((id, index) => ids.indexOf(id) !== index)
+  assert.deepEqual(duplicates, [], 'SSR 输出中不得出现重复 DOM id：' + duplicates.join(', '))
+  const quantityIds = ids.filter(id => /-split-\d+-quantity$/.test(id))
+  const typeIds = ids.filter(id => /-split-\d+-type$/.test(id))
+  assert.equal(quantityIds.length, 4)
+  assert.equal(typeIds.length, 4)
+  // 段序号确实进了 id：同一档位（-<档>-split-<段>-quantity）两段的 id 不同。
+  const tier0 = quantityIds.filter(id => /-0-split-\d+-quantity$/.test(id))
+  assert.equal(tier0.length, 2)
+  assert.notEqual(tier0[0], tier0[1])
+  // 所有 htmlFor 都能对应到真实存在的 id。
+  const forIds = extractForIds(html)
+  assert.ok(forIds.length >= 8)
+  const missing = forIds.filter(forId => !ids.includes(forId))
+  assert.deepEqual(missing, [], 'htmlFor 指向了不存在的 id：' + missing.join(', '))
+
+  // 单档两段同样 id 互不重复，且错误提示经 aria-describedby 关联到带段序号的唯一 id。
+  const single = ui.renderGiftCustomerDialogWithSplit()
+  const singleIds = extractIds(single)
+  assert.deepEqual(singleIds.filter((id, index) => singleIds.indexOf(id) !== index), [])
+  // 旧式无段序号的 id（…-split-quantity）不得再出现，否则同档两段会撞车。
+  assert.doesNotMatch(single, /\sid="[^"]*split-quantity"/)
+  assert.doesNotMatch(single, /\sid="[^"]*split-quantity-error"/)
+
+  const withErrors = ui.renderGiftCustomerDialogSplitSegmentErrors()
+  const quantityInput = /id="([^"]+-0-split-0-quantity)"/.exec(withErrors)[1]
+  const typeSelect = /id="([^"]+-0-split-1-type)"/.exec(withErrors)[1]
+  assert.match(withErrors, new RegExp('id="' + quantityInput + '"[^>]*aria-describedby="' + quantityInput + '-error"'))
+  assert.match(withErrors, new RegExp('id="' + typeSelect + '"[^>]*aria-describedby="' + typeSelect + '-error"'))
+  assert.match(withErrors, new RegExp('<span class="field-error" id="' + quantityInput + '-error" role="alert">请填写该段数量。</span>'))
+  assert.match(withErrors, new RegExp('<span class="field-error" id="' + typeSelect + '-error" role="alert">请选择该段业务类型。</span>'))
+  const errorIds = extractIds(withErrors).filter(id => /-error$/.test(id))
+  assert.ok(errorIds.includes(quantityInput + '-error'))
+  assert.ok(errorIds.includes(typeSelect + '-error'))
+})
+
+test('#59 P2 指定客户规则改为「不自动搭赠」跳过隐藏拆分草稿的守卫，报文发 tiers: []', () => {
+  // 复现：编辑一条已有拆分档位的客户规则，保留草稿档位再切换为「不自动搭赠」。
+  // 此时档位表单隐藏、保存报文发 tiers: []，提交守卫必须与报文同口径，
+  // 不被隐藏的草稿档位拦住，否则指定客户规则无法用「不自动搭赠」阻断通用搭赠。
+  const savedTier = {
+    buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_product_name: '模拟商品3',
+    gift_unit_id: 369, gift_quantity: 2, label: '买十送二拆分', repeat: false, max_uses: null,
+    split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }],
+  }
+  const base = {
+    scope: 'customer', customer: { id: '1' }, product: { id: '2' }, enabled: true,
+    tiers: [ui.tierToForm(savedTier)],
+  }
+  const noAuto = { ...base, no_auto_gift: true }
+  const tiersMode = { ...base, no_auto_gift: false }
+  const readyTypes = { options: [{ value: '正常' }, { value: '赠送' }, { value: '促销' }],
+    ready: true, stale: false, loading: false, error: '', degraded: false }
+  // 4102 选项为空（ready 但无选项）、降级与加载中都要挡住启用拆分，但不该挡住「不自动搭赠」。
+  const emptyTypes = { options: [], ready: true, stale: false, loading: false, error: '', degraded: false }
+  const degradedTypes = { options: [], ready: false, stale: false, loading: false,
+    degraded: true, error: '请求失败 (500)' }
+  const loadingTypes = { options: [], ready: false, loading: true, stale: false, error: '' }
+
+  // 常规校验对两种模式都通过，差别只在拆分守卫上。
+  assert.deepEqual(ui.validateGiftForm(noAuto), {})
+  assert.deepEqual(ui.validateGiftForm(tiersMode), {})
+
+  // 1) 降级 / 为空 / 加载中：「不自动搭赠」不提交档位，守卫放行。
+  for (const status of [degradedTypes, emptyTypes, loadingTypes]) {
+    assert.equal(ui.giftSplitEnabledSubmitError(noAuto, status), '')
+  }
+  // 对照：切回「按本页档位赠送」仍被拦，分别指向停用/改选/稍后重试。
+  assert.match(ui.giftSplitEnabledSubmitError(tiersMode, degradedTypes), /不能保存启用拆分的规则/)
+  assert.match(ui.giftSplitEnabledSubmitError(tiersMode, emptyTypes), /不在当前有效选项/)
+  assert.match(ui.giftSplitEnabledSubmitError(tiersMode, loadingTypes), /正在读取业务类型选项/)
+
+  // 2) 保存报文：no_auto_gift 时确实发 tiers: []，切回档位模式后档位与拆分照常提交。
+  assert.deepEqual(ui.giftSubmitTiers(noAuto), [])
+  const tiersPayload = ui.giftSubmitTiers(tiersMode)
+  assert.equal(tiersPayload.length, 1)
+  assert.deepEqual(tiersPayload[0].split, [
+    { quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }])
+  // 守卫与报文同源：两套弹窗的请求体都走 giftSubmitTiers，判断只看 no_auto_gift。
+  const source = readFileSync(new URL('./src/rebate-gift-rules.jsx', import.meta.url), 'utf8')
+  assert.equal((source.match(/tiers: giftSubmitTiers\(form\)/g) ?? []).length, 2)
+  assert.match(source, /if \(form\?\.no_auto_gift\) return \[\]/)
+  // 档位、商品或搭赠安排一变就同步清掉上一轮的拆分守卫错误，避免残留在界面上误导。
+  assert.match(source, /key === 'tiers' \|\| key === 'duplicate' \|\| key === 'split_enabled'/)
+
+  // 3) 草稿残留失效历史业务类型值：「不自动搭赠」同样放行，切回档位模式被拦并指向具体档位与段。
+  const staleSplit = [{ quantity: 1, business_type: '已失效类型' }, { quantity: 1, business_type: '促销' }]
+  const staleNoAuto = { ...noAuto, tiers: [{ ...ui.tierToForm(savedTier), split: ui.splitToForm(staleSplit) }] }
+  const staleTiers = { ...staleNoAuto, no_auto_gift: false }
+  assert.equal(ui.giftSplitEnabledSubmitError(staleNoAuto, readyTypes), '')
+  assert.equal(ui.giftSplitEnabledSubmitError(staleNoAuto, degradedTypes), '')
+  assert.match(ui.giftSplitEnabledSubmitError(staleTiers, readyTypes), /档位 1拆分段 1/)
+  assert.match(ui.giftSplitEnabledSubmitError(staleTiers, readyTypes), /不在当前有效选项/)
+  assert.deepEqual(ui.giftSubmitTiers(staleNoAuto), [])
+
+  // 4) 既有逃生通道不受影响：停用保存仍然放行，所有客户弹窗口径不变。
+  assert.equal(ui.giftSplitEnabledSubmitError({ ...noAuto, enabled: false }, degradedTypes), '')
+  assert.equal(ui.giftSplitEnabledSubmitError({ ...staleTiers, enabled: false }, degradedTypes), '')
+  assert.match(ui.giftSplitEnabledSubmitError({ ...staleTiers,
+    scope: 'all', customer: null, no_auto_gift: false }, readyTypes), /不在当前有效选项/)
+})
+
+test('#59 P2 「不自动搭赠」弹窗隐藏档位表单与拆分错误，保存按钮不被拆分守卫禁用', () => {
+  const html = ui.renderGiftCustomerDialogNoAutoGiftSplitDraft()
+  // 档位表单整体隐藏：拆分编辑区与降级重试说明都不出现，改选说明可见。
+  assert.match(html, /保存后，该客户购买此商品时不会自动搭赠/)
+  assert.doesNotMatch(html, /拆分赠品行/)
+  assert.doesNotMatch(html, /业务类型选项暂不可用/)
+  // 遗留的拆分守卫错误不再展示，避免误导成「不自动搭赠」也受选项降级限制。
+  assert.doesNotMatch(html, /不能保存启用拆分的规则/)
+  // 「不自动搭赠」单选选中，保存按钮只有 busy 才禁用，不被隐藏的拆分守卫挡住。
+  assert.match(html, /<input type="radio"[^>]*checked=""/)
+  assert.match(html, /<button type="submit"[^>]*>保存客户商品搭赠<\/button>/)
+  assert.doesNotMatch(html, /<button type="submit"[^>]*disabled/)
+})

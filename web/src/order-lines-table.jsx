@@ -3,7 +3,7 @@ import { moneyText, contractDetailFields, contractDetailOf, freightLineText, fre
   giftPlaceholderText, lineContractTotals, lineFreightOf, linePriceState, linePriceText, lineRowKey,
   priceSourceClass, priceSourceHint } from './order-lines.js'
 import { businessTypeChoices, businessTypeNotice, businessTypeSelection, effectiveBusinessType,
-  DEFAULT_GIFT_BUSINESS_TYPE, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
+  giftBusinessTypeOf, DEFAULT_GIFT_BUSINESS_TYPE, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
 
 /**
  * 主表「返利 / 运费」窄列：合计返利来自合同明细，运费非零才显示。
@@ -69,7 +69,7 @@ export function OrderLinesTable({
   // 选项为空时仍按兜底两项渲染，避免下拉变成只有一条不可选中的旧值。
   const typeOptions = businessTypeOptions?.length ? businessTypeOptions : FALLBACK_BUSINESS_TYPES
   // 所有手工赠送（含旧 gifts 迁移行）都在 items 里；这里只列规则自动搭赠。
-  // row_key 是 items 行身份，自动搭赠没有 row_key，不会重复。
+  // row_key 是 items 行身份；自动搭赠的 row_key（含拆分段的 -s 序号）与 items 不重叠，不会重复。
   const itemRowKeys = new Set(items.map(item => item.row_key).filter(Boolean))
   const giftLines = quoteReady && quote
     ? quote.lines.filter(line => line.gift && !(line.row_key && itemRowKeys.has(line.row_key)))
@@ -191,10 +191,13 @@ export function OrderLinesTable({
           <td colSpan={8} className="muted" role="status">{giftPlaceholder}</td>
         </tr>}
         {giftLines.map((line, index) => {
-          const key = 'gift-' + line.product_id + '-' + (line.source_product_id ?? '') + '-' + index
+          // 拆分档位每个段各生成一行赠品，各写各的业务类型：按行实际值显示（缺省回退「赠送」），
+          // 行身份优先用后端已有的 row_key（如 gift-<规则>-<源>-s<段>），旧数据回退占位键。
+          const key = line.row_key || 'gift-' + line.product_id + '-' + (line.source_product_id ?? '') + '-' + index
           const freight = lineFreightOf(line, line.quantity)
           const detail = contractDetailOf(line)
           const totals = lineContractTotals(detail)
+          const giftType = giftBusinessTypeOf(null, line)
           const open = !!expandedLines[key]
           const detailId = 'line-detail-gift-' + index
           return <Fragment key={key}>
@@ -203,7 +206,7 @@ export function OrderLinesTable({
                 .filter(Boolean).join(' · ')}</small></td>
               <td>{line.unit}</td>
               <td className="line-business-type"><span className="line-business-type-readonly"
-                title="规则自动搭赠固定按「赠送」写入合同；如要其它类型，请修改规则或改为手工添加赠品行">赠送</span></td>
+                title="规则自动搭赠按本行业务类型写入合同；如要其它类型，请修改拆分档位或改为手工添加赠品行">{giftType}</span></td>
               <td className="numeric">{line.quantity}</td>
               <td className="numeric"><span className="gift-tag">搭赠</span></td>
               <td className="numeric muted">—</td>

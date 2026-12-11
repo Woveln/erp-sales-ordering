@@ -1,4 +1,4 @@
-pub(super) use super::rebate_gift_rules::Tier;
+pub(super) use super::rebate_gift_rules::{StrictJson, Tier};
 use super::{Error, Identity, Result, rebate_gift_rules, rules};
 use axum::{
     Json,
@@ -115,6 +115,7 @@ impl ProductDefaults {
                 repeat: tier.repeat,
                 max_uses: tier.max_uses,
                 gift_unit_id: tier.gift_unit_id,
+                split: tier.split.clone(),
                 source: rebate_gift_rules::SOURCE_GIFT_ALL.into(),
             }))
     }
@@ -207,14 +208,27 @@ pub(super) async fn upsert_category(
     Ok(())
 }
 
+impl ProductInput {
+    /// 旧商品入口只维护未拆分规则：任何显式 `split` 数组（含 `[]`）都在坐标保护
+    /// 之前拒为 400；`null`/省略保持原语义（未拆分）。
+    fn reject_explicit_split(&self) -> Result<()> {
+        if self.tiers.iter().any(|tier| tier.split.is_some()) {
+            return Err(Error::bad("旧接口不支持拆分档位，请到「搭赠规则」中操作"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn save_product(
     user: Identity,
     State(db): State<SqlitePool>,
     Path(id): Path<i64>,
-    Json(input): Json<ProductInput>,
+    StrictJson(input): StrictJson<ProductInput>,
 ) -> Result<axum::http::StatusCode> {
     rules::require_admin(user.clone())?;
-    upsert_product(&mut *db.acquire().await?, &user.username, id, input).await?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    upsert_product(&mut tx, &user.username, id, input).await?;
+    tx.commit().await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -228,7 +242,15 @@ pub(super) async fn upsert_product(
         return Err(Error::bad("请输入有效商品 ID"));
     }
     input.window.validate()?;
+    input.reject_explicit_split()?;
+    if input.tiers.iter().any(rebate_gift_rules::tier_has_split) {
+        return Err(Error::bad("旧接口不支持拆分档位，请到「搭赠规则」中操作"));
+    }
     let enabled = input.window.enabled;
+    // 短事务内先检查拆分坐标：命中已有拆分规则整批 409，不做部分写入。
+    // 调用方可能已传入连接（如测试/内部），事务语义由该连接的调用上下文决定；
+    // HTTP 入口走 save_product 的单连接路径，这里在同一连接上先查再写。
+    rebate_gift_rules::require_no_split_at_coord(db, "all", None, id).await?;
     rebate_gift_rules::upsert_gift(
         db,
         rebate_gift_rules::GiftSave {
@@ -257,15 +279,18 @@ pub(super) async fn remove_product(
     if !rules::valid_id(id) {
         return Err(Error::bad("请输入有效商品 ID"));
     }
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    rebate_gift_rules::require_no_split_at_coord(&mut tx, "all", None, id).await?;
     if let Some(row) = sqlx::query_as::<_, (i64, i64)>(
         "SELECT id,version FROM gift_rules_v2 WHERE scope='all' AND product_id=?",
     )
     .bind(id)
-    .fetch_optional(&db)
+    .fetch_optional(&mut *tx)
     .await?
     {
-        rebate_gift_rules::delete_gift(&mut *db.acquire().await?, row.0, &user.username).await?;
+        rebate_gift_rules::delete_gift(&mut tx, row.0, &user.username).await?;
     }
+    tx.commit().await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

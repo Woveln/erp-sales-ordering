@@ -1305,6 +1305,39 @@ async fn validate_business_type_value_list(
     Ok(())
 }
 
+/// 拆分档位启用前校验：启用状态（含编辑已启用、再次启用、未来生效）须用真实选项
+/// 做成员校验；接受最近一次成功的 stale 列表，degraded/空列表拒绝启用并提示重试。
+/// 停用状态只校验结构（由 Tier::validate 负责），失效成员可原样保存。
+/// 调用方必须在获取 SQLite 写连接之前调用本函数（选项 helper 会经连接池读写 system_settings）。
+pub(crate) async fn validate_gift_split_options(
+    state: &AppState,
+    tiers: &[rebate_gift_rules::Tier],
+    enabled: bool,
+) -> Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    let requested = rebate_gift_rules::split_business_types(tiers);
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let options = business_type_options_for_state(state, false).await;
+    if options.degraded || options.options.is_empty() {
+        return Err(Error::bad(
+            "当前无法校验拆分业务类型选项，选项服务暂不可用，请稍后重试后再启用拆分档位",
+        ));
+    }
+    if let Some(value) = requested
+        .iter()
+        .find(|value| !options.options.iter().any(|option| option.value == **value))
+    {
+        return Err(Error::bad(&format!(
+            "拆分业务类型「{value}」不在智邦当前可选项内，请修正后重试或停用该规则"
+        )));
+    }
+    Ok(())
+}
+
 /// 审核/补建合同前校验**实际快照**里的显式行值：与快照记录的已校验原值一致
 /// 的历史值放行，其余按当前/持久化选项校验。返回 400 时不进入 add 或 Bridge 补写。
 pub(crate) async fn validate_snapshot_business_types(
@@ -1359,24 +1392,42 @@ fn push_line_error(
     errors.push(LineError::new(index, product_id, code, message));
 }
 
-/// 赠品行标识：`gift-<规则行 ID>-<来源行 key>`，截到 100 字并与已有标识避让。
+/// 赠品行标识：`gift-<规则行 ID>-<来源行 key>[-sN][~N]`，同桶避让且保证唯一。
 /// 同一商品命中多条规则时，规则行 ID 保证每行赠品有稳定且唯一的行标识。
+/// 未拆分行保持 `gift-<规则行 ID>-<来源行 key>`（先无后缀候选，冲突时加 `~N`），
+/// 与旧版未拆分键完全一致（含 100 字截断上限）；拆分段键按
+/// 「前缀（含 `-sN` 段序号）+ 避碰后缀（首次空，其后 `~1`、`~2`…）」的实际总长度
+/// 为前缀预留预算截断来源行键，每次直接构造**最终候选键**试插入 `used`，
+/// 成功即返回——不会出现「先生成无后缀候选、下一轮又换候选」的空转循环。
 fn gift_row_key(
     rule_id: i64,
     source: &str,
+    segment: Option<usize>,
     used: &mut std::collections::HashSet<String>,
 ) -> String {
-    let base = format!("gift-{rule_id}-{source}");
-    let mut key = base.chars().take(100).collect::<String>();
-    let mut attempt = 1;
-    while used.contains(&key) {
-        let suffix = format!("~{attempt}");
-        let budget = 100usize.saturating_sub(suffix.chars().count());
-        key = format!("{}{suffix}", base.chars().take(budget).collect::<String>());
+    const MAX_LEN: usize = 100;
+    let segment_suffix = segment
+        .map(|index| format!("-s{index}"))
+        .unwrap_or_default();
+    let mut attempt = 0usize;
+    loop {
+        // 本次候选的避碰后缀（首次无后缀尝试不占编号，其后 `~1`、`~2`…）：
+        // 预算按「段后缀 + 避碰后缀」的实际总长预留。
+        let collision_suffix = if attempt == 0 {
+            String::new()
+        } else {
+            format!("~{attempt}")
+        };
+        let suffix_budget = segment_suffix.chars().count() + collision_suffix.chars().count();
+        let prefix_budget = MAX_LEN.saturating_sub(suffix_budget);
+        let prefix = format!("gift-{rule_id}-{source}");
+        let prefix = prefix.chars().take(prefix_budget).collect::<String>();
+        let candidate = format!("{prefix}{segment_suffix}{collision_suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
         attempt += 1;
     }
-    used.insert(key.clone());
-    key
 }
 
 /// 合同明细 4089 的返利政策文本：按返利种类 ID 稳定排序，取类型名去重后
@@ -1537,6 +1588,58 @@ async fn calculate_with_history(
         .collect::<std::collections::BTreeMap<_, _>>();
     let freight_rates = freight::for_customer(&mut policy_read, customer.id).await?;
     policy_read.commit().await?;
+    // 命中拆分档后在事务外汇总类型、一次取真实选项校验：该 helper 会经池读写
+    // system_settings，放在 policy_read 事务内可能与持有连接互相等待耗尽连接池。
+    {
+        // 拆分类型 → 首个使用该类型的规则（用于报错指向真正失效的那条规则，
+        // 而不是 blindly 取 split_rules.first()）；类型保持首次出现顺序，仍只取一次选项。
+        let mut split_types: Vec<String> = Vec::new();
+        let mut type_rules: std::collections::BTreeMap<String, (i64, String)> =
+            std::collections::BTreeMap::new();
+        for hit in gifts.iter().flatten() {
+            if let Some(split) = &hit.split {
+                for segment in split {
+                    let value = segment.business_type.trim().to_owned();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    if !split_types.contains(&value) {
+                        split_types.push(value.clone());
+                    }
+                    type_rules
+                        .entry(value)
+                        .or_insert_with(|| (hit.rule_id, hit.label.clone()));
+                }
+            }
+        }
+        if !split_types.is_empty() {
+            let options = business_type_options_for_state(state, false).await;
+            if options.degraded || options.options.is_empty() {
+                let (rule_id, label) = type_rules
+                    .values()
+                    .next()
+                    .map(|(id, label)| (*id, label.clone()))
+                    .unwrap_or((0, String::new()));
+                let rule_desc = format!("规则 {rule_id}「{label}」");
+                return Err(Error::bad(&format!(
+                    "拆分搭赠{rule_desc}的业务类型当前无法校验，选项服务暂不可用，请稍后重试或请管理员修正规则并停用拆分"
+                )));
+            }
+            if let Some(value) = split_types
+                .iter()
+                .find(|value| !options.options.iter().any(|option| option.value == **value))
+            {
+                let (rule_id, label) = type_rules
+                    .get(value)
+                    .map(|(id, label)| (*id, label.clone()))
+                    .unwrap_or((0, String::new()));
+                let rule_desc = format!("规则 {rule_id}「{label}」");
+                return Err(Error::bad(&format!(
+                    "拆分搭赠{rule_desc}的业务类型「{value}」不在智邦当前可选项内，请管理员修正规则或停用该规则后重试"
+                )));
+            }
+        }
+    }
     let rebate_bps = rebates.fallback_bps;
     // 先做输入行级校验：销售商品仍按输入批量读取，失败行不再追加加载它的自动赠品；
     // 缺失的销售商品/赠品在下面按所属行降级，不能把整单拖成 400（Issue #16 复审 P2-2）。
@@ -1920,32 +2023,55 @@ async fn calculate_with_history(
                     }
                     None => gift_product.unit_id,
                 };
-                let mut line = Line::new(gift_product, quantity, true, gift_unit_id);
-                line.policy = Some(rule.label.clone());
-                line.discount_policy = Some(rule.label.clone());
-                line.source_product_id = Some(item.product_id);
-                line.rule_source = Some(rule.source.clone());
-                line.line_origin = Some("rule_gift".into());
-                line.row_key = Some(gift_row_key(
-                    rule.rule_id,
-                    item.row_key.as_deref().unwrap_or("row"),
-                    &mut used_row_keys,
-                ));
-                line.warehouse.clone_from(&item.warehouse);
-                line.storage_location.clone_from(&item.storage_location);
-                line.outbound_method.clone_from(&item.outbound_method);
-                line.note = format!("搭赠｜{}", rule.label);
-                line.freight_source = if freight_rates.contains_key(&rule.gift_product_id) {
-                    "rule".into()
-                } else {
-                    "none".into()
+                // 拆分档按配置顺序逐段生成：每段 quantity × uses，仍是规则赠品、0 元、
+                // 不计整单金额与返利/搭赠基数，4089 沿用档位规则名，运费按段数量计。
+                let segments: Vec<(i64, Option<String>, Option<usize>)> = match &rule.split {
+                    Some(split) => split
+                        .iter()
+                        .enumerate()
+                        .map(|(segment_index, segment)| {
+                            (
+                                segment.quantity * uses,
+                                Some(segment.business_type.trim().to_owned()),
+                                Some(segment_index),
+                            )
+                        })
+                        .collect(),
+                    None => vec![(quantity, None, None)],
                 };
-                line.freight_cents = freight_rates
-                    .get(&rule.gift_product_id)
-                    .copied()
-                    .unwrap_or(0)
-                    * quantity;
-                gift_lines.push(line);
+                for (segment_quantity, segment_business_type, segment_index) in segments {
+                    let mut line = Line::new(gift_product, segment_quantity, true, gift_unit_id);
+                    line.policy = Some(rule.label.clone());
+                    line.discount_policy = Some(rule.label.clone());
+                    line.source_product_id = Some(item.product_id);
+                    line.rule_source = Some(rule.source.clone());
+                    line.line_origin = Some("rule_gift".into());
+                    line.row_key = Some(gift_row_key(
+                        rule.rule_id,
+                        item.row_key.as_deref().unwrap_or("row"),
+                        segment_index,
+                        &mut used_row_keys,
+                    ));
+                    if let Some(business_type) = segment_business_type {
+                        line.business_type = Some(business_type.clone());
+                        line.business_type_verified = Some(business_type);
+                    }
+                    line.warehouse.clone_from(&item.warehouse);
+                    line.storage_location.clone_from(&item.storage_location);
+                    line.outbound_method.clone_from(&item.outbound_method);
+                    line.note = format!("搭赠｜{}", rule.label);
+                    line.freight_source = if freight_rates.contains_key(&rule.gift_product_id) {
+                        "rule".into()
+                    } else {
+                        "none".into()
+                    };
+                    line.freight_cents = freight_rates
+                        .get(&rule.gift_product_id)
+                        .copied()
+                        .unwrap_or(0)
+                        * segment_quantity;
+                    gift_lines.push(line);
+                }
             }
         }
         // 任一规则不合法时整行降级，不能留下「有金额、没赠品」的半行结果。

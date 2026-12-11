@@ -129,6 +129,9 @@ const LEGACY_COLUMNS = [
 // 用于验证开单侧落到 `detail_field_missing`（实例不接受某个明细键的场景）。
 const DROP_MARKER = 'MOCK-DROP-4092'
 const DROPPED_COLUMN = 'sysIcusIInheritIdIidI4092'
+// 测试钩子：备注含该标记的合同，详情里把最后一条明细行的 Id 改成与第一条重复，
+// 模拟实例数据错乱（重复行 ID）——开单侧配对必须 409 且整单零补写。
+const DUP_ID_MARKER = 'MOCK-DUP-ID'
 // 智邦升级后 contract/detail 的单位列：`Unit` 是单位 ID，`UnitName` 才是名称。
 // mock 默认同时返回旧值（Unit 也填名称）保持既有用例不变；开启升级模式后
 // 切成真实回读形状：不再返回发送侧键 productUnitName，Unit 换成与名称不同的 ID。
@@ -153,6 +156,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // 桥接专用明细列没有进 add（mock 会静默丢弃这些键，不能只看回读）。
   let lastContractAdd = null
   let lastDetailSave = null
+  // 累计请求计数：最后一次报文/行数会掩盖重复调用，负例用例必须对计数做差。
+  const counters = { addCount: 0, detailFieldsWriteCount: 0, detailReadCount: 0 }
+  // 「丢弃下一次成功 add 响应」布防标记（e2e 测试钩子可在观测前重新布防）。
+  let dropNextAdd = false
 
   // 智邦「设置物流公司」页 + ?jax=zb 列表回调的最小夹具，协议按 zhibang-bridge
   // src/logistics.rs：Bridge 先 GET 页面拿 PageInitParams 的 listview，再 POST 列表回调。
@@ -230,6 +237,11 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   }
 
   function legacyPage(contract, timestamp) {
+    // 详情乱序模式：备注含 MOCK-SHUFFLE-DETAILS 时按行 ID 倒序返回（真实智邦不保证顺序，
+    // 三层用例据此验证「按行 ID 配对补写」不依赖详情数组位置）。
+    const items = (contract.remark ?? '').includes('MOCK-SHUFFLE-DETAILS')
+      ? [...contract.items].sort((a, b) => b.Id - a.Id)
+      : contract.items
     const page = {
       ord: contract.id, tempord: -1, uistate: 'modify', uistatetext: '合同修改',
       savetimestamp: timestamp,
@@ -243,14 +255,14 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       contractlist: {
         id: 'contractlist',
         headers: LEGACY_COLUMNS.map(dbname => ({ dbname, cansave: true })),
-        rows: contract.items.map(line => [
+        rows: items.map(line => [
           line.Id, contract.id, line.ProductName, line.ProductCode,
           line.productUnitName, line.Num, line.Price, '否', line.businessType ?? '',
         ]),
       },
     }
     // 明细行单元格按 dbname 取当前值，让 Bridge 只 patch 传入列、其余列原样回传。
-    page.contractlist.rows = contract.items.map(line => LEGACY_COLUMNS.map(dbname => {
+    page.contractlist.rows = items.map(line => LEGACY_COLUMNS.map(dbname => {
       if (dbname === BUSINESS_TYPE_COLUMN) return line.businessType ?? ''
       if (BRIDGED_DETAIL_COLUMNS.includes(dbname)) return (line.detail ?? {})[dbname] ?? ''
       return {
@@ -300,7 +312,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       })),
       itemCount: items.length,
     }
-    if (path === paths.contractDetail) request = { id: integer(body.ord) }
+    if (path === paths.contractDetail) {
+      request = { id: integer(body.ord) }
+      counters.detailReadCount += 1
+    }
     if (path === paths.webLogin) {
       request = { msgid: body.__msgid, user: body.usname, keys: Object.keys(body).length }
     }
@@ -375,6 +390,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       if (!timestamp || body.__billsavetimestamp !== timestamp) {
         return rawReply('<ajaxscript>(app||parent.app).PopMessage("无法保存，系统检测到重复提交。")</ajaxscript>')
       }
+      counters.detailFieldsWriteCount += 1
       lastDetailSave = legacyContractList(body).map(row => ({ id: row.id, ...Object.fromEntries(Object.entries(row).filter(([k]) => k.startsWith('sysIcus'))) }))
       for (const row of legacyContractList(body)) {
         const line = contract.items.find(item => String(item.Id) === String(row.id))
@@ -472,6 +488,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     if (!sessions.has(token)) return reply(200, { Code: 400, Msg: 'Invalid mock ZBAPI-Token' })
     if (path === paths.contractAdd) {
       lastContractAdd = body
+      counters.addCount += 1
       const number = text(body.HTId)
       const customer = text(body.CompanyName)
       const title = text(body.Title)
@@ -526,8 +543,11 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         Intro2: contract.remark,
         InvoiceMode: String(contract.invoiceMode),
         ...contract.policy, ...contract.headerFields,
-        // 升级态回读顺序与提交顺序相反，用于验证按数量/单位配对行 ID；关闭开关恢复提交顺序。
-        contractlist: (upgradeDetailIsOn ? [...contract.items].reverse() : contract.items)
+        // 升级态回读顺序与提交顺序相反（MOCK-SHUFFLE-DETAILS 按 ID 倒序同理），
+        // 用于验证按数量/单位配对行 ID；关闭开关恢复提交顺序。
+        contractlist: ((contract.remark ?? '').includes('MOCK-SHUFFLE-DETAILS')
+          ? [...contract.items].sort((a, b) => b.Id - a.Id)
+          : upgradeDetailIsOn ? [...contract.items].reverse() : contract.items)
           .map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => {
           const row = {
             ...line,
@@ -559,6 +579,21 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           // 测试钩子：实例不接受该明细列时，详情里整个键都不出现。
           if ((contract.remark ?? '').includes(DROP_MARKER)) delete row[DROPPED_COLUMN]
           return row
+        })
+        // 测试钩子：备注含 MOCK-DUP-ID 时让两条同五元组克隆赠品行共用同一个 Id
+        //（把第二条赠品行的 Id 改成与第一条相同），模拟实例数据错乱。整单校验
+        // 仍通过（五元组集合一致），开单侧按唯一正整数 ID 索引核对必须 409 且
+        // 零补写，不能取首个同 ID 行蒙混过关。
+        .map((row, index, rows) => {
+          if (!(contract.remark ?? '').includes(DUP_ID_MARKER)) return row
+          const giftPositions = rows
+            .map((item, position) => ({ item, position }))
+            .filter(({ item }) => item.Order1 === 'DEMO-002'
+              && (item.Intro ?? '').includes('搭赠'))
+          if (giftPositions.length === 2 && index === giftPositions[1].position) {
+            return { ...row, Id: giftPositions[0].item.Id }
+          }
+          return row
         }),
       },
     })
@@ -566,6 +601,17 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // e2e 测试钩子：返回最后一次 contract/add 收到的原始报文。
   handle.lastContractAdd = () => lastContractAdd
   handle.lastDetailSave = () => lastDetailSave
+  // e2e 测试钩子：累计调用计数（add/明细补写/详情回读），负例做差断言零写入。
+  handle.counters = () => ({ ...counters })
+  // e2e 测试钩子：布防「丢弃下一次 contract/add 响应」（确定观测点需在补写前
+  // 截获未补写详情；全量运行时首笔断开已被前序用例消费，靠启动时的 env 无法
+  // 在观测前布防）。布防后下一次成功 add 响应被断开并延迟回查一行。
+  handle.setDropNextAdd = value => { dropNextAdd = value === true }
+  handle.consumeDropNextAdd = () => {
+    const armed = dropNextAdd
+    dropNextAdd = false
+    return armed
+  }
   // 页面结构变化模式开关：给三层 e2e 制造 Bridge 502 / 开单侧降级。
   handle.setAddPageBroken = value => { addPageIsBroken = value === true }
   handle.addPageBroken = () => addPageIsBroken
@@ -582,7 +628,7 @@ function serve() {
     contractListJsonText: process.env.MOCK_ZHIBANG_CONTRACT_JSON_TEXT === '1',
     addPageBroken: process.env.MOCK_ZHIBANG_ADD_PAGE_BROKEN === '1',
     upgradeDetailShape: process.env.MOCK_ZHIBANG_UPGRADE_DETAIL_SHAPE === '1' })
-  let dropAddResponse = process.env.MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE === '1'
+  if (process.env.MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE === '1') mock.setDropNextAdd(true)
   let delayedContractNumber = null
   const server = createServer(async (req, res) => {
     const chunks = []
@@ -626,6 +672,20 @@ function serve() {
       res.end(JSON.stringify({ rows: mock.lastDetailSave() }))
       return
     }
+    // e2e 测试钩子：累计调用计数。最后一次报文/行数只能看到最近值，
+    // 负例用例改对计数做差：首次+重试累计 add、累计 Bridge 补写。
+    if (req.method === 'GET' && url.pathname === '/__test/counters') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify(mock.counters()))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/__test/drop-next-add') {
+      const on = url.searchParams.get('on')
+      if (on !== null) mock.setDropNextAdd(on === '1' || on === 'true')
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ armed: on !== null }))
+      return
+    }
     if (req.method === 'GET' && url.pathname === '/__test/add-page-broken') {
       const on = url.searchParams.get('on')
       if (on !== null) mock.setAddPageBroken(on === '1' || on === 'true')
@@ -646,8 +706,7 @@ function serve() {
       method: req.method, path: url.pathname,
       headers: req.headers, body, invalid, query: url.searchParams,
     })
-    if (dropAddResponse && req.url === paths.contractAdd && result.body.Code === 200) {
-      dropAddResponse = false
+    if (req.url === paths.contractAdd && result.body.Code === 200 && mock.consumeDropNextAdd()) {
       delayedContractNumber = body.HTId
       res.destroy()
       return
