@@ -3919,6 +3919,94 @@ fn cookie(response: &Response) -> String {
 }
 
 #[tokio::test]
+async fn logged_out_session_requests_do_not_clear_a_new_login_cookie() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let hash = auth::hash_password("session-test-password").unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(username,role,customer_id,customer_name,password_hash,created_at,created_by)
+         VALUES('session-customer','customer',1,'测试客户',?,'2026-12-01','admin')",
+    )
+    .bind(&hash)
+    .execute(&db)
+    .await
+    .unwrap();
+    let router = app(
+        AppState {
+            db,
+            catalog: Catalog::Demo,
+            auth: Auth::new(hash, true),
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::new(),
+    );
+    let login_a = respond(
+        &router,
+        "/api/auth/login",
+        Some(json!({"username":"session-customer","password":"session-test-password"})),
+    )
+    .await;
+    assert_eq!(login_a.status(), StatusCode::OK);
+    let cookie_a = cookie(&login_a);
+    let logout = respond_with_cookie(
+        &router,
+        "/api/auth/logout",
+        Some(json!({})),
+        Some(&cookie_a),
+    )
+    .await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        logout.headers()[header::SET_COOKIE],
+        "sales_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
+    );
+    assert_eq!(logout.headers()[header::CACHE_CONTROL], "no-store");
+
+    let login_b = respond(
+        &router,
+        "/api/auth/login",
+        Some(json!({"username":"admin","password":"session-test-password"})),
+    )
+    .await;
+    assert_eq!(login_b.status(), StatusCode::OK);
+    let cookie_b = cookie(&login_b);
+    assert_ne!(cookie_a, cookie_b);
+    let quote = json!({"request_id":Uuid::new_v4(),"customer_id":1,
+        "items":[{"product_id":1,"quantity":1}]});
+
+    // 这些旧请求可以晚于新登录返回；401 不得再清除浏览器中的 B 会话 Cookie。
+    for (uri, payload) in [
+        ("/api/quote", Some(quote)),
+        ("/api/auth/session", None),
+        ("/api/orders", None),
+    ] {
+        let stale = respond_with_cookie(&router, uri, payload, Some(&cookie_a)).await;
+        assert_eq!(stale.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        assert!(
+            !stale.headers().contains_key(header::SET_COOKIE),
+            "{uri}: {:?}",
+            stale.headers()
+        );
+        assert_eq!(stale.headers()[header::CACHE_CONTROL], "no-store");
+
+        let current =
+            respond_with_cookie(&router, "/api/auth/session", None, Some(&cookie_b)).await;
+        assert_eq!(current.status(), StatusCode::OK);
+        let identity: Value =
+            serde_json::from_slice(&current.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(identity["username"], "admin");
+        assert_eq!(identity["role"], "admin");
+    }
+    assert_eq!(
+        respond_with_cookie(&router, "/api/orders", None, Some(&cookie_b))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn personnel_accounts_require_admin_and_manage_roles() {
     let db = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
