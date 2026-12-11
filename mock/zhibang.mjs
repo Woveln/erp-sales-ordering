@@ -129,9 +129,14 @@ const LEGACY_COLUMNS = [
 // 用于验证开单侧落到 `detail_field_missing`（实例不接受某个明细键的场景）。
 const DROP_MARKER = 'MOCK-DROP-4092'
 const DROPPED_COLUMN = 'sysIcusIInheritIdIidI4092'
+// 智邦升级后 contract/detail 的单位列：`Unit` 是单位 ID，`UnitName` 才是名称。
+// mock 默认同时返回旧值（Unit 也填名称）保持既有用例不变；开启升级模式后
+// 切成真实回读形状：不再返回发送侧键 productUnitName，Unit 换成与名称不同的 ID。
+const UPGRADED_UNIT_IDS = { 箱: '358', 件: '359', 公斤: '360' }
+const upgradedUnitId = name => UPGRADED_UNIT_IDS[text(name)] ?? '399'
 
 export function createMock({ user = 'mock', password = 'mock-password', log = console.log,
-  contractListJsonText = false, addPageBroken = false } = {}) {
+  contractListJsonText = false, addPageBroken = false, upgradeDetailShape = false } = {}) {
   const sessions = new Set()
   const contracts = new Map()
   const webSessions = new Set()
@@ -142,6 +147,8 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // 失败页模式：合同新增页返回不含 PageInitParams 的 HTML，模拟智邦页面结构变化，
   // 供 Bridge 502 upstream_error 与开单侧降级用例使用。
   let addPageIsBroken = addPageBroken
+  // 合同详情回读形状开关：模拟智邦升级后的真实详情（Unit=单位 ID、无 productUnitName）。
+  let upgradeDetailIsOn = upgradeDetailShape
   // 三层 e2e 用：记录最后一次 contract/add 的原始报文，供测试直接断言
   // 桥接专用明细列没有进 add（mock 会静默丢弃这些键，不能只看回读）。
   let lastContractAdd = null
@@ -519,19 +526,27 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         Intro2: contract.remark,
         InvoiceMode: String(contract.invoiceMode),
         ...contract.policy, ...contract.headerFields,
-        contractlist: contract.items.map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => ({
-          ...line,
-          Id: line.Id, Ord: contract.id,
-          InvoiceType: InvoiceTypeName, Type1: ProductType,
-          Title: line.ProductName, Order1: line.ProductCode,
-          // 智邦升级后 Unit 是单位 ID，单位名称在 UnitName；mock 同时保留两者，
-          // 让默认 detail_unit=UnitName 的回读校验在本地也能走到真实形状。
-          Unit: line.productUnitName, UnitName: line.productUnitName, num1: line.Num,
-          priceAfterTax: line.Price, concessions: String(Concessions),
-          ...(Points === undefined ? {} : { Jf: String(Points) }),
-          taxRate: line.TaxRate, isTax: line.IsTax,
-          IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',
-        })).map(line => {
+        // 升级态回读顺序与提交顺序相反，用于验证按数量/单位配对行 ID；关闭开关恢复提交顺序。
+        contractlist: (upgradeDetailIsOn ? [...contract.items].reverse() : contract.items)
+          .map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => {
+          const row = {
+            ...line,
+            Id: line.Id, Ord: contract.id,
+            InvoiceType: InvoiceTypeName, Type1: ProductType,
+            Title: line.ProductName, Order1: line.ProductCode,
+            // 智邦升级后 Unit 是单位 ID，单位名称在 UnitName。默认模式让 Unit 也保留名称，
+            // 升级模式切为真实形状：Unit 是与名称不同的单位 ID。
+            Unit: upgradeDetailIsOn ? upgradedUnitId(line.productUnitName) : line.productUnitName,
+            UnitName: line.productUnitName, num1: line.Num,
+            priceAfterTax: line.Price, concessions: String(Concessions),
+            ...(Points === undefined ? {} : { Jf: String(Points) }),
+            taxRate: line.TaxRate, isTax: line.IsTax,
+            IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',
+          }
+          // 升级后真实回读不再返回发送侧固定键 productUnitName。
+          if (upgradeDetailIsOn) delete row.productUnitName
+          return row
+        }).map(line => {
           // contract/add 静默忽略明细自定义列；只有老版保存页写过的值才回读得到。
           const row = { ...line,
             sysIcusIInheritIdIidI4088: '', sysIcusIInheritIdIidI4089: '',
@@ -554,6 +569,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // 页面结构变化模式开关：给三层 e2e 制造 Bridge 502 / 开单侧降级。
   handle.setAddPageBroken = value => { addPageIsBroken = value === true }
   handle.addPageBroken = () => addPageIsBroken
+  // e2e 测试钩子：切换合同详情为升级后的真实回读形状。
+  handle.setUpgradeDetailShape = value => { upgradeDetailIsOn = value === true }
+  handle.upgradeDetailShape = () => upgradeDetailIsOn
   return handle
 }
 
@@ -562,7 +580,8 @@ function serve() {
   if (port === null || port > 65535) throw new Error('MOCK_ZHIBANG_PORT must be in 0..65535')
   const mock = createMock({ user: process.env.MOCK_ZHIBANG_USER, password: process.env.MOCK_ZHIBANG_PASSWORD,
     contractListJsonText: process.env.MOCK_ZHIBANG_CONTRACT_JSON_TEXT === '1',
-    addPageBroken: process.env.MOCK_ZHIBANG_ADD_PAGE_BROKEN === '1' })
+    addPageBroken: process.env.MOCK_ZHIBANG_ADD_PAGE_BROKEN === '1',
+    upgradeDetailShape: process.env.MOCK_ZHIBANG_UPGRADE_DETAIL_SHAPE === '1' })
   let dropAddResponse = process.env.MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE === '1'
   let delayedContractNumber = null
   const server = createServer(async (req, res) => {
@@ -612,6 +631,15 @@ function serve() {
       if (on !== null) mock.setAddPageBroken(on === '1' || on === 'true')
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ broken: mock.addPageBroken() }))
+      return
+    }
+    // e2e 测试钩子：切换合同详情为智邦升级后的真实回读形状
+    //（无 productUnitName、Unit 是单位 ID、UnitName 是单位名称）。
+    if (req.method === 'GET' && url.pathname === '/__test/upgrade-detail-shape') {
+      const on = url.searchParams.get('on')
+      if (on !== null) mock.setUpgradeDetailShape(on === '1' || on === 'true')
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ upgraded: mock.upgradeDetailShape() }))
       return
     }
     const result = mock({
