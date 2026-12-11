@@ -13737,3 +13737,148 @@ C001,禾川商贸（演示）,DEMO-003,杂粮发糕,6.50\n";
     .await;
     assert_eq!(rate["rates"][0]["unit_cents"], 650);
 }
+
+/// P2-1：必填可空基线、严格档位 DTO 与本地化路径拒绝。
+#[tokio::test]
+async fn customer_policy_requires_explicit_baselines_and_strict_tiers() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    let rebate_value = json!({"rate_bps": 100, "per_unit_cents": null, "enabled": true,
+                              "starts_on": null, "ends_on": null});
+
+    // 1) 返利 op 缺失 expected：必填字段缺失必须 400，且不能静默当作 expected:null 落库。
+    let (status, body) = policy_error(
+        &router,
+        &cookie,
+        1,
+        json!({"product_id": 1, "rebates": [{
+            "type_id": 1, "unit_id": null, "op": "save", "value": rebate_value
+        }]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("请求体格式不正确"),
+        "{body}"
+    );
+
+    // 2) 搭赠 op 缺失 expected。
+    let (status, body) = policy_error(
+        &router,
+        &cookie,
+        1,
+        json!({"product_id": 1, "gift": {"op": "save", "value": {
+            "no_auto_gift": true, "enabled": true, "starts_on": null, "ends_on": null, "tiers": []
+        }}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("请求体格式不正确"),
+        "{body}"
+    );
+
+    // 3) 运费缺失 expected_unit_cents。
+    let (status, body) = policy_error(
+        &router,
+        &cookie,
+        1,
+        json!({"product_id": 1, "freight": {"unit_cents": 125}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("请求体格式不正确"),
+        "{body}"
+    );
+
+    // 以上三例全部应在任何写入前被拒绝。
+    for table in ["rebate_rules", "gift_rules_v2", "customer_product_freight"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+
+    // 4) expected_unit_cents 非法范围（-1 / 超上限）：400 定位 freight，不是 409。
+    for cents in [-1, 1_000_001] {
+        let (status, body) = policy_error(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id": 1, "freight": {"expected_unit_cents": cents, "unit_cents": 0}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{cents}: {body}");
+        assert_eq!(body["path"], "freight", "{body}");
+    }
+
+    // 5) 聚合档位 DTO 拒绝未知字段（独立规则入口的宽松负载不被收紧）。
+    let tier_with = |extra: Value| {
+        let mut tier = json!({"buy_quantity": 5, "gift_product_id": 2, "gift_quantity": 1,
+                              "label": "严格档位", "repeat": false});
+        tier.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        tier
+    };
+    let gift_with_tier = |tier: Value| {
+        json!({"product_id": 1, "gift": {"op": "save", "expected": null, "value": {
+            "no_auto_gift": false, "enabled": true, "starts_on": null, "ends_on": null,
+            "tiers": [tier]
+        }}})
+    };
+    let (status, body) = policy_error(
+        &router,
+        &cookie,
+        1,
+        gift_with_tier(tier_with(json!({"unknown_tier": 1}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("请求体格式不正确"),
+        "{body}"
+    );
+
+    let tier = {
+        let mut t = tier_with(json!({}));
+        t["split"] = json!([{"quantity": 1, "business_type": "赠送", "unknown_split": 1},
+                            {"quantity": 1, "business_type": "促销"}]);
+        t["gift_quantity"] = json!(2);
+        t
+    };
+    let (status, body) = policy_error(&router, &cookie, 1, gift_with_tier(tier)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("请求体格式不正确"),
+        "{body}"
+    );
+
+    // 6) 非法路径参数 abc：统一 JSON 中文 400，不透英文纯文本。
+    let response = put_with_cookie(
+        &router,
+        "/api/admin/customer-policies/abc",
+        json!({"product_id": 1, "freight": {"expected_unit_cents": null, "unit_cents": 0}}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(content_type.contains("application/json"), "{content_type}");
+    let body = body_json_lossy(response).await;
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error
+            .chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+        "{body}"
+    );
+    assert!(!error.to_lowercase().contains("invalid digit"), "{body}");
+    assert!(!error.to_lowercase().contains("expected integer"), "{body}");
+}

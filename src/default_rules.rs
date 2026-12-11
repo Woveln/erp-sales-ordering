@@ -213,7 +213,7 @@ impl ProductInput {
     /// 之前拒为 400；`null`/省略保持原语义（未拆分）。
     fn reject_explicit_split(&self) -> Result<()> {
         if self.tiers.iter().any(|tier| tier.split.is_some()) {
-            return Err(Error::bad("旧接口不支持拆分档位，请到「搭赠规则」中操作"));
+            return Err(Error::bad("旧接口不支持拆分档位，请到「优惠与规则」中操作"));
         }
         Ok(())
     }
@@ -244,7 +244,7 @@ pub(super) async fn upsert_product(
     input.window.validate()?;
     input.reject_explicit_split()?;
     if input.tiers.iter().any(rebate_gift_rules::tier_has_split) {
-        return Err(Error::bad("旧接口不支持拆分档位，请到「搭赠规则」中操作"));
+        return Err(Error::bad("旧接口不支持拆分档位，请到「优惠与规则」中操作"));
     }
     let enabled = input.window.enabled;
     // 短事务内先检查拆分坐标：命中已有拆分规则整批 409，不做部分写入。

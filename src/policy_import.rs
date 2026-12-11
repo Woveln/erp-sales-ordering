@@ -878,7 +878,7 @@ async fn import_gift_rules(
         if rebate_gift_rules::coord_has_split(conn, &scope, customer_id, product_id).await? {
             return Err(row_error(
                 group.line,
-                Error::conflict("该商品已有拆分搭赠规则，请到「搭赠规则」中操作"),
+                Error::conflict("该商品已有拆分搭赠规则，请到「优惠与规则」中操作"),
             ));
         }
         rebate_gift_rules::upsert_gift(
