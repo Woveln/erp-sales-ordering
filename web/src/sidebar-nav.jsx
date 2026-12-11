@@ -6,25 +6,38 @@ export function RailTip({ text }) {
   return <span className="rail-tip" aria-hidden="true">{text}</span>
 }
 
-function HelpIcon() {
+export function HelpIcon() {
   return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
     strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M12 5C9 3 5 3 3 4v15c3-1 6-1 9 1m0-15c3-2 7-2 9-1v15c-3-1-6-1-9 1V5Z" />
   </svg>
 }
 
-// 主导航：按分组渲染，收起后只剩图标与分隔线，用 title / aria-label 和悬浮标签保留名称。
-export function WorkspaceNav({ groups = [], page, labels = {}, collapsed = false, onNavigate }) {
+function NavButton({ item, page, labels, collapsed, onNavigate }) {
+  const [key, label, icon] = item
+  const text = labels[key] ?? label
+  return <button type="button" aria-current={key === page ? 'page' : undefined}
+    key={key} title={collapsed ? text : undefined} aria-label={collapsed ? text : undefined}
+    onClick={() => onNavigate(key)}>
+    {icon === 'help' ? <HelpIcon /> : <Icon name={icon} />}
+    <span className="nav-label">{text}</span>
+  </button>
+}
+
+// 主导航：按平铺顺序渲染业务页面，没有任何分组标题；末尾由调用方单独挂底部手册入口。
+export function WorkspaceNav({ items = [], page, labels = {}, collapsed = false, onNavigate }) {
   return <nav className="workspace-nav" aria-label="主导航">
-    {groups.map(group => <div className="nav-group" role="group" aria-label={group.title} key={group.title}>
-      <p className="nav-group-title" aria-hidden="true">{group.title}</p>
-      {group.items.map(([key, label, icon]) => {
-        const text = labels[key] ?? label
-        return <button type="button" aria-current={key === page ? 'page' : undefined}
-          key={key} title={collapsed ? text : undefined} aria-label={collapsed ? text : undefined}
-          onClick={() => onNavigate(key)}>{icon === 'help' ? <HelpIcon /> : <Icon name={icon} />}<span className="nav-label">{text}</span></button>
-      })}
-    </div>)}
+    {items.map(item => <NavButton key={item[0]} item={item} page={page} labels={labels}
+      collapsed={collapsed} onNavigate={onNavigate} />)}
+  </nav>
+}
+
+// 侧栏最底部的「使用手册」轻入口：不是业务页面，展开时图标 + 文字，收起时只留图标但
+// 保留可访问名称与悬浮提示；移动端抽屉底部同样可以使用。
+export function WorkspaceHelpLink({ page, collapsed = false, onNavigate }) {
+  return <nav className="workspace-nav workspace-nav-footer" aria-label="使用手册">
+    <NavButton item={['help', '使用手册', 'help']} page={page} labels={{}} collapsed={collapsed}
+      onNavigate={onNavigate} />
   </nav>
 }
 
