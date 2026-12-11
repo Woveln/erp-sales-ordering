@@ -911,6 +911,56 @@ test('赠品来源：手工赠送与规则搭赠按 rule_source 区分', () => {
   assert.equal(giftOriginLabel({ gift: true, rule_source: 'rule:1' }), '搭赠')
 })
 
+// ---------- item 46：拆分赠品行 —— 恢复映射与展示 ----------
+
+test('#46 拆分赠品行展示：按行 business_type 显示，缺省回退赠送', () => {
+  // giftBusinessTypeOf(null, line) 是拆分行主表的取值链：行值优先，其次合同明细，最后「赠送」。
+  assert.equal(giftBusinessTypeOf(null, { business_type: '促销', contract_detail: { business_type: '赠送' } }), '促销')
+  assert.equal(giftBusinessTypeOf(null, { row_key: 'gift-5-row-0-s0', contract_detail: { business_type: '赠送' } }), '赠送')
+  assert.equal(giftBusinessTypeOf(null, { business_type: '  市场活动  ' }), '市场活动')
+  assert.equal(giftBusinessTypeOf(null, { contract_detail: { business_type: '样品' } }), '样品')
+  // 旧快照拆分行没有 business_type 时不能崩，仍回退「赠送」。
+  assert.equal(giftBusinessTypeOf(null, { row_key: 'gift-5-row-0-s1' }), '赠送')
+  assert.equal(giftBusinessTypeOf(null, null), '赠送')
+})
+
+test('#46 复制/退回重提恢复：自动赠品（rule_gift，含拆分段的 -s 行键）不塞回 items', () => {
+  const snapshotLines = [
+    { product_id: 1, quantity: 10, gift: false, business_type: '正常', price_cents: 8000,
+      row_key: 'row-0' },
+    // 拆分档生成的两行自动赠品：line_origin=rule_gift、行键带 -s 段号。
+    { product_id: 3, quantity: 1, gift: true, line_origin: 'rule_gift', business_type: '赠送',
+      price_cents: 0, rule_source: 'customer_product', policy: '买十送二拆分',
+      row_key: 'gift-5-row-0-s0' },
+    { product_id: 3, quantity: 1, gift: true, line_origin: 'rule_gift', business_type: '促销',
+      price_cents: 0, rule_source: 'customer_product', policy: '买十送二拆分',
+      row_key: 'gift-5-row-0-s1' },
+    // 未拆分旧档的自动赠品行键无 -s：同样不进 items。
+    { product_id: 4, quantity: 2, gift: true, line_origin: 'rule_gift', price_cents: 0,
+      rule_source: 'product_default', row_key: 'gift-6-row-0' },
+  ]
+  const restored = restoredSalesItems(snapshotLines)
+  // 只有正常销售行恢复；三行自动赠品全部留给规则重算，绝不进手工 items。
+  assert.deepEqual(restored.map(item => [item.product_id, item.quantity, item.row_key]), [[1, 10, 'row-0']])
+  assert.ok(restored.every(item => !item.row_key.startsWith('gift-')), '自动赠品行不得进入 items')
+  // 手工赠送行（manual/items 来源）仍随行恢复，不受影响。
+  const withManual = restoredSalesItems([...snapshotLines, { product_id: 9, quantity: 1, gift: true,
+    line_origin: 'items', business_type: '赠送', row_key: 'gift-9' }])
+  assert.deepEqual(withManual.map(item => item.row_key), ['row-0', 'gift-9'])
+})
+
+test('#46 复制/退回重提提交口径：items 全部走 salesItemInput，不携带 rule_gift 行', () => {
+  const lines = [
+    { product_id: 1, quantity: 2, gift: false, business_type: '促销', row_key: 'sale-1' },
+    { product_id: 3, quantity: 1, gift: true, line_origin: 'rule_gift', business_type: '促销',
+      row_key: 'gift-5-row-0-s1' },
+  ]
+  const restored = restoredSalesItems(lines)
+  const input = JSON.parse(JSON.stringify(orderItemsInput(restored)))
+  assert.deepEqual(input.map(item => item.row_key), ['sale-1'])
+  assert.equal(input[0].business_type, '促销')
+})
+
 test('订单/试算摘要：手工赠送与搭赠分开计数', () => {
   const lines = [
     { gift: false },

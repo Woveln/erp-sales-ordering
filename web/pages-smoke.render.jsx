@@ -22,7 +22,10 @@ export const renderOrderEntryHelp = () => renderToString(<OrderEntryHelp onClose
 export const renderCompactManualSummary = () => renderToString(<ManualTermsSummary compact
   value={{ prices: [{ product_id: 1, price_cents: 100 }], gifts: [], reason: '演示调整' }} onChange={() => {}} />)
 import { FreightManagement } from './src/freight-management.jsx'
-import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog } from './src/rebate-gift-rules.jsx'
+import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog, GiftAllDialog } from './src/rebate-gift-rules.jsx'
+// 拆分纯函数供单测直接断言；显式 re-export 防止 esbuild tree-shake 掉未在页面里使用的导入。
+export { tierToForm, tierPayload, splitToForm, splitPayload, giftSplitTotal, giftSplitBrief,
+  giftSplitTypesState, validateGiftForm } from './src/rebate-gift-rules.jsx'
 import { UnitSelect } from './src/rule-units.jsx'
 import { FreightImportDialog, FreightImportPreview } from './src/freight-import.jsx'
 
@@ -269,6 +272,27 @@ const businessTypeQuote = { lines: [
 export function renderOrderLinesBusinessTypes() {
   return renderToString(<OrderLinesTable items={lineItems} quote={businessTypeQuote} quoteReady quoteStatus="ready"
     businessTypeOptions={businessTypeOptions}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+// item 46：拆分档位两行赠品各显示自己的业务类型，行展开键用后端 row_key。
+export function renderOrderLinesSplitGifts() {
+  const splitQuote = { lines: [
+    { product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 10,
+      price_cents: 12345, price_source: 'scheme', policy: null, contract_detail: lineDetail },
+    { product_id: 3, gift: true, rule_source: 'rule', line_origin: 'rule_gift', business_type: '赠送',
+      name: '赠品勺', code: 'G001', unit: '个', quantity: 1, policy: '买十送二拆分',
+      row_key: 'gift-5-row-0-s0',
+      contract_detail: { ...lineDetail, business_type: '赠送', rebate_unit_cents: null,
+        rebate_total_cents: null, freight_total_cents: 60 } },
+    { product_id: 3, gift: true, rule_source: 'rule', line_origin: 'rule_gift', business_type: '促销',
+      name: '赠品勺', code: 'G001', unit: '个', quantity: 1, policy: '买十送二拆分',
+      row_key: 'gift-5-row-0-s1',
+      contract_detail: { ...lineDetail, business_type: '促销', rebate_unit_cents: null,
+        rebate_total_cents: null, freight_total_cents: 60 } },
+  ] }
+  return renderToString(<OrderLinesTable items={lineItems} quote={splitQuote} quoteReady quoteStatus="ready"
+    expandedLines={{ 'gift-5-row-0-s1': true }}
     onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
@@ -530,6 +554,68 @@ export function renderRebateCustomerDialogWithUnit() {
 export function renderGiftCustomerDialogWithUnits() {
   return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
     rows={[]} rule={giftRule} onClose={() => {}} onSaved={() => {}} />)
+}
+
+/* ---------- item 46：搭赠档位拆分 —— 弹窗 SSR、还原与序列化纯函数 ---------- */
+
+const splitRule = {
+  ...giftRule,
+  id: 5,
+  tiers: [{
+    buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_product_name: '模拟商品3',
+    gift_unit_id: 369, gift_quantity: 2, label: '买十送二拆分', repeat: false, max_uses: null,
+    split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }],
+  }],
+}
+
+const realTypeOptions = [
+  { value: '正常', label: '正常' }, { value: '赠送', label: '赠送' }, { value: '促销', label: '促销' },
+]
+
+const splitTypesReady = { options: realTypeOptions, ready: true, stale: false,
+  loading: false, error: '', degraded: false }
+
+// 编辑含拆分档位的客户规则：拆分编辑区回显两段与业务类型下拉选中值。
+export function renderGiftCustomerDialogWithSplit() {
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={splitRule} onClose={() => {}} onSaved={() => {}}
+    splitTypesOverride={{ ...splitTypesReady, retry: () => {} }} />)
+}
+
+// 同一编辑区在所有客户弹窗也要可用（复用 TierFields）。
+export function renderGiftAllDialogWithSplit() {
+  return renderToString(<GiftAllDialog useResource={okResource([])} api={api}
+    rows={[]} rule={{ ...splitRule, customer_id: null, customer_name: null, scope: 'all' }}
+    onClose={() => {}} onSaved={() => {}}
+    splitTypesOverride={{ ...splitTypesReady, retry: () => {} }} />)
+}
+
+// 选项降级（degraded）时不出假选项、禁用编辑并提供重试入口。
+export function renderGiftCustomerDialogSplitDegraded() {
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={splitRule} onClose={() => {}} onSaved={() => {}}
+    splitTypesOverride={{ options: [], ready: false, stale: false, loading: false,
+      error: '', degraded: true, retry: () => {} }} />)
+}
+
+// 请求失败同样阻断，并保留重试。
+export function renderGiftCustomerDialogSplitFailed() {
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={splitRule} onClose={() => {}} onSaved={() => {}}
+    splitTypesOverride={{ options: [], ready: false, stale: false, loading: false,
+      error: '请求失败 (500)', degraded: true, retry: () => {} }} />)
+}
+
+// stale：最近一次成功列表可用并提示，历史失效值只警示且回显旧值。
+export function renderGiftCustomerDialogSplitStaleHistorical() {
+  const historical = { ...splitRule }
+  historical.tiers = [{
+    ...splitRule.tiers[0],
+    split: [{ quantity: 1, business_type: '已失效类型' }, { quantity: 1, business_type: '促销' }],
+  }]
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={historical} onClose={() => {}} onSaved={() => {}}
+    splitTypesOverride={{ ...splitTypesReady, stale: true, retry: () => {} }} />)
 }
 
 export function renderUnitSelect() {

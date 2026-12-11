@@ -7,6 +7,7 @@ import {
   unitDisplay, unitIdValue, unitNameOf,
 } from './rule-units.js'
 import { UnitSelect, useProductUnits, useUnitNames } from './rule-units.jsx'
+import { businessTypeChoices, businessTypeOptionsState } from './line-business-types.js'
 
 /* ------------------------------------------------------------------ *
  * 返利 / 搭赠规则页
@@ -33,6 +34,8 @@ const COPY = {
 
 const MAX_TIERS = 25
 const MAX_LABEL = 120
+const MIN_GIFT_SPLIT_SEGMENTS = 2
+const MAX_GIFT_SPLIT_SEGMENTS = 10
 const NORMAL_TYPE = { id: 1, name: '正常返利' }
 const STATUS_FILTERS = [['all', '全部'], ['enabled', '已启用'], ['disabled', '已停用']]
 const ARRANGEMENT_TIERS = 'tiers'
@@ -136,11 +139,71 @@ function sortedTiers(rule) {
 function blankTier() {
   return {
     buy_quantity: '', buy_unit_id: '', gift_product: null, gift_unit_id: '',
-    gift_quantity: '1', label: '', repeat: 'once', max_uses: '',
+    gift_quantity: '1', label: '', repeat: 'once', max_uses: '', split: null,
   }
 }
 
-function tierToForm(tier) {
+/* ---------- 搭赠档位拆分（item 46）：表单还原、序列化与选项状态 ---------- */
+
+export function blankSplitSegment(businessType = '') {
+  return { quantity: '1', business_type: businessType }
+}
+
+/** 服务端 tiers[].split → 表单段：数量转字符串，业务类型原样保留（历史失效值也回显）。 */
+export function splitToForm(split) {
+  return (Array.isArray(split) ? split : []).map(segment => ({
+    quantity: segment?.quantity === null || segment?.quantity === undefined ? '' : String(segment.quantity),
+    business_type: String(segment?.business_type ?? ''),
+  }))
+}
+
+/** 表单段 → 请求 tiers[].split；取消拆分（空/null/缺省）返回 null，由 tierPayload 省略该字段。 */
+export function splitPayload(split) {
+  const segments = (Array.isArray(split) ? split : []).map(segment => ({
+    quantity: parseInteger(segment?.quantity),
+    business_type: String(segment?.business_type ?? '').trim(),
+  }))
+  return segments.length ? segments : null
+}
+
+/** 当前拆分数量合计；非法数量按 0 计，由校验提示。 */
+export function giftSplitTotal(split) {
+  return (Array.isArray(split) ? split : []).reduce((total, segment) => {
+    const quantity = parseInteger(segment?.quantity)
+    return Number.isInteger(quantity) && quantity > 0 ? total + quantity : total
+  }, 0)
+}
+
+/** 规则列表里拆分档位的摘要：拆分赠品行：1×赠送、1×促销；未拆分返回空串。 */
+export function giftSplitBrief(tier) {
+  const split = tier?.split
+  if (!Array.isArray(split) || !split.length) return ''
+  return '拆分赠品行：' + split.map(segment => {
+    const quantity = parseInteger(segment?.quantity)
+    const type = String(segment?.business_type ?? '').trim()
+    return (Number.isInteger(quantity) ? quantity : '—') + '×' + (type || '—')
+  }).join('、')
+}
+
+/**
+ * 拆分业务类型选项状态：只认服务端真实选项（GET /api/business-type-options）。
+ * degraded、请求失败或空列表一律不可用于新增/启用拆分，前端绝不提供硬编码兜底选项；
+ * stale 使用最近一次成功列表并提示。纯函数，node --test 可直接断言。
+ */
+export function giftSplitTypesState(payload = null, fetchError = '') {
+  const status = businessTypeOptionsState(payload, { error: fetchError })
+  const ready = !status.usingFallback && !status.degraded && status.options.length > 0
+  return {
+    options: ready ? status.options : [],
+    ready,
+    stale: ready && status.stale,
+    loading: payload === null && !fetchError,
+    error: fetchError || '',
+    degraded: !ready && !fetchError,
+  }
+}
+
+export function tierToForm(tier) {
   return {
     buy_quantity: tier?.buy_quantity === null || tier?.buy_quantity === undefined ? '' : String(tier.buy_quantity),
     buy_unit_id: tier?.buy_unit_id ? String(tier.buy_unit_id) : '',
@@ -152,13 +215,14 @@ function tierToForm(tier) {
     label: tier?.label ?? '',
     repeat: tier?.repeat ? 'repeat' : 'once',
     max_uses: tier?.max_uses === null || tier?.max_uses === undefined ? '' : String(tier.max_uses),
+    split: tier?.split?.length ? splitToForm(tier.split) : null,
   }
 }
 
-function tierPayload(tier) {
+export function tierPayload(tier) {
   const repeat = tier.repeat === 'repeat'
   const maxUses = repeat && String(tier.max_uses ?? '').trim() !== '' ? parseInteger(tier.max_uses) : null
-  return {
+  const payload = {
     buy_quantity: parseInteger(tier.buy_quantity),
     buy_unit_id: unitIdValue(tier.buy_unit_id),
     gift_product_id: idValue(tier.gift_product?.id),
@@ -168,6 +232,10 @@ function tierPayload(tier) {
     repeat,
     max_uses: maxUses,
   }
+  // 取消拆分（或未启用拆分）时直接省略 split，不传空数组或 null。
+  const split = splitPayload(tier.split)
+  if (split) payload.split = split
+  return payload
 }
 
 function withoutTierErrors(errors) {
@@ -298,6 +366,31 @@ export function validateGiftForm(form) {
       const uses = parseInteger(maxUses)
       if (!Number.isInteger(uses) || uses < 1 || uses > 100000) {
         errors[prefix + 'max_uses'] = '触发次数需为 1 到 100000 的整数，或留空表示不限制。'
+      }
+    }
+    // 拆分段：启用了拆分编辑（tier.split 为数组）才校验；业务类型是否仍在服务端
+    // 选项里只作警示，不在这里拦截——历史失效值允许保留原值停用保存。
+    const split = Array.isArray(tier.split) ? tier.split : []
+    if (split.length) {
+      if (split.length < MIN_GIFT_SPLIT_SEGMENTS) {
+        errors[prefix + 'split'] = '拆分赠品行至少需要 ' + MIN_GIFT_SPLIT_SEGMENTS + ' 段；不拆分请点「取消拆分」。'
+      } else if (split.length > MAX_GIFT_SPLIT_SEGMENTS) {
+        errors[prefix + 'split'] = '拆分赠品行最多 ' + MAX_GIFT_SPLIT_SEGMENTS + ' 段。'
+      }
+      split.forEach((segment, segmentIndex) => {
+        const segmentPrefix = prefix + 'split-' + segmentIndex + '-'
+        const rawQuantity = String(segment?.quantity ?? '').trim()
+        const quantity = parseInteger(rawQuantity)
+        if (!rawQuantity) errors[segmentPrefix + 'quantity'] = '请填写该段数量。'
+        else if (!Number.isInteger(quantity) || quantity < 1) errors[segmentPrefix + 'quantity'] = '每段数量需为正整数。'
+        if (!String(segment?.business_type ?? '').trim()) errors[segmentPrefix + 'business_type'] = '请选择该段业务类型。'
+      })
+      const giftOfTier = parseInteger(tier.gift_quantity)
+      if (Number.isInteger(giftOfTier) && giftOfTier >= 1) {
+        const total = giftSplitTotal(split)
+        if (total !== giftOfTier) {
+          errors[prefix + 'split'] = '拆分数量合计 ' + total + ' 须等于每档赠送数量 ' + giftOfTier + '。'
+        }
       }
     }
   })
@@ -1256,7 +1349,88 @@ function RebateTypesPanel({ useResource, api, typesResource, setNotice }) {
  * 搭赠档位编辑器（所有客户 / 按客户共用）
  * ------------------------------------------------------------------ */
 
-export function TierFields({ useResource, api, productId, tiers, errors = {}, onChange }) {
+/* ------------------------------------------------------------------ *
+ * 搭赠档位拆分编辑器（item 46）：增删段、数量与业务类型、失效值警示
+ * 业务类型选项只来自服务端真实选项，无法核验时禁止新增/启用拆分并可重试。
+ * ------------------------------------------------------------------ */
+
+export function GiftSplitFields({ split = [], total = 0, errors = {}, options = [], typesReady,
+  typesStatus, onRetryTypes, onSplitChange, inputPrefix }) {
+  function updateSegment(index, key, value) {
+    onSplitChange(split.map((segment, position) => position === index ? { ...segment, [key]: value } : segment))
+  }
+  function removeSegment(index) {
+    onSplitChange(split.filter((segment, position) => position !== index))
+  }
+  const segmentError = errors.split
+  const totalMismatch = segmentError && /合计/.test(segmentError)
+  // 服务端选项暂不可用（降级/为空/失败）：不出假选项、禁用新增/启用，给出重试。
+  const typesBlocked = !typesReady && !typesStatus?.loading
+  const status = typesStatus ?? {}
+  return <div className="rg-split" data-testid="gift-split-editor">
+    <div className="rg-tier-head">
+      <h4>拆分赠品行</h4>
+      <span className="rg-note">2–10 段，各段数量合计须等于每档赠送数量</span>
+    </div>
+    {status.loading && <p className="rg-note" role="status">正在读取业务类型选项…</p>}
+    {status.stale && <p className="rg-note" role="status">使用的是最近一次成功获取的业务类型选项。</p>}
+    {typesBlocked && <p className="inline-alert error" role="alert">
+      {status.error || '当前无法核验业务类型选项，暂不能新增或启用拆分。'}
+      {onRetryTypes && <button type="button" className="text-button" onClick={onRetryTypes}>重试</button>}
+    </p>}
+    {segmentError && !totalMismatch && <p className="field-error" role="alert">{segmentError}</p>}
+    {split.map((segment, index) => {
+      const quantityError = errors['split-' + index + '-quantity']
+      const typeError = errors['split-' + index + '-business_type']
+      const storedType = String(segment?.business_type ?? '').trim()
+      // 历史失效值：只警示和回显，可保留停用或换成有效选项后再启用。
+      const staleValue = storedType && !(options ?? []).some(option => option.value === storedType)
+      const choices = businessTypeChoices(options, staleValue ? storedType : '')
+      return <div className="rg-split-segment" key={index}>
+        <Field label={'段 ' + (index + 1) + ' 数量'} htmlFor={inputPrefix + '-quantity'}
+          hint="1 到 100000 的整数。">
+          <input id={inputPrefix + '-quantity'} type="number" inputMode="numeric" min="1" step="1"
+            value={segment?.quantity ?? ''} aria-invalid={quantityError ? 'true' : undefined}
+            aria-describedby={quantityError ? inputPrefix + '-quantity-error' : undefined}
+            onChange={event => updateSegment(index, 'quantity', event.target.value)} />
+          {quantityError && <FieldError id={inputPrefix + '-quantity-error'}>{quantityError}</FieldError>}
+        </Field>
+        <div className="rg-field">
+          <span className="field-label">
+            <label htmlFor={inputPrefix + '-type-' + index}>{'段 ' + (index + 1) + ' 业务类型'}</label>
+          </span>
+          <select id={inputPrefix + '-type-' + index} value={storedType} disabled={typesBlocked}
+            aria-invalid={typeError || staleValue ? 'true' : undefined}
+            onChange={event => updateSegment(index, 'business_type', event.target.value)}>
+            {storedType && !(choices ?? []).some(choice => choice.value === storedType) &&
+              <option value={storedType}>{'旧值：' + storedType + '（不在当前选项）'}</option>}
+            {(choices ?? []).length === 0 && <option value="">无可用业务类型选项</option>}
+            {(choices ?? []).map(option => <option key={option.value} value={option.value}
+              disabled={option.historical || undefined}>{option.label}</option>)}
+          </select>
+          {typeError && <FieldError>{typeError}</FieldError>}
+          {staleValue && <span className="rg-warning" role="status">
+            业务类型「{storedType}」不在当前选项，保留原值只能停用保存；改选有效选项后才能启用。</span>}
+        </div>
+        <button type="button" className="text-button danger-text rg-split-remove"
+          aria-label={'删除拆分段 ' + (index + 1)} onClick={() => removeSegment(index)}>删除段 {index + 1}</button>
+      </div>
+    })}
+    <div className="rg-split-foot">
+      <button type="button" className="button secondary" disabled={!typesReady || split.length >= MAX_GIFT_SPLIT_SEGMENTS}
+        onClick={() => onSplitChange([...split, blankSplitSegment(options[0]?.value ?? '')])}>
+        <PlusIcon />添加拆分段
+      </button>
+      <span className="rg-note" aria-live="polite">当前合计 {giftSplitTotal(split)} / 每档赠送 {total}</span>
+      {split.length >= MAX_GIFT_SPLIT_SEGMENTS && <span className="rg-note">已达 {MAX_GIFT_SPLIT_SEGMENTS} 段上限。</span>}
+    </div>
+    {totalMismatch && <p className="field-error" role="alert">{segmentError}</p>}
+    <p className="rg-note">拆分后同一档位按各段生成多行赠品，仍不参与金额与返利；4089 优惠政策沿本档位规则名。</p>
+  </div>
+}
+
+export function TierFields({ useResource, api, productId, tiers, errors = {}, onChange, splitTypes = null,
+  onToggleSplit = null, splitTypesOverride = null }) {
   const base = useId()
   const unitNames = useUnitNames(api, [productId, ...tiers.map(tier => tier.gift_product?.id)])
   function update(index, key, value) {
@@ -1294,9 +1468,17 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
       return <div className="rg-tier" key={index}>
         <div className="rg-tier-head">
           <h3>档位 {index + 1}</h3>
-          <button type="button" className="text-button danger-text" onClick={() => remove(index)}>
-            删除档位 {index + 1}
-          </button>
+          <span className="rg-tier-head-actions">
+            {onToggleSplit && <label className="check-field rg-split-toggle">
+              <input type="checkbox" checked={Array.isArray(tier.split)}
+                aria-label={'档位 ' + (index + 1) + '拆分赠品行'}
+                onChange={event => onToggleSplit(index)(event)} />
+              拆分赠品行
+            </label>}
+            <button type="button" className="text-button danger-text" onClick={() => remove(index)}>
+              删除档位 {index + 1}
+            </button>
+          </span>
         </div>
         <div className="rg-tier-fields">
           <Field label="买入门槛" htmlFor={base + '-' + index + '-buy'}
@@ -1352,6 +1534,17 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
             {maxUsesError && <FieldError>{maxUsesError}</FieldError>}
           </Field>}
         </div>
+        {tier.split && (splitTypesOverride ?? splitTypes) && <GiftSplitFields split={tier.split}
+          total={Number.isInteger(parseInteger(tier.gift_quantity)) ? parseInteger(tier.gift_quantity) : 0}
+          errors={Object.fromEntries(Object.entries(errors)
+            .filter(([key]) => key.startsWith(prefix + 'split'))
+            .map(([key, value]) => [key.slice(prefix.length), value]))}
+          options={(splitTypesOverride ?? splitTypes).options}
+          typesReady={(splitTypesOverride ?? splitTypes).ready}
+          typesStatus={splitTypesOverride ?? splitTypes}
+          onRetryTypes={(splitTypesOverride ?? splitTypes).retry}
+          inputPrefix={base + '-' + index + '-split'}
+          onSplitChange={next => update(index, 'split', next)} />}
       </div>
     })}
     <div className="rg-tier-foot">
@@ -1363,17 +1556,52 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
   </div>
 }
 
+/**
+ * 搭赠弹窗的拆分业务类型选项：弹窗加载时拉一次 GET /api/business-type-options，
+ * 只用服务端真实选项，绝不硬编码兜底。重试带 refresh=1 跳过后端缓存。
+ */
+export function useGiftSplitTypes(fetch) {
+  const [state, setState] = useState(() => ({
+    options: [], ready: false, stale: false, loading: true, error: '', degraded: true,
+  }))
+  const [refresh, setRefresh] = useState(0)
+  useEffect(() => {
+    let active = true
+    setState(previous => ({ ...previous, loading: true, error: '' }))
+    fetch('/business-type-options' + (refresh > 0 ? '?refresh=1' : ''))
+      .then(payload => {
+        if (active) setState({ ...giftSplitTypesState(payload), retry: () => setRefresh(value => value + 1) })
+      })
+      .catch(error => {
+        if (active) setState({
+          ...giftSplitTypesState(null, error.message),
+          retry: () => setRefresh(value => value + 1),
+        })
+      })
+    return () => { active = false }
+  }, [refresh])
+  return state
+}
+
+function toggleSplit(tier, enable, firstOption = '') {
+  if (enable) return Array.isArray(tier.split) && tier.split.length ? tier.split : [blankSplitSegment(firstOption)]
+  return null
+}
+
 /* ------------------------------------------------------------------ *
  * 搭赠：面向所有客户
  * ------------------------------------------------------------------ */
 
 export function GiftAllDialog({
-  useResource, api, rows = [], rule = null, initialErrors = {}, onClose, onSaved,
+  useResource, api, rows = [], rule = null, initialErrors = {}, onClose, onSaved, fetch = null,
+  splitTypesOverride = null,
 }) {
   const formId = useId()
   const startsId = useId()
   const endsId = useId()
   const editingId = rule?.id ?? null
+  const splitTypes = useGiftSplitTypes(fetch ?? api)
+  const firstTypeOption = splitTypes.options[0]?.value ?? ''
   const [form, setForm] = useState(() => blankGiftForm({
     scope: 'all',
     product: rule
@@ -1408,6 +1636,14 @@ export function GiftAllDialog({
   function updateTiers(tiers) {
     setForm(current => ({ ...current, tiers }))
     setErrors(current => withoutTierErrors(current))
+  }
+
+  // 拆分开关按档位切换；停用拆分只清掉编辑态（保存时省略 split），
+  // 历史失效值在重新打开时仍可回显。
+  function toggleTierSplit(index, enable) {
+    updateTiers(form.tiers.map((tier, position) => position === index
+      ? { ...tier, split: toggleSplit(tier, enable, firstTypeOption) }
+      : tier))
   }
 
   async function submit(event) {
@@ -1477,7 +1713,9 @@ export function GiftAllDialog({
         启用规则
       </label>
       <TierFields useResource={useResource} api={api} productId={form.product?.id}
-        tiers={form.tiers} errors={errors} onChange={updateTiers} />
+        tiers={form.tiers} errors={errors} onChange={updateTiers} splitTypes={splitTypes}
+        onToggleSplit={index => event => toggleTierSplit(index, event.target.checked)}
+        splitTypesOverride={splitTypesOverride} />
       {errors.duplicate && <p className="field-error" role="alert">{errors.duplicate}</p>}
       {rule && <SystemFields rule={rule} />}
       {serverError && <p className="inline-alert error" role="alert">{serverError}</p>}
@@ -1557,9 +1795,12 @@ function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustome
                 {sortedTiers(rule).map(tier => <span key={(tier.buy_unit_id ?? 'any') + ':' + tier.buy_quantity}>
                   {giftTierLine(tier, unitNames[rule.product_id] ?? [],
                     unitNames[tier.gift_product_id] ?? [])}（{tier.label}）
+                  {giftSplitBrief(tier) && <><br />{giftSplitBrief(tier)}</>}
                 </span>)}
               </span>} align="start">
-                <span className="rg-tier-brief">{giftTierBrief(rule, unitNames)}</span>
+                <span className="rg-tier-brief">{giftTierBrief(rule, unitNames)}
+                  {sortedTiers(rule).some(tier => tier.split?.length) &&
+                    <span className="badge">含拆分</span>}</span>
               </Tooltip></td>
               <td><StatusBadge enabled={enabledOf(rule)} /></td>
               <td>{validityText(rule)}</td>
@@ -1590,12 +1831,15 @@ function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustome
  * ------------------------------------------------------------------ */
 
 export function GiftCustomerDialog({
-  useResource, api, rows = [], rule = null, initialErrors = {}, onClose, onSaved,
+  useResource, api, rows = [], rule = null, initialErrors = {}, onClose, onSaved, fetch = null,
+  splitTypesOverride = null,
 }) {
   const formId = useId()
   const startsId = useId()
   const endsId = useId()
   const editingId = rule?.id ?? null
+  const splitTypes = useGiftSplitTypes(fetch ?? api)
+  const firstTypeOption = splitTypes.options[0]?.value ?? ''
   const [form, setForm] = useState(() => blankGiftForm({
     scope: 'customer',
     customer: rule?.customer_id
@@ -1634,6 +1878,14 @@ export function GiftCustomerDialog({
       delete copy[key]
       return copy
     })
+  }
+
+  // 拆分开关按档位切换；停用拆分只清掉编辑态（保存时省略 split），
+  // 历史失效值在重新打开时仍可回显。
+  function toggleTierSplit(index, enable) {
+    updateTiers(form.tiers.map((tier, position) => position === index
+      ? { ...tier, split: toggleSplit(tier, enable, firstTypeOption) }
+      : tier))
   }
 
   function updateTiers(tiers) {
@@ -1737,7 +1989,9 @@ export function GiftCustomerDialog({
       {form.no_auto_gift
         ? <p className="rg-guidance">保存后，该客户购买此商品时不会自动搭赠；停用或删除本规则后恢复通用商品搭赠。</p>
         : <TierFields useResource={useResource} api={api} productId={form.product?.id}
-          tiers={form.tiers} errors={errors} onChange={updateTiers} />}
+          tiers={form.tiers} errors={errors} onChange={updateTiers} splitTypes={splitTypes}
+          onToggleSplit={index => event => toggleTierSplit(index, event.target.checked)}
+          splitTypesOverride={splitTypesOverride} />}
       {errors.duplicate && <p className="field-error" role="alert">{errors.duplicate}</p>}
       {rule && <SystemFields rule={rule} />}
       {serverError && <p className="inline-alert error" role="alert">{serverError}</p>}
@@ -1819,9 +2073,12 @@ function GiftCustomerPanel({ useResource, api, sessionFetch, setNotice }) {
                   {sortedTiers(rule).map(tier => <span key={(tier.buy_unit_id ?? 'any') + ':' + tier.buy_quantity}>
                     {giftTierLine(tier, unitNames[rule.product_id] ?? [],
                       unitNames[tier.gift_product_id] ?? [])}（{tier.label}）
+                    {giftSplitBrief(tier) && <><br />{giftSplitBrief(tier)}</>}
                   </span>)}
                 </span>} align="start">
-                  <span className="rg-tier-brief">{giftTierBrief(rule, unitNames)}</span>
+                  <span className="rg-tier-brief">{giftTierBrief(rule, unitNames)}
+                    {sortedTiers(rule).some(tier => tier.split?.length) &&
+                      <span className="badge">含拆分</span>}</span>
                 </Tooltip>}</td>
               <td><StatusBadge enabled={enabledOf(rule)} /></td>
               <td>{validityText(rule)}</td>
