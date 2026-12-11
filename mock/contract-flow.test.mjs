@@ -935,6 +935,99 @@ test('bridged detail columns round-trip and drop detection', {
 })
 
 
+// 智邦升级后的真实回读形状：contract/detail 明细不再返回发送侧固定键 productUnitName，
+// Unit 变成与名称不同的单位 ID，单位名称只在 UnitName。本用例把 mock 切到该形状后
+// 提交带非零整单优惠的合同，验证关联核对读的是 UnitName（旧读法会 409），
+// 并核验 4102 / 4089 / 4090–4093 的 Bridge 补写仍按行落到正确明细行。
+test('upgraded contract detail shape keeps discount linking and bridged rows per line', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  // 只在本用例内切换形状，结束后恢复默认夹具，避免影响其它用例。
+  const shape = await ok(mock, '/__test/upgrade-detail-shape?on=1')
+  assert.equal(shape.body.upgraded, true)
+  try {
+    const input = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13,
+        discount_mode: 'amount', discount_value: 1000 },
+      freight_mode: '公司承担客户代付',
+      items: [
+        { product_id: 1, quantity: 9, business_type: '正常', row_key: 'upgrade-sale', freight_unit_cents: 125 },
+        { product_id: 3, quantity: 2, business_type: '赠送', row_key: 'upgrade-gift' },
+      ],
+      remark: '升级后详情形状联调', logistics_company: '顺丰速运',
+      delivery_method: 'delivery', address: '苏州模拟收货点',
+    }
+    const quote = await api('/quote', input)
+    assert.equal(quote.discount_cents, 1000)
+    assert.equal(quote.lines.length, 2)
+    const { order } = await api('/orders', { ...input, expected: quote })
+    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    const linked = first.status === 409
+      ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+      : first.body.order
+    assert.equal(linked.state, 'approved', JSON.stringify(first.body))
+    assert.ok(linked.zhibang_id)
+
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:upgradedshape' },
+    ] })).body.header.session
+    const detail = (await ok(mock, paths.contractDetail,
+      { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+    assert.equal(detail.contractlist.length, 2, JSON.stringify(detail.contractlist))
+    // 夹具本身必须是升级后形状：没有 productUnitName，Unit 是单位 ID，UnitName 是名称。
+    for (const row of detail.contractlist) {
+      assert(!Object.hasOwn(row, 'productUnitName'), JSON.stringify(row))
+      assert.match(String(row.Unit), /^\d+$/, JSON.stringify(row))
+      assert.equal(row.UnitName, '箱')
+      assert.notEqual(row.Unit, row.UnitName)
+    }
+    // 非零整单优惠按 UnitName 关联成功，逐行优惠金额与发送报文一致。
+    const sent = JSON.parse((await ok(mock, '/__test/last-contract-add')).body.body.contractList)
+    assert.deepEqual(
+      detail.contractlist.map(row => Math.round(Number(row.concessions) * 100)),
+      sent.map(row => Math.round(row.Concessions * 100)))
+    assert.equal(Math.round(detail.contractlist.reduce((sum, row) =>
+      sum + Number(row.concessions) * 100, 0)), 1000)
+
+    const saleQuote = quote.lines.find(line => line.product_id === 1 && !line.gift)
+    const giftQuote = quote.lines.find(line => line.product_id === 3 && line.gift)
+    const saleRow = detail.contractlist.find(row => row.Order1 === 'DEMO-001')
+    const giftRow = detail.contractlist.find(row => row.Order1 === 'DEMO-003')
+    assert.ok(saleRow && giftRow, JSON.stringify(detail.contractlist))
+    const cents = value => (value / 100).toFixed(2)
+    // 业务类型与优惠政策按行走，赠品行与正常行各自落自己的值。
+    assert.equal(saleRow.sysIcusIInheritIdIidI4102, '正常')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4102, '赠送')
+    assert.equal(saleRow.sysIcusIInheritIdIidI4089, saleQuote.discount_policy)
+    assert.equal(giftRow.sysIcusIInheritIdIidI4089, '手工赠送')
+    // 返利两列每行都写：正常行按快照，赠品行 0.00。
+    assert.equal(saleRow.sysIcusIInheritIdIidI4092, cents(saleQuote.contract_detail.rebate_unit_cents))
+    assert.equal(saleRow.sysIcusIInheritIdIidI4093, cents(saleQuote.contract_detail.rebate_total_cents))
+    assert.equal(giftRow.sysIcusIInheritIdIidI4092, '0.00')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4093, '0.00')
+    // 运费列只落在有运费的行：正常行 1.25/件 × 9 = 11.25，赠品行不占位。
+    assert.equal(saleRow.sysIcusIInheritIdIidI4090, '1.25')
+    assert.equal(saleRow.sysIcusIInheritIdIidI4091, '11.25')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4090 ?? '', '')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4091 ?? '', '')
+    // 运费支付方式两行同一值。
+    assert.equal(saleRow.sysIcusIInheritIdIidI4088, '公司承担客户代付')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4088, '公司承担客户代付')
+    // 赠品行没有运费规则：报价与回读都是 0。
+    assert.equal(giftQuote.quantity, 2)
+    assert.equal(giftQuote.freight_cents, 0)
+  } finally {
+    const restored = await ok(mock, '/__test/upgrade-detail-shape?on=0')
+    assert.equal(restored.body.upgraded, false)
+  }
+})
+
+
 // 七个 detail 键全配：contract/add 明细绝不能带桥接专用列（生产实测会让智邦抛 NRE），
 // 五列只能经 Bridge 补写。mock 会静默丢弃 add 里的自定义键，所以这里直接查
 // mock 记录的原始 add 报文，而不是只看详情回读。
