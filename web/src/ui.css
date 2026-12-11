@@ -1003,3 +1003,52 @@
   .rg-split-segment { grid-template-columns: 1fr; }
 }
 
+
+/* ---------- item 54：优惠与规则联合配置、草稿箱 ---------- */
+
+.policy-import-menu { display: flex; align-items: center; gap: 0.375rem; }
+.policy-import-menu select { padding: 0.375rem 0.5rem; border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--surface); }
+.rg-import-card { display: grid; gap: 0.5rem; }
+.policy-general-grid { display: grid; gap: 1rem; min-inline-size: 0; }
+@media (min-width: 74rem) {
+  .policy-general-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+}
+
+/* 规则来源摘要：只说明适用条件，最终以试算为准 */
+.rg-source {
+  display: grid;
+  gap: 0.375rem;
+  margin: 0;
+  padding: 0.75rem 0.875rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--control-radius);
+  background: var(--surface-alt, #f7faf9);
+}
+.rg-source > div { display: grid; grid-template-columns: minmax(7.5rem, auto) minmax(0, 1fr); gap: 0.5rem; }
+.rg-source dt { color: var(--muted); font-size: 0.8125rem; }
+.rg-source dd { margin: 0; font-size: 0.8125rem; line-height: 1.55; overflow-wrap: anywhere; }
+.rg-source .badge { margin-inline-end: 0.375rem; }
+.badge.source-none { background: #eef1f3; color: #45535a; }
+.badge.source-inactive { background: #fdf2d8; color: #7a5a10; }
+.badge.source-active { background: #e3f3ea; color: #1c6440; }
+.badge.source-error { background: #fde7e4; color: #963022; }
+.badge.source-loading { background: #eef1f3; color: var(--muted); }
+.rg-diff-list { margin: 0.375rem 0 0; padding-inline-start: 1.125rem; font-size: 0.8125rem; }
+.policy-freight summary { cursor: pointer; font-weight: 650; }
+.policy-freight summary::marker { color: var(--muted); }
+.draft-box-trigger { white-space: nowrap; }
+.draft-box-list { display: grid; gap: 0.5rem; }
+.draft-box-status { display: grid; justify-items: start; gap: 0.5rem; }
+
+/* 仅屏幕阅读器可见（表格 caption 等）：仍保留在可访问性树与朗读顺序里 */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  inline-size: 1px !important;
+  block-size: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
