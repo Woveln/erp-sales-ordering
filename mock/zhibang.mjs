@@ -543,7 +543,8 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         Intro2: contract.remark,
         InvoiceMode: String(contract.invoiceMode),
         ...contract.policy, ...contract.headerFields,
-        // 升级态回读顺序与提交顺序相反（MOCK-SHUFFLE-DETAILS 按 ID 倒序同理）。
+        // 升级态回读顺序与提交顺序相反（MOCK-SHUFFLE-DETAILS 按 ID 倒序同理），
+        // 用于验证按数量/单位配对行 ID；关闭开关恢复提交顺序。
         contractlist: ((contract.remark ?? '').includes('MOCK-SHUFFLE-DETAILS')
           ? [...contract.items].sort((a, b) => b.Id - a.Id)
           : upgradeDetailIsOn ? [...contract.items].reverse() : contract.items)

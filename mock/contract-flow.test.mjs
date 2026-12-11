@@ -935,6 +935,12 @@ test('bridged detail columns round-trip and drop detection', {
 })
 
 
+// 智邦升级后的真实回读形状：contract/detail 明细不再返回发送侧固定键 productUnitName，
+// Unit 变成与名称不同的单位 ID，单位名称只在 UnitName。本用例把 mock 切到该形状后
+// 提交带非零整单优惠的合同，验证关联核对读的是 UnitName（旧读法会 409），
+// 两行同为商品 1（同编码、仅数量/业务类型不同）且回读顺序与提交相反，
+// 按数量定位实际 row_id 校验各列，避免按编码回退蒙混错配（旧 Bridge 单位读法会写反）。
+// 并核验 4102 / 4089 / 4090–4093 的 Bridge 补写仍按行落到正确明细行。
 test('upgraded contract detail shape keeps discount linking and bridged rows per line', {
   skip: skipFullRun,
 }, async () => {
@@ -1050,8 +1056,6 @@ test('upgraded contract detail shape keeps discount linking and bridged rows per
 // 七个 detail 键全配：contract/add 明细绝不能带桥接专用列（生产实测会让智邦抛 NRE），
 // 五列只能经 Bridge 补写。mock 会静默丢弃 add 里的自定义键，所以这里直接查
 // mock 记录的原始 add 报文，而不是只看详情回读。
-
-
 // 七个 detail 键全配：contract/add 明细绝不能带桥接专用列（生产实测会让智邦抛 NRE），
 // 五列只能经 Bridge 补写。mock 会静默丢弃 add 里的自定义键，所以这里直接查
 // mock 记录的原始 add 报文，而不是只看详情回读。
