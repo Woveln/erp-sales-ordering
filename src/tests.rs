@@ -9541,6 +9541,146 @@ async fn gift_split_row_keys_keep_segment_suffix_after_truncation() {
     assert_ne!(keys[0], keys[1]);
 }
 
+/// 二轮复审 P1：某合法输入行的 row_key 恰好撞上另一行生成的短赠品键时，
+/// 避碰循环必须直接构造带 `~1` 的最终候选键插入，试算立即 200 且分配 `~1`，
+/// 不得出现「每轮先生成无后缀候选再弃用」的死循环。
+#[tokio::test]
+async fn gift_row_key_short_exact_collision_gets_tilde_suffix_immediately() {
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_tiers(
+        &state,
+        vec![split_tier(10, 2, vec![(1, "赠送"), (1, "促销")])],
+    )
+    .await;
+    let mut input = unit_rule_input(vec![unit_item(1, 7, 10)]);
+    // 第一行（10 件）先生成键：未拆分候选 `gift-1-row-a` 被第二行 row_key 占用，
+    // 段键 `gift-1-row-a-s0`/`-s1` 又被第三行 row_key 占用。
+    input.items[0].row_key = Some("row-a".into());
+    let mut collision_unsplit = unit_item(1, 7, 5);
+    collision_unsplit.row_key = Some("gift-1-row-a".into());
+    let mut collision_segment = unit_item(1, 7, 1);
+    collision_segment.row_key = Some("gift-1-row-a-s0".into());
+    input.items.push(collision_unsplit);
+    input.items.push(collision_segment);
+    let snapshot = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        calculate(&state, &identity, &input, catalog::CatalogRead::Cached),
+    )
+    .await
+    .expect("短键精确碰撞不得卡死试算（原实现会无限循环）")
+    .expect("碰撞输入仍应试算成功");
+    let keys: Vec<String> = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.gift)
+        .map(|line| line.row_key.clone().unwrap())
+        .collect();
+    // 第一行两段：未拆分候选撞 `gift-1-row-a` → 带 `~N` 的最终候选直接插入；
+    // 段 0 候选撞 `gift-1-row-a-s0` → 同样带 `~N` 避让；段 1 无冲突保持 `-s1`。
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(keys[0].starts_with("gift-1-row-a-s0~"), "{keys:?}");
+    assert_eq!(keys[1], "gift-1-row-a-s1", "{keys:?}");
+    assert!(
+        keys[0] != "gift-1-row-a-s0" && keys[0] != "gift-1-row-a",
+        "{keys:?}"
+    );
+    // 输入行自己的键不受影响。
+    let input_keys: Vec<&str> = snapshot
+        .lines
+        .iter()
+        .filter(|line| !line.gift)
+        .filter_map(|line| line.row_key.as_deref())
+        .collect();
+    assert!(input_keys.contains(&"row-a"), "{input_keys:?}");
+    assert!(input_keys.contains(&"gift-1-row-a"), "{input_keys:?}");
+    assert!(input_keys.contains(&"gift-1-row-a-s0"), "{input_keys:?}");
+}
+
+/// 二轮复审 P1：两条 100 字来源键仅尾字不同且互撞（各自的后备键空间重叠）时，
+/// 每段仍唯一、保留 `-sN` 段序号与 `~N` 避碰后缀，键长不超过 100 字。
+#[tokio::test]
+async fn gift_row_key_long_prefix_collision_keeps_segment_and_tilde_suffixes() {
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_tiers(
+        &state,
+        vec![split_tier(10, 2, vec![(1, "赠送"), (1, "促销")])],
+    )
+    .await;
+    // 两条 100 字键共享前 99 字、尾字不同：段键统一截到前 97 字 + `-sN`，
+    // 两条规则的段键前缀相同会互撞，只能靠 `~N` 避让。
+    let head = "k".repeat(99);
+    let mut input = unit_rule_input(vec![unit_item(1, 7, 10)]);
+    input.items[0].row_key = Some(format!("{head}a"));
+    let mut other = unit_item(1, 7, 20);
+    other.row_key = Some(format!("{head}b"));
+    input.items.push(other);
+    let snapshot = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        calculate(&state, &identity, &input, catalog::CatalogRead::Cached),
+    )
+    .await
+    .expect("长前缀碰撞不得卡死试算")
+    .expect("长前缀碰撞输入仍应试算成功");
+    let keys: Vec<String> = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.gift)
+        .map(|line| line.row_key.clone().unwrap())
+        .collect();
+    assert_eq!(keys.len(), 4, "{keys:?}");
+    let mut seen = std::collections::BTreeSet::new();
+    for key in &keys {
+        assert!(key.chars().count() <= 100, "键超长：{key}");
+        assert!(
+            key.contains("-s0") || key.contains("-s1"),
+            "丢段序号：{key}"
+        );
+        assert!(seen.insert(key.clone()), "键重复：{keys:?}");
+    }
+    // 两条来源键各自的两段：其中一条（先分配）无后缀，另一条必须带 `~N`。
+    let tilde_keys: Vec<&String> = keys.iter().filter(|key| key.contains('~')).collect();
+    assert!(
+        !tilde_keys.is_empty(),
+        "长前缀互撞必须出现 ~N 后缀：{keys:?}"
+    );
+}
+
+/// 二轮复审 P1：稳定重算一致 + 未拆分旧键兼容（无冲突时不加后缀、上限仍是 100）。
+#[tokio::test]
+async fn gift_row_key_unchanged_split_key_is_stable_and_legacy_cap_is_100() {
+    let (state, identity) = rule_units_fixture().await;
+    // 未拆分档位：键保持旧版形状 gift-<rule>-<source>，无冲突不后缀。
+    save_unit_tiers(&state, vec![tier(10, 2, None, None)]).await;
+    let mut input = unit_rule_input(vec![unit_item(1, 7, 10)]);
+    input.items[0].row_key = Some("k".repeat(100));
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    let key = snapshot
+        .lines
+        .iter()
+        .find(|line| line.gift)
+        .map(|line| line.row_key.clone().unwrap())
+        .unwrap();
+    assert_eq!(
+        key.chars().count(),
+        100,
+        "无冲突旧键截断上限仍是 100：{key}"
+    );
+    assert!(!key.contains('~') && !key.contains("-s"), "{key}");
+    // 稳定重算：同输入多次计算键完全一致。
+    let again = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    let again_key = again
+        .lines
+        .iter()
+        .find(|line| line.gift)
+        .map(|line| line.row_key.clone().unwrap())
+        .unwrap();
+    assert_eq!(key, again_key);
+}
+
 /// 客户投影不泄露拆分内部业务类型与 4089 文本。
 #[tokio::test]
 async fn gift_split_customer_view_hides_business_type_and_policy() {
@@ -9679,7 +9819,10 @@ async fn legacy_rule_entries_cannot_overwrite_split_coordinate() {
     assert_eq!(error.0, StatusCode::CONFLICT, "{}", error.1);
 }
 
-/// 旧 CSV 命中拆分坐标：带行号 400 且整批回滚（另一行商品不写入）。
+/// 旧商品 CSV 命中拆分坐标：按 BTreeMap 顺序先写无冲突的小商品 ID（400 行 CSV
+/// 第 2 行指向商品 300）、再在大商品 ID 命中拆分坐标（CSV 第 3 行指向商品 1）触发
+/// 回滚；断言精确冲突行号、拆分保护原因与规则版本/审计不变，并补只导无冲突
+/// 单行的 200 成功对照。
 #[tokio::test]
 async fn legacy_csv_import_rejects_split_coordinate_and_rolls_back() {
     let (state, _) = rule_units_fixture().await;
@@ -9698,7 +9841,7 @@ async fn legacy_csv_import_rejects_split_coordinate_and_rolls_back() {
                 unit: "箱".into(),
             },
             crate::directory::ProductChoice {
-                id: 2,
+                id: 300,
                 code: "SKU-2".into(),
                 name: "赠品商品".into(),
                 unit: "盒".into(),
@@ -9706,32 +9849,92 @@ async fn legacy_csv_import_rejects_split_coordinate_and_rolls_back() {
         ],
     };
     let header = "product_code,product_name,buy_quantity,gift_product_code,gift_product_name,gift_quantity,label,repeat,max_uses,enabled,starts_on,ends_on";
+    // CSV 第 2 行是商品 300（无拆分坐标），第 3 行命中商品 1 的拆分坐标；
+    // 按 BTreeMap 顺序商品 1 先写，所以回滚一定发生在第 3 行的坐标保护处。
     let csv = format!(
-        "{header}\nSKU-1,测试商品,5,SKU-2,赠品商品,1,旧批一档,0,,1,,\nSKU-2,赠品商品,5,SKU-2,赠品商品,1,旧批二档,0,,1,,"
+        "{header}\nSKU-2,赠品商品,5,SKU-1,测试商品,1,旧批一档,0,,1,,\nSKU-1,测试商品,5,SKU-2,赠品商品,1,旧批二档,0,,1,,"
     );
     let db = state.db.clone();
+    // 回滚基线：商品 1 拆分规则的版本、内容与审计条数。
+    let (base_version, base_tiers): (i64, String) = sqlx::query_as(
+        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let base_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='all' AND product_id=1)",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
     let error = crate::policy_import::import_for_test(&db, "fixture", "product", &csv, &directory)
         .await
         .unwrap_err();
     assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1);
-    assert!(error.1.contains("CSV 第"), "{}", error.1);
-    // 回滚后商品 2 没有任何规则写入（商品 1 仍为原拆分规则不变）。
+    // 精确冲突行号与拆分保护原因。
+    assert!(error.1.contains("CSV 第 3 行"), "{}", error.1);
+    assert!(error.1.contains("拆分搭赠规则"), "{}", error.1);
+    // 回滚断言：商品 300 无任何写入；商品 1 拆分规则版本/内容/审计均未变。
     let mut conn = state.db.acquire().await.unwrap();
-    let count2: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM gift_rules_v2 WHERE scope='all' AND product_id=2")
-            .fetch_one(&mut *conn)
-            .await
-            .unwrap();
-    assert_eq!(count2, 0, "整批回滚后不应残留部分写入");
+    let count300: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gift_rules_v2 WHERE scope='all' AND product_id=300",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(count300, 0, "整批回滚后不应残留部分写入");
+    let (version, tiers): (i64, String) = sqlx::query_as(
+        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=1",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        (version, tiers.as_str()),
+        (base_version, base_tiers.as_str())
+    );
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='all' AND product_id=1)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(audits, base_audits, "拆分规则审计条数不应变化");
     assert!(
         rebate_gift_rules::coord_has_split(&mut conn, "all", None, 1)
             .await
             .unwrap()
     );
     drop(conn);
+
+    // 成功对照：只导无冲突的单行（商品 300）→ 200，版本 1、审计恰好一条。
+    let ok_csv = format!("{header}\nSKU-2,赠品商品,5,SKU-1,测试商品,1,旧批一档,0,,1,,");
+    let count =
+        crate::policy_import::import_for_test(&db, "fixture", "product", &ok_csv, &directory)
+            .await
+            .expect("只导无冲突单行应成功");
+    assert_eq!(count, 1);
+    let mut conn = state.db.acquire().await.unwrap();
+    let (id, version): (i64, i64) =
+        sqlx::query_as("SELECT id,version FROM gift_rules_v2 WHERE scope='all' AND product_id=300")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(version, 1);
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=?")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(audits, 1, "成功导入应有恰好一条审计");
+    drop(conn);
 }
 
-/// 通用搭赠 CSV 同样受拆分坐标保护：先写无冲突坐标、再遇拆分坐标整批回滚。
+/// 通用搭赠 CSV 同样受拆分坐标保护：先按 BTreeMap 顺序写无冲突的小商品 ID、
+/// 再在大商品 ID 命中拆分坐标触发回滚；断言精确冲突行号与原因、规则版本/
+/// 内容/审计不变，并提供只导无冲突单行的 200 成功对照。
 #[tokio::test]
 async fn legacy_gift_rules_csv_rolls_back_when_hitting_split_coordinate() {
     let (state, _) = rule_units_fixture().await;
@@ -9750,7 +9953,7 @@ async fn legacy_gift_rules_csv_rolls_back_when_hitting_split_coordinate() {
                 unit: "箱".into(),
             },
             crate::directory::ProductChoice {
-                id: 2,
+                id: 300,
                 code: "SKU-2".into(),
                 name: "赠品商品".into(),
                 unit: "盒".into(),
@@ -9758,30 +9961,89 @@ async fn legacy_gift_rules_csv_rolls_back_when_hitting_split_coordinate() {
         ],
     };
     let header = "适用范围,客户编号,客户名称,销售商品编号,销售商品名称,自动搭赠安排,买入门槛,赠品商品编号,赠品商品名称,每档赠送数量,规则名称,赠送方式,单订单最多触发次数,启用规则,生效日,截止日";
-    // 第一行是商品 2（无拆分坐标），第二行命中商品 1 的拆分坐标。
+    // 先写大商品 ID 300 的行（CSV 第 2 行，无拆分坐标），再命中商品 1 的拆分坐标
+    // （CSV 第 3 行）；按 BTreeMap 顺序商品 1 先写，所以冲突只能在商品 1 处触发。
     let csv = format!(
-        "{header}\n所有客户,, ,SKU-2,赠品商品,按本页档位赠送,3,SKU-2,赠品商品,1,通用批一档,循环赠送,,1,,\n所有客户,, ,SKU-1,测试商品,按本页档位赠送,5,SKU-2,赠品商品,1,通用批二档,循环赠送,,1,,"
+        "{header}\n所有客户,, ,SKU-2,赠品商品,按本页档位赠送,3,SKU-1,测试商品,1,通用批一档,每满门槛赠一次,,1,,\n所有客户,, ,SKU-1,测试商品,按本页档位赠送,5,SKU-2,赠品商品,1,通用批二档,达标只赠一次,,1,,"
     );
     let db = state.db.clone();
+    // 回滚基线：商品 1 拆分规则的版本、内容与审计条数。
+    let (base_version, base_tiers): (i64, String) = sqlx::query_as(
+        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let base_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='all' AND product_id=1)",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
     let error =
         crate::policy_import::import_for_test(&db, "fixture", "gift-rules", &csv, &directory)
             .await
             .unwrap_err();
     assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1);
-    assert!(error.1.contains("CSV 第"), "{}", error.1);
-    // 回滚后商品 2 没有任何规则写入（商品 1 仍为原拆分规则不变）。
+    // 精确行号：冲突在商品 1 的 CSV 第 3 行。
+    assert!(error.1.contains("CSV 第 3 行"), "{}", error.1);
+    assert!(error.1.contains("拆分搭赠规则"), "{}", error.1);
+    // 回滚断言：商品 300 无任何写入；商品 1 拆分规则版本/内容/审计均未变。
     let mut conn = state.db.acquire().await.unwrap();
-    let count2: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM gift_rules_v2 WHERE scope='all' AND product_id=2")
-            .fetch_one(&mut *conn)
-            .await
-            .unwrap();
-    assert_eq!(count2, 0, "整批回滚后不应残留部分写入");
+    let count300: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gift_rules_v2 WHERE scope='all' AND product_id=300",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(count300, 0, "整批回滚后不应残留部分写入");
+    let (version, tiers): (i64, String) = sqlx::query_as(
+        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=1",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        (version, tiers.as_str()),
+        (base_version, base_tiers.as_str())
+    );
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='all' AND product_id=1)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(audits, base_audits, "拆分规则审计条数不应变化");
     assert!(
         rebate_gift_rules::coord_has_split(&mut conn, "all", None, 1)
             .await
             .unwrap()
     );
+    drop(conn);
+
+    // 成功对照：只导无冲突的单行（商品 300）→ 200，版本与审计各加 1。
+    let ok_csv = format!(
+        "{header}\n所有客户,, ,SKU-2,赠品商品,按本页档位赠送,3,SKU-1,测试商品,1,通用批一档,每满门槛赠一次,,1,,"
+    );
+    let count =
+        crate::policy_import::import_for_test(&db, "fixture", "gift-rules", &ok_csv, &directory)
+            .await
+            .expect("只导无冲突单行应成功");
+    assert_eq!(count, 1);
+    let mut conn = state.db.acquire().await.unwrap();
+    let (id, version): (i64, i64) =
+        sqlx::query_as("SELECT id,version FROM gift_rules_v2 WHERE scope='all' AND product_id=300")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(version, 1);
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=?")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(audits, 1, "成功导入应有恰好一条审计");
     drop(conn);
 }
 

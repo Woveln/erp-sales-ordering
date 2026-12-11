@@ -1392,10 +1392,13 @@ fn push_line_error(
     errors.push(LineError::new(index, product_id, code, message));
 }
 
-/// 赠品行标识：`gift-<规则行 ID>-<来源行 key>`，同桶避让且保证唯一。
+/// 赠品行标识：`gift-<规则行 ID>-<来源行 key>[-sN][~N]`，同桶避让且保证唯一。
 /// 同一商品命中多条规则时，规则行 ID 保证每行赠品有稳定且唯一的行标识。
-/// 截断预算：先为拆段序号后缀 `-sN`（与冲突后缀 `~N`）预留空间再截断来源行键，
-/// 超长来源键截断后仍保留段序号且多段互不撞键；未拆分保持原行键不变。
+/// 未拆分行保持 `gift-<规则行 ID>-<来源行 key>`（先无后缀候选，冲突时加 `~N`），
+/// 与旧版未拆分键完全一致（含 100 字截断上限）；拆分段键按
+/// 「前缀（含 `-sN` 段序号）+ 避碰后缀（首次空，其后 `~1`、`~2`…）」的实际总长度
+/// 为前缀预留预算截断来源行键，每次直接构造**最终候选键**试插入 `used`，
+/// 成功即返回——不会出现「先生成无后缀候选、下一轮又换候选」的空转循环。
 fn gift_row_key(
     rule_id: i64,
     source: &str,
@@ -1403,36 +1406,25 @@ fn gift_row_key(
     used: &mut std::collections::HashSet<String>,
 ) -> String {
     const MAX_LEN: usize = 100;
+    let segment_suffix = segment
+        .map(|index| format!("-s{index}"))
+        .unwrap_or_default();
     let mut attempt = 1usize;
     loop {
-        let suffix_budget = format!("~{attempt}").chars().count();
-        let mut base = match segment {
-            Some(index) => format!("gift-{rule_id}-{source}-s{index}"),
-            None => format!("gift-{rule_id}-{source}"),
+        // 本次候选的避碰后缀（首次为空）：预算按「段后缀 + 避碰后缀」的实际总长预留。
+        let collision_suffix = if attempt == 1 {
+            String::new()
+        } else {
+            format!("~{attempt}")
         };
-        // 为当前冲突后缀与拆段序号预留空间：截断时保留尾部（段序号/避让标记），
-        // 避免超长来源行键把 `-sN` 截掉后多段撞键。
-        let reserve = match segment {
-            Some(_) => "-s1".chars().count() + suffix_budget,
-            None => suffix_budget,
-        };
-        let budget = MAX_LEN.saturating_sub(reserve);
-        if base.chars().count() > budget {
-            let head: String = base.chars().take(budget).collect();
-            let tail = match segment {
-                Some(index) => format!("-s{index}"),
-                None => String::new(),
-            };
-            base = format!("{head}{tail}");
+        let suffix_budget = segment_suffix.chars().count() + collision_suffix.chars().count();
+        let prefix_budget = MAX_LEN.saturating_sub(suffix_budget);
+        let prefix = format!("gift-{rule_id}-{source}");
+        let prefix = prefix.chars().take(prefix_budget).collect::<String>();
+        let candidate = format!("{prefix}{segment_suffix}{collision_suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
         }
-        let mut key = base.chars().take(MAX_LEN).collect::<String>();
-        if !used.contains(&key) {
-            used.insert(key.clone());
-            return key;
-        }
-        let suffix = format!("~{attempt}");
-        let budget = MAX_LEN.saturating_sub(suffix.chars().count());
-        key = format!("{}{suffix}", base.chars().take(budget).collect::<String>());
         attempt += 1;
     }
 }

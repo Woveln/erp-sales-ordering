@@ -777,32 +777,33 @@ impl Settings {
         }
     }
 
-    /// 原生字段指纹（add 侧）：只取已知可回读字段的规范化值，供碰撞桶内子分组。
-    fn native_fingerprint_sent(&self, sent: &Value) -> Vec<(String, String)> {
-        let mut fp: Vec<(String, String)> = Vec::new();
-        fp_push(
-            &mut fp,
+    /// 原生字段值表（add 侧）：只取已知可回读字段的规范化值，供碰撞桶内子分组。
+    /// 返回按字段名排序的「字段 → 规范化值」表；缺失字段不出现在表里。
+    fn native_values_sent(&self, sent: &Value) -> std::collections::BTreeMap<String, String> {
+        let mut values = std::collections::BTreeMap::new();
+        value_push(
+            &mut values,
             "name",
             clean_text(&sent["ProductName"]).map(str::to_owned),
         );
-        fp_push(
-            &mut fp,
+        value_push(
+            &mut values,
             "model",
             clean_text(&sent["ProductType"]).map(str::to_owned),
         );
-        fp_push(
-            &mut fp,
+        value_push(
+            &mut values,
             "invoice",
             clean_text(&sent["InvoiceTypeName"]).map(str::to_owned),
         );
         if let Some(cents) = sent.get("Concessions").and_then(catalog::hundredths) {
-            fp.push(("concessions".into(), cents.to_string()));
+            values.insert("concessions".into(), cents.to_string());
         }
         if let Some(rate) = sent.get("TaxRate").and_then(catalog::hundredths) {
-            fp.push(("tax_rate".into(), rate.to_string()));
+            values.insert("tax_rate".into(), rate.to_string());
         }
         if let Some(tax) = sent.get("IsTax") {
-            fp.push(("is_tax".into(), norm_native_value(tax)));
+            values.insert("is_tax".into(), norm_native_value(tax));
         }
         let fields = &self.detail_fields;
         for (label, field) in [
@@ -812,42 +813,45 @@ impl Settings {
             ("outbound_method", fields.outbound_method.as_deref()),
         ] {
             if let Some(field) = field {
-                fp_push(&mut fp, label, clean_text(&sent[field]).map(str::to_owned));
+                value_push(
+                    &mut values,
+                    label,
+                    clean_text(&sent[field]).map(str::to_owned),
+                );
             }
         }
         if let Some(field) = fields.auxiliary_quantity.as_deref()
             && let Some(value) = sent.get(field)
         {
-            fp.push(("auxiliary_quantity".into(), norm_native_value(value)));
+            values.insert("auxiliary_quantity".into(), norm_native_value(value));
         }
         if let Some(field) = fields.points.as_deref()
             && let Some(value) = sent.get(field)
         {
-            fp.push(("points".into(), norm_native_value(value)));
+            values.insert("points".into(), norm_native_value(value));
         }
-        fp.sort();
-        fp
+        values
     }
 
-    /// 原生字段指纹（详情侧）：与 add 侧同一组已知可回读字段、同一规范化口径。
-    fn native_fingerprint_detail(&self, row: &Value) -> Vec<(String, String)> {
-        let mut fp: Vec<(String, String)> = Vec::new();
-        fp_push(
-            &mut fp,
+    /// 原生字段值表（详情侧）：与 add 侧同一组已知可回读字段、同一规范化口径。
+    fn native_values_detail(&self, row: &Value) -> std::collections::BTreeMap<String, String> {
+        let mut values = std::collections::BTreeMap::new();
+        value_push(
+            &mut values,
             "name",
             clean_text(&row["Title"])
                 .or_else(|| clean_text(&row["ProductName"]))
                 .map(str::to_owned),
         );
-        fp_push(
-            &mut fp,
+        value_push(
+            &mut values,
             "model",
             clean_text(&row["Type1"])
                 .or_else(|| clean_text(&row["ProductType"]))
                 .map(str::to_owned),
         );
-        fp_push(
-            &mut fp,
+        value_push(
+            &mut values,
             "invoice",
             clean_text(&row["InvoiceType"])
                 .or_else(|| clean_text(&row["InvoiceTypeName"]))
@@ -857,15 +861,15 @@ impl Settings {
         if let Some(value) = contract_detail_value(row, discount_key)
             && let Some(cents) = catalog::hundredths(value)
         {
-            fp.push(("concessions".into(), cents.to_string()));
+            values.insert("concessions".into(), cents.to_string());
         }
         if let Some(value) = row.get("taxRate").or_else(|| row.get("TaxRate"))
             && let Some(rate) = catalog::hundredths(value)
         {
-            fp.push(("tax_rate".into(), rate.to_string()));
+            values.insert("tax_rate".into(), rate.to_string());
         }
         if let Some(value) = row.get("isTax").or_else(|| row.get("IsTax")) {
-            fp.push(("is_tax".into(), norm_native_value(value)));
+            values.insert("is_tax".into(), norm_native_value(value));
         }
         let fields = &self.detail_fields;
         for (label, field) in [
@@ -875,21 +879,110 @@ impl Settings {
             ("outbound_method", fields.outbound_method.as_deref()),
         ] {
             if let Some(field) = field {
-                fp_push(&mut fp, label, clean_text(&row[field]).map(str::to_owned));
+                value_push(
+                    &mut values,
+                    label,
+                    clean_text(&row[field]).map(str::to_owned),
+                );
             }
         }
         if let Some(field) = fields.auxiliary_quantity.as_deref()
             && let Some(value) = row.get(field)
         {
-            fp.push(("auxiliary_quantity".into(), norm_native_value(value)));
+            values.insert("auxiliary_quantity".into(), norm_native_value(value));
         }
         if let Some(field) = fields.points.as_deref()
             && let Some(value) = contract_detail_value(row, field)
         {
-            fp.push(("points".into(), norm_native_value(value)));
+            values.insert("points".into(), norm_native_value(value));
         }
-        fp.sort();
-        fp
+        values
+    }
+
+    /// 碰撞桶内子分组：只投影发送桶内**实际存在差异**的已知可回读字段。
+    ///
+    /// 详情端与 add 端对同一字段的序列化常常不同（`isTax` "1"/"是"、零优惠
+    /// 省略等），整行指纹比对会把未变化的公共字段也当成差异，把已唯一分组的
+    /// 仓库误判成歧义。这里先用值表找出发送桶内有差异的字段，只拿这些字段
+    /// 在两侧建子分组键：详情端等价写法经同一规范化（`norm_native_value` /
+    /// `hundredths` / 别名回退）折算后不参与分组。返回
+    /// `(区分字段, 发送侧子组, 详情侧子组)`；区分字段为空表示发送侧其实完全
+    /// 一致，调用方走真克隆配对。任何一侧关键字段解析失败返回 `None`，
+    /// 调用方返回 409（无法唯一归组）。
+    fn discriminating_groups(
+        &self,
+        sent_rows: &[Value],
+        indices: &[usize],
+        details: &[DetailEntry],
+    ) -> Option<(
+        Vec<String>,
+        std::collections::BTreeMap<Vec<(String, String)>, Vec<usize>>,
+        std::collections::BTreeMap<Vec<(String, String)>, Vec<DetailEntry>>,
+    )> {
+        let mut sent_values = std::collections::BTreeMap::new();
+        for &index in indices {
+            sent_values.insert(index, self.native_values_sent(&sent_rows[index]));
+        }
+        // 发送桶内各字段取值是否真的不同；字段在部分行缺失也视为有差异（保守）。
+        let mut differs = std::collections::BTreeSet::new();
+        let first = indices[0];
+        for &index in indices.iter().skip(1) {
+            let base = &sent_values[&first];
+            let other = &sent_values[&index];
+            for key in base.keys().chain(other.keys()) {
+                if base.get(key) != other.get(key) {
+                    differs.insert(key.clone());
+                }
+            }
+        }
+        let discriminators: Vec<String> = differs.into_iter().collect();
+        if discriminators.is_empty() {
+            return Some((Vec::new(), Default::default(), Default::default()));
+        }
+        let project = |values: &std::collections::BTreeMap<String, String>| {
+            discriminators
+                .iter()
+                .map(|key| (key.clone(), values.get(key).cloned()))
+                .collect::<Vec<(String, Option<String>)>>()
+        };
+        // 详情侧同一字段的值表：关键字段（仓库/库位等用于归组的字段）解析失败
+        // 时整侧 None，无法唯一归组。
+        let mut detail_values = std::collections::BTreeMap::new();
+        for entry in details {
+            let values = self.native_values_detail(&entry.row);
+            let projection = project(&values);
+            // 关键区分字段在详情行缺失或解析不出（None 且发送侧有值）→ 归组不可靠。
+            for (key, value) in &projection {
+                if value.is_none() && sent_values[&first].contains_key(key) {
+                    return None;
+                }
+            }
+            detail_values.insert(entry.row_id, values);
+        }
+        let project_key = |projection: Vec<(String, Option<String>)>| {
+            projection
+                .into_iter()
+                .map(|(key, value)| (key, value.unwrap_or_default()))
+                .collect::<Vec<(String, String)>>()
+        };
+        let mut sent_groups: std::collections::BTreeMap<Vec<(String, String)>, Vec<usize>> =
+            Default::default();
+        for (&index, values) in &sent_values {
+            sent_groups
+                .entry(project_key(project(values)))
+                .or_default()
+                .push(index);
+        }
+        let mut detail_groups: std::collections::BTreeMap<Vec<(String, String)>, Vec<DetailEntry>> =
+            Default::default();
+        for entry in details {
+            let values = &detail_values[&entry.row_id];
+            detail_groups
+                .entry(project_key(project(values)))
+                .or_default()
+                .push(entry.clone());
+        }
+        Some((discriminators, sent_groups, detail_groups))
     }
 
     /// 按合同详情行 Id 生成 Bridge 明细写入列表。
@@ -1023,11 +1116,12 @@ impl Settings {
             // 碰撞桶先比较发送侧（排除 4102 的）add 行：真正克隆（原生字段完全一致）
             // 的行直接按发送下标升序与唯一正整数 ID 升序 1 对 1 整组配对，
             // 不要求详情镜像每个 add 字段的序列化形式（如 isTax="1"/"是"、
-            // 零优惠省略等详情端等价写法）。只有发送侧确有差异时，才读能区分子组的
-            // 原生字段做分组。
+            // 零优惠省略等详情端等价写法）。发送侧确有差异时，只拿发送桶内
+            // 实际存在差异的已知可回读字段做子分组——公共字段（如整单相同的
+            // isTax 写法）不参与指纹，避免详情端等价序列化被误判成归组差异。
             let sent_is_uniform = sent_indices.windows(2).all(|pair| {
-                self.native_fingerprint_sent(&sent_rows[pair[0]])
-                    == self.native_fingerprint_sent(&sent_rows[pair[1]])
+                self.native_values_sent(&sent_rows[pair[0]])
+                    == self.native_values_sent(&sent_rows[pair[1]])
             }) && !self.unknown_native_differs(&sent_rows, sent_indices);
             if sent_is_uniform {
                 let mut sorted_indices = sent_indices.clone();
@@ -1043,30 +1137,19 @@ impl Settings {
             if self.unknown_native_differs(&sent_rows, sent_indices) {
                 return Err(conflict("智邦合同明细同组行存在无法核对的原生字段差异"));
             }
-            let mut sent_groups: std::collections::BTreeMap<Vec<(String, String)>, Vec<usize>> =
-                std::collections::BTreeMap::new();
-            for &index in sent_indices {
-                sent_groups
-                    .entry(self.native_fingerprint_sent(&sent_rows[index]))
-                    .or_default()
-                    .push(index);
-            }
-            let mut detail_groups: std::collections::BTreeMap<
-                Vec<(String, String)>,
-                Vec<DetailEntry>,
-            > = std::collections::BTreeMap::new();
-            for entry in details {
-                detail_groups
-                    .entry(self.native_fingerprint_detail(&entry.row))
-                    .or_default()
-                    .push(entry.clone());
-            }
+            let Some((_discriminators, sent_groups, detail_groups)) =
+                self.discriminating_groups(&sent_rows, sent_indices, details)
+            else {
+                return Err(conflict(
+                    "智邦合同明细同组行的区分字段无法回读，无法唯一配对",
+                ));
+            };
             if sent_groups.keys().collect::<Vec<_>>() != detail_groups.keys().collect::<Vec<_>>() {
                 return Err(conflict("智邦合同明细同组行原生字段不一致，无法唯一配对"));
             }
-            for (fingerprint, indices) in &sent_groups {
+            for (_projection, indices) in &sent_groups {
                 let mut group_details = detail_groups
-                    .get(fingerprint)
+                    .get(_projection)
                     .ok_or_else(|| conflict("智邦合同明细同组行无法唯一配对"))?
                     .clone();
                 if indices.len() != group_details.len() {
@@ -1467,12 +1550,9 @@ impl Settings {
 
     pub(super) fn bridged_detail_conflicts(
         &self,
-        saved: &Value,
+        saved_rows: &std::collections::BTreeMap<i64, &Value>,
         rows: &[DetailRowWrite],
     ) -> Vec<(&'static str, &'static str, &str)> {
-        let Ok(saved_rows) = self.detail_rows_by_id(saved) else {
-            return Vec::new();
-        };
         let labels = self.mapped_detail_labels();
         let mut conflicts = Vec::new();
         for row in rows {
@@ -2171,9 +2251,13 @@ fn clean_text(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim)
 }
 
-fn fp_push(fp: &mut Vec<(String, String)>, label: &str, value: Option<String>) {
+fn value_push(
+    values: &mut std::collections::BTreeMap<String, String>,
+    label: &str,
+    value: Option<String>,
+) {
     if let Some(value) = value.filter(|value| !value.is_empty()) {
-        fp.push((label.to_owned(), value));
+        values.insert(label.to_owned(), value);
     }
 }
 
@@ -2594,12 +2678,31 @@ async fn submit_order(
                         skipped.join("；")
                     ));
                 }
-                detail = catalog.contract_detail(token, &remote_id).await?;
+                // 补写已成功后详情回读请求本身失败（如 503/502）：拆分订单无法确认
+                // 4102/4089 回读，不能按原链路返回 502——用户需要知道去智邦按原
+                // 单号核查。转成可读 409（保留原始原因供排查），保留 submitted
+                // 不关联；非拆分订单降级为告警，继续用补写前的详情做回读核对。
+                match catalog.contract_detail(token, &remote_id).await {
+                    Ok(refreshed) => detail = refreshed,
+                    Err(error) => {
+                        super::audit::contract(&order.number, "detail_split", "re_read_failed");
+                        if split_order {
+                            return Err(Error::conflict(&format!(
+                                "拆分搭赠行已提交但回读合同详情失败（{}）；暂不自动关联，请按原订单号在智邦核查合同明细后再重试",
+                                error.1
+                            )));
+                        }
+                        detail_warnings.push(format!(
+                            "智邦合同详情回读失败：{}；请在智邦合同详情手工核对补写结果",
+                            error.1
+                        ));
+                    }
+                }
                 // 补写后的详情一次性构建唯一正整数行 ID 索引：重复/无效 ID 或拆分
                 // 目标丢失都不能靠「取第一个同 ID 行」蒙混过关（否则错误副本的
                 // 4102/4089 会被正确副本掩盖后自动关联），直接返回可读 409 并保留
                 // submitted 状态与原查回入口。拆分 4102/4089 回读与一般 Bridge
-                // 回读共用同一索引。
+                // 回读共用同一索引。回读失败的非拆分订单继续用补写前的详情与索引。
                 let saved_rows = settings.detail_rows_by_id(&detail)?;
                 let find_saved = |row_id: i64| saved_rows.get(&row_id);
                 if split_order {
@@ -2673,7 +2776,7 @@ async fn submit_order(
                 // 桥接专用列不在 add 报文里，改按 Bridge 实际补写的值逐行核对。
                 advisory = settings.advisory_conflicts(&detail, &payload);
                 advisory.retain(|(_, _, field)| *field != BUSINESS_TYPE_DBNAME);
-                advisory.extend(settings.bridged_detail_conflicts(&detail, &detail_rows));
+                advisory.extend(settings.bridged_detail_conflicts(&saved_rows, &detail_rows));
             }
             Err(error) => {
                 super::audit::contract(&order.number, "detail_business_type", "failed");
@@ -3002,6 +3105,105 @@ mod split_pairing_tests {
         assert_eq!(rows[0].line_index, 0);
         assert_eq!(rows[1].row_id, 71);
         assert_eq!(rows[1].line_index, 1);
+    }
+
+    /// 二轮复审 P1：两条同 SKU/单位/数量/单价/备注但仓库不同（一号仓/二号仓、
+    /// 手填运费不同）的正价行与两条拆分赠品同单，补写前倒序详情在
+    /// `isTax="是"` 或省略全零 `concessions` 等价写法下仍按仓库归组配对
+    /// 返回 200；仓库丢失时仍 409 零补写。
+    #[test]
+    fn warehouse_buckets_pair_with_equivalent_detail_serializations() {
+        let settings = settings();
+        let sale0 = json!({
+            "product_id": 1, "code": "SKU-A", "name": "销售商品", "unit": "箱",
+            "quantity": 5, "price_cents": 120000, "gift": false, "freight_cents": 100,
+            "warehouse": "一号仓"
+        });
+        let sale1 = json!({
+            "product_id": 1, "code": "SKU-A", "name": "销售商品", "unit": "箱",
+            "quantity": 5, "price_cents": 120000, "gift": false, "freight_cents": 200,
+            "warehouse": "二号仓"
+        });
+        let gift0 = json!({
+            "product_id": 2, "code": "SKU-B", "name": "赠品商品", "unit": "盒",
+            "quantity": 1, "price_cents": 0, "gift": true,
+            "line_origin": "rule_gift", "business_type": "赠送",
+            "policy": "买10送2", "discount_policy": "买10送2", "source_product_id": 1,
+            "freight_cents": 300
+        });
+        let gift1 = json!({
+            "product_id": 2, "code": "SKU-B", "name": "赠品商品", "unit": "盒",
+            "quantity": 1, "price_cents": 0, "gift": true,
+            "line_origin": "rule_gift", "business_type": "促销",
+            "policy": "买10送2", "discount_policy": "买10送2", "source_product_id": 1,
+            "freight_cents": 300
+        });
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+            "freight_mode": "客户承担公司代付", "rebate_bps": 0, "total_cents": 1200000,
+            "header": {"invoice_type": "不开票", "invoice_tax_rate": 0},
+            "lines": [sale0, sale1, gift0, gift1]
+        }))
+        .unwrap();
+        let sale_sent = |warehouse: &str| {
+            json!({"ProductCode": "SKU-A", "productUnitName": "箱", "Num": 5,
+                "Price": 1200.0, "Intro": "", "ProductName": "销售商品",
+                "Concessions": 0.0, "InvoiceTypeName": "不开票", "TaxRate": 0, "IsTax": 1,
+                "Warehouse": warehouse})
+        };
+        let gift_sent = json!({"ProductCode": "SKU-B", "productUnitName": "盒", "Num": 1,
+            "Price": 0.0, "Intro": "搭赠｜买10送2", "ProductName": "赠品商品",
+            "Concessions": 0.0, "InvoiceTypeName": "不开票", "TaxRate": 0, "IsTax": 1});
+        let sent = json!({"contractList": [
+            sale_sent("一号仓"), sale_sent("二号仓"), gift_sent.clone(), gift_sent
+        ]});
+        // 详情倒序（补写前回读），isTax 用中文别名 "是"，赠品行省略全零 concessions。
+        let sale_detail = |id: i64, warehouse: &str| {
+            json!({"Id": id, "Order1": "SKU-A", "UnitName": "箱", "num1": "5.000000000000",
+                "priceAfterTax": "1200.000000000000", "Title": "销售商品",
+                "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是",
+                "Intro": "", "Warehouse": warehouse})
+        };
+        let gift_detail = |id: i64, business_type: &str| {
+            json!({"Id": id, "Order1": "SKU-B", "UnitName": "盒", "num1": "1.000000000000",
+                "priceAfterTax": "0.000000000000", "Title": "赠品商品",
+                "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是",
+                "Intro": "搭赠｜买10送2", BUSINESS_TYPE_DBNAME: business_type,
+                DISCOUNT_POLICY_DBNAME: "买10送2"})
+        };
+        let detail = json!({"contractlist": [
+            gift_detail(74, "促销"), gift_detail(73, "赠送"),
+            sale_detail(72, "二号仓"), sale_detail(71, "一号仓")
+        ]});
+        let rows = settings
+            .detail_row_updates(&detail, &sent, &snapshot)
+            .expect("仓库唯一分组在详情等价写法下不应 409");
+        let pairs = rows
+            .iter()
+            .map(|row| (row.row_id, row.line_index))
+            .collect::<Vec<_>>();
+        assert_eq!(pairs.len(), 4, "{pairs:?}");
+        assert_eq!(rows[0].row_id, 71, "一号仓行按仓库归组配到 ID 71");
+        assert_eq!(rows[0].fields["sysIcusIInheritIdIidI4091"], "1.00");
+        assert_eq!(rows[1].row_id, 72, "二号仓行按仓库归组配到 ID 72");
+        assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4091"], "2.00");
+        assert_eq!(rows[2].row_id, 73);
+        assert_eq!(rows[2].business_type, "赠送");
+        assert_eq!(rows[3].row_id, 74);
+        assert_eq!(rows[3].business_type, "促销");
+
+        // 仓库丢失：详情无法区分两条正价行 → 409 零补写。
+        let warehouse_lost = json!({"contractlist": [
+            gift_detail(74, "促销"), gift_detail(73, "赠送"),
+            {"Id": 72, "Order1": "SKU-A", "UnitName": "箱", "num1": "5.000000000000",
+             "priceAfterTax": "1200.000000000000", "Title": "销售商品",
+             "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是", "Intro": ""},
+            {"Id": 71, "Order1": "SKU-A", "UnitName": "箱", "num1": "5.000000000000",
+             "priceAfterTax": "1200.000000000000", "Title": "销售商品",
+             "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是", "Intro": ""}
+        ]});
+        let error = conflict_of(settings.detail_row_updates(&warehouse_lost, &sent, &snapshot));
+        assert_eq!(error.0, axum::http::StatusCode::CONFLICT, "{}", error.1);
     }
 
     /// 稀疏列残值：同子组内运费只写部分行、省略行 ID 已有非空 4090 → 409 拒绝重放。
@@ -3987,8 +4189,12 @@ mod tests {
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4089"], "买10送1");
         assert!(!rows[0].fields.contains_key("sysIcusIInheritIdIidI4089"));
 
-        let bridge_missing = settings
-            .bridged_detail_conflicts(&json!({"contractlist": [{"Id": 64}, {"Id": 65}]}), &rows);
+        let bridge_missing = settings.bridged_detail_conflicts(
+            &settings
+                .detail_rows_by_id(&json!({"contractlist": [{"Id": 64}, {"Id": 65}]}))
+                .unwrap(),
+            &rows,
+        );
         assert!(bridge_missing.contains(&(
             "detail_field_missing",
             "单件运费",
@@ -4005,19 +4211,21 @@ mod tests {
             "sysIcusIInheritIdIidI4089"
         )));
         let bridge_written = settings.bridged_detail_conflicts(
-            &json!({"contractlist": [
-                {"Id": 64, "sysIcusIInheritIdIidI4090": "2.50",
-                 "sysIcusIInheritIdIidI4091": "5.00",
-                 "sysIcusIInheritIdIidI4092": "1.20",
-                 "sysIcusIInheritIdIidI4093": "2.40",
-                 "sysIcusIInheritIdIidI4088": "客户承担客户自付"},
-                {"Id": 65, "sysIcusIInheritIdIidI4090": "3.00",
-                 "sysIcusIInheritIdIidI4091": "9.00",
-                 "sysIcusIInheritIdIidI4092": "0.00",
-                 "sysIcusIInheritIdIidI4093": "0.00",
-                 "sysIcusIInheritIdIidI4089": "买10送1",
-                 "sysIcusIInheritIdIidI4088": "客户承担客户自付"}
-            ]}),
+            &settings
+                .detail_rows_by_id(&json!({"contractlist": [
+                    {"Id": 64, "sysIcusIInheritIdIidI4090": "2.50",
+                     "sysIcusIInheritIdIidI4091": "5.00",
+                     "sysIcusIInheritIdIidI4092": "1.20",
+                     "sysIcusIInheritIdIidI4093": "2.40",
+                     "sysIcusIInheritIdIidI4088": "客户承担客户自付"},
+                    {"Id": 65, "sysIcusIInheritIdIidI4090": "3.00",
+                     "sysIcusIInheritIdIidI4091": "9.00",
+                     "sysIcusIInheritIdIidI4092": "0.00",
+                     "sysIcusIInheritIdIidI4093": "0.00",
+                     "sysIcusIInheritIdIidI4089": "买10送1",
+                     "sysIcusIInheritIdIidI4088": "客户承担客户自付"}
+                ]}))
+                .unwrap(),
             &rows,
         );
         assert!(bridge_written.is_empty(), "{bridge_written:?}");
@@ -4096,7 +4304,8 @@ mod tests {
         let saved = json!({"contractlist": [{
             "Id": 64, "sysIcusIInheritIdIidI4090": "9.00", "sysIcusIInheritIdIidI4091": "9.00"
         }]});
-        let conflicts = settings.bridged_detail_conflicts(&saved, &rows);
+        let conflicts =
+            settings.bridged_detail_conflicts(&settings.detail_rows_by_id(&saved).unwrap(), &rows);
         assert!(conflicts.contains(&("detail_field", "单件运费", "sysIcusIInheritIdIidI4090")));
         assert!(!conflicts.contains(&(
             "detail_field_missing",
@@ -4126,7 +4335,8 @@ mod tests {
             "sysIcusIInheritIdIidI4090": "", "sysIcusIInheritIdIidI4091": "",
             "sysIcusIInheritIdIidI4102": "正常", "IsGift": "否"
         }]});
-        let conflicts = settings.bridged_detail_conflicts(&saved, &rows);
+        let conflicts =
+            settings.bridged_detail_conflicts(&settings.detail_rows_by_id(&saved).unwrap(), &rows);
         assert!(conflicts.contains(&(
             "detail_field_empty",
             "单件运费",
@@ -4195,7 +4405,11 @@ mod tests {
             "sysIcusIInheritIdIidI4102": "正常",
             "IsGift": "否"
         }]});
-        assert!(settings.bridged_detail_conflicts(&saved, &rows).is_empty());
+        assert!(
+            settings
+                .bridged_detail_conflicts(&settings.detail_rows_by_id(&saved).unwrap(), &rows)
+                .is_empty()
+        );
     }
 
     fn logistics_settings() -> Settings {
@@ -4281,7 +4495,11 @@ mod tests {
             {"Id": 65, "sysIcusIInheritIdIidI4102": "赠送",
              "sysIcusIInheritIdIidI4023": "顺丰速运"}
         ]});
-        assert!(settings.bridged_detail_conflicts(&saved, &rows).is_empty());
+        assert!(
+            settings
+                .bridged_detail_conflicts(&settings.detail_rows_by_id(&saved).unwrap(), &rows)
+                .is_empty()
+        );
 
         let missing = json!({"contractlist": [
             {"Id": 64, "sysIcusIInheritIdIidI4102": "正常"},
@@ -4290,7 +4508,7 @@ mod tests {
         ]});
         assert!(
             settings
-                .bridged_detail_conflicts(&missing, &rows)
+                .bridged_detail_conflicts(&settings.detail_rows_by_id(&missing).unwrap(), &rows)
                 .contains(&(
                     "detail_field_missing",
                     "物流公司",
@@ -4304,11 +4522,15 @@ mod tests {
             {"Id": 65, "sysIcusIInheritIdIidI4102": "赠送",
              "sysIcusIInheritIdIidI4023": "顺丰速运"}
         ]});
-        assert!(settings.bridged_detail_conflicts(&empty, &rows).contains(&(
-            "detail_field_empty",
-            "物流公司",
-            "sysIcusIInheritIdIidI4023"
-        )));
+        assert!(
+            settings
+                .bridged_detail_conflicts(&settings.detail_rows_by_id(&empty).unwrap(), &rows)
+                .contains(&(
+                    "detail_field_empty",
+                    "物流公司",
+                    "sysIcusIInheritIdIidI4023"
+                ))
+        );
 
         let different = json!({"contractlist": [
             {"Id": 64, "sysIcusIInheritIdIidI4102": "正常",
@@ -4318,7 +4540,7 @@ mod tests {
         ]});
         assert!(
             settings
-                .bridged_detail_conflicts(&different, &rows)
+                .bridged_detail_conflicts(&settings.detail_rows_by_id(&different).unwrap(), &rows)
                 .contains(&("detail_field", "物流公司", "sysIcusIInheritIdIidI4023"))
         );
 
@@ -4582,7 +4804,8 @@ mod tests {
         );
         assert_eq!(rows[1].fields["sysIcusIInheritIdIidI4089"], "满5赠1");
 
-        let missing = settings.bridged_detail_conflicts(&detail, &rows);
+        let missing =
+            settings.bridged_detail_conflicts(&settings.detail_rows_by_id(&detail).unwrap(), &rows);
         assert!(missing.contains(&(
             "detail_field_missing",
             "优惠政策",
@@ -4592,7 +4815,8 @@ mod tests {
             {"Id": 64, "sysIcusIInheritIdIidI4089": "正常返利,陈列费"},
             {"Id": 65, "sysIcusIInheritIdIidI4089": "满5赠1"}
         ]});
-        let conflicts = settings.bridged_detail_conflicts(&saved, &rows);
+        let conflicts =
+            settings.bridged_detail_conflicts(&settings.detail_rows_by_id(&saved).unwrap(), &rows);
         assert!(
             !conflicts.iter().any(|(_, label, _)| *label == "优惠政策"),
             "{conflicts:?}"

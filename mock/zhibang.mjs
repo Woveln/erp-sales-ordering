@@ -156,6 +156,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // 桥接专用明细列没有进 add（mock 会静默丢弃这些键，不能只看回读）。
   let lastContractAdd = null
   let lastDetailSave = null
+  // 累计请求计数：最后一次报文/行数会掩盖重复调用，负例用例必须对计数做差。
+  const counters = { addCount: 0, detailFieldsWriteCount: 0, detailReadCount: 0 }
+  // 「丢弃下一次成功 add 响应」布防标记（e2e 测试钩子可在观测前重新布防）。
+  let dropNextAdd = false
 
   // 智邦「设置物流公司」页 + ?jax=zb 列表回调的最小夹具，协议按 zhibang-bridge
   // src/logistics.rs：Bridge 先 GET 页面拿 PageInitParams 的 listview，再 POST 列表回调。
@@ -308,7 +312,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       })),
       itemCount: items.length,
     }
-    if (path === paths.contractDetail) request = { id: integer(body.ord) }
+    if (path === paths.contractDetail) {
+      request = { id: integer(body.ord) }
+      counters.detailReadCount += 1
+    }
     if (path === paths.webLogin) {
       request = { msgid: body.__msgid, user: body.usname, keys: Object.keys(body).length }
     }
@@ -383,6 +390,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       if (!timestamp || body.__billsavetimestamp !== timestamp) {
         return rawReply('<ajaxscript>(app||parent.app).PopMessage("无法保存，系统检测到重复提交。")</ajaxscript>')
       }
+      counters.detailFieldsWriteCount += 1
       lastDetailSave = legacyContractList(body).map(row => ({ id: row.id, ...Object.fromEntries(Object.entries(row).filter(([k]) => k.startsWith('sysIcus'))) }))
       for (const row of legacyContractList(body)) {
         const line = contract.items.find(item => String(item.Id) === String(row.id))
@@ -480,6 +488,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     if (!sessions.has(token)) return reply(200, { Code: 400, Msg: 'Invalid mock ZBAPI-Token' })
     if (path === paths.contractAdd) {
       lastContractAdd = body
+      counters.addCount += 1
       const number = text(body.HTId)
       const customer = text(body.CompanyName)
       const title = text(body.Title)
@@ -591,6 +600,17 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // e2e 测试钩子：返回最后一次 contract/add 收到的原始报文。
   handle.lastContractAdd = () => lastContractAdd
   handle.lastDetailSave = () => lastDetailSave
+  // e2e 测试钩子：累计调用计数（add/明细补写/详情回读），负例做差断言零写入。
+  handle.counters = () => ({ ...counters })
+  // e2e 测试钩子：布防「丢弃下一次 contract/add 响应」（确定观测点需在补写前
+  // 截获未补写详情；全量运行时首笔断开已被前序用例消费，靠启动时的 env 无法
+  // 在观测前布防）。布防后下一次成功 add 响应被断开并延迟回查一行。
+  handle.setDropNextAdd = value => { dropNextAdd = value === true }
+  handle.consumeDropNextAdd = () => {
+    const armed = dropNextAdd
+    dropNextAdd = false
+    return armed
+  }
   // 页面结构变化模式开关：给三层 e2e 制造 Bridge 502 / 开单侧降级。
   handle.setAddPageBroken = value => { addPageIsBroken = value === true }
   handle.addPageBroken = () => addPageIsBroken
@@ -607,7 +627,7 @@ function serve() {
     contractListJsonText: process.env.MOCK_ZHIBANG_CONTRACT_JSON_TEXT === '1',
     addPageBroken: process.env.MOCK_ZHIBANG_ADD_PAGE_BROKEN === '1',
     upgradeDetailShape: process.env.MOCK_ZHIBANG_UPGRADE_DETAIL_SHAPE === '1' })
-  let dropAddResponse = process.env.MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE === '1'
+  if (process.env.MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE === '1') mock.setDropNextAdd(true)
   let delayedContractNumber = null
   const server = createServer(async (req, res) => {
     const chunks = []
@@ -651,6 +671,20 @@ function serve() {
       res.end(JSON.stringify({ rows: mock.lastDetailSave() }))
       return
     }
+    // e2e 测试钩子：累计调用计数。最后一次报文/行数只能看到最近值，
+    // 负例用例改对计数做差：首次+重试累计 add、累计 Bridge 补写。
+    if (req.method === 'GET' && url.pathname === '/__test/counters') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify(mock.counters()))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/__test/drop-next-add') {
+      const on = url.searchParams.get('on')
+      if (on !== null) mock.setDropNextAdd(on === '1' || on === 'true')
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ armed: on !== null }))
+      return
+    }
     if (req.method === 'GET' && url.pathname === '/__test/add-page-broken') {
       const on = url.searchParams.get('on')
       if (on !== null) mock.setAddPageBroken(on === '1' || on === 'true')
@@ -671,8 +705,7 @@ function serve() {
       method: req.method, path: url.pathname,
       headers: req.headers, body, invalid, query: url.searchParams,
     })
-    if (dropAddResponse && req.url === paths.contractAdd && result.body.Code === 200) {
-      dropAddResponse = false
+    if (req.url === paths.contractAdd && result.body.Code === 200 && mock.consumeDropNextAdd()) {
       delayedContractNumber = body.HTId
       res.destroy()
       return
