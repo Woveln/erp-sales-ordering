@@ -185,7 +185,7 @@ pub(super) async fn save(
         return Err(Error::bad("生效日期不能晚于截止日期"));
     }
     if input.gift.as_ref().is_some_and(|gift| gift.split.is_some()) {
-        return Err(Error::bad("旧接口不支持拆分档位，请到「搭赠规则」中操作"));
+        return Err(Error::bad("旧接口不支持拆分档位，请到「优惠与规则」中操作"));
     }
     let gift = match input.gift.as_ref() {
         Some(rule)

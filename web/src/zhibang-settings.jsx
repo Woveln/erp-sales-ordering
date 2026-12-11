@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { protectRequests, SETTINGS_ACCESS } from './session-refresh.js'
 
 // 连接测试打 Bridge 的受鉴权端点 GET /v1/session，三态文案：令牌有效 / 令牌无效
 // 或缺失 / 连接失败或 Bridge 版本过旧（旧版只有免鉴权的 /healthz，无法校验令牌）。
@@ -12,6 +13,7 @@ export function connectionTestText(testResult) {
 }
 
 export function ZhibangSettings({ useResource, api }) {
+  ;({ api, useResource } = protectRequests({ api, useResource }, SETTINGS_ACCESS))
   const resource = useResource('/admin/zhibang-settings')
   const [url, setUrl] = useState('')
   const [connection, setConnection] = useState(null)
@@ -99,6 +101,7 @@ const advancedFields = [
 ]
 
 function AdvancedSettings({ useResource, api }) {
+  ;({ api, useResource } = protectRequests({ api, useResource }, SETTINGS_ACCESS))
   const resource = useResource(advancedPath)
   const [overrides, setOverrides] = useState({})
   const [busy, setBusy] = useState(false)

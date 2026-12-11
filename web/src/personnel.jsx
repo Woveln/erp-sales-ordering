@@ -30,6 +30,8 @@ const roleLabel = role => roleMeta[role]?.label ?? role ?? '—'
 // 与 main.jsx 的 date() 一致：只展示到自然日。
 const shortDate = value => value?.slice(0, 10) ?? '—'
 
+import { protectRequests, PERSONNEL_ACCESS } from './session-refresh.js'
+
 function CloseButton({ label, onClick }) {
   return <Tooltip content="关闭弹窗" align="end">
     <button type="button" className="icon-button personnel-dialog-close" aria-label={label} onClick={onClick}>
@@ -61,6 +63,7 @@ function useDialog() {
  * 说明文字固定展示“删除后会话立即失效，不可撤销”。
  */
 function DeleteAccountDialog({ account, api, onClose, onDone }) {
+  ;({ api } = protectRequests({ api }, PERSONNEL_ACCESS))
   const titleId = useId()
   const dialog = useDialog()
   const [busy, setBusy] = useState(false)
@@ -100,6 +103,7 @@ function DeleteAccountDialog({ account, api, onClose, onDone }) {
 
 /** 重置密码：仅客户账号可用，两个输入校验一致且 8-128 位。 */
 function ResetPasswordDialog({ account, api, onClose, onDone }) {
+  ;({ api } = protectRequests({ api }, PERSONNEL_ACCESS))
   const titleId = useId()
   const base = useId()
   const passwordId = base + '-password'
@@ -167,6 +171,7 @@ function ResetPasswordDialog({ account, api, onClose, onDone }) {
 }
 
 export function PersonnelPage({ api, useResource, identity }) {
+  ;({ api, useResource } = protectRequests({ api, useResource }, PERSONNEL_ACCESS))
   const resource = useResource('/personnel/accounts')
   const accounts = resource.value?.accounts ?? []
   const [query, setQuery] = useState('')

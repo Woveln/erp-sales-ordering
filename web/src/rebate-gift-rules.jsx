@@ -8,6 +8,7 @@ import {
 } from './rule-units.js'
 import { UnitSelect, useProductUnits, useUnitNames } from './rule-units.jsx'
 import { businessTypeChoices, businessTypeOptionsState } from './line-business-types.js'
+import { protectPolicyRequests, POLICY_ACCESS } from './session-refresh.js'
 
 /* ------------------------------------------------------------------ *
  * 返利 / 搭赠规则页
@@ -28,7 +29,7 @@ const COPY = {
   giftAllNote: '多个档位同时达标时，仅使用买入门槛最高的一档。',
   giftAllCover: '客户覆盖可能导致部分客户使用不同档位。',
   giftCustomerIntro: '为客户购买某商品设置独立搭赠档位，或明确关闭该组合的自动搭赠。',
-  giftCustomerNote: '客户规则在有效期内接管该客户商品的自动搭赠。未达到客户档位门槛时，本次没有自动赠品。',
+  giftCustomerNote: '客户商品搭赠与通用商品搭赠可叠加：客户档位未达门槛时，通用档位照常生效；只有有效的客户「不自动搭赠」才阻断通用档位。',
   giftCustomerDisable: '"不自动搭赠"是一条可启用的明确约定；"停用规则"表示该规则退出计算，并恢复通用商品搭赠。',
 }
 
@@ -63,12 +64,12 @@ function parseInteger(text) {
   return Number(value)
 }
 
-function percentText(bps) {
+export function percentText(bps) {
   if (bps === null || bps === undefined || bps === '') return '—'
   return (Number(bps) / 100).toFixed(2).replace(/\.?0+$/, '') + '%'
 }
 
-function percentInput(bps) {
+export function percentInput(bps) {
   if (bps === null || bps === undefined) return ''
   return String(Number(bps) / 100)
 }
@@ -77,7 +78,7 @@ function rateText(rule) {
   return rebateRateText(rule)
 }
 
-function dateInput(value) {
+export function dateInput(value) {
   return value ? String(value).slice(0, 10) : ''
 }
 
@@ -85,7 +86,7 @@ function dateText(value) {
   return value ? String(value).slice(0, 10) : '不限'
 }
 
-function validityText(rule) {
+export function validityText(rule) {
   if (!rule) return '—'
   if (!rule.starts_on && !rule.ends_on) return '长期有效'
   return dateText(rule.starts_on) + ' 至 ' + dateText(rule.ends_on)
@@ -96,7 +97,7 @@ function dateTimeText(value) {
   return String(value).replace('T', ' ').slice(0, 16)
 }
 
-function enabledOf(rule) {
+export function enabledOf(rule) {
   return Boolean(rule && rule.enabled !== false && rule.enabled !== 0)
 }
 
@@ -124,7 +125,7 @@ function categoryLabel(categories, id) {
   return match?.label ?? String(id ?? '—')
 }
 
-function typeNameFor(rule, types) {
+export function typeNameFor(rule, types) {
   if (rule?.type_name) return rule.type_name
   const id = Number(rule?.type_id ?? 1)
   const match = (types ?? []).find(type => Number(type.id) === id)
@@ -132,11 +133,11 @@ function typeNameFor(rule, types) {
   return id === 1 ? NORMAL_TYPE.name : '返利种类 ' + id
 }
 
-function sortedTiers(rule) {
+export function sortedTiers(rule) {
   return [...(rule?.tiers ?? [])].sort((a, b) => Number(a.buy_quantity) - Number(b.buy_quantity))
 }
 
-function blankTier() {
+export function blankTier() {
   return {
     buy_quantity: '', buy_unit_id: '', gift_product: null, gift_unit_id: '',
     gift_quantity: '1', label: '', repeat: 'once', max_uses: '', split: null,
@@ -462,26 +463,44 @@ function FieldError({ id, children }) {
  * 二级 tab（role=tablist + 方向键切换）
  * ------------------------------------------------------------------ */
 
-export function Tabs({ tabs, value, onChange, label, idPrefix }) {
+export function Tabs({ tabs, value, onChange, label, idPrefix, activateOnFocus = true }) {
   const refs = useRef([])
+  const [focusIndex, setFocusIndex] = useState(null)
+  const current = Math.max(0, tabs.findIndex(tab => tab.key === value))
+  // 按需取数的 Tab 用「移动焦点 + Enter/Space 激活」：方向键跨过多个 Tab 时不会逐个触发请求。
+  function activate(index) {
+    setFocusIndex(null)
+    onChange(tabs[index].key)
+    refs.current[index]?.focus()
+  }
   function handleKeyDown(event, index) {
     let next = null
     if (event.key === 'ArrowRight') next = (index + 1) % tabs.length
     else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length
     else if (event.key === 'Home') next = 0
     else if (event.key === 'End') next = tabs.length - 1
+    else if (!activateOnFocus && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault()
+      activate(index)
+      return
+    }
     if (next === null) return
     event.preventDefault()
-    onChange(tabs[next].key)
-    refs.current[next]?.focus()
+    if (activateOnFocus) activate(next)
+    else {
+      setFocusIndex(next)
+      refs.current[next]?.focus()
+    }
   }
-  return <div className="rg-tabs" role="tablist" aria-label={label}>
+  return <div className="rg-tabs" role="tablist" aria-label={label} aria-orientation="horizontal">
     {tabs.map((tab, index) => <button type="button" key={tab.key} role="tab"
       id={idPrefix + '-tab-' + tab.key} className="rg-tab"
       aria-selected={value === tab.key} aria-controls={idPrefix + '-panel-' + tab.key}
-      tabIndex={value === tab.key ? 0 : -1}
+      tabIndex={focusIndex === null ? (index === current ? 0 : -1) : (index === focusIndex ? 0 : -1)}
       ref={node => { refs.current[index] = node }}
-      onClick={() => onChange(tab.key)}
+      onClick={() => activate(index)}
+      onFocus={() => { if (!activateOnFocus) setFocusIndex(index) }}
+      onBlur={() => setFocusIndex(null)}
       onKeyDown={event => handleKeyDown(event, index)}>{tab.label}</button>)}
   </div>
 }
@@ -541,7 +560,7 @@ export function Modal({ title, description, busy = false, onClose, footer, class
  * 筛选区：搜索 + 有效期区间 + 状态 + 结果统计 + 筛选 chips
  * ------------------------------------------------------------------ */
 
-function useRuleFilters(rows, values) {
+export function useRuleFilters(rows, values) {
   const [query, setQuery] = useState('')
   const [range, setRange] = useState({ from: '', to: '' })
   const [status, setStatus] = useState('all')
@@ -576,7 +595,7 @@ function useRuleFilters(rows, values) {
   return { query, setQuery, range, setRange, status, setStatus, filtering, filtered, chips, clear }
 }
 
-function ListFilters({
+export function ListFilters({
   id, searchLabel, searchPlaceholder, searchTip, query, onQuery, range, onRange,
   status, onStatus, total, filtered, filtering, chips, onClear, actions,
 }) {
@@ -610,7 +629,7 @@ function ListFilters({
   </section>
 }
 
-function LoadError({ message, onRetry }) {
+export function LoadError({ message, onRetry }) {
   return <section className="card">
     <p className="inline-alert error rg-error" role="alert">{message}
       {onRetry && <button type="button" className="text-button" onClick={onRetry}>重试</button>}
@@ -631,7 +650,7 @@ export function DeleteRuleDialog({
     setBusy(true)
     setError('')
     try {
-      const response = await sessionFetch(path, { method: 'DELETE' })
+      const response = await sessionFetch(path, { method: 'DELETE', ...POLICY_ACCESS })
       if (!response.ok) {
         const problem = await response.json().catch(() => null)
         throw new Error(problem?.error ?? ('删除失败 (' + response.status + ')'))
@@ -664,6 +683,7 @@ export function RebateCategoryDialog({
   useResource, api, categoryOptions, categoryError, rows = [], rule = null,
   initialErrors = {}, onClose, onSaved,
 }) {
+  ;({ api, useResource } = protectPolicyRequests({ api, useResource }))
   const formId = useId()
   const rateId = useId()
   const rateErrorId = useId()
@@ -788,7 +808,8 @@ export function RebateCategoryDialog({
   </Modal>
 }
 
-function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOptions, categoryError, setNotice }) {
+export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOptions, categoryError, setNotice }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const resource = useResource('/admin/rebate-rules?scope=category')
   const rows = Array.isArray(resource.value) ? resource.value : []
   const filters = useRuleFilters(rows, rule => [
@@ -891,6 +912,7 @@ function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOptions, 
 export function RebateCustomerDialog({
   useResource, api, rows = [], types = [], rule = null, initialErrors = {}, onClose, onSaved,
 }) {
+  ;({ api, useResource } = protectPolicyRequests({ api, useResource }))
   const formId = useId()
   const customerId = useId()
   const productId = useId()
@@ -1112,6 +1134,7 @@ export function RebateCustomerDialog({
 }
 
 export function CustomerRebatePanel({ useResource, api, sessionFetch, types, setNotice }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const allResource = useResource('/admin/rebate-rules?scope=customer_all')
   const productResource = useResource('/admin/rebate-rules?scope=customer_product')
   const rows = [
@@ -1231,7 +1254,8 @@ export function CustomerRebatePanel({ useResource, api, sessionFetch, types, set
  * 返利种类设置
  * ------------------------------------------------------------------ */
 
-function RebateTypesPanel({ useResource, api, typesResource, setNotice }) {
+export function RebateTypesPanel({ useResource, api, typesResource, setNotice }) {
+  ;({ api, useResource } = protectPolicyRequests({ api, useResource }))
   const categoryResource = useResource('/admin/rebate-rules?scope=category')
   const allResource = useResource('/admin/rebate-rules?scope=customer_all')
   const productResource = useResource('/admin/rebate-rules?scope=customer_product')
@@ -1444,7 +1468,7 @@ export function GiftSplitFields({ split = [], total = 0, errors = {}, options = 
 }
 
 export function TierFields({ useResource, api, productId, tiers, errors = {}, onChange, splitTypes = null,
-  onToggleSplit = null, splitTypesOverride = null }) {
+  onToggleSplit = null, splitTypesOverride = null, busy = false }) {
   const base = useId()
   const unitNames = useUnitNames(api, [productId, ...tiers.map(tier => tier.gift_product?.id)])
   const effectiveSplitTypes = splitTypesOverride ?? splitTypes
@@ -1465,7 +1489,8 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
       ? { ...tier, gift_product: choice, gift_unit_id: '' }
       : tier))
   }
-  return <div className="rg-tiers">
+  // fieldset disabled 会禁用内部全部表单控件（含档案选择与档位删除），保存期间避免并发改档位。
+  return <fieldset className="rg-tiers rg-tier-fieldset" disabled={busy || undefined} aria-busy={busy || undefined}>
     <div className="rg-tier-head">
       <h3>搭赠档位</h3>
       <span className="rg-note">最多 {MAX_TIERS} 档，当前 {tiers.length} 档</span>
@@ -1576,7 +1601,7 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
       {tiers.length >= MAX_TIERS && <span className="rg-note">已达 {MAX_TIERS} 档上限。</span>}
     </div>
     <p className="rg-note">多个档位同时达标时，仅使用买入门槛最高的一档。</p>
-  </div>
+  </fieldset>
 }
 
 /**
@@ -1591,7 +1616,7 @@ export function useGiftSplitTypes(fetch) {
   useEffect(() => {
     let active = true
     setState(previous => ({ ...previous, loading: true, error: '' }))
-    fetch('/business-type-options' + (refresh > 0 ? '?refresh=1' : ''))
+    fetch('/business-type-options' + (refresh > 0 ? '?refresh=1' : ''), undefined, 'GET', { access: 'optional' })
       .then(payload => {
         if (active) setState({ ...giftSplitTypesState(payload), retry: () => setRefresh(value => value + 1) })
       })
@@ -1606,7 +1631,7 @@ export function useGiftSplitTypes(fetch) {
   return state
 }
 
-function toggleSplit(tier, enable, firstOption = '') {
+export function toggleSplit(tier, enable, firstOption = '') {
   if (enable) return Array.isArray(tier.split) && tier.split.length ? tier.split : [blankSplitSegment(firstOption)]
   return null
 }
@@ -1665,6 +1690,7 @@ export function GiftAllDialog({
   useResource, api, rows = [], rule = null, initialErrors = {}, onClose, onSaved, fetch = null,
   splitTypesOverride = null,
 }) {
+  ;({ api, useResource } = protectPolicyRequests({ api, useResource }))
   const formId = useId()
   const startsId = useId()
   const endsId = useId()
@@ -1803,7 +1829,8 @@ export function GiftAllDialog({
   </Modal>
 }
 
-function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustomer }) {
+export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustomer, onOpenCustomerPolicy }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const resource = useResource('/admin/gift-rules?scope=all')
   const rows = Array.isArray(resource.value) ? resource.value : []
   const unitNames = useUnitNames(api, rows.flatMap(rule => [
@@ -1833,6 +1860,7 @@ function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustome
         <p className="rg-note">{COPY.giftAllNote}</p>
         <p className="rg-note">{COPY.giftAllCover}
           <button type="button" className="text-button" onClick={onShowCustomer}>查看已设置客户搭赠</button>
+          {onOpenCustomerPolicy && ' 每一行的「按客户配置」会带着该商品跳到按客户配置，选好客户后即可在此商品上配置客户专属搭赠。'}
         </p>
       </div>
     </section>
@@ -1887,6 +1915,8 @@ function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustome
               <td><span>{rule.updated_by ?? '—'}</span><small>{dateTimeText(rule.updated_at)}</small></td>
               <td className="rg-actions-cell">
                 <button type="button" className="text-button" onClick={() => setEditing({ rule })}>编辑</button>
+                {onOpenCustomerPolicy && <button type="button" className="text-button"
+                  onClick={() => onOpenCustomerPolicy(rule.product_id, rule.product_name ?? ('商品 ' + rule.product_id))}>按客户配置</button>}
                 <button type="button" className="text-button danger-text" onClick={() => setDeleting(rule)}>删除</button>
               </td>
             </tr>)}
@@ -1914,6 +1944,7 @@ export function GiftCustomerDialog({
   useResource, api, rows = [], rule = null, initialErrors = {}, onClose, onSaved, fetch = null,
   splitTypesOverride = null,
 }) {
+  ;({ api, useResource } = protectPolicyRequests({ api, useResource }))
   const formId = useId()
   const startsId = useId()
   const endsId = useId()
@@ -2051,13 +2082,13 @@ export function GiftCustomerDialog({
             <input type="radio" name={formId + '-arrangement'} checked={arrangement === ARRANGEMENT_TIERS}
               onChange={() => change('no_auto_gift', false)} />
             <span><strong>按本页档位赠送</strong>
-              <small>生效期内由这里的档位接管该客户商品的自动搭赠。</small></span>
+              <small>生效期内与通用商品搭赠分别命中、可叠加；选择「不自动搭赠」会阻断通用档位。</small></span>
           </label>
           <label className={'rg-choice' + (arrangement === ARRANGEMENT_NONE ? ' is-active' : '')}>
             <input type="radio" name={formId + '-arrangement'} checked={arrangement === ARRANGEMENT_NONE}
               onChange={() => change('no_auto_gift', true)} />
             <span><strong>不自动搭赠</strong>
-              <small>明确约定该客户购买此商品时不参与任何自动搭赠。</small></span>
+              <small>明确约定该客户购买此商品时不参与任何自动搭赠，包括下方通用档位。</small></span>
           </label>
         </div>
         <p className="rg-note">{COPY.giftCustomerDisable}</p>
@@ -2094,6 +2125,7 @@ export function GiftCustomerDialog({
 }
 
 function GiftCustomerPanel({ useResource, api, sessionFetch, setNotice }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const resource = useResource('/admin/gift-rules?scope=customer')
   const rows = Array.isArray(resource.value) ? resource.value : []
   const unitNames = useUnitNames(api, rows.flatMap(rule => [
@@ -2217,6 +2249,7 @@ const GIFT_TABS = [
 export function RebateRulesPage({
   useResource, api, sessionFetch, identity, initialTab = 'customer',
 }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const [tab, setTab] = useState(initialTab)
   const [notice, setNotice] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
@@ -2259,6 +2292,7 @@ export function RebateRulesPage({
 export function GiftRulesPage({
   useResource, api, sessionFetch, identity, initialTab = 'customer',
 }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const [tab, setTab] = useState(initialTab)
   const [notice, setNotice] = useState('')
   const [reloadKey, setReloadKey] = useState(0)

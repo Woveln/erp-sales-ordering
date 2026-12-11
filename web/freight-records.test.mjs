@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { adoptConfirmText, customerDisplayName, manualRecordRow, productDisplayName,
+import { adoptConfirmText, createFreightRuleList, customerDisplayName, manualRecordRow, productDisplayName,
   recordTimeText, unknownName } from './src/freight-records.js'
 
+import { createPolicyActionGuard, createPolicyEditor, policySnapshot, refreshImportedPolicies } from './src/policy-editor-state.js'
+
 const money = cents => '¥' + (cents / 100).toFixed(2)
+const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
+const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+const freightPage = cents => ({ rates: [{ customer_id: 1, product_id: 2, unit_cents: cents }], previous_offset: null, next_offset: null })
 
 test('#25 运费清单用名称显示，缺失时明确「未知客户/商品（ID）」', () => {
   assert.equal(customerDisplayName({ customer_id: 1, customer_name: '禾川商贸（模拟）' }), '禾川商贸（模拟）')
@@ -40,4 +45,72 @@ test('#25 「设为规则」二次确认写清客户、商品与金额', () => {
   assert.match(text, /红糖馒头/)
   assert.match(text, /¥1\.20\/单位/)
   assert.match(text, /覆盖/)
+})
+
+test('P1-3 successful import waits for fresh 250-cent freight list before releasing page latch', async () => {
+  const gate = deferred(), calls = []
+  let reads = 0
+  const list = createFreightRuleList({ read: async path => { calls.push(path); return ++reads === 1 ? freightPage(120) : gate.promise } })
+  await list.reload('/admin/freight?customer_id=1&offset=0')
+  assert.equal(list.getSnapshot().page.rates[0].unit_cents, 120)
+  const oldRow = list.getSnapshot().page.rates[0]
+  const guard = createPolicyActionGuard()
+  guard.register('freight-management', { dirty: () => false, reload: () => list.reload() })
+  const release = guard.acquire('importing')
+  const afterImport = guard.reloadEditors().finally(release)
+  await flush()
+  assert.equal(guard.getSnapshot().phase, 'importing')
+  assert.equal(list.getSnapshot().phase, 'loading')
+  assert.equal(list.getSnapshot().page, null, 'old row cannot prefill the edit form')
+  assert.equal(list.currentRule(oldRow), null)
+  assert.equal(guard.acquire('saving'), null)
+  gate.resolve(freightPage(250))
+  assert.equal(await afterImport, true)
+  assert.equal(guard.getSnapshot().phase, 'idle')
+  assert.equal(list.getSnapshot().page.rates[0].unit_cents, 250)
+  assert.equal(list.currentRule(oldRow).unit_cents, 250, 'even a delayed click resolves only the newly read price')
+  assert.deepEqual(calls, ['/admin/freight?customer_id=1&offset=0', '/admin/freight?customer_id=1&offset=0'])
+})
+
+test('P1-3 failed post-import freight read keeps stale rows unavailable until explicit retry succeeds', async () => {
+  let fail = false
+  const list = createFreightRuleList({ read: async () => { if (fail) throw new Error('GET failed'); return freightPage(fail === null ? 250 : 120) } })
+  await list.reload('/admin/freight?offset=0')
+  fail = true
+  assert.equal(await list.reload(), false)
+  assert.equal(list.getSnapshot().phase, 'error'); assert.equal(list.getSnapshot().page, null)
+  assert.equal(list.getSnapshot().error, 'GET failed')
+  fail = null
+  assert.equal(await list.reload(), true)
+  assert.equal(list.getSnapshot().phase, 'ready'); assert.equal(list.getSnapshot().error, '')
+  assert.equal(list.getSnapshot().page.rates[0].unit_cents, 250)
+})
+
+test('P1-3 freight late old-filter responses cannot restore a stale import list, incomplete reads fail closed', async () => {
+  const old = deferred(), fresh = deferred()
+  let calls = 0
+  const list = createFreightRuleList({ read: () => ++calls === 1 ? old.promise : fresh.promise })
+  const a = list.reload('/admin/freight?customer_id=1'), b = list.reload('/admin/freight?customer_id=2')
+  fresh.resolve(freightPage(250)); assert.equal(await b, true)
+  old.resolve(freightPage(120)); assert.equal(await a, false)
+  assert.equal(list.getSnapshot().page.rates[0].unit_cents, 250)
+  const incomplete = createFreightRuleList({ read: async () => ({}) })
+  assert.equal(await incomplete.reload('/admin/freight'), false)
+  assert.match(incomplete.getSnapshot().error, /不完整/)
+})
+
+test('P1-3 list refresh does not cause a second destructive reload of the unified editor snapshot', async () => {
+  let reads = 0, listSignals = 0
+  const editor = createPolicyEditor({ contextKey: '1/all', read: async () => {
+    reads++
+    return policySnapshot({ rebates: [{ id: 1, type_id: 1, rate_bps: reads === 1 ? 400 : 800, version: reads }] })
+  } })
+  await editor.reload()
+  const guard = createPolicyActionGuard()
+  guard.register('editor', { dirty: () => false, reload: () => editor.reload({ discard: true }) })
+  const release = guard.acquire('importing')
+  assert.equal(await refreshImportedPolicies(guard, () => { listSignals++ }), true)
+  release()
+  assert.equal(reads, 2); assert.equal(listSignals, 1)
+  assert.equal(editor.getSnapshot().draft.rebates[0].value, '8')
 })

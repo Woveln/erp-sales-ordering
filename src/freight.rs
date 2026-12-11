@@ -189,6 +189,59 @@ fn rate_view(rate: Rate, names: Option<&Names>) -> RateView {
     }
 }
 
+/// 连接级运费写入：供组合保存与其它同连接批写入复用，upsert 语义与单条接口一致。
+pub(super) async fn upsert_unit_cents(
+    conn: &mut SqliteConnection,
+    customer_id: i64,
+    product_id: i64,
+    unit_cents: i64,
+) -> Result<()> {
+    if !rules::valid_id(customer_id) || !rules::valid_id(product_id) {
+        return Err(Error::bad("请选择有效的智邦客户和商品"));
+    }
+    if !(0..=1_000_000).contains(&unit_cents) {
+        return Err(Error::bad("每单位运费须为 0 至 10000 元"));
+    }
+    sqlx::query(
+        "INSERT INTO customer_product_freight(customer_id, product_id, unit_cents) VALUES (?,?,?)
+         ON CONFLICT(customer_id,product_id) DO UPDATE SET unit_cents=excluded.unit_cents",
+    )
+    .bind(customer_id)
+    .bind(product_id)
+    .bind(unit_cents)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// 读当前运费金额：组合保存用它比对 `expected_unit_cents`，`None` 表示该坐标不存在。
+pub(super) async fn current_unit_cents(
+    conn: &mut SqliteConnection,
+    customer_id: i64,
+    product_id: i64,
+) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT unit_cents FROM customer_product_freight WHERE customer_id=? AND product_id=?",
+    )
+    .bind(customer_id)
+    .bind(product_id)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// 组合保存回填的运费视图：名称一律留空，由前端按已有目录/标签展示，
+/// 避免在事务提交后为一次应答再访问 Bridge。
+pub(super) fn stored_view(customer_id: i64, product_id: i64, unit_cents: i64) -> RateView {
+    rate_view(
+        Rate {
+            customer_id,
+            product_id,
+            unit_cents,
+        },
+        None,
+    )
+}
+
 pub(super) async fn for_customer(
     conn: &mut SqliteConnection,
     customer_id: i64,

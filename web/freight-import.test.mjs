@@ -1,10 +1,52 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  canPreviewImport, importLineNumber, importResultErrors, importResultText, importRowCustomer,
+  canPreviewImport, createFreightImportOperation, importLineNumber, importResultErrors, importResultText, importRowCustomer,
   importRowPrice, importRowProduct, importRowSkipNote, importRowSkipped, importSkipNote,
   importStatusClass, importStatusLabel, importSummaryText,
 } from './src/freight-import.js'
+
+import { createPolicyActionGuard } from './src/policy-editor-state.js'
+const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
+const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+
+for (const route of ['initial preview', 'overwrite preview', 'confirmation']) test('P2-1 ' + route + ' holds page latch and prevents concurrent save/navigation', async () => {
+  const guard = createPolicyActionGuard(), gate = deferred(), busy = []
+  const operation = createFreightImportOperation({ canRun: () => true, beforeCommit: () => guard.guardPolicyAction('运费操作'),
+    acquire: guard.acquire, onBusyChange: value => busy.push(value) })
+  let requests = 0
+  const phase = route === 'confirmation' ? 'importing' : 'previewing'
+  const run = () => operation.run(phase, async () => { requests++; await gate.promise; return true })
+  const a = run(), b = run()
+  await flush()
+  assert.equal(requests, 1); assert.equal(operation.isPending(), true)
+  assert.equal(guard.getSnapshot().phase, phase)
+  assert.equal(guard.acquire('saving'), null)
+  assert.equal(await guard.guardPolicyAction('切换导入类型'), false)
+  assert.equal(guard.canLeave('leave'), false)
+  gate.resolve()
+  assert.equal(await a, true); assert.equal(await b, false)
+  assert.deepEqual(busy, [true, false]); assert.equal(operation.isPending(), false)
+  assert.equal(guard.getSnapshot().phase, 'idle')
+})
+
+test('P2-1 preview refuses dirty cancellation, releases latch after failure and rechecks after guard await', async () => {
+  let allowed = false, requests = 0, runnable = true
+  const guard = createPolicyActionGuard({ confirmDiscard: () => allowed })
+  guard.register('editor', { dirty: () => true, reload: async () => true })
+  const operation = createFreightImportOperation({ canRun: () => runnable, beforeCommit: () => guard.guardPolicyAction('preview'),
+    acquire: guard.acquire, onBusyChange: () => {} })
+  assert.equal(await operation.run('previewing', () => requests++), false); assert.equal(requests, 0)
+  allowed = true
+  await assert.rejects(operation.run('previewing', async () => { throw new Error('preview failed') }), /preview failed/)
+  assert.equal(guard.getSnapshot().phase, 'idle'); assert.equal(operation.isPending(), false)
+  const gate = deferred()
+  const afterAwait = createFreightImportOperation({ canRun: () => runnable, beforeCommit: () => gate.promise,
+    acquire: guard.acquire, onBusyChange: () => {} })
+  const pending = afterAwait.run('previewing', () => requests++)
+  runnable = false; gate.resolve(true)
+  assert.equal(await pending, false); assert.equal(requests, 0)
+})
 
 test('导入状态映射：五种状态各有中文标签与 badge 类，未知状态不崩', () => {
   const cases = [['new', '新增'], ['update', '更新'], ['unchanged', '无变化'], ['conflict', '冲突'], ['error', '错误']]

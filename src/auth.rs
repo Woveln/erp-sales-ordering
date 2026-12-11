@@ -411,11 +411,117 @@ pub(super) async fn private_api(
         && response.status() == StatusCode::UNAUTHORIZED
         && let Some(id) = id
     {
+        // 普通 401 只撤销请求携带的会话，晚到响应不能清除后来登录的 Cookie。
         state.auth.sessions.lock().await.remove(&id);
-        return state.auth.response(None, response);
     }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn business_401_revokes_only_its_request_session_without_clearing_cookies() {
+        let auth = Auth::new(String::new(), false);
+        let identity = Identity {
+            username: "session-test-admin".into(),
+            token: None,
+            admin: true,
+            review_finance: false,
+            access: Default::default(),
+        };
+        let rejected = auth.issue(identity.clone()).await;
+        let active = auth.issue(identity).await;
+        let state = AppState {
+            db: sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap(),
+            catalog: crate::Catalog::Demo,
+            auth: auth.clone(),
+            order_number_prefix: "SO-".into(),
+        };
+        let router = axum::Router::new()
+            .route(
+                "/api/business",
+                axum::routing::get(|_: Identity| async { StatusCode::UNAUTHORIZED }),
+            )
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                private_api,
+            ))
+            .with_state(state);
+        let response = router
+            .oneshot(
+                Request::get("/api/business")
+                    .header(header::COOKIE, format!("{COOKIE}={rejected}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let sessions = auth.sessions.lock().await;
+        assert!(!sessions.contains_key(&rejected));
+        assert!(sessions.contains_key(&active));
+    }
+
+    #[tokio::test]
+    async fn invalid_or_expired_sessions_are_rejected_without_clearing_cookies() {
+        let auth = Auth::new(String::new(), false);
+        let identity = Identity {
+            username: "session-test-admin".into(),
+            token: None,
+            admin: true,
+            review_finance: false,
+            access: Default::default(),
+        };
+        let expired = auth.issue(identity.clone()).await;
+        let active = auth.issue(identity).await;
+        auth.sessions.lock().await.get_mut(&expired).unwrap().0 = Instant::now();
+        let expired_cookie = format!("{COOKIE}={expired}");
+        let unknown_cookie = format!("{COOKIE}={}", Uuid::new_v4());
+        let router = crate::app(
+            AppState {
+                db: sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap(),
+                catalog: crate::Catalog::Demo,
+                auth: auth.clone(),
+                order_number_prefix: "SO-".into(),
+            },
+            std::path::PathBuf::new(),
+        );
+
+        for cookie in [
+            None,
+            Some("sales_session=invalid"),
+            Some(unknown_cookie.as_str()),
+            Some(expired_cookie.as_str()),
+        ] {
+            for uri in ["/api/auth/session", "/api/orders"] {
+                let mut request = Request::get(uri);
+                if let Some(cookie) = cookie {
+                    request = request.header(header::COOKIE, cookie);
+                }
+                let response = router
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+                assert!(
+                    !response.headers().contains_key(header::SET_COOKIE),
+                    "{uri}"
+                );
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
+        let sessions = auth.sessions.lock().await;
+        assert!(!sessions.contains_key(&expired));
+        assert!(sessions.contains_key(&active));
+    }
 }

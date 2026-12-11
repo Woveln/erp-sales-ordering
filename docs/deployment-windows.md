@@ -157,7 +157,7 @@ env:
   - name: SALES_COOKIE_SECURE
     value: '1'
   # 智邦地址指向本地 zhibang-bridge。未配置时服务启动失败；
-  # 也可以先由管理员在网页“系统设置 → 智邦连接”保存。
+  # 也可以先由管理员在网页“系统管理 → 智邦设置 → 智邦连接”保存。
   - name: ZHIBANG_URL
     value: 'http://127.0.0.1:3096'
   # 可选：Bridge 设置了 ZB_ACCESS_TOKEN 时填写，值须与其一致
@@ -173,7 +173,7 @@ env:
 
 `SALES_CATALOG=zhibang`、`ZHIBANG_URL` 和 `ZHIBANG_CATALOG_FIELDS` 是生产连接的基础配置：`ZHIBANG_URL` 必须指向 zhibang-bridge 服务地址，也可先由管理员在网页保存；两者都没有时服务启动失败。所有档案、合同回查和发货读取以 Bridge 网关身份发出，`ZHIBANG_BRIDGE_TOKEN` 须与 Bridge 的 `ZB_ACCESS_TOKEN` 相同，未启用访问令牌时留空。需要 Bridge 取价镜像时，`ZHIBANG_CATALOG_FIELDS` 还必须映射整数 `unit_id`。合同写入还需要按该实例设置 `ZHIBANG_CONTRACT_LIST_FIELDS`、`ZHIBANG_CONTRACT_POLICY_FIELDS` 和 `ZHIBANG_CONTRACT_WRITE`。未设置合同写入配置时，员工不能通过本系统新增智邦合同。
 
-账号角色和客户绑定不再通过环境变量配置：管理员登录后在「系统设置 → 人员管理」添加账号并选择管理员、审核财务或客户订货角色，角色写入数据库 `accounts` 表，修改立即生效。未登记的员工使用本人智邦账号登录后按员工权限运行。后台档案读取使用 Bridge 网关身份，不在开单侧使用智邦连接账号；普通员工仍使用本人智邦账号登录应用，该会话只用于提交合同。不要把员工个人密码放进 WinSW 配置。
+账号角色和客户绑定不再通过环境变量配置：管理员登录后在「系统管理 → 人员管理」添加账号并选择管理员、审核财务或客户订货角色，角色写入数据库 `accounts` 表，修改立即生效。未登记的员工使用本人智邦账号登录后按员工权限运行。后台档案读取使用 Bridge 网关身份，不在开单侧使用智邦连接账号；普通员工仍使用本人智邦账号登录应用，该会话只用于提交合同。不要把员工个人密码放进 WinSW 配置。
 
 修改服务 YAML 后，通过 WinSW 重启服务即可读取新的环境变量。每次修改后检查 YAML 结构，并再次验证客户、商品、单位和价格映射。
 
@@ -187,7 +187,7 @@ cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --i
 
 需要按发布模式试运行时，加 `--release`：xtask 会先构建前端，再编译并启动发布版。
 
-程序提示隐藏输入本地管理员密码。打开页面后以本地 `admin` 登录，在「系统设置 → 智邦连接」保存 zhibang-bridge 的服务地址；如需取价镜像，确认商品档案映射了整数 `unit_id`。使用发布包时，在解压目录直接执行等效命令：
+程序提示隐藏输入本地管理员密码。打开页面后以本地 `admin` 登录，在「系统管理 → 智邦设置 → 智邦连接」保存 zhibang-bridge 的服务地址；如需取价镜像，确认商品档案映射了整数 `unit_id`。使用发布包时，在解压目录直接执行等效命令：
 
 ```text
 ./sales-ordering.exe --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --insecure-http
@@ -273,8 +273,8 @@ if ($LASTEXITCODE -ne 0) { throw 'SQLite 备份失败' }
 | 查看服务状态 | WinSW `status` 命令或 Windows“服务”管理器 |
 | 查看启动错误 | `C:\ProgramData\YdSales\logs` 和事件查看器“应用程序”日志 |
 | 修改智邦根地址或档案映射 | 修改受限访问的 WinSW YAML，执行服务重启，再做档案与报价验证 |
-| 修改员工角色、审核财务授权或客户账号 | 管理员在「系统设置 → 人员管理」修改，立即生效，无需重启服务 |
-| 修改规则 | 使用应用中的“返利与搭赠规则”页面，由管理员操作 |
+| 修改员工角色、审核财务授权或客户账号 | 管理员在「系统管理 → 人员管理」修改，立即生效，无需重启服务 |
+| 修改规则 | 使用应用中的「优惠与规则」页面，由管理员操作 |
 | 备份业务数据 | 使用 SQLite Online Backup，并核实备份结果 |
 | 变更 HTTPS 域名、证书或入口认证 | 由企业网关或 IIS 管理员处理 |
 

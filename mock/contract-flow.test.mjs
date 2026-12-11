@@ -2353,3 +2353,275 @@ test('only normal business type lines earn rebate and gifts on the contract', {
     }
   }
 })
+
+// item 54：一次 `PUT /api/admin/customer-policies/1` 建好「客户商品返利 + 拆分搭赠 + 每单位运费」，
+// 再由真实 Bridge 写合同、Mock 详情逐行核对 4102/4089/金额/返利/运费与「运费参考」；
+// 顺带覆盖堆叠、门槛未达走通用、停用恢复、不自动搭赠阻断和选项拒绝的同批原子性。
+test('unified customer policy writes rebate, split gift and freight in one transaction', {
+  skip: skipFullRun,
+}, async () => {
+  // 一个账号覆盖两件事：mock 既是本地管理员（组合保存要管理员），也有智邦合同写入权限。
+  // 登录接口限制每分钟 30 次，全量套件跑得快时最后几个用例可能撞上 429，这里短暂退避重试。
+  let login = null
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    login = await http(sales, '/api/auth/login',
+      { username: 'mock', password: 'mock-password' })
+    if (login.status !== 429) break
+    await new Promise(resolve => setTimeout(resolve, 2000))
+  }
+  assert.equal(login.status, 200, JSON.stringify(login.body))
+  const admin = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const staff = admin
+  const adminApi = (path, data) => ok(sales, '/api' + path, data, admin).then(result => result.body)
+  const api = (path, data) => ok(sales, '/api' + path, data, staff).then(result => result.body)
+  const putPolicy = body => http(sales, '/api/admin/customer-policies/1', body, admin, 'PUT')
+  const stamp = rule => ({ id: rule.id, version: rule.version, updated_at: rule.updated_at })
+  const giftValue = ({ buyQuantity = 10, enabled = true, noAutoGift = false } = {}) => ({
+    no_auto_gift: noAutoGift, enabled, starts_on: null, ends_on: null,
+    tiers: noAutoGift ? [] : [{
+      buy_quantity: buyQuantity, gift_product_id: 1, gift_quantity: 2, label: '聚合买10送2',
+      repeat: false,
+      split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }],
+    }],
+  })
+  const rebateValue = rateBps => ({
+    rate_bps: rateBps, per_unit_cents: null, enabled: true, starts_on: null, ends_on: null,
+  })
+  const orderInput = (quantity, items, remark) => ({
+    request_id: randomUUID(), customer_id: 1,
+    header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+    freight_mode: '公司承担客户代付',
+    items: items ?? [{ product_id: 1, quantity }],
+    remark: remark ?? '聚合保存三层联调',
+    logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
+  })
+
+  // 清理可能的遗留坐标并恢复「所有客户买 10 箱赠 2 箱」种子规则，保证堆叠基线可复现。
+  for (const row of await adminApi('/admin/rebate-rules?scope=customer_product')) {
+    if (row.customer_id === 1 && row.product_id === 1) {
+      assert.equal((await http(sales, '/api/admin/rebate-rules/' + row.id, undefined, admin, 'DELETE')).status, 204)
+    }
+  }
+  for (const row of await adminApi('/admin/gift-rules?scope=customer')) {
+    if (row.customer_id === 1 && row.product_id === 1) {
+      assert.equal((await http(sales, '/api/admin/gift-rules/' + row.id, undefined, admin, 'DELETE')).status, 204)
+    }
+  }
+  await http(sales, '/api/admin/freight/1/1', undefined, admin, 'DELETE')
+  await adminApi('/admin/gift-rules', {
+    scope: 'all', product_id: 1, enabled: true,
+    tiers: [{ buy_quantity: 10, gift_product_id: 1, gift_quantity: 2,
+      label: '买 10 箱赠 2 箱', repeat: true }],
+  })
+  // 原种子也允许任意客户退订，这里确保通用档存在且未拆分。
+
+  let rebateStamp = null
+  let giftStamp = null
+  try {
+    const created = await putPolicy({
+      product_id: 1,
+      rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: null, value: rebateValue(200) }],
+      gift: { op: 'save', expected: null, value: giftValue() },
+      freight: { expected_unit_cents: null, unit_cents: 125 },
+    })
+    assert.equal(created.status, 200, JSON.stringify(created.body))
+    assert.equal(created.body.customer_id, 1)
+    assert.equal(created.body.product_id, 1)
+    assert.equal(created.body.rebates.length, 1)
+    assert.equal(created.body.rebates[0].rule.version, 1)
+    assert.equal(created.body.rebates[0].rule.rate_bps, 200)
+    assert.equal(created.body.gift.version, 1)
+    assert.equal(created.body.gift.tiers[0].split.length, 2)
+    assert.equal(created.body.freight.unit_cents, 125)
+    rebateStamp = stamp(created.body.rebates[0].rule)
+    giftStamp = stamp(created.body.gift)
+
+    // 试算：客户拆分档（同品 10 送 2，1 赠送 + 1 促销）与通用档（10 送 2）叠加成 3 行赠品。
+    const quote = await api('/quote', orderInput(10))
+    const gifts = quote.lines.filter(line => line.gift)
+    assert.equal(quote.total_cents, 92000, JSON.stringify(quote.lines))
+    assert.equal(quote.rebate_cents, 1840)
+    assert.deepEqual(gifts.map(line => line.quantity), [1, 1, 2], JSON.stringify(gifts))
+    assert.deepEqual(gifts.map(line => line.business_type), ['赠送', '促销', undefined])
+    assert.deepEqual(gifts.map(line => line.policy), ['聚合买10送2', '聚合买10送2', '买 10 箱赠 2 箱'])
+    assert(gifts.every(line => line.price_cents === 0))
+    // 运费按每个商品行（含赠品）各自取客户商品运费：125 分 × (10 + 1 + 1 + 2)。
+    assert.equal(quote.freight_cents, 1750, JSON.stringify(quote.lines.map(line => [line.quantity, line.freight_cents])))
+    assert.equal(quote.total_cents, 92000)
+    assert.equal(quote.freight_mode, '公司承担客户代付')
+
+    const { order } = await api('/orders', { ...orderInput(10), expected: quote })
+    const first = await http(sales, '/api/orders/' + order.id + '/actions', 'approve', staff)
+    const linked = first.status === 409
+      ? (await api('/orders/' + order.id + '/actions', 'approve')).order
+      : first.body.order
+    assert.equal(linked?.state, 'approved', JSON.stringify({ status: first.status, body: first.body }))
+    const saved = await api('/orders/' + order.id)
+    assert.equal(saved.snapshot.rebate_cents, 1840)
+    assert.equal(saved.snapshot.freight_cents, 1750)
+    assert.deepEqual(saved.snapshot.lines.filter(line => line.gift).map(line => line.business_type),
+      ['赠送', '促销', undefined])
+
+    const preview = await api('/orders/' + order.id + '/contract-preview')
+    assert.equal(preview.contract.Extras, undefined)
+    assert.equal(preview.contract[mockContractFields.rebateAmount], 18.4)
+    assert.equal(preview.contract[mockContractFields.freightAmount], 17.5)
+    assert.equal(preview.contract[mockContractFields.freightMode], '公司承担客户代付')
+    assert.match(preview.contract[mockContractFields.giftSummary], /搭赠 3 行/)
+
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:unifiedpolicy' },
+    ] })).body.header.session
+    const detail = (await ok(mock, paths.contractDetail,
+      { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+    assert.equal(detail.Money1, 920)
+    assert.equal(detail[mockContractFields.rebateAmount], 18.4)
+    assert.equal(detail[mockContractFields.freightAmount], 17.5)
+    assert.equal(detail[mockContractFields.freightMode], '公司承担客户代付')
+    const rows = detail.contractlist
+    assert.equal(rows.length, 4, JSON.stringify(rows))
+    const normal = rows.find(row => row.sysIcusIInheritIdIidI4102 === '正常')
+    const giftRows = rows.filter(row => row !== normal)
+    assert.ok(normal, JSON.stringify(rows))
+    assert.equal(normal.sysIcusIInheritIdIidI4089, '正常返利')
+    assert.equal(normal.sysIcusIInheritIdIidI4092, '1.84')
+    assert.equal(normal.sysIcusIInheritIdIidI4093, '18.40')
+    assert.equal(normal.sysIcusIInheritIdIidI4090, '1.25')
+    assert.equal(normal.sysIcusIInheritIdIidI4091, '12.50')
+    assert.deepEqual(giftRows.map(row => row.sysIcusIInheritIdIidI4102).sort(),
+      ['促销', '赠送', '赠送'], JSON.stringify(giftRows))
+    assert.deepEqual(giftRows.map(row => row.sysIcusIInheritIdIidI4089).sort(),
+      ['买 10 箱赠 2 箱', '聚合买10送2', '聚合买10送2'], JSON.stringify(giftRows))
+    for (const row of giftRows) {
+      assert.equal(Number(row.priceAfterTax), 0, JSON.stringify(row))
+      assert.equal(row.sysIcusIInheritIdIidI4092, '0.00', JSON.stringify(row))
+      assert.equal(row.sysIcusIInheritIdIidI4093, '0.00', JSON.stringify(row))
+      // 赠品同样按赠品商品 ID 计运费：每行 1.25 分/箱，通用档 2 箱合计 2.50。
+      assert.equal(row.sysIcusIInheritIdIidI4090, '1.25', JSON.stringify(row))
+      assert.equal(row.sysIcusIInheritIdIidI4091,
+        Number(row.num1) === 2 ? '2.50' : '1.25', JSON.stringify(row))
+      assert.equal(row.sysIcusIInheritIdIidI4088, '公司承担客户代付', JSON.stringify(row))
+    }
+    // 合同头「运费参考」= 整单运费（17.50），不进入合同金额。
+    assert.equal(Math.round(detail.Money1 * 100), quote.total_cents)
+
+    // 明确输入 0：有效零价规则，整单（含赠品）运费归零。
+    const zero = await putPolicy({
+      product_id: 1, freight: { expected_unit_cents: 125, unit_cents: 0 },
+    })
+    assert.equal(zero.status, 200, JSON.stringify(zero.body))
+    assert.equal(zero.body.freight.unit_cents, 0)
+    assert.equal((await api('/quote', orderInput(10))).freight_cents, 0)
+    const restored = await putPolicy({
+      product_id: 1, freight: { expected_unit_cents: 0, unit_cents: 125 },
+    })
+    assert.equal(restored.body.freight.unit_cents, 125)
+
+    // 行手填运费覆盖规则：正品行 300 分/件，赠品行仍按客户商品运费 125。
+    const manual = await api('/quote', orderInput(10,
+      [{ product_id: 1, quantity: 10, freight_unit_cents: 300 }]))
+    assert.equal(manual.lines.find(line => !line.gift).freight_source, 'manual')
+    assert.equal(manual.freight_cents, 3000 + 125 * 4, JSON.stringify(manual.lines))
+
+    // 门槛未达仍走通用档：客户档门槛调到 20 后，买 10 只剩通用档 1 行赠品。
+    const raised = await putPolicy({
+      product_id: 1, gift: { op: 'save', expected: giftStamp, value: giftValue({ buyQuantity: 20 }) },
+    })
+    assert.equal(raised.status, 200, JSON.stringify(raised.body))
+    giftStamp = stamp(raised.body.gift)
+    let current = await api('/quote', orderInput(10))
+    assert.deepEqual(current.lines.filter(line => line.gift).map(line => line.quantity), [2])
+    assert.equal(current.lines.find(line => line.gift).policy, '买 10 箱赠 2 箱')
+    const lowered = await putPolicy({
+      product_id: 1, gift: { op: 'save', expected: giftStamp, value: giftValue() },
+    })
+    assert.equal(lowered.status, 200, JSON.stringify(lowered.body))
+    giftStamp = stamp(lowered.body.gift)
+
+    // 停用保留原档并退出计算：通用档照常；重新启用后拆分档恢复。
+    const disabled = await putPolicy({
+      product_id: 1, gift: { op: 'save', expected: giftStamp, value: giftValue({ enabled: false }) },
+    })
+    assert.equal(disabled.status, 200, JSON.stringify(disabled.body))
+    giftStamp = stamp(disabled.body.gift)
+    current = await api('/quote', orderInput(10))
+    assert.deepEqual(current.lines.filter(line => line.gift).map(line => line.policy), ['买 10 箱赠 2 箱'])
+    const reenabled = await putPolicy({
+      product_id: 1, gift: { op: 'save', expected: giftStamp, value: giftValue() },
+    })
+    assert.equal(reenabled.status, 200, JSON.stringify(reenabled.body))
+    giftStamp = stamp(reenabled.body.gift)
+    current = await api('/quote', orderInput(10))
+    assert.equal(current.lines.filter(line => line.gift).length, 3)
+
+    // 不自动搭赠：整组阻断，通用档也不再生效。
+    const blocked = await putPolicy({
+      product_id: 1, gift: {
+        op: 'save', expected: giftStamp, value: giftValue({ noAutoGift: true }),
+      },
+    })
+    assert.equal(blocked.status, 200, JSON.stringify(blocked.body))
+    giftStamp = stamp(blocked.body.gift)
+    current = await api('/quote', orderInput(10))
+    assert.deepEqual(current.lines.filter(line => line.gift), [])
+    // 删除客户规则后回到通用档。
+    const removed = await putPolicy({
+      product_id: 1, gift: { op: 'delete', expected: giftStamp },
+    })
+    assert.equal(removed.status, 200, JSON.stringify(removed.body))
+    assert.equal(removed.body.gift, null)
+    current = await api('/quote', orderInput(10))
+    assert.deepEqual(current.lines.filter(line => line.gift).map(line => line.policy), ['买 10 箱赠 2 箱'])
+
+    // 选项不在智邦当前可选项内：整批 400 定位 gift，同批返利/运费一条不改。
+    //（降级无缓存时拒绝启用由 src/tests.rs 的单连接池用例覆盖。）
+    const rejected = await putPolicy({
+      product_id: 1,
+      rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: rebateStamp,
+        value: rebateValue(300) }],
+      gift: { op: 'save', expected: null, value: {
+        no_auto_gift: false, enabled: true, starts_on: null, ends_on: null,
+        tiers: [{ buy_quantity: 10, gift_product_id: 1, gift_quantity: 2,
+          label: '失效选项拆分', repeat: false,
+          split: [{ quantity: 1, business_type: '赠送' },
+            { quantity: 1, business_type: '已失效类型' }] }],
+      } },
+      freight: { expected_unit_cents: 125, unit_cents: 0 },
+    })
+    assert.equal(rejected.status, 400, JSON.stringify(rejected.body))
+    assert.equal(rejected.body.path, 'gift')
+    assert.match(String(rejected.body.error), /已失效类型/)
+    const rebates = await adminApi('/admin/rebate-rules?scope=customer_product')
+    assert.equal(rebates.length, 1)
+    assert.equal(rebates[0].version, 1)
+    assert.equal(rebates[0].rate_bps, 200)
+    assert.equal(rebates[0].id, rebateStamp.id)
+    const freightRows = await adminApi('/admin/freight?customer_id=1&product_id=1')
+    assert.equal(freightRows.rates.length, 1)
+    assert.equal(freightRows.rates[0].unit_cents, 125)
+    current = await api('/quote', orderInput(10))
+    assert.equal(current.rebate_cents, 1840)
+    assert.deepEqual(current.lines.filter(line => line.gift).map(line => line.policy), ['买 10 箱赠 2 箱'])
+  } finally {
+    if (rebateStamp) {
+      const removedRebate = await putPolicy({
+        product_id: 1, rebates: [{ type_id: 1, unit_id: null, op: 'delete', expected: rebateStamp }],
+      })
+      assert.equal(removedRebate.status, 200, JSON.stringify(removedRebate.body))
+    }
+    const gifts = await adminApi('/admin/gift-rules?scope=customer')
+    for (const row of gifts) {
+      if (row.customer_id === 1 && row.product_id === 1) {
+        await http(sales, '/api/admin/gift-rules/' + row.id, undefined, admin, 'DELETE')
+      }
+    }
+    assert.equal((await http(sales, '/api/admin/freight/1/1', undefined, admin, 'DELETE')).status, 204)
+    // 恢复演示种子规则（同坐标被本用例覆盖过），后续用例依赖「买 10 箱赠 2 箱」。
+    await adminApi('/admin/gift-rules', {
+      scope: 'all', product_id: 1, enabled: true,
+      tiers: [{ buy_quantity: 10, gift_product_id: 1, gift_quantity: 2,
+        label: '买 10 箱赠 2 箱', repeat: true }],
+    })
+  }
+})

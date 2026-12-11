@@ -2,6 +2,35 @@
 // 主数据缺失时明确写「未知客户（123）」；手动录入记录同样按这套口径呈现。
 // 抽成纯函数，便于 node --test 直接断言名称回退与金额口径。
 
+/** Awaitable list authority: stale prices are unavailable from READ_START through failure/retry. */
+export function createFreightRuleList({ read, initialPage = null }) {
+  let state = { path: null, page: initialPage, phase: initialPage ? 'ready' : 'loading', error: '' }
+  let serial = 0, abort = null, disposed = false
+  const listeners = new Set()
+  const publish = patch => { state = { ...state, ...patch }; listeners.forEach(fn => fn(state)) }
+  async function reload(path = state.path) {
+    if (disposed || !path) return false
+    const requestId = ++serial
+    abort?.abort(); abort = new AbortController()
+    publish({ path, page: null, phase: 'loading', error: '' })
+    try {
+      const page = await read(path, { signal: abort.signal })
+      if (disposed || requestId !== serial) return false
+      if (!Array.isArray(page?.rates)) throw new Error('运费规则清单读取不完整，请重试。')
+      publish({ page, phase: 'ready', error: '' })
+      return true
+    } catch (error) {
+      if (!disposed && requestId === serial) publish({ page: null, phase: 'error', error: error.message })
+      return false
+    }
+  }
+  return { getSnapshot: () => state, reload,
+    currentRule(row) { return state.phase === 'ready' ? state.page.rates.find(current =>
+      String(current.customer_id) === String(row.customer_id) && String(current.product_id) === String(row.product_id)) ?? null : null },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+    dispose() { disposed = true; abort?.abort(); listeners.clear() } }
+}
+
 const text = value => (typeof value === 'string' ? value.trim() : '')
 
 export function knownName(name) {

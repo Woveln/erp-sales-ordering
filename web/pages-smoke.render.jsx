@@ -5,13 +5,19 @@ import { PersonnelPage } from './src/personnel.jsx'
 import { PolicyImport } from './src/policy-import.jsx'
 import { ZhibangSettings, connectionTestText } from './src/zhibang-settings.jsx'
 import { OrderLinesTable } from './src/order-lines-table.jsx'
-import { OrderEditor } from './src/main.jsx'
+import { OrderEditor, Workspace } from './src/main.jsx'
 export { resourceErrorMessage } from './src/main.jsx'
 import { FALLBACK_BUSINESS_TYPES } from './src/line-business-types.js'
 import { AddLineDialog } from './src/order-line-dialog.jsx'
-import { Brand, SidebarToggle, WorkspaceNav } from './src/sidebar-nav.jsx'
-import { visibleNavigationGroups } from './src/navigation.js'
+import { Brand, SidebarToggle, WorkspaceHelpLink, WorkspaceNav } from './src/sidebar-nav.jsx'
+import { defaultPage, pageDeclaresTabs, pageTabs, pageTitle, resolvePage, resolveTab,
+  visibleNavigationItems } from './src/navigation.js'
+import { DraftBox, DraftList, draftEditorKey, draftCountText, draftBoxSummary } from './src/draft-box.jsx'
+import { CustomerPoliciesPage, CustomerPolicyPanel, ProductPolicyEditor, GeneralPolicyPanel, CustomerPolicyPanel as _CustomerPolicyPanel, RebateLinesEditor, GiftPolicySection, FreightPolicySection, PolicySourceSummary, AllProductsRebateEditor, buildPolicyPayload, applyRebateResponse, policyPathError, conflictDiffText, customerPolicyEntries, giftFormFromRule, giftSignature, parseMoneyCents, rebateCoordinate, rebateDraftFromRule, blankRebateDraft, ruleStateText, validateRebateDraft,
+  duplicateRebateCoordinates, policyConflictItems, nextRebateRowKey, POLICY_TABS } from './src/customer-policies.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
+import { createSingleFlight } from './src/session-refresh.js'
+import { createPolicyActionGuard, persistedRebateRule, rebateForm } from './src/policy-editor-state.js'
 import { ManualTermsSummary } from './src/manual-summary.jsx'
 import { OrderEntryHelp } from './src/order-entry-help.jsx'
 import { HelpManual, ManualImagePreview, manualTopicsFor } from './src/help-manual.jsx'
@@ -218,7 +224,7 @@ export function renderOrderEditorCopy() {
       ] },
     },
   }
-  return renderToString(<OrderEditor repeated={repeated} canDraft canManual customerId={null}
+  return renderToString(<OrderEditor canReadStaffOptions repeated={repeated} canDraft canManual customerId={null}
     onSaved={() => {}} />)
 }
 
@@ -237,7 +243,7 @@ export function renderOrderEditorDraftRestore() {
     header: { salesperson: '张三', business_type: '正常' },
     items: [restoreSourceLine], manual_terms: restoreManualTerms,
   } }
-  return renderToString(<OrderEditor draftEntry={draftEntry} canDraft canManual customerId={null}
+  return renderToString(<OrderEditor canReadStaffOptions draftEntry={draftEntry} canDraft canManual customerId={null}
     onSaved={() => {}} onCancel={() => {}} />)
 }
 
@@ -248,7 +254,7 @@ export function renderOrderEditorReturnedRestore() {
       freight_mode: '', header: { salesperson: '张三', business_type: '正常' },
       lines: [restoreSourceLine], manual_terms: restoreManualTerms,
     } }
-  return renderToString(<OrderEditor returned={returned} canManual customerId={null}
+  return renderToString(<OrderEditor canReadStaffOptions returned={returned} canManual customerId={null}
     onSaved={() => {}} onCancel={() => {}} />)
 }
 
@@ -444,8 +450,9 @@ function renderWorkspaceSidebar(collapsed, identity, labels) {
   return renderToString(<div className={workspaceClass(collapsed)}>
     <aside className="sidebar" id="workspace-nav-panel">
       <Brand collapsed={collapsed} onToggle={() => {}} />
-      <WorkspaceNav groups={visibleNavigationGroups(identity)} page="new" labels={labels}
+      <WorkspaceNav items={visibleNavigationItems(identity)} page="new" labels={labels}
         collapsed={collapsed} onNavigate={() => {}} />
+      <WorkspaceHelpLink page="new" collapsed={collapsed} onNavigate={() => {}} />
     </aside>
     <SidebarToggle collapsed={collapsed} onToggle={() => {}} />
   </div>)
@@ -508,20 +515,28 @@ const freightManualPage = {
 export function renderFreightManagement() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual') ? freightManualPage
     : String(path).startsWith('/admin/freight') ? freightRatePage : [], error: null, refresh: () => {} })
-  return renderToString(<FreightManagement api={api} useResource={useResource} />)
+  return renderToString(<FreightManagement api={api} useResource={useResource} initialPage={freightRatePage} />)
 }
 
 export function renderFreightManagementLegacyRecords() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual')
     ? { records: freightManualPage.entries } : String(path).startsWith('/admin/freight') ? freightRatePage : [],
     error: null, refresh: () => {} })
-  return renderToString(<FreightManagement api={api} useResource={useResource} />)
+  return renderToString(<FreightManagement api={api} useResource={useResource} initialPage={freightRatePage} />)
+}
+
+export function renderFreightManagementSeeded(seed = { customer_id: 1, product_id: 2 }) {
+  const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual')
+    ? { entries: [] } : String(path).startsWith('/admin/freight') ? { rates: [] } : [],
+    error: null, refresh: () => {} })
+  return renderToString(<FreightManagement embedded initialFilters={seed} initialPage={{ rates: [] }} api={api}
+    useResource={useResource} />)
 }
 
 export function renderFreightManagementEmpty() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight/manual') ? { records: [] }
     : String(path).startsWith('/admin/freight') ? { rates: [] } : [], error: null, refresh: () => {} })
-  return renderToString(<FreightManagement api={api} useResource={useResource} />)
+  return renderToString(<FreightManagement api={api} useResource={useResource} initialPage={{ rates: [] }} />)
 }
 
 /* #59 规则单位与默认入口 */
@@ -728,3 +743,184 @@ export function renderFreightImportPreviewOverwrite() {
   return renderToString(<FreightImportPreview rows={freightImportRows} summary={freightImportSummary}
     overwrite={true} />)
 }
+
+
+/* ---------- item 54：侧栏平铺、合并页 Tab 与草稿箱 ---------- */
+
+export function renderNavFor(identity, options = {}) {
+  return renderToString(<div className={workspaceClass(options.collapsed !== false)}>
+    <aside className="sidebar" id="workspace-nav-panel">
+      <Brand collapsed={options.collapsed !== false} onToggle={() => {}} />
+      <WorkspaceNav items={visibleNavigationItems(identity)} page={options.page ?? defaultPage(identity)}
+        labels={options.labels ?? {}} collapsed={options.collapsed !== false} onNavigate={() => {}} />
+      <WorkspaceHelpLink page={options.page ?? defaultPage(identity)} collapsed={options.collapsed !== false}
+        onNavigate={() => {}} />
+    </aside>
+  </div>)
+}
+
+export function renderWorkspaceFor(identity, initialPage = null, initialTab = null) {
+  return renderToString(<Workspace identity={identity} signOut={() => {}} notice=""
+    initialPage={initialPage} initialTab={initialTab} />)
+}
+
+export const navigationModel = { defaultPage, pageTabs, pageTitle, resolvePage, resolveTab, visibleNavigationItems }
+
+export function renderDraftListFor(state = {}) {
+  return renderToString(<DraftList drafts={state.drafts ?? null} error={state.error ?? ''}
+    loading={state.loading ?? false} busy={false} actionError={state.actionError ?? ''}
+    onRetry={() => {}} onContinue={() => {}} onDelete={() => {}} />)
+}
+
+export function renderDraftBoxFor(state = {}) {
+  return renderToString(<DraftBox open count={state.count ?? null} drafts={state.drafts ?? null}
+    error={state.error ?? ''} loading={state.loading ?? false} busy={false} actionError=""
+    onRetry={() => {}} onContinue={() => {}} onDelete={() => {}} onClose={() => {}} />)
+}
+
+export { draftCountText, draftBoxSummary, draftEditorKey, pageDeclaresTabs, createSingleFlight }
+
+const policyTypes = [{ id: 1, name: '正常返利' }, { id: 2, name: '陈列费' }]
+const policyUnits = [{ unit_id: 368, name: '箱' }, { unit_id: 369, name: '包' }]
+const policyRebates = [
+  { id: 11, scope: 'customer_product', customer_id: 1, customer_name: '禾川商贸', product_id: 2,
+    product_name: '红糖馒头', type_id: 1, type_name: '正常返利', rate_bps: 150, per_unit_cents: null,
+    unit_id: null, enabled: true, starts_on: null, ends_on: null, version: 3,
+    updated_at: '2026-12-01T10:00:00+08:00', updated_by: 'admin' },
+  { id: 12, scope: 'customer_product', customer_id: 1, customer_name: '禾川商贸', product_id: 2,
+    product_name: '红糖馒头', type_id: 2, type_name: '陈列费', rate_bps: 0, per_unit_cents: 500,
+    unit_id: 368, enabled: true, starts_on: '2026-01-01', ends_on: '2026-12-31', version: 2,
+    updated_at: '2026-12-01T10:00:00+08:00', updated_by: 'admin' },
+]
+const policyGift = {
+  id: 21, scope: 'customer', customer_id: 1, customer_name: '禾川商贸', product_id: 2,
+  product_name: '红糖馒头', no_auto_gift: false, enabled: true, starts_on: null, ends_on: null,
+  version: 4, updated_at: '2026-12-01T10:00:00+08:00', updated_by: 'admin',
+  tiers: [{ buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_product_name: '赠品勺',
+    gift_unit_id: 369, gift_quantity: 2, label: '买十送二', repeat: false, max_uses: null,
+    split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }] }],
+}
+
+export function renderProductPolicyEditor(guard = null) {
+  const useResource = path => ({ value: String(path).startsWith('/admin/freight')
+    ? { rates: [{ customer_id: 1, product_id: 2, unit_cents: 0 }] } : [], error: null, refresh: () => {} })
+  return renderToString(<ProductPolicyEditor customer={{ id: '1', label: '禾川商贸' }}
+    product={{ id: '2', label: '红糖馒头' }} guard={guard} initialSnapshot={{ rebates: policyRebates, gift: policyGift, freight: 0 }}
+    allGift={{ ...policyGift, scope: 'all', customer_id: null, customer_name: null, id: 31 }}
+    categoryRule={{ id: 41, scope: 'category', category: '5', rate_bps: 100, enabled: true,
+      starts_on: null, ends_on: null, version: 1 }}
+    categoryState="ready" categoryLabelText="餐饮渠道" allRebate={null} types={policyTypes}
+    api={api} useResource={useResource} onSaved={() => {}} onBack={() => {}} onDirtyChange={() => {}}
+    onOpenFreightTab={() => {}} onConflictRefresh={() => {}} />)
+}
+
+export function renderFreightPolicyUnknown() {
+  return renderToString(<FreightPolicySection value={{ value: '' }} readStatus="unknown" busy={false} />)
+}
+export function renderFreightPolicyError() {
+  return renderToString(<FreightPolicySection value={{ value: '2' }} readStatus="error" error="精确运费读取失败" busy={false} onRetry={() => {}} />)
+}
+export function renderCustomerLineDialog() {
+  return renderToString(<AddLineDialog canReadStaffOptions={false} open={false} api={api} useResource={() => ({ value: [], error: '', refresh() {} })} />)
+}
+export function renderWorkspaceDenial(identity) {
+  return renderToString(<Workspace identity={identity} initialPage="policies" initialTab="customer"
+    session={{ resources: { policies: { blocked: true, status: 'checking' } } }} />)
+}
+export function renderFreightPolicyZero() {
+  return renderToString(<FreightPolicySection baseline={0} readStatus="success" busy={false}
+    value={{ value: '0.00', changed: false }} onChange={() => {}} onOpenFreightTab={() => {}} />)
+}
+
+export function renderFreightPolicyChangedCollapsed() {
+  return renderToString(<FreightPolicySection baseline={120} readStatus="success" busy={false}
+    value={{ value: '2.00', changed: true }} onChange={() => {}} onOpenFreightTab={() => {}} />)
+}
+
+export function renderRebateLinesWithNewRow() {
+  return renderToString(<RebateLinesEditor drafts={[ui_new_draft]} deleted={[]} onChange={() => {}}
+    onDelete={() => {}} onRestore={() => {}} units={policyUnits} types={policyTypes}
+    errors={{}} busy={false} />)
+}
+
+export function renderRebateLinesOverlappingPlaceholder() {
+  const rules = [{ ...policyRebates[0], unit_id: null, rate_bps: 400 }, { ...policyRebates[1], unit_id: null, rate_bps: 700, per_unit_cents: null }]
+  const rows = [...rules.map(rule => rebateForm(rule)), rebateForm(null, 'new-overlap')]
+  const drafts = rows.map(row => ({ ...row, rule: persistedRebateRule(row, rules) }))
+  return renderToString(<RebateLinesEditor drafts={drafts} deleted={[]} onChange={() => {}}
+    onDelete={() => {}} onRestore={() => {}} units={policyUnits} types={policyTypes} busy={false} />)
+}
+
+export function renderPreviewLockedProductPolicyEditor() {
+  const guard = createPolicyActionGuard()
+  guard.acquire('previewing')
+  return renderProductPolicyEditor(guard)
+}
+
+const ui_new_draft = ui_blank_new()
+
+function ui_blank_new() {
+  return { ...blankRebateDraft(1, 0, nextRebateRowKey(1)), value: '' }
+}
+
+export function renderProductPolicyEditorUnconfigured() {
+  const useResource = path => ({ value: String(path).startsWith('/admin/freight')
+    ? { rates: [] } : [], error: null, refresh: () => {} })
+  return renderToString(<ProductPolicyEditor customer={{ id: '1', label: '禾川商贸' }}
+    product={{ id: '2', label: '红糖馒头' }} initialSnapshot={{ rebates: [], gift: null, freight: null }}
+    allGift={null} categoryState="ready" categoryLabelText="餐饮渠道" allRebate={null}
+    allRebateState="ready" types={policyTypes} api={api} useResource={useResource}
+    onSaved={() => {}} onBack={() => {}} onDirtyChange={() => {}} onConflictRefresh={() => {}} />)
+}
+
+export function renderPolicySourceWithBlock() {
+  return renderToString(<PolicySourceSummary categoryState="ready" categoryLabelText="餐饮渠道"
+    categoryRule={{ id: 41, rate_bps: 100, enabled: true, starts_on: null, ends_on: null }}
+    allRebate={{ id: 51, rate_bps: 200, enabled: true, starts_on: null, ends_on: null }}
+    allRebateState="ready"
+    allGift={{ id: 31, product_id: 2, no_auto_gift: false, enabled: true, starts_on: null, ends_on: null,
+      tiers: [{ buy_quantity: 10, gift_product_id: 3, gift_quantity: 2, label: '买十送二' }] }}
+    productRebates={policyRebates.slice(0, 1)}
+    giftBaseline={{ id: 21, product_id: 2, no_auto_gift: true, enabled: true, starts_on: null,
+      ends_on: null, version: 4, tiers: [] }} />)
+}
+
+export function renderAllProductsEditor() {
+  return renderToString(<AllProductsRebateEditor customer={{ id: '1', label: '禾川商贸' }}
+    initialSnapshot={{ rebates: [{ id: 51, type_id: 1, scope: 'customer_all', customer_id: 1, rate_bps: 200, enabled: true,
+      starts_on: null, ends_on: null, version: 2 }], gift: null }} api={api} onSaved={() => {}} onBack={() => {}} />)
+}
+
+export function renderGeneralPolicy() {
+  const useResource = path => ({ value: String(path).includes('rebate-types')
+    ? policyTypes : String(path).includes('categories') ? [{ id: '5', label: '餐饮渠道' }]
+    : [], error: null, refresh: () => {} })
+  return renderToString(<GeneralPolicyPanel useResource={useResource} api={api} sessionFetch={api}
+    onOpenCustomerPolicy={() => {}} />)
+}
+
+export function renderCustomerPoliciesTab() {
+  const useResource = path => {
+    if (String(path).includes('rebate-rules?scope=customer_all')) return { value: [], error: null, refresh: () => {} }
+    if (String(path).includes('rebate-rules?scope=customer_product')) return { value: policyRebates, error: null, refresh: () => {} }
+    if (String(path).includes('rebate-rules?scope=category')) return { value: [], error: null, refresh: () => {} }
+    if (String(path).includes('/admin/gift-rules')) return { value: [policyGift], error: null, refresh: () => {} }
+    if (String(path).includes('rebate-types')) return { value: policyTypes, error: null, refresh: () => {} }
+    if (String(path).includes('kind=categories')) return { value: [{ id: '5', label: '餐饮渠道' }], error: null, refresh: () => {} }
+    if (String(path).startsWith('/customers')) return { value: [{ id: 1, name: '禾川商贸', category: '5' }], error: null, refresh: () => {} }
+    return { value: [], error: null, refresh: () => {} }
+  }
+  return renderToString(<CustomerPoliciesPage tab="customer" onTabChange={() => {}}
+    useResource={useResource} api={api} sessionFetch={api} identity={{ staff: true, can_manage_rules: true }} />)
+}
+
+export function renderPolicySourceSummary() {
+  return renderToString(<PolicySourceSummary categoryState="ready" categoryLabelText="餐饮渠道"
+    categoryRule={{ id: 1, rate_bps: 100, enabled: true }} allRebate={null} allGift={null} />)
+}
+
+export { POLICY_TABS, buildPolicyPayload, applyRebateResponse, policyPathError, conflictDiffText,
+  customerPolicyEntries, giftFormFromRule, giftSignature, parseMoneyCents, rebateCoordinate,
+  rebateDraftFromRule, blankRebateDraft, ruleStateText, validateRebateDraft, duplicateRebateCoordinates,
+  policyConflictItems, nextRebateRowKey,
+  policyTypes, policyUnits, policyRebates, policyGift }

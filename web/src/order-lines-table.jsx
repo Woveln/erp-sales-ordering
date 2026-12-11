@@ -63,7 +63,7 @@ export function OrderLinesTable({
   lineErrorsByRow = new Map(), lastGiftCount = null, expandedLines = {}, onToggleDetail,
   onChangeLine, onRemove,
   businessTypeOptions = FALLBACK_BUSINESS_TYPES, businessTypeStatus = null,
-  onRetryBusinessTypes = null,
+  onRetryBusinessTypes = null, canReadStaffOptions = true,
 }) {
   const businessNotice = businessTypeNotice(businessTypeStatus ?? {})
   // 选项为空时仍按兜底两项渲染，避免下拉变成只有一条不可选中的旧值。
@@ -79,7 +79,7 @@ export function OrderLinesTable({
   const giftPlaceholder = giftPlaceholderText({ quoteReady, quoteStatus, giftLines, items,
     lineErrorsByRow, lastGiftCount })
   return <>
-    {businessNotice.text && <div className={'business-type-notice is-' + businessNotice.tone}
+    {canReadStaffOptions && businessNotice.text && <div className={'business-type-notice is-' + businessNotice.tone}
       role={businessNotice.tone === 'error' ? 'alert' : 'status'}>
       <span>{businessNotice.text}</span>
       {businessNotice.retry && onRetryBusinessTypes && <button type="button" className="text-button"
@@ -138,10 +138,11 @@ export function OrderLinesTable({
                   {item.product.units.map(unit => <option key={unit.unit_id} value={String(unit.unit_id)}>{unit.name}</option>)}
                 </select>
                 : item.product.unit}</td>
-              <td className="line-business-type"><LineBusinessTypeSelect
+              <td className="line-business-type">{canReadStaffOptions ? <LineBusinessTypeSelect
                 label={item.product.name + '业务类型'} busy={busy} options={typeOptions}
                 value={effectiveBusinessType({ value: item.business_type, gift: false })}
-                onChange={value => onChangeLine(rowKey, { business_type: value })} /></td>
+                onChange={value => onChangeLine(rowKey, { business_type: value })} />
+                : <span>{effectiveBusinessType({ value: item.business_type, gift: false })}</span>}</td>
               <td><div className="quantity"><input aria-label={item.product.name + '数量'} type="number" min="1" max="100000" required
                 disabled={busy} value={item.quantity} onChange={event => onChangeLine(rowKey, { quantity: event.target.value })} />
                 {(item.product.minimum_quantity > 1 || item.product.quantity_multiple > 1) &&

@@ -1,0 +1,72 @@
+import { useEffect, useRef, useState } from 'react'
+import { POLICY_ACCESS } from './session-refresh.js'
+import { createPolicyEditor, diffPolicy, policySnapshot } from './policy-editor-state.js'
+
+/** One read publishes one complete snapshot; auxiliary source lists cannot hydrate editors. */
+export async function readPolicySnapshot(api, customerId, productId, { signal } = {}) {
+  const options = { ...POLICY_ACCESS, signal }
+  const all = productId == null
+  const rebates = api('/admin/rebate-rules?scope=' + (all ? 'customer_all' : 'customer_product'), undefined, 'GET', options)
+  const gifts = all ? Promise.resolve([]) : api('/admin/gift-rules?scope=customer', undefined, 'GET', options)
+  const freight = all ? Promise.resolve(null) : api('/admin/freight?' + new URLSearchParams({ customer_id: customerId, product_id: productId }), undefined, 'GET', options)
+  const [rows, giftRows, rates] = await Promise.all([rebates, gifts, freight])
+  if (!Array.isArray(rows) || !Array.isArray(giftRows) || (!all && !Array.isArray(rates?.rates))) throw new Error('规则读取结果不完整，请重试。')
+  const matches = row => String(row.customer_id) === String(customerId) && (all || String(row.product_id) === String(productId))
+  return policySnapshot({ rebates: rows.filter(matches), gift: giftRows.find(matches) ?? null,
+    freight: all ? undefined : rates.rates.find(row => matches(row))?.unit_cents ?? null })
+}
+
+export function usePolicyEditor({ customerId, productId = null, api, initial = null, refreshKey = 0,
+  guard = null, validate, onSaved, onDirtyChange, onBusyChange }) {
+  const latest = useRef(null)
+  latest.current = { api, validate, onSaved, onDirtyChange, onBusyChange }
+  const contextKey = customerId + '/' + (productId == null ? 'all' : 'product/' + productId)
+  const [controller] = useState(() => createPolicyEditor({ contextKey, initial,
+    read: ticket => readPolicySnapshot(latest.current.api, customerId, productId, ticket),
+    write: body => latest.current.api('/admin/customer-policies/' + customerId,
+      { product_id: productId == null ? null : Number(productId), ...body }, 'PUT', POLICY_ACCESS),
+    validate: (diff, state) => latest.current.validate?.(diff, state) ?? {},
+  }))
+  const [state, setState] = useState(controller.getSnapshot)
+  const first = useRef(true)
+  useEffect(() => {
+    const unsubscribe = controller.subscribe(next => {
+      setState(next)
+      latest.current.onDirtyChange?.(diffPolicy(next.baseline, next.draft).dirty)
+      latest.current.onBusyChange?.(['saving', 'rechecking', 'loading'].includes(next.phase))
+      guard?.changed()
+    })
+    const unregister = guard?.register(contextKey, {
+      dirty: () => { const s = controller.getSnapshot(); return diffPolicy(s.baseline, s.draft).dirty },
+      reload: () => controller.reload({ discard: true }),
+    })
+    return () => { unsubscribe(); unregister?.(); controller.dispose() }
+  }, [controller, guard, contextKey])
+  useEffect(() => {
+    // refreshKey is an explicit discard/reload generation (including import success), not a list reference.
+    void controller.reload({ discard: !first.current })
+    first.current = false
+  }, [controller, refreshKey])
+  const diff = diffPolicy(state.baseline, state.draft)
+  const ready = state.phase === 'ready' && state.readStatus.status === 'success'
+  // A page latch held by another action also freezes edits; page navigation and reload use this snapshot.
+  const locked = ['loading', 'rechecking', 'saving'].includes(state.phase) || Boolean(guard && guard.getSnapshot().phase !== 'idle')
+  return { state, diff, ready, locked, controller,
+    edit(update) { if (!locked) controller.edit(update) },
+    adopt: controller.adopt,
+    async reload() {
+      const release = guard?.acquire('reloading')
+      if (guard && !release) return false
+      try { return await controller.reload() } finally { release?.() }
+    },
+    async save() {
+      const release = guard?.acquire('saving')
+      if (guard && !release) return false
+      try {
+        const saved = await controller.save()
+        if (saved) latest.current.onSaved?.()
+        return saved
+      } finally { release?.() }
+    },
+  }
+}

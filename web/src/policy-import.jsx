@@ -1,4 +1,6 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { guardedPolicyImport } from './policy-editor-state.js'
+import { POLICY_ACCESS } from './session-refresh.js'
 
 const importKinds = {
   category: {
@@ -67,7 +69,9 @@ const importKinds = {
   },
 }
 
-export function PolicyImport({ kind, api, onImported, showNotice = true }) {
+export function PolicyImport({ kind, api, onImported, showNotice = true,
+  beforeOpen = async () => true, beforeCommit = async () => true, disabled = false,
+  onBusyChange, acquire = () => () => {} }) {
   const config = importKinds[kind]
   const dialog = useRef(null)
   const form = useRef(null)
@@ -75,6 +79,11 @@ export function PolicyImport({ kind, api, onImported, showNotice = true }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const current = useRef(null)
+  const pending = useRef(false)
+  const alive = useRef(true)
+  current.current = { beforeOpen, beforeCommit, disabled, onImported }
+  useEffect(() => () => { alive.current = false }, [])
 
   function downloadTemplate() {
     const csv = new Blob(['\uFEFF', config.columns.join(','), '\r\n'], { type: 'text/csv;charset=utf-8' })
@@ -88,34 +97,45 @@ export function PolicyImport({ kind, api, onImported, showNotice = true }) {
 
   async function submit(event) {
     event.preventDefault()
-    if (busy || !file) return
+    if (pending.current || current.current.disabled || !file) return
     setError('')
     if (file.size > 512 * 1024) {
       setError('CSV 文件最大 512 KB')
       return
     }
+    pending.current = true
     setBusy(true)
+    onBusyChange?.(true)
     try {
-      const buffer = await file.arrayBuffer()
-      let csv
-      try {
-        csv = new TextDecoder('utf-8', { fatal: true }).decode(buffer)
-      } catch {
-        throw new Error('请将文件另存为 CSV UTF-8（逗号分隔）后重试')
-      }
-      const { count } = await api('/admin/policy-import/' + kind, { csv })
-      setNotice(config.notice ? config.notice(count) : `已导入 ${count} 条${config.title}规则。`)
-      dialog.current.close()
-      onImported()
+      await guardedPolicyImport({
+        guard: async () => alive.current && !current.current.disabled && await current.current.beforeCommit(),
+        readFile: async () => {
+          const buffer = await file.arrayBuffer()
+          try { return new TextDecoder('utf-8', { fatal: true }).decode(buffer) }
+          catch { throw new Error('请将文件另存为 CSV UTF-8（逗号分隔）后重试') }
+        }, acquire,
+        commit: async csv => {
+          const { count } = await api('/admin/policy-import/' + kind, { csv }, 'POST', POLICY_ACCESS)
+          if (!alive.current) return false
+          setNotice(config.notice ? config.notice(count) : `已导入 ${count} 条${config.title}规则。`)
+          await current.current.onImported?.()
+          dialog.current.close()
+          return true
+        },
+      })
     } catch (err) {
-      setError(err.message)
+      if (alive.current) setError(err.status ? err.message : err.message + '；结果不明，请先核对规则，勿重复导入。')
     } finally {
-      setBusy(false)
+      pending.current = false
+      if (alive.current) setBusy(false)
+      onBusyChange?.(false)
     }
   }
 
   return <div>
-    <button className="button secondary" type="button" onClick={() => {
+    <button className="button secondary" type="button" disabled={busy || disabled} onClick={async () => {
+      if (pending.current || current.current.disabled || !await current.current.beforeOpen()) return
+      if (!alive.current || current.current.disabled) return
       setNotice('')
       dialog.current.showModal()
     }}>批量导入{config.title}</button>
@@ -134,7 +154,7 @@ export function PolicyImport({ kind, api, onImported, showNotice = true }) {
         {config.instructions.map(instruction => <p className="muted" key={instruction}>{instruction}</p>)}
         <p className="muted">请选择 UTF-8 编码的 CSV，每批最多 1000 行。任一行校验失败时，整批导入会撤销。</p>
         <form ref={form} onSubmit={submit}>
-          <fieldset disabled={busy}>
+          <fieldset disabled={busy || disabled}><legend className="visually-hidden">导入文件与提交</legend>
             <label>CSV 文件<input required type="file" accept=".csv,text/csv"
               onChange={event => { setFile(event.target.files[0] ?? null); setError('') }} /></label>
             {error && <p className="error" role="alert">{error}</p>}

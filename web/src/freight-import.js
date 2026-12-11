@@ -3,6 +3,28 @@
 // 前后端都按「客户编号 × 商品编号」匹配档案，这里只做状态映射、文案拼装与兜底名称，
 // 金额一律用后端给的整数分展示，前端不自己乘除。
 
+/** The dialog and the page share this operation runner for both preview routes and final confirmation. */
+export function createFreightImportOperation({ canRun, beforeCommit, acquire, onBusyChange }) {
+  let pending = false
+  return { isPending: () => pending,
+    async run(phase, task) {
+      if (pending || !canRun()) return false
+      pending = true
+      let release = null
+      onBusyChange(true)
+      try {
+        if (!await beforeCommit() || !canRun()) return false
+        release = acquire(phase)
+        if (!release) return false
+        return await task()
+      } finally {
+        pending = false
+        release?.()
+        onBusyChange(false)
+      }
+    } }
+}
+
 /** 预览行状态 → 中文标签与 badge 配色类（沿用 web/src/style.css 的 .badge 体系）。 */
 const STATUS = {
   new: { label: '新增', tone: 'new' },

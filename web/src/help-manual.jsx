@@ -9,9 +9,9 @@ export const manualImageSource = stem => assets[stem] ?? null
 const missingImageText = '示意图暂不可用，按上方文字步骤操作即可。'
 
 const images = {
-  entry: { stem: 'gift-split-01-entry', alt: '搭赠规则页的两类商品搭赠入口与新增按钮', width: 1440, height: 900 },
-  config: { stem: 'gift-split-02-config', alt: '档位勾选拆分赠品行，两段各填 1 件并分别选择赠送和促销', width: 1440, height: 1160 },
-  saved: { stem: 'gift-split-03-saved', alt: '客户商品搭赠列表显示买 10 送 2 档位及含拆分标识', width: 1440, height: 900 },
+  entry: { stem: 'gift-split-01-entry', alt: '优惠与规则页的「按客户配置」与「通用规则 → 通用商品搭赠」入口', width: 1440, height: 900 },
+  config: { stem: 'gift-split-02-config', alt: '联合配置页档位勾选拆分赠品行，两段各填 1 件并分别选择赠送和促销', width: 1440, height: 1160 },
+  saved: { stem: 'gift-split-03-saved', alt: '按客户配置总览或通用商品搭赠列表显示买 10 送 2 档位及含拆分标识', width: 1440, height: 900 },
   order: { stem: 'gift-split-04-order', alt: '开单商品明细自动带出赠送和促销两行赠品，合同金额只含销售商品', width: 1440, height: 900 },
   detail: { stem: 'gift-split-05-detail', alt: '订单详情显示合同已核对，两行赠品各自保留业务类型、备注与赠送政策', width: 1440, height: 900 },
 }
@@ -37,8 +37,8 @@ export const MANUAL_TOPICS = [
         intro: '支持把单档搭赠（如「买 10 送 2」）按数量拆成多行赠品，分别指定业务类型（如 1 件「赠送」+ 1 件「促销」）。',
         steps: [
           {
-            title: '进入搭赠规则',
-            text: '左侧点击「搭赠规则」，按需切换「面向所有客户的商品搭赠」或「按客户设置商品搭赠」，点击新增或编辑规则。',
+            title: '进入优惠与规则',
+            text: '左侧点击「优惠与规则」。客户专属规则：在「按客户配置」选客户，点「选择商品配置」选销售商品，再到下方搭赠区点「添加搭赠规则」或编辑已有档位；所有客户通用规则：切到「通用规则 → 通用商品搭赠」，点新增或编辑。两个范围不要混用。',
             image: images.entry,
           },
           {
@@ -47,8 +47,8 @@ export const MANUAL_TOPICS = [
             image: images.config,
           },
           {
-            title: '确认列表「含拆分」标识',
-            text: '保存后，规则列表「自动搭赠安排」列会显示档位与「含拆分」徽标，便于区分普通单行规则与拆行规则。',
+            title: '确认「含拆分」标识',
+            text: '保存后，「按客户配置」总览与「通用规则 → 通用商品搭赠」列表都会显示档位与「含拆分」徽标，便于区分普通单行规则与拆行规则。',
             image: images.saved,
           },
           orderStep,
@@ -56,7 +56,7 @@ export const MANUAL_TOPICS = [
         ],
         tips: [
           { title: '选项同步', text: '业务类型下拉实时取自智邦配置；暂时加载失败可点「重试」。历史选用的类型已停用时，可先停用规则保存，或更换有效类型后再启用。' },
-          { title: '维护入口', text: '已有拆分规则的客户或商品，请统一在「搭赠规则」页编辑；旧单条规则入口与 CSV 批量导入会自动拦截，防止误覆盖。' },
+          { title: '维护入口', text: '已有拆分规则的客户或商品，请统一在「优惠与规则」对应范围编辑；旧单条入口和 CSV 只会在命中同一拆分坐标时拦截并提示，普通未拆分规则仍可照常导入。' },
           { title: '恢复单行', text: '取消勾选「拆分赠品行」并保存，即可恢复普通单行搭赠。' },
         ],
       },

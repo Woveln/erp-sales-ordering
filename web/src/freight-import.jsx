@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  canPreviewImport, importLineNumber, importResultErrors, importResultText, importRowCustomer,
+  canPreviewImport, createFreightImportOperation, importLineNumber, importResultErrors, importResultText, importRowCustomer,
   importRowPrice, importRowProduct, importRowSkipNote, importRowSkipped, importSkipNote,
   importStatusClass, importStatusLabel, importSummaryText,
 } from './freight-import.js'
+import { POLICY_ACCESS } from './session-refresh.js'
 
 const previewPath = '/admin/freight/import/preview'
 const confirmPath = '/admin/freight/import/confirm'
@@ -14,7 +15,8 @@ const TEMPLATE_FILE = '客户商品运费规则模板.csv'
  * 运费规则批量导入（Issue #30）：下载模板 → 选择文件或粘贴 CSV → 预览 → 勾选是否覆盖冲突 → 确认导入。
  * 所有金额解析与档案匹配都在后端完成，这里只负责把 content 原样提交并展示结果。
  */
-export function FreightImportDialog({ open, onClose, api, sessionFetch, onImported, disabled = false }) {
+export function FreightImportDialog({ open, onClose, api, sessionFetch, onImported, disabled = false,
+  beforeCommit = async () => true, acquire = () => () => {}, onBusyChange }) {
   const ref = useRef(null)
   const bodyRef = useRef(null)
   const fileRef = useRef(null)
@@ -30,12 +32,22 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
   // 每次预览请求领一张号；关闭弹窗或发起新请求都会作废旧号，
   // 晚到的响应既不能写回预览，也不能把 busy 留在 true 上锁死控件。
   const requestRef = useRef(0)
+  const current = useRef(null)
+  const alive = useRef(true)
+  current.current = { open, disabled, beforeCommit, onImported, acquire, onBusyChange }
+  const [operation] = useState(() => createFreightImportOperation({
+    canRun: () => alive.current && current.current.open && !current.current.disabled,
+    beforeCommit: () => current.current.beforeCommit(), acquire: phase => current.current.acquire(phase),
+    onBusyChange: next => { if (alive.current) setBusy(next); current.current.onBusyChange?.(next) },
+  }))
+  useEffect(() => () => { alive.current = false; requestRef.current += 1 }, [])
+  const requestClose = () => { if (!operation.isPending() && !busy) ref.current?.close() }
 
   useEffect(() => {
     const node = ref.current
     if (!node) return
     if (open && !node.open) node.showModal()
-    else if (!open && node.open) node.close()
+    else if (!open && node.open && !operation.isPending()) node.close()
   }, [open])
 
   // 预览出现在弹窗滚动区下方，出结果后把滚动区定位到预览段落，否则只能看到表头。
@@ -60,7 +72,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     if (!sessionFetch) { setError('当前页面没有配置文件下载通道，请刷新后重试。'); return }
     setBusy(true); setError(''); setTemplateNote('')
     try {
-      const response = await sessionFetch(templatePath)
+      const response = await sessionFetch(templatePath, POLICY_ACCESS)
       if (!response.ok) throw new Error('模板下载失败（' + response.status + '）')
       const text = await response.text()
       const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }))
@@ -76,52 +88,52 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
 
   async function pickFile(event) {
     const file = event.target.files?.[0]
-    if (!file) return
+    if (!file || operation.isPending() || current.current.disabled) return
+    const ticket = ++requestRef.current
     setBusy(true); setError(''); setResult(null); setPreview(null)
     try {
+      const text = await file.text()
+      if (ticket !== requestRef.current || !alive.current || current.current.disabled) return
       setFileName(file.name)
-      setContent(await file.text())
+      setContent(text)
     } catch (err) { setError('读取文件失败：' + err.message) }
     finally { setBusy(false) }
   }
 
-  async function fetchPreview() {
-    const ticket = ++requestRef.current
-    setBusy(true)
-    try {
-      const next = await api(previewPath, { content, overwrite })
-      if (ticket !== requestRef.current) return
-      setPreview(next); setError('')
-    } catch (err) {
-      if (ticket !== requestRef.current) return
-      setPreview(null); setError(err.message)
-    } finally {
-      if (ticket === requestRef.current) setBusy(false)
-    }
-  }
-
-  async function runPreview() {
+  async function runPreview(nextOverwrite = overwrite) {
+    if (busy) return
     if (!canPreviewImport(content)) { setError('请先选择 CSV 文件或粘贴内容'); return }
-    setError(''); setResult(null)
-    await fetchPreview()
+    await operation.run('previewing', async () => {
+      const ticket = ++requestRef.current
+      setOverwrite(nextOverwrite); setError(''); setResult(null)
+      try {
+        const next = await api(previewPath, { content, overwrite: nextOverwrite }, 'POST', POLICY_ACCESS)
+        if (ticket !== requestRef.current || !alive.current) return
+        setPreview(next)
+      } catch (err) {
+        if (ticket !== requestRef.current || !alive.current) return
+        setPreview(null); setError(err.message)
+      }
+    })
   }
 
   async function runConfirm() {
+    if (busy) return
     if (!preview) { setError('请先预览，确认无误后再导入'); return }
-    const ticket = ++requestRef.current
-    setBusy(true); setError('')
-    try {
-      const done = await api(confirmPath, { content, overwrite })
-      if (ticket !== requestRef.current) return
-      setResult(done)
-      setPreview(null)
-      if (onImported) onImported()
-    } catch (err) {
-      if (ticket !== requestRef.current) return
-      setError(err.message)
-    } finally {
-      if (ticket === requestRef.current) setBusy(false)
-    }
+    await operation.run('importing', async () => {
+      const ticket = ++requestRef.current
+      setError('')
+      try {
+        const done = await api(confirmPath, { content, overwrite }, 'POST', POLICY_ACCESS)
+        if (ticket !== requestRef.current || !alive.current) return
+        setResult(done)
+        setPreview(null)
+        await current.current.onImported?.()
+      } catch (err) {
+        if (ticket !== requestRef.current || !alive.current) return
+        setError(err.status ? err.message : err.message + '；结果不明，请先核对规则，勿重复导入。')
+      }
+    })
   }
 
   function clearAll() {
@@ -132,28 +144,22 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     setOverwrite(false)
   }
 
-  // 勾选/取消「覆盖已存在规则」会改变冲突行的判定，已有预览必须按新口径重算，
-  // 否则会出现「界面写更新 0、确认却更新 1」的错位。
-  useEffect(() => {
-    if (!open || !preview) return
-    fetchPreview()
-    // 只在覆盖开关变化时重算；content 变化本身会清掉预览。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [overwrite])
+  // 覆盖开关直接调用同一持闩预览入口，不用 effect 绕过页面操作登记。
 
   const rows = Array.isArray(preview?.rows) ? preview.rows : []
   const summary = preview?.summary ?? null
   const resultErrors = importResultErrors(result)
 
   return <dialog className="order-dialog freight-import" ref={ref} aria-labelledby="freight-import-title"
-    closedby="any" onClose={onClose}>
+    closedby={busy ? 'none' : 'any'} onCancel={event => { if (busy || operation.isPending()) event.preventDefault() }}
+    onClose={() => { if (!operation.isPending()) onClose?.() }}>
     <div className="order-dialog-head">
       <div className="order-dialog-heading">
         <h1 id="freight-import-title">批量导入运费规则</h1>
         <span className="muted">CSV 表头 customer_code,customer_name,product_code,product_name,unit_price；编号与名称二选一</span>
       </div>
       <button type="button" className="icon-button order-dialog-close" aria-label="关闭批量导入"
-        onClick={() => ref.current?.close()}>
+        disabled={busy} onClick={requestClose}>
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.55"
           strokeLinecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
       </button>
@@ -183,7 +189,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
         {fileName && <p className="muted" role="status">已读取文件：{fileName}</p>}
         <div className="rule-actions">
           <button className="button primary" type="button" disabled={busy || disabled || !canPreviewImport(content)}
-            onClick={runPreview}>预览</button>
+            onClick={() => runPreview()}>预览</button>
           <button className="button secondary" type="button" disabled={busy || disabled || !content}
             onClick={clearAll}>清空</button>
         </div>
@@ -191,7 +197,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
 
       {preview && <div ref={previewRef}>
         <FreightImportPreview rows={rows} summary={summary} overwrite={overwrite}
-          busy={busy} disabled={disabled} onToggleOverwrite={setOverwrite} onConfirm={runConfirm} />
+          busy={busy} disabled={disabled} onToggleOverwrite={runPreview} onConfirm={runConfirm} />
       </div>}
 
       {result && <section className="freight-import-step">
@@ -208,7 +214,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
       {error && <p className="error" role="alert">{error}</p>}
     </div>
     <div className="order-dialog-foot">
-      <button type="button" className="button secondary" onClick={() => ref.current?.close()}>关闭</button>
+      <button type="button" className="button secondary" disabled={busy} onClick={requestClose}>关闭</button>
       {!!content && <button type="button" className="button secondary" disabled={busy || disabled}
         onClick={clearAll}>重新开始</button>}
     </div>

@@ -69,6 +69,8 @@ impl LineError {
 struct ErrorDetails {
     message: String,
     line_errors: Vec<LineError>,
+    /// 组合保存的字段定位（如 `rebates.0` / `gift` / `freight`）；旧错误留空。
+    path: Option<String>,
 }
 
 impl From<&str> for ErrorDetails {
@@ -76,6 +78,7 @@ impl From<&str> for ErrorDetails {
         Self {
             message: message.to_owned(),
             line_errors: Vec::new(),
+            path: None,
         }
     }
 }
@@ -85,6 +88,7 @@ impl From<String> for ErrorDetails {
         Self {
             message,
             line_errors: Vec::new(),
+            path: None,
         }
     }
 }
@@ -119,7 +123,11 @@ impl PartialEq<&str> for ErrorDetails {
 
 impl PartialEq<ErrorDetails> for ErrorDetails {
     fn eq(&self, other: &ErrorDetails) -> bool {
-        self.message == other.message && self.line_errors.is_empty() && other.line_errors.is_empty()
+        self.message == other.message
+            && self.line_errors.is_empty()
+            && other.line_errors.is_empty()
+            && self.path.is_none()
+            && other.path.is_none()
     }
 }
 
@@ -136,6 +144,11 @@ impl Error {
     fn conflict(message: &str) -> Self {
         Self(StatusCode::CONFLICT, message.into())
     }
+    /// 给错误补字段定位：组合保存的 400/409 用 `path` 指明 `rebates.0` / `gift` / `freight`。
+    fn at(mut self, path: &str) -> Self {
+        self.1.path = Some(path.to_owned());
+        self
+    }
     /// 提交路径遇到未计价行：全部行错误一起返回，顶层文案兼容旧前端。
     fn lines(line_errors: Vec<LineError>) -> Self {
         let message = match line_errors.as_slice() {
@@ -147,6 +160,7 @@ impl Error {
             ErrorDetails {
                 message,
                 line_errors,
+                path: None,
             },
         )
     }
@@ -169,6 +183,9 @@ impl From<serde_json::Error> for Error {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let mut body = json!({ "error": self.1.message });
+        if let Some(path) = self.1.path.as_deref() {
+            body["path"] = json!(path);
+        }
         if !self.1.line_errors.is_empty() {
             body["line_errors"] = json!(self.1.line_errors);
         }
@@ -3679,6 +3696,10 @@ fn app(state: AppState, web: PathBuf) -> Router {
         .route(
             "/api/admin/gift-rules/{id}",
             axum::routing::delete(rebate_gift_rules::remove_gift),
+        )
+        .route(
+            "/api/admin/customer-policies/{customer_id}",
+            axum::routing::put(rebate_gift_rules::save_customer_policies),
         )
         .route("/api/admin/rebate-policies", get(rebate_types::policies))
         .route(
