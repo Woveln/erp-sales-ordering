@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
 import './ui.css'
+import './session-boundary.css'
 import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
@@ -36,7 +37,7 @@ import { HelpManual } from './help-manual.jsx'
 import { DraftBox, canUseDrafts, draftCountText, draftEditorKey, useOwnerDrafts } from './draft-box.jsx'
 import { defaultPage, pageDeclaresTabs, pageLabel, pageTabs, pageTitle, resolvePage, resolveTab,
   visibleNavigationItems } from './navigation.js'
-import { createSingleFlight } from './session-refresh.js'
+import { createSessionController, createSessionFetch, staleSessionError, reportAccess } from './session-refresh.js'
 
 const status = { pending: '待审核', approved: '已审核', returned: '已退回', cancelled: '已取消' }
 const contractLabels = { pending: '待关联', uncertain: '写入结果待确认', linked: '已关联' }
@@ -107,19 +108,15 @@ const editTerms = (terms, items = []) => {
   }
 }
 
-async function sessionFetch(path, options) {
-  const response = await fetch('/api' + path, options)
-  if (response.status === 401 && path !== '/auth/login' && path !== '/auth/session') {
-    window.dispatchEvent(new Event('sales-session-expired'))
-  }
-  // 保护资源的角色 403 统一在这一层通知会话重读；Excel 下载与业务删除同样走这里。
-  if (response.status === 403 && path !== '/auth/session') {
-    window.dispatchEvent(new Event('sales-forbidden'))
-  }
-  return response
+let sessionController = null
+async function sessionFetch(path, options = {}) {
+  if (sessionController) return createSessionFetch(sessionController, (url, init) => fetch('/api' + url, init))(path, options)
+  const { access, resource, capability, ...init } = options
+  return fetch('/api' + path, init)
 }
 
 async function api(path, data, method = data === undefined ? 'GET' : 'POST', options = {}) {
+  const epoch = sessionController?.getSnapshot().epoch
   const res = await sessionFetch(path, {
     method,
     ...options,
@@ -130,6 +127,7 @@ async function api(path, data, method = data === undefined ? 'GET' : 'POST', opt
   })
   if (!res.ok) {
     const problem = await res.json().catch(() => null)
+    if (sessionController && !sessionController.isCurrent(epoch)) throw staleSessionError()
     const error = new Error(problem?.error ?? ('请求失败 (' + res.status + ')'))
     // 行级错误是可选契约：后端未带 line_errors 时保持旧行为，只显示顶层 error。
     if (Array.isArray(problem?.line_errors)) error.lineErrors = problem.line_errors
@@ -138,16 +136,21 @@ async function api(path, data, method = data === undefined ? 'GET' : 'POST', opt
     if (typeof problem?.path === 'string') error.path = problem.path
     throw error
   }
-  return res.status === 204 ? null : await res.json()
+  const result = res.status === 204 ? null : await res.json()
+  if (sessionController && !sessionController.isCurrent(epoch)) throw staleSessionError()
+  return result
 }
 
-async function downloadExcel(path, fallback) {
-  const response = await sessionFetch(path)
+async function downloadExcel(path, fallback, options = {}) {
+  const epoch = sessionController?.getSnapshot().epoch
+  const response = await sessionFetch(path, options)
   if (!response.ok) {
     const message = await response.json().catch(() => null)
     throw new Error(message?.error ?? 'Excel 导出失败')
   }
-  const url = URL.createObjectURL(await response.blob())
+  const blob = await response.blob()
+  if (sessionController && !sessionController.isCurrent(epoch)) throw staleSessionError()
+  const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
   link.download = response.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] ?? fallback
@@ -174,11 +177,12 @@ export function resourceErrorMessage(error, timeoutMs = 0) {
   return error?.message ?? '加载失败，请重试'
 }
 
-function useResource(path, refreshKey = 0, timeoutMs = 0) {
+function useResource(path, refreshKey = 0, timeoutMs = 0, options = {}) {
   const [value, setValue] = useState(null)
   const [error, setError] = useState('')
   const [version, setVersion] = useState(0)
   const [resolvedKey, setResolvedKey] = useState('')
+  const { access = 'local', resource, capability } = options
   const requestKey = path + '/' + version + '/' + refreshKey
   useEffect(() => {
     let valid = true
@@ -188,17 +192,17 @@ function useResource(path, refreshKey = 0, timeoutMs = 0) {
     const controller = new AbortController()
     const timeout = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null
     const timer = setTimeout(() => {
-      api(path, undefined, 'GET', { signal: controller.signal })
+      api(path, undefined, 'GET', { signal: controller.signal, access, resource, capability })
         .then(data => { if (valid) { setValue(data); setResolvedKey(requestKey) } })
         .catch(e => { if (valid) setError(resourceErrorMessage(e, timeoutMs)) })
     }, 140)
     return () => { clearTimeout(timer); clearTimeout(timeout); valid = false; controller.abort() }
-  }, [path, requestKey, timeoutMs])
+  }, [path, requestKey, timeoutMs, access, resource, capability])
   return { value: resolvedKey === requestKey ? value : null, error, refresh: () => setVersion(v => v + 1) }
 }
 
 export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftEntry, canDraft, canManual,
-  canSubmitContract = false, username = '', onDraftChanged, onDirtyChange }) {
+  canSubmitContract = false, canReadStaffOptions = false, username = '', onDraftChanged, onDirtyChange }) {
   const rebateTypes = useResource(customerId ? null : '/rebate-types').value ?? []
   const copyFrom = returned ?? repeated
   const draft = draftEntry?.draft
@@ -289,16 +293,18 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [businessTypeRefresh, setBusinessTypeRefresh] = useState(0)
   useEffect(() => {
     let active = true
+    if (!canReadStaffOptions) { setBusinessTypes({ options: [], loading: false }); return }
+    const controller = new AbortController()
     setBusinessTypes(previous => ({ ...previous, loading: true, error: '' }))
-    api('/business-type-options' + (businessTypeRefresh > 0 ? '?refresh=1' : ''))
+    api('/business-type-options' + (businessTypeRefresh > 0 ? '?refresh=1' : ''), undefined, 'GET', { access: 'optional', signal: controller.signal })
       .then(data => {
         if (active) setBusinessTypes({ ...businessTypeOptionsState(data), loading: false })
       })
       .catch(err => {
         if (active) setBusinessTypes({ ...businessTypeOptionsState(null, { error: err.message }), loading: false })
       })
-    return () => { active = false }
-  }, [businessTypeRefresh])
+    return () => { active = false; controller.abort() }
+  }, [businessTypeRefresh, canReadStaffOptions])
   // 物流公司下拉：页面加载拉一次智邦档案；失败/为空只提示可先不选，不挡开单。
   // 重试带 refresh=1 让后端跳过 300 秒缓存，重新向智邦取一次。
   const [logistics, setLogistics] = useState(() => ({
@@ -307,16 +313,18 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [logisticsRefresh, setLogisticsRefresh] = useState(0)
   useEffect(() => {
     let active = true
+    if (!canReadStaffOptions) { setLogistics({ options: [], loading: false }); return }
+    const controller = new AbortController()
     setLogistics(previous => ({ ...previous, loading: true, error: '' }))
-    api('/logistics-companies' + (logisticsRefresh > 0 ? '?refresh=1' : ''))
+    api('/logistics-companies' + (logisticsRefresh > 0 ? '?refresh=1' : ''), undefined, 'GET', { access: 'optional', signal: controller.signal })
       .then(data => {
         if (active) setLogistics({ ...logisticsCompaniesState(data), loading: false })
       })
       .catch(err => {
         if (active) setLogistics({ ...logisticsCompaniesState(null, { error: err.message }), loading: false })
       })
-    return () => { active = false }
-  }, [logisticsRefresh])
+    return () => { active = false; controller.abort() }
+  }, [logisticsRefresh, canReadStaffOptions])
   // 新单、草稿、复制和退回重提均使用北京时间当日；跨日后重新试算。
   useEffect(() => {
     if (busy) return
@@ -350,7 +358,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     degraded: logistics.degraded, loading: logistics.loading,
   })
   const logisticsNoticeState = logisticsNotice(logistics)
-  const logisticsBlockReason = delivery && (logisticsState.missing || logisticsState.invalid)
+  const logisticsBlockReason = canReadStaffOptions && delivery && (logisticsState.missing || logisticsState.invalid)
     ? logisticsState.hint : ''
   const totalQuantity = items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
   const manualInput = () => {
@@ -670,13 +678,13 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
             onChange={e => change(() => setDeliveryMethod(e.target.value))}>
             {Object.entries(deliveryMethods).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select></label>
-          {delivery && <label>物流公司<select value={logisticsCompany} disabled={!currentCustomer || busy}
+          {canReadStaffOptions && delivery && <label>物流公司<select value={logisticsCompany} disabled={!currentCustomer || busy}
             onChange={e => change(() => setLogisticsCompany(e.target.value))}>
             <option value="">{logistics.loading && !logistics.options.length ? '正在读取物流公司档案…' : (logisticsState.required ? '请选择' : '未选择')}</option>
             {logisticsChoices(logistics.options, logisticsCompany, { loading: logistics.loading, degraded: logistics.degraded }).map(option => <option key={option.value}
               value={option.value} disabled={option.historical}>{option.label}</option>)}
           </select></label>}
-          {delivery && logisticsNoticeState.text && <div className={'wide-field business-type-notice logistics-company-notice is-' + logisticsNoticeState.tone}
+          {canReadStaffOptions && delivery && logisticsNoticeState.text && <div className={'wide-field business-type-notice logistics-company-notice is-' + logisticsNoticeState.tone}
             role={logisticsNoticeState.tone === 'error' ? 'alert' : 'status'}>
             {logisticsNoticeState.text}
             {logisticsNoticeState.retry && <button type="button" className="text-button"
@@ -708,7 +716,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           <span className="item-count">{items.length} 种商品</span></div>
         {unplacedLineErrors.length > 0 && <p className="error inline-line-error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
-          <OrderLinesTable items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
+          <OrderLinesTable canReadStaffOptions={canReadStaffOptions} items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
             lineErrorsByRow={lineErrorsByRow} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
             businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
             onRetryBusinessTypes={() => {
@@ -839,7 +847,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       </section>
     </aside>
     {helpOpen && <OrderEntryHelp onClose={() => setHelpOpen(false)} />}
-    <AddLineDialog open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
+    <AddLineDialog canReadStaffOptions={canReadStaffOptions} open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
       previewLine={previewLine} api={api} useResource={useResource} customerId={currentCustomer?.id}
       canManual={canManual}
       businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
@@ -1080,7 +1088,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
   </section>
 }
 
-function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
+function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd, retryRevision = 0 }) {
   const isRebate = page === 'rebates'
   const defaults = isRebate ? { month: todayMonth() } : {}
   const initialSort = isRebate ? { key: 'customer', direction: 'asc' } : { key: 'date', direction: 'desc' }
@@ -1097,7 +1105,7 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
   query.set('sort', sort.key)
   query.set('direction', sort.direction)
   const queryString = query.toString()
-  const resource = useResource('/' + page + '?' + queryString, refreshKey)
+  const resource = useResource('/' + page + '?' + queryString, refreshKey + retryRevision, 0, reportAccess(page))
   const rows = (isRebate ? resource.value?.customers : resource.value) ?? []
   const rebateTypes = isRebate ? resource.value?.types ?? [] : []
   const change = (key, value) => { setFilters(f => ({ ...f, [key]: value })); setExportError('') }
@@ -1115,7 +1123,7 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd }) {
     setExporting(true)
     try {
       const path = monthEnd ? '/month-end/export?' + new URLSearchParams({month: filters.month}) : '/' + page + '/export?' + queryString
-      await downloadExcel(path, page + '.xlsx')
+      await downloadExcel(path, page + '.xlsx', reportAccess(page))
     } catch (err) { setExportError(err.message) }
     finally { setExporting(false) }
   }
@@ -1525,9 +1533,8 @@ function SignIn({ onLogin, notice }) {
     setBusy(true)
     setError('')
     try {
-      const identity = await api('/auth/login', { username, password })
+      await onLogin({ username, password })
       setPassword('')
-      onLogin(identity)
     } catch (err) { setError(err.message) }
     finally { setBusy(false) }
   }
@@ -1549,69 +1556,39 @@ function SignIn({ onLogin, notice }) {
   </main>
 }
 
-function App() {
-  const [identity, setIdentity] = useState(null)
-  const [checking, setChecking] = useState(true)
-  const [notice, setNotice] = useState('')
-  const sessionSeq = useRef(0)
-  const sessionRun = useRef(null)
-  if (!sessionRun.current) sessionRun.current = createSingleFlight()
-  // 会话刷新单飞：多个 403 共享一次 /auth/session；会话代次保证旧响应不能覆盖新身份。
-  const refreshSession = useCallback(() => {
-    // 会话代次按真正发起的刷新任务计，而不是按调用次数：并发 403 与用户重试共享
-    // 同一个在途请求，成功结果仍要落到当前身份上，不能因重复点击被判为过期响应。
-    return sessionRun.current(async () => {
-      const seq = ++sessionSeq.current
-      try {
-        const response = await sessionFetch('/auth/session')
-        if (!response.ok) throw new Error('无法更新登录状态，请稍后重试。')
-        const next = await response.json()
-        if (seq === sessionSeq.current) setIdentity(next)
-        window.dispatchEvent(new CustomEvent('sales-session-refreshed', { detail: { ok: true } }))
-        return next
-      } catch (error) {
-        window.dispatchEvent(new CustomEvent('sales-session-refreshed',
-          { detail: { ok: false, error: error.message } }))
-        throw error
-      }
-    })
-  }, [])
-  useEffect(() => {
-    let active = true
-    const expired = () => {
-      sessionSeq.current += 1
-      setIdentity(null)
-      setNotice('会话已过期，请重新登录。')
-    }
-    // 保护页收到 403：清掉当前内容，单飞重拉身份后由 navigation.js 重算导航与挂载。
-    const forbidden = () => { refreshSession().catch(() => {}) }
-    window.addEventListener('sales-session-expired', expired)
-    window.addEventListener('sales-forbidden', forbidden)
-    sessionFetch('/auth/session').then(async response => {
-      if (active && response.ok) setIdentity(await response.json())
-      else if (active && response.status !== 401) setNotice('无法检查登录状态，请重试。')
-    }).catch(() => { if (active) setNotice('无法连接开单服务。') })
-      .finally(() => { if (active) setChecking(false) })
-    return () => {
-      active = false
-      window.removeEventListener('sales-session-expired', expired)
-      window.removeEventListener('sales-forbidden', forbidden)
-    }
-  }, [refreshSession])
-  async function signOut() {
-    try {
-      await api('/auth/logout', {})
-      setIdentity(null)
-      setNotice('')
-    } catch (err) { setNotice(err.message) }
-  }
-  if (checking) return <main className="sign-in" role="status">正在检查登录状态…</main>
-  if (!identity) return <SignIn notice={notice} onLogin={user => { setNotice(''); setIdentity(user) }} />
-  return <Workspace key={identity.username} identity={identity} signOut={signOut} notice={notice}
-    onRetrySession={refreshSession} />
+async function authRequest(path, data, { signal } = {}) {
+  const response = await fetch('/api/auth/' + path, { signal, method: data === undefined ? 'GET' : 'POST',
+    ...(data === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }) })
+  const result = response.status === 204 ? null : await response.json()
+  if (!response.ok) throw Object.assign(new Error(result?.error ?? '无法更新登录状态，请重试。'), { status: response.status })
+  return result
 }
 
-export function Workspace({ identity, signOut, notice, initialPage = null, initialTab = null, onRetrySession = null }) {
+function App() {
+  const [controller] = useState(() => createSessionController({
+    readSession: ticket => authRequest('session', undefined, ticket),
+    login: (credentials, ticket) => authRequest('login', credentials, ticket),
+    logout: ticket => authRequest('logout', {}, ticket),
+  }))
+  sessionController = controller
+  const [session, setSession] = useState(controller.getSnapshot)
+  useEffect(() => {
+    const unsubscribe = controller.subscribe(setSession)
+    void controller.bootstrap()
+    return unsubscribe
+  }, [controller])
+  if (session.phase === 'booting') return <main className="sign-in" role="status">正在检查登录状态…</main>
+  if (session.phase === 'signingOut') return <main className="sign-in" role="status">
+    <section className="card"><h1>正在退出登录</h1><p>{session.notice || '退出完成前不能重新登录。'}</p>
+      {session.notice && <button className="button secondary" onClick={controller.logout}>重试退出</button>}</section>
+  </main>
+  if (!session.identity) return <SignIn notice={session.notice} onLogin={controller.login} />
+  return <Workspace key={session.workspaceId} identity={session.identity} signOut={controller.logout}
+    notice={session.notice} session={session} onRetryResource={controller.retryResource} />
+}
+
+export function Workspace({ identity, signOut, notice, initialPage = null, initialTab = null,
+  session = null, onRetryResource = null }) {
   const [page, setPage] = useState(() => resolvePage(initialPage, identity) || defaultPage(identity))
   const [tab, setTab] = useState(initialTab)
   const [orderId, setOrderId] = useState(null)
@@ -1623,9 +1600,7 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
   const [draftActionError, setDraftActionError] = useState('')
   const [draftBusy, setDraftBusy] = useState(false)
   const draftAction = useRef(0)
-  const [forbidden, setForbidden] = useState(false)
-  const [forbiddenError, setForbiddenError] = useState('')
-  const [refreshingSession, setRefreshingSession] = useState(false)
+  const policyGuard = useRef(null)
   const [orderDirty, setOrderDirty] = useState(false)
   const [policyDirty, setPolicyDirty] = useState(false)
   const [policyBusy, setPolicyBusy] = useState(false)
@@ -1692,22 +1667,6 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
     previousPage.current = pageKey
     heading.current?.focus()
   }, [pageKey])
-  // 保护页收到 403：先清空当前内容，保持遮罩直到会话刷新成功并按新权限重算导航与挂载；
-  // 刷新失败时遮罩留着重试，而不是直接放行旧视图。
-  useEffect(() => {
-    const onForbidden = () => { setForbidden(true); setForbiddenError('') }
-    const onRefreshed = event => {
-      setRefreshingSession(false)
-      if (event.detail?.ok) { setForbidden(false); setForbiddenError('') }
-      else setForbiddenError(event.detail?.error ?? '会话更新失败，请重试。')
-    }
-    window.addEventListener('sales-forbidden', onForbidden)
-    window.addEventListener('sales-session-refreshed', onRefreshed)
-    return () => {
-      window.removeEventListener('sales-forbidden', onForbidden)
-      window.removeEventListener('sales-session-refreshed', onRefreshed)
-    }
-  }, [])
   useEffect(() => {
     const desktop = window.matchMedia('(min-width: 48rem)')
     const closeOnDesktop = event => { if (event.matches) closeMenu() }
@@ -1733,14 +1692,6 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
     if (orderDirty && !window.confirm('当前开单内容尚未保存，退出会丢弃这些输入，确定继续？')) return
     leaveOrderContext()
   }
-  function retrySession() {
-    setRefreshingSession(true)
-    setForbiddenError('')
-    Promise.resolve(onRetrySession?.()).catch(error => {
-      setForbiddenError(error.message)
-      setRefreshingSession(false)
-    })
-  }
   function confirmLeave() {
     if (!orderDirty) return true
     return window.confirm('当前开单内容尚未保存，离开会丢弃这些输入，确定继续？')
@@ -1751,16 +1702,14 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
     // 点当前侧栏只保留当前视图；只有正处在草稿/退回/复制编辑里时才允许退出。
     if (target === pageKey && !(returned || repeated || draft)) return
     if (!confirmLeave()) return
-    if (pageKey === 'policies' && policyDirty && target !== 'policies' &&
-      !window.confirm('当前联合配置有未保存的修改，离开会丢弃这些输入，确定继续？')) return
+    if (pageKey === 'policies' && target !== 'policies' && !policyGuard.current?.canLeave('离开页面')) return
     invalidateDraftActions()
     setPage(target); setTab(null); leaveOrderContext()
   }
   const open = id => setOrderId(id)
   function changeTab(next) {
     if (policyBusy || draftBusy) return
-    if (pageKey === 'policies' && policyDirty &&
-      !window.confirm('当前联合配置有未保存的修改，切换页签会丢弃这些输入，确定继续？')) return
+    if (pageKey === 'policies' && !policyGuard.current?.canLeave('切换页签')) return
     setTab(next)
     setPolicyDirty(false)
     setReportRefresh(value => value + 1)
@@ -1810,12 +1759,19 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
   const orderContextActive = Boolean(returned || repeated || draft)
   const commonEditor = {
     canManual: identity.can_use_manual_terms,
+    canReadStaffOptions: Boolean(identity.staff),
     canSubmitContract: identity.can_submit_contract,
     username: identity.username,
     onDraftChanged: ownerDrafts.refresh,
     onDirtyChange: setOrderDirty,
   }
 
+  const resourceKey = pageKey === 'policies' ? 'policies' : pageKey === 'system' ? activeTab
+    : pageKey === 'reports' ? activeTab : null
+  const denial = session?.resources?.[resourceKey]
+  const retryRevision = denial?.revision ?? 0
+  const protectedResource = useCallback((path, key = 0, timeout = 0, options = {}) =>
+    useResource(path, key + retryRevision, timeout, options), [retryRevision])
   return <div className={workspaceClass(sidebarCollapsed)}>
     <a className="skip-link" href="#page-title">跳到主要内容</a>
     <aside className="sidebar" id="workspace-nav-panel">
@@ -1858,13 +1814,15 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
           {identity.can_open_order && pageKey !== 'new' && pageKey !== 'orders' &&
             <button className="button primary" onClick={() => go('new')}><Icon name="plus" />{labels.new ?? '开销售单'}</button>}
         </div>
-        {forbidden ? <section className="card" role="alert" aria-busy={refreshingSession || undefined}>
-          <h2>无权访问当前内容</h2>
-          <p className="muted">服务端拒绝了本次请求，已清空当前内容；正在按账号最新权限重算导航。</p>
-          {forbiddenError && <p className="inline-alert error" role="alert">{forbiddenError}</p>}
-          <button type="button" className="button secondary" disabled={refreshingSession}
-            onClick={retrySession}>{refreshingSession ? '正在更新会话…' : '重试'}</button>
-        </section> : <>
+        <div className="sensitive-region">
+        {denial?.blocked && <section className="card sensitive-mask" role="alert" aria-busy={denial.status === 'checking'}>
+          <h2>当前区域暂不可用</h2>
+          <p>{denial.status === 'checking' ? '正在核对账号最新权限；编辑输入仍保留。' : denial.error}</p>
+          <button type="button" className="button secondary" disabled={denial.status === 'checking'}
+            onClick={() => onRetryResource?.(resourceKey)}>重新核对并重试</button>
+        </section>}
+        <div inert={denial?.blocked ? '' : undefined} aria-hidden={denial?.blocked || undefined}
+          className={denial?.blocked ? 'sensitive-obscured' : undefined}>
           {tabs.length > 1 && pageKey !== 'policies' && <Tabs tabs={tabs} value={activeTab}
             onChange={changeTab} label={pageLabel(pageKey, identity)} idPrefix={pageKey}
             activateOnFocus={false} />}
@@ -1895,27 +1853,28 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
           {!orderContextActive && pageKey === 'reports' && activeTab && (tabs.length > 1
             ? <div role="tabpanel" id={'reports-panel-' + activeTab}
               aria-labelledby={'reports-tab-' + activeTab}>
-              <ReportPage key={activeTab} page={activeTab} onOpen={open}
+              <ReportPage key={activeTab} page={activeTab} onOpen={open} retryRevision={retryRevision}
                 refreshKey={reportRefresh} canExportMonthEnd={identity.can_view_rebates} />
             </div>
-            : <ReportPage key={activeTab} page={activeTab} onOpen={open}
+            : <ReportPage key={activeTab} page={activeTab} onOpen={open} retryRevision={retryRevision}
               refreshKey={reportRefresh} canExportMonthEnd={identity.can_view_rebates} />)}
           {!orderContextActive && pageKey === 'policies' && activeTab && <CustomerPoliciesPage tab={activeTab}
             onTabChange={next => { setTab(next); setPolicyDirty(false); setReportRefresh(value => value + 1) }}
             onPolicyDirtyChange={setPolicyDirty} onPolicyBusyChange={setPolicyBusy}
-            useResource={useResource} api={api} sessionFetch={sessionFetch} identity={identity} />}
+            registerPolicyGuard={guard => { policyGuard.current = guard }}
+            retryRevision={retryRevision} useResource={protectedResource} api={api} sessionFetch={sessionFetch} identity={identity} />}
           {!orderContextActive && pageKey === 'system' && activeTab === 'personnel' && (tabs.length > 1
             ? <div role="tabpanel" id="system-panel-personnel" aria-labelledby="system-tab-personnel">
-              <PersonnelPage api={api} useResource={useResource} identity={identity} />
+              <PersonnelPage api={api} useResource={protectedResource} identity={identity} />
             </div>
-            : <PersonnelPage api={api} useResource={useResource} identity={identity} />)}
+            : <PersonnelPage api={api} useResource={protectedResource} identity={identity} />)}
           {!orderContextActive && pageKey === 'system' && activeTab === 'settings' && (tabs.length > 1
             ? <div role="tabpanel" id="system-panel-settings" aria-labelledby="system-tab-settings">
-              <ZhibangSettings useResource={useResource} api={api} />
+              <ZhibangSettings useResource={protectedResource} api={api} />
             </div>
-            : <ZhibangSettings useResource={useResource} api={api} />)}
+            : <ZhibangSettings useResource={protectedResource} api={api} />)}
           {pageKey === 'help' && <HelpManual identity={identity} />}
-        </>}
+        </div></div>
         <footer className="app-footer">
           <span>原点销售开单</span>
           <span className="app-version">版本 v{APP_VERSION}</span>

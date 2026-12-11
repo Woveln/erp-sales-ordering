@@ -8,6 +8,7 @@ import {
 } from './rule-units.js'
 import { UnitSelect, useProductUnits, useUnitNames } from './rule-units.jsx'
 import { businessTypeChoices, businessTypeOptionsState } from './line-business-types.js'
+import { protectPolicyRequests, POLICY_ACCESS } from './session-refresh.js'
 
 /* ------------------------------------------------------------------ *
  * 返利 / 搭赠规则页
@@ -649,7 +650,7 @@ export function DeleteRuleDialog({
     setBusy(true)
     setError('')
     try {
-      const response = await sessionFetch(path, { method: 'DELETE' })
+      const response = await sessionFetch(path, { method: 'DELETE', ...POLICY_ACCESS })
       if (!response.ok) {
         const problem = await response.json().catch(() => null)
         throw new Error(problem?.error ?? ('删除失败 (' + response.status + ')'))
@@ -682,6 +683,7 @@ export function RebateCategoryDialog({
   useResource, api, categoryOptions, categoryError, rows = [], rule = null,
   initialErrors = {}, onClose, onSaved,
 }) {
+  ;({ api, useResource } = protectPolicyRequests({ api, useResource }))
   const formId = useId()
   const rateId = useId()
   const rateErrorId = useId()
@@ -807,6 +809,7 @@ export function RebateCategoryDialog({
 }
 
 export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOptions, categoryError, setNotice }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const resource = useResource('/admin/rebate-rules?scope=category')
   const rows = Array.isArray(resource.value) ? resource.value : []
   const filters = useRuleFilters(rows, rule => [
@@ -909,6 +912,7 @@ export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOp
 export function RebateCustomerDialog({
   useResource, api, rows = [], types = [], rule = null, initialErrors = {}, onClose, onSaved,
 }) {
+  ;({ api, useResource } = protectPolicyRequests({ api, useResource }))
   const formId = useId()
   const customerId = useId()
   const productId = useId()
@@ -1130,6 +1134,7 @@ export function RebateCustomerDialog({
 }
 
 export function CustomerRebatePanel({ useResource, api, sessionFetch, types, setNotice }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const allResource = useResource('/admin/rebate-rules?scope=customer_all')
   const productResource = useResource('/admin/rebate-rules?scope=customer_product')
   const rows = [
@@ -1250,6 +1255,7 @@ export function CustomerRebatePanel({ useResource, api, sessionFetch, types, set
  * ------------------------------------------------------------------ */
 
 export function RebateTypesPanel({ useResource, api, typesResource, setNotice }) {
+  ;({ api, useResource } = protectPolicyRequests({ api, useResource }))
   const categoryResource = useResource('/admin/rebate-rules?scope=category')
   const allResource = useResource('/admin/rebate-rules?scope=customer_all')
   const productResource = useResource('/admin/rebate-rules?scope=customer_product')
@@ -1610,7 +1616,7 @@ export function useGiftSplitTypes(fetch) {
   useEffect(() => {
     let active = true
     setState(previous => ({ ...previous, loading: true, error: '' }))
-    fetch('/business-type-options' + (refresh > 0 ? '?refresh=1' : ''))
+    fetch('/business-type-options' + (refresh > 0 ? '?refresh=1' : ''), undefined, 'GET', { access: 'optional' })
       .then(payload => {
         if (active) setState({ ...giftSplitTypesState(payload), retry: () => setRefresh(value => value + 1) })
       })
@@ -1684,6 +1690,7 @@ export function GiftAllDialog({
   useResource, api, rows = [], rule = null, initialErrors = {}, onClose, onSaved, fetch = null,
   splitTypesOverride = null,
 }) {
+  ;({ api, useResource } = protectPolicyRequests({ api, useResource }))
   const formId = useId()
   const startsId = useId()
   const endsId = useId()
@@ -1823,6 +1830,7 @@ export function GiftAllDialog({
 }
 
 export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustomer, onOpenCustomerPolicy }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const resource = useResource('/admin/gift-rules?scope=all')
   const rows = Array.isArray(resource.value) ? resource.value : []
   const unitNames = useUnitNames(api, rows.flatMap(rule => [
@@ -1936,6 +1944,7 @@ export function GiftCustomerDialog({
   useResource, api, rows = [], rule = null, initialErrors = {}, onClose, onSaved, fetch = null,
   splitTypesOverride = null,
 }) {
+  ;({ api, useResource } = protectPolicyRequests({ api, useResource }))
   const formId = useId()
   const startsId = useId()
   const endsId = useId()
@@ -2116,6 +2125,7 @@ export function GiftCustomerDialog({
 }
 
 function GiftCustomerPanel({ useResource, api, sessionFetch, setNotice }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const resource = useResource('/admin/gift-rules?scope=customer')
   const rows = Array.isArray(resource.value) ? resource.value : []
   const unitNames = useUnitNames(api, rows.flatMap(rule => [
@@ -2239,6 +2249,7 @@ const GIFT_TABS = [
 export function RebateRulesPage({
   useResource, api, sessionFetch, identity, initialTab = 'customer',
 }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const [tab, setTab] = useState(initialTab)
   const [notice, setNotice] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
@@ -2281,6 +2292,7 @@ export function RebateRulesPage({
 export function GiftRulesPage({
   useResource, api, sessionFetch, identity, initialTab = 'customer',
 }) {
+  ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
   const [tab, setTab] = useState(initialTab)
   const [notice, setNotice] = useState('')
   const [reloadKey, setReloadKey] = useState(0)

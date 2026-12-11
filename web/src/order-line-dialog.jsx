@@ -26,7 +26,7 @@ const parsePriceCents = text => {
 }
 
 export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useResource, customerId,
-  canManual = false, defaultReason = '', disabled = false,
+  canManual = false, canReadStaffOptions = true, defaultReason = '', disabled = false,
   businessTypeOptions = FALLBACK_BUSINESS_TYPES, businessTypeStatus = null }) {
   const ref = useRef(null)
   const [choice, setChoice] = useState(null)
@@ -53,6 +53,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   const [preview, setPreview] = useState({ status: 'idle' })
   const [error, setError] = useState('')
 
+  useEffect(() => { if (!canReadStaffOptions) setBusinessType(DEFAULT_NORMAL_BUSINESS_TYPE) }, [canReadStaffOptions])
   const gift = businessType === DEFAULT_GIFT_BUSINESS_TYPE
   const typeOptions = businessTypeOptions?.length ? businessTypeOptions : FALLBACK_BUSINESS_TYPES
   const typeNotice = businessTypeNotice(businessTypeStatus ?? {})
@@ -276,7 +277,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
         <CatalogSelect useResource={useResource} kind="products" label="搜索商品" required
           disabled={disabled}
           value={choice?.id ?? ''} onChange={setChoice} />
-        <label>业务类型<select value={businessType} disabled={disabled}
+        {canReadStaffOptions && <label>业务类型<select value={businessType} disabled={disabled}
           onChange={event => selectBusinessType(event.target.value)}>
           {businessTypeChoices(typeOptions, businessType).map(option => <option key={option.value}
             value={option.value} disabled={option.historical || undefined}>{option.label}</option>)}
@@ -286,7 +287,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
             {typeNotice.text || (gift ? '赠送按 items 赠品行提交：成交价 0、不计返利，运费按赠品商品规则' :
               '选「赠送」按搭赠提交；样品可为 0 元；正常/促销行成交价需大于 0')}
           </small>
-        </label>
+        </label>}
         <label>销售单位<select value={shownUnitId} disabled={disabled || !product || gift} onChange={event => selectUnit(event.target.value)}>
           {(product?.units ?? []).map(unit => <option key={unit.unit_id} value={String(unit.unit_id)}>{unit.name}</option>)}
           {!product?.units?.length && <option value={shownUnitId}>{product?.unit ?? '先选择商品'}</option>}

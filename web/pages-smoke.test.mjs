@@ -4,6 +4,7 @@ import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import { inflateSync } from 'node:zlib'
 import { build } from 'esbuild'
 import { APP_VERSION } from './src/version.js'
@@ -16,6 +17,36 @@ import { buildPages, stop } from './pages-smoke.helper.mjs'
 const [bundle] = await buildPages(['pages-smoke.render.jsx'])
 const ui = await import(bundle)
 after(stop)
+
+// The existing CI entry point must run the new real controller/reducer timing suites as well.
+test('PR63 convergence: real deferred controller/reducer suites', async () => {
+  const webDir = fileURLToPath(new URL('.', import.meta.url))
+  await promisify(execFile)(process.execPath, ['--test', 'session-refresh.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
+  await promisify(execFile)(process.execPath, ['--test', 'policy-editor-state.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
+})
+
+test('P1-A customer SSR hides staff selectors/retries while keeping historical types read-only', () => {
+  const html = ui.renderWorkspaceFor(customerRole, 'new')
+  assert.doesNotMatch(html, /物流公司|正在读取物流|business-type-notice|line-business-type-select/)
+  assert.doesNotMatch(ui.renderCustomerLineDialog(), /业务类型<select|赠送.*option/)
+})
+
+test('P1-E unknown/error freight never enables input; P2-B disabled/expired fallback copy', () => {
+  for (const html of [ui.renderFreightPolicyUnknown(), ui.renderFreightPolicyError()]) {
+    assert.match(html, /id="policy-freight"[^>]*disabled=""/)
+  }
+  assert.match(ui.renderFreightPolicyError(), /精确运费读取失败/)
+  const source = ui.renderPolicySourceSummary()
+  assert.match(source, /生效中的显式 0 会阻断下层同种类返利；停用、未生效或过期后继续向下回退/)
+  assert.doesNotMatch(source, /显式 0 或停用规则会阻断/)
+})
+
+test('protected mask uses inert and keeps the editor subtree mounted', () => {
+  const html = ui.renderWorkspaceDenial({ staff: true, username: 'admin', can_manage_rules: true })
+  assert.match(html, /sensitive-mask/)
+  assert.match(html, /inert="" aria-hidden="true"/)
+  assert.match(html, /按客户配置/)
+})
 
 test('订单行内快照显示优惠后金额、零价赠品和缺失历史值', () => {
   const html = ui.renderOrderSnapshotLines({ lines: [

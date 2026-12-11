@@ -223,7 +223,7 @@ export function renderOrderEditorCopy() {
       ] },
     },
   }
-  return renderToString(<OrderEditor repeated={repeated} canDraft canManual customerId={null}
+  return renderToString(<OrderEditor canReadStaffOptions repeated={repeated} canDraft canManual customerId={null}
     onSaved={() => {}} />)
 }
 
@@ -242,7 +242,7 @@ export function renderOrderEditorDraftRestore() {
     header: { salesperson: '张三', business_type: '正常' },
     items: [restoreSourceLine], manual_terms: restoreManualTerms,
   } }
-  return renderToString(<OrderEditor draftEntry={draftEntry} canDraft canManual customerId={null}
+  return renderToString(<OrderEditor canReadStaffOptions draftEntry={draftEntry} canDraft canManual customerId={null}
     onSaved={() => {}} onCancel={() => {}} />)
 }
 
@@ -253,7 +253,7 @@ export function renderOrderEditorReturnedRestore() {
       freight_mode: '', header: { salesperson: '张三', business_type: '正常' },
       lines: [restoreSourceLine], manual_terms: restoreManualTerms,
     } }
-  return renderToString(<OrderEditor returned={returned} canManual customerId={null}
+  return renderToString(<OrderEditor canReadStaffOptions returned={returned} canManual customerId={null}
     onSaved={() => {}} onCancel={() => {}} />)
 }
 
@@ -804,7 +804,7 @@ export function renderProductPolicyEditor() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight')
     ? { rates: [{ customer_id: 1, product_id: 2, unit_cents: 0 }] } : [], error: null, refresh: () => {} })
   return renderToString(<ProductPolicyEditor customer={{ id: '1', label: '禾川商贸' }}
-    product={{ id: '2', label: '红糖馒头' }} rebateRows={policyRebates} giftRows={[policyGift]}
+    product={{ id: '2', label: '红糖馒头' }} initialSnapshot={{ rebates: policyRebates, gift: policyGift, freight: 0 }}
     allGift={{ ...policyGift, scope: 'all', customer_id: null, customer_name: null, id: 31 }}
     categoryRule={{ id: 41, scope: 'category', category: '5', rate_bps: 100, enabled: true,
       starts_on: null, ends_on: null, version: 1 }}
@@ -813,20 +813,27 @@ export function renderProductPolicyEditor() {
     onOpenFreightTab={() => {}} onConflictRefresh={() => {}} />)
 }
 
+export function renderFreightPolicyUnknown() {
+  return renderToString(<FreightPolicySection value={{ value: '' }} readStatus="unknown" busy={false} />)
+}
+export function renderFreightPolicyError() {
+  return renderToString(<FreightPolicySection value={{ value: '2' }} readStatus="error" error="精确运费读取失败" busy={false} onRetry={() => {}} />)
+}
+export function renderCustomerLineDialog() {
+  return renderToString(<AddLineDialog canReadStaffOptions={false} open={false} api={api} useResource={() => ({ value: [], error: '', refresh() {} })} />)
+}
+export function renderWorkspaceDenial(identity) {
+  return renderToString(<Workspace identity={identity} initialPage="policies" initialTab="customer"
+    session={{ resources: { policies: { blocked: true, status: 'checking' } } }} />)
+}
 export function renderFreightPolicyZero() {
-  return renderToString(<FreightPolicySection customerId="1" productId="2" useResource={() => ({
-    value: { rates: [{ unit_cents: 0 }] }, error: null, refresh: () => {} })} busy={false}
-    value={{ value: '0.00', baseline: { unit_cents: 0 }, error: '' }}
-    onChange={() => {}} onHydrate={() => {}} onServerValue={() => {}} onSectionError={() => {}}
-    onReadOk={() => {}} onOpenFreightTab={() => {}} />)
+  return renderToString(<FreightPolicySection baseline={0} readStatus="success" busy={false}
+    value={{ value: '0.00', changed: false }} onChange={() => {}} onOpenFreightTab={() => {}} />)
 }
 
 export function renderFreightPolicyChangedCollapsed() {
-  return renderToString(<FreightPolicySection customerId="1" productId="2" useResource={() => ({
-    value: { rates: [{ unit_cents: 120 }] }, error: null, refresh: () => {} })} busy={false}
-    value={{ value: '2.00', baseline: { unit_cents: 120 }, error: '' }}
-    onChange={() => {}} onHydrate={() => {}} onServerValue={() => {}} onSectionError={() => {}}
-    onReadOk={() => {}} onOpenFreightTab={() => {}} />)
+  return renderToString(<FreightPolicySection baseline={120} readStatus="success" busy={false}
+    value={{ value: '2.00', changed: true }} onChange={() => {}} onOpenFreightTab={() => {}} />)
 }
 
 export function renderRebateLinesWithNewRow() {
@@ -845,7 +852,7 @@ export function renderProductPolicyEditorUnconfigured() {
   const useResource = path => ({ value: String(path).startsWith('/admin/freight')
     ? { rates: [] } : [], error: null, refresh: () => {} })
   return renderToString(<ProductPolicyEditor customer={{ id: '1', label: '禾川商贸' }}
-    product={{ id: '2', label: '红糖馒头' }} rebateRows={[]} giftRows={[]}
+    product={{ id: '2', label: '红糖馒头' }} initialSnapshot={{ rebates: [], gift: null, freight: null }}
     allGift={null} categoryState="ready" categoryLabelText="餐饮渠道" allRebate={null}
     allRebateState="ready" types={policyTypes} api={api} useResource={useResource}
     onSaved={() => {}} onBack={() => {}} onDirtyChange={() => {}} onConflictRefresh={() => {}} />)
@@ -865,8 +872,8 @@ export function renderPolicySourceWithBlock() {
 
 export function renderAllProductsEditor() {
   return renderToString(<AllProductsRebateEditor customer={{ id: '1', label: '禾川商贸' }}
-    allRule={{ id: 51, scope: 'customer_all', customer_id: 1, rate_bps: 200, enabled: true,
-      starts_on: null, ends_on: null, version: 2 }} api={api} onSaved={() => {}} onBack={() => {}} />)
+    initialSnapshot={{ rebates: [{ id: 51, type_id: 1, scope: 'customer_all', customer_id: 1, rate_bps: 200, enabled: true,
+      starts_on: null, ends_on: null, version: 2 }], gift: null }} api={api} onSaved={() => {}} onBack={() => {}} />)
 }
 
 export function renderGeneralPolicy() {
