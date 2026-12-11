@@ -6535,6 +6535,225 @@ fn contract_detail_is_derived_and_never_part_of_the_stored_snapshot() {
     );
 }
 
+/// 三轮复核 P2-2：Bridge 补写后详情回读失败（503 上游错误）时，非拆分单保持
+/// github/main 既有错误传播（原样返回上游错误、不关联、保留 submitted_payload），
+/// 不降级 200；拆分单返回含原单号核查指引的可读 409 且不关联。
+#[tokio::test]
+async fn detail_reread_failure_non_split_propagates_and_split_conflicts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static DETAIL_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static BRIDGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    DETAIL_CALLS.store(0, Ordering::SeqCst);
+    BRIDGE_CALLS.store(0, Ordering::SeqCst);
+    fn transport(path: &str, data: Value) -> Result<(StatusCode, Value)> {
+        if path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options") {
+            // GET 通道把查询并进路径；测试桩直接返回选项信封。
+            return Ok((StatusCode::OK, business_type_options_response()));
+        }
+        if path.ends_with("/contract/billlist.asp") {
+            let number = data["datas"][0]["val"].as_str().unwrap_or("").to_owned();
+            let ord: i64 = if number.contains("SPLIT") { 43 } else { 42 };
+            return Ok((
+                StatusCode::OK,
+                json!({"header":{"status":0},"source":{"table":{
+                    "cols":[{"id":"htbh"},{"id":"CompanyName"},{"id":"ord"}],
+                    "rows":[[number, "测试客户", ord]],
+                    "page":{"total":1}
+                }}}),
+            ));
+        }
+        if path.ends_with("/sales/contract/detail") {
+            let ord = data["ord"].as_i64().unwrap_or(0);
+            let split = ord == 43;
+            let n = DETAIL_CALLS.fetch_add(1, Ordering::SeqCst);
+            // 每单第 2 次详情回读（Bridge 补写后）失败：上游 502/503 原样错误。
+            if n % 2 == 1 {
+                return Err(Error(StatusCode::BAD_GATEWAY, "智邦返回 HTTP 错误".into()));
+            }
+            let mut rows = vec![json!({
+                "Id": 41, "Order1": "SKU-A", "UnitName": "箱", "num1": "1.000000000000",
+                "priceAfterTax": "1200.000000000000", "Title": "测试商品",
+                "InvoiceType": "自定义单据票种", "taxRate": "13.000000000000", "isTax": "是",
+                "Intro": "", "concessions": "0.000000000000"
+            })];
+            if split {
+                for (id, bt) in [(42, "赠送"), (43, "促销")] {
+                    rows.push(json!({
+                        "Id": id, "Order1": "SKU-B", "UnitName": "盒", "num1": "1.000000000000",
+                        "priceAfterTax": "0.000000000000", "Title": "赠品商品",
+                        "InvoiceType": "自定义单据票种", "taxRate": "13.000000000000", "isTax": "是",
+                        "Intro": "搭赠｜买10送2", "concessions": "0.000000000000",
+                        "sysIcusIInheritIdIidI4102": bt,
+                        "sysIcusIInheritIdIidI4089": "买10送2"
+                    }));
+                }
+            }
+            let number = if split {
+                "SO-SPLIT-503"
+            } else {
+                "SO-PLAIN-503"
+            };
+            return Ok((
+                StatusCode::OK,
+                json!({"Code":200,"Data":{
+                    "Htid": number, "CompanyName": "测试客户", "Money1": 1200.0, "InvoiceMode": 2,
+                    "!B__SysCusmf_0_11001_9001_0": 0.0,
+                    "!B__SysCusmf_0_11001_9002_0": if split { "搭赠 2 行，数量及政策见赠品明细" } else { "无搭赠" },
+                    "contractlist": rows
+                }}),
+            ));
+        }
+        if path.contains("/detail-fields") {
+            BRIDGE_CALLS.fetch_add(1, Ordering::SeqCst);
+            return Ok((
+                StatusCode::OK,
+                json!({"ok":true,"report":{"saved":true,"notes":[]}}),
+            ));
+        }
+        if path.ends_with("/login") {
+            return Ok((
+                StatusCode::OK,
+                json!({"header":{"status":0,"session":"tok"}}),
+            ));
+        }
+        Ok((StatusCode::OK, json!({"Code":200,"header":{"status":0}})))
+    }
+    let catalog = catalog::with_contract_write(
+        catalog::test_catalog(transport),
+        json!({
+            "business_type": "sysIcusIInheritIdIidI4102",
+            "rebate_unit": "sysIcusIInheritIdIidI4092",
+            "rebate_total": "sysIcusIInheritIdIidI4093",
+            "discount_policy": "sysIcusIInheritIdIidI4089"
+        }),
+    );
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db: db.clone(),
+        catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let identity = Identity {
+        username: "owner".into(),
+        token: Some("owner-token".into()),
+        admin: true,
+        review_finance: false,
+        access: Default::default(),
+    };
+    let make_order = |split: bool| -> (String, Snapshot) {
+        let mut lines = vec![json!({
+            "product_id": 1, "code": "SKU-A", "name": "测试商品", "unit": "箱",
+            "quantity": 1, "price_cents": 120000, "gift": false,
+            "business_type": "正常", "business_type_verified": "正常"
+        })];
+        if split {
+            for bt in ["赠送", "促销"] {
+                lines.push(json!({
+                    "product_id": 2, "code": "SKU-B", "name": "赠品商品", "unit": "盒",
+                    "quantity": 1, "price_cents": 0, "gift": true,
+                    "line_origin": "rule_gift", "business_type": bt,
+                    "business_type_verified": bt,
+                    "policy": "买10送2", "discount_policy": "买10送2", "source_product_id": 1
+                }));
+            }
+        }
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "",
+            "rebate_bps": 0, "total_cents": 120000,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13, "date": "2026-12-01"},
+            "lines": lines
+        })).unwrap();
+        (
+            if split {
+                "SO-SPLIT-503".into()
+            } else {
+                "SO-PLAIN-503".into()
+            },
+            snapshot,
+        )
+    };
+    for split in [false, true] {
+        let (number, snapshot) = make_order(split);
+        let id = number.to_lowercase();
+        sqlx::query(
+            "INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body,created_by)
+             VALUES(?,?,1,'pending','2026-12-01T00:00:00+08:00',?,120000,'{}','owner')",
+        )
+        .bind(&id).bind(&number).bind(serde_json::to_string(&snapshot).unwrap())
+        .execute(&db).await.unwrap();
+        // 预置 submitted_payload：走回查命中路径，不触发 add；payload 由生产组装生成，
+        // 保证 verify 与详情逐字一致。
+        let order = Order {
+            return_revision: 0,
+            id: id.clone(),
+            number: number.clone(),
+            customer_id: 1,
+            state: "pending".into(),
+            created_at: "2026-12-01T00:00:00+08:00".into(),
+            approved_at: None,
+            snapshot: String::new(),
+            total_cents: 120000,
+            remark: String::new(),
+            zhibang_number: None,
+            zhibang_id: None,
+            contract_submitted: false,
+            created_by: Some("owner".into()),
+            source: "manual".into(),
+        };
+        let (mut payload, _, _) = contract_payload(&state.catalog, &order, &snapshot);
+        let settings = state.catalog.contract_write_settings().unwrap();
+        settings.fill(
+            &mut payload,
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            &snapshot.header,
+        );
+        sqlx::query("INSERT INTO contract_exports(order_id,external_number,submitted_payload) VALUES(?,?,?)")
+            .bind(&id).bind(&number).bind(serde_json::to_string(&payload).unwrap())
+            .execute(&db).await.unwrap();
+        let result =
+            contract_write::approve_and_submit(identity.clone(), state.clone(), id.clone(), 0)
+                .await;
+        let error = match result {
+            Ok(_) => panic!("补写后回读失败不得返回 200"),
+            Err(error) => error,
+        };
+        if split {
+            assert_eq!(error.0, StatusCode::CONFLICT, "{}", error.1);
+            assert!(error.1.contains("按原订单号在智邦核查"), "{}", error.1);
+            assert!(error.1.contains("智邦返回 HTTP 错误"), "{}", error.1);
+        } else {
+            assert_eq!(
+                error.0,
+                StatusCode::BAD_GATEWAY,
+                "非拆分单应原样传播上游错误：{} {:?}",
+                error.1,
+                error.0
+            );
+            assert!(error.1.contains("智邦返回 HTTP 错误"), "{}", error.1);
+        }
+        // 不本地关联、保留 submitted_payload。
+        let row: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT submitted_payload, zhibang_number, zhibang_id FROM contract_exports WHERE order_id=?",
+        ).bind(&id).fetch_one(&db).await.unwrap();
+        assert!(row.0.is_some(), "submitted_payload 应保留");
+        assert_eq!(row.1, None, "不得写入本地合同号关联");
+        assert_eq!(row.2, None, "不得写入本地合同 ID 关联");
+        let state_row: String = sqlx::query_scalar("SELECT state FROM orders WHERE id=?")
+            .bind(&id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(state_row, "pending", "不得变为已审核关联状态");
+    }
+    assert_eq!(
+        BRIDGE_CALLS.load(Ordering::SeqCst),
+        2,
+        "两单均应实际发出一次 Bridge 补写"
+    );
+}
+
 async fn two_product_router() -> (Router, String) {
     let (state, identity) = two_product_state(two_product_unit_catalog()).await;
     let token = state.auth.issue(identity).await;
@@ -8983,6 +9202,33 @@ async fn save_unit_tiers(state: &AppState, tiers: Vec<rebate_gift_rules::Tier>) 
     .unwrap();
 }
 
+async fn save_tiers_at(
+    state: &AppState,
+    scope: &str,
+    customer_id: Option<i64>,
+    product_id: i64,
+    tiers: Vec<rebate_gift_rules::Tier>,
+) {
+    let mut conn = state.db.acquire().await.unwrap();
+    rebate_gift_rules::upsert_gift(
+        &mut conn,
+        rebate_gift_rules::GiftSave {
+            scope: scope.into(),
+            customer_id,
+            product_id,
+            no_auto_gift: false,
+            enabled: true,
+            starts_on: None,
+            ends_on: None,
+            tiers,
+        },
+        "fixture",
+        "manual",
+    )
+    .await
+    .unwrap();
+}
+
 async fn save_unit_rebate(
     state: &AppState,
     unit_id: Option<i64>,
@@ -9578,7 +9824,8 @@ async fn gift_row_key_short_exact_collision_gets_tilde_suffix_immediately() {
     // 第一行两段：未拆分候选撞 `gift-1-row-a` → 带 `~N` 的最终候选直接插入；
     // 段 0 候选撞 `gift-1-row-a-s0` → 同样带 `~N` 避让；段 1 无冲突保持 `-s1`。
     assert_eq!(keys.len(), 2, "{keys:?}");
-    assert!(keys[0].starts_with("gift-1-row-a-s0~"), "{keys:?}");
+    // 首次碰撞从 `~1` 开始（无后缀尝试不占编号）：段 0 精确为 `-s0~1`，段 1 无冲突。
+    assert_eq!(keys[0], ["gift-1-row-a-s0", "~1"].concat(), "{keys:?}");
     assert_eq!(keys[1], "gift-1-row-a-s1", "{keys:?}");
     assert!(
         keys[0] != "gift-1-row-a-s0" && keys[0] != "gift-1-row-a",
@@ -9679,6 +9926,81 @@ async fn gift_row_key_unchanged_split_key_is_stable_and_legacy_cap_is_100() {
         .map(|line| line.row_key.clone().unwrap())
         .unwrap();
     assert_eq!(key, again_key);
+}
+
+/// 三轮复核 P2-1：未拆分旧键首次碰撞从 `~1` 开始（无后缀尝试不占编号），
+/// 连续碰撞依次为 `~2`；拆分段键首次碰撞为 `-s0~1`、无冲突段为 `-s1`。
+#[tokio::test]
+async fn gift_row_key_legacy_collision_suffix_starts_at_one() {
+    let expect_tilde = |n: usize| ["gift-1-source", "~", &n.to_string()].concat();
+    let (state, identity) = rule_units_fixture().await;
+    // 未拆分档：输入行先占用无后缀键与 `~1`，赠品行连续避碰得 `~2`。
+    save_unit_tiers(&state, vec![tier(10, 2, None, None)]).await;
+    let mut input = unit_rule_input(vec![unit_item(1, 7, 10)]);
+    input.items[0].row_key = Some("source".into());
+    let mut first = unit_item(1, 7, 1);
+    first.row_key = Some("gift-1-source".into());
+    let mut second = unit_item(1, 7, 1);
+    second.row_key = Some(expect_tilde(1));
+    input.items.push(first);
+    input.items.push(second);
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    let keys: Vec<String> = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.gift)
+        .map(|line| line.row_key.clone().unwrap())
+        .collect();
+    assert_eq!(keys, vec![expect_tilde(2)], "{keys:?}");
+    // 仅占用无后缀键时首次碰撞精确为 `~1`。
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_tiers(&state, vec![tier(10, 2, None, None)]).await;
+    let mut input = unit_rule_input(vec![unit_item(1, 7, 10)]);
+    input.items[0].row_key = Some("source".into());
+    let mut blocker = unit_item(1, 7, 1);
+    blocker.row_key = Some("gift-1-source".into());
+    input.items.push(blocker);
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    let keys: Vec<String> = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.gift)
+        .map(|line| line.row_key.clone().unwrap())
+        .collect();
+    assert_eq!(keys, vec![expect_tilde(1)], "{keys:?}");
+    // 拆分档：段 0 撞无后缀段键得 `-s0~1`，段 1 精确 `-s1`。
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_tiers(
+        &state,
+        vec![split_tier(10, 2, vec![(1, "赠送"), (1, "促销")])],
+    )
+    .await;
+    let mut input = unit_rule_input(vec![unit_item(1, 7, 10)]);
+    input.items[0].row_key = Some("source".into());
+    let mut blocker = unit_item(1, 7, 1);
+    blocker.row_key = Some(["gift-1-source-s0"].concat());
+    input.items.push(blocker);
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    let keys: Vec<String> = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.gift)
+        .map(|line| line.row_key.clone().unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            ["gift-1-source-s0", "~1"].concat(),
+            ["gift-1-source-s1"].concat()
+        ],
+        "{keys:?}"
+    );
 }
 
 /// 客户投影不泄露拆分内部业务类型与 4089 文本。
@@ -9819,15 +10141,17 @@ async fn legacy_rule_entries_cannot_overwrite_split_coordinate() {
     assert_eq!(error.0, StatusCode::CONFLICT, "{}", error.1);
 }
 
-/// 旧商品 CSV 命中拆分坐标：按 BTreeMap 顺序先写无冲突的小商品 ID（400 行 CSV
-/// 第 2 行指向商品 300）、再在大商品 ID 命中拆分坐标（CSV 第 3 行指向商品 1）触发
-/// 回滚；断言精确冲突行号、拆分保护原因与规则版本/审计不变，并补只导无冲突
-/// 单行的 200 成功对照。
+/// 旧商品 CSV 命中拆分坐标：拆分种在较大商品 ID（300）、合法无冲突行在商品 1，
+/// BTreeMap 按商品 ID 升序先真实写入商品 1、再在 300 命中拆分 400 触发回滚；
+/// 断言冲突行号、拆分原因与版本/内容/审计不变，并补商品 1 单行 200 对照。
 #[tokio::test]
 async fn legacy_csv_import_rejects_split_coordinate_and_rolls_back() {
     let (state, _) = rule_units_fixture().await;
-    save_unit_tiers(
+    save_tiers_at(
         &state,
+        "all",
+        None,
+        300,
         vec![split_tier(10, 2, vec![(1, "赠送"), (1, "促销")])],
     )
     .await;
@@ -9849,21 +10173,19 @@ async fn legacy_csv_import_rejects_split_coordinate_and_rolls_back() {
         ],
     };
     let header = "product_code,product_name,buy_quantity,gift_product_code,gift_product_name,gift_quantity,label,repeat,max_uses,enabled,starts_on,ends_on";
-    // CSV 第 2 行是商品 300（无拆分坐标），第 3 行命中商品 1 的拆分坐标；
-    // 按 BTreeMap 顺序商品 1 先写，所以回滚一定发生在第 3 行的坐标保护处。
+    // CSV 第 2 行商品 1（无冲突，先写入），第 3 行商品 300 命中拆分坐标触发回滚。
     let csv = format!(
-        "{header}\nSKU-2,赠品商品,5,SKU-1,测试商品,1,旧批一档,0,,1,,\nSKU-1,测试商品,5,SKU-2,赠品商品,1,旧批二档,0,,1,,"
+        "{header}\nSKU-1,测试商品,5,SKU-2,赠品商品,1,旧批一档,0,,1,,\nSKU-2,赠品商品,5,SKU-1,测试商品,1,旧批二档,0,,1,,"
     );
     let db = state.db.clone();
-    // 回滚基线：商品 1 拆分规则的版本、内容与审计条数。
     let (base_version, base_tiers): (i64, String) = sqlx::query_as(
-        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=1",
+        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=300",
     )
     .fetch_one(&db)
     .await
     .unwrap();
     let base_audits: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='all' AND product_id=1)",
+        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='all' AND product_id=300)",
     )
     .fetch_one(&db)
     .await
@@ -9872,20 +10194,17 @@ async fn legacy_csv_import_rejects_split_coordinate_and_rolls_back() {
         .await
         .unwrap_err();
     assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1);
-    // 精确冲突行号与拆分保护原因。
     assert!(error.1.contains("CSV 第 3 行"), "{}", error.1);
     assert!(error.1.contains("拆分搭赠规则"), "{}", error.1);
-    // 回滚断言：商品 300 无任何写入；商品 1 拆分规则版本/内容/审计均未变。
     let mut conn = state.db.acquire().await.unwrap();
-    let count300: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM gift_rules_v2 WHERE scope='all' AND product_id=300",
-    )
-    .fetch_one(&mut *conn)
-    .await
-    .unwrap();
-    assert_eq!(count300, 0, "整批回滚后不应残留部分写入");
+    let count1: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM gift_rules_v2 WHERE scope='all' AND product_id=1")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(count1, 0, "先写入的商品 1 必须随整批回滚");
     let (version, tiers): (i64, String) = sqlx::query_as(
-        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=1",
+        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=300",
     )
     .fetch_one(&mut *conn)
     .await
@@ -9895,29 +10214,28 @@ async fn legacy_csv_import_rejects_split_coordinate_and_rolls_back() {
         (base_version, base_tiers.as_str())
     );
     let audits: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='all' AND product_id=1)",
+        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='all' AND product_id=300)",
     )
     .fetch_one(&mut *conn)
     .await
     .unwrap();
     assert_eq!(audits, base_audits, "拆分规则审计条数不应变化");
     assert!(
-        rebate_gift_rules::coord_has_split(&mut conn, "all", None, 1)
+        rebate_gift_rules::coord_has_split(&mut conn, "all", None, 300)
             .await
             .unwrap()
     );
     drop(conn);
-
-    // 成功对照：只导无冲突的单行（商品 300）→ 200，版本 1、审计恰好一条。
-    let ok_csv = format!("{header}\nSKU-2,赠品商品,5,SKU-1,测试商品,1,旧批一档,0,,1,,");
+    // 成功对照：只导商品 1 单行 → 200，版本 1（从无到有 +1）、审计恰好一条。
+    let ok_csv = format!("{header}\nSKU-1,测试商品,5,SKU-2,赠品商品,1,旧批一档,0,,1,,");
     let count =
         crate::policy_import::import_for_test(&db, "fixture", "product", &ok_csv, &directory)
             .await
-            .expect("只导无冲突单行应成功");
+            .expect("只导商品 1 无冲突单行应成功");
     assert_eq!(count, 1);
     let mut conn = state.db.acquire().await.unwrap();
     let (id, version): (i64, i64) =
-        sqlx::query_as("SELECT id,version FROM gift_rules_v2 WHERE scope='all' AND product_id=300")
+        sqlx::query_as("SELECT id,version FROM gift_rules_v2 WHERE scope='all' AND product_id=1")
             .fetch_one(&mut *conn)
             .await
             .unwrap();
@@ -9932,19 +10250,28 @@ async fn legacy_csv_import_rejects_split_coordinate_and_rolls_back() {
     drop(conn);
 }
 
-/// 通用搭赠 CSV 同样受拆分坐标保护：先按 BTreeMap 顺序写无冲突的小商品 ID、
-/// 再在大商品 ID 命中拆分坐标触发回滚；断言精确冲突行号与原因、规则版本/
-/// 内容/审计不变，并提供只导无冲突单行的 200 成功对照。
+/// 指定客户搭赠 CSV 命中拆分坐标：拆分种在指定客户的大商品 ID（300）、合法行在
+/// 商品 1，BTreeMap 先写入商品 1 再命中拆分（CSV 第 3 行）回滚；断言行号/原因/
+/// 版本/内容/审计不变，并补商品 1 单行 200 对照（版本 +1、审计 +1）。
 #[tokio::test]
 async fn legacy_gift_rules_csv_rolls_back_when_hitting_split_coordinate() {
     let (state, _) = rule_units_fixture().await;
-    save_unit_tiers(
+    save_tiers_at(
         &state,
+        "customer",
+        Some(7),
+        300,
         vec![split_tier(10, 2, vec![(1, "赠送"), (1, "促销")])],
     )
     .await;
     let directory = crate::directory::Snapshot {
-        customers: vec![],
+        customers: vec![Customer {
+            id: 7,
+            name: "测试客户".into(),
+            address: String::new(),
+            category: None,
+            code: Some("KH-7".into()),
+        }],
         products: vec![
             crate::directory::ProductChoice {
                 id: 1,
@@ -9961,21 +10288,18 @@ async fn legacy_gift_rules_csv_rolls_back_when_hitting_split_coordinate() {
         ],
     };
     let header = "适用范围,客户编号,客户名称,销售商品编号,销售商品名称,自动搭赠安排,买入门槛,赠品商品编号,赠品商品名称,每档赠送数量,规则名称,赠送方式,单订单最多触发次数,启用规则,生效日,截止日";
-    // 先写大商品 ID 300 的行（CSV 第 2 行，无拆分坐标），再命中商品 1 的拆分坐标
-    // （CSV 第 3 行）；按 BTreeMap 顺序商品 1 先写，所以冲突只能在商品 1 处触发。
     let csv = format!(
-        "{header}\n所有客户,, ,SKU-2,赠品商品,按本页档位赠送,3,SKU-1,测试商品,1,通用批一档,每满门槛赠一次,,1,,\n所有客户,, ,SKU-1,测试商品,按本页档位赠送,5,SKU-2,赠品商品,1,通用批二档,达标只赠一次,,1,,"
+        "{header}\n指定客户,KH-7,测试客户,SKU-1,测试商品,按本页档位赠送,3,SKU-2,赠品商品,1,客户批一档,每满门槛赠一次,,1,,\n指定客户,KH-7,测试客户,SKU-2,赠品商品,按本页档位赠送,5,SKU-1,测试商品,1,客户批二档,达标只赠一次,,1,,"
     );
     let db = state.db.clone();
-    // 回滚基线：商品 1 拆分规则的版本、内容与审计条数。
     let (base_version, base_tiers): (i64, String) = sqlx::query_as(
-        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=1",
+        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=7 AND product_id=300",
     )
     .fetch_one(&db)
     .await
     .unwrap();
     let base_audits: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='all' AND product_id=1)",
+        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='customer' AND customer_id=7 AND product_id=300)",
     )
     .fetch_one(&db)
     .await
@@ -9985,20 +10309,18 @@ async fn legacy_gift_rules_csv_rolls_back_when_hitting_split_coordinate() {
             .await
             .unwrap_err();
     assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1);
-    // 精确行号：冲突在商品 1 的 CSV 第 3 行。
     assert!(error.1.contains("CSV 第 3 行"), "{}", error.1);
     assert!(error.1.contains("拆分搭赠规则"), "{}", error.1);
-    // 回滚断言：商品 300 无任何写入；商品 1 拆分规则版本/内容/审计均未变。
     let mut conn = state.db.acquire().await.unwrap();
-    let count300: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM gift_rules_v2 WHERE scope='all' AND product_id=300",
+    let count1: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gift_rules_v2 WHERE scope='customer' AND customer_id=7 AND product_id=1",
     )
     .fetch_one(&mut *conn)
     .await
     .unwrap();
-    assert_eq!(count300, 0, "整批回滚后不应残留部分写入");
+    assert_eq!(count1, 0, "先写入的商品 1 必须随整批回滚");
     let (version, tiers): (i64, String) = sqlx::query_as(
-        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='all' AND product_id=1",
+        "SELECT version,tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id=7 AND product_id=300",
     )
     .fetch_one(&mut *conn)
     .await
@@ -10008,34 +10330,34 @@ async fn legacy_gift_rules_csv_rolls_back_when_hitting_split_coordinate() {
         (base_version, base_tiers.as_str())
     );
     let audits: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='all' AND product_id=1)",
+        "SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=(SELECT id FROM gift_rules_v2 WHERE scope='customer' AND customer_id=7 AND product_id=300)",
     )
     .fetch_one(&mut *conn)
     .await
     .unwrap();
     assert_eq!(audits, base_audits, "拆分规则审计条数不应变化");
     assert!(
-        rebate_gift_rules::coord_has_split(&mut conn, "all", None, 1)
+        rebate_gift_rules::coord_has_split(&mut conn, "customer", Some(7), 300)
             .await
             .unwrap()
     );
     drop(conn);
-
-    // 成功对照：只导无冲突的单行（商品 300）→ 200，版本与审计各加 1。
+    // 成功对照：只导商品 1 单行 → 200，版本 1（+1）、审计恰好一条（+1）。
     let ok_csv = format!(
-        "{header}\n所有客户,, ,SKU-2,赠品商品,按本页档位赠送,3,SKU-1,测试商品,1,通用批一档,每满门槛赠一次,,1,,"
+        "{header}\n指定客户,KH-7,测试客户,SKU-1,测试商品,按本页档位赠送,3,SKU-2,赠品商品,1,客户批一档,每满门槛赠一次,,1,,"
     );
     let count =
         crate::policy_import::import_for_test(&db, "fixture", "gift-rules", &ok_csv, &directory)
             .await
-            .expect("只导无冲突单行应成功");
+            .expect("只导商品 1 无冲突单行应成功");
     assert_eq!(count, 1);
     let mut conn = state.db.acquire().await.unwrap();
-    let (id, version): (i64, i64) =
-        sqlx::query_as("SELECT id,version FROM gift_rules_v2 WHERE scope='all' AND product_id=300")
-            .fetch_one(&mut *conn)
-            .await
-            .unwrap();
+    let (id, version): (i64, i64) = sqlx::query_as(
+        "SELECT id,version FROM gift_rules_v2 WHERE scope='customer' AND customer_id=7 AND product_id=1",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
     assert_eq!(version, 1);
     let audits: i64 =
         sqlx::query_scalar("SELECT count(*) FROM rule_audit WHERE kind='gift' AND rule_id=?")

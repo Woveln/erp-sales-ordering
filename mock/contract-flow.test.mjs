@@ -1323,14 +1323,22 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
     assert.equal(extraSaleRow.sysIcusIInheritIdIidI4092, '1.84', JSON.stringify(extraSaleRow))
     assert.equal(extraSaleRow.sysIcusIInheritIdIidI4093, '1.84', JSON.stringify(extraSaleRow))
     assert.equal(extraSaleRow.sysIcusIInheritIdIidI4089, '正常返利', JSON.stringify(extraSaleRow))
+    assert.equal(extraSaleRow.sysIcusIInheritIdIidI4088, '公司承担客户代付', JSON.stringify(extraSaleRow))
+    assert.equal(extraSaleRow.sysIcusIInheritIdIidI4023, '顺丰速运', JSON.stringify(extraSaleRow))
     // 两条克隆赠品行（同 SKU 同五元组）各拿一套整组值，只更新一次；赠品与 1 件
     // 正价同编码同数量同单位，按 ID 断言互不串写。
     const giftRows = detail.contractlist.filter(
       row => row.Order1 === 'DEMO-001' && Number(row.priceAfterTax) === 0)
     assert.equal(giftRows.length, 2, JSON.stringify(detail.contractlist))
     assert.deepEqual(giftRows.map(row => row.sysIcusIInheritIdIidI4089), ['买10送2拆分', '买10送2拆分'])
-    const types = giftRows.map(row => row['sysIcusIInheritIdIidI4102']).sort()
-    assert.deepEqual(types, ['促销', '赠送'], JSON.stringify(giftRows))
+    // 按 row_id 升序逐 ID 精确断言（不只比排序集合）：小 ID=段0「赠送」、大 ID=段1「促销」。
+    const giftRowsById = [...giftRows].sort((a, b) => a.Id - b.Id)
+    assert.deepEqual(giftRowsById.map(row => row['sysIcusIInheritIdIidI4102']), ['赠送', '促销'],
+      '克隆行4102须按ID升序对应拆分段：' + JSON.stringify(giftRowsById))
+    assert.equal(giftRowsById[0].sysIcusIInheritIdIidI4102, '赠送',
+      '较小ID整组断言：' + JSON.stringify(giftRowsById[0]))
+    assert.equal(giftRowsById[1].sysIcusIInheritIdIidI4102, '促销',
+      '较大ID整组断言：' + JSON.stringify(giftRowsById[1]))
     for (const row of giftRows) {
       assert.equal(row.sysIcusIInheritIdIidI4089, '买10送2拆分', JSON.stringify(row))
       assert.equal(row.sysIcusIInheritIdIidI4092, '0.00', JSON.stringify(row))
@@ -1357,9 +1365,10 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
     const savedSale = savedById.get(saleRow.Id)
     assert.equal(savedSale.sysIcusIInheritIdIidI4102, '正常')
     assert.equal(savedSale.sysIcusIInheritIdIidI4090, '1.25')
-    const savedGiftTypes = giftRows
-      .map(row => savedById.get(row.Id)['sysIcusIInheritIdIidI4102']).sort()
-    assert.deepEqual(savedGiftTypes, ['促销', '赠送'])
+    const savedGiftTypes = giftRowsById
+      .map(row => savedById.get(row.Id)['sysIcusIInheritIdIidI4102'])
+    assert.deepEqual(savedGiftTypes, ['赠送', '促销'],
+      '补写记录须按ID升序对应拆分段：' + JSON.stringify(savedGiftTypes))
     // 订单已自动关联：拆分行 4102/4089 回读一致。
     const saved = await api(`/orders/${order.id}`)
     assert.equal(saved.order.zhibang_id, linked.zhibang_id)
@@ -1449,7 +1458,9 @@ test('gift split pairing failure writes zero bridge rows and retries without add
     // 重试：详情重复 ID 仍在，第二次审核仍 409；submit 只回查不重复 add 的
     // 既有语义下，回查成功拿到合同号后直接进入配对（合同已存在）。
     const beforeAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
-    const addCountBeforeRetry = (await ok(mock, '/__test/counters', undefined)).body.addCount
+    const countersBeforeRetry = (await ok(mock, '/__test/counters', undefined)).body
+    const addCountBeforeRetry = countersBeforeRetry.addCount
+    const detailWriteBeforeRetry = countersBeforeRetry.detailFieldsWriteCount
     const retry = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
     assert.equal(retry.status, 409, JSON.stringify(retry.body))
     const afterAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
@@ -1457,6 +1468,12 @@ test('gift split pairing failure writes zero bridge rows and retries without add
     // 第三层证据：重试后累计 add 计数不变（回查成功不重复 add）。
     const addCountAfterRetry = (await ok(mock, '/__test/counters', undefined)).body.addCount
     assert.equal(addCountAfterRetry, addCountBeforeRetry, '重试累计 add 计数不得增加')
+    // 最终重试之后再对 Bridge 补写计数做差：首次及重试全过程累计补写差为 0。
+    const countersAfterRetry = (await ok(mock, '/__test/counters', undefined)).body
+    assert.equal(countersAfterRetry.detailFieldsWriteCount - detailWriteBeforeRetry, 0,
+      '最终重试后 Bridge 补写计数差须为 0：' + JSON.stringify({ before: countersBeforeRetry, after: countersAfterRetry }))
+    assert.equal(countersAfterRetry.detailFieldsWriteCount - countersBefore.detailFieldsWriteCount, 0,
+      '首次及重试全过程累计 Bridge 补写差须为 0：' + JSON.stringify({ before: countersBefore, after: countersAfterRetry }))
     // 第二层证据：直接读 mock 详情确认重复 ID 钩子生效（同一 Id 出现两行）。
     const auth = (await ok(mock, paths.login, { datas: [
       { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },

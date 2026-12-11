@@ -951,15 +951,24 @@ impl Settings {
                 .map(|key| (key.clone(), values.get(key).cloned()))
                 .collect::<Vec<(String, Option<String>)>>()
         };
-        // 详情侧同一字段的值表：关键字段（仓库/库位等用于归组的字段）解析失败
-        // 时整侧 None，无法唯一归组。
+        // 详情侧同一字段的值表：按桶内**所有**发送子组判断缺键是否可匹配。
+        // 发送桶本身确有子组省略某区分字段时，详情行缺该字段可归入那个子组；
+        // 只有没有任何发送子组缺该字段、详情行却缺值时区分值才真正丢失，归组
+        // 不可靠。全部详情行都缺值导致基数/键对不上时，下游键集比较同样 409。
+        let missing_allowed: std::collections::BTreeSet<&String> = discriminators
+            .iter()
+            .filter(|key| {
+                sent_values
+                    .values()
+                    .any(|values| !values.contains_key(*key))
+            })
+            .collect();
         let mut detail_values = std::collections::BTreeMap::new();
         for entry in details {
             let values = self.native_values_detail(&entry.row);
             let projection = project(&values);
-            // 关键区分字段在详情行缺失或解析不出（None 且发送侧有值）→ 归组不可靠。
             for (key, value) in &projection {
-                if value.is_none() && sent_values[&first].contains_key(key) {
+                if value.is_none() && !missing_allowed.contains(key) {
                     return None;
                 }
             }
@@ -2684,31 +2693,28 @@ async fn submit_order(
                         skipped.join("；")
                     ));
                 }
-                // 补写已成功后详情回读请求本身失败（如 503/502）：拆分订单无法确认
-                // 4102/4089 回读，不能按原链路返回 502——用户需要知道去智邦按原
-                // 单号核查。转成可读 409（保留原始原因供排查），保留 submitted
-                // 不关联；非拆分订单降级为告警，继续用补写前的详情做回读核对。
+                // 补写已成功后详情回读请求本身失败（如 503/502）：可读 409 分支
+                // 严格限定拆分订单——拆分无法确认 4102/4089 回读，转 409 保留
+                // 原单号核查指引与 submitted 不关联。非拆分订单保持既有行为：
+                // 原样传播详情错误（保留提交待核对），不降级关联。
                 match catalog.contract_detail(token, &remote_id).await {
                     Ok(refreshed) => detail = refreshed,
                     Err(error) => {
-                        super::audit::contract(&order.number, "detail_split", "re_read_failed");
-                        if split_order {
-                            return Err(Error::conflict(&format!(
-                                "拆分搭赠行已提交但回读合同详情失败（{}）；暂不自动关联，请按原订单号在智邦核查合同明细后再重试",
-                                error.1
-                            )));
+                        if !split_order {
+                            return Err(error);
                         }
-                        detail_warnings.push(format!(
-                            "智邦合同详情回读失败：{}；请在智邦合同详情手工核对补写结果",
+                        super::audit::contract(&order.number, "detail_split", "re_read_failed");
+                        return Err(Error::conflict(&format!(
+                            "拆分搭赠行已提交但回读合同详情失败（{}）；暂不自动关联，请按原订单号在智邦核查合同明细后再重试",
                             error.1
-                        ));
+                        )));
                     }
                 }
                 // 补写后的详情一次性构建唯一正整数行 ID 索引：重复/无效 ID 或拆分
                 // 目标丢失都不能靠「取第一个同 ID 行」蒙混过关（否则错误副本的
                 // 4102/4089 会被正确副本掩盖后自动关联），直接返回可读 409 并保留
                 // submitted 状态与原查回入口。拆分 4102/4089 回读与一般 Bridge
-                // 回读共用同一索引。回读失败的非拆分订单继续用补写前的详情与索引。
+                // 回读共用同一索引。
                 let saved_rows = settings.detail_rows_by_id(&detail)?;
                 let find_saved = |row_id: i64| saved_rows.get(&row_id);
                 if split_order {
@@ -3207,6 +3213,152 @@ mod split_pairing_tests {
             {"Id": 71, "Order1": "SKU-A", "UnitName": "箱", "num1": "5.000000000000",
              "priceAfterTax": "1200.000000000000", "Title": "销售商品",
              "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是", "Intro": ""}
+        ]});
+        let error = conflict_of(settings.detail_row_updates(&warehouse_lost, &sent, &snapshot));
+        assert_eq!(error.0, axum::http::StatusCode::CONFLICT, "{}", error.1);
+    }
+
+    /// 三轮复核 P1：一有仓库、一空仓库（同 SKU/单位/数量/原价/备注、不同单件运费）
+    /// 与拆分赠品同单时，两种提交顺序都按 row_id 精确配对；详情仓库全部丢失
+    /// （无法区分）仍 409。发送桶包含省略仓库的子组时不得只参照首行判缺键。
+    #[test]
+    fn warehouse_set_and_unset_rows_pair_in_both_input_orders() {
+        let settings = settings();
+        let with_warehouse = json!({
+            "product_id": 1, "code": "SKU-A", "name": "销售商品", "unit": "箱",
+            "quantity": 1, "price_cents": 120000, "gift": false, "freight_cents": 100,
+            "warehouse": "一号仓"
+        });
+        let without_warehouse = json!({
+            "product_id": 1, "code": "SKU-A", "name": "销售商品", "unit": "箱",
+            "quantity": 1, "price_cents": 120000, "gift": false, "freight_cents": 200,
+            "warehouse": ""
+        });
+        let gift0 = json!({
+            "product_id": 2, "code": "SKU-B", "name": "赠品商品", "unit": "盒",
+            "quantity": 1, "price_cents": 0, "gift": true,
+            "line_origin": "rule_gift", "business_type": "赠送",
+            "policy": "买10送2", "discount_policy": "买10送2", "source_product_id": 1,
+            "freight_cents": 300
+        });
+        let gift1 = json!({
+            "product_id": 2, "code": "SKU-B", "name": "赠品商品", "unit": "盒",
+            "quantity": 1, "price_cents": 0, "gift": true,
+            "line_origin": "rule_gift", "business_type": "促销",
+            "policy": "买10送2", "discount_policy": "买10送2", "source_product_id": 1,
+            "freight_cents": 300
+        });
+        let make_snapshot = |lines: Vec<Value>| -> Snapshot {
+            serde_json::from_value(json!({
+                "customer_name": "测试客户", "zhibang_name": "测试客户", "address": "测试地址",
+                "freight_mode": "客户承担公司代付", "rebate_bps": 0, "total_cents": 240000,
+                "header": {"invoice_type": "不开票", "invoice_tax_rate": 0},
+                "lines": lines
+            }))
+            .unwrap()
+        };
+        let sale_with = json!({"ProductCode": "SKU-A", "productUnitName": "箱", "Num": 1,
+            "Price": 1200.0, "Intro": "", "ProductName": "销售商品",
+            "Concessions": 0.0, "InvoiceTypeName": "不开票", "TaxRate": 0, "IsTax": 1,
+            "Warehouse": "一号仓"});
+        let sale_without = json!({"ProductCode": "SKU-A", "productUnitName": "箱", "Num": 1,
+            "Price": 1200.0, "Intro": "", "ProductName": "销售商品",
+            "Concessions": 0.0, "InvoiceTypeName": "不开票", "TaxRate": 0, "IsTax": 1});
+        let gift_sent = json!({"ProductCode": "SKU-B", "productUnitName": "盒", "Num": 1,
+            "Price": 0.0, "Intro": "搭赠｜买10送2", "ProductName": "赠品商品",
+            "Concessions": 0.0, "InvoiceTypeName": "不开票", "TaxRate": 0, "IsTax": 1});
+        // 详情含一仓一行（ID 81）、缺仓库一行（ID 82），顺序颠倒给出。
+        let detail = json!({"contractlist": [
+            {"Id": 82, "Order1": "SKU-A", "UnitName": "箱", "num1": "1.000000000000",
+             "priceAfterTax": "1200.000000000000", "Title": "销售商品",
+             "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是", "Intro": ""},
+            {"Id": 81, "Order1": "SKU-A", "UnitName": "箱", "num1": "1.000000000000",
+             "priceAfterTax": "1200.000000000000", "Title": "销售商品",
+             "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是",
+             "Intro": "", "Warehouse": "一号仓"},
+            {"Id": 84, "Order1": "SKU-B", "UnitName": "盒", "num1": "1.000000000000",
+             "priceAfterTax": "0.000000000000", "Title": "赠品商品",
+             "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是",
+             "Intro": "搭赠｜买10送2", BUSINESS_TYPE_DBNAME: "促销",
+             DISCOUNT_POLICY_DBNAME: "买10送2"},
+            {"Id": 83, "Order1": "SKU-B", "UnitName": "盒", "num1": "1.000000000000",
+             "priceAfterTax": "0.000000000000", "Title": "赠品商品",
+             "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是",
+             "Intro": "搭赠｜买10送2", BUSINESS_TYPE_DBNAME: "赠送",
+             DISCOUNT_POLICY_DBNAME: "买10送2"}
+        ]});
+        fn assert_order(rows: &[DetailRowWrite], with_first: bool, label: &str) {
+            assert_eq!(rows.len(), 4, "{label}");
+            // rows 按发送下标排序：前两行是两条正价行（顺序随提交顺序）。
+            let (first, second) = if with_first {
+                (&rows[0], &rows[1])
+            } else {
+                (&rows[1], &rows[0])
+            };
+            // first = 有仓库行（运费 1.00，详情 ID 81）；second = 空仓库行（2.00，ID 82）。
+            assert_eq!(first.row_id, 81, "{label} 有仓行应配到一号仓详情");
+            assert_eq!(first.fields["sysIcusIInheritIdIidI4090"], "1.00", "{label}");
+            assert_eq!(first.fields["sysIcusIInheritIdIidI4091"], "1.00", "{label}");
+            assert_eq!(second.row_id, 82, "{label} 空仓行应配到缺仓库详情");
+            assert_eq!(
+                second.fields["sysIcusIInheritIdIidI4090"], "2.00",
+                "{label}"
+            );
+            assert_eq!(
+                second.fields["sysIcusIInheritIdIidI4091"], "2.00",
+                "{label}"
+            );
+            assert_eq!(rows[2].row_id, 83, "{label}");
+            assert_eq!(rows[2].business_type, "赠送", "{label}");
+            assert_eq!(rows[3].row_id, 84, "{label}");
+            assert_eq!(rows[3].business_type, "促销", "{label}");
+        }
+        // 有仓在前。
+        let snapshot = make_snapshot(vec![
+            with_warehouse.clone(),
+            without_warehouse.clone(),
+            gift0.clone(),
+            gift1.clone(),
+        ]);
+        let sent = json!({"contractList": [
+            sale_with.clone(), sale_without.clone(), gift_sent.clone(), gift_sent.clone()
+        ]});
+        let rows = settings
+            .detail_row_updates(&detail, &sent, &snapshot)
+            .expect("有仓在前不得 409");
+        assert_order(&rows, true, "有仓在前");
+        // 空仓在前。
+        let snapshot = make_snapshot(vec![
+            without_warehouse,
+            with_warehouse,
+            gift0.clone(),
+            gift1.clone(),
+        ]);
+        let sent = json!({"contractList": [
+            sale_without, sale_with, gift_sent.clone(), gift_sent
+        ]});
+        let rows = settings
+            .detail_row_updates(&detail, &sent, &snapshot)
+            .expect("空仓在前不得 409");
+        assert_order(&rows, false, "空仓在前");
+        // 负例：详情仓库全部丢失 → 无法区分 → 409（detail_row_updates 无计划行返回）。
+        let warehouse_lost = json!({"contractlist": [
+            {"Id": 82, "Order1": "SKU-A", "UnitName": "箱", "num1": "1.000000000000",
+             "priceAfterTax": "1200.000000000000", "Title": "销售商品",
+             "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是", "Intro": ""},
+            {"Id": 81, "Order1": "SKU-A", "UnitName": "箱", "num1": "1.000000000000",
+             "priceAfterTax": "1200.000000000000", "Title": "销售商品",
+             "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是", "Intro": ""},
+            {"Id": 84, "Order1": "SKU-B", "UnitName": "盒", "num1": "1.000000000000",
+             "priceAfterTax": "0.000000000000", "Title": "赠品商品",
+             "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是",
+             "Intro": "搭赠｜买10送2", BUSINESS_TYPE_DBNAME: "促销",
+             DISCOUNT_POLICY_DBNAME: "买10送2"},
+            {"Id": 83, "Order1": "SKU-B", "UnitName": "盒", "num1": "1.000000000000",
+             "priceAfterTax": "0.000000000000", "Title": "赠品商品",
+             "InvoiceType": "不开票", "taxRate": "0.000000000000", "isTax": "是",
+             "Intro": "搭赠｜买10送2", BUSINESS_TYPE_DBNAME: "赠送",
+             DISCOUNT_POLICY_DBNAME: "买10送2"}
         ]});
         let error = conflict_of(settings.detail_row_updates(&warehouse_lost, &sent, &snapshot));
         assert_eq!(error.0, axum::http::StatusCode::CONFLICT, "{}", error.1);

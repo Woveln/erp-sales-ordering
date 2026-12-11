@@ -1409,10 +1409,11 @@ fn gift_row_key(
     let segment_suffix = segment
         .map(|index| format!("-s{index}"))
         .unwrap_or_default();
-    let mut attempt = 1usize;
+    let mut attempt = 0usize;
     loop {
-        // 本次候选的避碰后缀（首次为空）：预算按「段后缀 + 避碰后缀」的实际总长预留。
-        let collision_suffix = if attempt == 1 {
+        // 本次候选的避碰后缀（首次无后缀尝试不占编号，其后 `~1`、`~2`…）：
+        // 预算按「段后缀 + 避碰后缀」的实际总长预留。
+        let collision_suffix = if attempt == 0 {
             String::new()
         } else {
             format!("~{attempt}")
