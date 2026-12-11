@@ -731,7 +731,7 @@ export function GiftPolicySection({
           <span><strong>不自动搭赠</strong><small>明确约定该客户购买此商品时不参与任何自动搭赠。</small></span>
         </label>
       </div>
-      <p className="rg-note">「不自动搭赠」提交空档位（tiers: []）；「停用规则」保留原档并退出计算。</p>
+      <p className="rg-note">「不自动搭赠」会关闭该客户此商品的自动搭赠；「停用规则」保留原档位并退出计算。</p>
     </div>
     <div className="rg-form-grid rg-date-grid">
       <Field label="生效日" htmlFor="policy-gift-start" hint="留空表示立即生效。">

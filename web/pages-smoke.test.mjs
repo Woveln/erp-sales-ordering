@@ -1473,6 +1473,55 @@ test('联合保存：搭赠 #59 防退化与运费折叠口径', () => {
   assert.equal(ui.parseMoneyCents('1.2'), 120)
 })
 
+test('联合保存 JSON 契约：expected 显式可空，档位与拆分只发送白名单字段', () => {
+  const stamp = { id: 11, version: 3, updated_at: '2026-12-01T10:00:00+08:00' }
+  const rebateRule = { ...stamp, type_id: 1, unit_id: null, rate_bps: 100,
+    per_unit_cents: null, enabled: true }
+  const giftStamp = { ...stamp, id: 21 }
+  const giftRule = { ...giftStamp, no_auto_gift: false, enabled: true,
+    tiers: [{ buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_unit_id: 369,
+      gift_quantity: 2, label: '买十送二', repeat: false, max_uses: null,
+      split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }] }] }
+  const form = ui.giftFormFromRule(giftRule)
+  const gift = { ...form, tiers: form.tiers.map(tier => ({ ...tier, label: '买十送二（改）',
+    unknown_tier: '仅用于界面的状态',
+    split: tier.split.map(segment => ({ ...segment, unknown_split: '仅用于界面的状态' })) })),
+    splitTypes: { ready: true, options: [{ value: '赠送' }, { value: '促销' }], loading: false, error: '' } }
+  // 按真实 JSON 请求检查：undefined 会被省略，不能冒充显式 null。
+  const wire = input => {
+    const built = ui.buildPolicyPayload(input)
+    assert.deepEqual(built.errors, {})
+    return JSON.parse(JSON.stringify(built.body))
+  }
+  const created = wire({ productId: 2, drafts: [{ ...ui.blankRebateDraft(), value: '2' }],
+    gift, freight: { value: '1.00' }, freightBaseline: null })
+  assert.equal(created.rebates[0].expected, null)
+  assert.equal(created.gift.expected, null)
+  assert.deepEqual(created.freight, { expected_unit_cents: null, unit_cents: 100 })
+  assert.deepEqual(created.gift.value.tiers, [{
+    buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_unit_id: 369,
+    gift_quantity: 2, label: '买十送二（改）', repeat: false, max_uses: null,
+    split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }],
+  }])
+  const updated = wire({ productId: 2,
+    drafts: [{ ...ui.rebateDraftFromRule(rebateRule), value: '2' }], gift, giftBaseline: giftRule,
+    freight: { value: '1.00' }, freightBaseline: { unit_cents: 0 } })
+  assert.deepEqual(updated.rebates[0].expected, stamp)
+  assert.deepEqual(updated.gift.expected, giftStamp)
+  assert.deepEqual(updated.freight, { expected_unit_cents: 0, unit_cents: 100 })
+  assert.deepEqual(updated.gift.value.tiers, created.gift.value.tiers)
+  const deleted = wire({ productId: 2, deleted: [rebateRule], giftDeleted: true, giftBaseline: giftRule })
+  assert.deepEqual(deleted.rebates[0], { type_id: 1, unit_id: null, op: 'delete', expected: stamp })
+  assert.deepEqual(deleted.gift, { op: 'delete', expected: giftStamp })
+  const noAuto = wire({ productId: 2, gift: { ...gift, no_auto_gift: true } })
+  assert.equal(noAuto.gift.expected, null)
+  assert.deepEqual(noAuto.gift.value.tiers, [])
+  const unsplit = wire({ productId: 2, gift: { ...gift,
+    tiers: gift.tiers.map(tier => ({ ...tier, split: null })) } })
+  assert.equal(Object.hasOwn(unsplit.gift.value.tiers[0], 'split'), false)
+  assert.equal(Object.hasOwn(unsplit.gift.value.tiers[0], 'unknown_tier'), false)
+})
+
 test('联合保存：200 权威行回填、400 path 就地错误与 409 差异', () => {
   const drafts = [
     { ...ui.rebateDraftFromRule({ id: 11, type_id: 1, unit_id: null, rate_bps: 150,
@@ -1543,6 +1592,8 @@ test('客户总览聚合全部商品与各商品返利/搭赠，并支持选中�
   assert.match(editor, /拆分赠品行/)
   assert.match(editor, /2–10 段/)
   assert.match(editor, /档位 1/)
+  assert.match(editor, /「不自动搭赠」会关闭该客户此商品的自动搭赠；「停用规则」保留原档位并退出计算。/)
+  assert.doesNotMatch(editor, /tiers:\s*\[\]/)
   // 运费默认折叠，标题摘要来自精确读数；展开才可编辑，0 也是有效值。
   assert.match(editor, /<details open=""|每单位运费/)
   assert.match(editor, /每单位运费/)
