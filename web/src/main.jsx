@@ -31,6 +31,7 @@ import { ZhibangSettings } from './zhibang-settings.jsx'
 import { PriceSchemes } from './price-schemes.jsx'
 import { PersonnelPage } from './personnel.jsx'
 import { GiftRulesPage, RebateRulesPage } from './rebate-gift-rules.jsx'
+import { HelpManual } from './help-manual.jsx'
 import { navigationItems as navigation, visibleNavigationGroups } from './navigation.js'
 
 const status = { pending: '待审核', approved: '已审核', returned: '已退回', cancelled: '已取消' }
@@ -1710,6 +1711,7 @@ function Workspace({ identity, signOut, notice }) {
           api={api} useResource={useResource} identity={identity} />}
         {page === 'settings' && identity.can_manage_settings && <ZhibangSettings
           useResource={useResource} api={api} />}
+        {page === 'help' && <HelpManual identity={identity} />}
         {(page === 'rebates' || page === 'gifts') && <ReportPage key={page} page={page} onOpen={open}
           refreshKey={reportRefresh} canExportMonthEnd={identity.can_view_rebates} />}
         <footer className="app-footer">

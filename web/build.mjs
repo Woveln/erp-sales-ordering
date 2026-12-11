@@ -1,6 +1,7 @@
 import { build } from 'esbuild'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { loadManualAssets, manualAssetPaths } from './manual-assets.mjs'
 
 // 页脚显示的版本号与 Cargo.toml 同源，避免两处手改不一致。
 const cargoUrl = new URL('../Cargo.toml', import.meta.url)
@@ -17,13 +18,23 @@ if (!version) throw new Error('Cargo.toml 里没有找到 version = "x.y.z"，�
 // 否则客户浏览器会按启发式缓存复用旧 main.js（见 Issue #6）。
 const HASH_LENGTH = 12
 
-await mkdir('dist', { recursive: true })
+await mkdir('dist/manual', { recursive: true })
+const manualAssets = await loadManualAssets()
+for (const asset of manualAssets) await writeFile('dist/manual/' + asset.filename, asset.content)
+const currentManualFiles = new Set(manualAssets.map(asset => asset.filename))
+for (const file of await readdir('dist/manual')) {
+  if (file.endsWith('.png') && !currentManualFiles.has(file)) await rm('dist/manual/' + file, { force: true })
+}
+
 await build({
   entryPoints: ['src/main.jsx'],
   bundle: true,
   jsx: 'automatic',
   minify: true,
-  define: { __APP_VERSION__: JSON.stringify(version) },
+  define: {
+    __APP_VERSION__: JSON.stringify(version),
+    __MANUAL_ASSETS__: JSON.stringify(manualAssetPaths(manualAssets)),
+  },
   outfile: 'dist/main.js',
 })
 
