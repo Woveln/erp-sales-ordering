@@ -35,6 +35,25 @@ where
     }
 }
 
+/// 聚合端点专用严格提取器：结构拒绝只回固定中文提示，不透出英文 serde 诊断。
+/// 旧 `StrictJson` 保持原行为（其它接口不变）；新端点用这个。
+pub(super) struct PolicyJson<T>(pub(super) T);
+
+impl<S, T> FromRequest<S> for PolicyJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = Error;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self> {
+        let Json(value) = Json::<T>::from_request(request, state)
+            .await
+            .map_err(|_| Error::bad("请求体格式不正确，请核对字段名称与数据类型后重试"))?;
+        Ok(PolicyJson(value))
+    }
+}
+
 pub(super) const SOURCE_CUSTOMER_PRODUCT: &str = "customer_product";
 pub(super) const SOURCE_CUSTOMER_ALL: &str = "customer_default";
 pub(super) const SOURCE_CATEGORY: &str = "category_default";
@@ -443,7 +462,7 @@ pub(super) async fn coord_has_split(
     Ok(tiers_json.as_deref().is_some_and(tiers_have_split))
 }
 
-/// 旧入口写入前检查：命中拆分坐标整批返回 409，提示转到「搭赠规则」操作。
+/// 旧入口写入前检查：命中拆分坐标整批返回 409，提示转到「优惠与规则」操作。
 pub(super) async fn require_no_split_at_coord(
     conn: &mut SqliteConnection,
     scope: &str,
@@ -452,7 +471,7 @@ pub(super) async fn require_no_split_at_coord(
 ) -> Result<()> {
     if coord_has_split(conn, scope, customer_id, product_id).await? {
         return Err(Error::conflict(
-            "该商品已有拆分搭赠规则，请到「搭赠规则」中操作",
+            "该商品已有拆分搭赠规则，请到「优惠与规则」中操作",
         ));
     }
     Ok(())
@@ -1442,13 +1461,84 @@ pub(super) struct RebateValue {
     ends_on: Option<String>,
 }
 
+/// 必填可空字段的反序列化包装：字段必须显式出现，值可以是 `null`。
+/// 普通 `Option<T>` 字段缺省时 serde 默认 `None`，会把「漏传」冒充「期望不存在」，
+/// 组合保存必须区分这两种语义（P2-1）。
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub(super) enum RequiredOption<T> {
+    Present(Option<T>),
+}
+
+impl<T> RequiredOption<T> {
+    fn into_option(self) -> Option<T> {
+        match self {
+            RequiredOption::Present(value) => value,
+        }
+    }
+}
+
+/// 聚合端点专用的拆分段 DTO：`deny_unknown_fields` 只约束聚合入口，
+/// 不改变独立规则接口与 CSV 用的 `GiftSplit` 宽松负载。
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PolicyGiftSplit {
+    quantity: i64,
+    business_type: String,
+}
+
+/// 聚合端点专用的档位 DTO：字段与 `Tier` 一致，但拒绝未知字段，
+/// 避免 `unknown_tier` 之类的畸形字段被静默忽略后当成合法档位。
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PolicyTier {
+    buy_quantity: i64,
+    gift_product_id: i64,
+    gift_quantity: i64,
+    label: String,
+    #[serde(default)]
+    repeat: bool,
+    #[serde(default)]
+    max_uses: Option<i64>,
+    #[serde(default)]
+    buy_unit_id: Option<i64>,
+    #[serde(default)]
+    gift_unit_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    split: Option<Vec<PolicyGiftSplit>>,
+}
+
+impl PolicyTier {
+    fn into_tier(self) -> Tier {
+        Tier {
+            buy_quantity: self.buy_quantity,
+            gift_product_id: self.gift_product_id,
+            gift_quantity: self.gift_quantity,
+            label: self.label,
+            repeat: self.repeat,
+            max_uses: self.max_uses,
+            buy_unit_id: self.buy_unit_id,
+            gift_unit_id: self.gift_unit_id,
+            split: self.split.map(|segments| {
+                segments
+                    .into_iter()
+                    .map(|segment| GiftSplit {
+                        quantity: segment.quantity,
+                        business_type: segment.business_type,
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PolicyRebateOp {
     type_id: i64,
     unit_id: Option<i64>,
     op: OpKind,
-    expected: Option<Stamp>,
+    expected: RequiredOption<Stamp>,
     value: Option<RebateValue>,
 }
 
@@ -1459,19 +1549,25 @@ pub(super) struct GiftValue {
     enabled: bool,
     starts_on: Option<String>,
     ends_on: Option<String>,
-    tiers: Vec<Tier>,
+    tiers: Vec<PolicyTier>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PolicyGiftOp {
     op: OpKind,
-    expected: Option<Stamp>,
+    expected: RequiredOption<Stamp>,
     value: Option<GiftValue>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct PolicyFreightInput {
+    expected_unit_cents: RequiredOption<i64>,
+    unit_cents: i64,
+}
+
+/// 已校验的运费段：`expected_unit_cents` 已解包为普通可空值。
 pub(super) struct PolicyFreight {
     expected_unit_cents: Option<i64>,
     unit_cents: i64,
@@ -1496,7 +1592,7 @@ pub(super) struct CustomerPolicyInput {
     #[serde(default)]
     gift: Option<PolicyGiftOp>,
     #[serde(default)]
-    freight: Option<PolicyFreight>,
+    freight: Option<PolicyFreightInput>,
 }
 
 #[derive(Serialize)]
@@ -1633,6 +1729,14 @@ fn conflict_at(path: &str, message: &str) -> Error {
     Error::conflict(message).at(path)
 }
 
+/// 事务内写后读回的行应已存在；缺失是内部一致性错误，不是「规则不存在」404。
+fn readback_error(error: Error, path: &str, message: &str) -> Error {
+    if error.0 == StatusCode::NOT_FOUND {
+        return Error(StatusCode::INTERNAL_SERVER_ERROR, message.into()).at(path);
+    }
+    error.at(path)
+}
+
 /// 归一 + 校验全部段：空操作、重复返利坐标、scope 不匹配、非法 ID/金额/日期都在这里
 /// 400；不触碰数据库连接。
 fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<PreparedPolicies> {
@@ -1685,7 +1789,8 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
                 let value = op
                     .value
                     .ok_or_else(|| Error::bad("保存返利规则须提供规则内容").at(&path))?;
-                if let Some(expected) = op.expected.as_ref() {
+                let expected = op.expected.clone().into_option();
+                if let Some(expected) = expected.as_ref() {
                     checked_stamp(expected).map_err(|error| error.at(&path))?;
                 }
                 let save = RebateSave {
@@ -1709,7 +1814,7 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
                 };
                 checked_rebate(&save).map_err(|error| error.at(&path))?;
                 PreparedAction::Save {
-                    expected: op.expected,
+                    expected,
                     value: save,
                 }
             }
@@ -1719,6 +1824,7 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
                 }
                 let expected = op
                     .expected
+                    .into_option()
                     .ok_or_else(|| Error::bad("删除返利规则须提供已读基线版本").at(&path))?;
                 checked_stamp(&expected).map_err(|error| error.at(&path))?;
                 PreparedAction::Delete {
@@ -1741,7 +1847,8 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
                     let value = op
                         .value
                         .ok_or_else(|| Error::bad("保存搭赠规则须提供规则内容").at("gift"))?;
-                    if let Some(expected) = op.expected.as_ref() {
+                    let expected = op.expected.clone().into_option();
+                    if let Some(expected) = expected.as_ref() {
                         checked_stamp(expected).map_err(|error| error.at("gift"))?;
                     }
                     let mut save = GiftSave {
@@ -1754,11 +1861,11 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
                             .map_err(|error| error.at("gift"))?,
                         ends_on: parse_date(value.ends_on, "截止日期")
                             .map_err(|error| error.at("gift"))?,
-                        tiers: value.tiers,
+                        tiers: value.tiers.into_iter().map(PolicyTier::into_tier).collect(),
                     };
                     checked_gift(&mut save).map_err(|error| error.at("gift"))?;
                     PreparedAction::Save {
-                        expected: op.expected,
+                        expected,
                         value: save,
                     }
                 }
@@ -1768,6 +1875,7 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
                     }
                     let expected = op
                         .expected
+                        .into_option()
                         .ok_or_else(|| Error::bad("删除搭赠规则须提供已读基线版本").at("gift"))?;
                     checked_stamp(&expected).map_err(|error| error.at("gift"))?;
                     PreparedAction::Delete {
@@ -1779,16 +1887,28 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
             Ok(PreparedGift { action })
         })
         .transpose()?;
-    if let Some(freight) = input.freight.as_ref()
-        && !(0..=1_000_000).contains(&freight.unit_cents)
-    {
-        return Err(Error::bad("每单位运费须为 0 至 10000 元").at("freight"));
-    }
+    let freight = match input.freight {
+        Some(freight) => {
+            let expected_unit_cents = freight.expected_unit_cents.clone().into_option();
+            // 基线金额与新金额同口径校验：非法期望值（如 -1）是 400，不是 409。
+            if expected_unit_cents.is_some_and(|cents| !(0..=1_000_000).contains(&cents)) {
+                return Err(Error::bad("每单位运费基线须为 0 至 10000 元").at("freight"));
+            }
+            if !(0..=1_000_000).contains(&freight.unit_cents) {
+                return Err(Error::bad("每单位运费须为 0 至 10000 元").at("freight"));
+            }
+            Some(PolicyFreight {
+                expected_unit_cents,
+                unit_cents: freight.unit_cents,
+            })
+        }
+        None => None,
+    };
     Ok(PreparedPolicies {
         product_id,
         rebates,
         gift,
-        freight: input.freight,
+        freight,
     })
 }
 
@@ -1801,9 +1921,13 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
 pub(super) async fn save_customer_policies(
     user: Identity,
     State(state): State<AppState>,
-    Path(customer_id): Path<i64>,
-    StrictJson(input): StrictJson<CustomerPolicyInput>,
+    Path(raw_customer_id): Path<String>,
+    PolicyJson(input): PolicyJson<CustomerPolicyInput>,
 ) -> Result<Response> {
+    // 路径拒绝走本地中文 JSON：非数字（如 abc）不透出 axum 的英文纯文本。
+    let customer_id: i64 = raw_customer_id
+        .parse()
+        .map_err(|_| Error::bad("客户 ID 无效，请重新选择客户"))?;
     rules::require_admin(user.clone())?;
     if !rules::valid_id(customer_id) {
         return Err(Error::bad("请选择有效的智邦客户"));
@@ -1885,7 +2009,7 @@ pub(super) async fn save_customer_policies(
                 Some(
                     rebate_row(&mut tx, id)
                         .await
-                        .map_err(|error| error.at(&path))?,
+                        .map_err(|error| readback_error(error, &path, "返利规则写入后读回失败"))?,
                 )
             }
             PreparedAction::Delete { id, .. } => {
@@ -1911,7 +2035,7 @@ pub(super) async fn save_customer_policies(
                 Some(
                     gift_row(&mut tx, id)
                         .await
-                        .map_err(|error| error.at("gift"))?,
+                        .map_err(|error| readback_error(error, "gift", "搭赠规则写入后读回失败"))?,
                 )
             }
             PreparedAction::Delete { id, .. } => {
