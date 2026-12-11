@@ -1392,30 +1392,49 @@ fn push_line_error(
     errors.push(LineError::new(index, product_id, code, message));
 }
 
-/// 赠品行标识：`gift-<规则行 ID>-<来源行 key>`，截到 100 字并与已有标识避让。
+/// 赠品行标识：`gift-<规则行 ID>-<来源行 key>`，同桶避让且保证唯一。
 /// 同一商品命中多条规则时，规则行 ID 保证每行赠品有稳定且唯一的行标识。
+/// 截断预算：先为拆段序号后缀 `-sN`（与冲突后缀 `~N`）预留空间再截断来源行键，
+/// 超长来源键截断后仍保留段序号且多段互不撞键；未拆分保持原行键不变。
 fn gift_row_key(
     rule_id: i64,
     source: &str,
     segment: Option<usize>,
     used: &mut std::collections::HashSet<String>,
 ) -> String {
-    // 拆分段在截断预算里保留序号，避免长来源行键截断后多段撞键逻辑混乱；
-    // 未拆分时保持原行键不变。
-    let base = match segment {
-        Some(index) => format!("gift-{rule_id}-{source}-s{index}"),
-        None => format!("gift-{rule_id}-{source}"),
-    };
-    let mut key = base.chars().take(100).collect::<String>();
-    let mut attempt = 1;
-    while used.contains(&key) {
+    const MAX_LEN: usize = 100;
+    let mut attempt = 1usize;
+    loop {
+        let suffix_budget = format!("~{attempt}").chars().count();
+        let mut base = match segment {
+            Some(index) => format!("gift-{rule_id}-{source}-s{index}"),
+            None => format!("gift-{rule_id}-{source}"),
+        };
+        // 为当前冲突后缀与拆段序号预留空间：截断时保留尾部（段序号/避让标记），
+        // 避免超长来源行键把 `-sN` 截掉后多段撞键。
+        let reserve = match segment {
+            Some(_) => "-s1".chars().count() + suffix_budget,
+            None => suffix_budget,
+        };
+        let budget = MAX_LEN.saturating_sub(reserve);
+        if base.chars().count() > budget {
+            let head: String = base.chars().take(budget).collect();
+            let tail = match segment {
+                Some(index) => format!("-s{index}"),
+                None => String::new(),
+            };
+            base = format!("{head}{tail}");
+        }
+        let mut key = base.chars().take(MAX_LEN).collect::<String>();
+        if !used.contains(&key) {
+            used.insert(key.clone());
+            return key;
+        }
         let suffix = format!("~{attempt}");
-        let budget = 100usize.saturating_sub(suffix.chars().count());
+        let budget = MAX_LEN.saturating_sub(suffix.chars().count());
         key = format!("{}{suffix}", base.chars().take(budget).collect::<String>());
         attempt += 1;
     }
-    used.insert(key.clone());
-    key
 }
 
 /// 合同明细 4089 的返利政策文本：按返利种类 ID 稳定排序，取类型名去重后
@@ -1579,26 +1598,36 @@ async fn calculate_with_history(
     // 命中拆分档后在事务外汇总类型、一次取真实选项校验：该 helper 会经池读写
     // system_settings，放在 policy_read 事务内可能与持有连接互相等待耗尽连接池。
     {
+        // 拆分类型 → 首个使用该类型的规则（用于报错指向真正失效的那条规则，
+        // 而不是 blindly 取 split_rules.first()）；类型保持首次出现顺序，仍只取一次选项。
         let mut split_types: Vec<String> = Vec::new();
-        let mut split_rules: Vec<(i64, String)> = Vec::new();
+        let mut type_rules: std::collections::BTreeMap<String, (i64, String)> =
+            std::collections::BTreeMap::new();
         for hit in gifts.iter().flatten() {
             if let Some(split) = &hit.split {
-                split_rules.push((hit.rule_id, hit.label.clone()));
                 for segment in split {
                     let value = segment.business_type.trim().to_owned();
-                    if !value.is_empty() && !split_types.contains(&value) {
-                        split_types.push(value);
+                    if value.is_empty() {
+                        continue;
                     }
+                    if !split_types.contains(&value) {
+                        split_types.push(value.clone());
+                    }
+                    type_rules
+                        .entry(value)
+                        .or_insert_with(|| (hit.rule_id, hit.label.clone()));
                 }
             }
         }
         if !split_types.is_empty() {
             let options = business_type_options_for_state(state, false).await;
-            let rule_desc = split_rules
-                .first()
-                .map(|(id, label)| format!("规则 {id}「{label}」"))
-                .unwrap_or_else(|| "拆分规则".into());
             if options.degraded || options.options.is_empty() {
+                let (rule_id, label) = type_rules
+                    .values()
+                    .next()
+                    .map(|(id, label)| (*id, label.clone()))
+                    .unwrap_or((0, String::new()));
+                let rule_desc = format!("规则 {rule_id}「{label}」");
                 return Err(Error::bad(&format!(
                     "拆分搭赠{rule_desc}的业务类型当前无法校验，选项服务暂不可用，请稍后重试或请管理员修正规则并停用拆分"
                 )));
@@ -1607,6 +1636,11 @@ async fn calculate_with_history(
                 .iter()
                 .find(|value| !options.options.iter().any(|option| option.value == **value))
             {
+                let (rule_id, label) = type_rules
+                    .get(value)
+                    .map(|(id, label)| (*id, label.clone()))
+                    .unwrap_or((0, String::new()));
+                let rule_desc = format!("规则 {rule_id}「{label}」");
                 return Err(Error::bad(&format!(
                     "拆分搭赠{rule_desc}的业务类型「{value}」不在智邦当前可选项内，请管理员修正规则或停用该规则后重试"
                 )));

@@ -1,13 +1,38 @@
 use super::{AppState, Error, Identity, Result, local_time, rebate_types, rules};
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{FromRequest, Path, Query, Request, State},
     http::StatusCode,
 };
 use chrono::NaiveDate;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::collections::HashMap;
+
+/// 严格 JSON 提取器：把 axum 默认的英文 422/400 反序列化错误映射成中文 400。
+/// 拆分档位等结构由强类型字段解析，`quantity: 1.5` 这类错误必须返回可读中文
+/// 400，而不是英文 422（约定见 item 46 设计 §2/§5）。
+pub(super) struct StrictJson<T>(pub(super) T);
+
+impl<S, T> FromRequest<S> for StrictJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = Error;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self> {
+        let Json(value) = Json::<T>::from_request(request, state)
+            .await
+            .map_err(|rejection| {
+                Error(
+                    StatusCode::BAD_REQUEST,
+                    format!("请求体格式不正确：{}", rejection.body_text()).into(),
+                )
+            })?;
+        Ok(StrictJson(value))
+    }
+}
 
 pub(super) const SOURCE_CUSTOMER_PRODUCT: &str = "customer_product";
 pub(super) const SOURCE_CUSTOMER_ALL: &str = "customer_default";
@@ -65,11 +90,15 @@ impl Tier {
             }
             let mut total: i64 = 0;
             for segment in split.iter_mut() {
+                // 控制字符在 trim 之前拒绝："\n赠送\t" 不能静默 trim 成「赠送」通过，
+                // 否则报文里被静默改写、合同 4102 写入的值与页面展示不一致。
+                if segment.business_type.chars().any(char::is_control) {
+                    return Err(Error::bad("拆分档位每段业务类型不含控制字符，请重新选择"));
+                }
                 segment.business_type = segment.business_type.trim().to_owned();
                 if segment.quantity < 1
                     || segment.business_type.is_empty()
                     || segment.business_type.chars().count() > 50
-                    || segment.business_type.chars().any(char::is_control)
                 {
                     return Err(Error::bad(
                         "拆分档位每段数量须为正整数，业务类型须为 1 至 50 字且不含控制字符",
@@ -1318,7 +1347,7 @@ pub(super) struct GiftInput {
 pub(super) async fn save_gift(
     user: Identity,
     State(state): State<AppState>,
-    Json(input): Json<GiftInput>,
+    StrictJson(input): StrictJson<GiftInput>,
 ) -> Result<Json<GiftRuleRow>> {
     rules::require_admin(user.clone())?;
     let mut save = GiftSave {

@@ -1,4 +1,4 @@
-pub(super) use super::rebate_gift_rules::Tier;
+pub(super) use super::rebate_gift_rules::{StrictJson, Tier};
 use super::{Error, Identity, Result, rebate_gift_rules, rules};
 use axum::{
     Json,
@@ -208,11 +208,22 @@ pub(super) async fn upsert_category(
     Ok(())
 }
 
+impl ProductInput {
+    /// 旧商品入口只维护未拆分规则：任何显式 `split` 数组（含 `[]`）都在坐标保护
+    /// 之前拒为 400；`null`/省略保持原语义（未拆分）。
+    fn reject_explicit_split(&self) -> Result<()> {
+        if self.tiers.iter().any(|tier| tier.split.is_some()) {
+            return Err(Error::bad("旧接口不支持拆分档位，请到「搭赠规则」中操作"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn save_product(
     user: Identity,
     State(db): State<SqlitePool>,
     Path(id): Path<i64>,
-    Json(input): Json<ProductInput>,
+    StrictJson(input): StrictJson<ProductInput>,
 ) -> Result<axum::http::StatusCode> {
     rules::require_admin(user.clone())?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
@@ -231,6 +242,7 @@ pub(super) async fn upsert_product(
         return Err(Error::bad("请输入有效商品 ID"));
     }
     input.window.validate()?;
+    input.reject_explicit_split()?;
     if input.tiers.iter().any(rebate_gift_rules::tier_has_split) {
         return Err(Error::bad("旧接口不支持拆分档位，请到「搭赠规则」中操作"));
     }

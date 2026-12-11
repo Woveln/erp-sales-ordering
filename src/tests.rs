@@ -9351,12 +9351,77 @@ async fn gift_split_enabled_requires_valid_options_but_disabled_keeps_history() 
     assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1);
     assert!(error.1.contains("无法校验"), "{}", error.1);
     // stale 回退：同一 catalog 缓存过期后失败仍给 stale 列表，成员校验放行促销。
+    // 强断言：stale 回退若失效（例如错误地拒绝 stale 列表），这里必须直接失败，
+    // 不能用条件包裹静默跳过。
     let stale = state.catalog.business_type_options(false).await;
-    if stale.stale {
-        validate_gift_split_options(&state, &valid, true)
-            .await
-            .expect("stale 列表应可接受");
-    }
+    assert!(
+        stale.stale,
+        "上游失败且无缓存时 business_type_options 应回退 stale 列表，实测 degraded={}",
+        stale.degraded
+    );
+    validate_gift_split_options(&state, &valid, true)
+        .await
+        .expect("stale 列表应可接受");
+    // 停用 → 再启用 HTTP 路径：失效类型可先停用保存，再启用时被真实选项拦截。
+    let router = app(
+        AppState {
+            db: state.db.clone(),
+            catalog: state.catalog.clone(),
+            auth: state.auth.clone(),
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::from("web/dist"),
+    );
+    let cookie = admin_cookie_of(&state).await;
+    // 停用状态（enabled=false）：失效成员可原样保存。
+    let saved = respond_with_cookie(
+        &router,
+        "/api/admin/gift-rules",
+        Some(json!({
+            "scope": "all", "product_id": 1, "enabled": false,
+            "tiers": [{"buy_quantity": 10, "gift_product_id": 2, "gift_quantity": 2,
+                "label": "停用残留", "split": [{"quantity": 1, "business_type": "赠送"},
+                {"quantity": 1, "business_type": "已失效类型"}]}]
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::OK, "停用状态不应做成员校验");
+    // 再启用（enabled=true）：同一失效值被拦下，提示停用或修正。
+    let enabled = respond_with_cookie(
+        &router,
+        "/api/admin/gift-rules",
+        Some(json!({
+            "scope": "all", "product_id": 1, "enabled": true,
+            "tiers": [{"buy_quantity": 10, "gift_product_id": 2, "gift_quantity": 2,
+                "label": "停用残留", "split": [{"quantity": 1, "business_type": "赠送"},
+                {"quantity": 1, "business_type": "已失效类型"}]}]
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(enabled.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&enabled.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("已失效类型"),
+        "{body}"
+    );
+}
+
+/// 用 state 的 auth 直接签会话 cookie，供需要走 HTTP 路径的规则校验测试使用。
+async fn admin_cookie_of(state: &AppState) -> String {
+    let token = state
+        .auth
+        .issue(Identity {
+            username: "tester".into(),
+            token: None,
+            admin: true,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    format!("sales_session={token}")
 }
 
 /// 试算失效类型：规则里残留已不在选项内的拆分类型时，命中试算返回中文 400 指到规则。
@@ -9387,6 +9452,93 @@ async fn gift_split_calculate_rejects_stale_business_type() {
         "{}",
         error.1
     );
+}
+
+/// 同次试算命中「先到的合法规则 + 后到的失效规则」时，报错指向真正失效的那条
+/// 规则（首个使用该失效类型的规则），而不是 split_rules.first()。
+#[tokio::test]
+async fn gift_split_calculate_blames_the_rule_using_stale_type() {
+    let (state, identity) = rule_units_fixture().await;
+    // 商品 1 的合法拆分规则在前，商品 3 坐标的失效规则在后。
+    save_unit_tiers(
+        &state,
+        vec![split_tier(10, 2, vec![(1, "赠送"), (1, "促销")])],
+    )
+    .await;
+    {
+        let mut conn = state.db.acquire().await.unwrap();
+        let mut stale = split_tier(5, 2, vec![(1, "赠送"), (1, "已失效类型")]);
+        stale.label = "后置失效规则".into();
+        rebate_gift_rules::upsert_gift(
+            &mut conn,
+            rebate_gift_rules::GiftSave {
+                scope: "all".into(),
+                customer_id: None,
+                product_id: 2,
+                no_auto_gift: false,
+                enabled: true,
+                starts_on: None,
+                ends_on: None,
+                tiers: vec![stale],
+            },
+            "fixture",
+            "manual",
+        )
+        .await
+        .unwrap();
+    }
+    let result = calculate(
+        &state,
+        &identity,
+        &unit_rule_input(vec![unit_item(1, 7, 10), unit_item(2, 8, 5)]),
+        catalog::CatalogRead::Cached,
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("失效拆分类型必须整单拒绝"),
+        Err(error) => error,
+    };
+    assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1);
+    assert!(error.1.contains("已失效类型"), "{}", error.1);
+    // 指向真正失效的规则（规则 2「后置失效规则」），而不是先命中的合法规则。
+    assert!(error.1.contains("后置失效规则"), "{}", error.1);
+    assert!(
+        !error.1.contains("测试档位"),
+        "不应指向前面的合法规则：{}",
+        error.1
+    );
+}
+
+/// 超长来源 row_key 截断后仍保留段序号且多段唯一。
+#[tokio::test]
+async fn gift_split_row_keys_keep_segment_suffix_after_truncation() {
+    let (state, identity) = rule_units_fixture().await;
+    save_unit_tiers(
+        &state,
+        vec![split_tier(10, 2, vec![(1, "赠送"), (1, "促销")])],
+    )
+    .await;
+    let mut input = unit_rule_input(vec![unit_item(1, 7, 10)]);
+    input.items[0].row_key = Some("a".repeat(100));
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+        .await
+        .unwrap();
+    let keys: Vec<String> = snapshot
+        .lines
+        .iter()
+        .filter(|line| line.gift)
+        .map(|line| line.row_key.clone().unwrap())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    // 两个键都带段序号且互不相同。
+    for (index, key) in keys.iter().enumerate() {
+        assert!(
+            key.contains(&format!("-s{index}")),
+            "键 {index} 应保留段序号：{keys:?}"
+        );
+        assert!(key.chars().count() <= 100, "键超长：{key}");
+    }
+    assert_ne!(keys[0], keys[1]);
 }
 
 /// 客户投影不泄露拆分内部业务类型与 4089 文本。
@@ -9576,6 +9728,161 @@ async fn legacy_csv_import_rejects_split_coordinate_and_rolls_back() {
             .await
             .unwrap()
     );
+    drop(conn);
+}
+
+/// 通用搭赠 CSV 同样受拆分坐标保护：先写无冲突坐标、再遇拆分坐标整批回滚。
+#[tokio::test]
+async fn legacy_gift_rules_csv_rolls_back_when_hitting_split_coordinate() {
+    let (state, _) = rule_units_fixture().await;
+    save_unit_tiers(
+        &state,
+        vec![split_tier(10, 2, vec![(1, "赠送"), (1, "促销")])],
+    )
+    .await;
+    let directory = crate::directory::Snapshot {
+        customers: vec![],
+        products: vec![
+            crate::directory::ProductChoice {
+                id: 1,
+                code: "SKU-1".into(),
+                name: "测试商品".into(),
+                unit: "箱".into(),
+            },
+            crate::directory::ProductChoice {
+                id: 2,
+                code: "SKU-2".into(),
+                name: "赠品商品".into(),
+                unit: "盒".into(),
+            },
+        ],
+    };
+    let header = "适用范围,客户编号,客户名称,销售商品编号,销售商品名称,自动搭赠安排,买入门槛,赠品商品编号,赠品商品名称,每档赠送数量,规则名称,赠送方式,单订单最多触发次数,启用规则,生效日,截止日";
+    // 第一行是商品 2（无拆分坐标），第二行命中商品 1 的拆分坐标。
+    let csv = format!(
+        "{header}\n所有客户,, ,SKU-2,赠品商品,按本页档位赠送,3,SKU-2,赠品商品,1,通用批一档,循环赠送,,1,,\n所有客户,, ,SKU-1,测试商品,按本页档位赠送,5,SKU-2,赠品商品,1,通用批二档,循环赠送,,1,,"
+    );
+    let db = state.db.clone();
+    let error =
+        crate::policy_import::import_for_test(&db, "fixture", "gift-rules", &csv, &directory)
+            .await
+            .unwrap_err();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1);
+    assert!(error.1.contains("CSV 第"), "{}", error.1);
+    // 回滚后商品 2 没有任何规则写入（商品 1 仍为原拆分规则不变）。
+    let mut conn = state.db.acquire().await.unwrap();
+    let count2: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM gift_rules_v2 WHERE scope='all' AND product_id=2")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(count2, 0, "整批回滚后不应残留部分写入");
+    assert!(
+        rebate_gift_rules::coord_has_split(&mut conn, "all", None, 1)
+            .await
+            .unwrap()
+    );
+    drop(conn);
+}
+
+/// 旧商品 CSV 先写无冲突坐标（商品 2）、再遇拆分坐标（商品 1）→ 带行号 400 且
+/// 第一行的写入一并回滚；旧商品 JSON 传 split: [] 在坐标保护前 400，null 仍 204。
+#[tokio::test]
+async fn legacy_product_entry_write_then_rollback_and_empty_split_rejected() {
+    let (state, _) = rule_units_fixture().await;
+    save_unit_tiers(
+        &state,
+        vec![split_tier(10, 2, vec![(1, "赠送"), (1, "促销")])],
+    )
+    .await;
+    let directory = crate::directory::Snapshot {
+        customers: vec![],
+        products: vec![
+            crate::directory::ProductChoice {
+                id: 1,
+                code: "SKU-1".into(),
+                name: "测试商品".into(),
+                unit: "箱".into(),
+            },
+            crate::directory::ProductChoice {
+                id: 2,
+                code: "SKU-2".into(),
+                name: "赠品商品".into(),
+                unit: "盒".into(),
+            },
+        ],
+    };
+    let header = "product_code,product_name,buy_quantity,gift_product_code,gift_product_name,gift_quantity,label,repeat,max_uses,enabled,starts_on,ends_on";
+    // 先商品 2（无冲突，可写），再商品 1（拆分坐标，拒绝）。
+    let csv = format!(
+        "{header}\nSKU-2,赠品商品,3,SKU-2,赠品商品,1,先写无冲突,0,,1,,\nSKU-1,测试商品,5,SKU-2,赠品商品,1,后遇拆分,0,,1,,"
+    );
+    let db = state.db.clone();
+    let error = crate::policy_import::import_for_test(&db, "fixture", "product", &csv, &directory)
+        .await
+        .unwrap_err();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1);
+    assert!(
+        error.1.contains("CSV 第 3 行"),
+        "错误应指向拆分坐标行：{}",
+        error.1
+    );
+    // 回滚断言：先写的商品 2 规则一并回滚，商品 1 拆分规则保持原状。
+    let mut conn = state.db.acquire().await.unwrap();
+    let count2: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM gift_rules_v2 WHERE scope='all' AND product_id=2")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(count2, 0, "先写的无冲突行也必须随整批回滚");
+    assert!(
+        rebate_gift_rules::coord_has_split(&mut conn, "all", None, 1)
+            .await
+            .unwrap()
+    );
+
+    // 旧商品 JSON 入口：split: []（显式数组）在坐标保护之前 400；
+    // split: null / 省略保持原语义。
+    let tiers_with_empty_split = serde_json::from_str::<Vec<rebate_gift_rules::Tier>>(
+        r#"[{"buy_quantity":5,"gift_product_id":2,"gift_quantity":1,"label":"空拆分","split":[]}]"#,
+    )
+    .unwrap();
+    let error = crate::default_rules::upsert_product(
+        &mut conn,
+        "fixture",
+        3,
+        crate::default_rules::ProductInput {
+            window: crate::default_rules::Window {
+                enabled: true,
+                starts_on: None,
+                ends_on: None,
+            },
+            tiers: tiers_with_empty_split,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1);
+    assert!(error.1.contains("旧接口不支持拆分档位"), "{}", error.1);
+    // split: null（未拆分）写到无拆分坐标（商品 3）仍然成功。
+    let mut plain = tier(5, 1, None, None);
+    plain.split = None;
+    crate::default_rules::upsert_product(
+        &mut conn,
+        "fixture",
+        3,
+        crate::default_rules::ProductInput {
+            window: crate::default_rules::Window {
+                enabled: true,
+                starts_on: None,
+                ends_on: None,
+            },
+            tiers: vec![plain],
+        },
+    )
+    .await
+    .unwrap();
+    drop(conn);
 }
 
 /// 并发：真实连接池（小池 4）24 个命中拆分档的试算冷启动 Live fixture 全部成功，

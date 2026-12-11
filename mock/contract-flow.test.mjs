@@ -935,6 +935,123 @@ test('bridged detail columns round-trip and drop detection', {
 })
 
 
+test('upgraded contract detail shape keeps discount linking and bridged rows per line', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  // 只在本用例内切换形状（升级态回读含倒序），finally 恢复默认夹具，避免影响其它用例。
+  const shape = await ok(mock, '/__test/upgrade-detail-shape?on=1')
+  assert.equal(shape.body.upgraded, true)
+  try {
+    const input = {
+      request_id: randomUUID(), customer_id: 1,
+      header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13,
+        discount_mode: 'amount', discount_value: 1000 },
+      freight_mode: '公司承担客户代付',
+      items: [
+        { product_id: 1, quantity: 9, business_type: '正常', row_key: 'upgrade-sale', freight_unit_cents: 125 },
+        { product_id: 1, quantity: 2, business_type: '赠送', row_key: 'upgrade-gift' },
+      ],
+      remark: '升级后详情形状联调', logistics_company: '顺丰速运',
+      delivery_method: 'delivery', address: '苏州模拟收货点',
+    }
+    const quote = await api('/quote', input)
+    assert.equal(quote.discount_cents, 1000)
+    assert.equal(quote.lines.length, 2)
+    const { order } = await api('/orders', { ...input, expected: quote })
+    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    const linked = first.status === 409
+      ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+      : first.body.order
+    assert.equal(linked.state, 'approved', JSON.stringify(first.body))
+    assert.ok(linked.zhibang_id)
+
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:upgradedshape' },
+    ] })).body.header.session
+    const detail = (await ok(mock, paths.contractDetail,
+      { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+    assert.equal(detail.contractlist.length, 2, JSON.stringify(detail.contractlist))
+    // 夹具本身必须是升级后形状：没有 productUnitName，Unit 是单位 ID，UnitName 是名称。
+    for (const row of detail.contractlist) {
+      assert(!Object.hasOwn(row, 'productUnitName'), JSON.stringify(row))
+      assert.match(String(row.Unit), /^\d+$/, JSON.stringify(row))
+      assert.equal(row.UnitName, '箱')
+      assert.notEqual(row.Unit, row.UnitName)
+    }
+    // 非零整单优惠按 UnitName 关联成功，逐行优惠金额与发送报文一致。
+    // 回读顺序与提交相反且两行同编码：按数量把回读行与发送行配对后比较金额。
+    const sent = JSON.parse((await ok(mock, '/__test/last-contract-add')).body.body.contractList)
+    assert.deepEqual(sent.map(row => row.Num), [9, 2])
+    assert.deepEqual(detail.contractlist.map(row => row.num1), [2, 9])
+    const sentCentsByQuantity = new Map(sent.map(row =>
+      [row.Num, Math.round(row.Concessions * 100)]))
+    for (const row of detail.contractlist) {
+      assert.equal(Math.round(Number(row.concessions) * 100),
+        sentCentsByQuantity.get(Number(row.num1)), JSON.stringify(row))
+    }
+    assert.equal(Math.round(detail.contractlist.reduce((sum, row) =>
+      sum + Number(row.concessions) * 100, 0)), 1000)
+
+    const saleQuote = quote.lines.find(line => line.product_id === 1 && !line.gift)
+    const giftQuote = quote.lines.find(line => line.product_id === 1 && line.gift)
+    // 同编码两行不能按 Order1 区分：按数量定位实际 row_id，赠品行（2）排在回读首位、
+    // 正常行（9）在后，row_id 与提交顺序相反；旧 Bridge 配对（读 Unit 单位 ID）会写反。
+    const saleRow = detail.contractlist.find(row => Number(row.num1) === 9)
+    const giftRow = detail.contractlist.find(row => Number(row.num1) === 2)
+    assert.ok(saleRow && giftRow, JSON.stringify(detail.contractlist))
+    assert.equal(saleRow.Order1, 'DEMO-001')
+    assert.equal(giftRow.Order1, 'DEMO-001')
+    assert.notEqual(saleRow.Id, giftRow.Id)
+    assert.ok(detail.contractlist[0].Id === giftRow.Id && detail.contractlist[1].Id === saleRow.Id,
+      JSON.stringify(detail.contractlist.map(row => row.Id)))
+    // 按实际 row_id 核 Bridge 补写落点（last-detail-save 按行 ID 记录）。
+    const savedRows = (await ok(mock, '/__test/last-detail-save')).body.rows
+    const savedById = new Map(savedRows.map(row => [String(row.id), row]))
+    assert.ok(savedById.get(String(saleRow.Id)) && savedById.get(String(giftRow.Id)),
+      JSON.stringify(savedRows))
+    assert.equal(savedById.get(String(saleRow.Id))?.sysIcusIInheritIdIidI4102, '正常')
+    assert.equal(savedById.get(String(giftRow.Id))?.sysIcusIInheritIdIidI4102, '赠送')
+    assert.equal(savedById.get(String(saleRow.Id))?.sysIcusIInheritIdIidI4090, '1.25')
+    assert.equal(savedById.get(String(saleRow.Id))?.sysIcusIInheritIdIidI4091, '11.25')
+    assert.equal(savedById.get(String(giftRow.Id))?.sysIcusIInheritIdIidI4089, '手工赠送')
+    const cents = value => (value / 100).toFixed(2)
+    // 业务类型与优惠政策按行走，赠品行与正常行各自落自己的值。
+    assert.equal(saleRow.sysIcusIInheritIdIidI4102, '正常')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4102, '赠送')
+    assert.equal(saleRow.sysIcusIInheritIdIidI4089, saleQuote.discount_policy)
+    assert.equal(giftRow.sysIcusIInheritIdIidI4089, '手工赠送')
+    // 返利两列每行都写：正常行按快照，赠品行 0.00。
+    assert.equal(saleRow.sysIcusIInheritIdIidI4092, cents(saleQuote.contract_detail.rebate_unit_cents))
+    assert.equal(saleRow.sysIcusIInheritIdIidI4093, cents(saleQuote.contract_detail.rebate_total_cents))
+    assert.equal(giftRow.sysIcusIInheritIdIidI4092, '0.00')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4093, '0.00')
+    // 运费列只落在有运费的行：正常行 1.25/件 × 9 = 11.25，赠品行不占位。
+    assert.equal(saleRow.sysIcusIInheritIdIidI4090, '1.25')
+    assert.equal(saleRow.sysIcusIInheritIdIidI4091, '11.25')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4090 ?? '', '')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4091 ?? '', '')
+    // 运费支付方式两行同一值。
+    assert.equal(saleRow.sysIcusIInheritIdIidI4088, '公司承担客户代付')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4088, '公司承担客户代付')
+    // 赠品行没有运费规则：报价与回读都是 0。
+    assert.equal(giftQuote.quantity, 2)
+    assert.equal(giftQuote.freight_cents, 0)
+  } finally {
+    const restored = await ok(mock, '/__test/upgrade-detail-shape?on=0')
+    assert.equal(restored.body.upgraded, false)
+  }
+})
+
+
+// 七个 detail 键全配：contract/add 明细绝不能带桥接专用列（生产实测会让智邦抛 NRE），
+// 五列只能经 Bridge 补写。mock 会静默丢弃 add 里的自定义键，所以这里直接查
+// mock 记录的原始 add 报文，而不是只看详情回读。
+
+
 // 七个 detail 键全配：contract/add 明细绝不能带桥接专用列（生产实测会让智邦抛 NRE），
 // 五列只能经 Bridge 补写。mock 会静默丢弃 add 里的自定义键，所以这里直接查
 // mock 记录的原始 add 报文，而不是只看详情回读。
@@ -1066,12 +1183,18 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
   assert.ok(tierWithSplit, '保存后应回传拆分档位：' + JSON.stringify(savedRule))
   const ruleId = savedRule.id
   try {
+    // 同 SKU 同单位同数量的正价行参与乱序：买 10 赠 2 的同时再买 1 件商品 1，
+    // 与两条克隆赠品行同编码，验证配对不按编码兜底串行。
     const input = {
       request_id: randomUUID(), customer_id: 1,
       header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
-      items: [{ product_id: 1, quantity: 10 }],
+      items: [
+        { product_id: 1, quantity: 10, freight_unit_cents: 125 },
+        { product_id: 1, quantity: 1, freight_unit_cents: 125 },
+      ],
       remark: '拆分搭赠乱序联调 MOCK-SHUFFLE-DETAILS',
       logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
+      freight_mode: '公司承担客户代付',
     }
     const quote = await api('/quote', input)
     const gifts = quote.lines.filter(line => line.gift)
@@ -1081,32 +1204,100 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
     assert.ok(gifts.every(line => line.price_cents === 0))
     assert.notEqual(gifts[0].row_key, gifts[1].row_key)
     assert.equal(quote.lines[0].business_type, undefined, '正价行不应有显式类型')
+    // 三条商品 1 的行：两条 10 件正价（同 SKU 同单位不同数量也行——这里 10 与 1）、
+    // 两条 1 件克隆赠品。同 SKU 同数量行只有赠品两条。
+    const salesLines = quote.lines.filter(line => !line.gift)
+    assert.equal(salesLines.length, 2, JSON.stringify(quote.lines))
 
     const { order } = await api('/orders', { ...input, expected: quote })
-    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
-    const linked = first.status === 409
-      ? (await api(`/orders/${order.id}/actions`, 'approve')).order
-      : first.body.order
-    assert.equal(linked.state, 'approved')
-    assert.ok(linked.zhibang_id)
-
     const auth = (await ok(mock, paths.login, { datas: [
       { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
       { id: 'serialnum', val: 'txt:giftsplit' },
     ] })).body.header.session
+    const readDetail = async () => {
+      const state = await api(`/orders/${order.id}`)
+      const ord = state.order.zhibang_id ?? state.order.zhibang_number
+      if (ord) {
+        return (await ok(mock, paths.contractDetail,
+          { ord: Number(ord) }, detailAuthHeader(auth))).body.Data
+      }
+      // 首响应被断开时本地还没有合同号：直接按订单号在 mock 里回查。
+      const lookup = (await ok(mock, paths.contractList, { session: auth, cmdkey: 'refresh',
+        datas: [{ id: 'htbh', val: state.order.number }] })).body.body.source.table
+      if (!lookup?.rows?.length) return null
+      return (await ok(mock, paths.contractDetail,
+        { ord: Number(lookup.rows[0][0]) }, detailAuthHeader(auth))).body.Data
+    }
+    const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    // 补写前详情：首次审核若因首响应被断开而停在「尚未返回」，合同已 add 但尚未
+    // 补写——先记录每行 ID 与原生值（无 Bridge 值），供补写后按 ID 对账。
+    const before = await readDetail()
+    assert.ok(before, '首次审核后应能回查到合同详情：' + JSON.stringify(first.body))
+    assert.equal(before.contractlist.length, 4, JSON.stringify(before.contractlist))
+    const beforeByNum = new Map(before.contractlist.map(row => [Number(row.num1), row]))
+    assert.ok(beforeByNum.get(10) && beforeByNum.get(1), JSON.stringify(before.contractlist))
+    let preWriteCaptured = true
+    for (const row of before.contractlist) {
+      // 行 ID 是唯一正整数（后续按 ID 断言整组值的前提）。
+      assert.ok(Number.isInteger(row.Id) && row.Id > 0, JSON.stringify(row))
+      // 首次审核停在补写前时，桥接列必须全为空串；已补写（首响应未断开）则跳过
+      // 该前置断言，改为校验补写前 ID 已被记录。
+      if ((row.sysIcusIInheritIdIidI4090 ?? '') !== '') preWriteCaptured = false
+    }
+    if (preWriteCaptured) {
+      for (const row of before.contractlist) {
+        assert.equal(row.sysIcusIInheritIdIidI4092 ?? '', '',
+          '补写前 4092 应为空串：' + JSON.stringify(row))
+        assert.equal(row.sysIcusIInheritIdIidI4093 ?? '', '',
+          '补写前 4093 应为空串：' + JSON.stringify(row))
+      }
+    }
+    // 补写前记录 ID/原生值：10 件正价、1 件正价、两条 1 件克隆赠品。
+    const saleRowBefore = beforeByNum.get(10)
+    const extraSaleRowBefore = before.contractlist.find(
+      row => row.Order1 === 'DEMO-001' && Number(row.num1) === 1)
+    const giftRowsBefore = before.contractlist.filter(row => row.Order1 === 'DEMO-002')
+    assert.equal(giftRowsBefore.length, 2, JSON.stringify(before.contractlist))
+    const beforeFingerprint = row => JSON.stringify([row.Id, row.num1, row.priceAfterTax, row.Intro])
+    const beforeById = new Map(before.contractlist.map(row => [row.Id, beforeFingerprint(row)]))
+
+    // 补写触发：第一次 approve 若停在「尚未返回」，重试走回查后补写并关联。
+    const linked = first.status === 409 && !first.body.error.includes('行 ID')
+      ? (await api(`/orders/${order.id}/actions`, 'approve')).order
+      : first.body.order
+    assert.equal(linked.state, 'approved')
+    assert.ok(linked.zhibang_id)
     const detail = (await ok(mock, paths.contractDetail,
       { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
     // 乱序：详情按行 ID 倒序。
     const ids = detail.contractlist.map(row => row.Id)
     assert.deepEqual(ids, [...ids].sort((a, b) => b - a), JSON.stringify(ids))
-    // 正价行参与乱序且未被串写：自己的 4102/4089/4090–4093 独立。
-    const saleRow = detail.contractlist.find(row => row.Order1 === 'DEMO-001')
+    // 行 ID 与原生字段在补写前后不变（Bridge 只 patch 自定义列，不动 Id/数量/价格/备注）。
+    assert.deepEqual(detail.contractlist.map(beforeFingerprint).sort(),
+      [...before.contractlist].map(beforeFingerprint).sort())
+    // 正价行参与乱序且未被串写：按 ID 断言各自的 4102/4089/4090–4093/4088/4023。
+    const detailByNum = new Map(detail.contractlist.map(row => [Number(row.num1), row]))
+    const saleRow = detail.contractlist.find(row => row.Order1 === 'DEMO-001' && Number(row.num1) === 10)
     assert.ok(saleRow, JSON.stringify(detail.contractlist))
-    assert.equal(saleRow.num1, 10)
+    assert.equal(saleRow.Id, saleRowBefore.Id, '行 ID 补写前后不变')
+    assert.equal(saleRow.sysIcusIInheritIdIidI4102, '正常')
     assert.equal(saleRow.sysIcusIInheritIdIidI4089, '正常返利')
-    // 本用例未配客户商品运费：4090/4091 不占位（空串）；返利两列写 1.84/18.40。
+    // 10 件正价行手填运费 125 分/件：4090=1.25、4091=12.50；返利 1.84/18.40。
+    assert.equal(saleRow.sysIcusIInheritIdIidI4090, '1.25', JSON.stringify(saleRow))
+    assert.equal(saleRow.sysIcusIInheritIdIidI4091, '12.50', JSON.stringify(saleRow))
     assert.equal(saleRow.sysIcusIInheritIdIidI4092, '1.84', JSON.stringify(saleRow))
     assert.equal(saleRow.sysIcusIInheritIdIidI4093, '18.40', JSON.stringify(saleRow))
+    assert.equal(saleRow.sysIcusIInheritIdIidI4088, '公司承担客户代付', JSON.stringify(saleRow))
+    assert.equal(saleRow.sysIcusIInheritIdIidI4023, '顺丰速运', JSON.stringify(saleRow))
+    // 同 SKU 的 1 件正价行：自己的整组值，不与赠品行串写。
+    assert.ok(extraSaleRowBefore, JSON.stringify(before.contractlist))
+    const extraSaleRow = detail.contractlist.find(row => row.Id === extraSaleRowBefore.Id)
+    assert.equal(extraSaleRow.sysIcusIInheritIdIidI4102, '正常', JSON.stringify(extraSaleRow))
+    assert.equal(extraSaleRow.sysIcusIInheritIdIidI4090, '1.25', JSON.stringify(extraSaleRow))
+    assert.equal(extraSaleRow.sysIcusIInheritIdIidI4091, '1.25', JSON.stringify(extraSaleRow))
+    assert.equal(extraSaleRow.sysIcusIInheritIdIidI4092, '1.84', JSON.stringify(extraSaleRow))
+    assert.equal(extraSaleRow.sysIcusIInheritIdIidI4093, '1.84', JSON.stringify(extraSaleRow))
+    assert.equal(extraSaleRow.sysIcusIInheritIdIidI4089, '正常返利', JSON.stringify(extraSaleRow))
     // 两条克隆赠品行（同五元组）各拿一套整组值，只更新一次。
     const giftRows = detail.contractlist.filter(row => row.Order1 === 'DEMO-002')
     assert.equal(giftRows.length, 2, JSON.stringify(detail.contractlist))
@@ -1114,8 +1305,12 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
     const types = giftRows.map(row => row['sysIcusIInheritIdIidI4102']).sort()
     assert.deepEqual(types, ['促销', '赠送'], JSON.stringify(giftRows))
     for (const row of giftRows) {
-      assert.equal(row.sysIcusIInheritIdIidI4092, '0.00')
-      assert.equal(row.sysIcusIInheritIdIidI4093, '0.00')
+      assert.equal(row.sysIcusIInheritIdIidI4089, '买10送2拆分', JSON.stringify(row))
+      assert.equal(row.sysIcusIInheritIdIidI4092, '0.00', JSON.stringify(row))
+      assert.equal(row.sysIcusIInheritIdIidI4093, '0.00', JSON.stringify(row))
+      // 赠品无客户运费：4090/4091 不占位；4088/4023 整单值仍逐行写。
+      assert.equal(row.sysIcusIInheritIdIidI4088, '公司承担客户代付', JSON.stringify(row))
+      assert.equal(row.sysIcusIInheritIdIidI4023, '顺丰速运', JSON.stringify(row))
     }
     // 补写记录按行 ID 各写一次、正价行也在内。
     const savedRows = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
@@ -1125,7 +1320,8 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
       assert.ok(savedById.has(row.Id), '每行恰好补写一次：' + JSON.stringify(savedRows))
     }
     const savedSale = savedById.get(saleRow.Id)
-    assert.equal(savedSale.sysIcusIInheritIdIidI4089, saleRow.sysIcusIInheritIdIidI4089)
+    assert.equal(savedSale.sysIcusIInheritIdIidI4102, '正常')
+    assert.equal(savedSale.sysIcusIInheritIdIidI4090, '1.25')
     const savedGiftTypes = giftRows
       .map(row => savedById.get(row.Id)['sysIcusIInheritIdIidI4102']).sort()
     assert.deepEqual(savedGiftTypes, ['促销', '赠送'])
@@ -1166,45 +1362,78 @@ test('gift split pairing failure writes zero bridge rows and retries without add
       request_id: randomUUID(), customer_id: 1,
       header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
       items: [{ product_id: 1, quantity: 10 }],
-      // 负例钩子：实例不接受 4092 → 详情缺键。拆分行 4093 仍应写；
-      // 这里用 DROP 钩子制造「配置了列但详情缺键」的差异路径。
-      remark: '拆分配对失败联调 MOCK-DROP-4092',
+      // 负例钩子：备注含 MOCK-DUP-ID 时 mock 详情把第一条明细复制成同 Id、
+      // 错误业务类型/优惠政策的错误副本——真正的配对失败（重复行 ID）路径。
+      remark: '拆分配对失败联调 MOCK-DUP-ID',
       logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点',
     }
     const quote = await api('/quote', input)
     assert.equal(quote.lines.filter(line => line.gift).length, 2)
+    // 零补写基线：last-detail-save 是全栈累计计数，提交本单前先记下批写总数。
+    const savesBefore = ((await ok(mock, '/__test/last-detail-save', undefined)).body.rows ?? []).length
     const { order } = await api('/orders', { ...input, expected: quote })
+    // 栈以 --drop-first-contract-response 启动时首个合同响应被断开：首次审核回到
+    // 「尚未返回这张合同」（submitted 已 claim）；全量跑时前面用例已消耗首个合同，
+    // 首次审核直接命中配对失败。两种情况最终都必须走到「行 ID 重复」的 409。
     const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
-    const linked = first.status === 409
-      ? (await api(`/orders/${order.id}/actions`, 'approve')).order
-      : first.body.order
-    assert.equal(linked.state, 'approved')
-
+    assert.equal(first.status, 409, JSON.stringify(first.body))
+    const second = first.body.error.includes('行 ID 重复')
+      ? null
+      : await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    const pairingError = second && second.status === 409 ? second.body : first.body
+    assert.equal(second === null || second.status === 409, true, JSON.stringify(second?.body))
+    assert.ok(pairingError.error.includes('行 ID 重复'), JSON.stringify(pairingError))
+    // 零补写：配对失败前后全栈批写总数不得增加。
+    const savesAfterPairing = ((await ok(mock, '/__test/last-detail-save', undefined)).body.rows ?? []).length
+    assert.equal(savesAfterPairing, savesBefore, '配对失败必须整单零 Bridge 补写')
+    // submitted 状态保留：contract_exports 仍有 submitted_payload、zhibang_id 为空。
+    if (stackDir) {
+      const exportsDb = new DatabaseSync(join(stackDir, 'sales.sqlite'))
+      try {
+        exportsDb.exec('PRAGMA busy_timeout=5000')
+        const row = exportsDb.prepare(
+          'SELECT submitted_payload, zhibang_id FROM contract_exports WHERE order_id=?').get(order.id)
+        assert.ok(row, 'contract_exports 行应存在')
+        assert.ok(row.submitted_payload, '配对失败后 submitted_payload 应保留')
+        assert.equal(row.zhibang_id, null, '配对失败不得写入 zhibang_id')
+      } finally {
+        exportsDb.close()
+      }
+    }
+    const state = await api(`/orders/${order.id}`)
+    assert.equal(state.order.state, 'pending', JSON.stringify(state.order))
+    assert.ok(state.order.zhibang_id === undefined || state.order.zhibang_id === null,
+      '配对失败不得关联：' + JSON.stringify(state.order.zhibang_id))
+    // 重试：详情重复 ID 仍在，第二次审核仍 409；submit 只回查不重复 add 的
+    // 既有语义下，回查成功拿到合同号后直接进入配对（合同已存在）。
+    const beforeAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    const retry = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
+    assert.equal(retry.status, 409, JSON.stringify(retry.body))
+    const afterAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
+    assert.deepEqual(afterAdd, beforeAdd, '重试不得再次 add')
+    // 第二层证据：直接读 mock 详情确认重复 ID 钩子生效（同一 Id 出现两行）。
     const auth = (await ok(mock, paths.login, { datas: [
       { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
       { id: 'serialnum', val: 'txt:giftsplitfail' },
     ] })).body.header.session
-    const detail = (await ok(mock, paths.contractDetail,
-      { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
-    // DROP 钩子生效：该合同详情缺 4092 键，但拆分行 4102/4089 已按行 ID 正确落库。
-    for (const row of detail.contractlist) {
-      assert(!('sysIcusIInheritIdIidI4092' in row), JSON.stringify(row))
+    const lookup = (await ok(mock, paths.contractList, { session: auth, cmdkey: 'refresh',
+      datas: [{ id: 'htbh', val: 'txt:' + state.order.number }] })).body.body.source.table
+    if (lookup?.rows?.length) {
+      const contractOrd = Number(lookup.rows[0][0])
+      const detail = (await ok(mock, paths.contractDetail,
+        { ord: contractOrd }, detailAuthHeader(auth))).body.Data
+      const idCounts = new Map()
+      for (const row of detail.contractlist) {
+        idCounts.set(row.Id, (idCounts.get(row.Id) ?? 0) + 1)
+      }
+      assert.ok([...idCounts.values()].some(count => count > 1),
+        '重复 ID 钩子应生效：' + JSON.stringify(detail.contractlist))
     }
-    const giftRows = detail.contractlist.filter(row => row.Order1 === 'DEMO-002')
-    assert.deepEqual(giftRows.map(row => row['sysIcusIInheritIdIidI4102']).sort(), ['促销', '赠送'])
-    assert.ok(giftRows.every(row => row.sysIcusIInheritIdIidI4089 === '买10送2失败例'))
-    // 订单自动关联成功（4102/4089 均一致），4092 缺键只落 detail_field_missing 告警。
-    const saved = await api(`/orders/${order.id}`)
-    assert.equal(saved.order.zhibang_id, linked.zhibang_id)
-    const preview = await api(`/orders/${order.id}/contract-preview`)
-    assert(preview.contract_write_notes.some(note =>
-      note.includes('sysIcusIInheritIdIidI4092')), JSON.stringify(preview.contract_write_notes))
-    // 重试入口：再次 submit 只回查，不再 add（mock 记录的 add 报文编号不变）。
-    const beforeAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
-    const again = await api(`/orders/${order.id}/contract-submit`, {})
-    assert.equal(again.order.zhibang_id, linked.zhibang_id)
-    const afterAdd = (await ok(mock, '/__test/last-contract-add', undefined)).body.body
-    assert.deepEqual(afterAdd, beforeAdd, '重试不得再次 add')
+    // 订单仍未关联、零 Bridge 写入。
+    const stillPending = await api(`/orders/${order.id}`)
+    assert.equal(stillPending.order.state, 'pending')
+    assert.ok(stillPending.order.zhibang_id === undefined || stillPending.order.zhibang_id === null,
+      '重试仍不得关联：' + JSON.stringify(stillPending.order.zhibang_id))
   } finally {
     assert.equal((await http(sales, `/api/admin/gift-rules/${ruleId}`, undefined, browser, 'DELETE')).status, 204)
     // 恢复演示种子规则（同一坐标被本用例覆盖过）：后续用例依赖「买 10 箱赠 2 箱」。
