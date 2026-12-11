@@ -1355,7 +1355,7 @@ function RebateTypesPanel({ useResource, api, typesResource, setNotice }) {
  * ------------------------------------------------------------------ */
 
 export function GiftSplitFields({ split = [], total = 0, errors = {}, options = [], typesReady,
-  typesStatus, onRetryTypes, onSplitChange, inputPrefix }) {
+  typesStatus, onRetryTypes, onSplitChange, inputPrefix: propsInputPrefix }) {
   function updateSegment(index, key, value) {
     onSplitChange(split.map((segment, position) => position === index ? { ...segment, [key]: value } : segment))
   }
@@ -1380,6 +1380,9 @@ export function GiftSplitFields({ split = [], total = 0, errors = {}, options = 
     </p>}
     {segmentError && !totalMismatch && <p className="field-error" role="alert">{segmentError}</p>}
     {split.map((segment, index) => {
+      // 段序号必须进 DOM id：同一档位多段、多档位之间都不得复用同一 id，
+      // 否则 label htmlFor 与错误提示（aria-describedby）无法区分各段。
+      const inputPrefix = propsInputPrefix + '-' + index
       const quantityError = errors['split-' + index + '-quantity']
       const typeError = errors['split-' + index + '-business_type']
       const storedType = String(segment?.business_type ?? '').trim()
@@ -1397,10 +1400,11 @@ export function GiftSplitFields({ split = [], total = 0, errors = {}, options = 
         </Field>
         <div className="rg-field">
           <span className="field-label">
-            <label htmlFor={inputPrefix + '-type-' + index}>{'段 ' + (index + 1) + ' 业务类型'}</label>
+            <label htmlFor={inputPrefix + '-type'}>{'段 ' + (index + 1) + ' 业务类型'}</label>
           </span>
-          <select id={inputPrefix + '-type-' + index} value={storedType} disabled={typesBlocked}
+          <select id={inputPrefix + '-type'} value={storedType} disabled={typesBlocked}
             aria-invalid={typeError || staleValue ? 'true' : undefined}
+            aria-describedby={typeError ? inputPrefix + '-type-error' : undefined}
             onChange={event => updateSegment(index, 'business_type', event.target.value)}>
             {storedType && !(choices ?? []).some(choice => choice.value === storedType) &&
               <option value={storedType}>{'旧值：' + storedType + '（不在当前选项）'}</option>}
@@ -1408,7 +1412,7 @@ export function GiftSplitFields({ split = [], total = 0, errors = {}, options = 
             {(choices ?? []).map(option => <option key={option.value} value={option.value}
               disabled={option.historical || undefined}>{option.label}</option>)}
           </select>
-          {typeError && <FieldError>{typeError}</FieldError>}
+          {typeError && <FieldError id={inputPrefix + '-type-error'}>{typeError}</FieldError>}
           {staleValue && <span className="rg-warning" role="status">
             业务类型「{storedType}」不在当前选项，保留原值只能停用保存；改选有效选项后才能启用。</span>}
         </div>
@@ -1433,6 +1437,12 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
   onToggleSplit = null, splitTypesOverride = null }) {
   const base = useId()
   const unitNames = useUnitNames(api, [productId, ...tiers.map(tier => tier.gift_product?.id)])
+  const effectiveSplitTypes = splitTypesOverride ?? splitTypes
+  // 降级 / 加载失败 / 空选项：不能新勾选「拆分赠品行」制造新拆分；
+  // 已拆分的档位仍可取消勾选（合法逃生通道），由弹窗提交前检查拦住无效启用。
+  const splitToggleBlocked = effectiveSplitTypes ? !effectiveSplitTypes.ready && !effectiveSplitTypes.loading : false
+  const splitToggleReason = !effectiveSplitTypes || effectiveSplitTypes.loading ? ''
+    : effectiveSplitTypes.error || '当前无法核验业务类型选项，暂不能新增拆分。'
   function update(index, key, value) {
     onChange(tiers.map((tier, position) => position === index ? { ...tier, [key]: value } : tier))
   }
@@ -1469,12 +1479,15 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
         <div className="rg-tier-head">
           <h3>档位 {index + 1}</h3>
           <span className="rg-tier-head-actions">
-            {onToggleSplit && <label className="check-field rg-split-toggle">
-              <input type="checkbox" checked={Array.isArray(tier.split)}
-                aria-label={'档位 ' + (index + 1) + '拆分赠品行'}
-                onChange={event => onToggleSplit(index)(event)} />
-              拆分赠品行
-            </label>}
+            {onToggleSplit && <span className="rg-split-toggle-block">
+              <label className="check-field rg-split-toggle" title={splitToggleBlocked ? splitToggleReason : undefined}>
+                <input type="checkbox" checked={Array.isArray(tier.split)}
+                  disabled={splitToggleBlocked && !Array.isArray(tier.split) || undefined}
+                  aria-label={'档位 ' + (index + 1) + '拆分赠品行'}
+                  onChange={event => onToggleSplit(index)(event)} />
+                拆分赠品行
+              </label>
+            </span>}
             <button type="button" className="text-button danger-text" onClick={() => remove(index)}>
               删除档位 {index + 1}
             </button>
@@ -1534,15 +1547,15 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
             {maxUsesError && <FieldError>{maxUsesError}</FieldError>}
           </Field>}
         </div>
-        {tier.split && (splitTypesOverride ?? splitTypes) && <GiftSplitFields split={tier.split}
+        {tier.split && effectiveSplitTypes && <GiftSplitFields split={tier.split}
           total={Number.isInteger(parseInteger(tier.gift_quantity)) ? parseInteger(tier.gift_quantity) : 0}
           errors={Object.fromEntries(Object.entries(errors)
             .filter(([key]) => key.startsWith(prefix + 'split'))
             .map(([key, value]) => [key.slice(prefix.length), value]))}
-          options={(splitTypesOverride ?? splitTypes).options}
-          typesReady={(splitTypesOverride ?? splitTypes).ready}
-          typesStatus={splitTypesOverride ?? splitTypes}
-          onRetryTypes={(splitTypesOverride ?? splitTypes).retry}
+          options={effectiveSplitTypes.options}
+          typesReady={effectiveSplitTypes.ready}
+          typesStatus={effectiveSplitTypes}
+          onRetryTypes={effectiveSplitTypes.retry}
           inputPrefix={base + '-' + index + '-split'}
           onSplitChange={next => update(index, 'split', next)} />}
       </div>
@@ -1588,6 +1601,48 @@ function toggleSplit(tier, enable, firstOption = '') {
   return null
 }
 
+/**
+ * 启用态含拆分档位的提交前检查（客户与所有客户弹窗共用）：
+ * 选项降级 / 为空 / 加载失败时，不能发起启用拆分的保存——后端也会拦，
+ * 但前端应先拦住并给出可读错误，避免无效请求。停用保存与无拆分规则不受影响；
+ * 历史失效值回显仍保留，可停用保存。
+ * 返回中文错误文案，或空串表示通过。
+ */
+export function giftSplitEnabledSubmitError(form, splitTypes) {
+  if (!form?.enabled) return ''
+  const tiers = form?.tiers ?? []
+  if (!tiers.some(tier => Array.isArray(tier.split) && tier.split.length)) return ''
+  if (!splitTypes || splitTypes.loading) {
+    return '正在读取业务类型选项，暂不能保存启用拆分的规则；可先停用保存或稍后重试。'
+  }
+  if (!splitTypes.ready) {
+    return '业务类型选项暂不可用（' + (splitTypes.error || '无法核验服务端选项')
+      + '），不能保存启用拆分的规则；可取消拆分或停用保存。'
+  }
+  const known = new Set((splitTypes.options ?? []).map(option => option.value))
+  for (let index = 0; index < tiers.length; index += 1) {
+    const split = tiers[index].split
+    if (!Array.isArray(split)) continue
+    for (let segment = 0; segment < split.length; segment += 1) {
+      const type = String(split[segment]?.business_type ?? '').trim()
+      if (!known.has(type)) {
+        return '档位 ' + (index + 1) + '拆分段 ' + (segment + 1)
+          + '的业务类型「' + (type || '空') + '」不在当前有效选项，请改选或停用保存。'
+      }
+    }
+  }
+  return ''
+}
+
+/** 降级 / 失败时在档位头部展示的固定重试说明，保证存在可见重试入口。 */
+function SplitToggleBlockedNote({ status }) {
+  if (!status || status.ready || status.loading) return null
+  return <p className="rg-note" role="status">
+    业务类型选项暂不可用，不能新增拆分；已拆分档位可取消拆分或停用保存。
+    {status.retry && <button type="button" className="text-button" onClick={status.retry}>重试</button>}
+  </p>
+}
+
 /* ------------------------------------------------------------------ *
  * 搭赠：面向所有客户
  * ------------------------------------------------------------------ */
@@ -1602,6 +1657,13 @@ export function GiftAllDialog({
   const editingId = rule?.id ?? null
   const splitTypes = useGiftSplitTypes(fetch ?? api)
   const firstTypeOption = splitTypes.options[0]?.value ?? ''
+  const renderTierFields = () => <>
+    <SplitToggleBlockedNote status={splitTypesOverride ?? splitTypes} />
+    <TierFields useResource={useResource} api={api} productId={form.product?.id}
+      tiers={form.tiers} errors={errors} onChange={updateTiers}
+      onToggleSplit={index => event => toggleTierSplit(index, event.target.checked)}
+      splitTypesOverride={splitTypesOverride ?? splitTypes} />
+  </>
   const [form, setForm] = useState(() => blankGiftForm({
     scope: 'all',
     product: rule
@@ -1651,6 +1713,12 @@ export function GiftAllDialog({
     const nextErrors = validateGiftForm(form)
     if (!Object.keys(nextErrors).length && findDuplicateGift(form, rows, editingId)) {
       nextErrors.duplicate = '该销售商品已有面向所有客户的搭赠规则，请直接编辑原规则。'
+    }
+    // 启用态含拆分：选项降级/为空/失败或段值不在服务端选项时，客户端直接拦截，
+    // 不发起无效的启用请求；停用保存与无拆分规则不受影响。
+    if (!Object.keys(nextErrors).length) {
+      const splitBlock = giftSplitEnabledSubmitError(form, splitTypesOverride ?? splitTypes)
+      if (splitBlock) nextErrors.split_enabled = splitBlock
     }
     if (Object.keys(nextErrors).length) {
       setErrors(nextErrors)
@@ -1712,11 +1780,9 @@ export function GiftAllDialog({
           onChange={event => setForm(current => ({ ...current, enabled: event.target.checked }))} />
         启用规则
       </label>
-      <TierFields useResource={useResource} api={api} productId={form.product?.id}
-        tiers={form.tiers} errors={errors} onChange={updateTiers} splitTypes={splitTypes}
-        onToggleSplit={index => event => toggleTierSplit(index, event.target.checked)}
-        splitTypesOverride={splitTypesOverride} />
+      {renderTierFields()}
       {errors.duplicate && <p className="field-error" role="alert">{errors.duplicate}</p>}
+      {errors.split_enabled && <p className="field-error" role="alert">{errors.split_enabled}</p>}
       {rule && <SystemFields rule={rule} />}
       {serverError && <p className="inline-alert error" role="alert">{serverError}</p>}
     </form>
@@ -1858,6 +1924,14 @@ export function GiftCustomerDialog({
   const [busy, setBusy] = useState(false)
   const [serverError, setServerError] = useState('')
   const arrangement = form.no_auto_gift ? ARRANGEMENT_NONE : ARRANGEMENT_TIERS
+  const splitTypesForRender = splitTypesOverride ?? splitTypes
+  const renderTierFields = () => <>
+    <SplitToggleBlockedNote status={splitTypesForRender} />
+    <TierFields useResource={useResource} api={api} productId={form.product?.id}
+      tiers={form.tiers} errors={errors} onChange={updateTiers}
+      onToggleSplit={index => event => toggleTierSplit(index, event.target.checked)}
+      splitTypesOverride={splitTypesForRender} />
+  </>
 
   function change(key, value) {
     setForm(current => {
@@ -1898,6 +1972,12 @@ export function GiftCustomerDialog({
     const nextErrors = validateGiftForm(form)
     if (!Object.keys(nextErrors).length && findDuplicateGift(form, rows, editingId)) {
       nextErrors.duplicate = '该客户与商品已有搭赠规则，请直接编辑原规则。'
+    }
+    // 启用态含拆分：选项降级/为空/失败或段值不在服务端选项时，客户端直接拦截，
+    // 不发起无效的启用请求；停用保存与无拆分规则不受影响。
+    if (!Object.keys(nextErrors).length) {
+      const splitBlock = giftSplitEnabledSubmitError(form, splitTypesOverride ?? splitTypes)
+      if (splitBlock) nextErrors.split_enabled = splitBlock
     }
     if (Object.keys(nextErrors).length) {
       setErrors(nextErrors)
@@ -1988,11 +2068,9 @@ export function GiftCustomerDialog({
 
       {form.no_auto_gift
         ? <p className="rg-guidance">保存后，该客户购买此商品时不会自动搭赠；停用或删除本规则后恢复通用商品搭赠。</p>
-        : <TierFields useResource={useResource} api={api} productId={form.product?.id}
-          tiers={form.tiers} errors={errors} onChange={updateTiers} splitTypes={splitTypes}
-          onToggleSplit={index => event => toggleTierSplit(index, event.target.checked)}
-          splitTypesOverride={splitTypesOverride} />}
+        : renderTierFields()}
       {errors.duplicate && <p className="field-error" role="alert">{errors.duplicate}</p>}
+      {errors.split_enabled && <p className="field-error" role="alert">{errors.split_enabled}</p>}
       {rule && <SystemFields rule={rule} />}
       {serverError && <p className="inline-alert error" role="alert">{serverError}</p>}
     </form>

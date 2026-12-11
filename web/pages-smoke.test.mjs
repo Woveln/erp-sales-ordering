@@ -695,7 +695,7 @@ test('#46 业务类型选项降级或失败时不出假选项、禁用拆分下�
   assert.match(degraded, /当前无法核验业务类型选项/)
   assert.match(degraded, /重试/)
   // 降级时下拉禁用；已存的段值仍回显为旧值，但不会补造「促销」等假选项，也没有空占位项。
-  assert.match(degraded, /<select id="[^"]*split-type-0" disabled="" aria-invalid="true"><option value="赠送" disabled="" selected="">旧值：赠送（不在当前选项）<\/option><\/select>/)
+  assert.match(degraded, /<select id="[^"]*split-\d+-type" disabled="" aria-invalid="true"><option value="赠送" disabled="" selected="">旧值：赠送（不在当前选项）<\/option><\/select>/)
   assert.match(degraded, /<option value="促销" disabled="" selected="">旧值：促销（不在当前选项）<\/option>/)
   assert.doesNotMatch(degraded, /<option value="促销" selected="">促销<\/option>/)
   assert.doesNotMatch(degraded, /<option value=""[^>]*>无可用业务类型选项/)  // 仅从未存储过值时才出现
@@ -818,4 +818,129 @@ test('#46 开单表格：拆分赠品两行各显示实际业务类型，row_key
   assert.equal((html.match(/class="gift-tag">搭赠/g) ?? []).length, 2)
   assert.match(html, /id="line-detail-gift-1"/)
   assert.match(html, /搭赠来源：买十送二拆分/)
+})
+
+// ---------- P2 复核：降级禁启用、提交拦截、逃生通道与段 id 唯一性 ----------
+
+function extractIds(html) {
+  return [...html.matchAll(/\sid="([^"]+)"/g)].map(match => match[1])
+}
+
+function extractForIds(html) {
+  return [...html.matchAll(/\sfor="([^"]+)"/g)].map(match => match[1])
+}
+
+test('#59 P2 降级 SSR：不可新勾选拆分，已拆分档位仍可取消，两套弹窗都有可见重试说明', () => {
+  const degraded = ui.renderGiftCustomerDialogSplitDegraded()
+  // 档位头部新增可见重试说明（与拆分编辑区各自一条），重试按钮可达。
+  assert.match(degraded, /业务类型选项暂不可用，不能新增拆分；已拆分档位可取消拆分或停用保存/)
+  assert.equal((degraded.match(/>重试<\/button>/g) ?? []).length, 2)
+  // 已拆分档位：勾选框保持可点（取消拆分是合法逃生通道），勾选态原样回显；
+  // 悬停提示说明为什么不能新增拆分，真正的启用拦截由提交守卫负责。
+  assert.match(degraded, /<label class="check-field rg-split-toggle" title="当前无法核验业务类型选项，暂不能新增拆分。"><input type="checkbox" aria-label="档位 1拆分赠品行" checked=""/)
+  // 未拆分档位：原生 disabled，不能新勾选制造新拆分（混合档位降级夹具）。
+  const mixed = ui.renderGiftCustomerDialogSplitMixedTiersDegraded()
+  assert.match(mixed, /<input type="checkbox" aria-label="档位 1拆分赠品行" checked=""\/>/)
+  assert.match(mixed, /<input type="checkbox" disabled="" aria-label="档位 2拆分赠品行"\/>/)
+
+  // 同一份降级输出在所有客户弹窗同样成立：说明、重试与禁用下拉都在。
+  const allDegraded = ui.renderGiftAllDialogSplitDegraded()
+  assert.match(allDegraded, /业务类型选项暂不可用，不能新增拆分；已拆分档位可取消拆分或停用保存/)
+  assert.equal((allDegraded.match(/>重试<\/button>/g) ?? []).length, 2)
+  assert.match(allDegraded, /请求失败 \(500\)/)
+  assert.match(allDegraded, /<select id="[^"]*split-\d+-type" disabled="" aria-invalid="true">/)
+
+  // 新建（未拆分）规则：降级时勾选框原生 disabled，不能新勾选制造新拆分；
+  // 说明与重试入口可见。
+  const newDegraded = ui.renderGiftCustomerDialogSplitDegradedNew()
+  assert.match(newDegraded, /业务类型选项暂不可用，不能新增拆分；已拆分档位可取消拆分或停用保存/)
+  assert.match(newDegraded, /当前无法核验业务类型选项/)
+  assert.match(newDegraded, /重试/)
+  assert.match(newDegraded, /<input type="checkbox" disabled="" aria-label="档位 1拆分赠品行"\/>/)
+})
+
+test('#59 P2 提交前拦截：启用含拆分时降级/为空/失效段都在客户端拦截，停用与无拆分不受影响', () => {
+  const enabledSplitForm = {
+    enabled: true, customer: { id: '1' }, product: { id: '2' }, no_auto_gift: false,
+    tiers: [{ buy_quantity: '10', buy_unit_id: '', gift_product: { id: '3' }, gift_unit_id: '',
+      gift_quantity: '2', label: '买十送二拆分', repeat: 'once', max_uses: '',
+      split: [{ quantity: '1', business_type: '赠送' }, { quantity: '1', business_type: '促销' }] }],
+  }
+  const readyTypes = { ready: true, loading: false, stale: false, error: '',
+    options: [{ value: '正常', label: '正常' }, { value: '赠送', label: '赠送' }, { value: '促销', label: '促销' }] }
+  const degradedTypes = { ready: false, loading: false, stale: false, degraded: true, error: '请求失败 (500)', options: [] }
+  const loadingTypes = { ready: false, loading: true, stale: false, error: '', options: [] }
+  // 合法选项 + 有效段：放行。
+  assert.equal(ui.giftSplitEnabledSubmitError(enabledSplitForm, readyTypes), '')
+  // 降级 / 加载中：拦截并给出停用或重试出口。
+  assert.match(ui.giftSplitEnabledSubmitError(enabledSplitForm, degradedTypes), /不能保存启用拆分的规则/)
+  assert.match(ui.giftSplitEnabledSubmitError(enabledSplitForm, degradedTypes), /取消拆分或停用保存/)
+  assert.match(ui.giftSplitEnabledSubmitError(enabledSplitForm, loadingTypes), /正在读取业务类型选项/)
+  assert.match(ui.giftSplitEnabledSubmitError(enabledSplitForm, loadingTypes), /停用保存或稍后重试/)
+  // 历史失效段值：启用保存被拦，指向具体档位与段。
+  const historical = { ...enabledSplitForm, tiers: [{ ...enabledSplitForm.tiers[0],
+    split: [{ quantity: '1', business_type: '已失效类型' }, { quantity: '1', business_type: '促销' }] }] }
+  assert.match(ui.giftSplitEnabledSubmitError(historical, readyTypes), /档位 1拆分段 1/)
+  assert.match(ui.giftSplitEnabledSubmitError(historical, readyTypes), /不在当前有效选项/)
+  // 逃生通道：停用保存、无拆分规则不受影响。
+  assert.equal(ui.giftSplitEnabledSubmitError({ ...enabledSplitForm, enabled: false }, degradedTypes), '')
+  assert.equal(ui.giftSplitEnabledSubmitError({ ...enabledSplitForm, tiers: [{ ...enabledSplitForm.tiers[0], split: null }] }, degradedTypes), '')
+
+  // 两个弹窗的 submit 都在 setBusy 之前调用该守卫，不发起无效启用请求。
+  const source = readFileSync(new URL('./src/rebate-gift-rules.jsx', import.meta.url), 'utf8')
+  assert.equal((source.match(/const splitBlock = giftSplitEnabledSubmitError\(form, splitTypesOverride \?\? splitTypes\)/g) ?? []).length, 2)
+  for (const match of source.matchAll(/const splitBlock = giftSplitEnabledSubmitError/g)) {
+    const busy = source.indexOf('setBusy(true)', match.index)
+    const guard = source.indexOf('nextErrors.split_enabled = splitBlock', match.index)
+    assert.ok(busy > match.index && guard > match.index && guard < busy, '守卫必须发生在发起请求之前')
+  }
+})
+
+test('#59 P2 逃生通道：停用态规则含历史失效拆分值仍回显，可保持停用保存', () => {
+  const html = ui.renderGiftCustomerDialogSplitDisabledHistorical()
+  // 历史失效值回显旧值，且选项可用时下拉不禁用。
+  assert.match(html, /<option value="已停用类型" disabled="" selected="">旧值：已停用类型（不在当前选项）<\/option>/)
+  assert.match(html, /保留原值只能停用保存/)
+  assert.doesNotMatch(html, /<select id="[^"]*split-type" disabled/)
+  // 规则处于停用态：启用勾选框未选中，保持停用保存不被提交守卫拦截。
+  assert.doesNotMatch(html, /<input type="checkbox" checked=""[^>]*aria-label="启用规则|aria-label="启用规则"[^>]*checked/)})
+
+test('#59 P2 段控件 DOM id 唯一：段序号纳入 id/for，label 与错误提示一一对应', () => {
+  const html = ui.renderGiftCustomerDialogMultiTierSplit()
+  // 两档各两段：数量与业务类型控件共 8 个，id 全部互不重复。
+  const ids = extractIds(html)
+  const duplicates = ids.filter((id, index) => ids.indexOf(id) !== index)
+  assert.deepEqual(duplicates, [], 'SSR 输出中不得出现重复 DOM id：' + duplicates.join(', '))
+  const quantityIds = ids.filter(id => /-split-\d+-quantity$/.test(id))
+  const typeIds = ids.filter(id => /-split-\d+-type$/.test(id))
+  assert.equal(quantityIds.length, 4)
+  assert.equal(typeIds.length, 4)
+  // 段序号确实进了 id：同一档位（-<档>-split-<段>-quantity）两段的 id 不同。
+  const tier0 = quantityIds.filter(id => /-0-split-\d+-quantity$/.test(id))
+  assert.equal(tier0.length, 2)
+  assert.notEqual(tier0[0], tier0[1])
+  // 所有 htmlFor 都能对应到真实存在的 id。
+  const forIds = extractForIds(html)
+  assert.ok(forIds.length >= 8)
+  const missing = forIds.filter(forId => !ids.includes(forId))
+  assert.deepEqual(missing, [], 'htmlFor 指向了不存在的 id：' + missing.join(', '))
+
+  // 单档两段同样 id 互不重复，且错误提示经 aria-describedby 关联到带段序号的唯一 id。
+  const single = ui.renderGiftCustomerDialogWithSplit()
+  const singleIds = extractIds(single)
+  assert.deepEqual(singleIds.filter((id, index) => singleIds.indexOf(id) !== index), [])
+  // 旧式无段序号的 id（…-split-quantity）不得再出现，否则同档两段会撞车。
+  assert.doesNotMatch(single, /\sid="[^"]*split-quantity"/)
+  assert.doesNotMatch(single, /\sid="[^"]*split-quantity-error"/)
+
+  const withErrors = ui.renderGiftCustomerDialogSplitSegmentErrors()
+  const quantityInput = /id="([^"]+-0-split-0-quantity)"/.exec(withErrors)[1]
+  const typeSelect = /id="([^"]+-0-split-1-type)"/.exec(withErrors)[1]
+  assert.match(withErrors, new RegExp('id="' + quantityInput + '"[^>]*aria-describedby="' + quantityInput + '-error"'))
+  assert.match(withErrors, new RegExp('id="' + typeSelect + '"[^>]*aria-describedby="' + typeSelect + '-error"'))
+  assert.match(withErrors, new RegExp('<span class="field-error" id="' + quantityInput + '-error" role="alert">请填写该段数量。</span>'))
+  assert.match(withErrors, new RegExp('<span class="field-error" id="' + typeSelect + '-error" role="alert">请选择该段业务类型。</span>'))
+  const errorIds = extractIds(withErrors).filter(id => /-error$/.test(id))
+  assert.ok(errorIds.includes(quantityInput + '-error'))
+  assert.ok(errorIds.includes(typeSelect + '-error'))
 })

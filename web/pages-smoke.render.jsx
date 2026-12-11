@@ -25,7 +25,7 @@ import { FreightManagement } from './src/freight-management.jsx'
 import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog, GiftAllDialog } from './src/rebate-gift-rules.jsx'
 // 拆分纯函数供单测直接断言；显式 re-export 防止 esbuild tree-shake 掉未在页面里使用的导入。
 export { tierToForm, tierPayload, splitToForm, splitPayload, giftSplitTotal, giftSplitBrief,
-  giftSplitTypesState, validateGiftForm } from './src/rebate-gift-rules.jsx'
+  giftSplitTypesState, validateGiftForm, giftSplitEnabledSubmitError } from './src/rebate-gift-rules.jsx'
 import { UnitSelect } from './src/rule-units.jsx'
 import { FreightImportDialog, FreightImportPreview } from './src/freight-import.jsx'
 
@@ -596,6 +596,65 @@ export function renderGiftCustomerDialogSplitDegraded() {
     rows={[]} rule={splitRule} onClose={() => {}} onSaved={() => {}}
     splitTypesOverride={{ options: [], ready: false, stale: false, loading: false,
       error: '', degraded: true, retry: () => {} }} />)
+}
+
+// P2 复核：降级下新建（未拆分）规则不可勾选「拆分赠品行」，档位头部有可见重试说明。
+export function renderGiftCustomerDialogSplitDegradedNew() {
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={null} onClose={() => {}} onSaved={() => {}}
+    splitTypesOverride={{ options: [], ready: false, stale: false, loading: false,
+      error: '', degraded: true, retry: () => {} }} />)
+}
+
+// P2 复核：所有客户弹窗在降级时同样有按档禁用说明与重试，段下拉禁用。
+export function renderGiftAllDialogSplitDegraded() {
+  return renderToString(<GiftAllDialog useResource={okResource([])} api={api}
+    rows={[]} rule={{ ...splitRule, customer_id: null, customer_name: null, scope: 'all' }}
+    onClose={() => {}} onSaved={() => {}}
+    splitTypesOverride={{ options: [], ready: false, stale: false, loading: false,
+      error: '请求失败 (500)', degraded: true, retry: () => {} }} />)
+}
+
+// P2 复核：停用态规则含历史失效拆分值仍回显旧值，可保持停用保存。
+export function renderGiftCustomerDialogSplitDisabledHistorical() {
+  const disabledRule = { ...splitRule, id: 7, enabled: false,
+    tiers: [{ ...splitRule.tiers[0], split: [
+      { quantity: 1, business_type: '已停用类型' }, { quantity: 1, business_type: '促销' }] }] }
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={disabledRule} onClose={() => {}} onSaved={() => {}}
+    splitTypesOverride={{ ...splitTypesReady, retry: () => {} }} />)
+}
+
+// P2 复核：多档拆分（两档各两段）用于 DOM id 唯一性断言。
+export function renderGiftCustomerDialogMultiTierSplit() {
+  const multi = { ...splitRule, id: 8, tiers: [
+    { ...splitRule.tiers[0], label: '档一拆分' }, { ...splitRule.tiers[0], label: '档二拆分' } ] }
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={multi} onClose={() => {}} onSaved={() => {}}
+    splitTypesOverride={{ ...splitTypesReady, retry: () => {} }} />)
+}
+
+// P2 复核：降级下「已拆分档 + 未拆分档」并存：前者可取消，后者禁止新勾选。
+export function renderGiftCustomerDialogSplitMixedTiersDegraded() {
+  const mixed = { ...splitRule, id: 9, tiers: [
+    splitRule.tiers[0],
+    { ...splitRule.tiers[0], split: null, label: '不拆分档' },
+  ] }
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={mixed} onClose={() => {}} onSaved={() => {}}
+    splitTypesOverride={{ options: [], ready: false, stale: false, loading: false,
+      error: '', degraded: true, retry: () => {} }} />)
+}
+
+// P2 复核：段级校验错误经 aria-describedby 关联到带段序号的唯一 id。
+export function renderGiftCustomerDialogSplitSegmentErrors() {
+  return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
+    rows={[]} rule={splitRule} onClose={() => {}} onSaved={() => {}}
+    initialErrors={{
+      'tier-0-split-0-quantity': '请填写该段数量。',
+      'tier-0-split-1-business_type': '请选择该段业务类型。',
+    }}
+    splitTypesOverride={{ ...splitTypesReady, retry: () => {} }} />)
 }
 
 // 请求失败同样阻断，并保留重试。
