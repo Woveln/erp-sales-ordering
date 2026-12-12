@@ -267,11 +267,25 @@ test('优惠与规则三个页签共用一个导入入口、模板和确认流�
     const html = ui.renderCustomerPoliciesTab(tab)
     assert.equal([...html.matchAll(/<button[^>]*>批量导入<\/button>/g)].length, 1)
     assert.equal([...html.matchAll(/<button[^>]*>下载 CSV 模板<\/button>/g)].length, 1)
-    assert.match(html, /选择 CSV 文件.*粘贴 CSV 内容.*允许覆盖表中涉及的现有规则/)
+    assert.equal([...html.matchAll(/<button[^>]*>下载 Excel 模板<\/button>/g)].length, 1)
+    assert.match(html, /选择 Excel 或 CSV 文件.*下载 Excel 模板.*下载 CSV 模板.*粘贴 CSV 内容.*允许覆盖表中涉及的现有规则/)
+    assert.match(html, /accept="\.xlsx,\.csv,/)
+    assert.match(html, /只读取「导入表」.*其他工作表不导入.*Excel 文件最大 2 MB，转换后 CSV 最大 512 KB/)
     assert.match(html, /预检只读，任一错误都会阻止整批确认/)
     assert.doesNotMatch(html, /id="policy-import-kind"|选择类型|批量导入返利规则|批量导入搭赠规则|打开运费批量导入/)
   }
   assert.doesNotMatch(ui.renderCustomerPoliciesTab('customer', false), /批量导入|下载 CSV 模板/)
+})
+
+test('Excel 预检保留导入表物理行号、列名和文件级问题', () => {
+  const preview = examplePreview({ invalid: true })
+  preview.issues.push({ line: 8, field: '销售单位', message: '单位不存在' })
+  const html = ui.renderCombinedPolicyReview(preview, false, true).replaceAll('<!-- -->', '')
+  assert.match(html, /行号按 Excel「导入表」计算.*第 1 行表头与空行.*列名定位/)
+  assert.match(html, /第 8 行.*销售单位列.*单位不存在/)
+  assert.match(html, /行号对应 Excel「导入表」.*第 1 行表头和空行/)
+  assert.match(html, /<th[^>]*>5<\/th>.*客户名称.*匹配多个档案/)
+  assert.doesNotMatch(html, /按 CSV 原文件计算|行号包含 CSV 表头/)
 })
 
 test('统一预检显示实际 CSV 行号、各销售单位、有效零、共用变更计数和行列错误', () => {

@@ -27,15 +27,15 @@ function ReviewPage({ items, label, children }) {
   </>
 }
 
-export function PolicyImportIssues({ issues, pasted = false }) {
+export function PolicyImportIssues({ issues, pasted = false, excel = false }) {
   if (!issues.length) return null
   return <section className="policy-import-review-section">
     <h3>需要修正的内容（{issues.length} 项）</h3>
-    <p className="muted">行号按 CSV 原文件计算，包含表头。修正后请{pasted ? '更新 CSV 内容并预检' : '重新选择文件并预检'}。</p>
+    <p className="muted">{excel ? '行号按 Excel「导入表」计算，包含第 1 行表头与空行；按提示的列名定位。' : '行号按 CSV 原文件计算，包含表头。'}修正后请{pasted && !excel ? '更新 CSV 内容并预检' : '重新选择文件并预检'}。</p>
     <ReviewPage items={issues} label="修正问题">{page => <ul className="policy-import-issues">
       {page.map((issue, index) => <li key={index}>
         <strong>{issue.line == null ? '整个文件' : `第 ${issue.line} 行`}</strong>
-        {issue.field && <span>{issue.field}</span>}
+        {issue.field && <span>{issue.field}{excel ? '列' : ''}</span>}
         <p>{issue.message}</p>
       </li>)}
     </ul>}</ReviewPage>
@@ -333,7 +333,7 @@ export function combinedReviewRows(preview) {
   })
 }
 
-export function CustomerPolicyImportReview({ preview, rows = combinedReviewRows(preview), overwriteChanged = false }) {
+export function CustomerPolicyImportReview({ preview, rows = combinedReviewRows(preview), overwriteChanged = false, excel = false }) {
   const { row_count: rowCount, issues } = preview
   const displayed = new Set(rows.map(row => row.line))
   const ready = !!preview.preview_token
@@ -344,13 +344,13 @@ export function CustomerPolicyImportReview({ preview, rows = combinedReviewRows(
           : ready ? `已预检 ${rowCount} 行，请核对变更及覆盖范围。`
             : '服务未返回确认凭证，请重新预检。'}
     </p>
-    <PolicyImportIssues pasted issues={issues.filter(issue => !displayed.has(issue.line))} />
+    <PolicyImportIssues pasted excel={excel} issues={issues.filter(issue => !displayed.has(issue.line))} />
     <p className="muted policy-import-summary">共核对 {preview.count} 个规则坐标 · 新增 {preview.created} · 覆盖 {preview.overwritten} · 未变 {preview.unchanged}。搭赠按组、运费按客户商品计数。</p>
     <section className="policy-import-review-section">
       <div className="policy-import-table-head"><h3>预检明细</h3>
-        <p className="muted">行号包含 CSV 表头。整类未填写时显示 —，原规则保留。<span className="policy-import-scroll-hint">横向滑动可查看所有列。</span></p></div>
+        <p className="muted">{excel ? '行号对应 Excel「导入表」，包含第 1 行表头和空行。错误按该行及提示的列名修正。' : '行号包含 CSV 表头。'}整类未填写时显示 —，原规则保留。<span className="policy-import-scroll-hint">横向滑动可查看所有列。</span></p></div>
       <ReviewPage items={rows} label="预检明细">{page => <div className="table-scroll policy-import-table" role="region"
-        aria-label="按 CSV 行核对规则，可横向滚动" tabIndex={0}>
+        aria-label={`按 ${excel ? 'Excel「导入表」' : 'CSV'} 行核对规则，可横向滚动`} tabIndex={0}>
         <table aria-label="导入预检明细"><thead><tr>
           {['行号', '客户', '销售商品', '销售单位', '返利', '搭赠', '每单位运费', '状态'].map(column =>
             <th key={column} scope="col">{column}</th>)}

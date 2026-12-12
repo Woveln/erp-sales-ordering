@@ -3,7 +3,8 @@ import { guardedPolicyImport } from './policy-editor-state.js'
 import { POLICY_ACCESS } from './session-refresh.js'
 import {
   canConfirmPolicyPreview, closePolicyBatch, combinedPolicyKind, confirmPolicyImport, policyBatchId, policyBatchStorage,
-  previewPolicyImport, queryPolicyBatch, readCombinedPolicyTemplate, readPolicyCsv,
+  isPolicyXlsx, policyFileError, previewPolicyImport, queryPolicyBatch, readCombinedPolicyFile, readCombinedPolicyTemplate,
+  readCombinedPolicyXlsxTemplate, readPolicyCsv,
 } from './policy-import-batch.js'
 import { combinedReviewRows, CustomerPolicyImportReview, PolicyImportCounts, PolicyImportIssues, PolicyImportReview } from './policy-import-review.jsx'
 import './policy-import.css'
@@ -139,7 +140,7 @@ function ImportExamples({ config, combined = false }) {
 }
 
 function downloadTemplate(text, filename) {
-  const csv = new Blob([text], { type: 'text/csv;charset=utf-8' })
+  const csv = text instanceof Blob ? text : new Blob([text], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(csv)
   const link = document.createElement('a')
   link.href = url
@@ -159,14 +160,14 @@ function ImportPreparation({ config, disabled }) {
   </section>
 }
 
-function ImportFile({ file, id, disabled, onSelect, compact = false }) {
+function ImportFile({ file, id, disabled, onSelect, compact = false, excel = false }) {
   const input = useRef(null)
   return <section className="policy-import-section">
     {!compact && <h3>导入文件</h3>}
     <div className="policy-import-file">
       <button className="button secondary" type="button" disabled={disabled} aria-describedby={`${id}-file`}
-        onClick={() => input.current.click()}>{file ? '更换文件' : '选择 CSV 文件'}</button>
-      <input ref={input} hidden type="file" accept=".csv,text/csv" aria-label="CSV 文件"
+        onClick={() => input.current.click()}>{file ? '更换文件' : excel ? '选择 Excel 或 CSV 文件' : '选择 CSV 文件'}</button>
+      <input ref={input} hidden type="file" accept={excel ? '.xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv' : '.csv,text/csv'} aria-label={excel ? 'Excel 或 CSV 文件' : 'CSV 文件'}
         disabled={disabled} onChange={event => {
           const selected = event.target.files[0]
           event.target.value = ''
@@ -181,16 +182,18 @@ function ImportFile({ file, id, disabled, onSelect, compact = false }) {
 function CombinedImportInputs({ file, csv, id, disabled, onSelect, onPaste, onDownload, overwrite, onOverwrite, compact }) {
   return <section className="policy-import-inputs" aria-label="准备批量导入">
     <details className={`policy-import-source${compact ? ' policy-import-source-compact' : ''}`} open={!compact}>
-      <summary>更换文件或修改 CSV <span className="muted">· {file?.name ?? '已粘贴 CSV'}</span></summary>
+      <summary>更换 Excel / CSV 文件或修改 CSV <span className="muted">· {file?.name ?? '已粘贴 CSV'}</span></summary>
       <div className="policy-import-source-fields">
         <div className="actions">
-          <ImportFile file={file} id={id} disabled={disabled} onSelect={onSelect} compact />
-          <button className="button secondary" type="button" disabled={disabled} onClick={onDownload}>下载 CSV 模板</button>
+          <ImportFile file={file} id={id} disabled={disabled} onSelect={onSelect} compact excel />
+          <button className="button primary" type="button" disabled={disabled} onClick={() => onDownload(true)}>下载 Excel 模板</button>
+          <button className="button secondary" type="button" disabled={disabled} onClick={() => onDownload(false)}>下载 CSV 模板</button>
         </div>
         <label htmlFor={`${id}-csv`}>或粘贴 CSV 内容
           <textarea id={`${id}-csv`} rows={3} value={csv} disabled={disabled}
             placeholder="包含表头，从 CSV 文件复制" onChange={event => onPaste(event.target.value)} />
         </label>
+        <p className="muted">推荐使用 Excel（.xlsx）模板，可从下拉选项填写。只读取「导入表」，其他工作表不导入。保留第 1 行表头和列顺序；错误按「导入表」原始行号和列名定位，空行也计入行号。填写后直接上传 .xlsx，无需另存 CSV。Excel 文件最大 2 MB，转换后 CSV 最大 512 KB，每批最多 1000 行。旧版 .xls 请先另存为 .xlsx。</p>
         <p className="muted">CSV UTF-8（逗号分隔），最大 512 KB，每批最多 1000 行。返利、搭赠或运费整类留空时保留原值。填写搭赠档位且未指定赠品商品时使用销售商品。预检只读，任一错误都会阻止整批确认。</p>
         <ImportExamples config={combinedConfig} combined />
       </div>
@@ -417,7 +420,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
   const needsAcknowledgment = ready && replacementCount > 0
   const giftChangesAcknowledged = !needsAcknowledgment || acknowledgedReview === review
   const csvSize = file?.size ?? (combined && pastedCsv ? new TextEncoder().encode(pastedCsv).length : 0)
-  const sourceReady = csvSize <= maxFileBytes && (!!file || !!pastedCsv.trim())
+  const sourceReady = file && combined ? !policyFileError(file) : csvSize <= maxFileBytes && (!!file || !!pastedCsv.trim())
 
   function findPendingBatch() {
     for (const batchKind of [kind, ...(combined ? ['rebate-rules', 'gift-rules'] : [])]) {
@@ -469,7 +472,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
     setReview(null)
     setAcknowledgedReview(null)
     setReceipt(null)
-    setFeedback((selected?.size ?? new TextEncoder().encode(csv).length) > maxFileBytes
+    setFeedback(combined && selected ? policyFileError(selected) : (selected?.size ?? new TextEncoder().encode(csv).length) > maxFileBytes
       ? 'CSV 内容超过 512 KB，请拆分后重试。' : '')
   }
   const selectFile = selected => setSource(selected, '')
@@ -512,17 +515,17 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
       setReview(null)
       setAcknowledgedReview(null)
       setReceipt(null)
-      const csv = file ? await readPolicyCsv(file) : pastedCsv
+      const csv = file ? (combined ? await readCombinedPolicyFile(api, account, file, current) : await readPolicyCsv(file)) : pastedCsv
       if (!current()) return
       const preview = await previewPolicyImport(api, account, kind, csv, overwrite)
       if (current()) setReview({ csv, preview, overwrite })
     })
   }
 
-  function downloadCombinedTemplate() {
+  function downloadCombinedTemplate(excel = true) {
     return run('正在下载模板…', async current => {
-      const text = await readCombinedPolicyTemplate(api, account)
-      if (current()) downloadTemplate(text, '优惠与规则导入模板.csv')
+      const content = await (excel ? readCombinedPolicyXlsxTemplate(api, account) : readCombinedPolicyTemplate(api, account))
+      if (current()) downloadTemplate(content, `优惠与规则导入模板.${excel ? 'xlsx' : 'csv'}`)
     })
   }
 
@@ -670,13 +673,13 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
               {receipt.message && <p>{receipt.message}</p>}
               {successful && <PolicyImportCounts result={receipt} unit={receiptConfig.countUnit} />}
               {successful && receiptConfig.countHelp && <p className="muted">{receiptConfig.countHelp}</p>}
-              <PolicyImportIssues key={receipt.batch_id} issues={receipt.issues} />
+              <PolicyImportIssues key={receipt.batch_id} issues={receipt.issues} excel={combined && isPolicyXlsx(file)} />
               {successful && refreshFailed && <p className="inline-alert error" role="alert">
                 导入已写入，规则重读失败。请重试读取。
               </p>}
             </section>}
             {review && !batch && (combined ? <CustomerPolicyImportReview key={review.preview.preview_token ?? undefined}
-              preview={review.preview} rows={reviewRows} overwriteChanged={overwriteChanged} />
+              preview={review.preview} rows={reviewRows} overwriteChanged={overwriteChanged} excel={isPolicyXlsx(file)} />
               : <PolicyImportReview preview={review.preview} unit={config.countUnit} />)}
           </div>}
         </div>

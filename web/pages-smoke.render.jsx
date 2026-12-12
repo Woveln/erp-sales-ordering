@@ -935,8 +935,8 @@ export function renderCustomerPoliciesTab(tab = 'customer', canManageRules = tru
     useResource={useResource} api={api} sessionFetch={api} identity={{ staff: true, username: 'mock-admin', can_manage_rules: canManageRules }} />)
 }
 
-export const renderCombinedPolicyReview = (preview, overwriteChanged) =>
-  renderToString(<CustomerPolicyImportReview preview={preview} overwriteChanged={overwriteChanged} />)
+export const renderCombinedPolicyReview = (preview, overwriteChanged, excel = false) =>
+  renderToString(<CustomerPolicyImportReview preview={preview} overwriteChanged={overwriteChanged} excel={excel} />)
 
 export function renderPolicySourceSummary() {
   return renderToString(<PolicySourceSummary categoryState="ready" categoryLabelText="餐饮渠道"
