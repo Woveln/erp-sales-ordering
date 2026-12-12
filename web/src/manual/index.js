@@ -2,7 +2,7 @@ import { canSeeNavItem, navigationPages, pageTabs, pageTitle } from '../navigati
 
 export const MANUAL_VERSION = 1
 export const MANUAL_GATES = Object.freeze([
-  'internal', 'open-order', 'drafts', 'manage-rules', 'view-rebates',
+  'internal', 'customer', 'open-order', 'drafts', 'manage-rules', 'view-rebates',
   'manage-personnel', 'manage-settings', 'manual-terms', 'submit-contract',
   'submit-review', 'review-orders', 'edit-returned', 'lookup-contract',
   'manage-contract', 'admin-price-sync', 'customer-open-order', 'order-lookup-image', 'order-review-image',

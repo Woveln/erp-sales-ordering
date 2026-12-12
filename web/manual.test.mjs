@@ -4,6 +4,7 @@ import { MANUAL_CATALOG, MANUAL_GATES, manualAudience, manualGateAllows, manualG
   manualIdentityKey, manualTopicsFor, resolveManualTopic } from './src/manual/index.js'
 import { assertManualText, loadManualTopics, validateManualTopics } from './manual-topics.mjs'
 import { loadManualAssets } from './manual-assets.mjs'
+import { canSeeNavItem, pageTabs } from './src/navigation.js'
 
 const admin = { role: 'admin', staff: true, username: '沈禾', can_open_order: true,
   can_manage_rules: true, can_view_rebates: true, can_manage_personnel: true, can_manage_settings: true,
@@ -125,4 +126,39 @@ test('topic schema, gates, protected shots, normalized wording and final checkli
   assert.throws(() => validateManualTopics([topic]), /未知手册 gate/)
   for (const topic of registry.topics) assertManualText(JSON.stringify(topic))
   await loadManualAssets(registry)
+})
+
+// 服务端隔离表与前端判定必须同源：任何一侧改动都会在这里暴露。
+const authz = JSON.parse(await import('node:fs/promises').then(fs => fs.readFile(new URL('./manual-authz.json', import.meta.url), 'utf8')))
+// authz 用 internal/customer 两档；manualAudience 细分为 manager/staff/customer/unknown。
+const audienceOf = identity => {
+  const value = manualAudience(identity)
+  return value === 'manager' || value === 'staff' ? 'internal' : value
+}
+function evaluateAuthz(name, identity, seen = new Set()) {
+  const gate = authz.gates[name]
+  if (!gate || seen.has(name)) return false
+  const next = new Set(seen).add(name)
+  if (gate.audience && audienceOf(identity) !== gate.audience) return false
+  if (gate.capabilities && Object.entries(gate.capabilities).some(([key, value]) => identity?.[key] !== value)) return false
+  if (gate.roleIn && !gate.roleIn.includes(identity?.role)) return false
+  if (gate.page && !canSeeNavItem(gate.page, identity)) return false
+  if (gate.tabs && !gate.tabs.every(tab => pageTabs(gate.page, identity).some(item => item.key === tab))) return false
+  if (gate.all && !gate.all.every(item => evaluateAuthz(item, identity, next))) return false
+  if (gate.not && gate.not.some(item => evaluateAuthz(item, identity, next))) return false
+  return true
+}
+
+test('manual-authz.json 与 manualGateAllows 逐门逐身份一致，专题与镜头表同源', () => {
+  assert.deepEqual(Object.keys(authz.gates).sort(), [...MANUAL_GATES].sort())
+  assert.deepEqual(authz.topics.map(topic => topic.id), MANUAL_CATALOG.map(topic => topic.id))
+  const identities = [admin, staff, customer,
+    { ...admin, can_open_order: false }, { ...admin, can_manage_rules: false },
+    { ...staff, role: 'review_finance', can_view_rebates: true }, { ...staff, can_lookup_contract: true },
+    { ...staff, can_submit_contract: true, can_use_manual_terms: false },
+    { ...customer, can_open_order: false }, { ...admin, role: 'customer' },
+    {}, { staff: true }, { role: 'staff', staff: false }, null]
+  for (const identity of identities)
+    for (const gate of MANUAL_GATES)
+      assert.equal(manualGateAllows(gate, identity), evaluateAuthz(gate, identity), gate + ' @ ' + JSON.stringify(identity))
 })

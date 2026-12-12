@@ -1,6 +1,6 @@
 import { readFile, readdir } from 'node:fs/promises'
 import { build } from 'esbuild'
-import { MANUAL_CATALOG, MANUAL_GATES } from './src/manual/index.js'
+import { MANUAL_CATALOG, MANUAL_GATES, MANUAL_VERSION } from './src/manual/index.js'
 import { manualShotHeight, manualShotStems, OPTIONAL_MANUAL_SHOTS } from './manual-shots.mjs'
 
 export const normalizeManualText = value => String(value).normalize('NFKC').replace(/[\p{White_Space}\p{Cf}]/gu, '').toLowerCase()
@@ -117,4 +117,20 @@ export async function loadManualTopics(options = {}) {
     topics.push(loaded.default)
   }
   return validateManualTopics(topics, { requireShots: true, ...options })
+}
+
+/** 供服务端隔离使用的私有产物；不含可执行代码，字段与前端注册表同源。 */
+export async function manualPrivateArtifacts(registry, assets, authz) {
+  const table = authz ?? JSON.parse(await readFile(new URL('./manual-authz.json', import.meta.url), 'utf8'))
+  const imageMap = Object.fromEntries(assets.map(({ stem, filename }) => [stem, '/manual/' + filename]))
+  return {
+    'manual/authz.json': JSON.stringify(table, null, 2) + '\n',
+    'manual/topics.json': JSON.stringify({
+      version: MANUAL_VERSION,
+      topics: registry.topics,
+      shotHeights: table.shotHeights,
+      optionalShots: table.optionalShots,
+    }, null, 2) + '\n',
+    'manual/assets.json': JSON.stringify({ version: MANUAL_VERSION, images: imageMap }, null, 2) + '\n',
+  }
 }

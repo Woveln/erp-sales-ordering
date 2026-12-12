@@ -1,0 +1,361 @@
+{
+  "version": 1,
+  "baseline": "22b48860aa021b3994d4269fd186afbf5f8af410",
+  "note": "服务端资源隔离的单一授权声明。前端 web/src/manual/index.js 的 manualGateAllows 必须与本表一致（web/manual.test.mjs 的漂移用例）。audience: internal | customer。all/any/not 引用其它 gate 名，服务端按拓扑顺序求值。capabilities 为 identity 字段的严格相等断言；roleIn 为枚举。page/tabs 为导航与页签交集，服务端需用同一份导航配置求值。",
+  "audience": {
+    "internal": "staff === true 且 role 属于 admin/staff/review_finance 或 role 缺失",
+    "customer": "role === 'customer'，或 role 缺失且 staff === false",
+    "unknown": "其余组合一律不输出任何专题"
+  },
+  "gates": {
+    "internal": {
+      "audience": "internal"
+    },
+    "customer": {
+      "audience": "customer"
+    },
+    "open-order": {
+      "audience": "internal",
+      "capabilities": {
+        "can_open_order": true
+      },
+      "page": "new"
+    },
+    "drafts": {
+      "audience": "internal",
+      "all": [
+        "open-order"
+      ]
+    },
+    "edit-returned": {
+      "audience": "internal",
+      "all": [
+        "open-order"
+      ]
+    },
+    "manage-rules": {
+      "audience": "internal",
+      "capabilities": {
+        "can_manage_rules": true
+      },
+      "page": "policies",
+      "tabs": [
+        "customer",
+        "general"
+      ]
+    },
+    "view-rebates": {
+      "audience": "internal",
+      "capabilities": {
+        "can_view_rebates": true
+      },
+      "page": "reports",
+      "tabs": [
+        "rebates"
+      ]
+    },
+    "manage-personnel": {
+      "audience": "internal",
+      "capabilities": {
+        "can_manage_personnel": true
+      },
+      "page": "system",
+      "tabs": [
+        "personnel"
+      ]
+    },
+    "manage-settings": {
+      "audience": "internal",
+      "capabilities": {
+        "can_manage_settings": true
+      },
+      "page": "system",
+      "tabs": [
+        "settings"
+      ]
+    },
+    "manual-terms": {
+      "audience": "internal",
+      "all": [
+        "open-order"
+      ],
+      "capabilities": {
+        "can_use_manual_terms": true
+      }
+    },
+    "submit-contract": {
+      "audience": "internal",
+      "all": [
+        "open-order"
+      ],
+      "capabilities": {
+        "can_submit_contract": true
+      }
+    },
+    "submit-review": {
+      "audience": "internal",
+      "all": [
+        "open-order"
+      ],
+      "not": [
+        "submit-contract"
+      ]
+    },
+    "review-orders": {
+      "audience": "internal",
+      "roleIn": [
+        "admin",
+        "review_finance"
+      ]
+    },
+    "lookup-contract": {
+      "audience": "internal",
+      "capabilities": {
+        "can_lookup_contract": true
+      }
+    },
+    "manage-contract": {
+      "audience": "internal",
+      "capabilities": {
+        "can_submit_contract": true
+      }
+    },
+    "order-lookup-image": {
+      "audience": "internal",
+      "all": [
+        "open-order",
+        "lookup-contract"
+      ]
+    },
+    "order-review-image": {
+      "audience": "internal",
+      "all": [
+        "review-orders",
+        "submit-contract"
+      ]
+    },
+    "admin-price-sync": {
+      "audience": "internal",
+      "roleIn": [
+        "admin"
+      ]
+    },
+    "customer-open-order": {
+      "audience": "customer",
+      "capabilities": {
+        "can_open_order": true
+      },
+      "page": "new"
+    }
+  },
+  "topics": [
+    {
+      "id": "sales-entry",
+      "audience": "internal",
+      "gate": "open-order",
+      "page": "new",
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "drafts",
+      "audience": "internal",
+      "gate": "drafts",
+      "page": "new",
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "orders",
+      "audience": "internal",
+      "gate": "internal",
+      "page": "orders",
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "prices",
+      "audience": "internal",
+      "gate": "internal",
+      "page": "price-schemes",
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "rebate-report",
+      "audience": "internal",
+      "gate": "view-rebates",
+      "page": "reports",
+      "tabs": [
+        "rebates"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "gift-report",
+      "audience": "internal",
+      "gate": "internal",
+      "page": "reports",
+      "tabs": [
+        "gifts"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "rebate-rules",
+      "audience": "internal",
+      "gate": "manage-rules",
+      "page": "policies",
+      "tabs": [
+        "customer",
+        "general"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "gift-rules",
+      "audience": "internal",
+      "gate": "manage-rules",
+      "page": "policies",
+      "tabs": [
+        "customer",
+        "general"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "gift-split",
+      "audience": "internal",
+      "gate": "internal",
+      "page": "policies",
+      "variants": [
+        "rules",
+        "sales",
+        "orders"
+      ]
+    },
+    {
+      "id": "freight",
+      "audience": "internal",
+      "gate": "manage-rules",
+      "page": "policies",
+      "tabs": [
+        "freight"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "imports",
+      "audience": "internal",
+      "gate": "manage-rules",
+      "page": "policies",
+      "tabs": [
+        "customer",
+        "general"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "personnel",
+      "audience": "internal",
+      "gate": "manage-personnel",
+      "page": "system",
+      "tabs": [
+        "personnel"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "settings",
+      "audience": "internal",
+      "gate": "manage-settings",
+      "page": "system",
+      "tabs": [
+        "settings"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "customer-buy",
+      "audience": "customer",
+      "gate": "customer-open-order",
+      "page": "new",
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "customer-orders",
+      "audience": "customer",
+      "gate": "customer",
+      "page": "orders",
+      "variants": [
+        "default"
+      ]
+    }
+  ],
+  "shotGates": {
+    "sales-entry-02-line": "manual-terms",
+    "sales-entry-03-total": "submit-review",
+    "sales-entry-04-adjust": "manual-terms",
+    "sales-entry-05-submit": "submit-contract",
+    "orders-01-filter": "open-order",
+    "orders-02-detail": "open-order",
+    "orders-03-progress": "order-lookup-image",
+    "orders-04-review": "order-review-image",
+    "orders-05-return": "edit-returned",
+    "orders-06-lookup": "order-lookup-image",
+    "prices-01-search": "open-order",
+    "prices-02-sync": "admin-price-sync",
+    "rebate-report-01-month": "open-order",
+    "rebate-report-02-expand": "open-order",
+    "gift-report-01-source": "open-order",
+    "gift-report-02-lines": "open-order",
+    "gift-split-04-order": "open-order"
+  },
+  "shotHeights": {
+    "gift-split-02-config": 1160,
+    "drafts-01-save": 1160
+  },
+  "optionalShots": [
+    "settings-01-address"
+  ],
+  "isolation": {
+    "publicBundle": "手册外壳 + GET /api/manual 客户端 + 通用占位；不含专题正文、alt、stem 映射或图片表",
+    "privateArtifacts": [
+      "manual/topics.json",
+      "manual/authz.json",
+      "manual/assets.json",
+      "manual/*.png"
+    ],
+    "endpoints": {
+      "catalog": "GET /api/manual → { version, topics: [{ id, title, intro, steps, tips, contact, images: { stem: url } }] }，按身份裁剪，private, no-store，未登录 401",
+      "asset": "GET /manual/<stem>.<hash12>.png → 仅放行当前身份可见集合内的 stem，private, no-store，其余 403"
+    },
+    "rules": [
+      "身份缺失/未返回/矛盾时不返回目录与资源",
+      "服务端按本表求值，客户端只做二次收窄",
+      "旧静态路径不保留副本；退出与切号后旧 URL 不再放行"
+    ]
+  }
+}
