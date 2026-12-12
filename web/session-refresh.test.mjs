@@ -1,5 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
+import { composeAbortSignals } from './src/abort-signals.js'
 import { createSessionController, createSessionFetch, createSingleFlight, permissionFingerprint, POLICY_ACCESS,
   PERSONNEL_ACCESS, SETTINGS_ACCESS, protectRequests } from './src/session-refresh.js'
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
@@ -225,6 +229,183 @@ test('resource binding covers GET, DELETE, export and templates without silently
   assert.equal(options.length, 4); assert.ok(options.every(option => option.access === 'protected'))
   protectedCalls.api('/object', undefined, 'GET', { access: 'local' }); assert.equal(options[4].access, 'local')
   assert.equal(protectRequests({ api }, POLICY_ACCESS).api, protectedCalls.api)
+})
+
+// Run real callers with the browser capability removed, not a global polyfill.
+const nativeAny = AbortSignal.any
+async function withSignalAny(any, task) {
+  const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, 'any')
+  Object.defineProperty(AbortSignal, 'any', { ...descriptor, value: any })
+  try { return await task() } finally { Object.defineProperty(AbortSignal, 'any', descriptor) }
+}
+const abortable = (path, { signal }) => new Promise((resolve, reject) => {
+  if (signal.aborted) reject(signal.reason)
+  else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+})
+
+for (const [mode, any] of [['native', nativeAny], ['fallback', undefined]]) {
+  test('abort compatibility ' + mode + ': logistics, invoice and business options reach transport', () => withSignalAny(any, async () => {
+    const c = await authenticated(), seen = []
+    const fetch = createSessionFetch(c, async (path, { signal }) => {
+      assert.equal(signal.aborted, false); seen.push(path); return { status: 200 }
+    })
+    for (const path of ['/logistics-companies', '/invoice-options', '/business-type-options']) {
+      assert.equal((await fetch(path, { access: 'optional', signal: new AbortController().signal })).status, 200)
+    }
+    assert.equal(seen.length, 3)
+    assert.equal(AbortSignal.any, any, 'no global polyfill or mutation')
+  }))
+
+  test('abort compatibility ' + mode + ': caller, session and timeout cancel with first reason', () => withSignalAny(any, async () => {
+    for (const source of ['caller', 'session', 'timeout']) {
+      const c = await authenticated(), caller = new AbortController(), deadline = new AbortController()
+      const resource = composeAbortSignals([deadline.signal, caller.signal])
+      let observed
+      const pending = createSessionFetch(c, (path, init) => {
+        observed = init.signal; return abortable(path, init)
+      })('/products', { signal: resource.signal }).catch(error => error)
+      const reason = new DOMException(source, source === 'timeout' ? 'TimeoutError' : 'AbortError')
+      if (source === 'session') await c.logout()
+      else if (source === 'caller') caller.abort(reason)
+      else {
+        const timer = setTimeout(() => deadline.abort(reason), 1)
+        try { assert.equal(await pending, reason) } finally { clearTimeout(timer) }
+      }
+      assert.equal(observed.aborted, true)
+      const first = observed.reason
+      assert.equal(await pending, first)
+      if (source !== 'session') assert.equal(first, reason)
+      caller.abort(new Error('later caller')); deadline.abort(new Error('later timeout'))
+      await c.logout()
+      assert.equal(observed.reason, first)
+      resource.dispose()
+    }
+  }))
+
+  test('abort compatibility ' + mode + ': already-aborted inputs use array order and never abort sources', () => withSignalAny(any, async () => {
+    const a = new AbortController(), b = new AbortController(), live = new AbortController()
+    b.abort(new Error('earlier in time')); a.abort(new Error('first in array'))
+    const combined = composeAbortSignals([live.signal, a.signal, b.signal])
+    assert.equal(combined.signal.aborted, true)
+    assert.equal(combined.signal.reason, a.signal.reason)
+    assert.equal(live.signal.aborted, false)
+    combined.dispose()
+    const c = await authenticated()
+    assert.equal(await createSessionFetch(c, abortable)('/cancelled', { signal: b.signal }).catch(error => error), b.signal.reason)
+    assert.equal(c.requestTicket().signal.aborted, false)
+  }))
+
+  test('abort compatibility ' + mode + ': session abort still reaches a pending response body', () => withSignalAny(any, async () => {
+    const c = await authenticated(), caller = new AbortController(), reading = deferred()
+    let observed
+    const pending = createSessionFetch(c, async (path, init) => {
+      observed = init.signal
+      return { status: 200, json: () => { reading.resolve(); return abortable(path, init) } }
+    })('/products', { signal: caller.signal }, response => response.json()).catch(error => error)
+    await reading.promise
+    assert.equal(observed.aborted, false)
+    await c.logout()
+    assert.equal(observed.aborted, true)
+    assert.equal((await pending).name, 'AbortError')
+  }))
+}
+
+test('real useResource hook without AbortSignal.any keeps caller/unmount/timeout cancellation and cleans up', () => withSignalAny(undefined, async () => {
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  const hookSource = source.slice(source.indexOf('function useResource('), source.indexOf('\nexport function OrderEditor('))
+  for (const outcome of ['success', 'failure', 'caller', 'timeout', 'unmount', 'before-debounce']) {
+    const c = await authenticated(), caller = new AbortController(), timers = new Map(), updates = [], signals = []
+    const failure = new Error('read failed'), gate = deferred()
+    let effect, nextTimer = 0
+    const fetch = createSessionFetch(c, (path, init) => {
+      signals.push(init.signal)
+      return ['success', 'failure'].includes(outcome) ? gate.promise : abortable(path, init)
+    })
+    // Run the unchanged production hook with a deterministic effect/timer harness, not a copied helper.
+    const useResource = runInNewContext(hookSource + '\nuseResource', {
+      useState: () => [null, value => updates.push(value)],
+      useEffect: fn => { effect = fn }, AbortController, AbortSignal, composeAbortSignals,
+      api: (path, data, method, options) => fetch(path, options, response => response.json()),
+      resourceErrorMessage: error => error.message,
+      setTimeout: (fn, ms) => { const id = ++nextTimer; timers.set(id, { fn, ms }); return id },
+      clearTimeout: id => timers.delete(id),
+    })
+    useResource('/invoice-options', 0, 30000, { signal: caller.signal })
+    const cleanup = effect()
+    const fire = ms => [...timers.values()].find(timer => timer.ms === ms).fn()
+    if (outcome === 'before-debounce') {
+      cleanup(); assert.equal(timers.size, 0); assert.equal(signals.length, 0)
+    } else {
+      fire(140)
+      if (outcome === 'success') gate.resolve({ status: 200, json: async () => ({ options: ['模拟票据'] }) })
+      if (outcome === 'failure') gate.reject(failure)
+      if (outcome === 'caller') caller.abort(new Error('caller cancelled'))
+      if (outcome === 'timeout') fire(30000)
+      if (outcome === 'unmount') cleanup()
+      await flush()
+      if (outcome === 'success') assert.ok(updates.some(value => value?.options?.[0] === '模拟票据'))
+      if (outcome === 'failure') assert.ok(updates.includes(failure.message))
+      if (['caller', 'timeout', 'unmount'].includes(outcome)) assert.equal(signals[0].aborted, true)
+      cleanup()
+    }
+    assert.equal(getEventListeners(caller.signal, 'abort').length, 0)
+    assert.equal(getEventListeners(c.requestTicket().signal, 'abort').length, 0)
+    assert.equal(timers.size, 0)
+  }
+}))
+
+test('fallback listeners are removed on success, rejection, body failure, abort and explicit disposal', () => withSignalAny(undefined, async () => {
+  const c = await authenticated(), epoch = c.requestTicket().signal, caller = new AbortController()
+  const count = signal => getEventListeners(signal, 'abort').length
+  for (const outcome of ['success', 'rejection', 'sync throw', 'body failure']) {
+    const gate = deferred(), failure = new Error(outcome)
+    const request = createSessionFetch(c, () => {
+      if (outcome === 'sync throw') throw failure
+      return gate.promise
+    })('/options', { signal: caller.signal }, response => {
+      if (outcome === 'body failure') throw failure
+      return response
+    })
+    if (outcome !== 'sync throw') { assert.equal(count(epoch), 1); assert.equal(count(caller.signal), 1) }
+    if (outcome === 'rejection') gate.reject(failure)
+    else gate.resolve({ status: 200 })
+    if (outcome === 'success') await request
+    else await assert.rejects(request, error => error === failure)
+    assert.equal(count(epoch), 0); assert.equal(count(caller.signal), 0)
+  }
+  const a = new AbortController(), b = new AbortController()
+  const combined = composeAbortSignals([a.signal, b.signal, a.signal])
+  assert.equal(count(a.signal), 1); assert.equal(count(b.signal), 1)
+  a.abort(new Error('first'))
+  assert.equal(count(a.signal), 0); assert.equal(count(b.signal), 0)
+  const first = combined.signal.reason
+  b.abort(new Error('second'))
+  assert.equal(combined.signal.reason, first)
+  combined.dispose(); combined.dispose()
+  const live = new AbortController(), other = new AbortController()
+  const disposed = composeAbortSignals([live.signal, other.signal])
+  disposed.dispose(); disposed.dispose()
+  assert.equal(count(live.signal), 0); assert.equal(count(other.signal), 0)
+  live.abort()
+  assert.equal(disposed.signal.aborted, false)
+}))
+
+test('native composition is preferred and native errors are not swallowed', async () => {
+  const a = new AbortController(), b = new AbortController(), inputs = [a.signal, b.signal]
+  let calls = 0, result
+  await withSignalAny(function (signals) {
+    calls++; assert.equal(this, AbortSignal); assert.equal(signals, inputs)
+    return (result = nativeAny.call(this, signals))
+  }, () => {
+    const composed = composeAbortSignals(inputs)
+    assert.equal(composed.signal, result); composed.dispose()
+  })
+  assert.equal(calls, 1)
+  const failure = new Error('native failure')
+  await withSignalAny(() => { throw failure }, async () => {
+    assert.throws(() => composeAbortSignals(inputs), error => error === failure)
+    await assert.rejects(createSessionFetch(await authenticated(), async () => ({ status: 200 }))('/options', { signal: a.signal }), error => error === failure)
+  })
 })
 
 test('existing single-flight keeps promise identity and clears on both outcomes', async () => {

@@ -10,7 +10,7 @@
 #   3. /api/health 返回 ok，且匿名访问业务接口被拒（401）；
 #   4. 非 root 运行（uid 10001），数据目录可写，重启后数据仍在；
 #   5. 缺少必需配置（SALES_CATALOG=zhibang 但无 ZHIBANG_URL）时拒绝启动并以非零码退出；
-#   6. 镜像里没有源码/工具链/秘密。
+#   6. 镜像里没有源码/工具链/秘密；手册正文/原图在静态根外并经会话授权。
 #
 # 只在本机或 CI 用隔离数据卷运行，不接触真实智邦、不写生产数据。
 set -euo pipefail
@@ -130,6 +130,10 @@ esac
 
 echo "== 4. 鉴权与业务写入（隔离演示库，不接智邦） =="
 [ "$(http_status /api/customers)" = "401" ] || fail "匿名 /api/customers 不是 401"
+[ "$(http_status /api/manual)" = "401" ] || fail "匿名 /api/manual 不是 401"
+[ "$(http_status /manual/topics.json)" = "403" ] || fail "私有手册索引不应直出"
+docker exec "$APP_CONTAINER" sh -c 'test -s /app/web/private/manual/authz.json && test -s /app/web/private/manual/topics.json && test -s /app/web/private/manual/assets.json && test ! -e /app/web/dist/manual' \
+  || fail "镜像缺少私有手册，或静态根仍有公开副本"
 
 # 通过真实业务 API 写入一条可识别的开单草稿：鉴权、草稿归属和 SQLite 落盘都和线上同一条路径，
 # 后续用它断言数据内容（而不只是数据库大小/健康检查）在重启和换容器后仍然保留。
@@ -177,6 +181,21 @@ assert_draft() {
 }
 
 login
+# 用真实会话读取当前裁剪目录；匿名不能借同一哈希 URL 读原图。
+manual_code=$(curl -sS -o "${WORK_DIR}/manual.json" -w '%{http_code}' -b "$COOKIE_JAR" \
+  "http://127.0.0.1:${HOST_PORT}/api/manual")
+[ "$manual_code" = "200" ] || fail "镜像内手册不可用（HTTP ${manual_code}）"
+manual_images=$(grep -oE '/manual/[a-z0-9-]+\.[0-9a-f]{12}\.png' "${WORK_DIR}/manual.json" || true)
+manual_image=${manual_images%%$'\n'*}
+[ -n "$manual_image" ] || fail "当前手册目录没有可核对的哈希图片"
+[ "$(http_status "$manual_image")" = "403" ] || fail "匿名能读取手册原图"
+manual_code=$(curl -sS -o /dev/null -w '%{http_code}' -b "$COOKIE_JAR" \
+  "http://127.0.0.1:${HOST_PORT}${manual_image}")
+[ "$manual_code" = "200" ] || fail "登录后可见手册原图不可用"
+case "$(cache_header "$manual_image")" in
+  *private*no-store*) ;;
+  *) fail "手册拒绝响应缺少 private,no-store" ;;
+esac
 save_draft
 assert_draft "初始写入后"
 echo "   已写入草稿 ${SMOKE_DRAFT_ID}，标记 ${SMOKE_MARKER}"

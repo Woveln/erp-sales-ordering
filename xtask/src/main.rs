@@ -103,6 +103,12 @@ fn frontend(root: &Path) -> Result<()> {
     checked(
         Command::new("node").arg("build.mjs").current_dir(&web),
         "构建前端",
+    )?;
+    checked(
+        Command::new("node")
+            .arg(root.join("scripts/check-manual-package.mjs"))
+            .arg(root),
+        "检查受控手册产物",
     )
 }
 
@@ -185,9 +191,34 @@ fn web_assets(root: &Path) -> Result<Vec<String>> {
     if !files.iter().any(|path| path.ends_with("/index.html")) {
         return Err("前端产物缺少 index.html，请先构建前端".into());
     }
+    private_assets(root, &root.join("web/private/manual"), &mut files)?;
     files.sort();
     files.push("catalog-fields.json".into());
     Ok(files)
+}
+
+fn private_assets(root: &Path, directory: &Path, files: &mut Vec<String>) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            return Err("手册产物不得含符号链接或子目录".into());
+        }
+        files.push(
+            entry
+                .path()
+                .strip_prefix(root)?
+                .to_str()
+                .ok_or("手册产物路径不是 UTF-8")?
+                .replace('\\', "/"),
+        );
+    }
+    if !["authz.json", "topics.json", "assets.json"]
+        .iter()
+        .all(|name| directory.join(name).is_file())
+    {
+        return Err("缺少手册私有索引".into());
+    }
+    Ok(())
 }
 
 fn build(root: &Path, output: &Path) -> Result<()> {

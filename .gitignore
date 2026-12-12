@@ -4,6 +4,7 @@
 /web/node_modules/
 /web/.smoke/
 /web/dist/
+/web/private/
 .env
 .env.*
 !.env.example

@@ -82,7 +82,16 @@ test('gift split moves once to its allowed group with exact step subsets', async
     const topic = pick(identity)
     assert.deepEqual(topic.steps.map(item => item.key), keys)
     assert.equal(topic.page, page)
-    assert.equal(pick(identity)?.tips?.length ?? 0, identity.can_manage_rules ? 3 : 0)
+    const tips = topic.tips ?? []
+    const management = ['选项同步', '维护入口', '恢复单行']
+    const submission = tips.filter(tip => tip.gate === 'submit-contract' || tip.gate === 'submit-review')
+    // 规则变体保留原三条管理提示；提交入口提示各自按当前提交权分流，内容不会同时出现。
+    assert.deepEqual(tips.filter(tip => management.includes(tip.title)).map(tip => tip.title),
+      topic.key === 'rules' ? management : [])
+    assert.ok(submission.length <= 1)
+    assert.deepEqual(submission.map(tip => tip.gate),
+      submission.length ? [identity.can_submit_contract === true ? 'submit-contract' : 'submit-review'] : [])
+    assert.equal(tips.length, (topic.key === 'rules' ? 3 : 0) + submission.length)
   }
   assert.equal(manualGroupsFor(customer, manualTopicsFor(customer, topics)).length, 2)
   assert.equal(new Set(manualGroupsFor(admin, manualTopicsFor(admin, topics)).flatMap(group => group.topics).map(topic => topic.id)).size, 13)

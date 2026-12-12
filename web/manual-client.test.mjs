@@ -160,3 +160,63 @@ test('real session controller expires on 401 and rejects a post-logout body befo
   assert.equal(loader.getSnapshot().catalog, null)
   assert.equal(loader.getSnapshot().phase, 'error')
 })
+
+// PR66 兼容：旧浏览器没有 AbortSignal.any 时，自动组合仍要释放监听并让退出中断正文。
+const withSignalAny = async (any, run) => {
+  const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, 'any')
+  try {
+    if (any === undefined) delete AbortSignal.any
+    else Object.defineProperty(AbortSignal, 'any', { configurable: true, writable: true, value: any })
+    return await run()
+  } finally {
+    if (descriptor) Object.defineProperty(AbortSignal, 'any', descriptor)
+    else delete AbortSignal.any
+  }
+}
+const { getEventListeners } = await import('node:events')
+const hangUntilAbort = signal => new Promise((resolve, reject) => {
+  if (signal.aborted) reject(signal.reason)
+  else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+})
+
+const manualRequestOver = (session, transport) => {
+  const sessionFetch = createSessionFetch(session, transport)
+  // 与 main.jsx 的 manualRequest 同形：正文读取留在 consume 内，组合信号才能覆盖到 body。
+  return (path, options) => sessionFetch(path.slice('/api'.length), options, async response => {
+    if (!response.ok) return response
+    const body = await response.json()
+    return { ok: true, status: response.status, json: async () => body }
+  })
+}
+
+test('without AbortSignal.any an aborted manual request rejects instead of waiting for the deadline', () => withSignalAny(undefined, async () => {
+  assert.equal(AbortSignal.any, undefined)
+  const controller = new AbortController()
+  const pending = fetchManualCatalog((path, { signal }) => { controller.abort(signal.reason); return hangUntilAbort(signal) }, { signal: controller.signal })
+  await assert.rejects(pending, error => error?.name === 'AbortError' || /手册/.test(error?.message))
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
+}))
+
+test('without AbortSignal.any logout interrupts a body still streaming and unmount releases listeners', () => withSignalAny(undefined, async () => {
+  const session = createSessionController({ readSession: async () => admin, logout: async () => {} })
+  await session.bootstrap()
+  let started = 0
+  const transport = (path, init) => { started += 1; return { ok: true, status: 200, json: () => hangUntilAbort(init.signal) } }
+  const epochSignal = session.requestTicket().signal
+  const loader = createManualLoader({ request: manualRequestOver(session, transport) })
+  const request = loader.load(admin, session.getSnapshot().epoch)
+  await flush(); assert.equal(started, 1)
+  await session.logout()
+  await request
+  assert.equal(loader.getSnapshot().catalog, null)
+  assert.equal(loader.getSnapshot().phase, 'error')
+  assert.equal(getEventListeners(epochSignal, 'abort').length, 0)
+
+  const reloaded = createManualLoader({ request: manualRequestOver(session, transport) })
+  const stuck = reloaded.load(admin, 1)
+  await flush(); assert.equal(started, 2)
+  reloaded.dispose()
+  await stuck
+  assert.equal(reloaded.getSnapshot().catalog, null)
+  assert.equal(getEventListeners(session.requestTicket().signal, 'abort').length, 0)
+}))

@@ -27,12 +27,14 @@ sudo install -d -m 0755 /opt/sales-ordering /opt/sales-ordering/web
 sudo install -m 0755 target/release/sales-ordering /opt/sales-ordering/sales-ordering
 sudo rm -rf /opt/sales-ordering/web/dist
 sudo cp -a web/dist /opt/sales-ordering/web/
+sudo rm -rf /opt/sales-ordering/web/private
+sudo cp -a web/private /opt/sales-ordering/web/
 sudo install -d -m 0750 /etc/sales-ordering
 sudo install -m 0600 /dev/null /etc/sales-ordering/production.env
 sudoedit /etc/sales-ordering/production.env
 ```
 
-首次安装执行 `useradd` 和环境文件创建。升级时保留已有账号和环境文件，前端按整目录替换 `web/dist`（先删旧目录再复制），避免旧哈希文件残留。不要用上面的空文件命令覆盖既有配置。
+首次安装执行 `useradd` 和环境文件创建。升级时保留已有账号和环境文件，前端与受控手册按整目录替换 `web/dist`、`web/private`（先删旧目录再复制），避免旧哈希文件残留。`web/private` 不得放进静态根或配置公开 alias；缺失/非法只会关闭手册（503），不影响开单，但必须修复后才可签收。旧公开手册副本及代理缓存清理、按角色资源验证见[受控手册交付](help-manual-resources.md)。不要用上面的空文件命令覆盖既有配置。
 
 本地管理员密码由部署方设置。下例通过标准输入生成 Argon2id 哈希，将输出填入配置文件并限制访问。密码无需写入配置。
 
@@ -50,6 +52,7 @@ SALES_CATALOG=zhibang
 SALES_PORT=3000
 SALES_DB_PATH=/var/lib/sales-ordering/sales.sqlite
 SALES_WEB_DIST=/opt/sales-ordering/web/dist
+SALES_MANUAL_ROOT=/opt/sales-ordering/web/private
 ZHIBANG_URL=http://<bridge 主机>:<端口>
 # 可选：Bridge 设置了 ZB_ACCESS_TOKEN 时填写，值须与其一致
 ZHIBANG_BRIDGE_TOKEN=<Bridge 访问令牌>

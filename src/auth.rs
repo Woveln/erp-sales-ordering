@@ -89,7 +89,7 @@ impl Identity {
         }
     }
 
-    fn public(&self, catalog: &super::Catalog) -> serde_json::Value {
+    pub(super) fn public(&self, catalog: &super::Catalog) -> serde_json::Value {
         let staff = self.customer().is_none();
         let contract_submission_required = !matches!(catalog, super::Catalog::Demo);
         let contract_write_configured = catalog.contract_write_settings().is_some();
