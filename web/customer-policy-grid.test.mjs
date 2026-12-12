@@ -129,6 +129,77 @@ test('返回同样数量的重复单位时拒绝回填，以原单位和用户�
   assert.deepEqual(draft.rebates.map(rule => [rule.unit_id, rule.value]), [['6', '2'], ['7', '3']])
 })
 
+test('两个购买单位独立快捷编辑，清空新增单位后可补回并整商品读回', async () => {
+  const requests = []
+  const row = createCustomerPolicyRow({ customerId: '1', product, baseline: blank, api: async (_path, body) => {
+    requests.push(body)
+    const value = body.gift.value
+    return { customer_id: 1, product_id: 2, rebates: [],
+      gift: gift({ ...value, tiers: [...value.tiers].sort((left, right) => left.buy_unit_id - right.buy_unit_id) }) }
+  } })
+  function input(unit, key, value) {
+    row.edit(next => changeQuickGift(next, row.getSnapshot().baseline, product, unit, key, value))
+  }
+  const fill = (unit, buy, count, giftUnit) => {
+    input(unit, 'buy_quantity', buy)
+    input(unit, 'gift_quantity', count)
+    input(unit, 'gift_unit_id', giftUnit)
+  }
+  const tiers = () => row.getSnapshot().draft.gift.form.tiers
+  fill('7', '3', '1', '6')
+  fill('6', '10', '2', '7')
+  assert.deepEqual(tiers().map(tier => [tier.buy_unit_id, tier.gift_unit_id]), [['7', '6'], ['6', '7']])
+  const [pack, piece] = tiers()
+  input('7', 'gift_quantity', '4')
+  assert.equal(tiers()[0].gift_quantity, '4')
+  assert.deepEqual(tiers()[1], piece)
+  input('6', 'gift_quantity', '')
+  input('6', 'buy_quantity', '')
+  assert.deepEqual(tiers(), [{ ...pack, gift_quantity: '4', label: '买3送4' }])
+  fill('6', '12', '3', '7')
+  assert.equal(await row.save(), true)
+  assert.deepEqual(tiers().map(tier => [tier.buy_unit_id, tier.buy_quantity, tier.gift_quantity, tier.gift_unit_id]),
+    [['6', '12', '3', '7'], ['7', '3', '4', '6']])
+  const [savedPiece] = tiers()
+  input('7', 'buy_quantity', '5')
+  assert.deepEqual(tiers()[0], savedPiece)
+  assert.equal(await row.save(), true)
+  assert.deepEqual(requests[1].gift.value.tiers.map(tier => [tier.buy_unit_id, tier.buy_quantity]), [[6, 12], [7, 5]])
+  input('7', 'buy_quantity', '')
+  input('7', 'gift_quantity', '')
+  assert.equal(tiers().length, 2)
+  assert.equal(row.getSnapshot().draft.gift.state, 'present')
+})
+
+test('一个单位的多档异品与拆分及历史任意档保持原顺序，其他单位仍可快捷新增', () => {
+  const standard = gift().tiers[0]
+  const historical = { ...standard, label: '旧规则' }
+  const mixed = [
+    { ...standard, buy_unit_id: 7, gift_product_id: 20, gift_unit_id: 50, label: '异品' },
+    historical,
+    { ...standard, buy_unit_id: 7, buy_quantity: 20, repeat: true, max_uses: 3, label: '循环拆分',
+      split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }] },
+  ]
+  const baseline = policySnapshot({ gift: gift({ tiers: mixed }) })
+  const source = policyDraft(baseline)
+  assert.equal(quickGift(source, baseline, product.id, '7'), null)
+  assert.equal(changeQuickGift(source, baseline, product, '7', 'buy_quantity', '8'), source)
+  let draft = changeQuickGift(source, baseline, product, '6', 'buy_quantity', '8')
+  draft = changeQuickGift(draft, baseline, product, '6', 'gift_quantity', '2')
+  draft = changeQuickGift(draft, baseline, product, '6', 'gift_unit_id', '7')
+  assert.deepEqual(draft.gift.form.tiers.slice(0, 3), source.gift.form.tiers)
+  assert.deepEqual(diffPolicy(baseline, draft).body.gift.value.tiers.map(tier => tier.buy_unit_id), [7, null, 7, 6])
+  assert.equal(diffPolicy(baseline, draft).body.gift.value.tiers[1].gift_unit_id, null)
+  draft = changeQuickGift(draft, baseline, product, '6', 'buy_quantity', '')
+  draft = changeQuickGift(draft, baseline, product, '6', 'gift_quantity', '')
+  assert.deepEqual(draft.gift, source.gift)
+  assert.equal(diffPolicy(baseline, draft).dirty, false)
+  for (const patch of [{ enabled: false }, { ends_on: '2026-12-31' }, { no_auto_gift: true }]) {
+    const blocked = policySnapshot({ gift: gift({ tiers: mixed, ...patch }) })
+    assert.equal(quickGift(policyDraft(blocked), blocked, product.id, '6'), null)
+  }
+})
+
 test('常用输入可新增同品搭赠和显式零返利；删除与清空分开', () => {
   let draft = changeQuickRebate(policyDraft(blank), blank, '6', '0')
   draft = changeQuickGift(draft, blank, product, '6', 'buy_quantity', '12')
@@ -172,7 +243,8 @@ test('组合返利、拆分/多档/异品、停用或有效期及阻断规则交
   for (const rule of [gift({ no_auto_gift: true }), gift({ enabled: false }), gift({ starts_on: '2026-01-01' }),
     gift({ tiers: [tier, { ...tier, buy_quantity: 20 }] }), gift({ tiers: [{ ...tier, gift_product_id: 4 }] }),
     gift({ tiers: [{ ...tier, split: [{ quantity: 2, business_type: '促销' }] }] })]) {
-    assert.equal(quickGift(policyDraft(policySnapshot({ gift: rule })), '2', ''), null)
+    const baseline = policySnapshot({ gift: rule })
+    assert.equal(quickGift(policyDraft(baseline), baseline, '2', ''), null)
   }
 })
 

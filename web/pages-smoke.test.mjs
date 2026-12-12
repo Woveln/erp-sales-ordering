@@ -84,6 +84,7 @@ test('PR63 convergence: real deferred controller/reducer suites', async () => {
   await promisify(execFile)(process.execPath, ['--test', 'session-refresh.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
   await promisify(execFile)(process.execPath, ['--test', 'policy-editor-state.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
   await promisify(execFile)(process.execPath, ['--test', 'customer-policy-grid.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
+  await promisify(execFile)(process.execPath, ['--test', 'customer-policy-details.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
   await promisify(execFile)(process.execPath, ['--test', 'manual.test.mjs', 'manual-client.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
 })
 
@@ -434,7 +435,7 @@ test('ZhibangSettings 渲染设置页', () => {
   assert.match(ui.renderZhibangSettings(), /测试连接/)
 })
 
-test('客户配置显示紧凑选择区，复杂商品规则保留卡片正文', () => {
+test('客户配置显示紧凑选择区，复杂商品规则保留共用详情和首开分区', () => {
   const overview = ui.renderCustomerPoliciesTab()
   assert.match(overview, /class="card policy-grid-toolbar"/)
   assert.match(overview, /<button[^>]*>设置全部商品返利/)
@@ -442,17 +443,24 @@ test('客户配置显示紧凑选择区，复杂商品规则保留卡片正文',
   assert.match(all, /<form class="card-body"[^>]*><div class="rg-form-grid">/)
   assert.match(all, /返回商品明细/)
   const editor = ui.renderProductPolicyEditor()
-  assert.match(editor, /class="card card-body rg-form-card"/)
+  const sections = [...editor.matchAll(/<div role="tabpanel"[^>]*data-policy-panel="(\w+)"[^>]*>/g)]
+  assert.equal(sections.length, 3)
+  assert.deepEqual(sections.filter(([tag]) => !tag.includes(' hidden=""')).map(([, key]) => key), ['rebate'])
+  assert.match(editor, /aria-label="指定商品返利"/)
   assert.match(editor, /<h3>规则来源<\/h3>/)
-  assert.match(editor, /<div class="card-body"><p[^>]*role="alert"|<div class="card-body"><div class="rg-fieldset">/)
-  assert.match(ui.renderProductPolicyEditorUnconfigured(), /class="card-body"><div class="actions"><button[^>]*>添加搭赠规则/)
+  assert.match(editor, /aria-label="客户商品搭赠"/)
+  const empty = ui.renderProductPolicyEditorUnconfigured()
+  assert.match(empty, /<button[^>]*>添加搭赠规则/)
+  assert.doesNotMatch(empty, /请至少添加一个搭赠档位|请选择赠品商品/)
 })
 
-test('折叠卡片标题与正文分离，运费默认关闭且保留可读摘要', () => {
+test('各卡片保留展开结构，运费分区显示零元且遵守读锁', () => {
   const freight = ui.renderFreightPolicyZero()
-  assert.match(freight, /<details class="card-details"><summary>每单位运费/)
-  assert.match(freight, /<\/summary><div class="card-body">/)
-  assert.doesNotMatch(freight, /<details[^>]* open=/)
+  assert.match(freight, /aria-label="每单位运费".*id="policy-freight"[^>]*value="0.00"/)
+  assert.match(freight, /已保存 ¥0\.00\/单位/)
+  assert.match(freight, /<details class="policy-detail-settings"><summary>运费适用说明<\/summary>/)
+  assert.match(ui.renderFreightPolicyUnknown(), /id="policy-freight"[^>]*disabled=""/)
+  assert.match(ui.renderPreviewLockedProductPolicyEditor(), /data-policy-panel="freight"[^>]*hidden="".*id="policy-freight"[^>]*disabled=""/)
   assert.match(ui.renderZhibangSettings(), /<details class="card-details"><summary class="card-title">/)
   assert.match(ui.renderOrderEditorPickup(), /<details class="card card-details order-entry-more">/)
 })

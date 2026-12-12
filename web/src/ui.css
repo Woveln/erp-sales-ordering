@@ -1193,6 +1193,7 @@
 .policy-gift-quantity input { width: 3.5rem; }
 .policy-gift-quantity select { width: 9rem; }
 .policy-gift-summary { flex-basis: 100%; }
+.policy-gift-detail { flex-wrap: wrap; }
 .policy-grid-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.125rem 0.625rem; }
 .policy-grid-actions button[aria-label^="保存本商品"]:not(:disabled) { font-weight: 700; }
 .policy-grid-extra > td { background: var(--surface-subtle); }

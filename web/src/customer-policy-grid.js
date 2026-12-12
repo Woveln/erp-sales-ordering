@@ -152,14 +152,17 @@ export function quickRebate(draft, baseline, unitId) {
     rule.type_id === '1' && editableRule(rule) ? rule : null
 }
 
-export function quickGift(draft, productId, unitId) {
-  if (unitId === null) return null
+export function quickGift(draft, baseline, productId, unitId) {
   const { state, form } = draft.gift
-  if (state === 'absent') return unitId ? { ...blankGiftTier(), buy_unit_id: unitId, gift_quantity: '' } : null
-  const [tier] = form.tiers
-  return state === 'present' && editableRule(form) && !form.no_auto_gift && form.tiers.length === 1 &&
-    String(tier.gift_product?.id) === String(productId) && policyUnit(tier.buy_unit_id) === unitId &&
-    tier.repeat === 'once' && !tier.split?.length ? tier : null
+  if (unitId === null || state === 'deleted' || !editableRule(form) || form.no_auto_gift) return null
+  const tiers = state === 'present' ? form.tiers.filter(tier => policyUnit(tier.buy_unit_id) === unitId) : []
+  if (!tiers.length) {
+    const hasSavedTier = baseline.gift?.tiers?.some(tier => policyUnit(tier.buy_unit_id) === unitId)
+    return unitId && !hasSavedTier ? { ...blankGiftTier(), buy_unit_id: unitId, gift_quantity: '' } : null
+  }
+  const [tier] = tiers
+  return tiers.length === 1 && String(tier.gift_product?.id) === String(productId) &&
+    tier.repeat === 'once' && !tier.max_uses && !tier.split?.length ? tier : null
 }
 
 export function changeQuickRebate(draft, baseline, unitId, value) {
@@ -183,10 +186,20 @@ export function changeQuickRebateMethod(draft, baseline, unitId, method) {
 }
 
 export function changeQuickGift(draft, baseline, product, unitId, key, value) {
-  const tier = quickGift(draft, product.id, unitId)
+  const tier = quickGift(draft, baseline, product.id, unitId)
   if (!tier) return draft
+  const { form, state } = draft.gift
   const next = { ...changeGiftTierQuantity(tier, key, value),
     gift_product: tier.gift_product ?? { id: product.id, label: product.label } }
-  const state = !baseline.gift && !next.buy_quantity && !next.gift_quantity && !next.gift_unit_id ? 'absent' : 'present'
-  return { ...draft, gift: { state, form: { ...draft.gift.form, tiers: [next] } } }
+  const tiers = state === 'present' ? [...form.tiers] : []
+  const index = tiers.indexOf(tier)
+  const hasSavedTier = baseline.gift?.tiers?.some(saved => policyUnit(saved.buy_unit_id) === unitId)
+  const isEmpty = !next.buy_quantity.trim() && !next.gift_quantity.trim() && (key !== 'gift_unit_id' || !value)
+  if (!hasSavedTier && isEmpty) {
+    if (index === -1) return draft
+    tiers.splice(index, 1)
+  } else if (index === -1) tiers.push(next)
+  else tiers[index] = next
+  const gift = !tiers.length && !baseline.gift ? policyDraft(baseline).gift : { state: 'present', form: { ...form, tiers } }
+  return { ...draft, gift }
 }
