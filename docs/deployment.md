@@ -189,6 +189,35 @@ sudo sqlite3 /var/lib/sales-ordering/sales.sqlite \
 
 获授权员工在开单确认时可直接创建智邦合同；其他已审核订单仍可由授权人员在订单详情提交。合同读回核对通过后，系统记录合同编号及内部 ID。手工登记入口用于未发起系统写入的订单。正式启用前，用真实测试实例确认必填项、源单号查重、字段映射、赠品写入、合同打印及下游出库发货。
 
+### 0024 运费审计与 1.0.19 升级回退
+
+`0024_customer_product_freight_audit.sql` 在 `0023` 的导入批次回执表之后，新增 `customer_product_freight_audit` 运费审计表及 `customer_product_freight_audit_coordinate` 坐标索引。三个触发器 `customer_product_freight_audit_insert`、`customer_product_freight_audit_update`、`customer_product_freight_audit_delete` 分别记录新增、单价变化和删除时的客户、商品与新旧单价；不回填历史审计，不改变既有运费、规则、订单或合同。统一导入将三类规则、审计和批次回执放在同一事务中，失败整批回滚。
+
+升级前先冻结订单、草稿、规则、导入确认、审核、合同重试和定时同步等写入，记录未决合同及导入批次，用原账号查询回执、核对终态；未知状态不能当作未写入。停止旧应用及其自动重启任务，确认没有进程继续写库，再用 SQLite `.backup` 生成一致副本并执行 `PRAGMA integrity_check`。不要在运行中只复制主数据库而遗漏 WAL。保留旧镜像 digest、二进制和前端，数据库备份与同一时点的受限服务配置、密钥和令牌配置一起封存，记录对应关系并限制访问；不要把密钥值写入核验日志。本版本不再使用 `*.credentials.key`，若旧部署还保留旧版恢复所需的该类文件，也一并保留，不能用新生成密钥替换。
+
+在独立备份副本上先演练从 `0023` 到 `0024`，再按批准窗口部署。升级前查询 `_sqlx_migrations`，确认最高成功版本为 `23` 且无失败记录；以新版启动时自动迁移，成功后检查日志、健康和版本，并在升级副本上做只读核验：
+
+```sql
+PRAGMA integrity_check;
+SELECT version, description, success
+FROM _sqlx_migrations ORDER BY version;
+SELECT type, name, tbl_name FROM sqlite_master
+WHERE name IN (
+  'customer_product_freight_audit',
+  'customer_product_freight_audit_coordinate',
+  'customer_product_freight_audit_insert',
+  'customer_product_freight_audit_update',
+  'customer_product_freight_audit_delete'
+) ORDER BY type, name;
+```
+
+应得到 `integrity_check = ok`、最高成功版本 `24`、新增表和索引各一项、三个触发器均绑定 `customer_product_freight`。对照升级前备份核验既有运费、返利、搭赠、批次回执与订单未被迁移改写。新增、变更、删除的触发器及统一导入事务验证只在隔离副本和虚构样例上执行；正式库继续停写，完成核验再解冻。起点更早的库须逐项核对中间迁移，不能将其直接视为本节的 `23→24` 演练。
+
+旧版本不能直接连接已应用 `0024` 的库；SQLx 会拒绝其不认识的迁移版本。禁止删除或改写 `_sqlx_migrations`、删除审计表或触发器来绕过检查，也不能只换旧前端来恢复旧导入行为。
+
+- **没有新增写入且没有未决合同或批次时**，才可停止新版，封存升级后的数据库、日志及对应配置密钥。保持原备份只读，从升级前一致备份复制出独立恢复库，以旧镜像 digest 和对应配置启动，确认不会连接升级库；核验订单、规则、回执和健康后再解冻。
+- **已有新增写入、存在未决合同或批次，或无法确认状态时**，继续冻结并保留新版库、配置密钥、审计和回执。按原账号、原批次号查清导入结果，按原订单号和已存报文核对在途合同，完成核账后用兼容 `0024` 的版本前向修复。恢复旧备份会丢失新写入且不能撤销上游合同，不得据未知回执重复提交或直接降级。
+
 ## 6. 返利、搭赠与合同字段联调
 
 返利和搭赠的批次导入随前后端同包升级。所有后端实例支持账号核对后再开放新版页面。旧页面的预检、确认、查询和结束请求缺少 `X-Policy-Expected-Account` 时会收到 `409 import_account_required`，请刷新并重新打开导入。已有未决批次需在原标签页用原管理员账号打开同类导入，再查询原批次。账号不符时服务返回 `409 import_account_mismatch`，该请求不会读写批次或修改规则和审计。换号前已被原账号受理的请求仍可能完成，以原账号查到的终态为准。
