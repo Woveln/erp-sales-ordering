@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { FreightManagement } from './freight-management.jsx'
-import { FreightImportDialog } from './freight-import.jsx'
 import { PolicyImport } from './policy-import.jsx'
+import { combinedPolicyKind } from './policy-import-batch.js'
 import { giftSplitEnabledSubmitError, CategoryRebatePanel, EmptyState,
   GiftAllPanel, LoadError, Modal, RebateTypesPanel, Tabs, TierFields,
   toggleSplit, typeNameFor, useGiftSplitTypes, validateGiftForm, validityText, sortedTiers,
@@ -883,8 +883,8 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
   const [operation, setOperation] = useState(guard.getSnapshot)
   const [refreshKey, setRefreshKey] = useState(0), [editorRefreshKey, setEditorRefreshKey] = useState(0)
   const [typesOpen, setTypesOpen] = useState(false)
-  const [importKind, setImportKind] = useState(''), [freightOpen, setFreightOpen] = useState(false)
   const [notice, setNotice] = useState(''), [freightSeed, setFreightSeed] = useState(null)
+  const [importReadError, setImportReadError] = useState('')
   const [target, setTarget] = useState({ customer: initialCustomer, product: initialProduct, nonce: 0 })
   const busy = operation.phase !== 'idle'
   const GeneralRegion = typeof HTMLElement !== 'undefined' && !('inert' in HTMLElement.prototype) ? 'fieldset' : 'div'
@@ -905,13 +905,19 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
     }) }
   }, [retryRevision])
   const typesResource = useResource(identity?.can_manage_rules === false ? null : '/admin/rebate-types', refreshKey)
-  const go = async next => { if (next !== tab && !await guard.guardPolicyAction('切换页签')) return; setTab(next); setImportKind('') }
+  const go = async next => { if (next !== tab && !await guard.guardPolicyAction('切换页签')) return; setTab(next) }
   const beforeImport = () => guard.guardPolicyAction('批量导入')
   const imported = async () => {
     // Keep the importing latch until active editors AND the freight list finish their awaited reads.
     const ok = await refreshImportedPolicies(guard, () => setRefreshKey(value => value + 1))
-    if (!ok) { setNotice('导入已完成，但当前坐标或运费清单重读失败；输入已锁定，请重试完整读取后再编辑。'); return }
-    setNotice('批量导入完成，已重新读取当前坐标；两种编辑范围均使用新版本。')
+    if (!ok) {
+      const message = '导入已写入，当前规则重读失败。请重新读取后再编辑。'
+      setNotice('')
+      setImportReadError(message)
+      throw new Error(message)
+    }
+    setImportReadError('')
+    setNotice('批量导入完成，已更新规则数据。')
   }
   // A single synchronous latch protects saves, import previews/confirmations, reloads and navigation.
   const guardedApi = async (path, data, method = data === undefined ? 'GET' : 'POST', options) => {
@@ -923,19 +929,21 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
   if (identity?.can_manage_rules === false) return <section className="card card-body"><h2>无权维护优惠与规则</h2><p>只有管理员可以维护返利、搭赠与客户商品运费。</p></section>
   return <div className="column rg-page"><div className="rg-page-head"><Tabs tabs={POLICY_TABS} value={tab} onChange={go} label="优惠与规则" idPrefix="policies" activateOnFocus={false} />
     <div className="rg-page-actions"><button type="button" className="button secondary" disabled={busy} onClick={async () => { if (await guard.guardPolicyAction('打开返利种类管理')) setTypesOpen(true) }}>返利种类管理</button>
-      <div className="policy-import-menu"><label htmlFor="policy-import-kind" className="muted">批量导入</label><select id="policy-import-kind" value={importKind} disabled={busy} onChange={event => setImportKind(event.target.value)}>
-        <option value="">选择类型</option><option value="rebate">返利</option><option value="gift">搭赠</option><option value="freight">运费</option></select></div></div></div>
+      <PolicyImport kind={combinedPolicyKind} api={importApi} account={identity?.username} disabled={busy}
+        beforeOpen={beforeImport} beforeCommit={beforeImport} acquire={guard.acquire} onImported={imported} showNotice={false} />
+    </div></div>
     {notice && <p className="inline-alert success" role="status">{notice}</p>}
-    {['rebate', 'gift'].includes(importKind) && <section className="card card-body rg-import-card"><PolicyImport kind={importKind + '-rules'} api={importApi} account={identity?.username} disabled={busy}
-      beforeOpen={beforeImport} beforeCommit={beforeImport} acquire={guard.acquire} onBusyChange={guard.changed} onImported={imported} showNotice={false} /></section>}
-    {importKind === 'freight' && <section className="card card-body rg-import-card"><p className="rg-note">运费导入先预览，确认后写入合法行并逐行报告坏行；不会因个别坏行撤销整批。</p>
-      <button type="button" className="button secondary" disabled={busy} onClick={async () => { if (await beforeImport()) setFreightOpen(true) }}>打开运费批量导入</button>
-      <FreightImportDialog open={freightOpen} onClose={() => setFreightOpen(false)} api={api} sessionFetch={sessionFetch} disabled={busy}
-        beforeCommit={beforeImport} acquire={guard.acquire} onBusyChange={guard.changed} onImported={imported} /></section>}
+    {importReadError && <p className="inline-alert error" role="alert">{importReadError}
+      <button type="button" className="text-button" disabled={busy} onClick={async () => {
+        if (!await guard.guardPolicyAction('重试读取规则', { discard: false })) return
+        const release = guard.acquire('reloading')
+        if (!release) return
+        try { await imported() } catch {} finally { release() }
+      }}>重试读取规则</button></p>}
     <div role="tabpanel" id={'policies-panel-' + tab} aria-labelledby={'policies-tab-' + tab}>
       {tab === 'customer' && <CustomerPolicyPanel key={target.nonce} useResource={useResource} api={api} guard={guard} pageBusy={busy} refreshKey={refreshKey}
         initialTarget={target} editorRefreshKey={editorRefreshKey} types={typesResource.value ?? []} onReloadTypes={typesResource.refresh}
-        onOpenFreightTab={async seed => { if (await guard.guardPolicyAction('打开客户商品运费')) { setFreightSeed(seed); setTab('freight'); setImportKind('') } }} />}
+        onOpenFreightTab={async seed => { if (await guard.guardPolicyAction('打开客户商品运费')) { setFreightSeed(seed); setTab('freight') } }} />}
       {tab === 'general' && <GeneralRegion {...(GeneralRegion === 'fieldset'
         ? { className: 'rg-tier-fieldset', disabled: busy } : { inert: busy ? '' : undefined })}>
         <GeneralPolicyPanel useResource={useResource} api={guardedApi} sessionFetch={sessionFetch} refreshKey={refreshKey}

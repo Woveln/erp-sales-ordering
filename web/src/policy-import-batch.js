@@ -3,10 +3,12 @@ import { POLICY_ACCESS, staleSessionError } from './session-refresh.js'
 const batchPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const countFields = ['count', 'created', 'overwritten', 'unchanged']
 const rejectedCodes = ['preview_stale', 'batch_closed']
-const accountChanged = '登录账号已变更。请在本标签页重新登录原账号，再打开同类导入查询批次。尚未确认的文件请重新预检。'
+export const combinedPolicyKind = 'customer-policies'
+const combinedTemplatePath = `/admin/policy-import/${combinedPolicyKind}/template`
+const accountChanged = '登录账号已变更。请在本标签页重新登录原账号，再打开批量导入查询批次。尚未确认的文件请重新预检。'
 
 export function isPolicyBatchQuery(path) {
-  return /^\/admin\/policy-import\/(?:rebate-rules|gift-rules)\/batches\/[^/]+$/.test(path)
+  return /^\/admin\/policy-import\/(?:customer-policies|rebate-rules|gift-rules)\/batches\/[^/]+$/.test(path)
 }
 
 export function createPolicyImportApi({ api, sessionFetch, controller, epoch, account }) {
@@ -38,7 +40,15 @@ export function createPolicyImportApi({ api, sessionFetch, controller, epoch, ac
     checkPageSession()
     let result
     let failure
-    try { result = await api(...args) }
+    try {
+      const [path, , method, options] = args
+      result = path === combinedTemplatePath && method === 'GET'
+        ? await sessionFetch(path, options, response => {
+          if (!response.ok) throw Object.assign(new Error(`模板下载失败（${response.status}）`), { status: response.status })
+          return response.text()
+        })
+        : await api(...args)
+    }
     catch (error) { failure = error }
     checkPageSession()
     if (failure?.status === 409 && failure.body?.code === 'import_account_mismatch') expireAccount()
@@ -110,11 +120,30 @@ function belongsTo(value, account, kind) {
   return value?.actor === account && value?.kind === kind
 }
 
-export async function previewPolicyImport(api, account, kind, csv) {
-  const preview = await api(`/admin/policy-import/${kind}/preview`, { csv }, 'POST', batchOptions(account))
+function validCombinedPreview(preview, overwrite) {
+  const lines = new Set(preview.rows.map(row => row?.line))
+  return lines.size === preview.rows.length
+    && preview.rows.every(row => Number.isSafeInteger(row?.line) && row.line >= 2 && row.fields && typeof row.fields === 'object')
+    && preview.impacts.every(impact => ['rebate', 'gift', 'freight'].includes(impact?.kind)
+      && ['create', 'overwrite', 'unchanged'].includes(impact.action)
+      && Array.isArray(impact.lines) && impact.lines.length > 0 && impact.lines.every(line => lines.has(line))
+      && (impact.kind !== 'gift' || [impact.old_tiers, impact.new_tiers].every(Array.isArray)))
+    && (!preview.preview_token || (preview.issues.length === 0 && (overwrite || preview.overwritten === 0)))
+}
+
+export async function readCombinedPolicyTemplate(api, account) {
+  const template = await api(combinedTemplatePath, undefined, 'GET', batchOptions(account))
+  if (typeof template !== 'string' || !template.trim()) throw new Error('服务未返回可用的 CSV 模板。')
+  return template.startsWith('\uFEFF') ? template : '\uFEFF' + template
+}
+
+export async function previewPolicyImport(api, account, kind, csv, overwrite) {
+  const payload = kind === combinedPolicyKind ? { csv, overwrite: overwrite === true } : { csv }
+  const preview = await api(`/admin/policy-import/${kind}/preview`, payload, 'POST', batchOptions(account))
   if (!belongsTo(preview, account, kind) || !validCounts(preview) || !Number.isInteger(preview.row_count) || preview.row_count < 0
     || ![preview.issues, preview.rows, preview.impacts].every(Array.isArray)
-    || (preview.preview_token !== null && typeof preview.preview_token !== 'string')) {
+    || (preview.preview_token !== null && typeof preview.preview_token !== 'string')
+    || (kind === combinedPolicyKind && !validCombinedPreview(preview, payload.overwrite))) {
     throw new Error('无法核对本账号的预检结果。请确认页面与服务版本一致后重新预检。')
   }
   return preview

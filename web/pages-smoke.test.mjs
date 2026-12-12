@@ -19,9 +19,10 @@ import { manualCatalogFixture } from './manual-contract.helper.mjs'
 import { validateManualCatalog } from './src/manual/client.js'
 import { withMissingBrowserApis } from './browser-capabilities.helper.mjs'
 import { attachDialogBackdropFallback } from './src/dialog-backdrop.js'
+import { columns, exampleCsv, examplePreview } from './policy-import.fixture.mjs'
 import {
-  canConfirmPolicyPreview, closePolicyBatch, confirmPolicyImport, policyBatchId, policyBatchStorage,
-  previewPolicyImport, queryPolicyBatch, readPolicyCsv,
+  canConfirmPolicyPreview, closePolicyBatch, combinedPolicyKind, confirmPolicyImport, policyBatchId, policyBatchStorage,
+  previewPolicyImport, queryPolicyBatch, readCombinedPolicyTemplate, readPolicyCsv,
 } from './src/policy-import-batch.js'
 import { POLICY_ACCESS } from './src/session-refresh.js'
 
@@ -241,6 +242,36 @@ test('返利与搭赠导入按所选类型显示模板、示例和覆盖范围',
   }
 })
 
+test('优惠与规则三个页签共用一个导入入口、模板和确认流程，非管理员不可见', () => {
+  for (const tab of ['customer', 'general', 'freight']) {
+    const html = ui.renderCustomerPoliciesTab(tab)
+    assert.equal([...html.matchAll(/<button[^>]*>批量导入<\/button>/g)].length, 1)
+    assert.equal([...html.matchAll(/<button[^>]*>下载 CSV 模板<\/button>/g)].length, 1)
+    assert.match(html, /选择 CSV 文件.*粘贴 CSV 内容.*允许覆盖表中涉及的现有规则/)
+    assert.match(html, /预检只读，任一错误都会阻止整批确认/)
+    assert.doesNotMatch(html, /id="policy-import-kind"|选择类型|批量导入返利规则|批量导入搭赠规则|打开运费批量导入/)
+  }
+  assert.doesNotMatch(ui.renderCustomerPoliciesTab('customer', false), /批量导入|下载 CSV 模板/)
+})
+
+test('统一预检显示实际 CSV 行号、各销售单位、有效零、共用变更计数和行列错误', () => {
+  const html = ui.renderCombinedPolicyReview(examplePreview({ invalid: true, overwrite: false })).replaceAll('<!-- -->', '')
+  assert.match(html, /行号.*客户.*销售商品.*销售单位.*返利.*搭赠.*每单位运费.*状态/)
+  assert.match(html, /整批不可确认/)
+  assert.match(html, /共核对 4 个规则坐标.*搭赠按组、运费按客户商品计数/)
+  assert.match(html, /<th[^>]*>2<\/th>.*模拟禾川（DEMO-C01）.*包.*¥1\.25 \/ 包.*买 10 包 送 1 包.*¥0\.50.*搭赠买入量.*允许覆盖/)
+  assert.match(html, /<th[^>]*>3<\/th>.*件.*2\.5%（仅 件）.*买 10 件 送 2 件.*¥0\.50/)
+  assert.match(html, /<th[^>]*>5<\/th>.*模拟云岭.*客户名称.*匹配多个档案/)
+  assert.doesNotMatch(html, /保留原拆分档位|现有值/)
+  const good = ui.renderCombinedPolicyReview(examplePreview(), true).replaceAll('<!-- -->', '')
+  assert.match(good, /覆盖选项已变更，请重新预检/)
+  assert.match(good, /<th[^>]*>5<\/th>.*模拟云岭.*<td>—<\/td><td>—<\/td><td>¥0\.00<\/td>/)
+  const units = examplePreview()
+  const gift = units.impacts.find(impact => impact.kind === 'gift')
+  gift.new_tiers = gift.new_tiers.map(tier => ({ ...tier, gift_unit_name: '档案赠品单位' }))
+  assert.match(ui.renderCombinedPolicyReview(units), /买 10 包 送 1 档案赠品单位/)
+})
+
 test('政策预检集中展示文件与行级错误、部分统计、匹配档案和整组替换旧档位', () => {
   const preview = {
     count: 3, created: 1, overwritten: 1, unchanged: 1, preview_token: null, row_count: 3,
@@ -414,6 +445,44 @@ test('结束导入批次仅接受同类型同号终态，支持封存及竞态�
   }
 })
 
+test('统一导入使用同一份 CSV 与覆盖选项确认，并将不可信回执和待定批次分开', async () => {
+  const actor = '模拟管理员'
+  const kind = combinedPolicyKind
+  const base = '/admin/policy-import/customer-policies'
+  const batchId = '11111111-1111-4111-8111-111111111111'
+  const headers = { ...POLICY_ACCESS, cache: 'no-store',
+    headers: { 'X-Policy-Expected-Account': Buffer.from(actor).toString('base64url') } }
+  const template = columns.join(',') + '\r\n'
+  assert.equal(await readCombinedPolicyTemplate(async (...args) => {
+    assert.deepEqual(args, [base + '/template', undefined, 'GET', headers])
+    return template
+  }, actor), '\uFEFF' + template)
+
+  for (const overwrite of [false, true]) {
+    const preview = await previewPolicyImport(async (...args) => {
+      assert.deepEqual(args, [base + '/preview', { csv: exampleCsv, overwrite }, 'POST', headers])
+      return examplePreview({ actor, overwrite })
+    }, actor, kind, exampleCsv, overwrite)
+    assert.equal(canConfirmPolicyPreview(preview), overwrite)
+  }
+  await assert.rejects(previewPolicyImport(async () => examplePreview({ actor, overwrite: true }),
+    actor, kind, exampleCsv, false), /无法核对本账号的预检结果/)
+  const preview = examplePreview({ actor })
+  const payload = { csv: exampleCsv, overwrite: true, preview_token: preview.preview_token, batch_id: batchId }
+  const terminal = { actor, kind, batch_id: batchId, status: 'succeeded', code: 'committed',
+    issues: [], count: 5, created: 4, overwritten: 1, unchanged: 0 }
+  assert.deepEqual(await confirmPolicyImport(async (...args) => {
+    assert.deepEqual(args, [base + '/confirm', payload, 'POST', headers])
+    return terminal
+  }, actor, kind, payload), terminal)
+  await assert.rejects(confirmPolicyImport(async () => ({ ...terminal, actor: '另一个账号' }), actor, kind, payload), /终态回执/)
+  assert.equal(await queryPolicyBatch(async (...args) => {
+    assert.deepEqual(args, [base + '/batches/' + batchId, undefined, 'GET', headers])
+    throw Object.assign(new Error('待定'), { status: 404, body: { actor, kind, batch_id: batchId, code: 'batch_pending', error: '未知' } })
+  }, actor, kind, batchId), null)
+  assert.deepEqual(await queryPolicyBatch(async () => terminal, actor, kind, batchId), terminal)
+})
+
 test('政策导入保留服务端行号与修正原因，区分未写入和结果待核对', () => {
   const rejected = ui.importRequestError(Object.assign(new Error('CSV 第 12 行：未找到销售商品'), { status: 400 }))
   assert.equal(rejected.title, '第 12 行需要修正')
@@ -476,12 +545,11 @@ test('价格方案筛选与分页、草稿操作有独立正文或 actions，数
   assert.match(ui.renderFreightImportDialog(), /class="order-dialog-body freight-import-body"/)
 })
 
-test('布局样式契约：统一 padding/gap、可换行按钮组、不换行导入标签及独立徽标', () => {
+test('布局样式契约：统一 padding/gap、可换行按钮组及独立徽标', () => {
   const css = readFileSync(new URL('./src/ui.css', import.meta.url), 'utf8')
   assert.match(css, /\.card-body\s*\{[^}]*gap: var\(--section-gap\);[^}]*padding: var\(--card-space\);/)
   assert.match(css, /\.actions, \.rg-form-action\s*\{[^}]*flex-wrap: wrap;[^}]*gap: var\(--action-gap\);/)
   assert.match(css, /\.card-details > summary\s*\{[^}]*padding: 1rem var\(--card-space\);[^}]*list-style-position: inside;/)
-  assert.match(css, /\.policy-import-menu label\s*\{[^}]*flex: none;[^}]*white-space: nowrap;/)
   assert.match(css, /\.rg-tier-brief\s*\{[^}]*display: inline-flex;[^}]*gap: var\(--action-gap\);/)
   assert.match(css, /\.rg-tier-text\s*\{[^}]*min-inline-size: 0;[^}]*text-overflow: ellipsis;/)
   assert.match(css, /\.order-dialog-body\.freight-import-body\s*\{[^}]*padding: var\(--card-space\);/)

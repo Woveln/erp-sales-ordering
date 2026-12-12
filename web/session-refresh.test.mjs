@@ -23,6 +23,9 @@ const policyBatchPath = '/admin/policy-import/rebate-rules/batches/11111111-1111
 for (const [name, path, status] of [
   ['preview', '/admin/policy-import/rebate-rules/preview'],
   ['confirm', '/admin/policy-import/gift-rules/confirm', 409],
+  ['统一预检', '/admin/policy-import/customer-policies/preview'],
+  ['统一确认', '/admin/policy-import/customer-policies/confirm'],
+  ['统一未决', policyBatchPath.replace('/rebate-rules/', '/customer-policies/'), 404],
   ['pending', policyBatchPath, 404],
   ['close', policyBatchPath + '/close'],
   ['error', '/admin/policy-import/rebate-rules/confirm', 413],
@@ -106,6 +109,7 @@ test('账号复查单独读取且不更新页面身份，查询失败及同账�
   await assert.rejects(late(policyBatchPath), { name: 'AbortError' })
   assert.equal(controller.getSnapshot().identity.username, admin.username)
   assert.equal(isPolicyBatchQuery(policyBatchPath), true)
+  assert.equal(isPolicyBatchQuery(policyBatchPath.replace('/rebate-rules/', '/customer-policies/')), true)
   assert.equal(isPolicyBatchQuery(policyBatchPath + '/close'), false)
   assert.equal(isPolicyBatchQuery('/admin/policy-import/category/batches/id'), false)
 })

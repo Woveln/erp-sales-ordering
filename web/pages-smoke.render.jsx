@@ -3,7 +3,7 @@ import { renderToString } from 'react-dom/server'
 import { PriceSchemes, buildSchemeQuery } from './src/price-schemes.jsx'
 import { PersonnelPage } from './src/personnel.jsx'
 import { PolicyImport } from './src/policy-import.jsx'
-import { PolicyImportReview } from './src/policy-import-review.jsx'
+import { CustomerPolicyImportReview, PolicyImportReview } from './src/policy-import-review.jsx'
 import { ZhibangSettings, connectionTestText } from './src/zhibang-settings.jsx'
 import { OrderLinesTable } from './src/order-lines-table.jsx'
 import { OrderEditor, Workspace } from './src/main.jsx'
@@ -915,8 +915,9 @@ export function renderGeneralPolicy() {
     onOpenCustomerPolicy={() => {}} />)
 }
 
-export function renderCustomerPoliciesTab(tab = 'customer') {
+export function renderCustomerPoliciesTab(tab = 'customer', canManageRules = true) {
   const useResource = path => {
+    if (String(path).startsWith('/admin/freight/manual')) return { value: { entries: [] }, error: null, refresh: () => {} }
     if (String(path).includes('rebate-rules?scope=customer_all')) return { value: [], error: null, refresh: () => {} }
     if (String(path).includes('rebate-rules?scope=customer_product')) return { value: policyRebates, error: null, refresh: () => {} }
     if (String(path).includes('rebate-rules?scope=category')) return { value: [], error: null, refresh: () => {} }
@@ -927,8 +928,11 @@ export function renderCustomerPoliciesTab(tab = 'customer') {
     return { value: [], error: null, refresh: () => {} }
   }
   return renderToString(<CustomerPoliciesPage tab={tab} onTabChange={() => {}}
-    useResource={useResource} api={api} sessionFetch={api} identity={{ staff: true, can_manage_rules: true }} />)
+    useResource={useResource} api={api} sessionFetch={api} identity={{ staff: true, username: 'mock-admin', can_manage_rules: canManageRules }} />)
 }
+
+export const renderCombinedPolicyReview = (preview, overwriteChanged) =>
+  renderToString(<CustomerPolicyImportReview preview={preview} overwriteChanged={overwriteChanged} />)
 
 export function renderPolicySourceSummary() {
   return renderToString(<PolicySourceSummary categoryState="ready" categoryLabelText="餐饮渠道"

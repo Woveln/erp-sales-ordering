@@ -25,7 +25,6 @@ import { businessTypeOptionsState, effectiveBusinessType, orderItemsInput,
 import { logisticsChoices, logisticsCompaniesState, logisticsCompanyInput, logisticsNotice,
   logisticsSelection } from './logistics-company.js'
 import { ReportTable } from './report-table.jsx'
-import { FreightManagement } from './freight-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
 import { Fulfillment } from './fulfillment.jsx'
 import { ZhibangSettings } from './zhibang-settings.jsx'

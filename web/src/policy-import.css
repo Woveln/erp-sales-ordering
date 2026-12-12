@@ -209,6 +209,40 @@
 .policy-import-matches .policy-import-review-list > li { background: var(--surface); }
 .policy-import-matches .policy-import-pager { margin-block-start: var(--action-gap); }
 
+.policy-import-unified { inline-size: min(76rem, calc(100vw - 2rem)); }
+.policy-import-unified .policy-import-body { grid-template-columns: minmax(0, 1fr); }
+.policy-import-inputs, .policy-import-source-fields { display: grid; gap: 0.75rem; min-inline-size: 0; }
+.policy-import-source > summary { display: none; }
+.policy-import-source-compact > summary { display: list-item; color: var(--accent); cursor: pointer; overflow-wrap: anywhere; }
+.policy-import-source-compact .policy-import-source-fields { padding-block-start: 0.75rem; }
+.policy-import-inputs .policy-import-file { padding: 0; border: 0; background: transparent; }
+.policy-import-inputs .actions { flex-wrap: wrap; }
+.policy-import-source-fields > label { display: grid; gap: 0.25rem; }
+.policy-import-inputs textarea { inline-size: 100%; resize: vertical; }
+.policy-import-table-head { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; align-items: baseline; }
+.policy-import-table-head p, .policy-import-summary { font-size: 0.875rem; }
+.policy-import-table { border: 1px solid var(--border); border-radius: var(--control-radius); }
+.policy-import-table table { min-inline-size: 45rem; font-size: 0.875rem; }
+.policy-import-table th, .policy-import-table td { padding: 0.5rem 0.625rem; vertical-align: top; }
+.policy-import-table thead th, .policy-import-line { white-space: nowrap; }
+.policy-import-row-actions { display: flex; flex-wrap: wrap; align-items: center; column-gap: 0.375rem; }
+.policy-import-row-actions > * { white-space: nowrap; }
+.policy-import-row-issues { min-inline-size: 7rem; max-inline-size: 18rem; margin: 0.25rem 0 0; padding-inline-start: 1rem; }
+.policy-import-row-detail { background: var(--surface-subtle); }
+.policy-import-row-detail dl {
+  position: sticky;
+  inset-inline-start: 0.5rem;
+  display: grid;
+  grid-template-columns: minmax(4rem, max-content) minmax(0, 1fr);
+  gap: 0.5rem 0.75rem;
+  max-inline-size: min(40rem, calc(100vw - 4rem));
+  margin: 0;
+}
+.policy-import-row-detail dd { margin: 0; }
+.policy-import-row-detail dt { font-weight: 650; }
+.policy-import-row-detail ul { margin: 0.25rem 0; padding-inline-start: 1.25rem; }
+.policy-import-scroll-hint { display: none; }
+
 @media (max-width: 42rem) {
   .policy-import-dialog { inline-size: calc(100vw - 1rem); }
   .policy-import-body { grid-template-columns: minmax(0, 1fr); }
@@ -216,4 +250,6 @@
   .policy-import-footer [role="status"] { flex-basis: 100%; }
   .policy-import-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .policy-import-tier-compare { grid-template-columns: minmax(0, 1fr); }
+  .policy-import-table th, .policy-import-table td { padding-inline: 0.5rem; }
+  .policy-import-scroll-hint { display: inline; }
 }

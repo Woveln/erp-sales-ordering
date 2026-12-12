@@ -1100,11 +1100,6 @@
 
 /* ---------- item 54：优惠与规则联合配置、草稿箱 ---------- */
 
-.policy-import-menu { display: flex; flex: 0 0 auto; align-items: center; gap: var(--action-gap); max-inline-size: 100%; }
-.policy-import-menu label { flex: none; white-space: nowrap; }
-.policy-import-menu select { flex: 1 1 auto; inline-size: auto; }
-.policy-import-menu select { padding: 0.375rem 0.5rem; border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--surface); }
-.rg-import-card { display: grid; gap: 0.5rem; }
 .policy-general-grid { display: grid; gap: 1rem; min-inline-size: 0; }
 @media (min-width: 74rem) {
   .policy-general-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
