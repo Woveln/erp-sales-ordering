@@ -2270,7 +2270,7 @@ export function RebateRulesPage({
       <Tabs tabs={REBATE_TABS} value={tab} onChange={key => { setTab(key); setNotice('') }}
         label="返利规则设置" idPrefix="rebate" />
       <div className="rg-page-actions">
-        <PolicyImport kind="rebate-rules" api={api} showNotice={false} onImported={() => {
+        <PolicyImport kind="rebate-rules" api={api} account={identity?.username} showNotice={false} onImported={() => {
           setReloadKey(value => value + 1)
           setNotice('返利规则已批量导入，当前列表已刷新。')
         }} />
@@ -2309,7 +2309,7 @@ export function GiftRulesPage({
       <Tabs tabs={GIFT_TABS} value={tab} onChange={key => { setTab(key); setNotice('') }}
         label="搭赠规则设置" idPrefix="gift" />
       <div className="rg-page-actions">
-        <PolicyImport kind="gift-rules" api={api} showNotice={false} onImported={() => {
+        <PolicyImport kind="gift-rules" api={api} account={identity?.username} showNotice={false} onImported={() => {
           setReloadKey(value => value + 1)
           setNotice('搭赠规则已批量导入，当前列表已刷新。')
         }} />

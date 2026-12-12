@@ -337,7 +337,7 @@ export function GeneralPolicyPanel({ useResource, api, sessionFetch, refreshKey 
   </div><p className="rg-note">当前共有 {types.value?.length ?? 0} 种返利种类；种类管理与批量导入在页面右上角。</p></div>
 }
 
-export function CustomerPoliciesPage({ useResource, api, sessionFetch, identity, tab: controlledTab = null, onTabChange,
+export function CustomerPoliciesPage({ useResource, api, importApi = api, sessionFetch, identity, tab: controlledTab = null, onTabChange,
   initialTab = 'customer', initialCustomer = null, initialProduct = null, onPolicyDirtyChange, onPolicyBusyChange,
   registerPolicyGuard, retryRevision = 0 }) {
   ;({ useResource, api, sessionFetch } = protectPolicyRequests({ useResource, api, sessionFetch }))
@@ -391,7 +391,7 @@ export function CustomerPoliciesPage({ useResource, api, sessionFetch, identity,
       <div className="policy-import-menu"><label htmlFor="policy-import-kind" className="muted">批量导入</label><select id="policy-import-kind" value={importKind} disabled={busy} onChange={event => setImportKind(event.target.value)}>
         <option value="">选择类型</option><option value="rebate">返利</option><option value="gift">搭赠</option><option value="freight">运费</option></select></div></div></div>
     {notice && <p className="inline-alert success" role="status">{notice}</p>}
-    {['rebate', 'gift'].includes(importKind) && <section className="card card-body rg-import-card"><PolicyImport kind={importKind + '-rules'} api={api} disabled={busy}
+    {['rebate', 'gift'].includes(importKind) && <section className="card card-body rg-import-card"><PolicyImport kind={importKind + '-rules'} api={importApi} account={identity?.username} disabled={busy}
       beforeOpen={beforeImport} beforeCommit={beforeImport} acquire={guard.acquire} onBusyChange={guard.changed} onImported={imported} showNotice={false} /></section>}
     {importKind === 'freight' && <section className="card card-body rg-import-card"><p className="rg-note">运费导入先预览，确认后写入合法行并逐行报告坏行；不会因个别坏行撤销整批。</p>
       <button type="button" className="button secondary" disabled={busy} onClick={async () => { if (await beforeImport()) setFreightOpen(true) }}>打开运费批量导入</button>

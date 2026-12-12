@@ -1,6 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { guardedPolicyImport } from './policy-editor-state.js'
 import { POLICY_ACCESS } from './session-refresh.js'
+import {
+  canConfirmPolicyPreview, confirmPolicyImport, policyBatchId, policyBatchStorage,
+  previewPolicyImport, queryPolicyBatch, readPolicyCsv,
+} from './policy-import-batch.js'
+import { PolicyImportCounts, PolicyImportIssues, PolicyImportReview } from './policy-import-review.jsx'
 import './policy-import.css'
 
 const maxFileBytes = 512 * 1024
@@ -110,6 +115,56 @@ function ImportExamples({ config }) {
   </details>
 }
 
+function ImportPreparation({ config, disabled }) {
+  function downloadTemplate() {
+    const csv = new Blob(['\uFEFF', config.columns.join(','), '\r\n'], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(csv)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = config.title + '导入模板.csv'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 0)
+  }
+
+  return <section className="policy-import-section">
+    <h3>准备 CSV</h3>
+    <p className="muted">使用本模板填写{config.title}，保留表头和列顺序。</p>
+    <button className="button secondary" type="button" disabled={disabled}
+      onClick={downloadTemplate}>{`下载${config.title}模板`}</button>
+    <ImportExamples config={config} />
+  </section>
+}
+
+function ImportFile({ file, id, disabled, onSelect, compact = false }) {
+  const input = useRef(null)
+  return <section className="policy-import-section">
+    {!compact && <h3>导入文件</h3>}
+    <div className="policy-import-file">
+      <button className="button secondary" type="button" disabled={disabled} aria-describedby={`${id}-file`}
+        onClick={() => input.current.click()}>{file ? '更换文件' : '选择 CSV 文件'}</button>
+      <input ref={input} hidden type="file" accept=".csv,text/csv" aria-label="CSV 文件"
+        disabled={disabled} onChange={event => {
+          const selected = event.target.files[0]
+          event.target.value = ''
+          if (selected) onSelect(selected)
+        }} />
+      <span id={`${id}-file`} className={file ? '' : 'muted'} aria-live="polite">{file?.name ?? '尚未选择文件'}</span>
+    </div>
+    {!compact && <p className="muted">CSV UTF-8（逗号分隔），最大 512 KB，每批最多 1000 行。</p>}
+  </section>
+}
+
+function ImportImpact({ config, id, reviewable = false }) {
+  return <section className="policy-import-impact" aria-labelledby={`${id}-impact`}>
+    <h3 id={`${id}-impact`}>影响范围与覆盖</h3>
+    <p>{config.scope}</p>
+    {config.overwrite && <p>{config.overwrite}</p>}
+    {reviewable
+      ? <p><strong>先预检，再确认写入。</strong> 预检只读取数据，任何错误都会阻止整批确认。</p>
+      : <p><strong>提交将校验并写入规则。</strong> 任一行校验失败，整批撤销。</p>}
+  </section>
+}
+
 export function importRequestError(error) {
   const message = error.message
   const row = /^CSV 第 (\d+) 行：/.exec(message)
@@ -126,13 +181,18 @@ export function importRequestError(error) {
     help: '请关闭窗口并核对已保存的规则，再决定是否重新导入。' }
 }
 
-export function PolicyImport({ kind, api, onImported, showNotice = true,
+export function PolicyImport({ kind, account = '', ...props }) {
+  return importKinds[kind].countUnit
+    ? <ReviewedPolicyImport key={`${kind}/${account}`} kind={kind} account={account} {...props} />
+    : <LegacyPolicyImport kind={kind} {...props} />
+}
+
+function LegacyPolicyImport({ kind, api, onImported, showNotice = true,
   beforeOpen = async () => true, beforeCommit = async () => true, disabled = false,
   onBusyChange, acquire = () => () => {} }) {
   const config = importKinds[kind]
   const id = useId()
   const dialog = useRef(null)
-  const fileInput = useRef(null)
   const feedbackPanel = useRef(null)
   const [file, setFile] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -166,21 +226,8 @@ export function PolicyImport({ kind, api, onImported, showNotice = true,
     }
   }
 
-  function downloadTemplate() {
-    const csv = new Blob(['\uFEFF', config.columns.join(','), '\r\n'], { type: 'text/csv;charset=utf-8' })
-    const url = URL.createObjectURL(csv)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = config.title + '导入模板.csv'
-    link.click()
-    setTimeout(() => URL.revokeObjectURL(url), 0)
-  }
-
-  function selectFile(event) {
-    const selected = event.target.files[0]
-    if (!selected) return
+  function selectFile(selected) {
     setFile(selected)
-    event.target.value = ''
     setFeedback(selected.size > maxFileBytes ? { type: 'local', title: '文件超过 512 KB',
       help: '请将规则拆成较小的 CSV 文件后重新选择。' } : null)
   }
@@ -212,12 +259,12 @@ export function PolicyImport({ kind, api, onImported, showNotice = true,
             return true
           }
           if (!alive.current) return true
-          const title = `已导入 ${count} ${config.countUnit ?? '条'}${config.title}`
+          const title = `已导入 ${count} 条${config.title}规则`
           setNotice(title + '。')
-          setFeedback({ type: 'success', title, help: config.countHelp })
+          setFeedback({ type: 'success', title })
           try { await current.current.onImported?.() }
           catch {
-            if (alive.current) setFeedback({ type: 'success', title, message: config.countHelp,
+            if (alive.current) setFeedback({ type: 'success', title,
               help: '规则已写入，列表刷新失败。关闭窗口后请重新读取规则。' })
           }
           return true
@@ -249,31 +296,10 @@ export function PolicyImport({ kind, api, onImported, showNotice = true,
       </header>
       <form className="policy-import-form" onSubmit={submit}>
         <div className="policy-import-body">
-          <section className="policy-import-section">
-            <h3>准备 CSV</h3>
-            <p className="muted">使用本模板填写{config.title}，保留表头和列顺序。</p>
-            <button className="button secondary" type="button" disabled={busy || disabled}
-              onClick={downloadTemplate}>{`下载${config.title}模板`}</button>
-            <ImportExamples config={config} />
-          </section>
+          <ImportPreparation config={config} disabled={busy || disabled} />
           <div className="policy-import-upload">
-            <section className="policy-import-section">
-              <h3>导入文件</h3>
-              <div className="policy-import-file">
-                <button className="button secondary" type="button" disabled={locked} aria-describedby={`${id}-file`}
-                  onClick={() => fileInput.current.click()}>{file ? '更换文件' : '选择 CSV 文件'}</button>
-                <input ref={fileInput} hidden type="file" accept=".csv,text/csv" aria-label="CSV 文件"
-                  disabled={locked} onChange={selectFile} />
-                <span id={`${id}-file`} className={file ? '' : 'muted'} aria-live="polite">{file?.name ?? '尚未选择文件'}</span>
-              </div>
-              <p className="muted">CSV UTF-8（逗号分隔），最大 512 KB，每批最多 1000 行。</p>
-            </section>
-            <section className="policy-import-impact" aria-labelledby={`${id}-impact`}>
-              <h3 id={`${id}-impact`}>影响范围与覆盖</h3>
-              <p>{config.scope}</p>
-              {config.overwrite && <p>{config.overwrite}</p>}
-              <p><strong>提交将校验并写入规则。</strong> 任一行校验失败，整批撤销。</p>
-            </section>
+            <ImportFile file={file} id={id} disabled={locked} onSelect={selectFile} />
+            <ImportImpact config={config} id={id} />
             {feedback && <div ref={feedbackPanel} tabIndex={-1}
               className={`inline-alert ${feedback.type === 'success' ? 'success' : 'error'}`}
               role={feedback.type === 'success' ? 'status' : 'alert'}>
@@ -296,6 +322,243 @@ export function PolicyImport({ kind, api, onImported, showNotice = true,
             </>}
         </footer>
       </form>
+    </dialog>
+  </div>
+}
+
+function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = true,
+  beforeOpen = async () => true, beforeCommit = async () => true, disabled = false,
+  acquire = () => () => {} }) {
+  const config = importKinds[kind]
+  const id = useId()
+  const dialog = useRef(null)
+  const reviewPanel = useRef(null)
+  const opening = useRef(false)
+  const pending = useRef(false)
+  const alive = useRef(true)
+  const imported = useRef(onImported)
+  imported.current = onImported
+  const [file, setFile] = useState(null)
+  const [review, setReview] = useState(null)
+  const [batch, setBatch] = useState(null)
+  const [receipt, setReceipt] = useState(null)
+  const [feedback, setFeedback] = useState('')
+  const [busy, setBusy] = useState('')
+  const [notice, setNotice] = useState('')
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
+  useEffect(() => {
+    if (!busy && (review || batch || receipt || feedback)) reviewPanel.current?.focus()
+  }, [busy, review, batch, receipt, feedback])
+
+  const locked = !!busy || disabled
+  const successful = receipt?.status === 'succeeded'
+  const ready = canConfirmPolicyPreview(review?.preview)
+
+  async function open() {
+    if (opening.current || pending.current || disabled || dialog.current?.open) return
+    opening.current = true
+    try {
+      if (!await beforeOpen() || !alive.current || !dialog.current) return
+      try {
+        const pendingId = policyBatchStorage(account, kind).read()
+        setBatch(previous => pendingId === previous?.id ? previous
+          : pendingId ? { id: pendingId, payload: null, missing: false } : null)
+      } catch {
+        setFeedback('无法读取本页保存的导入批次号。请检查浏览器的会话存储设置。')
+      }
+      setNotice('')
+      dialog.current.showModal()
+    } finally {
+      opening.current = false
+    }
+  }
+
+  function close() {
+    if (!pending.current) dialog.current.close()
+  }
+
+  function resetDialog() {
+    setFile(null)
+    setReview(null)
+    setReceipt(null)
+    setFeedback('')
+  }
+
+  function selectFile(selected) {
+    if (pending.current || batch || successful) return
+    setFile(selected)
+    setReview(null)
+    setReceipt(null)
+    setFeedback(selected.size > maxFileBytes ? '文件超过 512 KB，请拆分后重新选择。' : '')
+  }
+
+  async function run(label, work, writing = false) {
+    if (pending.current || disabled) return
+    pending.current = true
+    setBusy(label)
+    setFeedback('')
+    let release
+    try {
+      if (writing && !await beforeCommit()) {
+        if (alive.current) setFeedback('未提交导入。处理完当前规则操作后可以重试。')
+        return
+      }
+      if (!alive.current) return
+      release = acquire('importing')
+      if (!release) {
+        setFeedback('另一个规则操作正在进行，请稍后重试。')
+        return
+      }
+      await work()
+    } catch (error) {
+      if (alive.current) setFeedback(error.message)
+    } finally {
+      release?.()
+      pending.current = false
+      if (alive.current) setBusy('')
+    }
+  }
+
+  function previewFile() {
+    if (!file || file.size > maxFileBytes || batch || successful) return
+    return run('正在预检文件…', async () => {
+      setReview(null)
+      setReceipt(null)
+      const csv = await readPolicyCsv(file)
+      if (!alive.current) return
+      const preview = await previewPolicyImport(api, kind, csv)
+      if (alive.current) setReview({ csv, preview })
+    })
+  }
+
+  async function applyReceipt(result) {
+    if (!alive.current) return
+    setBatch(null)
+    setReview(null)
+    setReceipt(result)
+    try { policyBatchStorage(account, kind).clear(result.batch_id) }
+    catch { setFeedback('无法清除本页记录的批次号，下次打开时可以再次查询。') }
+    if (result.status !== 'succeeded') return
+    setFile(null)
+    setNotice(`导入完成，共核对 ${result.count} ${config.countUnit}${config.title}。`)
+    try { await imported.current?.() }
+    catch { if (alive.current) setFeedback('导入已完成，规则列表刷新失败，请关闭窗口后重新读取。') }
+  }
+
+  async function sendBatch(entry) {
+    try {
+      const result = await confirmPolicyImport(api, kind, entry.payload)
+      await applyReceipt(result)
+    } catch (error) {
+      if (!alive.current) return
+      if ([400, 413, 422].includes(error.status)) {
+        try { policyBatchStorage(account, kind).clear(entry.id) }
+        catch { setFeedback('未能清除本页记录的批次号，请按批次继续查询。'); return }
+        setBatch(null)
+        setReview(null)
+        setFeedback(`本次确认请求被拒绝。${error.message} 请重新预检。`)
+      } else {
+        setBatch({ ...entry, missing: false })
+        setFeedback(error.message)
+      }
+    }
+  }
+
+  function confirmFile() {
+    if (!ready || batch || successful) return
+    return run('正在确认写入…', async () => {
+      let entry
+      try {
+        const store = policyBatchStorage(account, kind)
+        const existing = store.read()
+        if (existing) {
+          setBatch({ id: existing, payload: null, missing: false })
+          return
+        }
+        const batchId = policyBatchId()
+        store.save(batchId)
+        entry = { id: batchId, payload: { csv: review.csv, preview_token: review.preview.preview_token, batch_id: batchId }, missing: false }
+      } catch {
+        setFeedback('无法在本页保存批次号，尚未发送确认请求。请检查浏览器的会话存储设置后重试。')
+        return
+      }
+      setBatch(entry)
+      await sendBatch(entry)
+    }, true)
+  }
+
+  function checkBatch() {
+    if (!batch) return
+    return run('正在查询批次结果…', async () => {
+      setBatch({ ...batch, missing: false })
+      const result = await queryPolicyBatch(api, kind, batch.id)
+      if (!alive.current) return
+      if (result) await applyReceipt(result)
+      else setBatch({ ...batch, missing: true })
+    })
+  }
+
+  function retryBatch() {
+    if (!batch?.missing || !batch.payload) return
+    return run('正在用原批次重试…', () => sendBatch(batch), true)
+  }
+
+  return <div>
+    <button className="button secondary" type="button" disabled={locked} onClick={open}>{`批量导入${config.title}`}</button>
+    {showNotice && notice && <p className="inline-alert success" role="status">{notice}</p>}
+    <dialog ref={dialog} className="rule-dialog policy-import-dialog policy-import-reviewed" aria-labelledby={`${id}-title`}
+      onCancel={event => { if (pending.current) event.preventDefault() }} onClose={resetDialog}>
+      <header className="policy-import-header">
+        <h2 id={`${id}-title`}>{`批量导入${config.title}`}</h2>
+        <button className="icon-button" type="button" aria-label="关闭批量导入" disabled={!!busy} onClick={close}>×</button>
+      </header>
+      <div className="policy-import-form">
+        <div className="policy-import-body">
+          {!batch && !review && !receipt && <>
+            <ImportPreparation config={config} disabled={locked} />
+            <div className="policy-import-upload">
+              <ImportFile file={file} id={id} disabled={locked} onSelect={selectFile} />
+              <ImportImpact config={config} id={id} reviewable />
+            </div>
+          </>}
+          {(review || receipt || batch || feedback) && <div className="policy-import-review" ref={reviewPanel} tabIndex={-1}>
+            {!batch && !successful && (review || receipt) &&
+              <ImportFile file={file} id={id} disabled={locked} onSelect={selectFile} compact />}
+            {feedback && <p className="inline-alert error" role="alert">{feedback}</p>}
+            {batch && <section className="policy-import-review-section">
+              <h3>核对导入批次</h3>
+              <p>批次号 <code>{batch.id}</code></p>
+              <p role="status">{batch.missing ? '暂未查到终态回执，服务可能仍在处理。' : '请按批次查询结果。'}</p>
+              {batch.missing && !batch.payload && <p className="muted">原文件和预检凭证已从本页清除。请保留批次号并继续查询。</p>}
+              {batch.missing && batch.payload && <p className="muted">可以继续查询，或用原文件和同一批次号重试。</p>}
+            </section>}
+            {receipt && <section className="policy-import-review-section">
+              <h3 role="status">{successful ? '导入完成' : '本批未写入，请重新预检'}</h3>
+              <p>批次号 <code>{receipt.batch_id}</code></p>
+              {receipt.message && <p>{receipt.message}</p>}
+              {successful && <PolicyImportCounts result={receipt} unit={config.countUnit} />}
+              {successful && config.countHelp && <p className="muted">{config.countHelp}</p>}
+              <PolicyImportIssues key={receipt.batch_id} issues={receipt.issues} />
+            </section>}
+            {review && !batch && <PolicyImportReview preview={review.preview} unit={config.countUnit} />}
+          </div>}
+        </div>
+        <footer className="policy-import-footer">
+          {busy && <span className="muted" role="status">{busy}</span>}
+          <button className={`button ${successful ? 'primary' : 'secondary'}`} type="button" disabled={!!busy} onClick={close}>关闭</button>
+          {batch ? <>
+            {batch.missing && batch.payload && <button className="button secondary" type="button" disabled={locked}
+              onClick={retryBatch}>用同一批次重试</button>}
+            <button className="button primary" type="button" disabled={locked} onClick={checkBatch}>查询批次结果</button>
+          </> : !successful && (ready
+            ? <button className="button primary" type="button" disabled={locked} onClick={confirmFile}>确认写入{config.title}</button>
+            : <button className="button primary" type="button" disabled={locked || !file || file.size > maxFileBytes}
+              onClick={previewFile}>{review || receipt ? '重新预检' : '预检文件'}</button>)}
+        </footer>
+      </div>
     </dialog>
   </div>
 }
