@@ -131,7 +131,7 @@ test('topic schema, gates, protected shots, normalized wording and final checkli
   target.steps = target.steps.map(step => { const { image, ...rest } = step; return rest })
   assert.throws(() => validateManualTopics(withoutShot, { final: true }), /缺少镜头/)
   const imports = registry.topics.find(topic => topic.id === 'imports')
-  const importStems = ['imports-01-rebate', 'imports-02-gift', 'imports-03-preview', 'imports-04-result']
+  const importStems = ['imports-01-rebate', 'imports-02-gift', 'imports-05-receipt', 'imports-03-preview', 'imports-04-result']
   assert.deepEqual(manualTopicsFor(admin, [imports])[0].steps.map(step => step.image?.stem), importStems)
   assert.ok(manualTopicsFor({ ...staff, can_manage_rules: true }, [imports])[0].steps.every(step => !step.image))
   for (const stem of importStems) {
