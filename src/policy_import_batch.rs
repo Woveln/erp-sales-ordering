@@ -1,6 +1,11 @@
 use super::*;
 use crate::rebate_gift_rules::{GiftSave, PolicyJson, RebateSave, checked_gift, checked_rebate};
-use axum::http::StatusCode;
+use axum::{
+    extract::FromRequestParts,
+    http::{StatusCode, request::Parts},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::{
     digest::{SHA256, digest},
     hmac,
@@ -9,6 +14,53 @@ use ring::{
 use serde_json::json;
 use sqlx::FromRow;
 use uuid::Uuid;
+
+const EXPECTED_ACCOUNT_HEADER: &str = "X-Policy-Expected-Account";
+
+pub(crate) struct ImportAccount(Identity);
+
+impl FromRequestParts<AppState> for ImportAccount {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> std::result::Result<Self, Response> {
+        let identity = Identity::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        rules::require_admin(identity.clone()).map_err(IntoResponse::into_response)?;
+
+        let headers = parts.headers.get_all(EXPECTED_ACCOUNT_HEADER);
+        let mut values = headers.iter();
+        let (code, error) = match (
+            values.next().filter(|value| !value.is_empty()),
+            values.next(),
+        ) {
+            (None, None) => (
+                "import_account_required",
+                "请刷新页面后重新打开导入，已有批次请用原账号查询。",
+            ),
+            (Some(value), None)
+                if value.as_bytes()
+                    == URL_SAFE_NO_PAD
+                        .encode(identity.username.as_bytes())
+                        .as_bytes() =>
+            {
+                return Ok(Self(identity));
+            }
+            _ => (
+                "import_account_mismatch",
+                "登录账号已变更，请在本标签页重新登录原账号后查询原批次。",
+            ),
+        };
+        Err((
+            StatusCode::CONFLICT,
+            Json(json!({"code": code, "error": error})),
+        )
+            .into_response())
+    }
+}
 
 static PREVIEW_KEY: std::sync::LazyLock<hmac::Key> = std::sync::LazyLock::new(|| {
     hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
@@ -148,7 +200,7 @@ pub(crate) struct ConfirmInput {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Receipt {
+struct Receipt {
     batch_id: String,
     kind: String,
     status: BatchStatus,
@@ -157,6 +209,19 @@ pub(crate) struct Receipt {
     issues: Vec<Issue>,
     #[serde(flatten)]
     counts: Counts,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReceiptResponse {
+    actor: String,
+    #[serde(flatten)]
+    receipt: Receipt,
+}
+
+impl ReceiptResponse {
+    fn with_status(self) -> (StatusCode, Json<Self>) {
+        (self.receipt.http_status(), Json(self))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -264,12 +329,11 @@ struct ChangeContext<'a> {
 }
 
 pub(crate) async fn preview(
-    identity: Identity,
+    ImportAccount(identity): ImportAccount,
     State(state): State<AppState>,
     Path(kind): Path<String>,
     PolicyJson(input): PolicyJson<ImportInput>,
 ) -> Result<Json<serde_json::Value>> {
-    rules::require_admin(identity.clone())?;
     let columns = batch_columns(&kind)?;
     let (rows, issues) = read_file(&input.csv, columns);
     let directory_source = state.catalog.zhibang_url();
@@ -293,6 +357,8 @@ pub(crate) async fn preview(
     let token = preview_payload(&plan, &context, snapshot.as_deref())?
         .map(|payload| hex(hmac::sign(&PREVIEW_KEY, &payload).as_ref()));
     body["preview_token"] = json!(token);
+    body["actor"] = json!(identity.username);
+    body["kind"] = json!(kind);
     Ok(Json(body))
 }
 
@@ -336,24 +402,27 @@ fn replay(
         {
             Ok(Some(receipt))
         }
-        Some(_) => Err(Error::conflict("批次号已用于其他请求，请核对原批次结果")),
+        Some(_) => Err(batch_conflict()),
         None => Ok(None),
     }
 }
 
+fn batch_conflict() -> Error {
+    Error::conflict("批次号已用于其他请求，请核对原批次结果")
+}
+
 pub(crate) async fn close_batch(
-    identity: Identity,
+    ImportAccount(identity): ImportAccount,
     State(state): State<AppState>,
     Path((kind, raw_id)): Path<(String, String)>,
-) -> Result<Json<Receipt>> {
-    rules::require_admin(identity.clone())?;
+) -> Result<Json<ReceiptResponse>> {
     batch_columns(&kind)?;
     let id = batch_id(&raw_id)?;
     let mut transaction = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let result =
         if let Some((_, existing)) = receipt(&mut transaction, &identity.username, &id).await? {
             if existing.kind != kind {
-                return Err(Error::missing("该批次尚无最终结果"));
+                return Err(batch_conflict());
             }
             existing
         } else {
@@ -370,32 +439,47 @@ pub(crate) async fn close_batch(
             closed
         };
     transaction.commit().await?;
-    Ok(Json(result))
+    Ok(Json(ReceiptResponse {
+        actor: identity.username,
+        receipt: result,
+    }))
 }
 
 pub(crate) async fn batch_status(
-    identity: Identity,
+    ImportAccount(identity): ImportAccount,
     State(state): State<AppState>,
     Path((kind, raw_id)): Path<(String, String)>,
-) -> Result<Json<Receipt>> {
-    rules::require_admin(identity.clone())?;
+) -> Result<Response> {
     batch_columns(&kind)?;
     let id = batch_id(&raw_id)?;
-    receipt(&mut *state.db.acquire().await?, &identity.username, &id)
-        .await?
-        .map(|(_, receipt)| receipt)
-        .filter(|receipt| receipt.kind == kind)
-        .map(Json)
-        .ok_or_else(|| Error::missing("该批次尚无最终结果"))
+    let stored = receipt(&mut *state.db.acquire().await?, &identity.username, &id).await?;
+    match stored {
+        Some((_, receipt)) if receipt.kind == kind => Ok(Json(ReceiptResponse {
+            actor: identity.username,
+            receipt,
+        })
+        .into_response()),
+        Some(_) => Err(batch_conflict()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "code": "batch_pending",
+                "actor": identity.username,
+                "kind": kind,
+                "batch_id": id,
+                "error": "该批次尚无最终结果",
+            })),
+        )
+            .into_response()),
+    }
 }
 
 pub(crate) async fn confirm(
-    identity: Identity,
+    ImportAccount(identity): ImportAccount,
     State(state): State<AppState>,
     Path(kind): Path<String>,
     PolicyJson(input): PolicyJson<ConfirmInput>,
-) -> Result<(StatusCode, Json<Receipt>)> {
-    rules::require_admin(identity.clone())?;
+) -> Result<(StatusCode, Json<ReceiptResponse>)> {
     let columns = batch_columns(&kind)?;
     let id = batch_id(&input.batch_id)?;
     if input.csv.len() > MAX_CSV_BYTES {
@@ -415,7 +499,11 @@ pub(crate) async fn confirm(
     ))?);
     let stored = receipt(&mut *state.db.acquire().await?, context.actor, &id).await?;
     if let Some(receipt) = replay(stored, &kind, &request_digest)? {
-        return Ok((receipt.http_status(), Json(receipt)));
+        return Ok(ReceiptResponse {
+            actor: identity.username,
+            receipt,
+        }
+        .with_status());
     }
     let (rows, issues) = read_file(&input.csv, columns);
     let snapshot = if needs_directory(&kind, &rows) {
@@ -447,7 +535,11 @@ pub(crate) async fn confirm(
         snapshot.as_deref(),
     )
     .await?;
-    Ok((receipt.http_status(), Json(receipt)))
+    Ok(ReceiptResponse {
+        actor: identity.username,
+        receipt,
+    }
+    .with_status())
 }
 
 struct Confirmation<'a> {

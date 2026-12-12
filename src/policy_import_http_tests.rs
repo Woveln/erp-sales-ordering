@@ -1,27 +1,80 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 const REBATE_PATH: &str = "/api/admin/policy-import/rebate-rules";
 const GIFT_PATH: &str = "/api/admin/policy-import/gift-rules";
 const REBATE_HEADER: &str = "适用范围,客户类别,客户编号,客户名称,销售商品编号,销售商品名称,返利种类,返利方式,返利值,启用规则,生效日,截止日";
 const GIFT_HEADER: &str = "适用范围,客户编号,客户名称,销售商品编号,销售商品名称,自动搭赠安排,买入门槛,赠品商品编号,赠品商品名称,每档赠送数量,规则名称,赠送方式,单订单最多触发次数,启用规则,生效日,截止日";
+const ACCOUNT_HEADER: &str = "X-Policy-Expected-Account";
+const TEST_ADMIN: &str = "tester";
+
+fn account_request(
+    method: axum::http::Method,
+    path: &str,
+    cookie: Option<&str>,
+    accounts: &[&str],
+    body: Option<&Value>,
+) -> Request<Body> {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    for &account in accounts {
+        request = request.header(ACCOUNT_HEADER, account);
+    }
+    match body {
+        Some(body) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap()
+}
 
 async fn post(router: &Router, cookie: &str, path: &str, body: Value) -> (StatusCode, Value) {
-    status_json(respond_with_cookie(router, path, Some(body), Some(cookie)).await).await
+    if [REBATE_PATH, GIFT_PATH].contains(&path) {
+        return status_json(respond_with_cookie(router, path, Some(body), Some(cookie)).await)
+            .await;
+    }
+    let request = account_request(
+        axum::http::Method::POST,
+        path,
+        Some(cookie),
+        &[&URL_SAFE_NO_PAD.encode(TEST_ADMIN)],
+        Some(&body),
+    );
+    status_json(router.clone().oneshot(request).await.unwrap()).await
 }
 
 async fn get_receipt(router: &Router, cookie: &str, path: &str, id: &str) -> (StatusCode, Value) {
-    status_json(
-        respond_with_cookie(router, &format!("{path}/batches/{id}"), None, Some(cookie)).await,
-    )
-    .await
+    batch_request(router, cookie, TEST_ADMIN, path, id, false).await
 }
 
 async fn close_batch(router: &Router, cookie: &str, path: &str, id: &str) -> (StatusCode, Value) {
-    let request = Request::post(format!("{path}/batches/{id}/close"))
-        .header(header::COOKIE, cookie)
-        .body(Body::empty())
-        .unwrap();
+    batch_request(router, cookie, TEST_ADMIN, path, id, true).await
+}
+
+async fn batch_request(
+    router: &Router,
+    cookie: &str,
+    actor: &str,
+    path: &str,
+    id: &str,
+    close: bool,
+) -> (StatusCode, Value) {
+    let (method, suffix) = if close {
+        (axum::http::Method::POST, "/close")
+    } else {
+        (axum::http::Method::GET, "")
+    };
+    let request = account_request(
+        method,
+        &format!("{path}/batches/{id}{suffix}"),
+        Some(cookie),
+        &[&URL_SAFE_NO_PAD.encode(actor)],
+        None,
+    );
     status_json(router.clone().oneshot(request).await.unwrap()).await
 }
 
@@ -32,16 +85,15 @@ async fn status_json(response: Response) -> (StatusCode, Value) {
 }
 
 async fn preview(router: &Router, cookie: &str, path: &str, csv: &str) -> Value {
-    body_json(
-        respond_with_cookie(
-            router,
-            &format!("{path}/preview"),
-            Some(json!({"csv":csv})),
-            Some(cookie),
-        )
-        .await,
+    let (status, body) = post(
+        router,
+        cookie,
+        &format!("{path}/preview"),
+        json!({"csv":csv}),
     )
-    .await
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
 }
 
 fn confirmation(csv: &str, preview: &Value) -> Value {
@@ -80,7 +132,7 @@ async fn counts(db: &SqlitePool) -> (i64, i64, i64, i64) {
 
 async fn router_for(db: &SqlitePool, catalog: Catalog) -> (Router, String, Auth) {
     let auth = Auth::new(String::new(), false);
-    let cookie = session_cookie(&auth, "fixture-admin", true).await;
+    let cookie = session_cookie(&auth, TEST_ADMIN, true).await;
     let router = app(
         AppState {
             db: db.clone(),
@@ -129,6 +181,274 @@ impl Drop for TestDb {
     fn drop(&mut self) {
         for suffix in ["", "-shm", "-wal"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn phased_import_validates_one_exact_account_header_after_permissions() {
+    use axum::http::Method;
+
+    let (router, _, db, auth) = admin_app().await;
+    let actor = "模拟管理员É";
+    let cookie = session_cookie(&auth, actor, true).await;
+    let staff = session_cookie(&auth, "模拟员工", false).await;
+    let encoded = URL_SAFE_NO_PAD.encode(actor);
+    let different = URL_SAFE_NO_PAD.encode("模拟管理员é");
+    let padded = format!("{encoded}=");
+    let required = json!({
+        "code":"import_account_required",
+        "error":"请刷新页面后重新打开导入，已有批次请用原账号查询。"
+    });
+    let mismatch = json!({
+        "code":"import_account_mismatch",
+        "error":"登录账号已变更，请在本标签页重新登录原账号后查询原批次。"
+    });
+    let cases: &[(&[&str], &Value)] = &[
+        (&[], &required),
+        (&[""], &required),
+        (&[&encoded, &encoded], &mismatch),
+        (&["", ""], &mismatch),
+        (&["%"], &mismatch),
+        (&[&different], &mismatch),
+        (&[&padded], &mismatch),
+    ];
+    let id = Uuid::new_v4();
+    for path in [REBATE_PATH, GIFT_PATH] {
+        for (method, suffix) in [
+            (Method::POST, "/preview".to_owned()),
+            (Method::POST, "/confirm".to_owned()),
+            (Method::GET, format!("/batches/{id}")),
+            (Method::POST, format!("/batches/{id}/close")),
+        ] {
+            let uri = format!("{path}{suffix}");
+            for (session, expected) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some(staff.as_str()), StatusCode::FORBIDDEN),
+            ] {
+                let request = account_request(method.clone(), &uri, session, &[], None);
+                let (status, body) =
+                    status_json(router.clone().oneshot(request).await.unwrap()).await;
+                assert_eq!(status, expected, "{uri}: {body}");
+                assert!(body.get("code").is_none(), "{body}");
+            }
+            for (headers, expected) in cases {
+                let request = account_request(method.clone(), &uri, Some(&cookie), headers, None);
+                assert_eq!(
+                    status_json(router.clone().oneshot(request).await.unwrap()).await,
+                    (StatusCode::CONFLICT, (*expected).clone()),
+                    "{uri}"
+                );
+            }
+        }
+        let mut cross_site = account_request(
+            Method::POST,
+            &format!("{path}/preview"),
+            Some(&cookie),
+            &[],
+            None,
+        );
+        cross_site
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(
+            status_json(router.clone().oneshot(cross_site).await.unwrap())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(counts(&db).await, (0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn phased_import_preserves_receipt_ownership_across_admin_switches() {
+    use axum::http::Method;
+
+    let (router, _, db, auth) = admin_app().await;
+    let guarded = app(
+        AppState {
+            db: db.clone(),
+            catalog: catalog::test_catalog(|path, _| {
+                panic!("unexpected import directory read: {path}")
+            }),
+            auth: auth.clone(),
+            order_number_prefix: "SO-".into(),
+        },
+        PathBuf::from("web/dist"),
+    );
+    let actor = "模拟管理员É";
+    let other = "fixture-other";
+    let actor_cookie = session_cookie(&auth, actor, true).await;
+    let other_cookie = session_cookie(&auth, other, true).await;
+    let encoded = URL_SAFE_NO_PAD.encode(actor);
+    let other_encoded = URL_SAFE_NO_PAD.encode(other);
+    let rebate =
+        format!("{REBATE_HEADER}\n客户指定商品,,C001,,DEMO-001,,正常返利,成交额比例,3,是,,\n");
+    for (path, kind, csv) in [
+        (REBATE_PATH, "rebate-rules", rebate),
+        (GIFT_PATH, "gift-rules", gift_csv(&[10])),
+    ] {
+        let before = counts(&db).await;
+        for file in ["错误表头", &csv] {
+            let request = account_request(
+                Method::POST,
+                &format!("{path}/preview"),
+                Some(&actor_cookie),
+                &[&encoded],
+                Some(&json!({"csv": file})),
+            );
+            let body = body_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(body["actor"], actor);
+            assert_eq!(body["kind"], kind);
+            if file != csv {
+                assert_eq!(body["issues"][0]["code"], "csv_header");
+                assert!(body["preview_token"].is_null());
+                continue;
+            }
+            assert!(body["preview_token"].is_string(), "{body}");
+            let submit = confirmation(&csv, &body);
+            let id = submit["batch_id"].as_str().unwrap();
+            let status_path = format!("{path}/batches/{id}");
+            let confirm_path = format!("{path}/confirm");
+            let pending_request = account_request(
+                Method::GET,
+                &status_path,
+                Some(&actor_cookie),
+                &[&encoded],
+                None,
+            );
+            let pending = router.clone().oneshot(pending_request).await.unwrap();
+            assert_eq!(pending.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                status_json(pending).await,
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"code":"batch_pending","actor":actor,"kind":kind,"batch_id":id,"error":"该批次尚无最终结果"})
+                )
+            );
+            assert_eq!(counts(&db).await, before);
+
+            let confirm = |cookie, account, payload: &Value| {
+                router.clone().oneshot(account_request(
+                    Method::POST,
+                    &confirm_path,
+                    Some(cookie),
+                    &[account],
+                    Some(payload),
+                ))
+            };
+            let committed =
+                status_json(confirm(&actor_cookie, &encoded, &submit).await.unwrap()).await;
+            assert_eq!(committed.0, StatusCode::OK);
+            assert_eq!(committed.1["actor"], actor);
+            assert_eq!(committed.1["code"], "committed");
+            assert_eq!(committed.1["created"], 1);
+            let stored: String = sqlx::query_scalar(
+                "SELECT receipt FROM policy_import_batches WHERE actor=? AND batch_id=?",
+            )
+            .bind(actor)
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            let mut without_actor = committed.1.clone();
+            without_actor.as_object_mut().unwrap().remove("actor");
+            assert_eq!(
+                serde_json::from_str::<Value>(&stored).unwrap(),
+                without_actor
+            );
+
+            for other_state in ["absent", "committed", "batch_closed"] {
+                let mut query_submit = submit.clone();
+                let closed_id = Uuid::new_v4().to_string();
+                let query_id = if other_state == "batch_closed" {
+                    query_submit["batch_id"] = json!(closed_id);
+                    let closed =
+                        batch_request(&router, &other_cookie, other, path, &closed_id, true).await;
+                    assert_eq!(closed.1["actor"], other);
+                    assert_eq!(closed.1["code"], "batch_closed");
+                    &closed_id
+                } else {
+                    id
+                };
+                if other_state == "committed" {
+                    let request = account_request(
+                        Method::POST,
+                        &format!("{path}/preview"),
+                        Some(&other_cookie),
+                        &[&other_encoded],
+                        Some(&json!({"csv":csv})),
+                    );
+                    let checked = body_json(router.clone().oneshot(request).await.unwrap()).await;
+                    query_submit["preview_token"] = checked["preview_token"].clone();
+                    let same_id = status_json(
+                        confirm(&other_cookie, &other_encoded, &query_submit)
+                            .await
+                            .unwrap(),
+                    )
+                    .await;
+                    assert_eq!(same_id.0, StatusCode::OK);
+                    assert_eq!(same_id.1["actor"], other);
+                    assert_eq!(same_id.1["batch_id"], id);
+                    assert_eq!(same_id.1["unchanged"], 1);
+                }
+                let current = counts(&db).await;
+                for (method, route, payload) in [
+                    (
+                        Method::POST,
+                        format!("{path}/preview"),
+                        Some(json!({"csv":csv})),
+                    ),
+                    (Method::POST, confirm_path.clone(), Some(query_submit)),
+                    (Method::GET, format!("{path}/batches/{query_id}"), None),
+                    (
+                        Method::POST,
+                        format!("{path}/batches/{query_id}/close"),
+                        None,
+                    ),
+                ] {
+                    let request = account_request(
+                        method,
+                        &route,
+                        Some(&other_cookie),
+                        &[&encoded],
+                        payload.as_ref(),
+                    );
+                    assert_eq!(
+                        status_json(guarded.clone().oneshot(request).await.unwrap()).await,
+                        (
+                            StatusCode::CONFLICT,
+                            json!({
+                                "code":"import_account_mismatch",
+                                "error":"登录账号已变更，请在本标签页重新登录原账号后查询原批次。"
+                            })
+                        ),
+                        "{other_state}: {route}"
+                    );
+                }
+                assert_eq!(counts(&db).await, current);
+            }
+
+            let restored = session_cookie(&auth, actor, true).await;
+            assert_eq!(
+                batch_request(&router, &restored, actor, path, id, false).await,
+                committed
+            );
+            assert_eq!(
+                status_json(confirm(&restored, &encoded, &submit).await.unwrap()).await,
+                committed
+            );
+            assert_eq!(
+                batch_request(&router, &restored, actor, path, id, true).await,
+                committed
+            );
+            let expected = if kind == "rebate-rules" {
+                (before.0 + 1, before.1, before.2 + 1, before.3 + 3)
+            } else {
+                (before.0, before.1 + 1, before.2 + 1, before.3 + 3)
+            };
+            assert_eq!(counts(&db).await, expected);
         }
     }
 }
@@ -242,7 +562,9 @@ async fn gift_preview_replaces_entire_group_and_unchanged_skips_audit() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        get_receipt(&router, &other, GIFT_PATH, id).await.0,
+        batch_request(&router, &other, "fixture-other", GIFT_PATH, id, false)
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
@@ -413,20 +735,31 @@ async fn close_seals_only_selected_batch_and_survives_reopen() {
     }
     assert_eq!(close_batch(&router, &cookie, REBATE_PATH, id).await, closed);
     assert_eq!(
-        get_receipt(&router, &other, REBATE_PATH, id).await.0,
+        batch_request(
+            &router,
+            &other,
+            "fixture-close-other",
+            REBATE_PATH,
+            id,
+            false
+        )
+        .await
+        .0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        close_batch(&router, &other, GIFT_PATH, id).await.1["kind"],
+        batch_request(&router, &other, "fixture-close-other", GIFT_PATH, id, true)
+            .await
+            .1["kind"],
         "gift-rules"
     );
     assert_eq!(
         close_batch(&router, &cookie, GIFT_PATH, id).await.0,
-        StatusCode::NOT_FOUND
+        StatusCode::CONFLICT
     );
     assert_eq!(
         get_receipt(&router, &cookie, GIFT_PATH, id).await.0,
-        StatusCode::NOT_FOUND
+        StatusCode::CONFLICT
     );
 
     let gift = gift_csv(&[10]);
