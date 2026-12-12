@@ -629,10 +629,11 @@ export function ListFilters({
   </section>
 }
 
-export function LoadError({ message, onRetry }) {
+export function LoadError({ message, onRetry, importReadBlocked = false }) {
   return <section className="card card-body">
     <p className="inline-alert error rg-error" role="alert">{message}
-      {onRetry && <button type="button" className="text-button" onClick={onRetry}>重试</button>}
+      {importReadBlocked ? <span> 请使用页顶的「重试读取规则」恢复读取后再编辑。</span>
+        : onRetry && <button type="button" className="text-button" onClick={onRetry}>重试</button>}
     </p>
   </section>
 }
@@ -852,7 +853,7 @@ export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOp
       actions={<button type="button" className="button primary" disabled={resource.value === null}
         onClick={() => setEditing({ rule: null })}><PlusIcon />新增客户类别返利</button>} />
 
-    {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} />}
+    {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} importReadBlocked={resource.importReadBlocked} />}
     {loading && <section className="card"><p className="rg-loading" role="status">正在读取客户类别返利…</p></section>}
     {!loading && !resource.error && !rows.length && <section className="card">
       <EmptyState title="暂无客户类别返利规则"
@@ -1878,7 +1879,7 @@ export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShow
       actions={<button type="button" className="button primary" disabled={resource.value === null}
         onClick={() => setEditing({ rule: null })}><PlusIcon />新增商品搭赠规则</button>} />
 
-    {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} />}
+    {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} importReadBlocked={resource.importReadBlocked} />}
     {loading && <section className="card"><p className="rg-loading" role="status">正在读取商品搭赠规则…</p></section>}
     {!loading && !resource.error && !rows.length && <section className="card">
       <EmptyState title="暂无面向所有客户的商品搭赠规则"

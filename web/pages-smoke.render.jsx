@@ -37,7 +37,7 @@ export const renderOrderEntryHelp = () => renderToString(<OrderEntryHelp onClose
 export const renderCompactManualSummary = () => renderToString(<ManualTermsSummary compact
   value={{ prices: [{ product_id: 1, price_cents: 100 }], gifts: [], reason: '演示调整' }} onChange={() => {}} />)
 import { FreightManagement } from './src/freight-management.jsx'
-import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog, GiftAllDialog } from './src/rebate-gift-rules.jsx'
+import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog, GiftAllDialog, LoadError } from './src/rebate-gift-rules.jsx'
 // 拆分纯函数供单测直接断言；显式 re-export 防止 esbuild tree-shake 掉未在页面里使用的导入。
 export { tierToForm, tierPayload, splitToForm, splitPayload, giftSplitTotal, giftSplitBrief,
   giftSplitTypesState, validateGiftForm, giftSplitEnabledSubmitError, giftSubmitTiers } from './src/rebate-gift-rules.jsx'
@@ -913,6 +913,10 @@ export function renderGeneralPolicy() {
     : [], error: null, refresh: () => {} })
   return renderToString(<GeneralPolicyPanel useResource={useResource} api={api} sessionFetch={api}
     onOpenCustomerPolicy={() => {}} />)
+}
+
+export function renderRuleReadError(importReadBlocked = false) {
+  return renderToString(<LoadError message="模拟规则读取失败" onRetry={() => {}} importReadBlocked={importReadBlocked} />)
 }
 
 export function renderCustomerPoliciesTab(tab = 'customer', canManageRules = true) {

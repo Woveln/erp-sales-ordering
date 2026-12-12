@@ -859,7 +859,7 @@ export function CustomerPolicyPanel({ useResource, api, initialTarget, refreshKe
   </div>
 }
 
-export function GeneralPolicyPanel({ useResource, api, sessionFetch, refreshKey = 0, onOpenCustomerPolicy, guard = null }) {
+export function GeneralPolicyPanel({ useResource, api, sessionFetch, refreshKey = 0, onOpenCustomerPolicy, guard = null, importReadBlocked = false }) {
   const [notice, setNotice] = useState(''), [signal, setSignal] = useState(0)
   const [lists, setLists] = useState(null)
   const listRequest = useRef(null)
@@ -882,7 +882,7 @@ export function GeneralPolicyPanel({ useResource, api, sessionFetch, refreshKey 
     return () => { listRequest.current?.abort(); unregister() }
   }, [guard, reload])
 
-  const list = index => guard ? { value: null, error: '', ...lists?.[index], refresh: reload } : null
+  const list = index => guard ? { value: null, error: '', ...lists?.[index], refresh: reload, importReadBlocked } : null
   const boundUseResource = useCallback((path, key = 0, timeout, options) => useResource(path, key + signal + refreshKey, timeout, options), [useResource, signal, refreshKey])
   const types = boundUseResource('/admin/rebate-types')
   const categories = boundUseResource('/catalog?kind=categories')
@@ -971,7 +971,7 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
         onOpenFreightTab={async seed => { if (await guard.guardPolicyAction('打开客户商品运费')) { setFreightSeed(seed); setTab('freight') } }} />}
       {tab === 'general' && <GeneralRegion {...(GeneralRegion === 'fieldset'
         ? { className: 'rg-tier-fieldset', disabled: editingBlocked } : { inert: editingBlocked ? '' : undefined })}>
-        <GeneralPolicyPanel useResource={useResource} api={guardedApi} sessionFetch={sessionFetch} refreshKey={refreshKey} guard={guard}
+        <GeneralPolicyPanel useResource={useResource} api={guardedApi} sessionFetch={sessionFetch} refreshKey={refreshKey} guard={guard} importReadBlocked={readBlocked}
         onOpenCustomerPolicy={async (product, options) => { if (!await guard.guardPolicyAction('按客户配置')) return
           setTarget(current => ({ customer: options?.clearCustomer ? null : current.customer, product, nonce: current.nonce + 1 })); setTab('customer') }} />
       </GeneralRegion>}

@@ -32,6 +32,13 @@ const [bundle] = await buildPages(['pages-smoke.render.jsx'])
 const ui = await import(bundle)
 after(stop)
 
+test('import read lock replaces inert list retry with page-top recovery guidance', () => {
+  const locked = ui.renderRuleReadError(true)
+  assert.match(locked, /请使用页顶的「重试读取规则」恢复读取后再编辑/)
+  assert.doesNotMatch(locked, /<button/)
+  assert.match(ui.renderRuleReadError(), /<button[^>]*>重试<\/button>/)
+})
+
 test('advanced settings preserve inherited defaults without Object.hasOwn', async () => {
   const native = ui.renderZhibangSettings()
   assert.match(native, /value="inherit" selected="">使用默认或启动配置/)
