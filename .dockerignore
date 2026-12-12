@@ -17,4 +17,5 @@ docs
 mock
 scripts/*
 !scripts/check-manual-package.mjs
+!scripts/manual-static-vectors.json
 *.md

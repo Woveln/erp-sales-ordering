@@ -4,6 +4,16 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { MANUAL_STATIC_CASES, assertManualAliasVectors, checkManualPackage, unsafeStaticPath } from './check-manual-package.mjs'
 
+test('Docker 构建上下文仅放行手册包校验所需的两个 scripts 文件', async () => {
+  const ignore = await readFile(new URL('../.dockerignore', import.meta.url), 'utf8')
+  const scriptRules = ignore.split(/\r?\n/).map(line => line.trim()).filter(line => /^!?scripts\//.test(line))
+  assert.deepEqual(scriptRules, [
+    'scripts/*',
+    '!scripts/check-manual-package.mjs',
+    '!scripts/manual-static-vectors.json',
+  ])
+})
+
 test('静态向量覆盖深层编码、字面百分号、非法编码及 Windows 别名', () => {
   assertManualAliasVectors()
   assert.deepEqual(MANUAL_STATIC_CASES.filter(vector => vector.layers).map(vector => vector.layers), [8, 9, 12, 64])
