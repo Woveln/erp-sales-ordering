@@ -1876,7 +1876,7 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
               <ZhibangSettings useResource={protectedResource} api={api} />
             </div>
             : <ZhibangSettings useResource={protectedResource} api={api} />)}
-          {pageKey === 'help' && <HelpManual identity={identity} />}
+          {pageKey === 'help' && <HelpManual identity={identity} sessionEpoch={session?.epoch} />}
         </div></div>
         <footer className="app-footer">
           <span>原点销售开单</span>

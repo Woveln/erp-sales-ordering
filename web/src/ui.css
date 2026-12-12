@@ -38,17 +38,22 @@
 .form-grid > .business-type-notice { margin: 0; }
 
 /* ---------- 使用手册 ---------- */
-.help-manual { display: grid; gap: 1.5rem; max-inline-size: 72rem; margin-inline: auto; }
-.manual-topics { display: grid; gap: 0.75rem; padding: var(--card-space); }
-.manual-topics h2 { color: var(--muted); font-size: 0.8125rem; }
-.manual-topic-options { display: flex; flex-wrap: wrap; gap: 0.625rem; }
+.help-manual { display: grid; grid-template-columns: 14rem minmax(0, 1fr); align-items: start; gap: var(--section-gap); min-inline-size: 0; inline-size: 100%; margin-inline: auto; }
+.manual-topics { display: grid; gap: 0.75rem; min-inline-size: 0; padding: 1rem; position: sticky; inset-block-start: 1rem; max-block-size: calc(100svh - 3rem); overflow-y: auto; }
+.manual-topics h2, .manual-topic-group h3 { color: var(--muted); font-size: 0.8125rem; }
+.manual-directory { display: grid; gap: 1.25rem; }
+.manual-directory-toggle { display: none; }
+.manual-topic-group { display: grid; gap: 0.5rem; min-inline-size: 0; }
+.manual-topic-options { display: grid; gap: 0.5rem; }
 .manual-topic-button {
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
   min-block-size: var(--control-height);
-  padding: 0.625rem 0.875rem;
+  inline-size: 100%;
+  min-inline-size: 0;
+  padding: 0.625rem 0.75rem;
   border: 1px solid var(--border);
   border-radius: var(--control-radius);
   background: var(--surface);
@@ -56,6 +61,7 @@
   font-size: 0.875rem;
   font-weight: 650;
   text-align: start;
+  overflow-wrap: anywhere;
 }
 .manual-topic-button:hover { border-color: var(--accent); }
 .manual-topic-button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-light); color: var(--accent); }
@@ -95,9 +101,19 @@
 .manual-preview .rg-dialog-body { display: flex; flex-direction: column; min-block-size: 0; padding: 0; overflow: hidden; }
 .manual-preview-scroll { flex: 1 1 auto; min-block-size: 0; overflow: auto; overscroll-behavior: contain; padding: 1rem; }
 .manual-preview-scroll:focus-visible { outline-offset: -3px; }
-.manual-preview-image { display: block; max-inline-size: none; block-size: auto; }
+.manual-preview-image { display: block; inline-size: 100%; max-inline-size: 100%; block-size: auto; }
+.manual-preview-image.is-original { inline-size: auto; max-inline-size: none; }
+.manual-session-note { color: var(--muted); font-size: 0.8125rem; line-height: 1.8; }
+.manual-preview .rg-dialog-foot { flex-wrap: wrap; }
 .manual-image-missing { margin: 0; padding: 2rem 1rem; border: 1px dashed var(--border); border-radius: var(--control-radius); background: var(--surface-subtle); color: var(--muted); font-size: 0.875rem; text-align: center; }
 @media (max-width: 47.99rem) {
+  .help-manual { grid-template-columns: minmax(0, 1fr); }
+  .manual-topics { position: static; max-block-size: none; }
+  .manual-directory-title { display: none; }
+  .manual-directory-toggle { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-block-size: var(--control-height); padding: 0; border: 0; background: transparent; color: var(--ink); text-align: start; overflow-wrap: anywhere; }
+  .manual-directory-toggle > span:nth-child(2) { flex: 1; color: var(--muted); font-size: 0.8125rem; }
+  .manual-directory:not(.is-open) { display: none; }
+  .manual-directory { max-block-size: 55svh; overflow-y: auto; }
   .manual-topic-button { inline-size: 100%; }
   .manual-step-copy, .manual-topics { padding: 1rem; }
   .manual-figure { padding: 0 1rem 1rem; }
