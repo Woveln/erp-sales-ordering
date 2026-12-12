@@ -70,7 +70,11 @@ test('常用输入可新增同品搭赠和显式零返利；删除与清空分�
 test('组合返利、拆分/多档/异品、停用或有效期及阻断规则交给行详情', () => {
   for (const rebates of [[rebate(), rebate({ type_id: 2 })], [rebate({ unit_id: 9 })], [rebate({ ends_on: '2026-12-31' })]]) {
     const snapshot = policySnapshot({ rebates })
-    assert.equal(quickRebate(policyDraft(snapshot), snapshot), null)
+    const draft = policyDraft(snapshot)
+    assert.equal(quickRebate(draft, snapshot), null)
+    assert.equal(changeQuickRebate(draft, snapshot, '2'), draft)
+    assert.equal(changeQuickRebateMethod(draft, snapshot, 'unit'), draft)
+    assert.equal(diffPolicy(snapshot, { ...draft, freight: { value: '1' } }).body.rebates, undefined)
   }
   const tier = gift().tiers[0]
   for (const rule of [gift({ no_auto_gift: true }), gift({ enabled: false }), gift({ starts_on: '2026-01-01' }),

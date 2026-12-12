@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { FreightManagement } from './freight-management.jsx'
 import { FreightImportDialog } from './freight-import.jsx'
@@ -266,7 +266,8 @@ function useVisibleProductDetails(api, customerId, ids) {
             })
           if (controller.signal.aborted) return
           const product = details.find(item => String(item.id) === id)
-          const choice = product ? { label: product.name, code: product.code, model: product.model, unit: product.unit } :
+          const choice = product ? { label: product.name, code: product.code, model: product.model,
+            unit: product.unit, unit_id: product.unit_id, units: product.units } :
             (await get('/catalog', { kind: 'products', search: id, selected: id })).find(item => String(item.id) === id)
           if (controller.signal.aborted) return
           completed.current.add(id)
@@ -283,13 +284,16 @@ function useVisibleProductDetails(api, customerId, ids) {
   return choices
 }
 
-export function PolicyGridRow({ number, product, model, state, busy, expanded, onToggle, onEdit, onSave, onRemove }) {
+export function PolicyGridRow({ number, product, model, state, busy, expanded, rebateScopeHintId, onToggle, onEdit, onSave, onRemove }) {
   const { baseline, draft } = state
   const diff = diffPolicy(baseline, draft)
   const locked = busy || state.phase !== 'ready'
   const rebate = quickRebate(draft, baseline), gift = quickGift(draft, product.id)
   const identity = productIdentity(product)
-  const rebateUnit = '元/' + (identity.unit || '销售单位')
+  const onlyUnit = product.units?.length === 1 ? product.units[0] : null
+  const onlyUnitName = onlyUnit?.name?.trim()
+  const singleUnit = onlyUnitName && (product.unit_id ? onlyUnit.unit_id === product.unit_id : onlyUnitName === identity.unit)
+  const rebateUnit = '元/' + (singleUnit ? onlyUnitName : '销售单位')
   const statuses = [...baseline.rebates, ...(baseline.gift ? [baseline.gift] : [])].map(rule => ruleStateText(rule))
   const foldedState = statuses.some(status => status !== statuses[0]) ? '状态混合' : statuses[0]
   const status = state.phase === 'conflict' ? '待核对' : state.phase === 'saving' ? '保存中' :
@@ -310,7 +314,7 @@ export function PolicyGridRow({ number, product, model, state, busy, expanded, o
         aria-label={label + ' 正常返利（' + (rebate.method === 'unit' ? rebateUnit : '%') + '）'}
         placeholder="未设" disabled={locked} value={rebate.value}
         onChange={event => { const value = event.target.value; onEdit(next => changeQuickRebate(next, baseline, value)) }} />
-        <select aria-label={label + ' 返利方式'} value={rebate.method} disabled={locked}
+        <select aria-label={label + ' 返利方式'} aria-describedby={rebateScopeHintId} value={rebate.method} disabled={locked}
           onChange={event => { const method = event.target.value; onEdit(next => changeQuickRebateMethod(next, baseline, method)) }}>
           <option value="unit">{rebateUnit}</option><option value="rate">%</option>
         </select></div>
@@ -355,6 +359,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
   const [page, setPage] = useState(0)
   const [expanded, setExpanded] = useState(null)
   const [locate, setLocate] = useState(null)
+  const rebateScopeHintId = useId()
   const splitTypes = useGiftSplitTypes(api)
   latestSplit.current = splitTypes
   const sourceKey = refreshKey + sourceRevision
@@ -456,7 +461,9 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
       onBack={onCloseAll} onSaved={rebateAll.refresh} />}
     <section className="card policy-grid-card" aria-labelledby="policy-grid-title">
       <div className="policy-grid-toolbar">
-        <div><h2 id="policy-grid-title">商品明细</h2><p className="muted">全部商品返利：{allRebateLabel}　·　{items.length} 项商品</p></div>
+        <div><h2 id="policy-grid-title">商品明细</h2><p className="muted">全部商品返利：{allRebateLabel}　·　{items.length} 项商品</p>
+          {visible.length > 0 && <p id={rebateScopeHintId} className="muted">快捷定额按实际销售单位计，适用全部单位。指定单位请展开本行设置。</p>}
+        </div>
         <CatalogSelect useResource={useResource} kind="products" label="添加或定位商品" disabled={blocked} onChange={addProduct} />
       </div>
       {loadState.error && <LoadError message={loadState.error} onRetry={retry} />}
@@ -486,7 +493,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
           const feedback = state.phase !== 'ready' || state.notice || Object.keys(state.errors).length > 0
           return <Fragment key={product.id}>
             <PolicyGridRow number={visiblePage * POLICY_PAGE_SIZE + index + 1} product={product} model={product.model}
-              busy={blocked} state={state} expanded={isOpen} onEdit={edit} onSave={save}
+              busy={blocked} state={state} expanded={isOpen} rebateScopeHintId={rebateScopeHintId} onEdit={edit} onSave={save}
               onToggle={() => setExpanded(isOpen ? null : product.id)}
               onRemove={() => { controller.dispose(); rows.current.delete(product.id); if (isOpen) setExpanded(null); publish() }} />
             {(feedback || isOpen) && <tr className="policy-grid-extra" role="row"><td role="cell" colSpan={10}>
