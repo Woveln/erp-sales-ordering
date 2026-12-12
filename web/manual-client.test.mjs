@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import { createManualLoader, fetchManualCatalog, narrowManualCatalog, validateManualCatalog } from './src/manual/client.js'
 import { manualIdentityKey } from './src/manual/index.js'
 import { createSessionController, createSessionFetch } from './src/session-refresh.js'
@@ -18,6 +19,20 @@ const assets = await loadManualAssets(registry)
 const catalog = identity => manualCatalogFixture(identity, registry, assets)
 const response = value => ({ ok: true, status: 200, json: async () => value })
 const flush = () => new Promise(resolve => setImmediate(resolve))
+const hangUntilAbort = signal => new Promise((resolve, reject) => {
+  if (signal.aborted) reject(signal.reason)
+  else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+})
+
+const manualRequestOver = (session, transport) => {
+  const sessionFetch = createSessionFetch(session, transport)
+  // 与 main.jsx 的 manualRequest 同形：正文读取留在 consume 内，组合信号才能覆盖到 body。
+  return (path, options) => sessionFetch(path.slice('/api'.length), options, async response => {
+    if (!response.ok) return response
+    const body = await response.json()
+    return { ok: true, status: response.status, json: async () => body }
+  })
+}
 
 for (const mode of browserModes) {
   test(`manual loading and account switch (${mode})`, async () => {
@@ -213,22 +228,6 @@ const withSignalAny = async (any, run) => {
     else delete AbortSignal.any
   }
 }
-const { getEventListeners } = await import('node:events')
-const hangUntilAbort = signal => new Promise((resolve, reject) => {
-  if (signal.aborted) reject(signal.reason)
-  else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
-})
-
-const manualRequestOver = (session, transport) => {
-  const sessionFetch = createSessionFetch(session, transport)
-  // 与 main.jsx 的 manualRequest 同形：正文读取留在 consume 内，组合信号才能覆盖到 body。
-  return (path, options) => sessionFetch(path.slice('/api'.length), options, async response => {
-    if (!response.ok) return response
-    const body = await response.json()
-    return { ok: true, status: response.status, json: async () => body }
-  })
-}
-
 test('without AbortSignal.any an aborted manual request rejects instead of waiting for the deadline', () => withSignalAny(undefined, async () => {
   assert.equal(AbortSignal.any, undefined)
   const controller = new AbortController()
