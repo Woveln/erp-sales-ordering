@@ -6,8 +6,8 @@ export default {
     steps: [
       {
         key: 'customer', gate: 'manage-rules', title: '设置客户专属搭赠',
-        text: '在「优惠与规则 → 按客户配置」选择客户，点「选择商品配置」并选择销售商品。在「客户商品搭赠」填写买入门槛、赠品和双方单位；选择「每满门槛赠一次」时，可限制单订单最多触发次数。点「保存设置」，本次返利、搭赠与运费改动一并保存。',
-        image: { stem: 'gift-rules-01-customer', gate: 'rules-admin-image', alt: '客户专属档位：每满10件送2件山禾脆饼，单订单最多触发3次。', width: 1440, height: 900 },
+        text: '在「优惠与规则 → 按客户配置」选客户，用「添加或定位商品」找销售商品。简单搭赠可直接填写行内买入和赠送数量；异品、多档、指定单位、循环赠等请点该行「展开」，在「客户商品搭赠」填写。选择「每满门槛赠一次」时，可限制单订单最多触发次数。点行内「保存」或展开区「保存本行」，一并提交该商品的返利、搭赠和运费改动。',
+        image: { stem: 'gift-rules-01-customer', gate: 'rules-admin-image', alt: '客户商品搭赠设置为每满10件赠2件山禾脆饼，单订单最多触发3次。', width: 1440, height: 900 },
       },
       {
         key: 'general', gate: 'manage-rules', title: '设置通用商品搭赠',
@@ -16,8 +16,8 @@ export default {
       },
       {
         key: 'block', gate: 'manage-rules', title: '关闭指定客户商品的自动搭赠',
-        text: '在客户与指定商品的配置中选择「不自动搭赠」，保持规则启用并保存。该约定生效时，关闭这个客户购买此商品的自动搭赠；停用、删除或超出有效期后，通用档位恢复适用。',
-        image: { stem: 'gift-rules-03-block', gate: 'rules-admin-image', alt: '客户商品搭赠已选「不自动搭赠」并启用，保存结果显示在下方。', width: 1440, height: 900 },
+        text: '展开该商品行，在「客户商品搭赠」选择「不自动搭赠」，保持规则启用并保存本行。该约定生效时，关闭这个客户购买此商品的自动搭赠；停用、删除或超出有效期后，通用档位恢复适用。',
+        image: { stem: 'gift-rules-03-block', gate: 'rules-admin-image', alt: '展开的商品行中，客户商品搭赠已选「不自动搭赠」并启用。', width: 1440, height: 900 },
       },
     ],
     tips: [

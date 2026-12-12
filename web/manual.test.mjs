@@ -218,3 +218,26 @@ test('sharedImageCases 保留原权限文字，缺背景权限没有alt或图片
     if (!sample.imageVisible) assert.ok(!JSON.stringify(catalog).includes(sample.stem), sample.name)
   }
 })
+
+test('逐行配置镜头保留独立授权，员工仍可查看拆分结果', async () => {
+  const registry = await loadManualTopics()
+  const assets = await loadManualAssets(registry)
+  const adminImages = [
+    'gift-rules-01-customer', 'gift-rules-03-block',
+    'gift-split-01-entry', 'gift-split-02-config', 'gift-split-03-saved',
+  ]
+  const maintenanceImages = ['rebate-rules-02-all', 'rebate-rules-03-product', 'freight-01-set']
+  const imagesFor = identity => manualCatalogFixture(identity, registry, assets).images
+  const full = imagesFor(admin)
+  const maintenance = imagesFor({ ...admin, can_open_order: false })
+  const employee = imagesFor(staff)
+  const buyer = imagesFor(customer)
+  for (const stem of [...adminImages, ...maintenanceImages]) {
+    assert.match(full[stem], new RegExp(`^/manual/${stem}\\.[a-f0-9]{12}\\.png$`))
+    assert.equal(Object.hasOwn(maintenance, stem), maintenanceImages.includes(stem))
+    assert.equal(Object.hasOwn(employee, stem), false)
+    assert.equal(Object.hasOwn(buyer, stem), false)
+  }
+  assert.ok(employee['gift-split-04-order'])
+  assert.ok(employee['gift-split-05-detail'])
+})
