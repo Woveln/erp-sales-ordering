@@ -2380,7 +2380,7 @@ test('only normal business type lines earn rebate and gifts on the contract', {
 // 顺带覆盖堆叠、门槛未达走通用、停用恢复、不自动搭赠阻断和选项拒绝的同批原子性。
 test('unified customer policy writes rebate, split gift and freight in one transaction', {
   skip: skipFullRun,
-}, async () => {
+}, async t => {
   // 一个账号覆盖两件事：mock 既是本地管理员（组合保存要管理员），也有智邦合同写入权限。
   // 登录接口限制每分钟 30 次，全量套件跑得快时最后几个用例可能撞上 429，这里短暂退避重试。
   let login = null
@@ -2624,6 +2624,47 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     current = await api('/quote', orderInput(10))
     assert.equal(current.rebate_cents, 1840)
     assert.deepEqual(current.lines.filter(line => line.gift).map(line => line.policy), ['买 10 箱赠 2 箱'])
+
+    const [catalogProduct] = await api('/products?customer_id=1&product_id=1')
+    assert.equal(catalogProduct.id, 1)
+    assert.equal(catalogProduct.unit, '箱')
+    const previousRebate = rebateStamp
+    const fixed = await putPolicy({ product_id: 1,
+      rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: previousRebate,
+        value: { ...rebateValue(0), per_unit_cents: 200 } }] })
+    assert.equal(fixed.status, 200, JSON.stringify(fixed.body))
+    const fixedRule = fixed.body.rebates[0].rule
+    rebateStamp = stamp(fixedRule)
+    assert.equal(fixedRule.id, previousRebate.id)
+    assert.equal(fixedRule.version, previousRebate.version + 1)
+    assert.equal(fixedRule.rate_bps, 0)
+    assert.equal(fixedRule.per_unit_cents, 200)
+    const fixedRules = await adminApi('/admin/rebate-rules?scope=customer_product&customer_id=1&product_id=1')
+    assert.equal(fixedRules.length, 1)
+    assert.deepEqual(stamp(fixedRules[0]), rebateStamp)
+    assert.equal(fixedRules[0].unit_id, null)
+    assert.equal(fixedRules[0].rate_bps, 0)
+    assert.equal(fixedRules[0].per_unit_cents, 200)
+
+    const sale = { product_id: 1, quantity: 10, business_type: '正常' }
+    const invalidUnit = await api('/quote', orderInput(10, [{ ...sale, unit_id: 6 }]))
+    assert.deepEqual(invalidUnit.line_errors, [{ index: 0, product_id: 1,
+      code: 'unit_unknown', message: '所选单位不在该商品的销售单位中' }])
+    assert.deepEqual(invalidUnit.lines, [])
+    assert.equal(invalidUnit.rebate_cents, 0)
+
+    const validUnit = await api('/quote', orderInput(10, [{ ...sale, unit_id: catalogProduct.unit_id || undefined }]))
+    assert.deepEqual(validUnit.line_errors ?? [], [])
+    const salesLines = validUnit.lines.filter(line => !line.gift)
+    const giftLines = validUnit.lines.filter(line => line.gift)
+    assert.deepEqual(salesLines.map(line => [line.product_id, line.unit, line.unit_id, line.quantity, line.rebate_cents]),
+      [[1, '箱', catalogProduct.unit_id || undefined, 10, 2000]])
+    assert.deepEqual(giftLines.map(line => [line.unit, line.quantity, line.price_cents, line.rebate_cents ?? 0]),
+      [['箱', 2, 0, 0]])
+    assert.equal(validUnit.rebate_cents, 2000)
+    t.diagnostic(`原聚合商品销售单位 ${catalogProduct.unit}，默认单位 ID ${catalogProduct.unit_id ?? '未返回'}，` +
+      `销售单位字典 ${JSON.stringify(catalogProduct.units ?? [])}；显式单位 6 返回 ${invalidUnit.line_errors[0].code}` +
+      `、${invalidUnit.lines.length} 条明细、返利 ${invalidUnit.rebate_cents} 分；有效单位返利 ${validUnit.rebate_cents} 分。`)
   } finally {
     if (rebateStamp) {
       const removedRebate = await putPolicy({
