@@ -11,6 +11,7 @@ export default {
         text: '在「开销售单」选好客户，按需添加商品，点结算区「保存草稿」。看到「草稿已保存」后，右上角「草稿箱」会更新数量。草稿尚未提交，不会生成待处理订单。',
         image: {
           stem: 'drafts-01-save',
+          gate: 'submit-contract',
           alt: '新单已选择客户和一行商品，结算区显示保存草稿，右上角显示草稿箱入口',
           width: 1440,
           height: 1160,

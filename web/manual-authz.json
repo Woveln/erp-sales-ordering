@@ -341,13 +341,15 @@
     "orders-04-review": "order-review-image",
     "orders-05-return": "edit-returned",
     "orders-06-lookup": "order-lookup-image",
+    "drafts-01-save": "submit-contract",
     "prices-01-search": "open-order",
-    "prices-02-sync": "admin-price-sync",
+    "prices-02-sync": "rules-maintenance-image",
     "rebate-report-01-month": "open-order",
     "rebate-report-02-expand": "open-order",
     "gift-report-01-source": "open-order",
     "gift-report-02-lines": "open-order",
     "gift-split-04-order": "open-order",
+    "gift-split-05-detail": "open-order",
     "gift-rules-01-customer": "rules-admin-image",
     "gift-rules-02-general": "rules-admin-image",
     "gift-rules-03-block": "rules-admin-image",
@@ -364,7 +366,12 @@
     "imports-01-rebate": "rules-maintenance-image",
     "imports-02-gift": "rules-maintenance-image",
     "imports-03-preview": "rules-maintenance-image",
-    "imports-04-result": "rules-maintenance-image"
+    "imports-04-result": "rules-maintenance-image",
+    "personnel-01-role": "rules-maintenance-image",
+    "personnel-02-bind": "rules-maintenance-image",
+    "personnel-03-list": "rules-maintenance-image",
+    "settings-01-address": "rules-maintenance-image",
+    "settings-02-advanced": "rules-maintenance-image"
   },
   "shotHeights": {
     "gift-split-02-config": 1160,
@@ -1717,6 +1724,110 @@
       ],
       "topicIds": [],
       "giftSplit": null
+    }
+  ],
+  "sharedImageCases": [
+    {
+      "name": "draft-no-submit-keeps-text",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": true
+      },
+      "topicId": "drafts",
+      "stepKey": "save",
+      "stem": "drafts-01-save",
+      "stepVisible": true,
+      "imageVisible": false
+    },
+    {
+      "name": "draft-submit-with-image",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": true,
+        "can_submit_contract": true
+      },
+      "topicId": "drafts",
+      "stepKey": "save",
+      "stem": "drafts-01-save",
+      "stepVisible": true,
+      "imageVisible": true
+    },
+    {
+      "name": "sync-admin-no-rules-keeps-text",
+      "identity": {
+        "role": "admin",
+        "staff": true,
+        "can_open_order": false,
+        "can_manage_rules": false,
+        "can_view_rebates": true,
+        "can_manage_personnel": true,
+        "can_manage_settings": true,
+        "can_use_manual_terms": true,
+        "can_submit_contract": true,
+        "can_lookup_contract": true
+      },
+      "topicId": "prices",
+      "stepKey": "sync",
+      "stem": "prices-02-sync",
+      "stepVisible": true,
+      "imageVisible": false
+    },
+    {
+      "name": "sync-local-admin-with-image",
+      "identity": {
+        "role": "admin",
+        "staff": true,
+        "can_open_order": false,
+        "can_manage_rules": true,
+        "can_view_rebates": true,
+        "can_manage_personnel": true,
+        "can_manage_settings": true,
+        "can_use_manual_terms": true,
+        "can_submit_contract": true,
+        "can_lookup_contract": true
+      },
+      "topicId": "prices",
+      "stepKey": "sync",
+      "stem": "prices-02-sync",
+      "stepVisible": true,
+      "imageVisible": true
+    },
+    {
+      "name": "sync-staff-no-step",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": true
+      },
+      "topicId": "prices",
+      "stepKey": "sync",
+      "stem": "prices-02-sync",
+      "stepVisible": false,
+      "imageVisible": false
+    },
+    {
+      "name": "customer-no-internal-image",
+      "identity": {
+        "role": "customer",
+        "staff": false,
+        "can_open_order": true
+      },
+      "topicId": "drafts",
+      "stepKey": "save",
+      "stem": "drafts-01-save",
+      "stepVisible": false,
+      "imageVisible": false
+    },
+    {
+      "name": "anonymous-no-image",
+      "identity": null,
+      "topicId": "drafts",
+      "stepKey": "save",
+      "stem": "drafts-01-save",
+      "stepVisible": false,
+      "imageVisible": false
     }
   ]
 }

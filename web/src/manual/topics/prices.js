@@ -34,6 +34,7 @@ export default {
         gate: 'admin-price-sync',
         image: {
           stem: 'prices-02-sync',
+          gate: 'rules-maintenance-image',
           alt: '立即同步完成，显示解析一个方案、零条跳过及更新后的价格列表',
           width: 1440,
           height: 900,

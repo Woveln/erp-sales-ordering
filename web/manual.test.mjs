@@ -7,6 +7,7 @@ import { loadManualAssets } from './manual-assets.mjs'
 import { canSeeNavItem, pageTabs, visibleNavigationPages } from './src/navigation.js'
 import { manualGateFromTable, manualNavigationFromTable, validateManualAuthz } from './manual-authorization.mjs'
 import { manualShotHeight } from './manual-shots.mjs'
+import { manualCatalogFixture } from './manual-contract.helper.mjs'
 
 const admin = { role: 'admin', staff: true, username: '沈禾', can_open_order: true,
   can_manage_rules: true, can_view_rebates: true, can_manage_personnel: true, can_manage_settings: true,
@@ -98,12 +99,9 @@ test('identity/session/capability changes reset the manual instance and stale se
   assert.equal(resolveManualTopic('orders', [], {}), null)
 })
 
-test('customer fallback is atomic and no-open preserves only personal order instructions', () => {
-  const full = manualTopicsFor(customer, [])
-  assert.equal(full[0].id, 'customer-guide')
-  assert.equal(full[0].steps.length, 2)
-  const readOnly = manualTopicsFor({ ...customer, can_open_order: false }, [])
-  assert.deepEqual(readOnly[0].steps.map(item => item.key), ['orders'])
+test('no inline fallback remains and customer topics still have atomic delivery', () => {
+  assert.deepEqual(manualTopicsFor(customer), [])
+  assert.deepEqual(manualTopicsFor(admin), [])
   assert.throws(() => validateManualTopics(topics.filter(topic => topic.id === 'customer-buy')), /双专题/)
 })
 
@@ -186,4 +184,17 @@ test('图片和图注按独立交集收窄，规则文字保留；三张长表�
   const illegal = structuredClone(authz)
   illegal.gates.internal.all = ['internal']
   assert.throws(() => validateManualAuthz(illegal), /循环/)
+})
+
+test('sharedImageCases 保留原权限文字，缺背景权限没有alt或图片映射', async () => {
+  const registry = await loadManualTopics()
+  const assets = await loadManualAssets(registry)
+  for (const sample of authz.sharedImageCases) {
+    const catalog = manualCatalogFixture(sample.identity, registry, assets)
+    const step = catalog.topics.find(topic => topic.id === sample.topicId)?.steps.find(step => step.key === sample.stepKey)
+    assert.equal(Boolean(step), sample.stepVisible, sample.name)
+    assert.equal(Boolean(step?.image), sample.imageVisible, sample.name)
+    assert.equal(Object.hasOwn(catalog.images, sample.stem), sample.imageVisible, sample.name)
+    if (!sample.imageVisible) assert.ok(!JSON.stringify(catalog).includes(sample.stem), sample.name)
+  }
 })

@@ -115,6 +115,11 @@ async function sessionFetch(path, options = {}) {
   return fetch('/api' + path, init)
 }
 
+// 手册客户端使用完整同源路径，仍经过会话 epoch/401 边界而非独立裸 fetch。
+function manualRequest(path, options) {
+  return sessionFetch(path.slice('/api'.length), options)
+}
+
 async function api(path, data, method = data === undefined ? 'GET' : 'POST', options = {}) {
   const epoch = sessionController?.getSnapshot().epoch
   const res = await sessionFetch(path, {
@@ -1876,7 +1881,7 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
               <ZhibangSettings useResource={protectedResource} api={api} />
             </div>
             : <ZhibangSettings useResource={protectedResource} api={api} />)}
-          {pageKey === 'help' && <HelpManual identity={identity} sessionEpoch={session?.epoch} />}
+          {pageKey === 'help' && <HelpManual identity={identity} sessionEpoch={session?.epoch} request={manualRequest} />}
         </div></div>
         <footer className="app-footer">
           <span>原点销售开单</span>

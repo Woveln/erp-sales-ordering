@@ -1,20 +1,44 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Modal } from './rebate-gift-rules.jsx'
-import { manualGroupsFor, manualIdentityKey, manualTopicsFor, resolveManualTopic } from './manual/index.js'
+import { manualGroupsFor, manualIdentityKey, resolveManualTopic } from './manual/index.js'
+import { createManualLoader, manualImageFromCatalog, manualMayLoad, narrowManualCatalog } from './manual/client.js'
 export { MANUAL_TOPICS, manualAudience, manualTopicsFor } from './manual/index.js'
 
-const assets = typeof __MANUAL_ASSETS__ === 'undefined' ? {} : __MANUAL_ASSETS__
-export const manualImageSource = stem => assets[stem] ?? null
+export const manualImageSource = (stem, catalog) => manualImageFromCatalog(catalog, stem)
 const missingImageText = '示意图暂不可用，按上方文字步骤操作即可。'
+const emptyCatalog = { topics: [], images: {} }
 
-export function HelpManual({ identity, sessionEpoch = '', initialTopicId = null }) {
-  return <ManualLibrary key={manualIdentityKey(identity, sessionEpoch)} identity={identity}
-    initialTopicId={initialTopicId} />
+export function HelpManual({ identity, sessionEpoch = '', initialTopicId = null, request }) {
+  return <ManualRequest key={manualIdentityKey(identity, sessionEpoch)} identity={identity} sessionEpoch={sessionEpoch}
+    initialTopicId={initialTopicId} request={request} />
 }
 
-function ManualLibrary({ identity, initialTopicId }) {
+function ManualContact() {
+  return <section className="card manual-contact"><h2>使用帮助</h2>
+    <p>当前没有可显示的内容。如需帮助，请联系对应业务员。</p></section>
+}
+
+function ManualRequest({ identity, sessionEpoch, initialTopicId, request }) {
+  const [resource, setResource] = useState({ phase: 'loading', catalog: null, error: '' })
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    const loader = createManualLoader({ request, onChange: setResource })
+    void loader.load(identity, sessionEpoch)
+    return () => loader.dispose()
+  }, [request, attempt])
+  if (!manualMayLoad(identity)) return <ManualContact />
+  if (resource.phase === 'error') return <section className="card manual-contact"><h2>使用帮助</h2>
+    <p role="alert">{resource.error}</p><button type="button" className="button secondary"
+      onClick={() => setAttempt(value => value + 1)}>重新加载</button></section>
+  if (resource.phase !== 'ready') return <section className="card manual-contact" aria-busy="true"><h2>使用帮助</h2>
+    <p role="status">正在加载使用说明…</p></section>
+  return <ManualContent identity={identity} initialTopicId={initialTopicId} catalog={resource.catalog} />
+}
+
+export function ManualContent({ identity, initialTopicId, catalog = emptyCatalog }) {
   const id = useId()
-  const topics = manualTopicsFor(identity)
+  const safeCatalog = narrowManualCatalog(identity, catalog)
+  const topics = safeCatalog.topics
   const groups = manualGroupsFor(identity, topics)
   const [selectedId, setSelectedId] = useState(initialTopicId)
   const [directoryOpen, setDirectoryOpen] = useState(false)
@@ -31,8 +55,7 @@ function ManualLibrary({ identity, initialTopicId }) {
     heading.current?.focus({ preventScroll: true })
     moved.current = false
   }, [selectedId])
-  if (!topic) return <section className="card manual-contact"><h2>使用帮助</h2>
-    <p>当前没有可显示的内容。如需帮助，请联系对应业务员。</p></section>
+  if (!topic) return <ManualContact />
   function selectTopic(next) {
     setPreviewStem(null)
     setDirectoryOpen(false)
@@ -70,8 +93,8 @@ function ManualLibrary({ identity, initialTopicId }) {
             <h3><span className="manual-step-number">步骤 {index + 1}</span><span aria-hidden="true"> · </span>{step.title}</h3>
             <p>{step.text}</p>
           </div>
-          {step.image && <ManualFigure image={step.image} eager={index === topic.steps.findIndex(item => item.image)}
-            onPreview={() => setPreviewStem(step.image.stem)} />}
+          {step.image && <ManualFigure key={step.image.stem} image={step.image} catalog={safeCatalog}
+            eager={index === topic.steps.findIndex(item => item.image)} onPreview={() => setPreviewStem(step.image.stem)} />}
         </li>)}
       </ol>
       {topic.tips?.length > 0 && <section className="manual-tips">
@@ -82,12 +105,12 @@ function ManualLibrary({ identity, initialTopicId }) {
       {topic.contact && <p className="card manual-contact">{topic.contact}</p>}
       <p className="manual-session-note">使用右上角的「退出登录」结束使用；登录状态失效后，请重新登录。如需帮助，请联系对应业务员。</p>
     </article>
-    {preview && <ManualImagePreview key={preview.image.stem} step={preview} onClose={() => setPreviewStem(null)} />}
+    {preview && <ManualImagePreview key={preview.image.stem} step={preview} catalog={safeCatalog} onClose={() => setPreviewStem(null)} />}
   </div>
 }
 
-function ManualFigure({ image, eager, onPreview }) {
-  const src = manualImageSource(image.stem)
+function ManualFigure({ image, catalog, eager, onPreview }) {
+  const src = manualImageSource(image.stem, catalog)
   const [failed, setFailed] = useState(false)
   return <figure className="manual-figure">{src && !failed
     ? <button type="button" className="manual-image-button" aria-haspopup="dialog"
@@ -99,10 +122,10 @@ function ManualFigure({ image, eager, onPreview }) {
     : <p className="manual-image-missing" role="note">{missingImageText}</p>}</figure>
 }
 
-export function ManualImagePreview({ step, onClose }) {
+export function ManualImagePreview({ step, catalog, onClose }) {
   const [original, setOriginal] = useState(false)
   const [failed, setFailed] = useState(false)
-  const src = manualImageSource(step.image.stem)
+  const src = manualImageSource(step.image.stem, catalog)
   return <Modal title={step.title} description="可滚动查看完整画面，按 Esc 或点击关闭按钮返回。"
     className="manual-preview" onClose={onClose}
     footer={<><button type="button" className="button secondary" aria-pressed={!original}

@@ -29,10 +29,11 @@ export const MANUAL_SHOT_GATES = {
   'sales-entry-04-adjust': 'manual-terms', 'sales-entry-05-submit': 'submit-contract',
   'orders-01-filter': 'open-order', 'orders-02-detail': 'open-order', 'orders-03-progress': 'order-lookup-image',
   'orders-04-review': 'order-review-image', 'orders-05-return': 'edit-returned', 'orders-06-lookup': 'order-lookup-image',
-  'prices-01-search': 'open-order', 'prices-02-sync': 'admin-price-sync',
+  'drafts-01-save': 'submit-contract',
+  'prices-01-search': 'open-order', 'prices-02-sync': 'rules-maintenance-image',
   'rebate-report-01-month': 'open-order', 'rebate-report-02-expand': 'open-order',
   'gift-report-01-source': 'open-order', 'gift-report-02-lines': 'open-order',
-  'gift-split-04-order': 'open-order',
+  'gift-split-04-order': 'open-order', 'gift-split-05-detail': 'open-order',
   ...Object.fromEntries([
     'gift-rules-01-customer', 'gift-rules-02-general', 'gift-rules-03-block',
     'gift-split-01-entry', 'gift-split-02-config', 'gift-split-03-saved',
@@ -41,6 +42,7 @@ export const MANUAL_SHOT_GATES = {
     'rebate-rules-01-types', 'rebate-rules-02-all', 'rebate-rules-03-product', 'rebate-rules-04-general',
     'freight-01-set', 'freight-02-list', 'freight-03-adopt',
     'imports-01-rebate', 'imports-02-gift', 'imports-03-preview', 'imports-04-result',
+    'personnel-01-role', 'personnel-02-bind', 'personnel-03-list', 'settings-01-address', 'settings-02-advanced',
   ].map(stem => [stem, 'rules-maintenance-image'])),
 }
 
@@ -75,7 +77,8 @@ export function validateManualTopics(topics, { final = false, requireShots = fal
           if (customer || !allowed.includes(image.stem)) throw new Error('图片不属于固定镜头：' + image.stem)
           const requiredGate = MANUAL_SHOT_GATES[image.stem]
           if (requiredGate && (image.gate ?? step.gate) !== requiredGate) throw new Error('图片必须使用指定 gate：' + image.stem)
-          if (['rules-admin-image', 'rules-maintenance-image'].includes(requiredGate) && image.gate !== requiredGate) throw new Error('管理背景图必须独立使用 image.gate：' + image.stem)
+          if ((['rules-admin-image', 'rules-maintenance-image'].includes(requiredGate) || image.stem === 'drafts-01-save') && image.gate !== requiredGate) throw new Error('背景图必须独立使用 image.gate：' + image.stem)
+          if (image.stem === 'prices-02-sync' && step.gate !== 'admin-price-sync') throw new Error('同步说明必须保留 admin-price-sync gate')
           if (topic.id === 'gift-split' && /^gift-split-0[123]-/.test(image.stem) && variant.key !== 'rules') throw new Error('配置图只属于规则变体')
           if (image.width !== 1440 || image.height !== manualShotHeight(image.stem)) throw new Error('图片尺寸不符合契约：' + image.stem + ' 应为 1440×' + manualShotHeight(image.stem))
           text(image.alt, customer, '图片描述')

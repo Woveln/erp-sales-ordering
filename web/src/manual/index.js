@@ -28,8 +28,8 @@ export const MANUAL_CATALOG = Object.freeze([
   { id: 'customer-orders', page: 'orders', gate: 'customer' },
 ])
 
-const availableTopics = typeof __MANUAL_TOPICS__ === 'undefined' ? [] : __MANUAL_TOPICS__
-export const MANUAL_TOPICS = availableTopics
+// 专题正文只从 /api/manual 下发；保留空适配导出，不内联构建期回退。
+export const MANUAL_TOPICS = Object.freeze([])
 
 export function manualAudience(identity) {
   if (!identity || typeof identity !== 'object') return 'unknown'
@@ -78,20 +78,10 @@ export function manualTopicPage(id, identity) {
   return MANUAL_CATALOG.find(topic => topic.id === id)?.page ?? null
 }
 
-const customerFallback = {
-  id: 'customer-guide', title: '客户自助使用说明', intro: '从选购商品到查看进度，了解日常订货。',
-  steps: [
-    { key: 'buy', title: '选择商品并提交订单', text: '在「商品订购」选择商品与数量，核对信息后提交订单。', gate: 'customer-open-order' },
-    { key: 'orders', title: '查看订单进度与商品明细', text: '在「我的订单」随时查看订单进度与商品明细。' },
-  ], contact: '如有价格或订单疑问，请联系对应业务员。',
-}
-
-export function manualTopicsFor(identity, topics = availableTopics) {
+/** 构建/跨端检查用纯函数，调用者显式提供私有数据；浏览器不会导入专题源文件。 */
+export function manualTopicsFor(identity, topics = MANUAL_TOPICS) {
   const audience = manualAudience(identity)
   if (audience === 'unknown') return []
-  if (audience === 'customer' && !['customer-buy', 'customer-orders'].every(id => topics.some(topic => topic.id === id))) {
-    return [{ ...customerFallback, page: 'orders', steps: customerFallback.steps.filter(step => !step.gate || manualGateAllows(step.gate, identity)) }]
-  }
   return MANUAL_CATALOG.flatMap(entry => {
     if ((audience === 'customer') !== entry.id.startsWith('customer-')) return []
     if (!manualGateAllows(entry.gate, identity)) return []
