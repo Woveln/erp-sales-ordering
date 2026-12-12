@@ -10,7 +10,7 @@ export const MANUAL_SHOTS = Object.freeze({
   'gift-rules': ['customer', 'general', 'block'],
   'gift-split': ['entry', 'config', 'saved', 'order', 'detail'],
   freight: ['set', 'list', 'adopt'],
-  imports: ['rebate', 'gift', 'preview', 'result', 'receipt'],
+  imports: ['template', 'errors', 'preview', 'result', 'receipt'],
   personnel: ['role', 'bind', 'list'],
   settings: ['address', 'advanced'],
   'customer-buy': [], 'customer-orders': [],

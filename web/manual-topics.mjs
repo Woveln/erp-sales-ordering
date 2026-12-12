@@ -41,7 +41,7 @@ export const MANUAL_SHOT_GATES = {
   ...Object.fromEntries([
     'rebate-rules-01-types', 'rebate-rules-02-all', 'rebate-rules-03-product', 'rebate-rules-04-general',
     'freight-01-set', 'freight-02-list', 'freight-03-adopt',
-    'imports-01-rebate', 'imports-02-gift', 'imports-03-preview', 'imports-04-result', 'imports-05-receipt',
+    'imports-01-template', 'imports-02-errors', 'imports-03-preview', 'imports-04-result', 'imports-05-receipt',
     'personnel-01-role', 'personnel-02-bind', 'personnel-03-list', 'settings-01-address', 'settings-02-advanced',
   ].map(stem => [stem, 'rules-maintenance-image'])),
 }
