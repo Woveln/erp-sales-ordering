@@ -95,6 +95,7 @@ test('整商品一次写入多个单位、跨单位搭赠和共用字段，按�
   row.edit(draft => ({ ...draft, freight: { value: '1.25' }, remark: '模拟备注' }))
   assert.equal(await row.save(), true)
   const committed = row.getSnapshot()
+  assert.equal(committed.notice, '设置已保存')
   assert.deepEqual(writes[0].rebates.map(op => [op.unit_id, op.value.per_unit_cents, op.value.rate_bps]), [[6, 200, 0], [7, null, 350]])
   assert.deepEqual(committed.baseline.rebates.map(rule => rule.unit_id), [null, 7, 6])
   assert.equal(committed.baseline.rebates[0].rate_bps, 250)

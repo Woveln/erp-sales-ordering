@@ -28,11 +28,42 @@ const REFRESH_BACKOFF_ENV: &str = "SALES_CATALOG_REFRESH_BACKOFF_SECS";
 /// 连带取消真正在跑的重建任务。
 type RebuildResult = std::result::Result<Arc<Snapshot>, (StatusCode, String)>;
 
+#[derive(Default)]
 pub(super) struct ProductChoice {
     pub id: i64,
     pub code: String,
     pub name: String,
     pub unit: String,
+    pub default_unit_id: Option<i64>,
+    pub units: std::collections::BTreeMap<i64, String>,
+    pub gift_units: Option<std::collections::BTreeMap<i64, String>>,
+}
+
+impl From<super::Product> for ProductChoice {
+    fn from(product: super::Product) -> Self {
+        let default_unit_id = (product.unit_id > 0).then_some(product.unit_id);
+        let gift_units: std::collections::BTreeMap<_, _> = product
+            .units
+            .into_iter()
+            .filter(|unit| unit.unit_id > 0)
+            .map(|unit| (unit.unit_id, unit.name))
+            .collect();
+        let mut units = gift_units.clone();
+        if let Some(unit_id) = default_unit_id
+            && !product.unit.trim().is_empty()
+        {
+            units.entry(unit_id).or_insert_with(|| product.unit.clone());
+        }
+        Self {
+            id: product.id,
+            code: product.code,
+            name: product.name,
+            unit: product.unit,
+            default_unit_id,
+            units,
+            gift_units: Some(gift_units),
+        }
+    }
 }
 
 pub(super) struct Snapshot {
@@ -413,12 +444,7 @@ pub(super) async fn search(
                 .products(1, &[], "", super::catalog::CatalogRead::Cached)
                 .await?
                 .into_iter()
-                .map(|product| ProductChoice {
-                    id: product.id,
-                    code: product.code,
-                    name: product.name,
-                    unit: product.unit,
-                })
+                .map(ProductChoice::from)
                 .collect(),
         }),
         Catalog::Unconfigured => {

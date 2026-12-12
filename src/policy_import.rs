@@ -19,7 +19,7 @@ use std::{
 
 #[path = "policy_import_batch.rs"]
 mod batch;
-pub(super) use batch::{batch_status, close_batch, confirm, preview};
+pub(super) use batch::{batch_status, close_batch, confirm, preview, template};
 
 const MAX_CSV_BYTES: usize = 512 * 1024;
 const MAX_ROWS: usize = 1000;
@@ -814,30 +814,35 @@ mod tests {
                     code: "SP-2528".into(),
                     name: "原点商品".into(),
                     unit: "箱".into(),
+                    ..Default::default()
                 },
                 ProductChoice {
                     id: 2529,
                     code: "SP-2529".into(),
                     name: "赠品商品".into(),
                     unit: "箱".into(),
+                    ..Default::default()
                 },
                 ProductChoice {
                     id: 8001,
                     code: "SP-8001".into(),
                     name: "同名商品".into(),
                     unit: "箱".into(),
+                    ..Default::default()
                 },
                 ProductChoice {
                     id: 8002,
                     code: "SP-8002".into(),
                     name: "同名商品".into(),
                     unit: "箱".into(),
+                    ..Default::default()
                 },
                 ProductChoice {
                     id: 8003,
                     code: "SP-8003".into(),
                     name: "SP-8001".into(),
                     unit: "箱".into(),
+                    ..Default::default()
                 },
             ],
         }

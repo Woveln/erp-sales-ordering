@@ -4,10 +4,14 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 const REBATE_PATH: &str = "/api/admin/policy-import/rebate-rules";
 const GIFT_PATH: &str = "/api/admin/policy-import/gift-rules";
+const COMBINED_PATH: &str = "/api/admin/policy-import/customer-policies";
 const REBATE_HEADER: &str = "适用范围,客户类别,客户编号,客户名称,销售商品编号,销售商品名称,返利种类,返利方式,返利值,启用规则,生效日,截止日";
 const GIFT_HEADER: &str = "适用范围,客户编号,客户名称,销售商品编号,销售商品名称,自动搭赠安排,买入门槛,赠品商品编号,赠品商品名称,每档赠送数量,规则名称,赠送方式,单订单最多触发次数,启用规则,生效日,截止日";
 const ACCOUNT_HEADER: &str = "X-Policy-Expected-Account";
 const TEST_ADMIN: &str = "tester";
+
+#[path = "policy_import_combined_http_tests.rs"]
+mod combined;
 
 fn account_request(
     method: axum::http::Method,
@@ -214,7 +218,7 @@ async fn phased_import_validates_one_exact_account_header_after_permissions() {
         (&[&padded], &mismatch),
     ];
     let id = Uuid::new_v4();
-    for path in [REBATE_PATH, GIFT_PATH] {
+    for path in [REBATE_PATH, GIFT_PATH, COMBINED_PATH] {
         for (method, suffix) in [
             (Method::POST, "/preview".to_owned()),
             (Method::POST, "/confirm".to_owned()),

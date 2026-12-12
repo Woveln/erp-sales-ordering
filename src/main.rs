@@ -3818,6 +3818,10 @@ fn app_with_manuals(state: AppState, web: PathBuf, manuals: manual::Manuals) -> 
             post(policy_import::preview),
         )
         .route(
+            "/api/admin/policy-import/customer-policies/template",
+            get(policy_import::template),
+        )
+        .route(
             "/api/admin/policy-import/{kind}/confirm",
             post(policy_import::confirm),
         )

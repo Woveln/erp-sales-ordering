@@ -289,7 +289,7 @@ export function policyEditorReducer(state, action) {
       baseline.remark = action.response.remark
       draft.remark = baseline.remark?.remark ?? ''
     }
-    return { ...state, phase: 'ready', baseline, draft, errors: {}, notice: '设置已保存，已更新服务端权威基线。' }
+    return { ...state, phase: 'ready', baseline, draft, errors: {}, notice: '设置已保存' }
   }
   if (action.type === 'SAVE_ERROR' && state.phase === 'saving') return { ...state, phase: 'ready', errors: action.errors }
   return state
@@ -380,11 +380,27 @@ export function createPolicyActionGuard({ confirmDiscard = () => true } = {}) {
   }
 }
 
-/** Await active authorities once, then signal auxiliary/general lists without resetting editor generations. */
+/** Await active rule reads once, then invalidate auxiliary data without resetting editor generations. */
 export async function refreshImportedPolicies(guard, refreshLists) {
   const ok = await guard.reloadEditors({ discard: true })
   refreshLists()
   return ok
+}
+
+export async function readGeneralPolicyLists(api, signal) {
+  async function read(path) {
+    try {
+      const value = await api(path, undefined, 'GET', { signal, cache: 'no-store' })
+      if (!Array.isArray(value)) throw new Error('规则清单读取不完整，请重试。')
+      return { value, error: '' }
+    } catch (error) {
+      return { value: null, error: error.message || '规则清单读取失败，请重试。' }
+    }
+  }
+  return Promise.all([
+    read('/admin/rebate-rules?scope=category'),
+    read('/admin/gift-rules?scope=all'),
+  ])
 }
 
 /** Re-check before/after file awaits and immediately before POST; cancellation never calls commit. */

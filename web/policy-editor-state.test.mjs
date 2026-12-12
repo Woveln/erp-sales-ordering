@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createPolicyEditor, createPolicyState, policyEditorReducer, policySnapshot, policyDraft, rebateForm,
   diffPolicy, reconcilePolicy, createPolicyActionGuard, guardedPolicyImport, moneyCents,
-  persistedRebateRule, normalizeRebateDrafts } from './src/policy-editor-state.js'
+  persistedRebateRule, normalizeRebateDrafts, readGeneralPolicyLists, refreshImportedPolicies } from './src/policy-editor-state.js'
 import { browserModes, withMissingBrowserApis } from './browser-capabilities.helper.mjs'
 import { readPolicySnapshot } from './src/use-policy-editor.js'
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
@@ -15,6 +15,42 @@ const setup = async (options = {}) => {
   const e = createPolicyEditor({ contextKey: '1/product/2', read: async () => snapshot(), write: async () => ({}), ...options })
   await e.reload(); return e
 }
+
+test('通用列表读取跟随导入锁，失败不变成空列表，重试仅重新读取', async () => {
+  const guard = createPolicyActionGuard()
+  const started = []
+  const readGift = deferred()
+  const signal = new AbortController().signal
+  let result
+  let retry = false
+  const api = async (path, body, method, options) => {
+    started.push({ path, body, method, options })
+    if (path.includes('gift-rules')) return retry ? [{ id: 9 }] : readGift.promise
+    return []
+  }
+  guard.register('general', { dirty: () => false, reload: async () => {
+    result = await readGeneralPolicyLists(api, signal)
+    return result.every(list => list.value !== null)
+  } })
+  const release = guard.acquire('importing')
+  const pending = refreshImportedPolicies(guard, () => {}).finally(release)
+  let settled = false
+  void pending.then(() => { settled = true })
+  await flush()
+  assert.equal(settled, false)
+  assert.equal(guard.getSnapshot().phase, 'importing')
+  readGift.reject(new Error('模拟搭赠列表 HTTP 503'))
+  assert.equal(await pending, false)
+  assert.deepEqual(result, [{ value: [], error: '' }, { value: null, error: '模拟搭赠列表 HTTP 503' }])
+  retry = true
+  assert.equal(await refreshImportedPolicies(guard, () => {}), true)
+  assert.deepEqual(result[1], { value: [{ id: 9 }], error: '' })
+  assert.deepEqual(started.map(({ path }) => path), [
+    '/admin/rebate-rules?scope=category', '/admin/gift-rules?scope=all',
+    '/admin/rebate-rules?scope=category', '/admin/gift-rules?scope=all',
+  ])
+  assert(started.every(request => request.method === 'GET' && request.body === undefined && request.options.signal === signal))
+})
 
 for (const mode of browserModes) {
   test(`joint policy editing and authoritative save (${mode})`, () => withMissingBrowserApis(mode, async () => {

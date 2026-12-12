@@ -10254,12 +10254,14 @@ async fn legacy_csv_import_rejects_split_coordinate_and_rolls_back() {
                 code: "SKU-1".into(),
                 name: "测试商品".into(),
                 unit: "箱".into(),
+                ..Default::default()
             },
             crate::directory::ProductChoice {
                 id: 300,
                 code: "SKU-2".into(),
                 name: "赠品商品".into(),
                 unit: "盒".into(),
+                ..Default::default()
             },
         ],
     };
@@ -10369,12 +10371,14 @@ async fn legacy_gift_rules_csv_rolls_back_when_hitting_split_coordinate() {
                 code: "SKU-1".into(),
                 name: "测试商品".into(),
                 unit: "箱".into(),
+                ..Default::default()
             },
             crate::directory::ProductChoice {
                 id: 300,
                 code: "SKU-2".into(),
                 name: "赠品商品".into(),
                 unit: "盒".into(),
+                ..Default::default()
             },
         ],
     };
@@ -10478,12 +10482,14 @@ async fn legacy_product_entry_write_then_rollback_and_empty_split_rejected() {
                 code: "SKU-1".into(),
                 name: "测试商品".into(),
                 unit: "箱".into(),
+                ..Default::default()
             },
             crate::directory::ProductChoice {
                 id: 2,
                 code: "SKU-2".into(),
                 name: "赠品商品".into(),
                 unit: "盒".into(),
+                ..Default::default()
             },
         ],
     };

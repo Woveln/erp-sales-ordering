@@ -131,7 +131,7 @@ test('topic schema, gates, protected shots, normalized wording and final checkli
   target.steps = target.steps.map(step => { const { image, ...rest } = step; return rest })
   assert.throws(() => validateManualTopics(withoutShot, { final: true }), /缺少镜头/)
   const imports = registry.topics.find(topic => topic.id === 'imports')
-  const importStems = ['imports-01-rebate', 'imports-02-gift', 'imports-05-receipt', 'imports-03-preview', 'imports-04-result']
+  const importStems = ['imports-01-template', 'imports-02-errors', 'imports-03-preview', 'imports-04-result', 'imports-05-receipt']
   assert.deepEqual(manualTopicsFor(admin, [imports])[0].steps.map(step => step.image?.stem), importStems)
   assert.ok(manualTopicsFor({ ...staff, can_manage_rules: true }, [imports])[0].steps.every(step => !step.image))
   for (const stem of importStems) {
@@ -156,6 +156,43 @@ test('topic schema, gates, protected shots, normalized wording and final checkli
   assert.throws(() => validateManualTopics([topic]), /未知手册 gate/)
   for (const topic of registry.topics) assertManualText(JSON.stringify(topic))
   await loadManualAssets(registry)
+})
+
+test('导入手册说明同一模板、整批确认和原批次恢复', async () => {
+  const registry = await loadManualTopics()
+  const topic = manualTopicsFor(admin, registry.topics).find(({ id }) => id === 'imports')
+  const copy = JSON.stringify(topic)
+  assert.match(copy, /一份 CSV 可同时维护返利、搭赠与运费/)
+  assert.match(copy, /纯客户类别比例行.*客户名称和编号、销售商品名称和编号、销售单位均留空/)
+  assert.match(copy, /客户全部商品.*指定客户并填比例，商品与销售单位留空/)
+  assert.match(copy, /混填时按同一行其他政策的需要补列，各项政策的范围不变/)
+  assert.match(copy, /只导入所有客户搭赠.*客户留空.*填写销售商品、销售单位及档位/)
+  assert.match(copy, /不自动搭赠.*销售单位和全部档位列留空/)
+  assert.match(copy, /另填指定商品返利或运费.*填写销售单位/)
+  assert.match(copy, /同一商品的件、包分行/)
+  assert.match(copy, /任何错误都会阻止整批确认/)
+  assert.match(copy, /允许覆盖表中涉及的现有规则/)
+  assert.match(copy, /实际适用范围.*异品将替换为同品.*原赠品、新赠品及单位.*勾选「已核对」/)
+  assert.match(copy, /本批已保存.*重试读取规则.*不要重新导入/)
+  assert.match(copy, /关闭窗口后也可点页顶的「重试读取规则」/)
+  assert.match(copy, /未列出的旧档位保留/)
+  assert.match(copy, /整项留空保留原规则，明确填 0 会写入有效零值/)
+  assert.match(copy, /搭赠有关的列全部留空时，保留原搭赠.*赠品编号和名称都留空表示赠送销售商品，可能把原异品改为同品/)
+  assert.match(copy, /在原标签页用原账号.*查询批次结果.*历史返利规则.*历史搭赠规则/)
+  assert.doesNotMatch(copy, /三套模板|部分成功|合法行可成功写入|打开运费批量导入|确认写入返利规则|确认写入搭赠规则/)
+  assert.ok(!manualTopicsFor(customer, registry.topics).some(({ id }) => id === 'imports'))
+})
+
+test('商品维护手册说明详情归属和保存成功提示', async () => {
+  const registry = await loadManualTopics()
+  const topics = manualTopicsFor(admin, registry.topics)
+  for (const id of ['rebate-rules', 'gift-rules', 'gift-split', 'freight']) {
+    const topic = topics.find(topic => topic.id === id)
+    assert.match(JSON.stringify(topic), /设置已保存/)
+  }
+  const rebates = topics.find(topic => topic.id === 'rebate-rules')
+  assert.match(JSON.stringify(rebates), /展开区与该商品的单位行属于同一组，下一商品另起一组/)
+  assert.match(JSON.stringify(rebates), /其他商品分别保存/)
 })
 
 // 服务端隔离表与前端判定必须同源：任何一侧改动都会在这里暴露。

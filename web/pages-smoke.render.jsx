@@ -3,7 +3,7 @@ import { renderToString } from 'react-dom/server'
 import { PriceSchemes, buildSchemeQuery } from './src/price-schemes.jsx'
 import { PersonnelPage } from './src/personnel.jsx'
 import { PolicyImport } from './src/policy-import.jsx'
-import { PolicyImportReview } from './src/policy-import-review.jsx'
+import { CustomerPolicyImportReview, PolicyImportReview } from './src/policy-import-review.jsx'
 import { ZhibangSettings, connectionTestText } from './src/zhibang-settings.jsx'
 import { OrderLinesTable } from './src/order-lines-table.jsx'
 import { OrderEditor, Workspace } from './src/main.jsx'
@@ -37,7 +37,7 @@ export const renderOrderEntryHelp = () => renderToString(<OrderEntryHelp onClose
 export const renderCompactManualSummary = () => renderToString(<ManualTermsSummary compact
   value={{ prices: [{ product_id: 1, price_cents: 100 }], gifts: [], reason: '演示调整' }} onChange={() => {}} />)
 import { FreightManagement } from './src/freight-management.jsx'
-import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog, GiftAllDialog } from './src/rebate-gift-rules.jsx'
+import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog, GiftAllDialog, LoadError } from './src/rebate-gift-rules.jsx'
 // 拆分纯函数供单测直接断言；显式 re-export 防止 esbuild tree-shake 掉未在页面里使用的导入。
 export { tierToForm, tierPayload, splitToForm, splitPayload, giftSplitTotal, giftSplitBrief,
   giftSplitTypesState, validateGiftForm, giftSplitEnabledSubmitError, giftSubmitTiers } from './src/rebate-gift-rules.jsx'
@@ -915,8 +915,13 @@ export function renderGeneralPolicy() {
     onOpenCustomerPolicy={() => {}} />)
 }
 
-export function renderCustomerPoliciesTab(tab = 'customer') {
+export function renderRuleReadError(importReadBlocked = false) {
+  return renderToString(<LoadError message="模拟规则读取失败" onRetry={() => {}} importReadBlocked={importReadBlocked} />)
+}
+
+export function renderCustomerPoliciesTab(tab = 'customer', canManageRules = true) {
   const useResource = path => {
+    if (String(path).startsWith('/admin/freight/manual')) return { value: { entries: [] }, error: null, refresh: () => {} }
     if (String(path).includes('rebate-rules?scope=customer_all')) return { value: [], error: null, refresh: () => {} }
     if (String(path).includes('rebate-rules?scope=customer_product')) return { value: policyRebates, error: null, refresh: () => {} }
     if (String(path).includes('rebate-rules?scope=category')) return { value: [], error: null, refresh: () => {} }
@@ -927,8 +932,11 @@ export function renderCustomerPoliciesTab(tab = 'customer') {
     return { value: [], error: null, refresh: () => {} }
   }
   return renderToString(<CustomerPoliciesPage tab={tab} onTabChange={() => {}}
-    useResource={useResource} api={api} sessionFetch={api} identity={{ staff: true, can_manage_rules: true }} />)
+    useResource={useResource} api={api} sessionFetch={api} identity={{ staff: true, username: 'mock-admin', can_manage_rules: canManageRules }} />)
 }
+
+export const renderCombinedPolicyReview = (preview, overwriteChanged) =>
+  renderToString(<CustomerPolicyImportReview preview={preview} overwriteChanged={overwriteChanged} />)
 
 export function renderPolicySourceSummary() {
   return renderToString(<PolicySourceSummary categoryState="ready" categoryLabelText="餐饮渠道"

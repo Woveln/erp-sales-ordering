@@ -597,7 +597,7 @@ export function useRuleFilters(rows, values) {
 
 export function ListFilters({
   id, searchLabel, searchPlaceholder, searchTip, query, onQuery, range, onRange,
-  status, onStatus, total, filtered, filtering, chips, onClear, actions,
+  status, onStatus, total, filtered, filtering, chips, onClear, actions, unavailable = false,
 }) {
   return <section className="card filter-card rg-filter">
     <div className="filter-panel">
@@ -616,10 +616,10 @@ export function ListFilters({
         <div className="filter-actions">{actions}</div>
       </div>
       <div className="rg-result">
-        <ResultSummary>
+        {!unavailable && <ResultSummary>
           {filtering ? '筛选结果' : '规则总数'} <strong>{filtered}</strong> 条
           {filtering ? <> · 全部 <strong>{total}</strong> 条</> : null}
-        </ResultSummary>
+        </ResultSummary>}
         {chips.length > 0 && <div className="chip-row">
           {chips.map(chip => <Chip key={chip.key} onRemove={chip.clear}>{chip.label}</Chip>)}
           <button type="button" className="text-button" onClick={onClear}>清除全部筛选</button>
@@ -629,10 +629,11 @@ export function ListFilters({
   </section>
 }
 
-export function LoadError({ message, onRetry }) {
+export function LoadError({ message, onRetry, importReadBlocked = false }) {
   return <section className="card card-body">
     <p className="inline-alert error rg-error" role="alert">{message}
-      {onRetry && <button type="button" className="text-button" onClick={onRetry}>重试</button>}
+      {importReadBlocked ? <span> 请使用页顶的「重试读取规则」恢复读取后再编辑。</span>
+        : onRetry && <button type="button" className="text-button" onClick={onRetry}>重试</button>}
     </p>
   </section>
 }
@@ -808,9 +809,10 @@ export function RebateCategoryDialog({
   </Modal>
 }
 
-export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOptions, categoryError, setNotice }) {
+export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOptions, categoryError, setNotice, ruleList = null }) {
   ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
-  const resource = useResource('/admin/rebate-rules?scope=category')
+  const automaticList = useResource(ruleList ? null : '/admin/rebate-rules?scope=category')
+  const resource = ruleList ?? automaticList
   const rows = Array.isArray(resource.value) ? resource.value : []
   const filters = useRuleFilters(rows, rule => [
     rule.category, categoryLabel(categoryOptions, rule.category), typeNameFor(rule, []),
@@ -846,12 +848,12 @@ export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOp
       query={filters.query} onQuery={filters.setQuery}
       range={filters.range} onRange={filters.setRange}
       status={filters.status} onStatus={filters.setStatus}
-      total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering}
+      total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering} unavailable={resource.value === null}
       chips={filters.chips} onClear={filters.clear}
-      actions={<button type="button" className="button primary"
+      actions={<button type="button" className="button primary" disabled={resource.value === null}
         onClick={() => setEditing({ rule: null })}><PlusIcon />新增客户类别返利</button>} />
 
-    {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} />}
+    {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} importReadBlocked={resource.importReadBlocked} />}
     {loading && <section className="card"><p className="rg-loading" role="status">正在读取客户类别返利…</p></section>}
     {!loading && !resource.error && !rows.length && <section className="card">
       <EmptyState title="暂无客户类别返利规则"
@@ -1829,9 +1831,10 @@ export function GiftAllDialog({
   </Modal>
 }
 
-export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustomer, onOpenCustomerPolicy }) {
+export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustomer, onOpenCustomerPolicy, ruleList = null }) {
   ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
-  const resource = useResource('/admin/gift-rules?scope=all')
+  const automaticList = useResource(ruleList ? null : '/admin/gift-rules?scope=all')
+  const resource = ruleList ?? automaticList
   const rows = Array.isArray(resource.value) ? resource.value : []
   const unitNames = useUnitNames(api, rows.flatMap(rule => [
     rule.product_id, ...(rule.tiers ?? []).map(tier => tier.gift_product_id),
@@ -1871,12 +1874,12 @@ export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShow
       query={filters.query} onQuery={filters.setQuery}
       range={filters.range} onRange={filters.setRange}
       status={filters.status} onStatus={filters.setStatus}
-      total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering}
+      total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering} unavailable={resource.value === null}
       chips={filters.chips} onClear={filters.clear}
-      actions={<button type="button" className="button primary"
+      actions={<button type="button" className="button primary" disabled={resource.value === null}
         onClick={() => setEditing({ rule: null })}><PlusIcon />新增商品搭赠规则</button>} />
 
-    {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} />}
+    {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} importReadBlocked={resource.importReadBlocked} />}
     {loading && <section className="card"><p className="rg-loading" role="status">正在读取商品搭赠规则…</p></section>}
     {!loading && !resource.error && !rows.length && <section className="card">
       <EmptyState title="暂无面向所有客户的商品搭赠规则"
