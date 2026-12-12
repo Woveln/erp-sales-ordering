@@ -12,7 +12,7 @@ export default {
         gate: 'manage-rules',
         image: {
           stem: 'freight-01-set',
-          alt: '云禾食集的谷香燕麦片商品行填入每单位运费 2.50 元，行末显示未保存状态和保存按钮；下一行显示山禾脆饼每件返利 0.50 元。',
+          alt: '云禾食集的谷香燕麦片商品行填入每单位运费 2.50 元，行末显示未保存状态和保存按钮；下一行显示多单位商品山禾脆饼每销售单位返利 0.50 元。',
           width: 1440,
           height: 900,
           gate: 'rules-maintenance-image',

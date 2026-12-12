@@ -27,7 +27,7 @@ export default {
           image: { stem: 'gift-split-02-config', gate: 'rules-admin-image', alt: '买10送2的档位勾选拆分赠品行，段1为1件赠送，段2为1件促销，合计2件。', width: 1440, height: 1160 } },
         { key: 'saved', gate: 'manage-rules', title: '确认「含拆分」标识',
           text: '保存后核对该商品行的搭赠摘要和「含拆分」标识。需要核对各段数量与业务类型时重新展开本行。已提交的订单仍使用当时保存的明细。',
-          image: { stem: 'gift-split-03-saved', gate: 'rules-admin-image', alt: '保存后谷香燕麦片商品行的搭赠摘要显示含拆分。', width: 1440, height: 900 } },
+          image: { stem: 'gift-split-03-saved', gate: 'rules-admin-image', alt: '保存后谷香燕麦片商品行显示含拆分，备注列保留已保存的说明。', width: 1440, height: 900 } },
         order, detail,
       ],
       tips: [
