@@ -118,7 +118,18 @@ test('topic schema, gates, protected shots, normalized wording and final checkli
   const registry = await loadManualTopics()
   assert.ok(registry.topics.some(topic => topic.id === 'gift-split'))
   assert.ok(Array.isArray(registry.missing))
-  assert.throws(() => validateManualTopics(registry.topics, { final: true }), /缺少专题/)
+  // 15 专题全部到位后最终检查必须通过；少任意一专题时仍必须失败。
+  assert.equal(validateManualTopics(registry.topics, { final: true }).images.length, registry.images.length)
+  for (const dropped of ['sales-entry', 'gift-split', 'imports']) {
+    const partial = registry.topics.filter(topic => topic.id !== dropped)
+    assert.throws(() => validateManualTopics(partial, { final: true }), /缺少专题/)
+  }
+  assert.throws(() => validateManualTopics(registry.topics.filter(topic => topic.id !== 'orders'), { final: true }), /缺少专题/)
+  // 删掉引用但文件仍在也必须报缺镜头，不能靠目录里多出的文件蒙过。
+  const withoutShot = structuredClone(registry.topics)
+  const target = withoutShot.find(topic => topic.id === 'orders').variants[0]
+  target.steps = target.steps.map(step => { const { image, ...rest } = step; return rest })
+  assert.throws(() => validateManualTopics(withoutShot, { final: true }), /缺少镜头/)
   for (const word of ['测\u200b试', 'ＤＥＭＯ', 'M O C K', '验 收', '模拟']) assert.throws(() => assertManualText(word), /不允许/)
   for (const word of ['搭赠', '合同', 'E R P', '管理员']) assert.throws(() => assertManualText(word, true), /不允许/)
   const topic = { id: 'sales-entry', variants: [{ key: 'default', title: '销售开单', intro: '填写日常订单。', steps: [step('base')] }] }
