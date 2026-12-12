@@ -3,6 +3,7 @@ import { renderToString } from 'react-dom/server'
 import { PriceSchemes, buildSchemeQuery } from './src/price-schemes.jsx'
 import { PersonnelPage } from './src/personnel.jsx'
 import { PolicyImport } from './src/policy-import.jsx'
+import { PolicyImportReview } from './src/policy-import-review.jsx'
 import { ZhibangSettings, connectionTestText } from './src/zhibang-settings.jsx'
 import { OrderLinesTable } from './src/order-lines-table.jsx'
 import { OrderEditor, Workspace } from './src/main.jsx'
@@ -85,8 +86,14 @@ export function renderPersonnel() {
   return renderToString(<PersonnelPage identity={identity} api={api} useResource={okResource([])} />)
 }
 
-export function renderPolicyImport() {
-  return renderToString(<PolicyImport kind="product" api={api} onImported={() => {}} showNotice={true} />)
+export { importRequestError } from './src/policy-import.jsx'
+
+export function renderPolicyImport(kind = 'product', props = {}) {
+  return renderToString(<PolicyImport kind={kind} api={api} {...props} />)
+}
+
+export function renderPolicyImportReview(preview, unit) {
+  return renderToString(<PolicyImportReview preview={preview} unit={unit} />)
 }
 
 export function renderZhibangSettings() {

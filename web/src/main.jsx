@@ -38,6 +38,7 @@ import { DraftBox, canUseDrafts, draftCountText, draftEditorKey, useOwnerDrafts 
 import { defaultPage, pageDeclaresTabs, pageLabel, pageTabs, pageTitle, resolvePage, resolveTab,
   visibleNavigationItems } from './navigation.js'
 import { createSessionController, createSessionFetch, staleSessionError, reportAccess } from './session-refresh.js'
+import { createPolicyImportApi, isPolicyBatchQuery } from './policy-import-batch.js'
 import { composeAbortSignals } from './abort-signals.js'
 import { attachDialogBackdropFallback } from './dialog-backdrop.js'
 
@@ -141,7 +142,8 @@ async function api(path, data, method = data === undefined ? 'GET' : 'POST', opt
     if (!res.ok) {
       const problem = await res.json().catch(() => null)
       if (sessionController && !sessionController.isCurrent(epoch)) throw staleSessionError()
-      const error = new Error(problem?.error ?? ('请求失败 (' + res.status + ')'))
+      const error = new Error(problem?.error ?? problem?.message ?? ('请求失败 (' + res.status + ')'))
+      if (res.status === 409 || (res.status === 404 && method === 'GET' && isPolicyBatchQuery(path))) error.body = problem
       // 行级错误是可选契约：后端未带 line_errors 时保持旧行为，只显示顶层 error。
       if (Array.isArray(problem?.line_errors)) error.lineErrors = problem.line_errors
       // 新聚合接口用局部错误响应定位字段；其它接口没有 status/path 时保持旧行为。
@@ -1599,6 +1601,9 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
   const [draftBusy, setDraftBusy] = useState(false)
   const draftAction = useRef(0)
   const policyGuard = useRef(null)
+  const policyImportApi = session && sessionController
+    ? createPolicyImportApi({ api, sessionFetch, controller: sessionController, epoch: session.epoch, account: identity.username })
+    : api
   const [orderDirty, setOrderDirty] = useState(false)
   const [policyDirty, setPolicyDirty] = useState(false)
   const [policyBusy, setPolicyBusy] = useState(false)
@@ -1871,7 +1876,8 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
             onTabChange={next => { setTab(next); setPolicyDirty(false); setReportRefresh(value => value + 1) }}
             onPolicyDirtyChange={setPolicyDirty} onPolicyBusyChange={setPolicyBusy}
             registerPolicyGuard={guard => { policyGuard.current = guard }}
-            retryRevision={retryRevision} useResource={protectedResource} api={api} sessionFetch={sessionFetch} identity={identity} />}
+            retryRevision={retryRevision} useResource={protectedResource} api={api} importApi={policyImportApi}
+            sessionFetch={sessionFetch} identity={identity} />}
           {!orderContextActive && pageKey === 'system' && activeTab === 'personnel' && (tabs.length > 1
             ? <div role="tabpanel" id="system-panel-personnel" aria-labelledby="system-tab-personnel">
               <PersonnelPage api={api} useResource={protectedResource} identity={identity} />

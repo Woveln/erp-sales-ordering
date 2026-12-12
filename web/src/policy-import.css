@@ -1,0 +1,219 @@
+.policy-import-dialog {
+  inline-size: min(52rem, calc(100vw - 2rem));
+  overflow: hidden;
+}
+
+.policy-import-dialog[open],
+.policy-import-dialog .policy-import-form {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-block-size: 0;
+  gap: 0;
+}
+
+.policy-import-dialog .policy-import-form {
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+
+.policy-import-header,
+.policy-import-footer {
+  display: flex;
+  align-items: center;
+  gap: var(--action-gap);
+  padding: 0.75rem var(--card-space);
+}
+
+.policy-import-header {
+  justify-content: space-between;
+  border-block-end: 1px solid var(--border);
+}
+
+.policy-import-footer {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  border-block-start: 1px solid var(--border);
+}
+
+.policy-import-footer [role="status"] { margin-inline-end: auto; }
+
+.policy-import-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--card-space);
+  padding: var(--card-space);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.policy-import-upload,
+.policy-import-section,
+.policy-import-impact,
+.policy-import-examples {
+  display: grid;
+  gap: 0.625rem;
+  min-inline-size: 0;
+}
+
+.policy-import-upload { gap: var(--section-gap); }
+.policy-import-section > .button { justify-self: start; }
+
+.policy-import-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--action-gap);
+  padding: 0.75rem;
+  border: 1px dashed var(--control-border);
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+}
+
+.policy-import-file span {
+  min-inline-size: 0;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.policy-import-details,
+.policy-import-impact {
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+}
+
+.policy-import-impact {
+  padding: 0.75rem;
+  font-size: 0.875rem;
+}
+
+.policy-import-details summary {
+  padding: 0.625rem 0.75rem;
+  color: var(--accent);
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.policy-import-examples {
+  padding: 0 0.75rem 0.75rem;
+  font-size: 0.875rem;
+}
+
+.policy-import-example {
+  padding: 0.625rem;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--surface);
+}
+
+.policy-import-example h4 { margin: 0 0 0.375rem; }
+.policy-import-example dl { margin: 0; }
+.policy-import-example dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.375rem;
+}
+.policy-import-example dd { margin: 0; overflow-wrap: anywhere; }
+.policy-import-examples ul { margin: 0; padding-inline-start: 1.25rem; }
+.policy-import-examples li + li { margin-block-start: 0.375rem; }
+
+.policy-import-upload .inline-alert { margin: 0; }
+.policy-import-upload .inline-alert p { margin-block-start: 0.25rem; }
+
+.policy-import-reviewed { inline-size: min(60rem, calc(100vw - 2rem)); }
+.policy-import-review {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: var(--section-gap);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.policy-import-review .inline-alert { margin: 0; }
+.policy-import-review-section { display: grid; gap: 0.625rem; }
+
+.policy-import-counts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--action-gap);
+  margin: 0;
+}
+.policy-import-counts > div {
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+}
+.policy-import-counts dd { margin: 0; font-weight: 700; }
+
+.policy-import-issues,
+.policy-import-review-list,
+.policy-import-tier-list ul {
+  display: grid;
+  gap: var(--action-gap);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.policy-import-issues > li,
+.policy-import-review-list > li {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+}
+.policy-import-issues > li {
+  grid-template-columns: minmax(5.5rem, 0.5fr) minmax(0, 1.5fr);
+  background: var(--error-light);
+}
+.policy-import-issues p { grid-column: 1 / -1; }
+
+.policy-import-review-line,
+.policy-import-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--action-gap);
+}
+.policy-import-pager { justify-content: center; }
+.policy-import-action {
+  padding: 0.125rem 0.5rem;
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+}
+.policy-import-action-create { color: var(--accent); background: var(--accent-light); }
+.policy-import-action-overwrite { color: var(--error); background: var(--error-light); }
+.policy-import-overwrite { color: var(--error); }
+
+.policy-import-coordinate,
+.policy-import-state-compare,
+.policy-import-tier-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--action-gap);
+  margin: 0;
+}
+.policy-import-coordinate dd { margin: 0; }
+.policy-import-state-compare > div {
+  padding: 0.625rem 0.75rem;
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+}
+.policy-import-state-compare h4 { margin: 0 0 0.25rem; }
+.policy-import-state-compare dl { margin: 0; }
+.policy-import-state-compare dl > div { display: flex; flex-wrap: wrap; column-gap: 0.5rem; }
+.policy-import-state-compare dd { margin: 0; }
+.policy-import-tier-compare, .policy-import-matches { padding: 0 0.75rem 0.75rem; }
+.policy-import-tier-list h4 { margin: 0 0 0.25rem; }
+.policy-import-tier-list li { padding: 0.5rem; background: var(--surface); border-radius: var(--control-radius); }
+.policy-import-matches .policy-import-review-list > li { background: var(--surface); }
+.policy-import-matches .policy-import-pager { margin-block-start: var(--action-gap); }
+
+@media (max-width: 42rem) {
+  .policy-import-dialog { inline-size: calc(100vw - 1rem); }
+  .policy-import-body { grid-template-columns: minmax(0, 1fr); }
+  .policy-import-footer .button { flex: 1 1 auto; }
+  .policy-import-footer [role="status"] { flex-basis: 100%; }
+  .policy-import-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .policy-import-tier-compare { grid-template-columns: minmax(0, 1fr); }
+}

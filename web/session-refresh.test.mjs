@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { composeAbortSignals } from './src/abort-signals.js'
 import { browserModes, withMissingBrowserApis } from './browser-capabilities.helper.mjs'
+import { createPolicyImportApi, isPolicyBatchQuery } from './src/policy-import-batch.js'
 import { createSessionController, createSessionFetch, createSingleFlight, permissionFingerprint, POLICY_ACCESS,
   PERSONNEL_ACCESS, SETTINGS_ACCESS, protectRequests } from './src/session-refresh.js'
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
@@ -16,6 +17,98 @@ async function authenticated(overrides = {}) {
   await c.bootstrap()
   return c
 }
+
+const policyBatchPath = '/admin/policy-import/rebate-rules/batches/11111111-1111-4111-8111-111111111111'
+
+for (const [name, path, status] of [
+  ['preview', '/admin/policy-import/rebate-rules/preview'],
+  ['confirm', '/admin/policy-import/gift-rules/confirm', 409],
+  ['pending', policyBatchPath, 404],
+  ['close', policyBatchPath + '/close'],
+  ['error', '/admin/policy-import/rebate-rules/confirm', 413],
+]) test(`导入 ${name} 迟到响应检测另一标签换号，无需退出另一页`, async () => {
+  const delayed = deferred()
+  const controller = await authenticated({ logout: async () => assert.fail('must not log out another tab') })
+  const epoch = controller.getSnapshot().epoch
+  let actualIdentity = admin
+  let verified = 0
+  const request = createPolicyImportApi({
+    controller, epoch, account: admin.username,
+    api: requestedPath => { assert.equal(requestedPath, path); return delayed.promise },
+    sessionFetch: (target, options, consume) => {
+      assert.deepEqual([target, options], ['/auth/session', { cache: 'no-store' }])
+      verified++
+      return consume({ ok: true, json: async () => actualIdentity })
+    },
+  })
+  const pending = assert.rejects(request(path), { name: 'AbortError' })
+  actualIdentity = { ...admin, username: 'other-admin' }
+  if (status) delayed.reject(Object.assign(new Error('old result'), { status, body: {} }))
+  else delayed.resolve({ actor: admin.username })
+  await pending
+  assert.equal(verified, 1)
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.phase, 'anonymous')
+  assert.match(snapshot.notice, /登录账号已变更.*本标签页重新登录原账号/)
+  assert.ok(snapshot.epoch > epoch)
+})
+
+test('导入账号不符立即进入本地登录，刷新提示与权限失败保留各自路径', async () => {
+  for (const [status, code] of [[409, 'import_account_mismatch'], [409, 'import_account_required'], [403, undefined]]) {
+    const controller = await authenticated()
+    const error = Object.assign(new Error('原错误'), { status, body: { code } })
+    let verified = 0
+    const request = createPolicyImportApi({
+      controller, epoch: controller.getSnapshot().epoch, account: admin.username,
+      api: async () => { throw error },
+      sessionFetch: (path, options, consume) => {
+        verified++
+        return consume({ ok: true, json: async () => admin })
+      },
+    })
+    if (code === 'import_account_mismatch') {
+      await assert.rejects(request(policyBatchPath), { name: 'AbortError' })
+      assert.equal(controller.getSnapshot().phase, 'anonymous')
+    } else {
+      await assert.rejects(request(policyBatchPath), reason => reason === error)
+      assert.equal(controller.getSnapshot().phase, 'authenticated')
+    }
+    assert.equal(verified, Number(code === 'import_account_required'))
+  }
+})
+
+test('账号复查单独读取且不更新页面身份，查询失败及同账号重登拦截旧结果', async () => {
+  const controller = await authenticated()
+  const epoch = controller.getSnapshot().epoch
+  const delayed = deferred()
+  const request = createPolicyImportApi({
+    controller, epoch, account: admin.username, api: async () => ({ actor: admin.username }),
+    sessionFetch: (...args) => {
+      assert.deepEqual(args.slice(0, 2), ['/auth/session', { cache: 'no-store' }])
+      return delayed.promise
+    },
+  })
+  const failed = assert.rejects(request(policyBatchPath), /暂无法核对登录账号/)
+  await flush()
+  delayed.reject(new TypeError('offline'))
+  await failed
+  assert.equal(controller.getSnapshot().identity, admin)
+  const old = deferred()
+  const late = createPolicyImportApi({
+    controller, epoch, account: admin.username, api: () => old.promise,
+    sessionFetch: () => assert.fail('old epoch must not read a new session'),
+  })
+  const rejected = assert.rejects(late(policyBatchPath), { name: 'AbortError' })
+  await controller.logout()
+  await controller.login(admin)
+  old.resolve({ actor: admin.username })
+  await rejected
+  await assert.rejects(late(policyBatchPath), { name: 'AbortError' })
+  assert.equal(controller.getSnapshot().identity.username, admin.username)
+  assert.equal(isPolicyBatchQuery(policyBatchPath), true)
+  assert.equal(isPolicyBatchQuery(policyBatchPath + '/close'), false)
+  assert.equal(isPolicyBatchQuery('/admin/policy-import/category/batches/id'), false)
+})
 
 test('P1-A local/optional 403 never refresh; metadata is not RequestInit', async () => {
   let reads = 0, requests = 0

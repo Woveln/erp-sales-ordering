@@ -10,6 +10,9 @@ use std::io::{Cursor, Read};
 use tower::ServiceExt;
 use zip::ZipArchive;
 
+#[path = "policy_import_http_tests.rs"]
+mod policy_import_http;
+
 /// Bridge 明细保存的返回边界：调用方拿到的是拆出来的 report，
 /// `bridge_skip_notes` 必须能从这个形状读到跳过原因。
 #[test]

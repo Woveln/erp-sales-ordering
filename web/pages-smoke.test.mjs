@@ -19,6 +19,11 @@ import { manualCatalogFixture } from './manual-contract.helper.mjs'
 import { validateManualCatalog } from './src/manual/client.js'
 import { withMissingBrowserApis } from './browser-capabilities.helper.mjs'
 import { attachDialogBackdropFallback } from './src/dialog-backdrop.js'
+import {
+  canConfirmPolicyPreview, closePolicyBatch, confirmPolicyImport, policyBatchId, policyBatchStorage,
+  previewPolicyImport, queryPolicyBatch, readPolicyCsv,
+} from './src/policy-import-batch.js'
+import { POLICY_ACCESS } from './src/session-refresh.js'
 
 // SSR 渲染冒烟：页面模块必须在服务端可独立渲染，缺失 import（如 SearchField）
 // 会在这一步以 ReferenceError 暴露，避免上线白屏。
@@ -212,8 +217,216 @@ test('PersonnelPage 渲染角色与权限页', () => {
   assert.match(ui.renderPersonnel(), /角色与权限/)
 })
 
-test('PolicyImport 渲染导入面板', () => {
-  assert.match(ui.renderPolicyImport(), /导入/)
+test('返利与搭赠导入按所选类型显示模板、示例和覆盖范围', () => {
+  const rebate = ui.renderPolicyImport('rebate-rules')
+  assert.match(rebate, /下载返利规则模板/)
+  assert.match(rebate, /<h4>客户类别<\/h4>.*<h4>客户全部商品<\/h4>.*<h4>客户指定商品<\/h4>/)
+  assert.match(rebate, /适用全部单位.*现有规则会被覆盖/)
+  assert.doesNotMatch(rebate, /下载搭赠规则模板|确认写入返利规则/)
+  const gift = ui.renderPolicyImport('gift-rules')
+  assert.match(gift, /下载搭赠规则模板/)
+  assert.match(gift, /<h4>所有客户<\/h4>.*模拟满 10 赠 2.*<h4>指定客户<\/h4>.*不自动搭赠/)
+  assert.match(gift, /整组档位会被替换.*已有拆分搭赠/)
+  assert.doesNotMatch(gift, /下载返利规则模板|确认写入搭赠规则/)
+  for (const kind of ['rebate-rules', 'gift-rules']) {
+    const html = ui.renderPolicyImport(kind)
+    assert.match(html, /选择 CSV 文件.*尚未选择文件/)
+    assert.match(html, /预检只读取数据.*任何错误都会阻止整批确认/)
+    assert.match(html, /type="button" disabled="">预检文件/)
+    assert.match(ui.renderPolicyImport(kind, { disabled: true }), /disabled="">批量导入/)
+  }
+  for (const kind of ['category', 'product', 'rebate']) {
+    assert.match(ui.renderPolicyImport(kind), /下载.+模板.*提交将校验并写入规则/)
+  }
+})
+
+test('政策预检集中展示文件与行级错误、部分统计、匹配档案和整组替换旧档位', () => {
+  const preview = {
+    count: 3, created: 1, overwritten: 1, unchanged: 1, preview_token: null, row_count: 3,
+    issues: [{ line: null, field: null, message: '模板列不符' },
+      { line: 8, field: '赠品商品编号', message: '请核对档案编号' }],
+    rows: [{ line: 3, fields: { '自动搭赠安排': '按本页档位赠送' }, customer: { id: 1, name: '模拟客户', code: 'C01' },
+      product: { id: 2, name: '模拟商品', code: 'P01' }, gift_product: { id: 3, name: '模拟赠品', code: 'P02' } }],
+    impacts: [{ scope: 'customer', action: 'overwrite', lines: [3], customer_id: 1, product_id: 2, replaces_entire_group: true,
+      old_tiers: [{ label: '旧档', buy_quantity: 5, gift_product_id: 9, gift_quantity: 1, repeat: false }],
+      new_tiers: [{ label: '新档', buy_quantity: 10, gift_product_id: 3, gift_quantity: 2, repeat: true, max_uses: 3 }] }],
+  }
+  const html = ui.renderPolicyImportReview(preview, '组').replaceAll('<!-- -->', '')
+  assert.match(html, /整批禁止确认.*仅供核对/)
+  assert.match(html, /整个文件.*模板列不符.*第 8 行.*赠品商品编号.*请核对档案编号/)
+  assert.match(html, /合计.*3.*组.*新增.*覆盖.*未变/)
+  assert.match(html, /模拟客户.*C01.*模拟商品.*P01/)
+  assert.match(html, /文件中缺少的旧档位也会移除.*现有档位.*旧档.*档案未找到（ID 9）.*文件档位.*新档.*模拟赠品/)
+  assert.equal(canConfirmPolicyPreview({ ...preview, preview_token: 'mock-token' }), false)
+  assert.equal(canConfirmPolicyPreview({ ...preview, issues: [] }), false)
+  assert.equal(canConfirmPolicyPreview({ ...preview, issues: [], preview_token: 'mock-token' }), true)
+})
+
+test('搭赠旧档位优先使用服务端匹配，可按同 ID 找到销售商品或明确显示档案缺失', () => {
+  const sales = { id: 1, code: 'P01', name: '仅在销售列' }
+  const after = { id: 2, code: 'P02', name: '文件赠品' }
+  const catalogOnly = { id: 3, code: 'P03', name: '仅在档案中' }
+  const tier = (label, gift_product_id, gift_product = null) =>
+    ({ label, gift_product_id, gift_product, buy_quantity: 10, gift_quantity: 1 })
+  const preview = {
+    preview_token: 'mock-token', issues: [], row_count: 1, count: 1, created: 0, overwritten: 1, unchanged: 0,
+    rows: [{ line: 2, fields: {}, product: sales, gift_product: after }],
+    impacts: [{ scope: 'all', lines: [2], action: 'overwrite', replaces_entire_group: true,
+      old_tiers: [tier('旧档甲', 1), tier('旧档乙', 3, catalogOnly), tier('旧档丙', 9, after)],
+      new_tiers: [tier('新档', 2, { ...after, name: '优先使用档位匹配' })] }],
+  }
+  const html = ui.renderPolicyImportReview(preview, '组').replaceAll('<!-- -->', '')
+  assert.match(html, /现有档位.*旧档甲.*赠 仅在销售列.*P01.*旧档乙.*赠 仅在档案中.*P03.*旧档丙.*赠 档案未找到（ID 9）/)
+  assert.match(html, /文件档位.*新档.*赠 优先使用档位匹配.*P02/)
+})
+
+test('返利与搭赠影响项对照单独停用、延期和新增规则的启停及不限日期', () => {
+  const enabled = { enabled: true, starts_on: null, ends_on: null }
+  const cases = [
+    { old: enabled, next: { ...enabled, enabled: false }, expected:
+      /现有规则.*启停状态.*启用.*生效日.*不限.*截止日.*不限.*文件规则.*启停状态.*停用.*生效日.*不限.*截止日.*不限/ },
+    { old: { ...enabled, starts_on: '2027-01-01' }, next: { ...enabled, starts_on: '2028-01-01' }, expected:
+      /现有规则.*启停状态.*启用.*生效日.*2027-01-01.*截止日.*不限.*文件规则.*启停状态.*启用.*生效日.*2028-01-01.*截止日.*不限/ },
+    { old: null, next: enabled, expected:
+      /现有规则.*无现有规则.*文件规则.*启停状态.*启用.*生效日.*不限.*截止日.*不限/ },
+  ]
+  for (const [scope, unit] of [['customer_product', '行'], ['customer', '组']]) {
+    for (const { old, next, expected } of cases) {
+      const preview = {
+        preview_token: 'mock-token', issues: [], row_count: 1, count: 1,
+        created: Number(!old), overwritten: Number(!!old), unchanged: 0, rows: [],
+        impacts: [{ scope, lines: [2], action: old ? 'overwrite' : 'create', old_state: old, new_state: next,
+          old_tiers: [], new_tiers: [] }],
+      }
+      assert.match(ui.renderPolicyImportReview(preview, unit), expected)
+    }
+  }
+})
+
+test('模拟政策接口使用原始 CSV、按账号和类型保存批次号，并区分无回执和预检冲突', async () => {
+  const account = '甲管理员'
+  const kind = 'gift-rules'
+  const storage = new Map()
+  const tabStorage = {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  }
+  const crypto = { getRandomValues: bytes => bytes.fill(0xff) }
+  const id = policyBatchId(crypto)
+  assert.equal(id, 'ffffffff-ffff-4fff-bfff-ffffffffffff')
+  const batch = policyBatchStorage(account, kind, tabStorage)
+  const csv = '\uFEFF适用范围,买入门槛\r\n"指定客户",10\r\n'
+  assert.equal(await readPolicyCsv(new Blob([csv])), csv)
+  await assert.rejects(readPolicyCsv(new Blob([Uint8Array.of(0xc3, 0x28)])), /CSV UTF-8/)
+  const preview = { actor: account, kind, count: 1, created: 0, overwritten: 0, unchanged: 1, row_count: 1,
+    issues: [], preview_token: 'mock-token', rows: [], impacts: [] }
+  const receipt = { count: 1, created: 0, overwritten: 0, unchanged: 1, batch_id: id,
+    actor: account, kind, status: 'succeeded', code: 'committed', message: '完成', issues: [] }
+  const payload = { csv, preview_token: 'mock-token', batch_id: id }
+  let outcome = 'preview'
+  const pending = { code: 'batch_pending', actor: account, kind, batch_id: id, error: '尚无终态' }
+  const api = async (path, body, method, access) => {
+    assert.deepEqual(access, { ...POLICY_ACCESS, cache: 'no-store',
+      headers: { 'X-Policy-Expected-Account': Buffer.from(account).toString('base64url') } })
+    if (outcome === 'preview') {
+      assert.deepEqual([path, body, method], ['/admin/policy-import/gift-rules/preview', { csv }, 'POST'])
+      return preview
+    }
+    assert.deepEqual([...storage.values()], [id])
+    if (method === 'GET') {
+      assert.equal(path, '/admin/policy-import/gift-rules/batches/' + id)
+      assert.equal(body, undefined)
+      if (outcome === 'missing') throw Object.assign(new Error('missing'), { status: 404, body: pending })
+      return receipt
+    }
+    assert.deepEqual([path, body, method], ['/admin/policy-import/gift-rules/confirm', payload, 'POST'])
+    if (outcome === 'interrupted') throw new TypeError('request interrupted')
+    if (outcome === 'stale') throw Object.assign(new Error('规则已变化'), { status: 409, body: {
+      ...receipt, status: 'rejected', code: 'preview_stale', count: 0, unchanged: 0, issues: [
+        { line: 3, field: '销售商品编号', message: '规则版本已变化' },
+      ],
+    } })
+    return receipt
+  }
+  assert.deepEqual(await previewPolicyImport(api, account, kind, csv), preview)
+  await assert.rejects(previewPolicyImport(async () => assert.fail('no request'), '', kind, csv), /登录原账号/)
+  for (const value of [{ ...preview, actor: undefined }, { ...preview, actor: '甲管理员 ' }, { ...preview, kind: 'rebate-rules' }]) {
+    await assert.rejects(previewPolicyImport(async () => value, account, kind, csv), /无法核对本账号/)
+  }
+  assert.equal(batch.read(), null)
+  batch.save(id)
+  assert.equal(policyBatchStorage('other-admin', 'gift-rules', tabStorage).read(), null)
+  assert.equal(policyBatchStorage(account, 'rebate-rules', tabStorage).read(), null)
+  assert.throws(() => batch.save('11111111-1111-4111-8111-111111111111'), /已有/)
+  outcome = 'interrupted'
+  await assert.rejects(confirmPolicyImport(api, account, kind, payload), /interrupted/)
+  outcome = 'missing'
+  assert.equal(await queryPolicyBatch(api, account, kind, id), null)
+  for (const body of [null, {}, { ...pending, actor: 'other' }, { ...pending, kind: 'rebate-rules' },
+    { ...pending, batch_id: 'other' }, { ...pending, error: undefined }]) {
+    await assert.rejects(queryPolicyBatch(async () => { throw Object.assign(new Error('404'), { status: 404, body }) },
+      account, kind, id), /无法核对本账号/)
+  }
+  outcome = 'stale'
+  const rejected = await confirmPolicyImport(api, account, kind, payload)
+  assert.equal(rejected.code, 'preview_stale')
+  assert.equal(rejected.issues[0].line, 3)
+  outcome = 'finished'
+  assert.deepEqual(await confirmPolicyImport(api, account, kind, payload), receipt)
+  assert.deepEqual(await queryPolicyBatch(api, account, kind, id), receipt)
+  await assert.rejects(queryPolicyBatch(async () => ({ ...receipt, kind: 'rebate-rules' }), account, kind, id), /终态回执/)
+  assert.equal(batch.clear('unrelated'), false)
+  assert.equal(batch.read(), id)
+  assert.equal(batch.clear(id), true)
+  assert.equal(batch.read(), null)
+})
+
+test('结束导入批次仅接受同类型同号终态，支持封存及竞态中的原回执', async () => {
+  const account = 'AdMin'
+  const id = 'ffffffff-ffff-4fff-bfff-ffffffffffff'
+  const kind = 'rebate-rules'
+  const closed = { batch_id: id, actor: account, kind, status: 'rejected', code: 'batch_closed',
+    count: 0, created: 0, overwritten: 0, unchanged: 0, issues: [] }
+  const committed = { ...closed, status: 'succeeded', code: 'committed', count: 1, created: 1 }
+  const stale = { ...closed, code: 'preview_stale', issues: [{ line: 2, field: '客户编号', message: '档案已变化' }] }
+  for (const expected of [closed, committed, stale]) {
+    const result = await closePolicyBatch(async (...args) => {
+      assert.deepEqual(args, [`/admin/policy-import/${kind}/batches/${id}/close`, undefined, 'POST', {
+        ...POLICY_ACCESS, cache: 'no-store', headers: { 'X-Policy-Expected-Account': 'QWRNaW4' },
+      }])
+      return expected
+    }, account, kind, id)
+    assert.deepEqual(result, expected)
+  }
+  assert.deepEqual(await queryPolicyBatch(async () => closed, account, kind, id), closed)
+  assert.deepEqual(await confirmPolicyImport(async () => {
+    throw Object.assign(new Error('closed'), { status: 409, body: closed })
+  }, account, kind, { batch_id: id }), closed)
+  for (const invalid of [null, { ...closed, actor: 'admin' }, { ...closed, actor: undefined },
+    { ...closed, kind: 'gift-rules' }, { ...closed, batch_id: 'other-id' },
+    { ...closed, code: 'unknown' }, { ...closed, count: 1, created: 1 }]) {
+    await assert.rejects(closePolicyBatch(async () => invalid, account, kind, id), /终态回执/)
+  }
+  for (const error of [new TypeError('request interrupted'), Object.assign(new Error('missing'), { status: 404 })]) {
+    await assert.rejects(closePolicyBatch(async () => { throw error }, account, kind, id), reason => reason === error)
+  }
+})
+
+test('政策导入保留服务端行号与修正原因，区分未写入和结果待核对', () => {
+  const rejected = ui.importRequestError(Object.assign(new Error('CSV 第 12 行：未找到销售商品'), { status: 400 }))
+  assert.equal(rejected.title, '第 12 行需要修正')
+  assert.equal(rejected.message, '未找到销售商品')
+  assert.match(rejected.help, /本批未写入.*行号包含表头.*重新选择文件/)
+  const header = ui.importRequestError(Object.assign(new Error('CSV 列名或顺序与模板不一致，请重新下载模板'), { status: 400 }))
+  assert.equal(header.title, '导入失败')
+  assert.match(header.message, /重新下载模板/)
+  for (const status of [undefined, 408, 499, 500, 503]) {
+    const uncertain = ui.importRequestError(Object.assign(new Error('请求未完成'), { status }))
+    assert.equal(uncertain.type, 'uncertain')
+    assert.match(uncertain.help, /核对已保存的规则.*重新导入/)
+    assert.doesNotMatch(uncertain.help, /本批未写入/)
+  }
 })
 
 test('ZhibangSettings 渲染设置页', () => {

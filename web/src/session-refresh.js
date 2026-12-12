@@ -32,7 +32,7 @@ export function createSessionController({ readSession, login: loginRequest, logo
   const isCurrent = epoch => epoch === state.epoch
   const region = (resource, value) => publish({ resources: { ...state.resources, [resource]: value } })
 
-  function beginBoundary(kind) {
+  function beginBoundary(kind, { notice } = {}) {
     if (kind === 'login' && state.phase !== 'anonymous') return null
     if (kind === 'expired' && !['authenticated', 'booting'].includes(state.phase)) return null
     // Abort before auth transport starts: a late old response must not reach browser Cookie handling.
@@ -43,7 +43,7 @@ export function createSessionController({ readSession, login: loginRequest, logo
     boundaryAbort = new AbortController()
     checked.clear()
     publish({ epoch: state.epoch + 1, phase: { login: 'authenticating', logout: 'signingOut', expired: 'anonymous' }[kind],
-      identity: null, refreshFlight: null, resources: {}, notice: kind === 'expired' ? '会话已过期，请重新登录。' : '' })
+      identity: null, refreshFlight: null, resources: {}, notice: kind === 'expired' ? notice ?? '会话已过期，请重新登录。' : '' })
     return { epoch: state.epoch, signal: boundaryAbort.signal }
   }
 

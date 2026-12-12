@@ -130,6 +130,16 @@ test('topic schema, gates, protected shots, normalized wording and final checkli
   const target = withoutShot.find(topic => topic.id === 'orders').variants[0]
   target.steps = target.steps.map(step => { const { image, ...rest } = step; return rest })
   assert.throws(() => validateManualTopics(withoutShot, { final: true }), /缺少镜头/)
+  const imports = registry.topics.find(topic => topic.id === 'imports')
+  const importStems = ['imports-01-rebate', 'imports-02-gift', 'imports-05-receipt', 'imports-03-preview', 'imports-04-result']
+  assert.deepEqual(manualTopicsFor(admin, [imports])[0].steps.map(step => step.image?.stem), importStems)
+  assert.ok(manualTopicsFor({ ...staff, can_manage_rules: true }, [imports])[0].steps.every(step => !step.image))
+  for (const stem of importStems) {
+    const partial = structuredClone(registry.topics)
+    const shot = partial.find(topic => topic.id === 'imports').variants[0].steps.find(step => step.image?.stem === stem)
+    delete shot.image
+    assert.throws(() => validateManualTopics(partial, { final: true }), /缺少镜头/)
+  }
   for (const word of ['测\u200b试', 'ＤＥＭＯ', 'M O C K', '验 收', '模拟']) assert.throws(() => assertManualText(word), /不允许/)
   for (const word of ['搭赠', '合同', 'E R P', '管理员']) assert.throws(() => assertManualText(word, true), /不允许/)
   const topic = { id: 'sales-entry', variants: [{ key: 'default', title: '销售开单', intro: '填写日常订单。', steps: [step('base')] }] }

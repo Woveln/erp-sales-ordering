@@ -17,6 +17,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
 };
 
+#[path = "policy_import_batch.rs"]
+mod batch;
+pub(super) use batch::{batch_status, close_batch, confirm, preview};
+
 const MAX_CSV_BYTES: usize = 512 * 1024;
 const MAX_ROWS: usize = 1000;
 const CATEGORY: [&str; 5] = [
@@ -155,14 +159,20 @@ async fn apply(
     rows: Vec<CsvRow>,
     snapshot: Option<&Snapshot>,
 ) -> Result<usize> {
-    let directory = DirectoryIndex::new(snapshot);
-    let mut transaction = db.begin().await?;
+    let mut transaction = db.begin_with("BEGIN IMMEDIATE").await?;
     let count = match kind {
         "category" => import_categories(&mut transaction, rows, actor).await?,
-        "product" => import_products(&mut transaction, rows, actor, &directory).await?,
-        "rebate" => import_rebates(&mut transaction, rows, &directory).await?,
-        "rebate-rules" => import_rebate_rules(&mut transaction, rows, actor, &directory).await?,
-        _ => import_gift_rules(&mut transaction, rows, actor, &directory).await?,
+        "product" => {
+            import_products(
+                &mut transaction,
+                rows,
+                actor,
+                &DirectoryIndex::new(snapshot),
+            )
+            .await?
+        }
+        "rebate" => import_rebates(&mut transaction, rows, &DirectoryIndex::new(snapshot)).await?,
+        _ => batch::import_legacy_unified(&mut transaction, kind, &rows, snapshot, actor).await?,
     };
     transaction.commit().await?;
     Ok(count)
@@ -216,7 +226,7 @@ impl CsvRow {
         }
         NaiveDate::parse_from_str(value, "%Y-%m-%d")
             .ok()
-            .filter(|date| date.format("%Y-%m-%d").to_string() == value)
+            .filter(|date| value.len() == 10 && date.format("%Y-%m-%d").to_string() == value)
             .map(Some)
             .ok_or_else(|| self.error(&format!("{label}须使用 YYYY-MM-DD")))
     }
@@ -376,11 +386,27 @@ fn lookup(
     names: &HashMap<&str, Vec<i64>>,
     codes: &HashMap<String, Vec<i64>>,
 ) -> Result<Option<i64>> {
+    match_directory(code, name, label, kind, names, codes)
+        .map_err(|problems| row.error(&problems[0].message))
+}
+
+struct DirectoryProblem {
+    name_field: bool,
+    code: &'static str,
+    message: String,
+}
+
+fn match_directory(
+    code: &str,
+    name: &str,
+    label: &str,
+    kind: &str,
+    names: &HashMap<&str, Vec<i64>>,
+    codes: &HashMap<String, Vec<i64>>,
+) -> std::result::Result<Option<i64>, Vec<DirectoryProblem>> {
     let code = code.trim();
     let name = name.trim();
-    if code.is_empty() && name.is_empty() {
-        return Ok(None);
-    }
+    let mut problems = Vec::new();
     let by_code = if code.is_empty() {
         None
     } else {
@@ -392,15 +418,21 @@ fn lookup(
                 .copied(),
         ) {
             Match::None => {
-                return Err(row.error(&format!(
-                    "在智邦{kind}档案中找不到{kind}编号「{code}」，请核对编号"
-                )));
+                problems.push(DirectoryProblem {
+                    name_field: false,
+                    code: "directory_not_found",
+                    message: format!("在智邦{kind}档案中找不到{kind}编号「{code}」，请核对编号"),
+                });
+                None
             }
             Match::One(id) => Some(id),
             Match::Many => {
-                return Err(row.error(&format!(
-                    "{kind}编号「{code}」对应多个{kind}，请在智邦档案中核对编号"
-                )));
+                problems.push(DirectoryProblem {
+                    name_field: false,
+                    code: "directory_ambiguous",
+                    message: format!("{kind}编号「{code}」对应多个{kind}，请在智邦档案中核对编号"),
+                });
+                None
             }
         }
     };
@@ -409,24 +441,35 @@ fn lookup(
     } else {
         match unique(names.get(name).into_iter().flatten().copied()) {
             Match::None => {
-                return Err(row.error(&format!(
-                    "在智邦{kind}档案中找不到{label}「{name}」，请核对名称"
-                )));
+                problems.push(DirectoryProblem {
+                    name_field: true,
+                    code: "directory_not_found",
+                    message: format!("在智邦{kind}档案中找不到{label}「{name}」，请核对名称"),
+                });
+                None
             }
             Match::One(id) => Some(id),
             Match::Many => {
-                return Err(row.error(&format!(
-                    "{label}「{name}」对应多个{kind}，请改填{kind}编号"
-                )));
+                problems.push(DirectoryProblem {
+                    name_field: true,
+                    code: "directory_ambiguous",
+                    message: format!("{label}「{name}」对应多个{kind}，请改填{kind}编号"),
+                });
+                None
             }
         }
     };
-    match (by_code, by_name) {
-        (Some(code_id), Some(name_id)) if code_id != name_id => Err(row.error(&format!(
-            "{label}「{name}」与{kind}编号「{code}」指向不同{kind}，请核对档案"
-        ))),
-        (Some(id), _) | (_, Some(id)) => Ok(Some(id)),
-        (None, None) => unreachable!(),
+    if matches!((by_code, by_name), (Some(code_id), Some(name_id)) if code_id != name_id) {
+        problems.push(DirectoryProblem {
+            name_field: true,
+            code: "directory_mismatch",
+            message: format!("{label}「{name}」与{kind}编号「{code}」指向不同{kind}，请核对档案"),
+        });
+    }
+    if problems.is_empty() {
+        Ok(by_code.or(by_name))
+    } else {
+        Err(problems)
     }
 }
 
@@ -442,9 +485,35 @@ fn record_line(input: &str, pos: &csv::Position) -> u64 {
     pos.line() + skipped_blank_lines as u64
 }
 
-fn csv_error(input: &str, error: csv::Error) -> Error {
-    let line = error.position().map_or(1, |pos| record_line(input, pos));
-    line_error(line, "请检查是否使用英文逗号分列、引号成对且每行列数一致")
+struct CsvProblem {
+    line: Option<u64>,
+    code: &'static str,
+    message: &'static str,
+}
+
+impl CsvProblem {
+    fn csv_error(input: &str, error: csv::Error) -> Self {
+        Self {
+            line: Some(error.position().map_or(1, |pos| record_line(input, pos))),
+            code: "csv_format",
+            message: "请检查是否使用英文逗号分列、引号成对且每行列数一致",
+        }
+    }
+
+    fn file(code: &'static str, message: &'static str) -> Self {
+        Self {
+            line: None,
+            code,
+            message,
+        }
+    }
+
+    fn into_error(self) -> Error {
+        self.line.map_or_else(
+            || Error::bad(self.message),
+            |line| line_error(line, self.message),
+        )
+    }
 }
 
 fn row_error(line: u64, error: Error) -> Error {
@@ -470,8 +539,17 @@ pub(super) async fn import_for_test(
 }
 
 pub(super) fn parse(input: &str, columns: &[&str]) -> Result<Vec<CsvRow>> {
+    read_csv(input, columns, false, Err).map_err(CsvProblem::into_error)
+}
+
+fn read_csv(
+    input: &str,
+    columns: &[&str],
+    strict_quotes: bool,
+    mut report: impl FnMut(CsvProblem) -> std::result::Result<(), CsvProblem>,
+) -> std::result::Result<Vec<CsvRow>, CsvProblem> {
     if input.len() > MAX_CSV_BYTES {
-        return Err(Error::bad("CSV 文件最大 512 KB"));
+        return Err(CsvProblem::file("csv_too_large", "CSV 文件最大 512 KB"));
     }
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let input = if input.contains('\r') {
@@ -480,33 +558,91 @@ pub(super) fn parse(input: &str, columns: &[&str]) -> Result<Vec<CsvRow>> {
     } else {
         Cow::Borrowed(input)
     };
+    if strict_quotes {
+        check_quotes(&input)?;
+    }
     let mut reader = ReaderBuilder::new()
         .trim(Trim::All)
         .from_reader(input.as_bytes());
     if reader
         .headers()
-        .map_err(|error| csv_error(&input, error))?
+        .map_err(|error| CsvProblem::csv_error(&input, error))?
         .iter()
         .ne(columns.iter().copied())
     {
-        return Err(Error::bad("CSV 列名或顺序与模板不一致，请重新下载模板"));
+        return Err(CsvProblem::file(
+            "csv_header",
+            "CSV 列名或顺序与模板不一致，请重新下载模板",
+        ));
     }
     let mut rows = Vec::new();
+    let mut data_records = 0;
     for fields in reader.records() {
-        let fields = fields.map_err(|error| csv_error(&input, error))?;
-        if fields.iter().all(str::is_empty) {
+        if fields
+            .as_ref()
+            .is_ok_and(|fields| fields.iter().all(str::is_empty))
+        {
             continue;
         }
-        if rows.len() == MAX_ROWS {
-            return Err(Error::bad("每次最多导入 1000 行"));
+        data_records += 1;
+        if data_records > MAX_ROWS {
+            return Err(CsvProblem::file(
+                "csv_too_many_rows",
+                "每次最多导入 1000 行",
+            ));
         }
+        let fields = match fields {
+            Ok(fields) => fields,
+            Err(error) => {
+                report(CsvProblem::csv_error(&input, error))?;
+                continue;
+            }
+        };
         let line = fields.position().map_or(2, |pos| record_line(&input, pos));
         rows.push(CsvRow { line, fields });
     }
-    if rows.is_empty() {
-        return Err(Error::bad("CSV 没有待导入的数据"));
+    if data_records == 0 {
+        return Err(CsvProblem::file("csv_empty", "CSV 没有待导入的数据"));
     }
     Ok(rows)
+}
+
+fn check_quotes(input: &str) -> std::result::Result<(), CsvProblem> {
+    enum Field {
+        Start,
+        Plain,
+        Quoted,
+        AfterQuote,
+    }
+
+    let mut field = Field::Start;
+    let mut line = 1;
+    let mut quote_line = 1;
+    let problem = |line| CsvProblem {
+        line: Some(line),
+        code: "csv_format",
+        message: "请成对填写字段引号，字段内的双引号请写成两个双引号",
+    };
+    for byte in input.bytes() {
+        field = match (&field, byte) {
+            (Field::Start, b'"') => {
+                quote_line = line;
+                Field::Quoted
+            }
+            (Field::Quoted, b'"') => Field::AfterQuote,
+            (Field::AfterQuote, b'"') | (Field::Quoted, _) => Field::Quoted,
+            (_, b',' | b'\n') => Field::Start,
+            (Field::AfterQuote, _) | (Field::Plain, b'"') => return Err(problem(line)),
+            _ => Field::Plain,
+        };
+        if byte == b'\n' {
+            line += 1;
+        }
+    }
+    if matches!(field, Field::Quoted) {
+        return Err(problem(quote_line));
+    }
+    Ok(())
 }
 
 pub(super) fn decimal_hundredths(value: &str) -> Option<i64> {
@@ -649,257 +785,6 @@ async fn import_rebates(
         .map_err(|e| row_error(row.line, e))?;
     }
     Ok(keys.len())
-}
-
-async fn import_rebate_rules(
-    conn: &mut SqliteConnection,
-    rows: Vec<CsvRow>,
-    actor: &str,
-    directory: &DirectoryIndex<'_>,
-) -> Result<usize> {
-    let mut keys = HashSet::new();
-    let mut count = 0;
-    for row in rows {
-        let scope = match row.text(0) {
-            "客户类别" => "category",
-            "客户全部商品" => "customer_all",
-            "客户指定商品" => "customer_product",
-            _ => {
-                return Err(
-                    row.error("适用范围请填写「客户类别」「客户全部商品」或「客户指定商品」")
-                );
-            }
-        };
-        let category = match row.text(1) {
-            "" => None,
-            value => Some(value.to_owned()),
-        };
-        let customer_code = row.text(2);
-        let customer_name = row.text(3);
-        let product_code = row.text(4);
-        let product_name = row.text(5);
-        let (customer_id, product_id) = match scope {
-            "category" => {
-                if category.is_none() {
-                    return Err(row.error("客户类别不能为空"));
-                }
-                if !customer_code.is_empty()
-                    || !customer_name.is_empty()
-                    || !product_code.is_empty()
-                    || !product_name.is_empty()
-                {
-                    return Err(row.error(
-                        "客户类别规则请将客户编号、客户名称、销售商品编号和销售商品名称留空",
-                    ));
-                }
-                (None, None)
-            }
-            "customer_all" => {
-                if category.is_some() {
-                    return Err(row.error("客户全部商品规则请将客户类别留空"));
-                }
-                if !product_code.is_empty() || !product_name.is_empty() {
-                    return Err(row.error("客户全部商品规则请将销售商品编号和销售商品名称留空"));
-                }
-                (Some(directory.customer_id(&row, 2, 3, "客户名称")?), None)
-            }
-            _ => {
-                if category.is_some() {
-                    return Err(row.error("客户指定商品规则请将客户类别留空"));
-                }
-                (
-                    Some(directory.customer_id(&row, 2, 3, "客户名称")?),
-                    Some(directory.product_id(&row, 4, 5, "销售商品名称")?),
-                )
-            }
-        };
-        let type_id = rebate_types::type_id(conn, row.text(6))
-            .await
-            .map_err(|e| row_error(row.line, e))?;
-        let (rate_bps, per_unit_cents) = match row.text(7) {
-            "成交额比例" => (row.amount(8, "返利比例（%）", 10_000)?, None),
-            "销售单位定额" => (0, Some(row.amount(8, "每销售单位返利（元）", 1_000_000)?)),
-            _ => return Err(row.error("返利方式请填写「成交额比例」或「销售单位定额」")),
-        };
-        let enabled = row.boolean(9, "启用规则", true)?;
-        let starts_on = row.date(10, "生效日")?;
-        let ends_on = row.date(11, "截止日")?;
-        let key = (
-            scope.to_owned(),
-            category.clone(),
-            customer_id,
-            product_id,
-            type_id,
-        );
-        if !keys.insert(key) {
-            return Err(row.error("同一返利规则的适用范围与客户/商品/类别重复"));
-        }
-        rebate_gift_rules::upsert_rebate(
-            conn,
-            rebate_gift_rules::RebateSave {
-                scope: scope.to_owned(),
-                category,
-                customer_id,
-                product_id,
-                unit_id: None,
-                type_id,
-                rate_bps,
-                per_unit_cents,
-                enabled,
-                starts_on,
-                ends_on,
-            },
-            actor,
-            "import",
-        )
-        .await
-        .map_err(|e| row_error(row.line, e))?;
-        count += 1;
-    }
-    Ok(count)
-}
-
-struct GiftGroup {
-    line: u64,
-    enabled: bool,
-    starts_on: Option<NaiveDate>,
-    ends_on: Option<NaiveDate>,
-    no_auto_gift: bool,
-    blocked: bool,
-    tiers: Vec<Tier>,
-    thresholds: HashSet<i64>,
-}
-
-async fn import_gift_rules(
-    conn: &mut SqliteConnection,
-    rows: Vec<CsvRow>,
-    actor: &str,
-    directory: &DirectoryIndex<'_>,
-) -> Result<usize> {
-    let mut groups: BTreeMap<(String, Option<i64>, i64), GiftGroup> = BTreeMap::new();
-    for row in rows {
-        let scope = match row.text(0) {
-            "所有客户" => "all",
-            "指定客户" => "customer",
-            _ => return Err(row.error("适用范围请填写「所有客户」或「指定客户」")),
-        };
-        let customer_code = row.text(1);
-        let customer_name = row.text(2);
-        let customer_id = match scope {
-            "all" => {
-                if !customer_code.is_empty() || !customer_name.is_empty() {
-                    return Err(row.error("所有客户规则请将客户编号和客户名称留空"));
-                }
-                None
-            }
-            "customer" => Some(directory.customer_id(&row, 1, 2, "客户名称")?),
-            _ => unreachable!(),
-        };
-        let product_id = directory.product_id(&row, 3, 4, "销售商品名称")?;
-        let no_auto_gift = match row.text(5) {
-            "按本页档位赠送" => false,
-            "不自动搭赠" => true,
-            _ => {
-                return Err(row.error("自动搭赠安排请填写「按本页档位赠送」或「不自动搭赠」"));
-            }
-        };
-        let enabled = row.boolean(13, "启用规则", true)?;
-        let starts_on = row.date(14, "生效日")?;
-        let ends_on = row.date(15, "截止日")?;
-        if matches!((starts_on, ends_on), (Some(start), Some(end)) if start > end) {
-            return Err(row.error("生效日期不能晚于截止日期"));
-        }
-        let key = (scope.to_owned(), customer_id, product_id);
-        let group = groups.entry(key).or_insert(GiftGroup {
-            line: row.line,
-            enabled,
-            starts_on,
-            ends_on,
-            no_auto_gift,
-            blocked: false,
-            tiers: Vec::new(),
-            thresholds: HashSet::new(),
-        });
-        if group.enabled != enabled
-            || group.starts_on != starts_on
-            || group.ends_on != ends_on
-            || group.no_auto_gift != no_auto_gift
-        {
-            return Err(row.error("同一搭赠规则的启用状态、生效区间与安排必须一致"));
-        }
-        if no_auto_gift {
-            if group.blocked {
-                return Err(row.error("同一搭赠规则只能填写一行「不自动搭赠」"));
-            }
-            if (6..=12).any(|index| !row.text(index).is_empty()) {
-                return Err(row.error(
-                    "「不自动搭赠」时请将买入门槛、赠品商品编号、赠品商品名称、每档赠送数量、规则名称、赠送方式和触发次数留空",
-                ));
-            }
-            group.blocked = true;
-            continue;
-        }
-        let label = row.text(10);
-        if !(1..=120).contains(&label.chars().count()) || label.chars().any(char::is_control) {
-            return Err(row.error("规则名称必须为 1 至 120 个字符"));
-        }
-        let repeat = match row.text(11) {
-            "每满门槛赠一次" => true,
-            "达标只赠一次" => false,
-            _ => return Err(row.error("赠送方式请填写「每满门槛赠一次」或「达标只赠一次」")),
-        };
-        let max_uses = if row.text(12).is_empty() {
-            None
-        } else {
-            Some(row.quantity(12, "单订单最多触发次数")?)
-        };
-        if !repeat && max_uses.is_some() {
-            return Err(row.error("只有循环赠送可以填写单订单最多触发次数"));
-        }
-        let buy_quantity = row.quantity(6, "买入门槛")?;
-        if group.tiers.len() >= 25 || !group.thresholds.insert(buy_quantity) {
-            return Err(row.error("同一商品最多 25 档，并且买入门槛不能重复"));
-        }
-        group.tiers.push(Tier {
-            buy_quantity,
-            gift_product_id: directory.product_id(&row, 7, 8, "赠品商品名称")?,
-            gift_quantity: row.quantity(9, "每档赠送数量")?,
-            label: label.to_owned(),
-            repeat,
-            max_uses,
-            buy_unit_id: None,
-            gift_unit_id: None,
-            split: None,
-        });
-    }
-    let count = groups.len();
-    for ((scope, customer_id, product_id), group) in groups {
-        // 旧 CSV 只维护未拆分规则：命中已有拆分坐标带行号整批拒绝（400），事务回滚无部分写入。
-        if rebate_gift_rules::coord_has_split(conn, &scope, customer_id, product_id).await? {
-            return Err(row_error(
-                group.line,
-                Error::conflict("该商品已有拆分搭赠规则，请到「优惠与规则」中操作"),
-            ));
-        }
-        rebate_gift_rules::upsert_gift(
-            conn,
-            rebate_gift_rules::GiftSave {
-                scope,
-                customer_id,
-                product_id,
-                no_auto_gift: group.no_auto_gift,
-                enabled: group.enabled,
-                starts_on: group.starts_on,
-                ends_on: group.ends_on,
-                tiers: group.tiers,
-            },
-            actor,
-            "import",
-        )
-        .await
-        .map_err(|e| row_error(group.line, e))?;
-    }
-    Ok(count)
 }
 
 #[cfg(test)]
