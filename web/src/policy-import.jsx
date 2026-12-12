@@ -392,6 +392,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
   imported.current = onImported
   const [file, setFile] = useState(null)
   const [pastedCsv, setPastedCsv] = useState('')
+  const [receiptExcel, setReceiptExcel] = useState(null)
   const [overwrite, setOverwrite] = useState(false)
   const [review, setReview] = useState(null)
   const [acknowledgedReview, setAcknowledgedReview] = useState(null)
@@ -415,7 +416,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
   const receiptConfig = receipt?.kind === kind ? config : importKinds[receipt?.kind]
   const overwriteChanged = combined && !!review && overwrite !== review.overwrite
   const ready = !overwriteChanged && canConfirmPolicyPreview(review?.preview)
-  const reviewRows = useMemo(() => combined && review ? combinedReviewRows(review.preview) : [], [combined, review])
+  const reviewRows = useMemo(() => combined && review ? combinedReviewRows(review.preview, isPolicyXlsx(file)) : [], [combined, review, file])
   const replacementCount = reviewRows.filter(row => row.replacesWithSameProduct).length
   const needsAcknowledgment = ready && replacementCount > 0
   const giftChangesAcknowledged = !needsAcknowledgment || acknowledgedReview === review
@@ -454,6 +455,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
 
   function resetDialog() {
     selection.current++
+    setReceiptExcel(null)
     setFile(null)
     setPastedCsv('')
     setOverwrite(false)
@@ -558,6 +560,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
     }
     setBatch(null)
     setReview(null)
+    setReceiptExcel(entry.excel ?? null)
     setReceipt(result)
     if (result.code === 'batch_closed' || result.status === 'succeeded') {
       setFile(null)
@@ -605,7 +608,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
         const store = policyBatchStorage(account, kind)
         const batchId = policyBatchId()
         store.save(batchId)
-        entry = { id: batchId, kind, payload: { csv: review.csv, preview_token: review.preview.preview_token,
+        entry = { id: batchId, kind, excel: combined ? isPolicyXlsx(file) : false, payload: { csv: review.csv, preview_token: review.preview.preview_token,
           batch_id: batchId, ...(combined ? { overwrite: review.overwrite } : {}) }, missing: false }
       } catch {
         setFeedback('无法在本页保存批次号，尚未发送确认请求。请检查浏览器的会话存储设置后重试。')
@@ -673,7 +676,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
               {receipt.message && <p>{receipt.message}</p>}
               {successful && <PolicyImportCounts result={receipt} unit={receiptConfig.countUnit} />}
               {successful && receiptConfig.countHelp && <p className="muted">{receiptConfig.countHelp}</p>}
-              <PolicyImportIssues key={receipt.batch_id} issues={receipt.issues} excel={combined && isPolicyXlsx(file)} />
+              <PolicyImportIssues key={receipt.batch_id} issues={receipt.issues} excel={combined ? receiptExcel : false} />
               {successful && refreshFailed && <p className="inline-alert error" role="alert">
                 导入已写入，规则重读失败。请重试读取。
               </p>}

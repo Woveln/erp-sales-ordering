@@ -16,6 +16,7 @@ const actor = '模拟管理员'
 const identity = { username: actor, can_manage_rules: true }
 const base = '/admin/policy-import/customer-policies'
 const headers = { 'X-Policy-Expected-Account': Buffer.from(actor).toString('base64url') }
+const jsonResponse = body => ({ ok: true, status: 200, json: async () => body })
 const deferred = () => {
   let resolve
   const promise = new Promise(yes => { resolve = yes })
@@ -30,7 +31,7 @@ async function sessionApi(transport) {
     controller, epoch: controller.getSnapshot().epoch, account: actor,
     api: () => assert.fail('Excel must use sessionFetch, without JSON serialization'),
     sessionFetch: createSessionFetch(controller, (path, options) => path === '/auth/session'
-      ? Promise.resolve(Response.json(identity)) : transport(path, options)),
+      ? Promise.resolve(jsonResponse(identity)) : transport(path, options)),
   })
   return { request, controller }
 }
@@ -187,19 +188,19 @@ for (const path of ['/template.xlsx', '/parse-xlsx']) {
 }
 
 test('Excel transport works without modern AbortSignal helpers or Object.hasOwn', () => withMissingBrowserApis('all six', async () => {
-  const { request } = await sessionApi(async () => Response.json({ csv: exampleCsv }))
+  const { request } = await sessionApi(async () => jsonResponse({ csv: exampleCsv }))
   assert.equal(await readCombinedPolicyFile(request, actor, file('模拟.xlsx')), exampleCsv)
 }))
 
-function importHarness(api, onImported = async () => {}) {
+function importHarness(api, onImported = async () => {}, initiallyOpen = true) {
   const source = readFileSync(new URL('./src/policy-import.jsx', import.meta.url), 'utf8')
   const start = source.indexOf('function ReviewedPolicyImport(')
   const end = source.indexOf('\n  return <div>', start)
   const states = [], refs = []
   let stateIndex, refIndex
   const component = runInNewContext(source.slice(start, end) + `
-    return { selectFile, previewFile, confirmFile, checkBatch, retryBatch, setOverwrite, resetDialog,
-      downloadCombinedTemplate, refreshRules, refreshFailed, run, file, review, batch, receipt, feedback, sourceReady, ready, busy }
+    return { open, selectFile, previewFile, confirmFile, checkBatch, retryBatch, setOverwrite, resetDialog,
+      downloadCombinedTemplate, refreshRules, refreshFailed, run, file, review, batch, receipt, receiptExcel, feedback, sourceReady, ready, busy }
   }; ReviewedPolicyImport`, {
     ...batchApi, TextEncoder, console,
     maxFileBytes: policyCsvMaxBytes, importKinds: {}, combinedConfig: { countUnit: '项' },
@@ -220,7 +221,7 @@ function importHarness(api, onImported = async () => {}) {
     return component({ kind: 'customer-policies', account: actor, api, onImported })
   }
   render()
-  refs[0].current = { open: true }
+  refs[0].current = { open: initiallyOpen, showModal() { this.open = true } }
   return render
 }
 
@@ -316,4 +317,44 @@ test('actual import component blocks oversize, rejects parse errors without prev
   assert.equal(render().review, null)
   assert.equal(render().file, null)
   assert.equal(render().ready, false)
+})
+
+test('preview_stale receipts keep known Excel/CSV source and use unknown source after refresh and batch lookup', async () => {
+  const storage = new Map()
+  globalThis.sessionStorage = {
+    getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key),
+  }
+  const rejected = id => ({ actor, kind: 'customer-policies', batch_id: id, status: 'rejected', code: 'preview_stale',
+    issues: [{ line: 3, field: '销售单位', message: '预检已失效' }], count: 0, created: 0, overwritten: 0, unchanged: 0 })
+  try {
+    for (const excel of [true, false]) {
+      const render = importHarness(async (path, body) => {
+        if (path.endsWith('/parse-xlsx')) return { csv: exampleCsv }
+        if (path.endsWith('/preview')) return examplePreview({ actor })
+        assert.equal(path, base + '/confirm')
+        return rejected(body.batch_id)
+      })
+      render().selectFile(excel ? file('模拟.xlsx') : Object.assign(new Blob([exampleCsv]), { name: '模拟.csv' }))
+      render().setOverwrite(true)
+      await render().previewFile()
+      await render().confirmFile()
+      assert.equal(render().receipt.code, 'preview_stale')
+      assert.equal(render().receiptExcel, excel)
+      assert.equal(storage.size, 0)
+    }
+    const id = '11111111-1111-4111-8111-111111111111'
+    batchApi.policyBatchStorage(actor, 'customer-policies').save(id)
+    const refreshed = importHarness(async path => {
+      assert.equal(path, base + '/batches/' + id)
+      return rejected(id)
+    }, async () => {}, false)
+    await refreshed().open()
+    assert.equal(refreshed().batch.id, id)
+    await refreshed().checkBatch()
+    assert.equal(refreshed().receipt.code, 'preview_stale')
+    assert.equal(refreshed().receiptExcel, null)
+    assert.equal(storage.size, 0)
+  } finally {
+    delete globalThis.sessionStorage
+  }
 })

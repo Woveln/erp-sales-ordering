@@ -31,7 +31,7 @@ export function PolicyImportIssues({ issues, pasted = false, excel = false }) {
   if (!issues.length) return null
   return <section className="policy-import-review-section">
     <h3>需要修正的内容（{issues.length} 项）</h3>
-    <p className="muted">{excel ? '行号按 Excel「导入表」计算，包含第 1 行表头与空行；按提示的列名定位。' : '行号按 CSV 原文件计算，包含表头。'}修正后请{pasted && !excel ? '更新 CSV 内容并预检' : '重新选择文件并预检'}。</p>
+    <p className="muted">{excel === null ? '行号按原文件计算，包含表头；请按提示的列名定位。' : excel ? '行号按 Excel「导入表」计算，包含第 1 行表头与空行；按提示的列名定位。' : '行号按 CSV 原文件计算，包含表头。'}修正后请{pasted && excel === false ? '更新 CSV 内容并预检' : '重新选择文件并预检'}。</p>
     <ReviewPage items={issues} label="修正问题">{page => <ul className="policy-import-issues">
       {page.map((issue, index) => <li key={index}>
         <strong>{issue.line == null ? '整个文件' : `第 ${issue.line} 行`}</strong>
@@ -249,7 +249,7 @@ function giftStateText(state, tiers, product, units) {
   })]
 }
 
-export function combinedReviewRows(preview) {
+export function combinedReviewRows(preview, excel = false) {
   const units = new Map(), impacts = new Map(), issues = new Map()
   const add = (map, key, values) => {
     const existing = map.get(key)
@@ -284,7 +284,7 @@ export function combinedReviewRows(preview) {
     for (const change of changes) {
       const { old_state: before, new_state: after } = change
       const scope = scopes[change.scope] ?? ''
-      const lines = change.lines.length > 1 ? `涉及 CSV 第 ${change.lines.join('、')} 行。` : ''
+      const lines = change.lines.length > 1 ? `涉及 ${excel ? 'Excel「导入表」' : 'CSV'} 第 ${change.lines.join('、')} 行。` : ''
       if (change.kind === 'rebate') {
         const rebateUnit = change.unit_id != null ? unit : ''
         const rate = rebateRateText(after, rebateUnit)
@@ -333,7 +333,7 @@ export function combinedReviewRows(preview) {
   })
 }
 
-export function CustomerPolicyImportReview({ preview, rows = combinedReviewRows(preview), overwriteChanged = false, excel = false }) {
+export function CustomerPolicyImportReview({ preview, excel = false, rows = combinedReviewRows(preview, excel), overwriteChanged = false }) {
   const { row_count: rowCount, issues } = preview
   const displayed = new Set(rows.map(row => row.line))
   const ready = !!preview.preview_token

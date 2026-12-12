@@ -288,6 +288,24 @@ test('Excel 预检保留导入表物理行号、列名和文件级问题', () =>
   assert.doesNotMatch(html, /按 CSV 原文件计算|行号包含 CSV 表头/)
 })
 
+test('同组 Excel 第 2、3 行详情与 CSV 对照使用各自来源，未知批次使用原文件行号', () => {
+  for (const excel of [true, false]) {
+    const rows = ui.combinedReviewRows(examplePreview(), excel)
+    for (const line of [2, 3]) {
+      const notes = rows.find(row => row.line === line).details.map(detail => detail.note).join(' ')
+      assert.match(notes, excel ? /涉及 Excel「导入表」 第 2、3 行/ : /涉及 CSV 第 2、3 行/)
+      if (excel) assert.doesNotMatch(notes, /CSV/)
+    }
+  }
+  const issues = [{ line: 3, field: '销售单位', message: '预检已失效，请重新预检' }]
+  for (const [excel, expected] of [[true, /行号按 Excel「导入表」计算/], [false, /行号按 CSV 原文件计算/], [null, /行号按原文件计算/]]) {
+    const html = ui.renderPolicyImportIssues(issues, excel).replaceAll('<!-- -->', '')
+    assert.match(html, expected)
+    assert.match(html, /第 3 行.*销售单位.*预检已失效/)
+    if (excel !== false) assert.doesNotMatch(html, /CSV/)
+  }
+})
+
 test('统一预检显示实际 CSV 行号、各销售单位、有效零、共用变更计数和行列错误', () => {
   const html = ui.renderCombinedPolicyReview(examplePreview({ invalid: true, overwrite: false })).replaceAll('<!-- -->', '')
   assert.match(html, /行号.*客户.*销售商品.*销售单位.*返利.*搭赠.*每单位运费.*状态/)
