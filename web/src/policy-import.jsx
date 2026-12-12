@@ -334,7 +334,8 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
   const dialog = useRef(null)
   const reviewPanel = useRef(null)
   const opening = useRef(false)
-  const pending = useRef(false)
+  const pending = useRef(null)
+  const selection = useRef(0)
   const alive = useRef(true)
   const imported = useRef(onImported)
   imported.current = onImported
@@ -382,6 +383,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
   }
 
   function resetDialog() {
+    selection.current++
     setFile(null)
     setReview(null)
     setReceipt(null)
@@ -390,6 +392,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
 
   function selectFile(selected) {
     if (pending.current || batch || successful) return
+    selection.current++
     setFile(selected)
     setReview(null)
     setReceipt(null)
@@ -398,55 +401,75 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
 
   async function run(label, work, writing = false) {
     if (pending.current || disabled) return
-    pending.current = true
+    const ticket = {}
+    const version = selection.current
+    pending.current = ticket
+    const current = () => alive.current && dialog.current?.open && pending.current === ticket && selection.current === version
     setBusy(label)
     setFeedback('')
     let release
     try {
       if (writing && !await beforeCommit()) {
-        if (alive.current) setFeedback('未提交导入。处理完当前规则操作后可以重试。')
+        if (current()) setFeedback('处理完当前规则操作后，请再次核对。')
         return
       }
-      if (!alive.current) return
+      if (!current()) return
       release = acquire('importing')
       if (!release) {
         setFeedback('另一个规则操作正在进行，请稍后重试。')
         return
       }
-      await work()
+      await work(current)
     } catch (error) {
-      if (alive.current) setFeedback(error.message)
+      if (current() && error.name !== 'AbortError') setFeedback(error.message)
     } finally {
       release?.()
-      pending.current = false
-      if (alive.current) setBusy('')
+      if (pending.current === ticket) {
+        pending.current = null
+        if (alive.current) setBusy('')
+      }
     }
   }
 
   function previewFile() {
     if (!file || file.size > maxFileBytes || batch || successful) return
-    return run('正在预检文件…', async () => {
+    return run('正在预检文件…', async current => {
       setReview(null)
       setReceipt(null)
       const csv = await readPolicyCsv(file)
-      if (!alive.current) return
-      const preview = await previewPolicyImport(api, kind, csv)
-      if (alive.current) setReview({ csv, preview })
+      if (!current()) return
+      const preview = await previewPolicyImport(api, account, kind, csv)
+      if (current()) setReview({ csv, preview })
     })
   }
 
-  async function applyReceipt(result) {
-    if (!alive.current) return
+  function checkCurrentBatch(entry, current) {
+    if (!current()) return false
+    let currentBatchId
     try {
-      const store = policyBatchStorage(account, kind)
-      const currentBatchId = store.read()
-      if (currentBatchId && currentBatchId !== result.batch_id) {
-        resetDialog()
-        setBatch({ id: currentBatchId, payload: null, missing: false })
+      currentBatchId = policyBatchStorage(account, kind).read()
+    } catch {
+      setBatch({ ...entry, missing: false })
+      setFeedback('无法读取本页记录的批次号。请检查会话存储后查询原批次。')
+      return false
+    }
+    if (currentBatchId === entry.id) return true
+    resetDialog()
+    setBatch(currentBatchId ? { id: currentBatchId, payload: null, missing: false } : null)
+    setFeedback('本页记录的批次号已变化，请重新核对。')
+    return false
+  }
+
+  async function applyReceipt(entry, result, current) {
+    try {
+      if (!policyBatchStorage(account, kind).clear(entry.id)) {
+        checkCurrentBatch(entry, current)
         return
       }
-      store.clear(result.batch_id)
-    } catch { setFeedback('无法清除本页记录的批次号，下次打开时可以再次查询。') }
+    } catch {
+      setFeedback('无法清除本页记录的批次号。请检查会话存储后重新查询。')
+      return
+    }
     setBatch(null)
     setReview(null)
     setReceipt(result)
@@ -454,31 +477,27 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
     if (result.status !== 'succeeded') return
     setNotice(`导入完成，共核对 ${result.count} ${config.countUnit}${config.title}。`)
     try { await imported.current?.() }
-    catch { if (alive.current) setFeedback('导入已完成，规则列表刷新失败，请关闭窗口后重新读取。') }
+    catch { if (current()) setFeedback('导入已完成，规则列表刷新失败，请关闭窗口后重新读取。') }
   }
 
-  async function sendBatch(entry) {
+  async function requestBatch(entry, current, request) {
+    if (!checkCurrentBatch(entry, current)) return
+    setBatch({ ...entry, missing: false })
+    let result
     try {
-      const result = await confirmPolicyImport(api, kind, entry.payload)
-      await applyReceipt(result)
+      result = await request()
     } catch (error) {
-      if (!alive.current) return
-      if ([400, 413, 422].includes(error.status)) {
-        try { policyBatchStorage(account, kind).clear(entry.id) }
-        catch { setFeedback('未能清除本页记录的批次号，请按批次继续查询。'); return }
-        setBatch(null)
-        setReview(null)
-        setFeedback(`本次确认请求被拒绝。${error.message} 请重新预检。`)
-      } else {
-        setBatch({ ...entry, missing: false })
-        setFeedback(error.message)
-      }
+      if (checkCurrentBatch(entry, current)) throw error
+      return
     }
+    if (!checkCurrentBatch(entry, current)) return
+    if (result) await applyReceipt(entry, result, current)
+    else setBatch({ ...entry, missing: true })
   }
 
   function confirmFile() {
     if (!ready || batch || successful) return
-    return run('正在确认写入…', async () => {
+    return run('正在确认写入…', async current => {
       let entry
       try {
         const store = policyBatchStorage(account, kind)
@@ -494,42 +513,27 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
         setFeedback('无法在本页保存批次号，尚未发送确认请求。请检查浏览器的会话存储设置后重试。')
         return
       }
-      setBatch(entry)
-      await sendBatch(entry)
+      await requestBatch(entry, current, () => confirmPolicyImport(api, account, kind, entry.payload))
     }, true)
   }
 
   function checkBatch() {
     if (!batch) return
-    return run('正在查询批次结果…', async () => {
-      setBatch({ ...batch, missing: false })
-      const result = await queryPolicyBatch(api, kind, batch.id)
-      if (!alive.current) return
-      if (result) await applyReceipt(result)
-      else setBatch({ ...batch, missing: true })
-    })
+    return run('正在查询批次结果…', current =>
+      requestBatch(batch, current, () => queryPolicyBatch(api, account, kind, batch.id)))
   }
 
   function retryBatch() {
     if (!batch?.missing || !batch.payload) return
-    return run('正在用原批次重试…', () => sendBatch(batch), true)
+    return run('正在用原批次重试…', current =>
+      requestBatch(batch, current, () => confirmPolicyImport(api, account, kind, batch.payload)), true)
   }
 
   function closeBatch() {
     if (!batch?.missing || pending.current || locked) return
     if (!window.confirm('确定结束本批次？如果已写入，将返回原导入结果。如果尚未写入，服务会封存该批次，之后可重新选择文件。')) return
-    return run('正在核对并结束批次…', async () => {
-      const currentBatchId = policyBatchStorage(account, kind).read()
-      if (currentBatchId !== batch.id) {
-        if (currentBatchId) resetDialog()
-        setBatch(currentBatchId ? { id: currentBatchId, payload: null, missing: false } : { ...batch, missing: false })
-        setFeedback('本页记录的批次号已变化，请核对当前批次结果。')
-        return
-      }
-      setBatch({ ...batch, missing: false })
-      const result = await closePolicyBatch(api, kind, batch.id)
-      await applyReceipt(result)
-    }, true)
+    return run('正在核对并结束批次…', current =>
+      requestBatch(batch, current, () => closePolicyBatch(api, account, kind, batch.id)), true)
   }
 
   return <div>

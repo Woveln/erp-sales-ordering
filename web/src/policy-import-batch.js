@@ -1,7 +1,61 @@
-import { POLICY_ACCESS } from './session-refresh.js'
+import { POLICY_ACCESS, staleSessionError } from './session-refresh.js'
 
 const batchPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const countFields = ['count', 'created', 'overwritten', 'unchanged']
+const rejectedCodes = ['preview_stale', 'batch_closed']
+const accountChanged = '登录账号已变更。请在本标签页重新登录原账号，再打开同类导入查询批次。尚未确认的文件请重新预检。'
+
+export function isPolicyBatchQuery(path) {
+  return /^\/admin\/policy-import\/(?:rebate-rules|gift-rules)\/batches\/[^/]+$/.test(path)
+}
+
+export function createPolicyImportApi({ api, sessionFetch, controller, epoch, account }) {
+  function expireAccount() {
+    controller.beginBoundary('expired', { notice: accountChanged })
+    throw staleSessionError()
+  }
+  function checkPageSession() {
+    const active = controller.getSnapshot()
+    if (active.epoch !== epoch || active.phase !== 'authenticated') throw staleSessionError()
+    if (active.identity?.username !== account) expireAccount()
+    if (active.identity?.can_manage_rules !== true) throw staleSessionError()
+  }
+  async function verifySession() {
+    let identity
+    try {
+      identity = await sessionFetch('/auth/session', { cache: 'no-store' }, response => response.ok ? response.json() : null)
+    } catch {
+      checkPageSession()
+      throw new Error('暂无法核对登录账号。恢复连接后请查询原批次，尚未确认的文件请重新预检。')
+    }
+    checkPageSession()
+    if (typeof identity?.username === 'string' && identity.username !== account) expireAccount()
+    if (identity?.username !== account || identity.can_manage_rules !== true) {
+      throw new Error('无法核对登录账号或规则维护权限，请在本标签页重新登录原账号。')
+    }
+  }
+  return async (...args) => {
+    checkPageSession()
+    let result
+    let failure
+    try { result = await api(...args) }
+    catch (error) { failure = error }
+    checkPageSession()
+    if (failure?.status === 409 && failure.body?.code === 'import_account_mismatch') expireAccount()
+    if (failure?.status !== 403) await verifySession()
+    checkPageSession()
+    if (failure) throw failure
+    return result
+  }
+}
+
+function batchOptions(account) {
+  if (!account) throw new Error('请在本标签页登录原账号后重新打开导入。')
+  const bytes = new TextEncoder().encode(account)
+  const encoded = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  return { ...POLICY_ACCESS, cache: 'no-store', headers: { 'X-Policy-Expected-Account': encoded } }
+}
 
 export function policyBatchId(crypto = globalThis.crypto) {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
@@ -22,11 +76,15 @@ export function policyBatchStorage(account, kind, storage = globalThis.sessionSt
     },
     save(batch) {
       if (!account || !batchPattern.test(batch)) throw new Error('无法登记当前账号的导入批次。')
+      if (storage.getItem(key) !== null) throw new Error('请先核对本页已有的导入批次。')
       storage.setItem(key, batch)
       if (storage.getItem(key) !== batch) throw new Error('无法保存导入批次号。')
     },
     clear(batch) {
-      if (storage.getItem(key) === batch) storage.removeItem(key)
+      if (storage.getItem(key) !== batch) return false
+      storage.removeItem(key)
+      if (storage.getItem(key) === batch) throw new Error('无法清除本页记录的批次号。')
+      return true
     },
   }
 }
@@ -48,50 +106,58 @@ export function canConfirmPolicyPreview(preview) {
   return !!preview?.preview_token && preview.issues.length === 0
 }
 
-export async function previewPolicyImport(api, kind, csv) {
-  const preview = await api(`/admin/policy-import/${kind}/preview`, { csv }, 'POST', POLICY_ACCESS)
-  if (!validCounts(preview) || !Number.isInteger(preview.row_count) || preview.row_count < 0
+function belongsTo(value, account, kind) {
+  return value?.actor === account && value?.kind === kind
+}
+
+export async function previewPolicyImport(api, account, kind, csv) {
+  const preview = await api(`/admin/policy-import/${kind}/preview`, { csv }, 'POST', batchOptions(account))
+  if (!belongsTo(preview, account, kind) || !validCounts(preview) || !Number.isInteger(preview.row_count) || preview.row_count < 0
     || ![preview.issues, preview.rows, preview.impacts].every(Array.isArray)
     || (preview.preview_token !== null && typeof preview.preview_token !== 'string')) {
-    throw new Error('服务未返回可用的预检结果，请重试。')
+    throw new Error('无法核对本账号的预检结果。请确认页面与服务版本一致后重新预检。')
   }
   return preview
 }
 
-function checkedReceipt(receipt, kind, batch) {
-  if (!validCounts(receipt) || receipt.kind !== kind || receipt.batch_id !== batch || !Array.isArray(receipt.issues)
+function checkedReceipt(receipt, account, kind, batch) {
+  if (!belongsTo(receipt, account, kind) || !validCounts(receipt) || receipt.batch_id !== batch || !Array.isArray(receipt.issues)
     || !((receipt.status === 'succeeded' && receipt.code === 'committed')
-      || (receipt.status === 'rejected' && receipt.count === 0
-        && ['preview_stale', 'batch_closed'].includes(receipt.code)))) {
-    throw new Error('服务未返回本批次的终态回执，请按批次号查询。')
+      || (receipt.status === 'rejected' && receipt.count === 0 && rejectedCodes.includes(receipt.code)))) {
+    throw new Error('无法核对本账号、本批次的终态回执。请确认页面与服务版本一致后按原批次号查询。')
   }
   return receipt
 }
 
-export async function confirmPolicyImport(api, kind, payload) {
+export async function confirmPolicyImport(api, account, kind, payload) {
   let receipt
   try {
-    receipt = await api(`/admin/policy-import/${kind}/confirm`, payload, 'POST', POLICY_ACCESS)
+    receipt = await api(`/admin/policy-import/${kind}/confirm`, payload, 'POST', batchOptions(account))
   } catch (error) {
-    if (error.status !== 409 || !['preview_stale', 'batch_closed'].includes(error.body?.code)) throw error
+    if (error.status !== 409 || !rejectedCodes.includes(error.body?.code)) throw error
     receipt = error.body
   }
-  return checkedReceipt(receipt, kind, payload.batch_id)
+  return checkedReceipt(receipt, account, kind, payload.batch_id)
 }
 
-export async function queryPolicyBatch(api, kind, batch) {
+export async function queryPolicyBatch(api, account, kind, batch) {
   let receipt
   try {
-    receipt = await api(`/admin/policy-import/${kind}/batches/${encodeURIComponent(batch)}`, undefined, 'GET', POLICY_ACCESS)
+    receipt = await api(`/admin/policy-import/${kind}/batches/${encodeURIComponent(batch)}`, undefined, 'GET', batchOptions(account))
   } catch (error) {
-    if (error.status === 404) return null
+    if (error.status === 404) {
+      const pending = error.body
+      if (pending?.code === 'batch_pending' && belongsTo(pending, account, kind)
+        && pending.batch_id === batch && typeof pending.error === 'string') return null
+      throw new Error('无法核对本账号的批次状态。请确认页面与服务版本一致后按原批次号查询。')
+    }
     throw error
   }
-  return checkedReceipt(receipt, kind, batch)
+  return checkedReceipt(receipt, account, kind, batch)
 }
 
-export async function closePolicyBatch(api, kind, batch) {
+export async function closePolicyBatch(api, account, kind, batch) {
   const receipt = await api(`/admin/policy-import/${kind}/batches/${encodeURIComponent(batch)}/close`,
-    undefined, 'POST', POLICY_ACCESS)
-  return checkedReceipt(receipt, kind, batch)
+    undefined, 'POST', batchOptions(account))
+  return checkedReceipt(receipt, account, kind, batch)
 }

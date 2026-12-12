@@ -299,6 +299,8 @@ test('返利与搭赠影响项对照单独停用、延期和新增规则的启�
 })
 
 test('模拟政策接口使用原始 CSV、按账号和类型保存批次号，并区分无回执和预检冲突', async () => {
+  const account = '甲管理员'
+  const kind = 'gift-rules'
   const storage = new Map()
   const tabStorage = {
     getItem: key => storage.get(key) ?? null,
@@ -308,18 +310,20 @@ test('模拟政策接口使用原始 CSV、按账号和类型保存批次号，�
   const crypto = { getRandomValues: bytes => bytes.fill(0xff) }
   const id = policyBatchId(crypto)
   assert.equal(id, 'ffffffff-ffff-4fff-bfff-ffffffffffff')
-  const batch = policyBatchStorage('mock-admin', 'gift-rules', tabStorage)
+  const batch = policyBatchStorage(account, kind, tabStorage)
   const csv = '\uFEFF适用范围,买入门槛\r\n"指定客户",10\r\n'
   assert.equal(await readPolicyCsv(new Blob([csv])), csv)
   await assert.rejects(readPolicyCsv(new Blob([Uint8Array.of(0xc3, 0x28)])), /CSV UTF-8/)
-  const preview = { count: 1, created: 0, overwritten: 0, unchanged: 1, row_count: 1,
+  const preview = { actor: account, kind, count: 1, created: 0, overwritten: 0, unchanged: 1, row_count: 1,
     issues: [], preview_token: 'mock-token', rows: [], impacts: [] }
   const receipt = { count: 1, created: 0, overwritten: 0, unchanged: 1, batch_id: id,
-    kind: 'gift-rules', status: 'succeeded', code: 'committed', message: '完成', issues: [] }
+    actor: account, kind, status: 'succeeded', code: 'committed', message: '完成', issues: [] }
   const payload = { csv, preview_token: 'mock-token', batch_id: id }
   let outcome = 'preview'
+  const pending = { code: 'batch_pending', actor: account, kind, batch_id: id, error: '尚无终态' }
   const api = async (path, body, method, access) => {
-    assert.deepEqual(access, POLICY_ACCESS)
+    assert.deepEqual(access, { ...POLICY_ACCESS, cache: 'no-store',
+      headers: { 'X-Policy-Expected-Account': Buffer.from(account).toString('base64url') } })
     if (outcome === 'preview') {
       assert.deepEqual([path, body, method], ['/admin/policy-import/gift-rules/preview', { csv }, 'POST'])
       return preview
@@ -328,7 +332,7 @@ test('模拟政策接口使用原始 CSV、按账号和类型保存批次号，�
     if (method === 'GET') {
       assert.equal(path, '/admin/policy-import/gift-rules/batches/' + id)
       assert.equal(body, undefined)
-      if (outcome === 'missing') throw Object.assign(new Error('missing'), { status: 404 })
+      if (outcome === 'missing') throw Object.assign(new Error('missing'), { status: 404, body: pending })
       return receipt
     }
     assert.deepEqual([path, body, method], ['/admin/policy-import/gift-rules/confirm', payload, 'POST'])
@@ -340,53 +344,67 @@ test('模拟政策接口使用原始 CSV、按账号和类型保存批次号，�
     } })
     return receipt
   }
-  assert.deepEqual(await previewPolicyImport(api, 'gift-rules', csv), preview)
+  assert.deepEqual(await previewPolicyImport(api, account, kind, csv), preview)
+  await assert.rejects(previewPolicyImport(async () => assert.fail('no request'), '', kind, csv), /登录原账号/)
+  for (const value of [{ ...preview, actor: undefined }, { ...preview, actor: '甲管理员 ' }, { ...preview, kind: 'rebate-rules' }]) {
+    await assert.rejects(previewPolicyImport(async () => value, account, kind, csv), /无法核对本账号/)
+  }
   assert.equal(batch.read(), null)
   batch.save(id)
   assert.equal(policyBatchStorage('other-admin', 'gift-rules', tabStorage).read(), null)
-  assert.equal(policyBatchStorage('mock-admin', 'rebate-rules', tabStorage).read(), null)
+  assert.equal(policyBatchStorage(account, 'rebate-rules', tabStorage).read(), null)
+  assert.throws(() => batch.save('11111111-1111-4111-8111-111111111111'), /已有/)
   outcome = 'interrupted'
-  await assert.rejects(confirmPolicyImport(api, 'gift-rules', payload), /interrupted/)
+  await assert.rejects(confirmPolicyImport(api, account, kind, payload), /interrupted/)
   outcome = 'missing'
-  assert.equal(await queryPolicyBatch(api, 'gift-rules', id), null)
+  assert.equal(await queryPolicyBatch(api, account, kind, id), null)
+  for (const body of [null, {}, { ...pending, actor: 'other' }, { ...pending, kind: 'rebate-rules' },
+    { ...pending, batch_id: 'other' }, { ...pending, error: undefined }]) {
+    await assert.rejects(queryPolicyBatch(async () => { throw Object.assign(new Error('404'), { status: 404, body }) },
+      account, kind, id), /无法核对本账号/)
+  }
   outcome = 'stale'
-  const rejected = await confirmPolicyImport(api, 'gift-rules', payload)
+  const rejected = await confirmPolicyImport(api, account, kind, payload)
   assert.equal(rejected.code, 'preview_stale')
   assert.equal(rejected.issues[0].line, 3)
   outcome = 'finished'
-  assert.deepEqual(await confirmPolicyImport(api, 'gift-rules', payload), receipt)
-  assert.deepEqual(await queryPolicyBatch(api, 'gift-rules', id), receipt)
-  await assert.rejects(queryPolicyBatch(async () => ({ ...receipt, kind: 'rebate-rules' }), 'gift-rules', id), /终态回执/)
-  batch.clear('unrelated')
+  assert.deepEqual(await confirmPolicyImport(api, account, kind, payload), receipt)
+  assert.deepEqual(await queryPolicyBatch(api, account, kind, id), receipt)
+  await assert.rejects(queryPolicyBatch(async () => ({ ...receipt, kind: 'rebate-rules' }), account, kind, id), /终态回执/)
+  assert.equal(batch.clear('unrelated'), false)
   assert.equal(batch.read(), id)
-  batch.clear(id)
+  assert.equal(batch.clear(id), true)
   assert.equal(batch.read(), null)
 })
 
 test('结束导入批次仅接受同类型同号终态，支持封存及竞态中的原回执', async () => {
+  const account = 'AdMin'
   const id = 'ffffffff-ffff-4fff-bfff-ffffffffffff'
   const kind = 'rebate-rules'
-  const closed = { batch_id: id, kind, status: 'rejected', code: 'batch_closed',
+  const closed = { batch_id: id, actor: account, kind, status: 'rejected', code: 'batch_closed',
     count: 0, created: 0, overwritten: 0, unchanged: 0, issues: [] }
   const committed = { ...closed, status: 'succeeded', code: 'committed', count: 1, created: 1 }
   const stale = { ...closed, code: 'preview_stale', issues: [{ line: 2, field: '客户编号', message: '档案已变化' }] }
   for (const expected of [closed, committed, stale]) {
     const result = await closePolicyBatch(async (...args) => {
-      assert.deepEqual(args, [`/admin/policy-import/${kind}/batches/${id}/close`, undefined, 'POST', POLICY_ACCESS])
+      assert.deepEqual(args, [`/admin/policy-import/${kind}/batches/${id}/close`, undefined, 'POST', {
+        ...POLICY_ACCESS, cache: 'no-store', headers: { 'X-Policy-Expected-Account': 'QWRNaW4' },
+      }])
       return expected
-    }, kind, id)
+    }, account, kind, id)
     assert.deepEqual(result, expected)
   }
-  assert.deepEqual(await queryPolicyBatch(async () => closed, kind, id), closed)
+  assert.deepEqual(await queryPolicyBatch(async () => closed, account, kind, id), closed)
   assert.deepEqual(await confirmPolicyImport(async () => {
     throw Object.assign(new Error('closed'), { status: 409, body: closed })
-  }, kind, { batch_id: id }), closed)
-  for (const invalid of [null, { ...closed, kind: 'gift-rules' }, { ...closed, batch_id: 'other-id' },
+  }, account, kind, { batch_id: id }), closed)
+  for (const invalid of [null, { ...closed, actor: 'admin' }, { ...closed, actor: undefined },
+    { ...closed, kind: 'gift-rules' }, { ...closed, batch_id: 'other-id' },
     { ...closed, code: 'unknown' }, { ...closed, count: 1, created: 1 }]) {
-    await assert.rejects(closePolicyBatch(async () => invalid, kind, id), /终态回执/)
+    await assert.rejects(closePolicyBatch(async () => invalid, account, kind, id), /终态回执/)
   }
   for (const error of [new TypeError('request interrupted'), Object.assign(new Error('missing'), { status: 404 })]) {
-    await assert.rejects(closePolicyBatch(async () => { throw error }, kind, id), reason => reason === error)
+    await assert.rejects(closePolicyBatch(async () => { throw error }, account, kind, id), reason => reason === error)
   }
 })
 
