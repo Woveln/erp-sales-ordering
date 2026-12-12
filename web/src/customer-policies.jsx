@@ -11,7 +11,7 @@ import { Field } from './ui.jsx'
 import { giftTierBrief, rebateRateText } from './rule-units.js'
 import { UnitSelect, useProductUnits } from './rule-units.jsx'
 import { createPolicyActionGuard, diffPolicy, reconcilePolicy, policySnapshot, policyDraft, rebateForm, coordinate,
-  persistedRebateRule, normalizeRebateDrafts, refreshImportedPolicies } from './policy-editor-state.js'
+  persistedRebateRule, normalizeRebateDrafts, readGeneralPolicyLists, refreshImportedPolicies } from './policy-editor-state.js'
 import { usePolicyEditor } from './use-policy-editor.js'
 import { protectPolicyRequests } from './session-refresh.js'
 import { rebateLabel, ruleStateText, validatePolicyGift } from './policy-form-helpers.jsx'
@@ -859,15 +859,37 @@ export function CustomerPolicyPanel({ useResource, api, initialTarget, refreshKe
   </div>
 }
 
-export function GeneralPolicyPanel({ useResource, api, sessionFetch, refreshKey = 0, onOpenCustomerPolicy }) {
+export function GeneralPolicyPanel({ useResource, api, sessionFetch, refreshKey = 0, onOpenCustomerPolicy, guard = null }) {
   const [notice, setNotice] = useState(''), [signal, setSignal] = useState(0)
+  const [lists, setLists] = useState(null)
+  const listRequest = useRef(null)
+  const listApi = useRef(api)
+  listApi.current = api
+  const reload = useCallback(async () => {
+    listRequest.current?.abort()
+    const request = new AbortController()
+    listRequest.current = request
+    setLists(null)
+    const results = await readGeneralPolicyLists(listApi.current, request.signal)
+    if (request.signal.aborted) return false
+    setLists(results)
+    return results.every(list => list.value !== null)
+  }, [])
+  useEffect(() => {
+    if (!guard) return
+    const unregister = guard.register('general-policy-lists', { dirty: () => false, reload })
+    void reload()
+    return () => { listRequest.current?.abort(); unregister() }
+  }, [guard, reload])
+
+  const list = index => guard ? { value: null, error: '', ...lists?.[index], refresh: reload } : null
   const boundUseResource = useCallback((path, key = 0, timeout, options) => useResource(path, key + signal + refreshKey, timeout, options), [useResource, signal, refreshKey])
   const types = boundUseResource('/admin/rebate-types')
   const categories = boundUseResource('/catalog?kind=categories')
   return <div className="column">{notice && <p className="inline-alert success" role="status">{notice}</p>}<div className="policy-general-grid">
-    <div className="column"><CategoryRebatePanel useResource={boundUseResource} api={api} sessionFetch={sessionFetch} categoryOptions={categories.value}
+    <div className="column"><CategoryRebatePanel ruleList={list(0)} useResource={boundUseResource} api={api} sessionFetch={sessionFetch} categoryOptions={categories.value}
       categoryError={categories.error} setNotice={message => { setNotice(message); setSignal(value => value + 1) }} /></div>
-    <div className="column"><GiftAllPanel useResource={boundUseResource} api={api} sessionFetch={sessionFetch} setNotice={message => { setNotice(message); setSignal(value => value + 1) }}
+    <div className="column"><GiftAllPanel ruleList={list(1)} useResource={boundUseResource} api={api} sessionFetch={sessionFetch} setNotice={message => { setNotice(message); setSignal(value => value + 1) }}
       onShowCustomer={() => onOpenCustomerPolicy?.()} onOpenCustomerPolicy={(id, name) => onOpenCustomerPolicy?.({ id: String(id), label: name }, { clearCustomer: true })} /></div>
   </div><p className="rg-note">当前共有 {types.value?.length ?? 0} 种返利种类；种类管理与批量导入在页面右上角。</p></div>
 }
@@ -887,6 +909,8 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
   const [importReadError, setImportReadError] = useState('')
   const [target, setTarget] = useState({ customer: initialCustomer, product: initialProduct, nonce: 0 })
   const busy = operation.phase !== 'idle'
+  const readBlocked = !!importReadError
+  const editingBlocked = busy || readBlocked
   const GeneralRegion = typeof HTMLElement !== 'undefined' && !('inert' in HTMLElement.prototype) ? 'fieldset' : 'div'
   useEffect(() => {
     registerPolicyGuard?.(guard)
@@ -905,14 +929,14 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
     }) }
   }, [retryRevision])
   const typesResource = useResource(identity?.can_manage_rules === false ? null : '/admin/rebate-types', refreshKey)
-  const go = async next => { if (next !== tab && !await guard.guardPolicyAction('切换页签')) return; setTab(next) }
+  const go = async next => { if (readBlocked || (next !== tab && !await guard.guardPolicyAction('切换页签'))) return; setTab(next) }
   const beforeImport = () => guard.guardPolicyAction('批量导入')
   const imported = async () => {
-    // Keep the importing latch until active editors AND the freight list finish their awaited reads.
+    setNotice('')
+    // Active editors and rule lists complete their reads before the import operation releases its lock.
     const ok = await refreshImportedPolicies(guard, () => setRefreshKey(value => value + 1))
     if (!ok) {
       const message = '导入已写入，当前规则重读失败。请重新读取后再编辑。'
-      setNotice('')
       setImportReadError(message)
       throw new Error(message)
     }
@@ -922,15 +946,16 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
   // A single synchronous latch protects saves, import previews/confirmations, reloads and navigation.
   const guardedApi = async (path, data, method = data === undefined ? 'GET' : 'POST', options) => {
     if (method === 'GET') return api(path, data, method, options)
+    if (readBlocked) throw new Error(importReadError)
     if (guard.getSnapshot().phase !== 'idle') throw new Error('另一个规则操作正在进行，请稍后重试。')
     const release = guard.acquire('saving')
     try { return await api(path, data, method, options) } finally { release() }
   }
   if (identity?.can_manage_rules === false) return <section className="card card-body"><h2>无权维护优惠与规则</h2><p>只有管理员可以维护返利、搭赠与客户商品运费。</p></section>
   return <div className="column rg-page"><div className="rg-page-head"><Tabs tabs={POLICY_TABS} value={tab} onChange={go} label="优惠与规则" idPrefix="policies" activateOnFocus={false} />
-    <div className="rg-page-actions"><button type="button" className="button secondary" disabled={busy} onClick={async () => { if (await guard.guardPolicyAction('打开返利种类管理')) setTypesOpen(true) }}>返利种类管理</button>
+    <div className="rg-page-actions"><button type="button" className="button secondary" disabled={editingBlocked} onClick={async () => { if (await guard.guardPolicyAction('打开返利种类管理')) setTypesOpen(true) }}>返利种类管理</button>
       <PolicyImport kind={combinedPolicyKind} api={importApi} account={identity?.username} disabled={busy}
-        beforeOpen={beforeImport} beforeCommit={beforeImport} acquire={guard.acquire} onImported={imported} showNotice={false} />
+        entryDisabled={readBlocked} beforeOpen={beforeImport} beforeCommit={beforeImport} acquire={guard.acquire} onImported={imported} showNotice={false} />
     </div></div>
     {notice && <p className="inline-alert success" role="status">{notice}</p>}
     {importReadError && <p className="inline-alert error" role="alert">{importReadError}
@@ -941,16 +966,16 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
         try { await imported() } catch {} finally { release() }
       }}>重试读取规则</button></p>}
     <div role="tabpanel" id={'policies-panel-' + tab} aria-labelledby={'policies-tab-' + tab}>
-      {tab === 'customer' && <CustomerPolicyPanel key={target.nonce} useResource={useResource} api={api} guard={guard} pageBusy={busy} refreshKey={refreshKey}
+      {tab === 'customer' && <CustomerPolicyPanel key={target.nonce} useResource={useResource} api={api} guard={guard} pageBusy={editingBlocked} refreshKey={refreshKey}
         initialTarget={target} editorRefreshKey={editorRefreshKey} types={typesResource.value ?? []} onReloadTypes={typesResource.refresh}
         onOpenFreightTab={async seed => { if (await guard.guardPolicyAction('打开客户商品运费')) { setFreightSeed(seed); setTab('freight') } }} />}
       {tab === 'general' && <GeneralRegion {...(GeneralRegion === 'fieldset'
-        ? { className: 'rg-tier-fieldset', disabled: busy } : { inert: busy ? '' : undefined })}>
-        <GeneralPolicyPanel useResource={useResource} api={guardedApi} sessionFetch={sessionFetch} refreshKey={refreshKey}
+        ? { className: 'rg-tier-fieldset', disabled: editingBlocked } : { inert: editingBlocked ? '' : undefined })}>
+        <GeneralPolicyPanel useResource={useResource} api={guardedApi} sessionFetch={sessionFetch} refreshKey={refreshKey} guard={guard}
         onOpenCustomerPolicy={async (product, options) => { if (!await guard.guardPolicyAction('按客户配置')) return
           setTarget(current => ({ customer: options?.clearCustomer ? null : current.customer, product, nonce: current.nonce + 1 })); setTab('customer') }} />
       </GeneralRegion>}
-      {tab === 'freight' && <FreightManagement api={api} sessionFetch={sessionFetch} embedded guard={guard} pageBusy={busy} initialFilters={freightSeed} refreshKey={editorRefreshKey}
+      {tab === 'freight' && <FreightManagement api={api} sessionFetch={sessionFetch} embedded guard={guard} pageBusy={editingBlocked} initialFilters={freightSeed} refreshKey={editorRefreshKey}
         useResource={(path, key = 0, timeout, options) => useResource(path, key + refreshKey, timeout, options)} />}
     </div>
     {typesOpen && <Modal title="返利种类管理" busy={busy} onClose={() => { if (!busy) { setTypesOpen(false); typesResource.refresh() } }}

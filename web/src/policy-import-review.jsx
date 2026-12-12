@@ -1,5 +1,5 @@
 import { Fragment, useId, useState } from 'react'
-import { giftTierLine, rebateRateText } from './rule-units.js'
+import { giftTierLine, rebateRateText, unitDisplay } from './rule-units.js'
 
 const scopes = {
   category: '客户类别', customer_all: '客户全部商品', customer_product: '客户指定商品',
@@ -167,16 +167,22 @@ function ChangeValue({ label, value }) {
 function CustomerPolicyImportRow({ row }) {
   const [expanded, setExpanded] = useState(false)
   const detailsId = useId()
-  const { line, customer, product, unit, rebate, gift, freight, actions: rowActions, issues, details } = row
+  const { line, customer, product, unit, rebate, gift, freight, policyScopes, giftTargetChange, replacesWithSameProduct,
+    actions: rowActions, issues, details } = row
   return <>
     <tr>
       <th scope="row" className="policy-import-line">{line}</th>
       <td>{customer || '—'}</td>
       <td>{product || '—'}</td>
       <td>{unit || '—'}</td>
-      <td>{rebate || '—'}</td>
-      <td>{gift || '—'}</td>
-      <td>{freight || '—'}</td>
+      <td><PolicyScope text={policyScopes.rebate} />{rebate || '—'}</td>
+      <td><PolicyScope text={policyScopes.gift} />{gift || '—'}
+        {giftTargetChange && <div className="policy-import-target-change">
+          <div>原赠品：{giftTargetChange.before}</div><div>新赠品：{giftTargetChange.after}</div>
+        </div>}
+        {replacesWithSameProduct && <strong className="policy-import-overwrite">异品将替换为同品</strong>}
+      </td>
+      <td><PolicyScope text={policyScopes.freight} />{freight || '—'}</td>
       <td>
         <div className="policy-import-row-actions">
           {issues.length > 0 && <strong className="policy-import-overwrite">需修正</strong>}
@@ -202,6 +208,10 @@ function CustomerPolicyImportRow({ row }) {
   </>
 }
 
+function PolicyScope({ text }) {
+  return text ? <small className="policy-import-scope muted">{text}</small> : null
+}
+
 function archiveLabel(match, name, code) {
   if (match) return match.code ? `${match.name}（${match.code}）` : match.name
   return [name, code].filter(Boolean).join(' · ')
@@ -214,9 +224,18 @@ const unitEntry = unit => unit?.id != null ? [{ unit_id: unit.id, name: unit.nam
 function giftTierText(tier, product, units) {
   const buyUnits = tier.buy_unit_name ? unitEntry({ id: tier.buy_unit_id, name: tier.buy_unit_name }) : units.get(product?.id)
   const giftUnits = tier.gift_unit_name ? unitEntry({ id: tier.gift_unit_id, name: tier.gift_unit_name }) : units.get(tier.gift_product_id)
-  const target = tier.gift_product_id !== product?.id
-    ? ` · ${archiveLabel(tier.gift_product) || `赠品 ID ${tier.gift_product_id}`}` : ''
+  const target = ' · ' + giftArchiveText(tier, product)
   return giftTierLine(tier, buyUnits, giftUnits) + target
+}
+
+function giftArchiveText(tier, product) {
+  return archiveLabel(tier.gift_product ?? (tier.gift_product_id === product?.id ? product : null)) ||
+    `赠品 ID ${tier.gift_product_id}`
+}
+
+function giftTargetText(tier, product, units) {
+  const giftUnit = tier.gift_unit_name || unitDisplay(units.get(tier.gift_product_id), tier.gift_unit_id) || '默认单位'
+  return `${giftArchiveText(tier, product)} · ${giftUnit}`
 }
 
 function giftStateText(state, tiers, product, units) {
@@ -230,7 +249,7 @@ function giftStateText(state, tiers, product, units) {
   })]
 }
 
-function combinedReviewRows(preview) {
+export function combinedReviewRows(preview) {
   const units = new Map(), impacts = new Map(), issues = new Map()
   const add = (map, key, values) => {
     const existing = map.get(key)
@@ -249,6 +268,9 @@ function combinedReviewRows(preview) {
     const fields = row.fields
     const changes = impacts.get(row.line) ?? []
     const detail = []
+    const policyScopes = {}
+    let giftTargetChange = null
+    let replacesWithSameProduct = false
     const unit = row.sale_unit?.name || fields['销售单位']
     const type = fields['返利种类'] || '正常返利'
     const cells = {
@@ -265,26 +287,45 @@ function combinedReviewRows(preview) {
       const lines = change.lines.length > 1 ? `涉及 CSV 第 ${change.lines.join('、')} 行。` : ''
       if (change.kind === 'rebate') {
         const rebateUnit = change.unit_id != null ? unit : ''
-        cells.rebate = rebateRateText(after, rebateUnit)
+        const rate = rebateRateText(after, rebateUnit)
+        const previous = rebateRateText(before, rebateUnit)
+        cells.rebate = before && previous !== rate ? `${previous} → ${rate}` : rate
         const describe = state => state ? `${rebateRateText(state, rebateUnit)} · ${days(state)}` : '无现有规则'
+        policyScopes.rebate = [scope, change.category, type,
+          change.scope === 'customer_product' && change.unit_id == null && '全部单位'].filter(Boolean).join(' · ')
         detail.push({ label: `返利 · ${type}`, before: describe(before), after: describe(after),
           note: [scope, change.category, change.scope === 'customer_product' && (rebateUnit || '全部单位')].filter(Boolean).join(' · ') })
       } else if (change.kind === 'gift') {
-        const tier = change.new_tiers.find(tier => tier.buy_unit_id === row.sale_unit?.id &&
-          tier.buy_quantity === Number(fields['搭赠买入量']))
+        const matchesTier = tier => (tier.buy_unit_id ?? null) === (row.sale_unit?.id ?? null) &&
+          tier.buy_quantity === Number(fields['搭赠买入量'])
+        const tier = change.new_tiers.find(matchesTier)
+        const previous = change.old_tiers.find(matchesTier)
+        policyScopes.gift = scope
         if (after?.no_auto_gift) cells.gift = '不自动搭赠'
-        else if (tier) cells.gift = giftTierText(tier, row.product, units)
+        else if (tier) {
+          cells.gift = giftTierText(tier, row.product, units)
+          const productChanged = previous && previous.gift_product_id !== tier.gift_product_id
+          if (previous && (productChanged || (previous.gift_unit_id ?? null) !== (tier.gift_unit_id ?? null))) {
+            giftTargetChange = { before: giftTargetText(previous, row.product, units),
+              after: giftTargetText(tier, row.product, units) }
+            replacesWithSameProduct = productChanged && tier.gift_product_id === change.product_id
+          } else if (tier.gift_unit_id == null) {
+            cells.gift += ' · 默认单位'
+          }
+        }
         detail.push({ label: '搭赠', before: giftStateText(before, change.old_tiers, row.product, units),
           after: giftStateText(after, change.new_tiers, row.product, units),
           note: `${scope} · ${change.replaces_entire_group ? '作用于整个搭赠组。' : '按单位与买入量合并，保留未涉及档位。'}${lines}` })
       } else if (change.kind === 'freight') {
         cells.freight = yuan(after?.unit_cents)
+        policyScopes.freight = '客户商品共用'
         detail.push({ label: '每单位运费', before: before ? yuan(before.unit_cents) : '无现有规则',
           after: cells.freight, note: `客户商品共用，各销售单位采用同一运费。${lines}` })
       }
     }
     const actions = [...new Set(changes.map(change => change.action))]
-    return { line: row.line, unit, actions, issues: issues.get(row.line) ?? [], details: detail, ...cells,
+    return { line: row.line, unit, actions, issues: issues.get(row.line) ?? [], details: detail,
+      policyScopes, giftTargetChange, replacesWithSameProduct, ...cells,
       customer: archiveLabel(row.customer, fields['客户名称'], fields['客户编号']) ||
         (fields['客户类别'] ? `类别 · ${fields['客户类别']}` : fields['搭赠适用范围'] === '所有客户' ? '所有客户' : ''),
       product: archiveLabel(row.product, fields['销售商品名称'], fields['销售商品编号']) ||
@@ -292,9 +333,8 @@ function combinedReviewRows(preview) {
   })
 }
 
-export function CustomerPolicyImportReview({ preview, overwriteChanged = false }) {
+export function CustomerPolicyImportReview({ preview, rows = combinedReviewRows(preview), overwriteChanged = false }) {
   const { row_count: rowCount, issues } = preview
-  const rows = combinedReviewRows(preview)
   const displayed = new Set(rows.map(row => row.line))
   const ready = !!preview.preview_token
   return <>
@@ -308,7 +348,7 @@ export function CustomerPolicyImportReview({ preview, overwriteChanged = false }
     <p className="muted policy-import-summary">共核对 {preview.count} 个规则坐标 · 新增 {preview.created} · 覆盖 {preview.overwritten} · 未变 {preview.unchanged}。搭赠按组、运费按客户商品计数。</p>
     <section className="policy-import-review-section">
       <div className="policy-import-table-head"><h3>预检明细</h3>
-        <p className="muted">行号包含 CSV 表头。政策栏中的 — 表示保持原值。<span className="policy-import-scroll-hint">横向滑动可查看所有列。</span></p></div>
+        <p className="muted">行号包含 CSV 表头。整类未填写时显示 —，原规则保留。<span className="policy-import-scroll-hint">横向滑动可查看所有列。</span></p></div>
       <ReviewPage items={rows} label="预检明细">{page => <div className="table-scroll policy-import-table" role="region"
         aria-label="按 CSV 行核对规则，可横向滚动" tabIndex={0}>
         <table aria-label="导入预检明细"><thead><tr>

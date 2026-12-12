@@ -597,7 +597,7 @@ export function useRuleFilters(rows, values) {
 
 export function ListFilters({
   id, searchLabel, searchPlaceholder, searchTip, query, onQuery, range, onRange,
-  status, onStatus, total, filtered, filtering, chips, onClear, actions,
+  status, onStatus, total, filtered, filtering, chips, onClear, actions, unavailable = false,
 }) {
   return <section className="card filter-card rg-filter">
     <div className="filter-panel">
@@ -616,10 +616,10 @@ export function ListFilters({
         <div className="filter-actions">{actions}</div>
       </div>
       <div className="rg-result">
-        <ResultSummary>
+        {!unavailable && <ResultSummary>
           {filtering ? '筛选结果' : '规则总数'} <strong>{filtered}</strong> 条
           {filtering ? <> · 全部 <strong>{total}</strong> 条</> : null}
-        </ResultSummary>
+        </ResultSummary>}
         {chips.length > 0 && <div className="chip-row">
           {chips.map(chip => <Chip key={chip.key} onRemove={chip.clear}>{chip.label}</Chip>)}
           <button type="button" className="text-button" onClick={onClear}>清除全部筛选</button>
@@ -808,9 +808,10 @@ export function RebateCategoryDialog({
   </Modal>
 }
 
-export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOptions, categoryError, setNotice }) {
+export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOptions, categoryError, setNotice, ruleList = null }) {
   ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
-  const resource = useResource('/admin/rebate-rules?scope=category')
+  const automaticList = useResource(ruleList ? null : '/admin/rebate-rules?scope=category')
+  const resource = ruleList ?? automaticList
   const rows = Array.isArray(resource.value) ? resource.value : []
   const filters = useRuleFilters(rows, rule => [
     rule.category, categoryLabel(categoryOptions, rule.category), typeNameFor(rule, []),
@@ -846,9 +847,9 @@ export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOp
       query={filters.query} onQuery={filters.setQuery}
       range={filters.range} onRange={filters.setRange}
       status={filters.status} onStatus={filters.setStatus}
-      total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering}
+      total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering} unavailable={resource.value === null}
       chips={filters.chips} onClear={filters.clear}
-      actions={<button type="button" className="button primary"
+      actions={<button type="button" className="button primary" disabled={resource.value === null}
         onClick={() => setEditing({ rule: null })}><PlusIcon />新增客户类别返利</button>} />
 
     {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} />}
@@ -1829,9 +1830,10 @@ export function GiftAllDialog({
   </Modal>
 }
 
-export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustomer, onOpenCustomerPolicy }) {
+export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShowCustomer, onOpenCustomerPolicy, ruleList = null }) {
   ;({ api, useResource, sessionFetch } = protectPolicyRequests({ api, useResource, sessionFetch }))
-  const resource = useResource('/admin/gift-rules?scope=all')
+  const automaticList = useResource(ruleList ? null : '/admin/gift-rules?scope=all')
+  const resource = ruleList ?? automaticList
   const rows = Array.isArray(resource.value) ? resource.value : []
   const unitNames = useUnitNames(api, rows.flatMap(rule => [
     rule.product_id, ...(rule.tiers ?? []).map(tier => tier.gift_product_id),
@@ -1871,9 +1873,9 @@ export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShow
       query={filters.query} onQuery={filters.setQuery}
       range={filters.range} onRange={filters.setRange}
       status={filters.status} onStatus={filters.setStatus}
-      total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering}
+      total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering} unavailable={resource.value === null}
       chips={filters.chips} onClear={filters.clear}
-      actions={<button type="button" className="button primary"
+      actions={<button type="button" className="button primary" disabled={resource.value === null}
         onClick={() => setEditing({ rule: null })}><PlusIcon />新增商品搭赠规则</button>} />
 
     {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} />}

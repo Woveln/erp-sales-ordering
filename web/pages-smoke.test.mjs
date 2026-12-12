@@ -265,11 +265,36 @@ test('统一预检显示实际 CSV 行号、各销售单位、有效零、共用
   assert.doesNotMatch(html, /保留原拆分档位|现有值/)
   const good = ui.renderCombinedPolicyReview(examplePreview(), true).replaceAll('<!-- -->', '')
   assert.match(good, /覆盖选项已变更，请重新预检/)
-  assert.match(good, /<th[^>]*>5<\/th>.*模拟云岭.*<td>—<\/td><td>—<\/td><td>¥0\.00<\/td>/)
+  assert.match(good, /<th[^>]*>5<\/th>.*模拟云岭.*<td>—<\/td><td>—<\/td><td><small[^>]*>客户商品共用<\/small>¥0\.00<\/td>/)
   const units = examplePreview()
   const gift = units.impacts.find(impact => impact.kind === 'gift')
   gift.new_tiers = gift.new_tiers.map(tier => ({ ...tier, gift_unit_name: '档案赠品单位' }))
   assert.match(ui.renderCombinedPolicyReview(units), /买 10 包 送 1 档案赠品单位/)
+})
+
+test('同一行显示各类规则的实际适用范围，并点明赠品从异品换成同品', () => {
+  const preview = examplePreview()
+  const [row] = preview.rows
+  const oldGift = { id: 5, code: 'DEMO-G05', name: '模拟杂粮发糕' }
+  const previous = { ...preview.impacts[2].new_tiers[1], gift_product_id: oldGift.id,
+    gift_product: oldGift, gift_unit_id: 19, gift_unit_name: '盒' }
+  const [rebate, , gift, freight] = preview.impacts
+  preview.rows = [row]
+  preview.impacts = [
+    { ...rebate, scope: 'customer_all', product_id: null, unit_id: null, action: 'overwrite',
+      old_state: { ...rebate.new_state, per_unit_cents: null, rate_bps: 200 },
+      new_state: { ...rebate.new_state, per_unit_cents: null, rate_bps: 0 } },
+    { ...gift, scope: 'all', customer_id: null, lines: [row.line],
+      old_tiers: [previous], new_tiers: [{ ...previous, gift_product_id: row.product.id,
+        gift_product: row.product, gift_unit_id: null, gift_unit_name: undefined }] },
+    { ...freight, lines: [row.line] },
+  ]
+  const html = ui.renderCombinedPolicyReview(preview).replaceAll('<!-- -->', '')
+  const mainRow = html.match(/<tbody><tr>(.*?)<\/tr>/s)[1]
+  assert.match(mainRow, /客户全部商品 · 正常返利<\/small>2% → 0%/)
+  assert.match(mainRow, /所有客户<\/small>.*原赠品：模拟杂粮发糕（DEMO-G05） · 盒.*新赠品：模拟荞麦点心（DEMO-P01） · 默认单位.*异品将替换为同品/)
+  assert.match(mainRow, /客户商品共用<\/small>¥0\.50/)
+  assert.match(ui.renderPolicyImport(combinedPolicyKind), /整类留空时保留原值。填写搭赠档位且未指定赠品商品时使用销售商品/)
 })
 
 test('政策预检集中展示文件与行级错误、部分统计、匹配档案和整组替换旧档位', () => {

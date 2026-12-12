@@ -1,11 +1,11 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { guardedPolicyImport } from './policy-editor-state.js'
 import { POLICY_ACCESS } from './session-refresh.js'
 import {
   canConfirmPolicyPreview, closePolicyBatch, combinedPolicyKind, confirmPolicyImport, policyBatchId, policyBatchStorage,
   previewPolicyImport, queryPolicyBatch, readCombinedPolicyTemplate, readPolicyCsv,
 } from './policy-import-batch.js'
-import { CustomerPolicyImportReview, PolicyImportCounts, PolicyImportIssues, PolicyImportReview } from './policy-import-review.jsx'
+import { combinedReviewRows, CustomerPolicyImportReview, PolicyImportCounts, PolicyImportIssues, PolicyImportReview } from './policy-import-review.jsx'
 import './policy-import.css'
 
 const maxFileBytes = 512 * 1024
@@ -115,7 +115,7 @@ const combinedConfig = {
     directoryHelp,
     '一行可同时填返利、搭赠和运费。包、件等销售单位各用一行，按档案名称填写。显式填写「全部单位」可定位旧的全单位规则。',
     '通常填写每销售单位的定额返利（元），也可改填成交额比例（%）。两列选一列，最多两位小数，合法的 0 会写入。',
-    '搭赠填写买入量、赠送量和赠品单位。赠品可以填不同商品，留空使用销售商品。赠品单位可显式填「默认单位」。',
+    '填写搭赠档位时，赠品商品编号和名称都留空即使用销售商品，原异品可能被更换。要保留原异品，请填写它的编号或名称。赠品单位可填「默认单位」。',
     '运费按客户和商品共用。相同金额跨单位只写入一次，不同金额需在预检后修正。',
     '返利默认是「客户指定商品」的正常返利。也可按「客户全部商品」或「客户类别」设置正常返利比例。搭赠可选「指定客户」或「所有客户」。',
     '模板后部可设返利种类、分别启停返利与搭赠、填写有效期以及选择循环赠送和每单上限。',
@@ -191,7 +191,7 @@ function CombinedImportInputs({ file, csv, id, disabled, onSelect, onPaste, onDo
           <textarea id={`${id}-csv`} rows={3} value={csv} disabled={disabled}
             placeholder="包含表头，从 CSV 文件复制" onChange={event => onPaste(event.target.value)} />
         </label>
-        <p className="muted">CSV UTF-8（逗号分隔），最大 512 KB，每批最多 1000 行。空白保留原值。预检只读，任一错误都会阻止整批确认。</p>
+        <p className="muted">CSV UTF-8（逗号分隔），最大 512 KB，每批最多 1000 行。返利、搭赠或运费整类留空时保留原值。填写搭赠档位且未指定赠品商品时使用销售商品。预检只读，任一错误都会阻止整批确认。</p>
         <ImportExamples config={combinedConfig} combined />
       </div>
     </details>
@@ -374,7 +374,7 @@ function LegacyPolicyImport({ kind, api, onImported, showNotice = true,
 }
 
 function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = true,
-  beforeOpen = async () => true, beforeCommit = async () => true, disabled = false,
+  beforeOpen = async () => true, beforeCommit = async () => true, disabled = false, entryDisabled = false,
   acquire = () => () => {} }) {
   const combined = kind === combinedPolicyKind
   const config = combined ? combinedConfig : importKinds[kind]
@@ -391,6 +391,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
   const [pastedCsv, setPastedCsv] = useState('')
   const [overwrite, setOverwrite] = useState(false)
   const [review, setReview] = useState(null)
+  const [acknowledgedReview, setAcknowledgedReview] = useState(null)
   const [batch, setBatch] = useState(null)
   const [receipt, setReceipt] = useState(null)
   const [feedback, setFeedback] = useState('')
@@ -411,6 +412,10 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
   const receiptConfig = receipt?.kind === kind ? config : importKinds[receipt?.kind]
   const overwriteChanged = combined && !!review && overwrite !== review.overwrite
   const ready = !overwriteChanged && canConfirmPolicyPreview(review?.preview)
+  const reviewRows = useMemo(() => combined && review ? combinedReviewRows(review.preview) : [], [combined, review])
+  const replacementCount = reviewRows.filter(row => row.replacesWithSameProduct).length
+  const needsAcknowledgment = ready && replacementCount > 0
+  const giftChangesAcknowledged = !needsAcknowledgment || acknowledgedReview === review
   const csvSize = file?.size ?? (combined && pastedCsv ? new TextEncoder().encode(pastedCsv).length : 0)
   const sourceReady = csvSize <= maxFileBytes && (!!file || !!pastedCsv.trim())
 
@@ -423,7 +428,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
   }
 
   async function open() {
-    if (opening.current || pending.current || disabled || dialog.current?.open) return
+    if (opening.current || pending.current || disabled || entryDisabled || dialog.current?.open) return
     opening.current = true
     try {
       if (!await beforeOpen() || !alive.current || !dialog.current) return
@@ -450,6 +455,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
     setPastedCsv('')
     setOverwrite(false)
     setReview(null)
+    setAcknowledgedReview(null)
     setReceipt(null)
     setFeedback('')
     setRefreshFailed(false)
@@ -461,6 +467,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
     setFile(selected)
     setPastedCsv(csv)
     setReview(null)
+    setAcknowledgedReview(null)
     setReceipt(null)
     setFeedback((selected?.size ?? new TextEncoder().encode(csv).length) > maxFileBytes
       ? 'CSV 内容超过 512 KB，请拆分后重试。' : '')
@@ -503,6 +510,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
     if (!sourceReady || batch || successful) return
     return run('正在预检文件…', async current => {
       setReview(null)
+      setAcknowledgedReview(null)
       setReceipt(null)
       const csv = file ? await readPolicyCsv(file) : pastedCsv
       if (!current()) return
@@ -582,7 +590,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
   }
 
   function confirmFile() {
-    if (!ready || batch || successful) return
+    if (!ready || !giftChangesAcknowledged || batch || successful) return
     return run('正在确认写入…', async current => {
       let entry
       try {
@@ -624,7 +632,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
   }
 
   return <div>
-    <button className={`button ${combined ? 'primary' : 'secondary'}`} type="button" disabled={locked} onClick={open}>
+    <button className={`button ${combined ? 'primary' : 'secondary'}`} type="button" disabled={locked || entryDisabled} onClick={open}>
       {combined ? '批量导入' : `批量导入${config.title}`}</button>
     {showNotice && notice && <p className="inline-alert success" role="status">{notice}</p>}
     <dialog ref={dialog} className={`rule-dialog policy-import-dialog policy-import-reviewed${combined ? ' policy-import-unified' : ''}`} aria-labelledby={`${id}-title`}
@@ -637,7 +645,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
         <div className="policy-import-body">
           {combined && !batch && !successful && <CombinedImportInputs file={file} csv={pastedCsv} id={id} disabled={locked}
             onSelect={selectFile} onPaste={csv => setSource(null, csv)} onDownload={downloadCombinedTemplate}
-            overwrite={overwrite} onOverwrite={setOverwrite} compact={!!review} />}
+            overwrite={overwrite} onOverwrite={value => { setOverwrite(value); setAcknowledgedReview(null) }} compact={!!review} />}
           {!combined && !batch && !review && !receipt && <>
             <ImportPreparation config={config} disabled={locked} />
             <div className="policy-import-upload">
@@ -668,12 +676,17 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
               </p>}
             </section>}
             {review && !batch && (combined ? <CustomerPolicyImportReview key={review.preview.preview_token ?? undefined}
-              preview={review.preview} overwriteChanged={overwriteChanged} />
+              preview={review.preview} rows={reviewRows} overwriteChanged={overwriteChanged} />
               : <PolicyImportReview preview={review.preview} unit={config.countUnit} />)}
           </div>}
         </div>
         <footer className="policy-import-footer">
           {busy && <span className="muted" role="status">{busy}</span>}
+          {needsAcknowledgment && !batch && <label className="check-field policy-import-acknowledgment">
+            <input type="checkbox" disabled={locked} checked={giftChangesAcknowledged}
+              onChange={event => setAcknowledgedReview(event.target.checked ? review : null)} />
+            已核对 {replacementCount} 行异品搭赠，确认将赠品换成销售商品
+          </label>}
           <button className={`button ${successful ? 'primary' : 'secondary'}`} type="button" disabled={!!busy} onClick={close}>关闭</button>
           {successful && refreshFailed && <button className="button secondary" type="button" disabled={locked}
             onClick={() => run('正在重新读取规则…', refreshRules)}>重试读取规则</button>}
@@ -684,7 +697,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
               onClick={closeBatch}>结束本批次并重新选文件</button>}
             <button className="button primary" type="button" disabled={locked} onClick={checkBatch}>查询批次结果</button>
           </> : !successful && (ready
-            ? <button className="button primary" type="button" disabled={locked} onClick={confirmFile}>{combined ? '确认导入' : `确认写入${config.title}`}</button>
+            ? <button className="button primary" type="button" disabled={locked || !giftChangesAcknowledged} onClick={confirmFile}>{combined ? '确认导入' : `确认写入${config.title}`}</button>
             : <button className="button primary" type="button" disabled={locked || !sourceReady}
               onClick={previewFile}>{review || receipt ? '重新预检' : '预检文件'}</button>)}
         </footer>
