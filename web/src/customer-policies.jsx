@@ -801,7 +801,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
             categoryRule, categoryLabelText: categoryLabel, allRebate, allRebateState: statusOf(rebateAll),
             allGift: giftAll.error ? 'error' : giftAll.value?.find(rule => String(rule.product_id) === product.id) ?? (giftAll.value ? null : undefined) }
           const feedback = state.phase !== 'ready' || state.notice || Object.keys(state.errors).length > 0
-          return <tbody role="rowgroup" className="policy-product-group" key={product.id}>
+          return <tbody role="rowgroup" className={'policy-product-group' + (isOpen ? ' policy-product-group-expanded' : '')} key={product.id}>
             <PolicyGridRow product={product} model={product.model} directory={directory} preferred={preferred}
               busy={blocked} state={state} expanded={isOpen} localIssues={localIssues} remarkHintId={remarkHintId} onEdit={edit} onSave={save}
               onToggle={() => setExpanded(isOpen ? null : { id: product.id })}

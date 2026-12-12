@@ -289,7 +289,7 @@ export function policyEditorReducer(state, action) {
       baseline.remark = action.response.remark
       draft.remark = baseline.remark?.remark ?? ''
     }
-    return { ...state, phase: 'ready', baseline, draft, errors: {}, notice: '设置已保存，已更新服务端权威基线。' }
+    return { ...state, phase: 'ready', baseline, draft, errors: {}, notice: '设置已保存' }
   }
   if (action.type === 'SAVE_ERROR' && state.phase === 'saving') return { ...state, phase: 'ready', errors: action.errors }
   return state

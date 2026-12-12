@@ -32,6 +32,18 @@ const [bundle] = await buildPages(['pages-smoke.render.jsx'])
 const ui = await import(bundle)
 after(stop)
 
+test('expanded product grouping includes header, unit rows and detail ending without changing folded row density', () => {
+  const source = readFileSync(new URL('./src/customer-policies.jsx', import.meta.url), 'utf8')
+  assert.match(source, /<tbody role="rowgroup" className=\{'policy-product-group' \+ \(isOpen \? ' policy-product-group-expanded' : ''\)\}/)
+  const css = readFileSync(new URL('./src/ui.css', import.meta.url), 'utf8')
+  assert.match(css, /\.policy-grid \.policy-product-group-expanded > tr > td \{ background: var\(--surface-subtle\); \}/)
+  assert.match(css, /box-shadow: inset 3px 0 var\(--accent\), inset 0 -2px var\(--border\)/)
+  assert.match(css, /\.policy-product-group-expanded \+ \.policy-product-group/)
+  assert.doesNotMatch(css, /:has\(/)
+  assert.match(ui.renderPolicyGridRow({ expanded: true, crossUnit: true }), /aria-label="收起 /)
+  assert.match(ui.renderPolicyGridRow({ crossUnit: true }), /aria-label="展开 /)
+})
+
 test('import read lock replaces inert list retry with page-top recovery guidance', () => {
   const locked = ui.renderRuleReadError(true)
   assert.match(locked, /请使用页顶的「重试读取规则」恢复读取后再编辑/)
