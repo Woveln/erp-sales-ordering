@@ -163,6 +163,12 @@ test('导入手册说明同一模板、整批确认和原批次恢复', async ()
   const topic = manualTopicsFor(admin, registry.topics).find(({ id }) => id === 'imports')
   const copy = JSON.stringify(topic)
   assert.match(copy, /一份 CSV 可同时维护返利、搭赠与运费/)
+  assert.match(copy, /纯客户类别比例行.*客户名称和编号、销售商品名称和编号、销售单位均留空/)
+  assert.match(copy, /客户全部商品.*指定客户并填比例，商品与销售单位留空/)
+  assert.match(copy, /混填时按同一行其他政策的需要补列，各项政策的范围不变/)
+  assert.match(copy, /只导入所有客户搭赠.*客户留空.*填写销售商品、销售单位及档位/)
+  assert.match(copy, /不自动搭赠.*销售单位和全部档位列留空/)
+  assert.match(copy, /另填指定商品返利或运费.*填写销售单位/)
   assert.match(copy, /同一商品的件、包分行/)
   assert.match(copy, /任何错误都会阻止整批确认/)
   assert.match(copy, /允许覆盖表中涉及的现有规则/)
@@ -175,6 +181,18 @@ test('导入手册说明同一模板、整批确认和原批次恢复', async ()
   assert.match(copy, /在原标签页用原账号.*查询批次结果.*历史返利规则.*历史搭赠规则/)
   assert.doesNotMatch(copy, /三套模板|部分成功|合法行可成功写入|打开运费批量导入|确认写入返利规则|确认写入搭赠规则/)
   assert.ok(!manualTopicsFor(customer, registry.topics).some(({ id }) => id === 'imports'))
+})
+
+test('商品维护手册说明详情归属和保存成功提示', async () => {
+  const registry = await loadManualTopics()
+  const topics = manualTopicsFor(admin, registry.topics)
+  for (const id of ['rebate-rules', 'gift-rules', 'gift-split', 'freight']) {
+    const topic = topics.find(topic => topic.id === id)
+    assert.match(JSON.stringify(topic), /设置已保存/)
+  }
+  const rebates = topics.find(topic => topic.id === 'rebate-rules')
+  assert.match(JSON.stringify(rebates), /展开区与该商品的单位行属于同一组，下一商品另起一组/)
+  assert.match(JSON.stringify(rebates), /其他商品分别保存/)
 })
 
 // 服务端隔离表与前端判定必须同源：任何一侧改动都会在这里暴露。
