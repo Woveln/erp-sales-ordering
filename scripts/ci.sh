@@ -45,6 +45,11 @@ step 'cd web && node build.mjs'
 ( cd web && node build.mjs ) || fail 'cd web && node build.mjs'
 ok 'cd web && node build.mjs'
 
+step 'node scripts/check-manual-package.mjs（私有正文/原图与公共包隔离）'
+node scripts/check-manual-package.mjs || fail '手册受控产物与公共包隔离'
+node --test scripts/check-manual-package.test.mjs web/manual.test.mjs web/manual-client.test.mjs || fail '手册产物负向、授权漂移与身份时序用例'
+ok '手册受控产物与授权漂移用例'
+
 step 'node --test web/query.test.mjs web/pages-smoke.test.mjs web/order-lines.test.mjs web/order-discount.test.mjs web/orders-inline.test.mjs web/sidebar-state.test.mjs web/freight-records.test.mjs web/freight-import.test.mjs web/rule-units.test.mjs'
 node --test web/query.test.mjs web/pages-smoke.test.mjs web/order-lines.test.mjs web/order-discount.test.mjs web/orders-inline.test.mjs web/sidebar-state.test.mjs web/freight-records.test.mjs web/freight-import.test.mjs web/rule-units.test.mjs || fail '前端查询串、行级提示与页面 SSR 冒烟'
 ok '前端查询串、行级提示与页面 SSR 冒烟'

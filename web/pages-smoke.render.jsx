@@ -20,11 +20,14 @@ import { createSingleFlight } from './src/session-refresh.js'
 import { createPolicyActionGuard, persistedRebateRule, rebateForm } from './src/policy-editor-state.js'
 import { ManualTermsSummary } from './src/manual-summary.jsx'
 import { OrderEntryHelp } from './src/order-entry-help.jsx'
-import { HelpManual, ManualImagePreview, manualTopicsFor } from './src/help-manual.jsx'
+import { HelpManual, ManualContent, ManualImagePreview } from './src/help-manual.jsx'
 
-export const renderHelpManual = identity => renderToString(<HelpManual identity={identity} />)
-export const renderManualImagePreview = () => renderToString(<ManualImagePreview
-  step={manualTopicsFor({ staff: true, can_manage_rules: true })[0].steps[0]} onClose={() => {}} />)
+export const renderHelpManual = (identity, initialTopicId, catalog) => renderToString(<ManualContent
+  identity={identity} initialTopicId={initialTopicId} catalog={catalog} />)
+export const renderManualLoading = identity => renderToString(<HelpManual identity={identity} />)
+export const renderManualImagePreview = (step, catalog) => renderToString(<ManualImagePreview
+  step={step ?? { title: '查看操作画面', image: { stem: 'gift-split-01-entry', alt: '操作画面', width: 1440, height: 900 } }}
+  catalog={catalog} onClose={() => {}} />)
 
 import { OrderSnapshotLines } from './src/order-snapshot-lines.jsx'
 export const renderOrderSnapshotLines = snapshot => renderToString(<OrderSnapshotLines snapshot={snapshot} />)

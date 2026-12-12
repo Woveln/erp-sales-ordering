@@ -2,7 +2,6 @@ import { build } from 'esbuild'
 import { mkdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
-import { loadManualAssets, manualAssetPaths } from './manual-assets.mjs'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
 // 每个测试进程一个子目录：--test 会并行跑多个测试文件，互不删除对方产物。
@@ -22,7 +21,6 @@ export async function buildPages(entries = ['src/price-schemes.jsx']) {
     bundle: true,
     format: 'esm',
     jsx: 'automatic',
-    define: { __MANUAL_ASSETS__: JSON.stringify(manualAssetPaths(await loadManualAssets())) },
     logLevel: 'silent',
   })
   built = entries.map(entry => path.join(outdir, path.basename(entry).replace(/\.jsx$/, '.mjs')))

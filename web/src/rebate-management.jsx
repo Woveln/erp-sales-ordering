@@ -122,7 +122,7 @@ export function RebateManagement({ useResource, api, sessionFetch }) {
         </fieldset>
       </form>
       {(error || message || types.error || policies.error || legacy.error) &&
-        <p role="status" className={message ? 'muted' : 'error'}>{error || message || types.error || policies.error || legacy.error}</p>}
+        <p role="status" className={'inline-alert ' + (message ? 'success' : 'error')}>{error || message || types.error || policies.error || legacy.error}</p>}
     </section>
     <PolicyImport kind="rebate" api={api} onImported={policies.refresh} />
     <section className="card">

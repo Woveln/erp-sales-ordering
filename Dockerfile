@@ -18,7 +18,9 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 # web/build.mjs 从 ../Cargo.toml 读版本号写入 __APP_VERSION__，这里必须先把清单带进构建上下文。
 COPY Cargo.toml /build/Cargo.toml
-RUN node build.mjs
+COPY scripts/check-manual-package.mjs scripts/manual-static-vectors.json /build/scripts/
+RUN node build.mjs \
+ && node /build/scripts/check-manual-package.mjs /build
 
 # 构建阶段 2：musl 静态二进制（x86_64-unknown-linux-musl）。
 FROM rust:1.99-bookworm AS builder
@@ -56,6 +58,8 @@ RUN apk add --no-cache curl ca-certificates \
  && chown -R 10001:10001 /app /data
 
 COPY --from=web --chown=10001:10001 /build/web/dist /app/web/dist
+# 正文、授权声明和原图不在静态根内，只有 /api/manual 与 /manual 经会话授权分发。
+COPY --from=web --chown=10001:10001 /build/web/private /app/web/private
 COPY --from=builder --chown=10001:10001 \
      /build/target/x86_64-unknown-linux-musl/release/sales-ordering /usr/local/bin/sales-ordering
 
@@ -64,7 +68,8 @@ COPY --from=builder --chown=10001:10001 \
 ENV SALES_BIND=0.0.0.0 \
     SALES_PORT=3000 \
     SALES_DB_PATH=/data/sales.sqlite \
-    SALES_WEB_DIST=/app/web/dist
+    SALES_WEB_DIST=/app/web/dist \
+    SALES_MANUAL_ROOT=/app/web/private
 
 USER 10001:10001
 WORKDIR /app

@@ -135,7 +135,7 @@ function AdvancedSettings({ useResource, api }) {
   }
 
   return <section className="card rule-form">
-    <details>
+    <details className="card-details">
       <summary className="card-title"><h2>智邦高级设置</h2></summary>
       <p className="muted settings-description">连接原点智邦时可直接沿用内置合同默认值。若需调整，选「使用网页设置」，保存后重启开单服务。返利及搭赠摘要字段映射可选。</p>
       <form onSubmit={save}>

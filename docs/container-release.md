@@ -41,7 +41,7 @@
 
 ## 构建产物与失败处理
 
-- 平台固定 `linux/amd64`；运行镜像基于 alpine，只含 musl 静态二进制、前端构建产物、`curl` 与 CA 证书（访问 zhibang-bridge 需要）；Node、Rust 源码和构建缓存不进入运行镜像。
+- 平台固定 `linux/amd64`；运行镜像基于 alpine，只含 musl 静态二进制、前端构建产物、静态根外的受控手册产物、`curl` 与 CA 证书（访问 zhibang-bridge 需要）；Node、Rust 源码和构建缓存不进入运行镜像。web 构建阶段运行受控产物检查，正文/授权/原图位于 `/app/web/private/manual`，只按会话分发，详见[手册交付与缓存检查](help-manual-resources.md)。
 - 检查任务用固定 digest 的公开 Bridge 镜像提取 e2e 二进制，`scripts/ci.sh` 全门禁缺 Bridge 时失败，不跳过。
 - 镜像推送后立即拉回并运行 `scripts/container-smoke.sh`：验证 curl/CA、静态资源、`/api/health`、匿名访问 401、非 root（uid 10001）、数据卷可写且重启保留、缺必需配置时拒绝启动。
 - 镜像关闭 provenance 与 SBOM 附加清单：buildx 会额外挂 `application/vnd.oci.empty.v1+json` 引用清单，ACR 会拒收导致同步失败。
@@ -62,6 +62,7 @@
 | 端口 | `3000/tcp` | `SALES_PORT=3000`；镜像内 `SALES_BIND=0.0.0.0`，宿主机只映射回环地址，由 HTTPS 反代对外 |
 | 数据目录 | `/data` | `SALES_DB_PATH=/data/sales.sqlite`；卷挂载到 `/data`，属主需匹配 uid/gid 10001 |
 | 前端静态文件 | `/app/web/dist` | `SALES_WEB_DIST=/app/web/dist`，由程序自身托管；不要挂载宿主目录覆盖 |
+| 受控手册 | `/app/web/private/manual` | `SALES_MANUAL_ROOT=/app/web/private`，不能静态直出；与主包同版整包交付，缺失/非法手册返回 503，开单不受影响 |
 | 健康检查 | `GET /api/health` | 镜像 `HEALTHCHECK` 用自带 curl 请求 `http://127.0.0.1:3000/api/health`，返回 `{"status":"ok"}` |
 | 运行用户 | 非 root，uid/gid 10001 | alpine 内已创建 `app` 用户；数据卷需可写 |
 | 网络依赖 | `curl` 与 CA 证书 | 访问 zhibang-bridge 的 HTTP/HTTPS 地址，镜像已内置；静态二进制本身不依赖 glibc |

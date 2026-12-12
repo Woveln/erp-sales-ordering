@@ -11,6 +11,12 @@ import { APP_VERSION } from './src/version.js'
 import { canSeeNavItem, helpPage, navigationPages, pageTabs, pageTitle, resolvePage, resolveTab,
   visibleNavigationItems } from './src/navigation.js'
 import { buildPages, stop } from './pages-smoke.helper.mjs'
+import { loadManualTopics, assertManualText } from './manual-topics.mjs'
+import { loadManualAssets } from './manual-assets.mjs'
+import { manualShotStems } from './manual-shots.mjs'
+import { manualIdentityKey, manualGateAllows } from './src/manual/index.js'
+import { manualCatalogFixture } from './manual-contract.helper.mjs'
+import { validateManualCatalog } from './src/manual/client.js'
 
 // SSR 渲染冒烟：页面模块必须在服务端可独立渲染，缺失 import（如 SearchField）
 // 会在这一步以 ReferenceError 暴露，避免上线白屏。
@@ -23,6 +29,7 @@ test('PR63 convergence: real deferred controller/reducer suites', async () => {
   const webDir = fileURLToPath(new URL('.', import.meta.url))
   await promisify(execFile)(process.execPath, ['--test', 'session-refresh.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
   await promisify(execFile)(process.execPath, ['--test', 'policy-editor-state.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
+  await promisify(execFile)(process.execPath, ['--test', 'manual.test.mjs', 'manual-client.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
 })
 
 test('P1-A customer SSR hides staff selectors/retries while keeping historical types read-only', () => {
@@ -158,6 +165,62 @@ test('PolicyImport 渲染导入面板', () => {
 test('ZhibangSettings 渲染设置页', () => {
   assert.match(ui.renderZhibangSettings(), /智邦/)
   assert.match(ui.renderZhibangSettings(), /测试连接/)
+})
+
+test('卡片正文契约：按客户配置、全部商品和联合编辑均使用统一 card-body', () => {
+  const overview = ui.renderCustomerPoliciesTab()
+  assert.match(overview, /class="card-body"><p class="rg-note">按客户设置优先于客户类别/)
+  assert.match(overview, /class="rg-form-action"><button[^>]*>设置全部商品返利/)
+  const all = ui.renderAllProductsEditor()
+  assert.match(all, /<form class="card-body"[^>]*><div class="rg-form-grid">/)
+  assert.match(all, /class="rg-form-action"><button[^>]*>返回<\/button><button[^>]*>保存设置/)
+  const editor = ui.renderProductPolicyEditor()
+  assert.match(editor, /class="card card-body rg-form-card"/)
+  assert.match(editor, /<div class="card-body"><p class="rg-note">规则来源/)
+  assert.match(editor, /<div class="card-body"><p[^>]*role="alert"|<div class="card-body"><div class="rg-fieldset">/)
+  assert.match(editor, /<section class="card card-body"><div class="rg-form-action">/)
+  assert.match(ui.renderProductPolicyEditorUnconfigured(), /class="card-body"><div class="actions"><button[^>]*>添加搭赠规则/)
+})
+
+test('折叠卡片标题与正文分离，运费默认关闭且保留可读摘要', () => {
+  const freight = ui.renderFreightPolicyZero()
+  assert.match(freight, /<details class="card-details"><summary>每单位运费/)
+  assert.match(freight, /<\/summary><div class="card-body">/)
+  assert.doesNotMatch(freight, /<details[^>]* open=/)
+  assert.match(ui.renderZhibangSettings(), /<details class="card-details"><summary class="card-title">/)
+  assert.match(ui.renderOrderEditorPickup(), /<details class="card card-details order-entry-more">/)
+})
+
+test('价格方案筛选与分页、草稿操作有独立正文或 actions，数据表仍可横滚', () => {
+  const prices = ui.renderPriceSchemesData()
+  assert.match(prices, /class="card-body"><div class="report-fields">/)
+  assert.match(prices, /class="card-body"><p class="muted" role="status">共 /)
+  assert.match(prices, /class="actions"><button[^>]*>上一页/)
+  assert.match(prices, /class="table-scroll" role="region" aria-label="客户价格方案"/)
+  const drafts = ui.renderDraftListFor({ drafts: [{ id: 'layout-draft', customer_name: '模拟客户', item_count: 2, updated_at: '2026-12-01T10:00:00+08:00' }] })
+  assert.match(drafts, /<td><div class="actions"><button[^>]*>继续编辑<\/button><button[^>]*>删除/)
+  assert.match(ui.renderFreightImportDialog(), /class="order-dialog-body freight-import-body"/)
+})
+
+test('布局样式契约：统一 padding/gap、可换行按钮组、不换行导入标签及独立徽标', () => {
+  const css = readFileSync(new URL('./src/ui.css', import.meta.url), 'utf8')
+  assert.match(css, /\.card-body\s*\{[^}]*gap: var\(--section-gap\);[^}]*padding: var\(--card-space\);/)
+  assert.match(css, /\.actions, \.rg-form-action\s*\{[^}]*flex-wrap: wrap;[^}]*gap: var\(--action-gap\);/)
+  assert.match(css, /\.card-details > summary\s*\{[^}]*padding: 1rem var\(--card-space\);[^}]*list-style-position: inside;/)
+  assert.match(css, /\.policy-import-menu label\s*\{[^}]*flex: none;[^}]*white-space: nowrap;/)
+  assert.match(css, /\.rg-tier-brief\s*\{[^}]*display: inline-flex;[^}]*gap: var\(--action-gap\);/)
+  assert.match(css, /\.rg-tier-text\s*\{[^}]*min-inline-size: 0;[^}]*text-overflow: ellipsis;/)
+  assert.match(css, /\.order-dialog-body\.freight-import-body\s*\{[^}]*padding: var\(--card-space\);/)
+  assert.match(css, /\.order-dialog-heading\s*\{[^}]*flex: 1 1 0;/, '标题应在关闭按钮旁换行，而不是把关闭按钮挤到下一行')
+  assert.match(css, /\.order-dialog-section > \.table-scroll > table\s*\{ min-inline-size: 52rem; \}/, '窄屏详情表在本地滚动，不能把商品和金额压成碎字')
+  const baseCss = readFileSync(new URL('./src/style.css', import.meta.url), 'utf8')
+  assert.match(baseCss, /\.order-lines\s*\{ min-inline-size: 54rem;/, '桌面侧栏展开后仍保留开单表格的可读列宽')
+  assert.match(css, /\.page-panels[^}]*grid-template-columns: minmax\(0, 1fr\);[^}]*gap: var\(--section-gap\);/, '查询 tabpanel 不得被数据表的最小宽度撑开')
+  const source = readFileSync(new URL('./src/customer-policies.jsx', import.meta.url), 'utf8')
+  assert.match(source, /className="rg-tier-text">\{giftTierBrief\(entry, unitNames\)\}<\/span>/)
+  const rules = readFileSync(new URL('./src/rebate-gift-rules.jsx', import.meta.url), 'utf8')
+  assert.equal((rules.match(/className="rg-tier-text"/g) ?? []).length, 2, '通用与客户搭赠列表都应分离摘要文字与徽标')
+  assert.match(rules, /<form className="card-body rg-form"/)
 })
 
 test('ZhibangSettings 连接测试按 Bridge 三态提示', () => {
@@ -473,8 +536,8 @@ test('AddLineDialog 渲染右侧合同字段预览与加入明细', () => {
   assert.doesNotMatch(foot, /<button[^>]*\sdisabled/)
 })
 
-test('侧栏平铺六项：顺序固定、收起态保留可访问名称与悬浮提示', () => {
-  const collapsed = ui.renderWorkspaceSidebarDefault()
+test('侧栏默认展开且平铺六项，手动收起态保留可访问名称与悬浮提示', () => {
+  const collapsed = ui.renderNavFor(staffIdentity, { collapsed: true })
   assert.match(collapsed, /class="workspace is-sidebar-collapsed"/)
   assert.match(collapsed, /aria-expanded="false"/)
   assert.match(collapsed, /aria-controls="workspace-nav-panel"/)
@@ -497,9 +560,9 @@ test('侧栏平铺六项：顺序固定、收起态保留可访问名称与悬�
   assert.match(collapsed, /<span class="logo" aria-hidden="true">原<\/span>/)
   assert.match(collapsed, /<strong>原点销售开单<\/strong>/)
   const tips = [...collapsed.matchAll(/<span class="rail-tip" aria-hidden="true">([^<]+)<\/span>/g)].map(match => match[1])
-  assert.deepEqual(tips, ['展开侧边栏', '展开侧边栏'])
+  assert.deepEqual(tips, ['展开侧边栏'])
 
-  const expanded = ui.renderWorkspaceSidebarExpandedInSession()
+  const expanded = ui.renderWorkspaceSidebarDefault()
   assert.match(expanded, /class="workspace"/)
   assert.doesNotMatch(expanded, /is-sidebar-collapsed/)
   assert.match(expanded, /aria-expanded="true"/)
@@ -513,6 +576,18 @@ test('侧栏平铺六项：顺序固定、收起态保留可访问名称与悬�
   const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
   assert.match(source, /<Brand collapsed=\{sidebarCollapsed\} onToggle=\{toggleSidebar\} \/>/)
   assert.match(source, /<SidebarToggle collapsed=\{sidebarCollapsed\} onToggle=\{toggleSidebar\} \/>/)
+  assert.match(source, /persistSidebarCollapsed\(sidebarCollapsed\)/)
+  const workspace = ui.renderWorkspaceFor(staffIdentity)
+  assert.match(workspace, /^<div class="workspace">/)
+  assert.match(workspace, /class="icon-button nav-toggle sidebar-toggle"[^>]*aria-expanded="true"/)
+  // 桌面展开不等于移动抽屉打开，SSR 不得带 open 属性。
+  const mobileMenu = workspace.match(/<dialog[^>]*id="workspace-menu"[^>]*>/)?.[0]
+  assert.ok(mobileMenu)
+  assert.doesNotMatch(mobileMenu, /\sopen(?:=|\s|>)/)
+  assert.match(workspace, /class="icon-button nav-toggle menu-toggle"[^>]*aria-expanded="false"/)
+  const css = readFileSync(new URL('./src/style.css', import.meta.url), 'utf8')
+  assert.match(css, /\.nav-toggle\.sidebar-toggle\s*\{[^}]*display: none;/, '移动端桌面按钮不能被通用 icon-button 样式覆盖')
+  assert.match(css, /@media \(min-width: 48rem\)[\s\S]*\.nav-toggle\.sidebar-toggle\s*\{ display: grid; \}/)
   // 底部手册入口独立于业务页序列，且移动抽屉底部同样可以进入。
   assert.match(source, /<WorkspaceHelpLink page=\{pageKey\} collapsed=\{sidebarCollapsed\} onNavigate=\{go\} \/>/)
   assert.match(source, /<WorkspaceHelpLink page=\{pageKey\} onNavigate=\{next =>/)
@@ -1095,17 +1170,23 @@ test('#59 P2 「不自动搭赠」弹窗隐藏档位表单与拆分错误，保�
 })
 
 // ---------- 内置使用手册：静态资源、导航与三类账号 ----------
-const manualAdmin = { role: 'admin', staff: true, can_manage_rules: true }
-const manualStaff = { role: 'staff', staff: true, can_manage_rules: false }
-const manualCustomer = { role: 'customer', staff: false, can_manage_rules: false }
+const manualAdmin = { role: 'admin', staff: true, username: '沈禾', can_manage_rules: true, can_open_order: true,
+  can_view_rebates: true, can_manage_personnel: true, can_manage_settings: true,
+  can_use_manual_terms: true, can_submit_contract: true, can_lookup_contract: true }
+const manualStaff = { role: 'staff', staff: true, username: '林禾', can_manage_rules: false, can_open_order: true }
+const manualCustomer = { role: 'customer', staff: false, username: '青谷', can_manage_rules: false, can_open_order: true }
+const manualRegistry = await loadManualTopics()
+const manualAssets = await loadManualAssets(manualRegistry)
+const manualCatalog = identity => manualCatalogFixture(identity, manualRegistry, manualAssets)
+const renderManual = (identity, topicId) => ui.renderHelpManual(identity, topicId, manualCatalog(identity))
+const runtimeTopics = identity => manualCatalog(identity).topics
 const imageSources = html => [...html.matchAll(/<img\b[^>]*\bsrc="([^"]+)"/g)].map(match => match[1])
 const withoutComments = html => html.replace(/<!--.*?-->/g, '')
-const manualStems = ['gift-split-01-entry', 'gift-split-02-config', 'gift-split-03-saved',
-  'gift-split-04-order', 'gift-split-05-detail']
+const manualStems = manualRegistry.images.map(image => image.stem)
 
 function assertManualPng(src) {
-  assert.match(src, /^\/manual\/gift-split-\d{2}-[a-z]+\.[0-9a-f]{12}\.png$/)
-  const content = readFileSync(new URL('./dist' + src, import.meta.url))
+  assert.match(src, /^\/manual\/[a-z-]+-\d{2}-[a-z]+\.[0-9a-f]{12}\.png$/)
+  const content = readFileSync(new URL('./private' + src, import.meta.url))
   assert.ok(content.length > 0)
   assert.deepEqual(content.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
   assert.equal(content.toString('ascii', 12, 16), 'IHDR')
@@ -1123,26 +1204,31 @@ function assertManualPng(src) {
   assert.ok(inflateSync(Buffer.concat(data)).length > 0)
 }
 
-// SSR 里出现的每张截图都必须来自构建期内容指纹映射，且文件真的在 web/dist/manual/ 里。
+// SSR 显式注入已裁剪契约响应；图片字节必须只在私有目录。
 function assertManualImages(html) {
   const sources = imageSources(html)
-  assert.ok(sources.length > 0, '手册页应渲染截图')
   for (const src of sources) {
-    assert.match(src, /^\/manual\/gift-split-\d{2}-[a-z]+\.[0-9a-f]{12}\.png$/, src + ' 必须是带 12 位内容哈希的站内路径')
-    assert.ok(existsSync(new URL('./dist' + src, import.meta.url)), src + ' 必须真实存在于 web/dist/manual/')
+    assert.match(src, /^\/manual\/[a-z-]+-\d{2}-[a-z]+\.[0-9a-f]{12}\.png$/, src + ' 必须是带 12 位内容哈希的站内路径')
+    assert.ok(existsSync(new URL('./private' + src, import.meta.url)), src + ' 必须真实存在于 web/private/manual/')
+    assert.equal(existsSync(new URL('./dist' + src, import.meta.url)), false, '公开目录不得有副本')
   }
   return sources
 }
 
-test('手册图片按 SHA-256 内容指纹输出，重建移除旧哈希且五张 PNG 完整有效', async () => {
+test('手册枚举与 SSR 同源，图片内容指纹正确且重建淘汰旧哈希', async () => {
   const run = () => promisify(execFile)(process.execPath, ['build.mjs'], { cwd: new URL('.', import.meta.url) })
   await run()
-  const oldAsset = new URL('./dist/manual/gift-split-01-entry.000000000000.png', import.meta.url)
+  const oldAsset = new URL('./private/manual/gift-split-01-entry.000000000000.png', import.meta.url)
   writeFileSync(oldAsset, 'obsolete')
+  writeFileSync(new URL('./dist/main.000000000000.js', import.meta.url), 'old inline topic')
+  writeFileSync(new URL('./dist/main.000000000000.js.map', import.meta.url), 'old source')
   await run()
   assert.equal(existsSync(oldAsset), false)
-  const files = readdirSync(new URL('./dist/manual/', import.meta.url)).filter(file => file.endsWith('.png')).sort()
-  assert.equal(files.length, 5)
+  assert.equal(existsSync(new URL('./dist/main.000000000000.js', import.meta.url)), false)
+  assert.equal(existsSync(new URL('./dist/main.000000000000.js.map', import.meta.url)), false)
+  assert.equal(existsSync(new URL('./dist/manual/', import.meta.url)), false)
+  const files = readdirSync(new URL('./private/manual/', import.meta.url)).filter(file => file.endsWith('.png')).sort()
+  assert.equal(files.length, manualStems.length)
   const browserBundle = readFileSync(new URL('./dist/' + readdirSync(new URL('./dist/', import.meta.url))
     .find(file => /^main\.[0-9a-f]+\.js$/.test(file)), import.meta.url), 'utf8')
   for (const stem of manualStems) {
@@ -1150,9 +1236,18 @@ test('手册图片按 SHA-256 内容指纹输出，重建移除旧哈希且五�
     const hash = createHash('sha256').update(original).digest('hex').slice(0, 12)
     const src = `/manual/${stem}.${hash}.png`
     assert.ok(files.includes(`${stem}.${hash}.png`))
-    assert.deepEqual(readFileSync(new URL('./dist' + src, import.meta.url)), original)
+    assert.deepEqual(readFileSync(new URL('./private' + src, import.meta.url)), original)
     assertManualPng(src)
-    assert.ok(browserBundle.includes(src), '浏览器必须请求带内容哈希的站内图片')
+    assert.equal(browserBundle.includes(src), false, '公共包不能内联图片映射')
+    assert.equal(browserBundle.includes(stem), false, '公共包不能内联镜头stem')
+  }
+  assert.ok(browserBundle.includes('/api/manual'))
+  for (const topic of manualRegistry.topics) for (const variant of topic.variants) {
+    assert.equal(browserBundle.includes(variant.intro), false, '公共包不能包含手册正文')
+    for (const step of variant.steps) {
+      assert.equal(browserBundle.includes(step.text), false)
+      if (step.image) assert.equal(browserBundle.includes(step.image.alt), false)
+    }
   }
 })
 
@@ -1173,63 +1268,75 @@ test('使用手册是侧栏底部独立轻入口，所有登录角色均可见�
   assert.match(main, /<WorkspaceHelpLink/)
 })
 
-test('管理员手册完整五步与五张站内哈希截图，包含三条实用提示', () => {
-  const html = withoutComments(ui.renderHelpManual(manualAdmin))
-  assert.match(html, /专题手册/)
-  assert.match(html, /搭赠档位拆分赠品行/)
-  assert.equal((html.match(/class="card manual-step"/g) ?? []).length, 5)
-  for (let step = 1; step <= 5; step++) assert.match(html, new RegExp('步骤 ' + step))
-  for (const text of ['进入优惠与规则', '「按客户配置」选客户', '通用规则 → 通用商品搭赠',
-    '勾选「拆分赠品行」并设置各段', '确认「含拆分」标识',
-    '开单自动带出两行赠品', '查看订单详情与核对状态', '选项同步', '维护入口', '恢复单行', '2–10 段'])
-    assert.ok(html.includes(text), text)
-  const sources = assertManualImages(html)
-  assert.equal(sources.length, 5)
-  assert.deepEqual(sources.map(src => src.split('/').at(-1).split('.')[0]), manualStems)
-  sources.forEach(assertManualPng)
-  assert.equal((html.match(/aria-haspopup="dialog"/g) ?? []).length, 5)
-  assert.equal((html.match(/alt="[^"]+"/g) ?? []).length, 5)
-  assert.equal((html.match(/loading="lazy"/g) ?? []).length, 4)
-  // 按能力判断，而不是把角色名称写死为 admin。
-  assert.equal(ui.renderHelpManual({ ...manualAdmin, role: 'staff' }), ui.renderHelpManual(manualAdmin))
+test('显式选择每个可见专题，逐步检查正文、编号、图片与预览，目录不会输出空组', () => {
+  for (const identity of [manualAdmin, manualStaff, manualCustomer,
+    { ...manualAdmin, can_open_order: false }, { ...manualStaff, can_open_order: false },
+    { ...manualCustomer, can_open_order: false }, { ...manualAdmin, role: 'review_finance', can_manage_rules: false }]) {
+    const topics = runtimeTopics(identity)
+    validateManualCatalog(manualCatalog(identity))
+    for (const topic of topics) {
+      const html = withoutComments(renderManual(identity, topic.id))
+      assert.match(html, /专题手册/)
+      assert.ok(html.includes(topic.title))
+      assert.equal((html.match(/class="card manual-step"/g) ?? []).length, topic.steps.length)
+      for (const [index, step] of topic.steps.entries()) {
+        assert.ok(html.includes(step.title), topic.id + ':' + step.key)
+        assert.ok(html.includes(step.text.replaceAll('&', '&amp;').replaceAll('"', '&quot;')), topic.id + ':' + step.key)
+        assert.match(html, new RegExp('步骤 ' + (index + 1)))
+      }
+      const sources = assertManualImages(html)
+      assert.equal(sources.length, topic.steps.filter(step => step.image).length)
+      sources.forEach(assertManualPng)
+      assert.equal((html.match(/aria-haspopup="dialog"/g) ?? []).length, sources.length)
+      assert.equal((html.match(/loading="lazy"/g) ?? []).length, Math.max(0, sources.length - 1))
+      assertManualText(html.replace(/<[^>]*>/g, ''))
+    }
+  }
+  const split = withoutComments(renderManual(manualAdmin, 'gift-split'))
+  for (const label of ['选项同步', '维护入口', '恢复单行', '2–10 段']) assert.ok(split.includes(label))
+  assert.equal((split.match(/class="card manual-step"/g) ?? []).length, 5)
 })
 
-test('内部开单员只显示开单与详情两步、图四与图五，不出现配置步骤和图片', () => {
-  const html = withoutComments(ui.renderHelpManual(manualStaff))
-  assert.match(html, /搭赠拆分赠品行（开单查看）/)
-  assert.equal((html.match(/class="card manual-step"/g) ?? []).length, 2)
-  assert.match(html, /步骤 1.*?开单查看自动拆出的赠品行/)
-  assert.match(html, /步骤 2.*?订单详情核对每行赠品与合同状态/)
-  assert.doesNotMatch(html, /进入优惠与规则|设置各段|含拆分|选项同步|维护入口|恢复单行|步骤 3/)
-  const sources = assertManualImages(html)
-  assert.deepEqual(sources.map(src => src.split('/').at(-1).split('.')[0]), manualStems.slice(3))
-  sources.forEach(assertManualPng)
-  assert.doesNotMatch(html, /gift-split-0[123]/)
+test('拆行保留配置五/四步与查看两/一步的精确授权，阶段旧图没有残留引用', () => {
+  for (const [identity, count] of [[manualAdmin, 5], [{ ...manualAdmin, can_open_order: false }, 4],
+    [manualStaff, 2], [{ ...manualStaff, can_open_order: false }, 1]]) {
+    const html = withoutComments(renderManual(identity, 'gift-split'))
+    assert.equal((html.match(/class="card manual-step"/g) ?? []).length, count)
+    if (!identity.can_manage_rules) assert.doesNotMatch(html, /进入优惠与规则|设置各段|含拆分|选项同步|维护入口|恢复单行|gift-split-0[123]/)
+  }
+  if (!manualStems.some(stem => stem.startsWith('gift-split-'))) {
+    assert.deepEqual(imageSources(renderManual(manualAdmin, 'gift-split')), [])
+    for (const stem of manualShotStems('gift-split')) assert.ok(!readdirSync(new URL('./private/manual/', import.meta.url)).some(file => file.startsWith(stem)))
+  }
 })
 
-test('外部客户及未提供身份时仅显示客户说明，不包含任何内部术语与截图', () => {
-  for (const identity of [manualCustomer, undefined, null, {}, { staff: false, can_manage_rules: true }]) {
-    const html = withoutComments(ui.renderHelpManual(identity))
-    assert.match(html, /客户自助使用说明/)
-    assert.match(html, /选择商品并提交订单/)
-    assert.match(html, /查看订单进度与商品明细/)
-    // 客户视角用侧栏实际菜单名，不出现员工侧的「开销售单」「订单管理」。
-    assert.match(html, /在「商品订购」选择商品与数量/)
-    assert.match(html, /在「我的订单」随时查看订单进度/)
-    assert.doesNotMatch(html, /开销售单|订单管理/)
-    assert.match(html, /联系对应业务员/)
-    assert.equal((html.match(/class="card manual-step"/g) ?? []).length, 2)
-    assert.doesNotMatch(html, /智邦|4102|4089|返利|搭赠规则|拆分赠品行|业务类型|<img|\/manual\/|gift-split|实用提示/)
-    assert.deepEqual(imageSources(html), [])
+test('客户双专题原子替换且无图片和内部字样，无身份只显示安全帮助', () => {
+  for (const identity of [manualCustomer, { ...manualAdmin, role: 'customer' }, { staff: false, can_open_order: true }]) {
+    for (const topic of runtimeTopics(identity)) {
+      const html = withoutComments(renderManual(identity, topic.id))
+      assertManualText(html.replace(/<[^>]*>/g, ''), true)
+      assert.doesNotMatch(html, /开销售单|订单管理|<img|\/manual\/|gift-split|manual-image-missing/)
+      assert.deepEqual(imageSources(html), [])
+    }
+  }
+  const readOnly = runtimeTopics({ ...manualCustomer, can_open_order: false })
+  const html = renderManual({ ...manualCustomer, can_open_order: false }, 'customer-buy')
+  assert.equal(readOnly.length, 1)
+  assert.match(html, /我的订单/)
+  assert.doesNotMatch(html, /商品订购|再次订购/)
+  for (const identity of [null, undefined, {}, { role: 'staff', staff: false }, { role: 'unknown', staff: true }]) {
+    const html = renderManual(identity)
+    assert.match(html, /当前没有可显示的内容/)
+    assert.doesNotMatch(html, /专题目录|manual-article|<img|\/manual\/|gift-split/)
   }
 })
 
 test('整份手册源码、三角色文案与图片预览均不包含禁用词', () => {
-  const forbidden = /测试|验收|验证|PASS|作废|清理|demo|mock/i
+  const forbidden = /测试|验收|验证|PASS|作废|清理|demo|mock|演示|模拟|临时/i
   for (const file of ['./src/help-manual.jsx', './manual-assets.mjs'])
     assert.doesNotMatch(readFileSync(new URL(file, import.meta.url), 'utf8'), forbidden)
   for (const identity of [manualAdmin, manualStaff, manualCustomer])
-    assert.doesNotMatch(ui.renderHelpManual(identity), forbidden)
+    for (const topic of runtimeTopics(identity)) assertManualText(renderManual(identity, topic.id).replace(/<[^>]*>/g, ''))
   assert.doesNotMatch(ui.renderManualImagePreview(), forbidden)
 })
 
@@ -1240,8 +1347,9 @@ test('手册预览复用可命名原生 Modal，提供关闭、返回按钮和�
   assert.match(html, /返回手册/)
   assert.match(html, /按 Esc/)
   assert.match(html, /tabindex="0" role="region" aria-label="大图内容，可滚动查看"/)
-  assert.equal(imageSources(html).length, 1)
-  assertManualPng(imageSources(html)[0])
+  assert.match(html, /适合宽度/)
+  assert.match(html, /原始尺寸/)
+  for (const src of imageSources(html)) assertManualPng(src)
 })
 
 test('矮屏大图预览的中间层按可用高度收缩，不再固定 65svh', () => {
@@ -1260,26 +1368,23 @@ test('矮屏大图预览的中间层按可用高度收缩，不再固定 65svh',
   assert.match(scroll, /overflow: auto/)
 })
 
-test('不注入资源映射时不输出必 404 的裸路径，改给可读占位', async () => {
-  const result = await build({
-    stdin: { contents: "export * from './src/help-manual.jsx'\nexport { createElement } from 'react'\nexport { renderToString } from 'react-dom/server'",
-      resolveDir: new URL('.', import.meta.url).pathname, sourcefile: 'manual-fallback.jsx', loader: 'jsx' },
-    write: false, bundle: true, format: 'esm', jsx: 'automatic', platform: 'node', packages: 'external', logLevel: 'silent',
-  })
-  // 写成文件而不是 data URL：react / react-dom/server 留给 Node 解析，避免把 stream 等内置模块强行打包。
-  const bundleUrl = new URL('./.smoke/' + process.pid + '/manual-fallback.mjs', import.meta.url)
-  writeFileSync(bundleUrl, result.outputFiles[0].text)
-  const fallback = await import(bundleUrl.href)
-  assert.equal(fallback.manualImageSource('gift-split-01-entry'), null)
-  assert.equal(fallback.manualTopicsFor({ staff: false }).length, 1)
-  const render = identity => fallback.renderToString(fallback.createElement(fallback.HelpManual, { identity }))
-  for (const [identity, placeholders] of [[manualAdmin, 5], [manualStaff, 2]]) {
-    const html = render(identity)
-    assert.equal((html.match(/class="manual-image-missing"/g) ?? []).length, placeholders)
-    assert.match(html, /示意图暂不可用，按上方文字步骤操作即可。/)
-    // 缺映射时既不输出裸路径，也不留下空的图片按钮。
-    assert.doesNotMatch(html, /<img|\/manual\/|gift-split|aria-haspopup="dialog"/)
-    assert.deepEqual(imageSources(html), [])
+test('运行时未完成不显示正文；缺映射不猜裸路径，只给安全文字占位', () => {
+  for (const identity of [manualAdmin, manualStaff, manualCustomer]) {
+    const loading = ui.renderManualLoading(identity)
+    assert.match(loading, /正在加载使用说明|aria-busy="true"/)
+    assert.doesNotMatch(loading, /专题目录|manual-article|<img|\/manual\/|gift-split/)
+  }
+  assert.match(ui.renderManualLoading(null), /当前没有可显示的内容/)
+  for (const identity of [manualAdmin, manualStaff]) {
+    const catalog = manualCatalog(identity)
+    catalog.images = {}
+    for (const topic of catalog.topics.filter(topic => topic.steps.some(step => step.image))) {
+      const html = ui.renderHelpManual(identity, topic.id, catalog)
+      assert.equal((html.match(/class="manual-image-missing"/g) ?? []).length, topic.steps.filter(step => step.image).length)
+      assert.match(html, /示意图暂不可用，按上方文字步骤操作即可。/)
+      assert.doesNotMatch(html, /<img|\/manual\/|aria-haspopup="dialog"/)
+      assert.deepEqual(imageSources(html), [])
+    }
   }
 })
 
@@ -1677,7 +1782,7 @@ test('通用规则并列客户类别返利与通用商品搭赠，并提供客�
   // 列表行带「按客户配置」入口，点后跳到按客户配置并带商品。
   assert.match(readFileSync(new URL('./src/rebate-gift-rules.jsx', import.meta.url), 'utf8'),
     /onOpenCustomerPolicy\(rule\.product_id/)
-  assert.match(readFileSync(new URL('./src/help-manual.jsx', import.meta.url), 'utf8'), /优惠与规则/)
+  assert.match(renderManual(manualAdmin, 'gift-split'), /优惠与规则/)
 })
 
 test('普通页零 Tab 是正常状态，不会被合并页失权逻辑踢回默认页', () => {

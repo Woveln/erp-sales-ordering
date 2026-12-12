@@ -68,8 +68,8 @@ export function AllProductsRebateEditor({ customer, api, onSaved, onBack, onDirt
     <section className="card rg-intro"><div className="card-title">
       <button type="button" className="text-button" disabled={locked} onClick={onBack}>返回客户总览</button>
       <h2>全部商品返利</h2><p className="muted">客户“{customer.label ?? customer.id}”的全部商品使用同一正常返利比例。</p>
-    </div><p className="rg-note">{COPY.customerNote}</p></section>
-    <section className="card rg-form-card"><form onSubmit={event => { event.preventDefault(); void editor.save() }} noValidate>
+    </div><div className="card-body"><p className="rg-note">{COPY.customerNote}</p></div></section>
+    <section className="card rg-form-card"><form className="card-body" onSubmit={event => { event.preventDefault(); void editor.save() }} noValidate>
       <PolicyEditorStatus editor={editor} />
       <div className="rg-form-grid">
         <Field label="返利比例（%）" htmlFor="all-rebate-value" hint="0 到 100，可保留两位小数；同类正常返利会覆盖客户类别设置。">
@@ -95,7 +95,7 @@ export function AllProductsRebateEditor({ customer, api, onSaved, onBack, onDirt
 
 export function RebateLinesEditor({ drafts, deleted, onChange, onDelete, onRestore, units, types, errors = {}, busy }) {
   const choices = types.length ? types : [NORMAL_REBATE_TYPE]
-  return <section className="card rg-form-card"><div className="rg-tier-head"><h2>指定商品返利</h2>
+  return <section className="card card-body rg-form-card"><div className="rg-tier-head"><h2>指定商品返利</h2>
     <span className="rg-note">同一 (返利种类, 单位) 只保留一条；已存坐标锁定</span></div>
     {!drafts.length && <p className="rg-note">还没有指定商品返利。添加后按覆盖顺序计算。</p>}
     {drafts.map((draft, index) => <div className="rg-tier" key={draft.uid}>
@@ -133,6 +133,7 @@ export function GiftPolicySection({ form, baseline, splitTypes, api, useResource
   const splitBlock = giftSplitEnabledSubmitError(form, splitTypes)
   return <section className="card rg-form-card"><div className="card-title"><h2>客户商品搭赠</h2>
     <p className="muted">一个客户商品只有一条规则；未配置时可选「不自动搭赠」明确阻断通用档位。</p></div>
+    <div className="card-body">
     {(error || splitBlock) && <p className="inline-alert error" role="alert">{error || splitBlock}</p>}
     <div className="rg-fieldset"><p className="field-label">自动搭赠安排</p><div className="rg-choices" role="radiogroup" aria-label="自动搭赠安排">
       {[false, true].map(no_auto_gift => <label key={String(no_auto_gift)} className={'rg-choice' + (form.no_auto_gift === no_auto_gift ? ' is-active' : '')}>
@@ -149,6 +150,7 @@ export function GiftPolicySection({ form, baseline, splitTypes, api, useResource
           ? { ...tier, split: toggleSplit(tier, event.target.checked, splitTypes.options[0]?.value ?? '') } : tier) })} />}
     {baseline && <label className="check-field"><input type="checkbox" checked={deleted} disabled={busy} onChange={event => onDelete(event.target.checked)} /> 删除这条客户商品搭赠</label>}
     {baseline && <p className="rg-note">系统字段：规则编号 {baseline.id} · 版本 {baseline.version} · 修改人 {baseline.updated_by ?? '—'}</p>}
+    </div>
   </section>
 }
 
@@ -157,15 +159,17 @@ export function FreightPolicySection({ value, baseline, readStatus = 'unknown', 
   const [open, setOpen] = useState(false)
   const known = readStatus === 'success'
   const summary = error ? '读取失败（展开查看原因）' : !known ? '读取中…' : baseline == null ? '未设规则' : '¥' + (baseline / 100).toFixed(2) + '/单位'
-  return <section className="card policy-freight"><details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+  return <section className="card policy-freight"><details className="card-details" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>每单位运费 <span className="muted">{summary}</span>
       {known && value?.changed && <span className="badge source-inactive">有未保存的运费改动，保存时一并提交</span>}</summary>
+    <div className="card-body">
     <p className="rg-note">{COPY.freightNote}</p>
     {error && <p className="inline-alert error" role="alert">{error}<button type="button" className="text-button" onClick={onRetry}>重试</button></p>}
     <Field label="每单位运费（元）" htmlFor="policy-freight" hint="留空或未改动不写；输入 0 会写入有效零价。">
       <input id="policy-freight" type="number" min="0" max="10000" step="0.01" value={value?.value ?? ''} disabled={busy || !known}
         onChange={event => onChange({ value: event.target.value })} /></Field>
     <button type="button" className="text-button" disabled={busy} onClick={onOpenFreightTab}>到「客户商品运费」删除规则或采纳手动录入</button>
+    </div>
   </details></section>
 }
 
@@ -211,8 +215,8 @@ export function ProductPolicyEditor({ customer, product, allGift, categoryRule, 
   return <div className="column">
     <section className="card rg-intro"><div className="card-title"><button type="button" className="text-button" disabled={locked} onClick={onBack}>返回客户总览</button>
       <h2>客户 + 指定商品联合配置</h2><p className="muted">客户与商品只在顶部选择一次；返利、搭赠与运费在同一次保存中提交。</p></div>
-      <p className="rg-note">{COPY.sourceNote}</p><PolicySourceSummary categoryState={categoryState} categoryRule={categoryRule} categoryLabelText={categoryLabelText}
-        allRebate={allRebate} allRebateState={allRebateState} allGift={allGift} productRebates={B.rebates} giftBaseline={B.gift} /></section>
+      <div className="card-body"><p className="rg-note">{COPY.sourceNote}</p><PolicySourceSummary categoryState={categoryState} categoryRule={categoryRule} categoryLabelText={categoryLabelText}
+        allRebate={allRebate} allRebateState={allRebateState} allGift={allGift} productRebates={B.rebates} giftBaseline={B.gift} /></div></section>
     <RebateLinesEditor drafts={drafts} deleted={deleted} onChange={change} busy={locked} types={types} units={unitsState.units} errors={state.errors}
       onDelete={row => editor.edit(next => ({ ...next, rebates: next.rebates.filter(item => item.uid !== row.uid) }))}
       onRestore={rule => editor.edit(next => ({ ...next, rebates: [...next.rebates, rebateForm(rule)] }))} />
@@ -221,12 +225,12 @@ export function ProductPolicyEditor({ customer, product, allGift, categoryRule, 
       onDelete={value => editor.edit(next => ({ ...next, gift: { ...next.gift, state: value ? 'deleted' : 'present' } }))}
       onFormChange={form => editor.edit(next => ({ ...next, gift: { state: 'present', form } }))} />
       : <section className="card rg-form-card"><div className="card-title"><h2>客户商品搭赠</h2><p className="muted">该客户与商品尚未配置搭赠；通用商品搭赠照常生效。需要专属档位或明确阻断时再添加。</p></div>
-        <button type="button" className="button secondary" disabled={locked} onClick={() => editor.edit(next => ({ ...next, gift: { ...next.gift, state: 'present' } }))}>添加搭赠规则</button></section>}
+        <div className="card-body"><div className="actions"><button type="button" className="button secondary" disabled={locked} onClick={() => editor.edit(next => ({ ...next, gift: { ...next.gift, state: 'present' } }))}>添加搭赠规则</button></div></div></section>}
     <FreightPolicySection baseline={B.freight} readStatus={state.readStatus.status} error={state.errors.read}
       value={{ ...D.freight, changed: Boolean(diff.body.freight) }} busy={locked} onRetry={editor.reload}
       onChange={freight => editor.edit(next => ({ ...next, freight }))}
       onOpenFreightTab={() => onOpenFreightTab?.({ customer_id: customer.id, product_id: product.id })} />
-    <section className="card"><PolicyEditorStatus editor={editor} /><div className="rg-form-action">
+    <section className="card card-body"><PolicyEditorStatus editor={editor} /><div className="rg-form-action">
       <button type="button" className="button secondary" disabled={locked} onClick={onBack}>返回</button>
       <button type="button" className="button primary" disabled={locked} onClick={editor.save}>{state.phase === 'saving' ? '正在保存…' : '保存设置'}</button>
     </div></section>
@@ -238,7 +242,7 @@ function entryRange(entry) {
 }
 function entryContent(entry, unitNames, types) {
   return entry.entryKind === 'gift' ? entry.no_auto_gift ? <span className="badge cancelled">不自动搭赠</span>
-    : <span className="rg-tier-brief">{giftTierBrief(entry, unitNames)}{sortedTiers(entry).some(tier => tier.split?.length) && <span className="badge">含拆分</span>}</span>
+    : <span className="rg-tier-brief"><span className="rg-tier-text">{giftTierBrief(entry, unitNames)}</span>{sortedTiers(entry).some(tier => tier.split?.length) && <span className="badge">含拆分</span>}</span>
     : <>{typeNameFor(entry, types)} · {rebateRateText(entry, unitDisplay(unitNames[entry.product_id], entry.unit_id))}</>
 }
 
@@ -279,7 +283,7 @@ export function CustomerPolicyPanel({ useResource, api, initialTarget = null, re
   const categoryRule = rebateCategory.value?.find(rule => String(rule.category) === String(categoryId))
   const categoryLabel = categories.value?.find(row => String(row.id) === String(categoryId))?.label ?? String(categoryId ?? '—')
   return <div className="column rg-page"><section className="card rg-intro"><div className="card-title"><h2>按客户配置</h2><p className="muted">{COPY.intro}</p></div>
-    <p className="rg-note">{COPY.customerNote}</p><div className="rg-form-grid">
+    <div className="card-body"><p className="rg-note">{COPY.customerNote}</p><div className="rg-form-grid">
       <CatalogSelect useResource={useResource} kind="customers" label="客户" required disabled={pageBusy} value={customer?.id ?? ''}
         onChange={choice => navigate('切换客户', () => { setCustomer(choice); setMode(product ? 'product' : 'overview') })} />
       {mode !== 'overview' && <CatalogSelect useResource={useResource} kind="products" label="销售商品" required disabled={pageBusy} value={product?.id ?? ''}
@@ -289,7 +293,7 @@ export function CustomerPolicyPanel({ useResource, api, initialTarget = null, re
       <button type="button" className="button primary" disabled={!customer || pageBusy} onClick={() => navigate('选择商品配置', () => setMode('product'))}>选择商品配置</button>
       <button type="button" className="button secondary" disabled={pageBusy} onClick={async () => {
         if (!guard || await guard.guardPolicyAction('重新加载', { reload: true })) setRevision(value => value + 1)
-      }}>重新加载</button></div>
+      }}>重新加载</button></div></div>
   </section>
     {!customer && <section className="card"><EmptyState title="请先选择客户" hint="选客户后默认显示该客户全部返利与搭赠聚合总览，再进入具体范围编辑。" /></section>}
     {customer && mode === 'overview' && <>
@@ -380,15 +384,15 @@ export function CustomerPoliciesPage({ useResource, api, sessionFetch, identity,
     const release = guard.acquire('saving')
     try { return await api(path, data, method, options) } finally { release() }
   }
-  if (identity?.can_manage_rules === false) return <section className="card"><h2>无权维护优惠与规则</h2><p>只有管理员可以维护返利、搭赠与客户商品运费。</p></section>
+  if (identity?.can_manage_rules === false) return <section className="card card-body"><h2>无权维护优惠与规则</h2><p>只有管理员可以维护返利、搭赠与客户商品运费。</p></section>
   return <div className="column rg-page"><div className="rg-page-head"><Tabs tabs={POLICY_TABS} value={tab} onChange={go} label="优惠与规则" idPrefix="policies" activateOnFocus={false} />
     <div className="rg-page-actions"><button type="button" className="button secondary" disabled={busy} onClick={async () => { if (await guard.guardPolicyAction('打开返利种类管理')) setTypesOpen(true) }}>返利种类管理</button>
       <div className="policy-import-menu"><label htmlFor="policy-import-kind" className="muted">批量导入</label><select id="policy-import-kind" value={importKind} disabled={busy} onChange={event => setImportKind(event.target.value)}>
         <option value="">选择类型</option><option value="rebate">返利</option><option value="gift">搭赠</option><option value="freight">运费</option></select></div></div></div>
     {notice && <p className="inline-alert success" role="status">{notice}</p>}
-    {['rebate', 'gift'].includes(importKind) && <section className="card rg-import-card"><PolicyImport kind={importKind + '-rules'} api={api} disabled={busy}
+    {['rebate', 'gift'].includes(importKind) && <section className="card card-body rg-import-card"><PolicyImport kind={importKind + '-rules'} api={api} disabled={busy}
       beforeOpen={beforeImport} beforeCommit={beforeImport} acquire={guard.acquire} onBusyChange={guard.changed} onImported={imported} showNotice={false} /></section>}
-    {importKind === 'freight' && <section className="card rg-import-card"><p className="rg-note">运费导入先预览，确认后写入合法行并逐行报告坏行；不会因个别坏行撤销整批。</p>
+    {importKind === 'freight' && <section className="card card-body rg-import-card"><p className="rg-note">运费导入先预览，确认后写入合法行并逐行报告坏行；不会因个别坏行撤销整批。</p>
       <button type="button" className="button secondary" disabled={busy} onClick={async () => { if (await beforeImport()) setFreightOpen(true) }}>打开运费批量导入</button>
       <FreightImportDialog open={freightOpen} onClose={() => setFreightOpen(false)} api={api} sessionFetch={sessionFetch} disabled={busy}
         beforeCommit={beforeImport} acquire={guard.acquire} onBusyChange={guard.changed} onImported={imported} /></section>}

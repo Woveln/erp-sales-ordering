@@ -9,6 +9,7 @@ mod drafts;
 mod freight;
 mod fulfillment;
 mod launch;
+mod manual;
 mod manual_terms;
 mod policy_import;
 mod price_schemes;
@@ -3566,12 +3567,32 @@ async fn contract_lookup(
     Ok(Json(result))
 }
 
-/// 静态资源缓存策略：入口 HTML 每次回源校验，带内容哈希的产物可长期缓存。
-/// 只处理非 /api 请求，接口响应不在本中间件的职责内。
+/// 仅包裹 ServeDir fallback；已匹配的业务 API 和授权手册路由不经过静态校验。
+async fn static_path_guard(request: Request, next: Next) -> Response {
+    if manual::unsafe_static_path(request.uri().path()) {
+        let mut response = StatusCode::FORBIDDEN.into_response();
+        manual::private_headers(&mut response);
+        return response;
+    }
+    next.run(request).await
+}
+
+/// 静态入口每次回源校验，哈希产物长期缓存；手册成功与失败均不可共享缓存。
 async fn static_cache_control(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
+    let manual_path = path == "/manual" || path.starts_with("/manual/");
+    // 保持授权路由在静态 fallback 外；非法编码不交给 Path 提取器造成 400/500。
+    if manual_path && manual::noncanonical_path(&path) {
+        let mut response = StatusCode::FORBIDDEN.into_response();
+        manual::private_headers(&mut response);
+        return response;
+    }
     let mut response = next.run(request).await;
-    if path.starts_with("/api/") {
+    if path == "/api/manual" || manual_path {
+        manual::private_headers(&mut response);
+        return response;
+    }
+    if path.starts_with("/api/") || response.headers().contains_key(header::CACHE_CONTROL) {
         return response;
     }
     let cache_control = if response.status().is_success() && hashed_asset(&path) {
@@ -3604,6 +3625,11 @@ fn hashed_asset(path: &str) -> bool {
 }
 
 fn app(state: AppState, web: PathBuf) -> Router {
+    let manuals = manual::Manuals::for_web(&web);
+    app_with_manuals(state, web, manuals)
+}
+
+fn app_with_manuals(state: AppState, web: PathBuf, manuals: manual::Manuals) -> Router {
     Router::new()
         .route(
             "/api/health",
@@ -3612,6 +3638,10 @@ fn app(state: AppState, web: PathBuf) -> Router {
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/session", get(auth::current))
         .route("/api/auth/logout", post(auth::logout))
+        .route("/api/manual", get(manual::catalog))
+        .route("/manual", get(manual::deny_image))
+        .route("/manual/", get(manual::deny_image))
+        .route("/manual/{*filename}", get(manual::image))
         .route("/api/price-schemes", get(price_schemes::list))
         .route("/api/price-schemes/refresh", post(price_schemes::refresh))
         .route("/api/admin/rules", get(rules::list))
@@ -3754,8 +3784,13 @@ fn app(state: AppState, web: PathBuf) -> Router {
             state.clone(),
             auth::private_api,
         ))
-        .fallback_service(ServeDir::new(web))
+        .fallback_service(
+            Router::new()
+                .fallback_service(ServeDir::new(web))
+                .layer(axum::middleware::from_fn(static_path_guard)),
+        )
         .layer(axum::middleware::from_fn(static_cache_control))
+        .layer(axum::Extension(manuals))
         .with_state(state)
 }
 

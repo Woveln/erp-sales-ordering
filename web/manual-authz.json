@@ -1,0 +1,1833 @@
+{
+  "version": 1,
+  "baseline": "22b48860aa021b3994d4269fd186afbf5f8af410",
+  "note": "手册授权的单一声明。gate.capabilities 严格比较；navigation 的能力字段按既有导航 JS 真值求值。page/tabs 查询 navigation；navigation 不引用 gate，禁止循环。all/any/not 引用 gate 名，未知一律拒绝。sharedCases 供 Node/Rust 共读。",
+  "audience": {
+    "internal": "staff === true 且 role 属于 admin/staff/review_finance 或 role 缺失",
+    "customer": "role === 'customer'，或 role 缺失且 staff === false",
+    "unknown": "其余组合一律不输出任何专题"
+  },
+  "gates": {
+    "internal": {
+      "audience": "internal"
+    },
+    "customer": {
+      "audience": "customer"
+    },
+    "open-order": {
+      "audience": "internal",
+      "capabilities": {
+        "can_open_order": true
+      },
+      "page": "new"
+    },
+    "drafts": {
+      "audience": "internal",
+      "all": [
+        "open-order"
+      ]
+    },
+    "edit-returned": {
+      "audience": "internal",
+      "all": [
+        "open-order"
+      ]
+    },
+    "manage-rules": {
+      "audience": "internal",
+      "capabilities": {
+        "can_manage_rules": true
+      },
+      "page": "policies",
+      "tabs": [
+        "customer",
+        "general"
+      ]
+    },
+    "view-rebates": {
+      "audience": "internal",
+      "capabilities": {
+        "can_view_rebates": true
+      },
+      "page": "reports",
+      "tabs": [
+        "rebates"
+      ]
+    },
+    "manage-personnel": {
+      "audience": "internal",
+      "capabilities": {
+        "can_manage_personnel": true
+      },
+      "page": "system",
+      "tabs": [
+        "personnel"
+      ]
+    },
+    "manage-settings": {
+      "audience": "internal",
+      "capabilities": {
+        "can_manage_settings": true
+      },
+      "page": "system",
+      "tabs": [
+        "settings"
+      ]
+    },
+    "manual-terms": {
+      "audience": "internal",
+      "all": [
+        "open-order"
+      ],
+      "capabilities": {
+        "can_use_manual_terms": true
+      }
+    },
+    "submit-contract": {
+      "audience": "internal",
+      "all": [
+        "open-order"
+      ],
+      "capabilities": {
+        "can_submit_contract": true
+      }
+    },
+    "submit-review": {
+      "audience": "internal",
+      "all": [
+        "open-order"
+      ],
+      "not": [
+        "submit-contract"
+      ]
+    },
+    "review-orders": {
+      "audience": "internal",
+      "roleIn": [
+        "admin",
+        "review_finance"
+      ]
+    },
+    "lookup-contract": {
+      "audience": "internal",
+      "capabilities": {
+        "can_lookup_contract": true
+      }
+    },
+    "manage-contract": {
+      "audience": "internal",
+      "capabilities": {
+        "can_submit_contract": true
+      }
+    },
+    "order-lookup-image": {
+      "audience": "internal",
+      "all": [
+        "open-order",
+        "lookup-contract"
+      ]
+    },
+    "order-review-image": {
+      "audience": "internal",
+      "all": [
+        "review-orders",
+        "submit-contract"
+      ]
+    },
+    "admin-price-sync": {
+      "audience": "internal",
+      "roleIn": [
+        "admin"
+      ]
+    },
+    "customer-open-order": {
+      "audience": "customer",
+      "capabilities": {
+        "can_open_order": true
+      },
+      "page": "new"
+    },
+    "rules-admin-image": {
+      "audience": "internal",
+      "all": [
+        "open-order",
+        "rules-maintenance-image"
+      ]
+    },
+    "rules-maintenance-image": {
+      "audience": "internal",
+      "all": [
+        "manage-rules",
+        "view-rebates",
+        "manage-personnel",
+        "manage-settings"
+      ]
+    }
+  },
+  "topics": [
+    {
+      "id": "sales-entry",
+      "audience": "internal",
+      "gate": "open-order",
+      "page": "new",
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "drafts",
+      "audience": "internal",
+      "gate": "drafts",
+      "page": "new",
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "orders",
+      "audience": "internal",
+      "gate": "internal",
+      "page": "orders",
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "prices",
+      "audience": "internal",
+      "gate": "internal",
+      "page": "price-schemes",
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "rebate-report",
+      "audience": "internal",
+      "gate": "view-rebates",
+      "page": "reports",
+      "tabs": [
+        "rebates"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "gift-report",
+      "audience": "internal",
+      "gate": "internal",
+      "page": "reports",
+      "tabs": [
+        "gifts"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "rebate-rules",
+      "audience": "internal",
+      "gate": "manage-rules",
+      "page": "policies",
+      "tabs": [
+        "customer",
+        "general"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "gift-rules",
+      "audience": "internal",
+      "gate": "manage-rules",
+      "page": "policies",
+      "tabs": [
+        "customer",
+        "general"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "gift-split",
+      "audience": "internal",
+      "gate": "internal",
+      "page": "policies",
+      "variants": [
+        "rules",
+        "sales",
+        "orders"
+      ]
+    },
+    {
+      "id": "freight",
+      "audience": "internal",
+      "gate": "manage-rules",
+      "page": "policies",
+      "tabs": [
+        "freight"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "imports",
+      "audience": "internal",
+      "gate": "manage-rules",
+      "page": "policies",
+      "tabs": [
+        "customer",
+        "general"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "personnel",
+      "audience": "internal",
+      "gate": "manage-personnel",
+      "page": "system",
+      "tabs": [
+        "personnel"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "settings",
+      "audience": "internal",
+      "gate": "manage-settings",
+      "page": "system",
+      "tabs": [
+        "settings"
+      ],
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "customer-buy",
+      "audience": "customer",
+      "gate": "customer-open-order",
+      "page": "new",
+      "variants": [
+        "default"
+      ]
+    },
+    {
+      "id": "customer-orders",
+      "audience": "customer",
+      "gate": "customer",
+      "page": "orders",
+      "variants": [
+        "default"
+      ]
+    }
+  ],
+  "shotGates": {
+    "sales-entry-02-line": "manual-terms",
+    "sales-entry-03-total": "submit-review",
+    "sales-entry-04-adjust": "manual-terms",
+    "sales-entry-05-submit": "submit-contract",
+    "orders-01-filter": "open-order",
+    "orders-02-detail": "open-order",
+    "orders-03-progress": "order-lookup-image",
+    "orders-04-review": "order-review-image",
+    "orders-05-return": "edit-returned",
+    "orders-06-lookup": "order-lookup-image",
+    "drafts-01-save": "submit-contract",
+    "prices-01-search": "open-order",
+    "prices-02-sync": "rules-maintenance-image",
+    "rebate-report-01-month": "open-order",
+    "rebate-report-02-expand": "open-order",
+    "gift-report-01-source": "open-order",
+    "gift-report-02-lines": "open-order",
+    "gift-split-04-order": "open-order",
+    "gift-split-05-detail": "open-order",
+    "gift-rules-01-customer": "rules-admin-image",
+    "gift-rules-02-general": "rules-admin-image",
+    "gift-rules-03-block": "rules-admin-image",
+    "gift-split-01-entry": "rules-admin-image",
+    "gift-split-02-config": "rules-admin-image",
+    "gift-split-03-saved": "rules-admin-image",
+    "rebate-rules-01-types": "rules-maintenance-image",
+    "rebate-rules-02-all": "rules-maintenance-image",
+    "rebate-rules-03-product": "rules-maintenance-image",
+    "rebate-rules-04-general": "rules-maintenance-image",
+    "freight-01-set": "rules-maintenance-image",
+    "freight-02-list": "rules-maintenance-image",
+    "freight-03-adopt": "rules-maintenance-image",
+    "imports-01-rebate": "rules-maintenance-image",
+    "imports-02-gift": "rules-maintenance-image",
+    "imports-03-preview": "rules-maintenance-image",
+    "imports-04-result": "rules-maintenance-image",
+    "personnel-01-role": "rules-maintenance-image",
+    "personnel-02-bind": "rules-maintenance-image",
+    "personnel-03-list": "rules-maintenance-image",
+    "settings-01-address": "rules-maintenance-image",
+    "settings-02-advanced": "rules-maintenance-image"
+  },
+  "shotHeights": {
+    "gift-split-02-config": 1160,
+    "drafts-01-save": 1160,
+    "rebate-rules-03-product": 1160
+  },
+  "optionalShots": [
+    "settings-01-address"
+  ],
+  "isolation": {
+    "publicBundle": "手册外壳 + GET /api/manual 客户端 + 通用占位；不含专题正文、alt、stem 映射或图片表",
+    "privateArtifacts": [
+      "manual/topics.json",
+      "manual/authz.json",
+      "manual/assets.json",
+      "manual/*.png"
+    ],
+    "endpoints": {
+      "catalog": "GET /api/manual → { version, topics: [{ id, page, key, title, intro, steps, tips?, contact? }], images: { stem: url } }；不输出 gate 或其它变体，未登录401，缺失/非法产物503；所有响应 private,no-store，Vary:Cookie",
+      "asset": "GET/HEAD /manual/<stem>.<hash12>.png → 当前身份可见集合，匿名/越权/未知/旧hash一律403；所有响应 private,no-store，Vary:Cookie，无ETag/Last-Modified"
+    },
+    "rules": [
+      "身份缺失/未返回/矛盾时不返回目录与资源",
+      "服务端按本表求值，客户端只做二次收窄",
+      "旧静态路径不保留副本；退出与切号后旧 URL 不再放行",
+      "step.image.gate 只控制图片与alt，不控制步骤文字；响应严格白名单剔除所有gate"
+    ],
+    "privateRoot": "SALES_WEB_DIST 同级 private（默认 web/private，可用 SALES_MANUAL_ROOT 覆盖），不得位于静态根内"
+  },
+  "navigation": [
+    {
+      "key": "new",
+      "label": "开销售单",
+      "customerLabel": "商品订购",
+      "visible": {
+        "allCapabilities": [
+          "can_open_order"
+        ]
+      }
+    },
+    {
+      "key": "orders",
+      "label": "订单管理",
+      "customerLabel": "我的订单",
+      "visible": {
+        "always": true
+      }
+    },
+    {
+      "key": "price-schemes",
+      "label": "客户价格方案",
+      "visible": {
+        "allCapabilities": [
+          "staff"
+        ]
+      }
+    },
+    {
+      "key": "reports",
+      "label": "返利与搭赠查询",
+      "visible": {
+        "anyCapabilities": [
+          "can_view_rebates",
+          "staff"
+        ]
+      },
+      "tabs": [
+        {
+          "key": "rebates",
+          "label": "月度返利",
+          "visible": {
+            "allCapabilities": [
+              "can_view_rebates"
+            ]
+          }
+        },
+        {
+          "key": "gifts",
+          "label": "搭赠查询",
+          "visible": {
+            "allCapabilities": [
+              "staff"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "key": "policies",
+      "label": "优惠与规则",
+      "visible": {
+        "allCapabilities": [
+          "can_manage_rules"
+        ]
+      },
+      "tabs": [
+        {
+          "key": "customer",
+          "label": "按客户配置",
+          "visible": {
+            "allCapabilities": [
+              "can_manage_rules"
+            ]
+          }
+        },
+        {
+          "key": "general",
+          "label": "通用规则",
+          "visible": {
+            "allCapabilities": [
+              "can_manage_rules"
+            ]
+          }
+        },
+        {
+          "key": "freight",
+          "label": "客户商品运费",
+          "visible": {
+            "allCapabilities": [
+              "can_manage_rules"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "key": "system",
+      "label": "系统管理",
+      "visible": {
+        "anyCapabilities": [
+          "can_manage_personnel",
+          "can_manage_settings"
+        ]
+      },
+      "tabs": [
+        {
+          "key": "personnel",
+          "label": "人员管理",
+          "visible": {
+            "allCapabilities": [
+              "can_manage_personnel"
+            ]
+          }
+        },
+        {
+          "key": "settings",
+          "label": "智邦设置",
+          "visible": {
+            "allCapabilities": [
+              "can_manage_settings"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "sharedCases": [
+    {
+      "name": "admin-all",
+      "identity": {
+        "role": "admin",
+        "staff": true,
+        "can_open_order": true,
+        "can_manage_rules": true,
+        "can_view_rebates": true,
+        "can_manage_personnel": true,
+        "can_manage_settings": true,
+        "can_use_manual_terms": true,
+        "can_submit_contract": true,
+        "can_lookup_contract": true
+      },
+      "gates": [
+        "internal",
+        "open-order",
+        "drafts",
+        "manage-rules",
+        "view-rebates",
+        "manage-personnel",
+        "manage-settings",
+        "manual-terms",
+        "submit-contract",
+        "review-orders",
+        "edit-returned",
+        "lookup-contract",
+        "manage-contract",
+        "admin-price-sync",
+        "order-lookup-image",
+        "order-review-image",
+        "rules-admin-image",
+        "rules-maintenance-image"
+      ],
+      "navigation": [
+        {
+          "key": "new",
+          "tabs": []
+        },
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "rebates",
+            "gifts"
+          ]
+        },
+        {
+          "key": "policies",
+          "tabs": [
+            "customer",
+            "general",
+            "freight"
+          ]
+        },
+        {
+          "key": "system",
+          "tabs": [
+            "personnel",
+            "settings"
+          ]
+        }
+      ],
+      "topicIds": [
+        "sales-entry",
+        "drafts",
+        "orders",
+        "prices",
+        "rebate-report",
+        "gift-report",
+        "rebate-rules",
+        "gift-rules",
+        "gift-split",
+        "freight",
+        "imports",
+        "personnel",
+        "settings"
+      ],
+      "giftSplit": {
+        "page": "policies",
+        "key": "rules",
+        "stepKeys": [
+          "entry",
+          "config",
+          "saved",
+          "order",
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "admin-no-open",
+      "identity": {
+        "role": "admin",
+        "staff": true,
+        "can_open_order": false,
+        "can_manage_rules": true,
+        "can_view_rebates": true,
+        "can_manage_personnel": true,
+        "can_manage_settings": true,
+        "can_use_manual_terms": true,
+        "can_submit_contract": true,
+        "can_lookup_contract": true
+      },
+      "gates": [
+        "internal",
+        "manage-rules",
+        "view-rebates",
+        "manage-personnel",
+        "manage-settings",
+        "review-orders",
+        "lookup-contract",
+        "manage-contract",
+        "admin-price-sync",
+        "rules-maintenance-image"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "rebates",
+            "gifts"
+          ]
+        },
+        {
+          "key": "policies",
+          "tabs": [
+            "customer",
+            "general",
+            "freight"
+          ]
+        },
+        {
+          "key": "system",
+          "tabs": [
+            "personnel",
+            "settings"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "prices",
+        "rebate-report",
+        "gift-report",
+        "rebate-rules",
+        "gift-rules",
+        "gift-split",
+        "freight",
+        "imports",
+        "personnel",
+        "settings"
+      ],
+      "giftSplit": {
+        "page": "policies",
+        "key": "rules",
+        "stepKeys": [
+          "entry",
+          "config",
+          "saved",
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "admin-no-rules",
+      "identity": {
+        "role": "admin",
+        "staff": true,
+        "can_open_order": true,
+        "can_manage_rules": false,
+        "can_view_rebates": true,
+        "can_manage_personnel": true,
+        "can_manage_settings": true,
+        "can_use_manual_terms": true,
+        "can_submit_contract": true,
+        "can_lookup_contract": true
+      },
+      "gates": [
+        "internal",
+        "open-order",
+        "drafts",
+        "view-rebates",
+        "manage-personnel",
+        "manage-settings",
+        "manual-terms",
+        "submit-contract",
+        "review-orders",
+        "edit-returned",
+        "lookup-contract",
+        "manage-contract",
+        "admin-price-sync",
+        "order-lookup-image",
+        "order-review-image"
+      ],
+      "navigation": [
+        {
+          "key": "new",
+          "tabs": []
+        },
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "rebates",
+            "gifts"
+          ]
+        },
+        {
+          "key": "system",
+          "tabs": [
+            "personnel",
+            "settings"
+          ]
+        }
+      ],
+      "topicIds": [
+        "sales-entry",
+        "drafts",
+        "gift-split",
+        "orders",
+        "prices",
+        "rebate-report",
+        "gift-report",
+        "personnel",
+        "settings"
+      ],
+      "giftSplit": {
+        "page": "new",
+        "key": "sales",
+        "stepKeys": [
+          "order",
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "staff-open",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": true
+      },
+      "gates": [
+        "internal",
+        "open-order",
+        "drafts",
+        "submit-review",
+        "edit-returned"
+      ],
+      "navigation": [
+        {
+          "key": "new",
+          "tabs": []
+        },
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        }
+      ],
+      "topicIds": [
+        "sales-entry",
+        "drafts",
+        "gift-split",
+        "orders",
+        "prices",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "new",
+        "key": "sales",
+        "stepKeys": [
+          "order",
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "staff-readonly",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": false
+      },
+      "gates": [
+        "internal"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "gift-split",
+        "prices",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "orders",
+        "key": "orders",
+        "stepKeys": [
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "review-finance",
+      "identity": {
+        "role": "review_finance",
+        "staff": true,
+        "can_open_order": true,
+        "can_view_rebates": true
+      },
+      "gates": [
+        "internal",
+        "open-order",
+        "drafts",
+        "view-rebates",
+        "submit-review",
+        "review-orders",
+        "edit-returned"
+      ],
+      "navigation": [
+        {
+          "key": "new",
+          "tabs": []
+        },
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "rebates",
+            "gifts"
+          ]
+        }
+      ],
+      "topicIds": [
+        "sales-entry",
+        "drafts",
+        "gift-split",
+        "orders",
+        "prices",
+        "rebate-report",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "new",
+        "key": "sales",
+        "stepKeys": [
+          "order",
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "only-can_manage_rules",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_manage_rules": true
+      },
+      "gates": [
+        "internal",
+        "manage-rules"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        },
+        {
+          "key": "policies",
+          "tabs": [
+            "customer",
+            "general",
+            "freight"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "prices",
+        "gift-report",
+        "rebate-rules",
+        "gift-rules",
+        "gift-split",
+        "freight",
+        "imports"
+      ],
+      "giftSplit": {
+        "page": "policies",
+        "key": "rules",
+        "stepKeys": [
+          "entry",
+          "config",
+          "saved",
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "string-can_manage_rules",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_manage_rules": "true"
+      },
+      "gates": [
+        "internal"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        },
+        {
+          "key": "policies",
+          "tabs": [
+            "customer",
+            "general",
+            "freight"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "gift-split",
+        "prices",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "orders",
+        "key": "orders",
+        "stepKeys": [
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "only-can_manage_personnel",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_manage_personnel": true
+      },
+      "gates": [
+        "internal",
+        "manage-personnel"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        },
+        {
+          "key": "system",
+          "tabs": [
+            "personnel"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "gift-split",
+        "prices",
+        "gift-report",
+        "personnel"
+      ],
+      "giftSplit": {
+        "page": "orders",
+        "key": "orders",
+        "stepKeys": [
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "string-can_manage_personnel",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_manage_personnel": "true"
+      },
+      "gates": [
+        "internal"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        },
+        {
+          "key": "system",
+          "tabs": [
+            "personnel"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "gift-split",
+        "prices",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "orders",
+        "key": "orders",
+        "stepKeys": [
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "only-can_manage_settings",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_manage_settings": true
+      },
+      "gates": [
+        "internal",
+        "manage-settings"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        },
+        {
+          "key": "system",
+          "tabs": [
+            "settings"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "gift-split",
+        "prices",
+        "gift-report",
+        "settings"
+      ],
+      "giftSplit": {
+        "page": "orders",
+        "key": "orders",
+        "stepKeys": [
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "string-can_manage_settings",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_manage_settings": "true"
+      },
+      "gates": [
+        "internal"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        },
+        {
+          "key": "system",
+          "tabs": [
+            "settings"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "gift-split",
+        "prices",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "orders",
+        "key": "orders",
+        "stepKeys": [
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "only-can_view_rebates",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_view_rebates": true
+      },
+      "gates": [
+        "internal",
+        "view-rebates"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "rebates",
+            "gifts"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "gift-split",
+        "prices",
+        "rebate-report",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "orders",
+        "key": "orders",
+        "stepKeys": [
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "string-can_view_rebates",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_view_rebates": "true"
+      },
+      "gates": [
+        "internal"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "rebates",
+            "gifts"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "gift-split",
+        "prices",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "orders",
+        "key": "orders",
+        "stepKeys": [
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "staff-lookup",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": true,
+        "can_lookup_contract": true
+      },
+      "gates": [
+        "internal",
+        "open-order",
+        "drafts",
+        "submit-review",
+        "edit-returned",
+        "lookup-contract",
+        "order-lookup-image"
+      ],
+      "navigation": [
+        {
+          "key": "new",
+          "tabs": []
+        },
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        }
+      ],
+      "topicIds": [
+        "sales-entry",
+        "drafts",
+        "gift-split",
+        "orders",
+        "prices",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "new",
+        "key": "sales",
+        "stepKeys": [
+          "order",
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "staff-submit",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": true,
+        "can_submit_contract": true
+      },
+      "gates": [
+        "internal",
+        "open-order",
+        "drafts",
+        "submit-contract",
+        "edit-returned",
+        "manage-contract"
+      ],
+      "navigation": [
+        {
+          "key": "new",
+          "tabs": []
+        },
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        }
+      ],
+      "topicIds": [
+        "sales-entry",
+        "drafts",
+        "gift-split",
+        "orders",
+        "prices",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "new",
+        "key": "sales",
+        "stepKeys": [
+          "order",
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "staff-manual",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": true,
+        "can_use_manual_terms": true
+      },
+      "gates": [
+        "internal",
+        "open-order",
+        "drafts",
+        "manual-terms",
+        "submit-review",
+        "edit-returned"
+      ],
+      "navigation": [
+        {
+          "key": "new",
+          "tabs": []
+        },
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        }
+      ],
+      "topicIds": [
+        "sales-entry",
+        "drafts",
+        "gift-split",
+        "orders",
+        "prices",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "new",
+        "key": "sales",
+        "stepKeys": [
+          "order",
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "customer-open",
+      "identity": {
+        "role": "customer",
+        "staff": false,
+        "can_open_order": true
+      },
+      "gates": [
+        "customer",
+        "customer-open-order"
+      ],
+      "navigation": [
+        {
+          "key": "new",
+          "tabs": []
+        },
+        {
+          "key": "orders",
+          "tabs": []
+        }
+      ],
+      "topicIds": [
+        "customer-buy",
+        "customer-orders"
+      ],
+      "giftSplit": null
+    },
+    {
+      "name": "customer-readonly",
+      "identity": {
+        "role": "customer",
+        "staff": false,
+        "can_open_order": false
+      },
+      "gates": [
+        "customer"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        }
+      ],
+      "topicIds": [
+        "customer-orders"
+      ],
+      "giftSplit": null
+    },
+    {
+      "name": "customer-extra-bits",
+      "identity": {
+        "role": "customer",
+        "staff": true,
+        "can_open_order": true,
+        "can_manage_rules": true,
+        "can_view_rebates": true,
+        "can_manage_personnel": true,
+        "can_manage_settings": true,
+        "can_use_manual_terms": true,
+        "can_submit_contract": true,
+        "can_lookup_contract": true
+      },
+      "gates": [
+        "customer",
+        "customer-open-order"
+      ],
+      "navigation": [
+        {
+          "key": "new",
+          "tabs": []
+        },
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "rebates",
+            "gifts"
+          ]
+        },
+        {
+          "key": "policies",
+          "tabs": [
+            "customer",
+            "general",
+            "freight"
+          ]
+        },
+        {
+          "key": "system",
+          "tabs": [
+            "personnel",
+            "settings"
+          ]
+        }
+      ],
+      "topicIds": [
+        "customer-buy",
+        "customer-orders"
+      ],
+      "giftSplit": null
+    },
+    {
+      "name": "legacy-customer",
+      "identity": {
+        "staff": false,
+        "can_open_order": true
+      },
+      "gates": [
+        "customer",
+        "customer-open-order"
+      ],
+      "navigation": [
+        {
+          "key": "new",
+          "tabs": []
+        },
+        {
+          "key": "orders",
+          "tabs": []
+        }
+      ],
+      "topicIds": [
+        "customer-buy",
+        "customer-orders"
+      ],
+      "giftSplit": null
+    },
+    {
+      "name": "legacy-staff",
+      "identity": {
+        "staff": true
+      },
+      "gates": [
+        "internal"
+      ],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        }
+      ],
+      "topicIds": [
+        "orders",
+        "gift-split",
+        "prices",
+        "gift-report"
+      ],
+      "giftSplit": {
+        "page": "orders",
+        "key": "orders",
+        "stepKeys": [
+          "detail"
+        ]
+      }
+    },
+    {
+      "name": "unknown-empty",
+      "identity": {},
+      "gates": [],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        }
+      ],
+      "topicIds": [],
+      "giftSplit": null
+    },
+    {
+      "name": "unknown-null",
+      "identity": null,
+      "gates": [],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        }
+      ],
+      "topicIds": [],
+      "giftSplit": null
+    },
+    {
+      "name": "unknown-role",
+      "identity": {
+        "role": "alien",
+        "staff": true
+      },
+      "gates": [],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        },
+        {
+          "key": "price-schemes",
+          "tabs": []
+        },
+        {
+          "key": "reports",
+          "tabs": [
+            "gifts"
+          ]
+        }
+      ],
+      "topicIds": [],
+      "giftSplit": null
+    },
+    {
+      "name": "unknown-conflict",
+      "identity": {
+        "role": "staff",
+        "staff": false
+      },
+      "gates": [],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        }
+      ],
+      "topicIds": [],
+      "giftSplit": null
+    },
+    {
+      "name": "missing-staff",
+      "identity": {
+        "role": "admin"
+      },
+      "gates": [],
+      "navigation": [
+        {
+          "key": "orders",
+          "tabs": []
+        }
+      ],
+      "topicIds": [],
+      "giftSplit": null
+    }
+  ],
+  "sharedImageCases": [
+    {
+      "name": "draft-no-submit-keeps-text",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": true
+      },
+      "topicId": "drafts",
+      "stepKey": "save",
+      "stem": "drafts-01-save",
+      "stepVisible": true,
+      "imageVisible": false
+    },
+    {
+      "name": "draft-submit-with-image",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": true,
+        "can_submit_contract": true
+      },
+      "topicId": "drafts",
+      "stepKey": "save",
+      "stem": "drafts-01-save",
+      "stepVisible": true,
+      "imageVisible": true
+    },
+    {
+      "name": "sync-admin-no-rules-keeps-text",
+      "identity": {
+        "role": "admin",
+        "staff": true,
+        "can_open_order": false,
+        "can_manage_rules": false,
+        "can_view_rebates": true,
+        "can_manage_personnel": true,
+        "can_manage_settings": true,
+        "can_use_manual_terms": true,
+        "can_submit_contract": true,
+        "can_lookup_contract": true
+      },
+      "topicId": "prices",
+      "stepKey": "sync",
+      "stem": "prices-02-sync",
+      "stepVisible": true,
+      "imageVisible": false
+    },
+    {
+      "name": "sync-local-admin-with-image",
+      "identity": {
+        "role": "admin",
+        "staff": true,
+        "can_open_order": false,
+        "can_manage_rules": true,
+        "can_view_rebates": true,
+        "can_manage_personnel": true,
+        "can_manage_settings": true,
+        "can_use_manual_terms": true,
+        "can_submit_contract": true,
+        "can_lookup_contract": true
+      },
+      "topicId": "prices",
+      "stepKey": "sync",
+      "stem": "prices-02-sync",
+      "stepVisible": true,
+      "imageVisible": true
+    },
+    {
+      "name": "sync-staff-no-step",
+      "identity": {
+        "role": "staff",
+        "staff": true,
+        "can_open_order": true
+      },
+      "topicId": "prices",
+      "stepKey": "sync",
+      "stem": "prices-02-sync",
+      "stepVisible": false,
+      "imageVisible": false
+    },
+    {
+      "name": "customer-no-internal-image",
+      "identity": {
+        "role": "customer",
+        "staff": false,
+        "can_open_order": true
+      },
+      "topicId": "drafts",
+      "stepKey": "save",
+      "stem": "drafts-01-save",
+      "stepVisible": false,
+      "imageVisible": false
+    },
+    {
+      "name": "anonymous-no-image",
+      "identity": null,
+      "topicId": "drafts",
+      "stepKey": "save",
+      "stem": "drafts-01-save",
+      "stepVisible": false,
+      "imageVisible": false
+    }
+  ]
+}

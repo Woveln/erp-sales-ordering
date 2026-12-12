@@ -88,10 +88,10 @@ export function DraftList({ drafts = null, error = '', loading = false, busy = f
           <td>{draft.customer_name || '未选客户'}</td>
           <td>{draft.item_count}</td>
           <td>{String(draft.updated_at ?? '').slice(0, 19).replace('T', ' ')}</td>
-          <td><button type="button" className="text-button" disabled={busy}
+          <td><div className="actions"><button type="button" className="text-button" disabled={busy}
             onClick={() => onContinue(draft)}>继续编辑</button>
             <button type="button" className="text-button danger-text" disabled={busy}
-              onClick={() => onDelete(draft)}>删除</button></td>
+              onClick={() => onDelete(draft)}>删除</button></div></td>
         </tr>)}</tbody>
       </table>
     </div>
