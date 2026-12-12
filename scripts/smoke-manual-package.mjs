@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { checkManualPackage } from './check-manual-package.mjs'
 import { narrowManualCatalog, validateManualCatalog } from '../web/src/manual/client.js'
@@ -12,6 +12,8 @@ import { narrowManualCatalog, validateManualCatalog } from '../web/src/manual/cl
 const root = resolve(process.argv[2] ?? '')
 assert(process.argv[2], '用法：node scripts/smoke-manual-package.mjs <解压后的包目录>')
 const checked = await checkManualPackage(root)
+// 故意在静态根埋入旧哨兵，检查任何编码别名都不会让 ServeDir 直出。
+const sentinel = 'REAL_MANUAL_SENTINEL'
 const evidenceRoot = resolve('target/manual-offline-smoke')
 await mkdir(evidenceRoot, { recursive: true })
 const work = await mkdtemp(join(evidenceRoot, 'run-'))
@@ -32,9 +34,13 @@ upstream.listen(0, '127.0.0.1')
 await once(upstream, 'listening')
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(SALES_|ZHIBANG_)/.test(key)))
 env.SALES_MANUAL_ROOT = join(root, 'web/private')
+// 哨兵放进本轮工作区并把 webDist 指到包含哨兵的副本，保持解压包只读。
+await cp(join(root, 'web/dist'), join(work, 'static'), { recursive: true })
+await mkdir(join(work, 'static/manual'), { recursive: true })
+await writeFile(join(work, 'static/manual/topics.json'), sentinel)
 const child = spawn(join(root, 'sales-ordering' + (process.platform === 'win32' ? '.exe' : '')), [
   '--mode', 'zhibang', '--port', '0', '--db-path', join(work, 'sales.sqlite'),
-  '--web-dist', join(root, 'web/dist'), '--insecure-http', '--admin-password-file', passwordFile,
+  '--web-dist', join(work, 'static'), '--insecure-http', '--admin-password-file', passwordFile,
   '--zhibang-url', 'http://127.0.0.1:' + upstream.address().port,
 ], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] })
 let output = ''
@@ -58,6 +64,10 @@ try {
     if (body) headers['content-type'] = 'application/json'
     if (conditional) Object.assign(headers, { 'if-none-match': '*', 'if-modified-since': 'Wed, 01 Jan 2031 00:00:00 GMT', range: 'bytes=0-3' })
     const response = await fetch(base + path, { method, headers, body: body ? JSON.stringify(body) : undefined })
+    if (method === 'GET') {
+      const text = await response.clone().text()
+      assert(!text.includes(sentinel), `响应泄露静态手册哨兵：${method} ${path}`)
+    }
     assert.equal(response.status, status ?? 200, `${method} ${path}`)
     if (manual) {
       assert.equal(response.headers.get('cache-control'), 'private, no-store')
@@ -117,9 +127,19 @@ try {
       }
     }
   }
-  for (const path of ['/manual/topics.json', '/manual/authz.json', '/manual/assets.json', '/manual/old.000000000000.png', '/manual/orders-01-filter.png']) {
-    await request(path, admin.cookie, { status: 403, manual: true, conditional: true })
+  for (const path of [
+    '/manual/topics.json', '/manual/authz.json', '/manual/assets.json', '/manual/old.000000000000.png', '/manual/orders-01-filter.png',
+    '/%6danual/topics.json', '/%6DANUAL/topics.json', '/%256danual/topics.json', '/%256danual%2ftopics.json',
+    '/%256danual/%74opics.json', '/%256danual/topics%2ejson', '/%25256danual/topics.json', '/%25252fmanual/topics.json',
+    '/%252f%252fmanual/topics.json', '/%6danual%5ctopics.json', '/%256danual%255ctopics.json', '/%252525252525256danual/topics.json',
+    '//manual/topics.json', '/./manual/topics.json',
+  ]) {
+    for (const method of ['GET', 'HEAD']) {
+      await request(path, admin.cookie, { status: 403, method, manual: true, conditional: true })
+    }
   }
+  for (const path of ['/', '/index.html']) await request(path, null, { status: 200 })
+  await request('/api/health', null, { status: 200 })
   await request('/api/auth/logout', sessions.staff.cookie, { method: 'POST', status: 204 })
   await request('/api/manual', sessions.staff.cookie, { status: 401, manual: true })
   for (const url of Object.values(index.images)) {
@@ -130,7 +150,7 @@ try {
     packageRoot: root, platform: process.platform + '/' + process.arch,
     scope: '离线包正常会话与本机登录替身；非完整Bridge链路，不连接目标ERP',
     topics: checked.topics, images: checked.images, results,
-    checks: ['匿名401/403', 'Rust响应通过F真实客户端schema及二次授权收窄', '按角色正文与alt裁剪', 'GET/HEAD原图与映射一致', '原图逐字节匹配', '条件/Range请求不能绕过授权', '旧hash与私有索引403', '退出及同机切客户拒绝旧URL', 'private,no-store,Vary:Cookie且无验证缓存头'],
+    checks: ['匿名401/403', 'Rust响应通过F真实客户端schema及二次授权收窄', '按角色正文与alt裁剪', 'GET/HEAD原图与映射一致', '原图逐字节匹配', '条件/Range请求不能绕过授权', '旧hash、私有索引与多重百分号/分隔符编码静态别名403且无哨兵', '退出及同机切客户拒绝旧URL', 'private,no-store,Vary:Cookie且无验证缓存头'],
   }, null, 2) + '\n')
   console.log(`离线包手册烟测通过：4 角色，${checked.images} 原图，证据 ${join(work, 'evidence.json')}`)
 } finally {

@@ -2,7 +2,15 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { checkManualPackage } from './check-manual-package.mjs'
+import { MANUAL_ALIAS_VECTORS, assertManualAliasVectors, checkManualPackage } from './check-manual-package.mjs'
+
+test('多重百分号与分隔符编码向量都固定为拒绝，非法编码不抛错', () => {
+  assertManualAliasVectors()
+  assert.equal(MANUAL_ALIAS_VECTORS.length, 15)
+  for (const path of ['/%zzmanual/topics.json', '/%ffmanual/topics.json', '/%00manual/topics.json']) {
+    assert.doesNotThrow(() => assertManualAliasVectors())
+  }
+})
 
 // CI 在实际构建后运行；每个负向样本独占 target/ 临时目录，不改原构建产物。
 test('手册包正向与旧公开副本、正文泄露、旧哈希、坏图和缺索引反向门禁', async () => {

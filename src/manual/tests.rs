@@ -246,6 +246,15 @@ async fn current_session_filters_text_alt_mapping_and_original_image_for_each_ro
         "/manual/",
         "/manual",
         "/%6danual/topics.json",
+        "/%6DANUAL/topics.json",
+        "/%256danual/topics.json",
+        "/%256danual%2ftopics.json",
+        "/%256danual/%74opics.json",
+        "/%256danual/topics%2ejson",
+        "/%25256danual/topics.json",
+        "/%25252fmanual/topics.json",
+        "/%252f%252fmanual/topics.json",
+        "/%6danual%252ftopics.json",
         "//manual/topics.json",
         "/./manual/topics.json",
         "/manual%2ftopics.json",
@@ -254,6 +263,38 @@ async fn current_session_filters_text_alt_mapping_and_original_image_for_each_ro
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
         private(&response);
     }
+}
+
+#[tokio::test]
+async fn static_manual_alias_decodes_repeatedly_until_manual_is_exposed() {
+    let fixture = Fixture::new();
+    let (manuals, _) = fixture.populate();
+    let state = state().await;
+    let router = app_with_manuals(state.clone(), fixture.web(), manuals);
+    for path in [
+        "/%256danual/topics.json",
+        "/%256danual%2ftopics.json",
+        "/%256danual%252ftopics.json",
+        "/%256danual/%74opics.json",
+        "/%256danual/topics%2ejson",
+        "/%25256danual/topics.json",
+        "/%25252Fmanual/topics.json",
+        "/%6danual%5ctopics.json",
+        "/%256danual%255ctopics.json",
+        "/%252525252525256danual/topics.json",
+    ] {
+        for method in ["GET", "HEAD"] {
+            let response = request(&router, path, None, method, true).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "$method $path");
+            private(&response);
+        }
+    }
+    for path in ["/", "/index.html"] {
+        let response = request(&router, path, None, "GET", false).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    let manual = request(&router, "/api/manual", None, "GET", false).await;
+    assert_eq!(manual.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

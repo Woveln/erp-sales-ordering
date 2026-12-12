@@ -7,6 +7,46 @@ import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { inflateSync } from 'node:zlib'
 
+export const MANUAL_ALIAS_VECTORS = Object.freeze([
+  '/manual/topics.json',
+  '/%6danual/topics.json',
+  '/%6DANUAL/topics.json',
+  '/%256danual/topics.json',
+  '/%256danual%2ftopics.json',
+  '/%256danual/%74opics.json',
+  '/%256danual/topics%2ejson',
+  '/%25256danual/topics.json',
+  '/%25252fmanual/topics.json',
+  '/%252f%252fmanual/topics.json',
+  '/%6danual%5ctopics.json',
+  '/%256danual%255ctopics.json',
+  '/%252525252525256danual/topics.json',
+  '//manual/topics.json',
+  '/./manual/topics.json',
+])
+
+function decodedManualAlias(path) {
+  try {
+    let current = path
+    for (let depth = 0; depth < 8; depth++) {
+      const decoded = decodeURIComponent(current)
+      if (decoded === current) break
+      current = decoded
+      if (current.includes('\0')) return false
+    }
+    return current.split(/[\\/]/).find(part => part && part !== '.')?.toLowerCase() === 'manual'
+  } catch {
+    return false
+  }
+}
+
+export function assertManualAliasVectors() {
+  for (const path of MANUAL_ALIAS_VECTORS) assert(decodedManualAlias(path), '别名向量未固定：' + path)
+  for (const path of ['/', '/index.html', '/main.0123456789ab.js', '/favicon.ico', '/api/manual', '/manualish/topics.json']) {
+    assert(!decodedManualAlias(path), '正常路径误判：' + path)
+  }
+}
+
 export async function checkManualPackage(root) {
   root = resolve(root)
   const web = await realpath(join(root, 'web/dist'))
@@ -79,6 +119,7 @@ export async function checkManualPackage(root) {
   const css = /\bhref="\/(main\.[a-f0-9]{12}\.css)"/.exec(html)?.[1]
   assert(js && css, '入口缺少当前哈希JS/CSS')
   assert.deepEqual(files.sort(), ['index.html', js, css].sort(), '静态根含旧主包、source map、公开手册或额外文件')
+  assertManualAliasVectors()
   const bundle = await readFile(join(web, js), 'utf8')
   assert(bundle.includes('/api/manual'), '公共包没有按身份加载手册')
   assert(!bundle.includes('__MANUAL_TOPICS__') && !bundle.includes('__MANUAL_ASSETS__'), '公共包残留全量手册编译变量')

@@ -719,33 +719,51 @@ fn valid_stem(stem: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-// ServeDir 会解码路径；拒绝编码/重复斜线的旧静态目录别名，不能绕过 /manual 路由。
+// ServeDir 和前置路由都可能再次解码；静态守卫必须按最深的解码结果判断。
+// 反复按字节解码至不动点（最多 8 轮），任一轮非法百分号/UTF-8 都关闭请求，
+// 避免把尚未完全解码的 `manual` 别名交给 ServeDir，也避免 %00/%ff 触发 500。
 pub(super) fn static_manual_alias(path: &str) -> bool {
     if path == "/manual" || path.starts_with("/manual/") {
         return false;
     }
-    let mut decoded = Vec::new();
-    let mut bytes = path.as_bytes().iter().copied();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let value = bytes.next().and_then(|a| bytes.next().map(|b| [a, b]));
-            if let Some(value) = value.and_then(|value| {
-                std::str::from_utf8(&value)
-                    .ok()
-                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            }) {
-                decoded.push(value);
-            } else {
-                return false;
-            }
-        } else {
-            decoded.push(byte);
+    decode_path_to_fixpoint(path).is_some_and(|decoded| {
+        decoded
+            .split(['/', '\\'])
+            .find(|part| !part.is_empty() && *part != ".")
+            .is_some_and(|part| {
+                part.eq_ignore_ascii_case("manual")
+                    || part.trim_matches('\0').eq_ignore_ascii_case("manual")
+            })
+    })
+}
+
+fn decode_path_to_fixpoint(path: &str) -> Option<String> {
+    let mut current = path.as_bytes().to_vec();
+    for _ in 0..8 {
+        let decoded = percent_decode(&current)?;
+        if decoded == current {
+            return String::from_utf8(decoded).ok();
         }
+        current = decoded;
     }
-    String::from_utf8_lossy(&decoded)
-        .split(['/', '\\'])
-        .find(|part| !part.is_empty() && *part != ".")
-        .is_some_and(|part| part.eq_ignore_ascii_case("manual"))
+    String::from_utf8(current).ok()
+}
+
+fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut bytes = input.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' {
+            decoded.push(byte);
+            continue;
+        }
+        let value = bytes.next().and_then(|a| bytes.next().map(|b| [a, b]));
+        let hex =
+            value.and_then(|value| std::str::from_utf8(&value).ok().map(|hex| hex.to_owned()))?;
+        let value = u8::from_str_radix(&hex, 16).ok()?;
+        decoded.push(value);
+    }
+    Some(decoded)
 }
 
 pub(super) fn private_headers(response: &mut Response) {

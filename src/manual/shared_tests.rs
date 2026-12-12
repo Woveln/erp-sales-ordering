@@ -1,6 +1,52 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn repeated_percent_decoding_reaches_fixpoint_for_every_manual_alias_vector() {
+    for path in [
+        "/%6danual/topics.json",
+        "/%6DANUAL/topics.json",
+        "/%256danual/topics.json",
+        "/%256danual%2ftopics.json",
+        "/%256danual/%74opics.json",
+        "/%256danual/topics%2ejson",
+        "/%25256danual/topics.json",
+        "/%25252fmanual/topics.json",
+        "/%252f%252fmanual/topics.json",
+        "/%6danual%5ctopics.json",
+        "/%256danual%255ctopics.json",
+        "/%252525252525256danual/topics.json",
+        "//manual/topics.json",
+        "/./manual/topics.json",
+    ] {
+        assert!(static_manual_alias(path), "{path}");
+    }
+    for path in [
+        "/manual/topics.json",
+        "/",
+        "/index.html",
+        "/main.0123456789ab.js",
+        "/favicon.ico",
+        "/api/manual",
+        "/manualish/topics.json",
+    ] {
+        assert!(!static_manual_alias(path), "{path}");
+    }
+}
+
+#[test]
+fn malformed_percent_or_non_utf8_paths_fail_closed_without_panic() {
+    for path in [
+        "/%zzmanual/topics.json",
+        "/%6manual/topics.json",
+        "/%ffmanual/topics.json",
+        "/%25ffmanual/topics.json",
+    ] {
+        assert!(!static_manual_alias(path), "{path}");
+        assert!(decode_path_to_fixpoint(path).is_none(), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn frozen_image_cases_keep_text_but_deny_get_and_head_when_independent_gate_fails() {
     use axum::{Router, body::Body, http::Request};
