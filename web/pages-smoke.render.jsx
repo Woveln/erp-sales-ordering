@@ -85,8 +85,10 @@ export function renderPersonnel() {
   return renderToString(<PersonnelPage identity={identity} api={api} useResource={okResource([])} />)
 }
 
-export function renderPolicyImport() {
-  return renderToString(<PolicyImport kind="product" api={api} onImported={() => {}} showNotice={true} />)
+export { importRequestError } from './src/policy-import.jsx'
+
+export function renderPolicyImport(kind = 'product', props = {}) {
+  return renderToString(<PolicyImport kind={kind} api={api} {...props} />)
 }
 
 export function renderZhibangSettings() {

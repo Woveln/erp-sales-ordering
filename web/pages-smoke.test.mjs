@@ -207,8 +207,43 @@ test('PersonnelPage 渲染角色与权限页', () => {
   assert.match(ui.renderPersonnel(), /角色与权限/)
 })
 
-test('PolicyImport 渲染导入面板', () => {
-  assert.match(ui.renderPolicyImport(), /导入/)
+test('返利与搭赠导入按所选类型显示模板、示例和覆盖范围', () => {
+  const rebate = ui.renderPolicyImport('rebate-rules')
+  assert.match(rebate, /下载返利规则模板/)
+  assert.match(rebate, /<h4>客户类别<\/h4>.*<h4>客户全部商品<\/h4>.*<h4>客户指定商品<\/h4>/)
+  assert.match(rebate, /适用全部单位.*现有规则会被覆盖/)
+  assert.doesNotMatch(rebate, /下载搭赠规则模板|预检|预览/)
+  const gift = ui.renderPolicyImport('gift-rules')
+  assert.match(gift, /下载搭赠规则模板/)
+  assert.match(gift, /<h4>所有客户<\/h4>.*模拟满 10 赠 2.*<h4>指定客户<\/h4>.*不自动搭赠/)
+  assert.match(gift, /整组档位会被替换.*已有拆分搭赠/)
+  assert.doesNotMatch(gift, /下载返利规则模板|预检|预览/)
+  for (const kind of ['rebate-rules', 'gift-rules']) {
+    const html = ui.renderPolicyImport(kind)
+    assert.match(html, /选择 CSV 文件.*尚未选择文件/)
+    assert.match(html, /提交将校验并写入规则.*整批撤销/)
+    assert.match(html, /type="submit" aria-describedby="[^"]+-impact" disabled="">导入并更新/)
+    assert.match(ui.renderPolicyImport(kind, { disabled: true }), /disabled="">批量导入/)
+  }
+  for (const kind of ['category', 'product', 'rebate']) {
+    assert.match(ui.renderPolicyImport(kind), /下载.+模板/)
+  }
+})
+
+test('政策导入保留服务端行号与修正原因，区分未写入和结果待核对', () => {
+  const rejected = ui.importRequestError(Object.assign(new Error('CSV 第 12 行：未找到销售商品'), { status: 400 }))
+  assert.equal(rejected.title, '第 12 行需要修正')
+  assert.equal(rejected.message, '未找到销售商品')
+  assert.match(rejected.help, /本批未写入.*行号包含表头.*重新选择文件/)
+  const header = ui.importRequestError(Object.assign(new Error('CSV 列名或顺序与模板不一致，请重新下载模板'), { status: 400 }))
+  assert.equal(header.title, '导入失败')
+  assert.match(header.message, /重新下载模板/)
+  for (const status of [undefined, 408, 499, 500, 503]) {
+    const uncertain = ui.importRequestError(Object.assign(new Error('请求未完成'), { status }))
+    assert.equal(uncertain.type, 'uncertain')
+    assert.match(uncertain.help, /核对已保存的规则.*重新导入/)
+    assert.doesNotMatch(uncertain.help, /本批未写入/)
+  }
 })
 
 test('ZhibangSettings 渲染设置页', () => {
