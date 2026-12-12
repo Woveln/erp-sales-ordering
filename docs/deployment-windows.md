@@ -46,6 +46,7 @@ cargo xtask build
 | --- | --- |
 | `target\release\sales-ordering.exe` | 后端服务程序 |
 | `web\dist\` | React 页面文件 |
+| `web\private\manual\` | 会话授权后分发的手册正文、索引与原图，不可放进静态根 |
 | WinSW x64 程序及对应 YAML 配置 | Windows 服务启动和管理 |
 | 智邦实例配置 | 服务器环境变量，仅由授权实施人员维护 |
 
@@ -68,7 +69,10 @@ New-Item -ItemType Directory -Force -Path $appRoot, $webRoot, $serviceRoot,
 
 Copy-Item '.\target\release\sales-ordering.exe' (Join-Path $appRoot 'sales-ordering.exe') -Force
 Copy-Item '.\web\dist\*' $webRoot -Recurse -Force
+Copy-Item '.\web\private' (Join-Path $appRoot 'web\private') -Recurse -Force
 ```
+
+升级应先删除旧 `web\dist` 与 `web\private` 再整目录复制，不合并保留旧哈希文件。默认私有根是 `SALES_WEB_DIST` 同级的 `private`，可用 `SALES_MANUAL_ROOT` 显式指定；不要给 IIS 配置指向私有目录的静态 alias。缺失/非法产物使手册返回 503（开单不受影响），仍须补齐才可交付。代理缓存与旧公开副本清理、权限烟测见[受控手册交付](help-manual-resources.md)。
 
 建议创建专用的本地 Windows 服务账号，例如 `svc-sales-ordering`。通过 Windows“计算机管理”创建后，在 WinSW 服务安装完成时从 `services.msc` 的“登录”选项卡指定该账号。按组织要求授予“作为服务登录”权限。
 

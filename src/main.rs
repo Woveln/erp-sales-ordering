@@ -9,6 +9,7 @@ mod drafts;
 mod freight;
 mod fulfillment;
 mod launch;
+mod manual;
 mod manual_terms;
 mod policy_import;
 mod price_schemes;
@@ -3570,7 +3571,16 @@ async fn contract_lookup(
 /// 只处理非 /api 请求，接口响应不在本中间件的职责内。
 async fn static_cache_control(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
+    if manual::static_manual_alias(&path) {
+        let mut response = StatusCode::FORBIDDEN.into_response();
+        manual::private_headers(&mut response);
+        return response;
+    }
     let mut response = next.run(request).await;
+    if path == "/api/manual" || path == "/manual" || path.starts_with("/manual/") {
+        manual::private_headers(&mut response);
+        return response;
+    }
     if path.starts_with("/api/") {
         return response;
     }
@@ -3604,6 +3614,11 @@ fn hashed_asset(path: &str) -> bool {
 }
 
 fn app(state: AppState, web: PathBuf) -> Router {
+    let manuals = manual::Manuals::for_web(&web);
+    app_with_manuals(state, web, manuals)
+}
+
+fn app_with_manuals(state: AppState, web: PathBuf, manuals: manual::Manuals) -> Router {
     Router::new()
         .route(
             "/api/health",
@@ -3612,6 +3627,10 @@ fn app(state: AppState, web: PathBuf) -> Router {
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/session", get(auth::current))
         .route("/api/auth/logout", post(auth::logout))
+        .route("/api/manual", get(manual::catalog))
+        .route("/manual", get(manual::deny_image))
+        .route("/manual/", get(manual::deny_image))
+        .route("/manual/{*filename}", get(manual::image))
         .route("/api/price-schemes", get(price_schemes::list))
         .route("/api/price-schemes/refresh", post(price_schemes::refresh))
         .route("/api/admin/rules", get(rules::list))
@@ -3756,6 +3775,7 @@ fn app(state: AppState, web: PathBuf) -> Router {
         ))
         .fallback_service(ServeDir::new(web))
         .layer(axum::middleware::from_fn(static_cache_control))
+        .layer(axum::Extension(manuals))
         .with_state(state)
 }
 

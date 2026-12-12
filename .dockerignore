@@ -4,6 +4,7 @@ dist
 data
 web/node_modules
 web/dist
+web/private
 web/.smoke
 .git
 .github
@@ -14,5 +15,6 @@ web/.smoke
 !.env.example
 docs
 mock
-scripts
+scripts/*
+!scripts/check-manual-package.mjs
 *.md
