@@ -78,6 +78,7 @@ test('PR63 convergence: real deferred controller/reducer suites', async () => {
   const webDir = fileURLToPath(new URL('.', import.meta.url))
   await promisify(execFile)(process.execPath, ['--test', 'session-refresh.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
   await promisify(execFile)(process.execPath, ['--test', 'policy-editor-state.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
+  await promisify(execFile)(process.execPath, ['--test', 'customer-policy-grid.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
   await promisify(execFile)(process.execPath, ['--test', 'manual.test.mjs', 'manual-client.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
 })
 
@@ -102,7 +103,10 @@ test('P2-1 page preview latch freezes all unified rule inputs, not only the impo
   const html = ui.renderPreviewLockedProductPolicyEditor()
   assert.match(html, /id="rebate-value-0"[^>]*disabled=""/)
   assert.match(html, /id="policy-freight"[^>]*disabled=""/)
-  assert.match(html, /disabled="">保存设置/)
+  const row = ui.renderPolicyGridRow({ busy: true })
+  assert.match(row, /aria-label="红糖馒头 正常返利（%）"[^>]*disabled=""/)
+  assert.match(row, /aria-label="红糖馒头 搭赠购买数量"[^>]*disabled=""/)
+  assert.match(row, /aria-label="红糖馒头 每单位运费（元）"[^>]*disabled=""/)
 })
 
 test('P1-3 parent import refresh signals auxiliary/general lists without advancing unified editor generation', () => {
@@ -216,18 +220,17 @@ test('ZhibangSettings 渲染设置页', () => {
   assert.match(ui.renderZhibangSettings(), /测试连接/)
 })
 
-test('卡片正文契约：按客户配置、全部商品和联合编辑均使用统一 card-body', () => {
+test('客户配置显示紧凑选择区，复杂商品规则保留卡片正文', () => {
   const overview = ui.renderCustomerPoliciesTab()
-  assert.match(overview, /class="card-body"><p class="rg-note">按客户设置优先于客户类别/)
-  assert.match(overview, /class="rg-form-action"><button[^>]*>设置全部商品返利/)
+  assert.match(overview, /class="card policy-grid-toolbar"/)
+  assert.match(overview, /<button[^>]*>设置全部商品返利/)
   const all = ui.renderAllProductsEditor()
   assert.match(all, /<form class="card-body"[^>]*><div class="rg-form-grid">/)
-  assert.match(all, /class="rg-form-action"><button[^>]*>返回<\/button><button[^>]*>保存设置/)
+  assert.match(all, /返回商品明细/)
   const editor = ui.renderProductPolicyEditor()
   assert.match(editor, /class="card card-body rg-form-card"/)
-  assert.match(editor, /<div class="card-body"><p class="rg-note">规则来源/)
+  assert.match(editor, /<h3>规则来源<\/h3>/)
   assert.match(editor, /<div class="card-body"><p[^>]*role="alert"|<div class="card-body"><div class="rg-fieldset">/)
-  assert.match(editor, /<section class="card card-body"><div class="rg-form-action">/)
   assert.match(ui.renderProductPolicyEditorUnconfigured(), /class="card-body"><div class="actions"><button[^>]*>添加搭赠规则/)
 })
 
@@ -265,8 +268,7 @@ test('布局样式契约：统一 padding/gap、可换行按钮组、不换行�
   const baseCss = readFileSync(new URL('./src/style.css', import.meta.url), 'utf8')
   assert.match(baseCss, /\.order-lines\s*\{ min-inline-size: 54rem;/, '桌面侧栏展开后仍保留开单表格的可读列宽')
   assert.match(css, /\.page-panels[^}]*grid-template-columns: minmax\(0, 1fr\);[^}]*gap: var\(--section-gap\);/, '查询 tabpanel 不得被数据表的最小宽度撑开')
-  const source = readFileSync(new URL('./src/customer-policies.jsx', import.meta.url), 'utf8')
-  assert.match(source, /className="rg-tier-text">\{giftTierBrief\(entry, unitNames\)\}<\/span>/)
+  assert.match(ui.renderPolicyGridRow({ complex: true }), /1 档 · 含拆分/)
   const rules = readFileSync(new URL('./src/rebate-gift-rules.jsx', import.meta.url), 'utf8')
   assert.equal((rules.match(/className="rg-tier-text"/g) ?? []).length, 2, '通用与客户搭赠列表都应分离摘要文字与徽标')
   assert.match(rules, /<form className="card-body rg-form"/)
@@ -1778,7 +1780,14 @@ test('联合保存：200 权威行回填、400 path 就地错误与 409 差异',
   assert.equal(ui.ruleStateText({ enabled: true, starts_on: '2999-01-01' }), '未生效或已到期')
 })
 
-test('客户总览聚合全部商品与各商品返利/搭赠，并支持选中范围', () => {
+test('商品明细直接编辑简单规则，组合规则留在同一行的详情', () => {
+  const row = ui.renderPolicyGridRow()
+  assert.match(row, /P002.+红糖馒头.+400g.+箱/)
+  assert.match(row, /aria-label="红糖馒头 正常返利（%）"[^>]*value="1.5"/)
+  assert.match(row, /aria-label="红糖馒头 搭赠购买数量"/)
+  assert.match(row, /aria-label="红糖馒头 每单位运费（元）"[^>]*value="0.00"/)
+  assert.match(ui.renderPolicyGridRow({ complex: true }), /2 条/)
+  assert.match(ui.renderProductPolicyEditor(null, undefined, []), /<option value="2" selected="">陈列费<\/option>/)
   const entries = ui.customerPolicyEntries({ customerId: 1,
     rebateRows: [
       { id: 11, scope: 'customer_all', customer_id: 1, rate_bps: 100, enabled: true },
