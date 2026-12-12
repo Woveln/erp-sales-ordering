@@ -102,6 +102,13 @@ export function validateManualTopics(topics, { final = false, requireShots = fal
     const missingShots = MANUAL_CATALOG.flatMap(topic => manualShotStems(topic.id))
       .filter(stem => !stems.has(stem) && !OPTIONAL_MANUAL_SHOTS.includes(stem))
     if (missingShots.length) throw new Error('最终手册缺少镜头：' + missingShots.join(', '))
+    // 拆行专题必须有按直提权分流的提交提示，否则低权限读者看不到自己的提交入口。
+    const split = topics.find(topic => topic.id === 'gift-split')
+    for (const key of ['rules', 'sales']) {
+      const gates = split?.variants.find(variant => variant.key === key)?.tips?.map(tip => tip.gate) ?? []
+      for (const gate of ['submit-contract', 'submit-review'])
+        if (!gates.includes(gate)) throw new Error('拆行专题缺少提交提示：' + key + ' ' + gate)
+    }
   }
   if (requireShots) {
     for (const topic of topics) {

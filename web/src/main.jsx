@@ -38,6 +38,7 @@ import { DraftBox, canUseDrafts, draftCountText, draftEditorKey, useOwnerDrafts 
 import { defaultPage, pageDeclaresTabs, pageLabel, pageTabs, pageTitle, resolvePage, resolveTab,
   visibleNavigationItems } from './navigation.js'
 import { createSessionController, createSessionFetch, staleSessionError, reportAccess } from './session-refresh.js'
+import { composeAbortSignals } from './abort-signals.js'
 
 const status = { pending: '待审核', approved: '已审核', returned: '已退回', cancelled: '已取消' }
 const contractLabels = { pending: '待关联', uncertain: '写入结果待确认', linked: '已关联' }
@@ -109,51 +110,58 @@ const editTerms = (terms, items = []) => {
 }
 
 let sessionController = null
-async function sessionFetch(path, options = {}) {
-  if (sessionController) return createSessionFetch(sessionController, (url, init) => fetch('/api' + url, init))(path, options)
+async function sessionFetch(path, options = {}, consume = response => response) {
+  if (sessionController) return createSessionFetch(sessionController, (url, init) => fetch('/api' + url, init))(path, options, consume)
   const { access, resource, capability, ...init } = options
-  return fetch('/api' + path, init)
+  return consume(await fetch('/api' + path, init))
 }
 
 // 手册客户端使用完整同源路径，仍经过会话 epoch/401 边界而非独立裸 fetch。
 function manualRequest(path, options) {
-  return sessionFetch(path.slice('/api'.length), options)
+  return sessionFetch(path.slice('/api'.length), options, async response => {
+    if (!response.ok) return response
+    // consume 保持旧浏览器组合信号连接，直到 JSON 体读完；不留下退出后仍在读的旧正文。
+    const body = await response.json()
+    return { ok: true, status: response.status, json: async () => body }
+  })
 }
 
 async function api(path, data, method = data === undefined ? 'GET' : 'POST', options = {}) {
   const epoch = sessionController?.getSnapshot().epoch
-  const res = await sessionFetch(path, {
+  return sessionFetch(path, {
     method,
     ...options,
     ...(data === undefined ? {} : {
       headers: { 'Content-Type': 'application/json', ...(options.headers ?? {}) },
       body: JSON.stringify(data),
     }),
-  })
-  if (!res.ok) {
-    const problem = await res.json().catch(() => null)
+  }, async res => {
+    if (!res.ok) {
+      const problem = await res.json().catch(() => null)
+      if (sessionController && !sessionController.isCurrent(epoch)) throw staleSessionError()
+      const error = new Error(problem?.error ?? ('请求失败 (' + res.status + ')'))
+      // 行级错误是可选契约：后端未带 line_errors 时保持旧行为，只显示顶层 error。
+      if (Array.isArray(problem?.line_errors)) error.lineErrors = problem.line_errors
+      // 新聚合接口用局部错误响应定位字段；其它接口没有 status/path 时保持旧行为。
+      error.status = res.status
+      if (typeof problem?.path === 'string') error.path = problem.path
+      throw error
+    }
+    const result = res.status === 204 ? null : await res.json()
     if (sessionController && !sessionController.isCurrent(epoch)) throw staleSessionError()
-    const error = new Error(problem?.error ?? ('请求失败 (' + res.status + ')'))
-    // 行级错误是可选契约：后端未带 line_errors 时保持旧行为，只显示顶层 error。
-    if (Array.isArray(problem?.line_errors)) error.lineErrors = problem.line_errors
-    // 新聚合接口用局部错误响应定位字段；其它接口没有 status/path 时保持旧行为。
-    error.status = res.status
-    if (typeof problem?.path === 'string') error.path = problem.path
-    throw error
-  }
-  const result = res.status === 204 ? null : await res.json()
-  if (sessionController && !sessionController.isCurrent(epoch)) throw staleSessionError()
-  return result
+    return result
+  })
 }
 
 async function downloadExcel(path, fallback, options = {}) {
   const epoch = sessionController?.getSnapshot().epoch
-  const response = await sessionFetch(path, options)
-  if (!response.ok) {
-    const message = await response.json().catch(() => null)
-    throw new Error(message?.error ?? 'Excel 导出失败')
-  }
-  const blob = await response.blob()
+  const { response, blob } = await sessionFetch(path, options, async response => {
+    if (!response.ok) {
+      const message = await response.json().catch(() => null)
+      throw new Error(message?.error ?? 'Excel 导出失败')
+    }
+    return { response, blob: await response.blob() }
+  })
   if (sessionController && !sessionController.isCurrent(epoch)) throw staleSessionError()
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
@@ -195,14 +203,15 @@ function useResource(path, refreshKey = 0, timeoutMs = 0, options = {}) {
     setValue(null)
     if (!path) return
     const controller = new AbortController()
+    const { signal, dispose } = composeAbortSignals(callerSignal ? [controller.signal, callerSignal] : [controller.signal])
     const timeout = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null
     const timer = setTimeout(() => {
-      const signal = callerSignal ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal
       api(path, undefined, 'GET', { signal, access, resource, capability })
         .then(data => { if (valid) { setValue(data); setResolvedKey(requestKey) } })
         .catch(e => { if (valid) setError(resourceErrorMessage(e, timeoutMs)) })
+        .finally(dispose)
     }, 140)
-    return () => { clearTimeout(timer); clearTimeout(timeout); valid = false; controller.abort() }
+    return () => { clearTimeout(timer); clearTimeout(timeout); valid = false; controller.abort(); dispose() }
   }, [path, requestKey, timeoutMs, access, resource, capability, callerSignal])
   return { value: resolvedKey === requestKey ? value : null, error, refresh: () => setVersion(v => v + 1) }
 }

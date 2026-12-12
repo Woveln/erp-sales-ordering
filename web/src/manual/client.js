@@ -1,5 +1,6 @@
 import { MANUAL_CATALOG, MANUAL_VERSION, manualAudience, manualGateAllows, manualIdentityKey, manualTopicPage } from './index.js'
 import { canSeeNavItem, pageTabs, navigationPages } from '../navigation.js'
+import { composeAbortSignals } from '../abort-signals.js'
 
 export const MANUAL_ENDPOINT = '/api/manual'
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -73,10 +74,11 @@ export const manualImageFromCatalog = (catalog, stem) => imagePath(stem, catalog
 export const manualMayLoad = identity => manualAudience(identity) !== 'unknown'
 
 export async function fetchManualCatalog(request = globalThis.fetch, { signal } = {}) {
+  const deadline = AbortSignal.timeout(20000)
+  const composed = composeAbortSignals(signal ? [signal, deadline] : [deadline])
   try {
-    const deadline = AbortSignal.timeout(20000)
     const response = await request(MANUAL_ENDPOINT, { credentials: 'same-origin', cache: 'no-store',
-      headers: { accept: 'application/json' }, signal: signal ? AbortSignal.any([signal, deadline]) : deadline })
+      headers: { accept: 'application/json' }, signal: composed.signal })
     if (!response.ok) throw failure()
     const result = validateManualCatalog(await response.json())
     // 包括读取响应体期间退出、切号或截止的情况。
@@ -87,7 +89,7 @@ export async function fetchManualCatalog(request = globalThis.fetch, { signal } 
     if (signal?.aborted) throw signal.reason
     // 不把上游错误体、路径、身份或旧响应细节输出到手册区域。
     throw failure()
-  }
+  } finally { composed.dispose() }
 }
 
 /** 每个手册实例一份，不跨账号缓存；取消只是优化，序号才是迟到响应的硬边界。 */

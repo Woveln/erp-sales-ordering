@@ -1,3 +1,5 @@
+import { composeAbortSignals } from './abort-signals.js'
+
 /** A session has one owner. Cancellation is an optimisation; epoch checks are the fence. */
 export function createSingleFlight() {
   let current = null
@@ -147,16 +149,21 @@ export function createSessionController({ readSession, login: loginRequest, logo
   }
 }
 
-/** access/resource/capability are client metadata and never leak into RequestInit. */
+/** access/resource/capability are client metadata and never leak into RequestInit.
+ * consume keeps cancellation connected until an optional response body reader has finished. */
 export function createSessionFetch(controller, transport) {
-  return async (path, { access = 'local', resource = path, capability, ...options } = {}) => {
+  return async (path, { access = 'local', resource = path, capability, ...options } = {}, consume = response => response) => {
     const { epoch, identity, signal: epochSignal } = controller.requestTicket()
-    const signal = options.signal ? AbortSignal.any([epochSignal, options.signal]) : epochSignal
-    const response = await transport(path, { ...options, signal })
-    if (!controller.isCurrent(epoch)) throw staleSessionError()
-    controller.handleResponse(response.status, { epoch, identity, access, resource, capability })
-    if (!controller.isCurrent(epoch)) throw staleSessionError()
-    return response
+    const { signal, dispose } = composeAbortSignals(options.signal ? [epochSignal, options.signal] : [epochSignal])
+    try {
+      const response = await transport(path, { ...options, signal })
+      if (!controller.isCurrent(epoch)) throw staleSessionError()
+      controller.handleResponse(response.status, { epoch, identity, access, resource, capability })
+      if (!controller.isCurrent(epoch)) throw staleSessionError()
+      return await consume(response)
+    } finally {
+      dispose()
+    }
   }
 }
 
