@@ -1,7 +1,7 @@
 import { readFile, readdir } from 'node:fs/promises'
 import { build } from 'esbuild'
 import { MANUAL_CATALOG, MANUAL_GATES } from './src/manual/index.js'
-import { manualShotStems, OPTIONAL_MANUAL_SHOTS } from './manual-shots.mjs'
+import { manualShotHeight, manualShotStems, OPTIONAL_MANUAL_SHOTS } from './manual-shots.mjs'
 
 export const normalizeManualText = value => String(value).normalize('NFKC').replace(/[\p{White_Space}\p{Cf}]/gu, '').toLowerCase()
 const forbidden = ['测试', 'demo', 'mock', '验收', '验证', '临时', '清理', 'pass', '作废', '演示', '模拟']
@@ -65,7 +65,7 @@ export function validateManualTopics(topics, { final = false, requireShots = fal
           if (customer || !allowed.includes(image.stem)) throw new Error('图片不属于固定镜头：' + image.stem)
           if (shotGate[image.stem] && step.gate !== shotGate[image.stem]) throw new Error('图片必须使用指定 gate：' + image.stem)
           if (topic.id === 'gift-split' && /^gift-split-0[123]-/.test(image.stem) && variant.key !== 'rules') throw new Error('配置图只属于规则变体')
-          if (image.width !== 1440 || ![900, 1160].includes(image.height)) throw new Error('图片尺寸不符合契约：' + image.stem)
+          if (image.width !== 1440 || image.height !== manualShotHeight(image.stem)) throw new Error('图片尺寸不符合契约：' + image.stem + ' 应为 1440×' + manualShotHeight(image.stem))
           text(image.alt, customer, '图片描述')
           if (stems.has(image.stem) && JSON.stringify(stems.get(image.stem)) !== JSON.stringify(image)) throw new Error('同一镜头描述不一致：' + image.stem)
           stems.set(image.stem, image)
