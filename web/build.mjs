@@ -57,6 +57,7 @@ try {
 await build({
   absWorkingDir: root,
   entryPoints: ['src/main.jsx'], bundle: true, jsx: 'automatic', minify: true, sourcemap: false,
+  target: 'chrome86',
   define: { __APP_VERSION__: JSON.stringify(version) },
   outfile: path.join(dist, 'main.js'),
 })

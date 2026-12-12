@@ -1,5 +1,7 @@
 /** Pure B (confirmed baseline) / D (raw local intent) / S (fresh latest) state machine. */
-const copy = value => structuredClone(value)
+const copyPolicyData = value => Array.isArray(value) ? value.map(copyPolicyData) : value !== null && typeof value === 'object'
+  ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, copyPolicyData(entry)])) : value
+const copy = value => typeof structuredClone === 'function' ? structuredClone(value) : copyPolicyData(value)
 // JSON's NaN -> null conversion must not make invalid draft IDs/amounts equal to valid empty values.
 const comparableNumber = (_key, value) => typeof value === 'number' && !Number.isFinite(value) ? { invalidNumber: String(value) } : value
 const same = (a, b) => JSON.stringify(a, comparableNumber) === JSON.stringify(b, comparableNumber)
@@ -57,7 +59,7 @@ const ruleValue = rule => rule ? rebateValue(rebateForm(rule)) : null
 const normalizedGiftValue = value => {
   if (!value || !value.tiers.every(tier => Number.isInteger(tier.buy_quantity) && tier.buy_quantity > 0
     && (tier.buy_unit_id == null || (Number.isInteger(tier.buy_unit_id) && tier.buy_unit_id > 0)))) return value
-  return { ...value, tiers: value.tiers.toSorted((a, b) => (a.buy_unit_id ?? 0) - (b.buy_unit_id ?? 0) || a.buy_quantity - b.buy_quantity) }
+  return { ...value, tiers: [...value.tiers].sort((a, b) => (a.buy_unit_id ?? 0) - (b.buy_unit_id ?? 0) || a.buy_quantity - b.buy_quantity) }
 }
 const giftRuleValue = rule => rule ? normalizedGiftValue(giftValue(giftForm(rule))) : null
 const sameVersion = (a, b) => same(stamp(a), stamp(b))
@@ -254,7 +256,7 @@ export function policyEditorReducer(state, action) {
       draft.rebates = draft.rebates.filter(row => coordinate(row) !== key || placeholders.includes(row))
       if (result.rule) { baseline.rebates.push(result.rule); draft.rebates.push(rebateForm(result.rule, old?.uid)) }
     }
-    if (Object.hasOwn(action.response, 'gift')) {
+    if (Object.prototype.hasOwnProperty.call(action.response, 'gift')) {
       baseline.gift = action.response.gift
       draft.gift = { state: baseline.gift ? 'present' : 'absent', form: giftForm(baseline.gift) }
     }

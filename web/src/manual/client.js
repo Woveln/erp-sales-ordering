@@ -10,7 +10,7 @@ const imagePath = (stem, url) => token(stem) && typeof url === 'string'
   && url.startsWith('/manual/' + stem + '.') && /^[a-z0-9-]+\.[0-9a-f]{12}\.png$/.test(url.slice(8))
 const failure = () => new Error('手册暂时无法加载，请稍后重试。')
 const shape = (value, allowed, required = allowed) => object(value)
-  && Object.keys(value).every(key => allowed.includes(key)) && required.every(key => Object.hasOwn(value, key))
+  && Object.keys(value).every(key => allowed.includes(key)) && required.every(key => Object.prototype.hasOwnProperty.call(value, key))
 const requireValue = value => { if (!value) throw failure() }
 
 /** 只接受接口白名单字段；不接受全量变体、gate 或任意 URL，不回退公共旧正文。 */
@@ -74,22 +74,25 @@ export const manualImageFromCatalog = (catalog, stem) => imagePath(stem, catalog
 export const manualMayLoad = identity => manualAudience(identity) !== 'unknown'
 
 export async function fetchManualCatalog(request = globalThis.fetch, { signal } = {}) {
-  const deadline = AbortSignal.timeout(20000)
-  const composed = composeAbortSignals(signal ? [signal, deadline] : [deadline])
+  const deadline = new AbortController()
+  const composed = composeAbortSignals(signal ? [signal, deadline.signal] : [deadline.signal])
+  const timer = setTimeout(() => deadline.abort(new DOMException('手册请求超时', 'TimeoutError')), 20000)
   try {
     const response = await request(MANUAL_ENDPOINT, { credentials: 'same-origin', cache: 'no-store',
       headers: { accept: 'application/json' }, signal: composed.signal })
     if (!response.ok) throw failure()
     const result = validateManualCatalog(await response.json())
     // 包括读取响应体期间退出、切号或截止的情况。
-    signal?.throwIfAborted()
-    deadline.throwIfAborted()
+    if (signal?.aborted || deadline.signal.aborted) throw failure()
     return result
-  } catch (error) {
-    if (signal?.aborted) throw signal.reason
+  } catch {
+    if (signal?.aborted) throw 'reason' in signal ? signal.reason : new DOMException('手册请求已取消', 'AbortError')
     // 不把上游错误体、路径、身份或旧响应细节输出到手册区域。
     throw failure()
-  } finally { composed.dispose() }
+  } finally {
+    clearTimeout(timer)
+    composed.dispose()
+  }
 }
 
 /** 每个手册实例一份，不跨账号缓存；取消只是优化，序号才是迟到响应的硬边界。 */

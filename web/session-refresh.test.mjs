@@ -4,6 +4,7 @@ import { getEventListeners } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { composeAbortSignals } from './src/abort-signals.js'
+import { browserModes, withMissingBrowserApis } from './browser-capabilities.helper.mjs'
 import { createSessionController, createSessionFetch, createSingleFlight, permissionFingerprint, POLICY_ACCESS,
   PERSONNEL_ACCESS, SETTINGS_ACCESS, protectRequests } from './src/session-refresh.js'
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
@@ -242,6 +243,21 @@ const abortable = (path, { signal }) => new Promise((resolve, reject) => {
   if (signal.aborted) reject(signal.reason)
   else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
 })
+
+for (const mode of browserModes) {
+  test(`catalog and option response bodies reach the active session (${mode})`, () => withMissingBrowserApis(mode, async () => {
+    const session = await authenticated(), caller = new AbortController()
+    const fetch = createSessionFetch(session, async (path, { signal }) => ({
+      status: 200, json: async () => { assert.equal(signal.aborted, false); return { path } },
+    }))
+    for (const path of ['/customers', '/products', '/logistics-companies', '/invoice-options', '/business-type-options']) {
+      const result = await fetch(path, { access: 'optional', signal: caller.signal }, response => response.json())
+      assert.deepEqual(result, { path })
+    }
+    assert.equal(getEventListeners(session.requestTicket().signal, 'abort').length, 0)
+    assert.equal(getEventListeners(caller.signal, 'abort').length, 0)
+  }))
+}
 
 for (const [mode, any] of [['native', nativeAny], ['fallback', undefined]]) {
   test('abort compatibility ' + mode + ': logistics, invoice and business options reach transport', () => withSignalAny(any, async () => {

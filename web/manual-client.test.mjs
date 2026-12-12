@@ -1,11 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import { createManualLoader, fetchManualCatalog, narrowManualCatalog, validateManualCatalog } from './src/manual/client.js'
 import { manualIdentityKey } from './src/manual/index.js'
 import { createSessionController, createSessionFetch } from './src/session-refresh.js'
 import { loadManualTopics } from './manual-topics.mjs'
 import { loadManualAssets } from './manual-assets.mjs'
 import { manualCatalogFixture } from './manual-contract.helper.mjs'
+import { browserModes, withMissingBrowserApis } from './browser-capabilities.helper.mjs'
 
 const admin = { username: '沈禾', role: 'admin', staff: true, can_open_order: true, can_manage_rules: true,
   can_view_rebates: true, can_manage_personnel: true, can_manage_settings: true,
@@ -17,6 +19,58 @@ const assets = await loadManualAssets(registry)
 const catalog = identity => manualCatalogFixture(identity, registry, assets)
 const response = value => ({ ok: true, status: 200, json: async () => value })
 const flush = () => new Promise(resolve => setImmediate(resolve))
+const hangUntilAbort = signal => new Promise((resolve, reject) => {
+  if (signal.aborted) reject(signal.reason)
+  else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+})
+
+const manualRequestOver = (session, transport) => {
+  const sessionFetch = createSessionFetch(session, transport)
+  // 与 main.jsx 的 manualRequest 同形：正文读取留在 consume 内，组合信号才能覆盖到 body。
+  return (path, options) => sessionFetch(path.slice('/api'.length), options, async response => {
+    if (!response.ok) return response
+    const body = await response.json()
+    return { ok: true, status: response.status, json: async () => body }
+  })
+}
+
+for (const mode of browserModes) {
+  test(`manual loading and account switch (${mode})`, async () => {
+    const adminCatalog = catalog(admin), customerCatalog = catalog(customer)
+    await withMissingBrowserApis(mode, async () => {
+      const session = createSessionController({ readSession: async () => admin, login: async () => customer, logout: async () => {} })
+      await session.bootstrap()
+      const oldBody = Promise.withResolvers(), reading = Promise.withResolvers()
+      let calls = 0, oldSignal
+      const loader = createManualLoader({ request: manualRequestOver(session, async (path, { signal }) => {
+        assert.equal(path, '/manual')
+        if (++calls === 1) return response(adminCatalog)
+        if (calls === 3) return response(customerCatalog)
+        oldSignal = signal
+        return { ok: true, status: 200, json: () => { reading.resolve(); return oldBody.promise } }
+      }) })
+      await loader.load(admin, session.getSnapshot().epoch)
+      assert.equal(loader.getSnapshot().phase, 'ready')
+      assert.ok(loader.getSnapshot().catalog.topics.some(topic => topic.id === 'settings'))
+
+      const old = loader.load(admin, session.getSnapshot().epoch)
+      await reading.promise
+      await session.logout()
+      loader.reset()
+      assert.equal(oldSignal.aborted, true)
+      assert.equal(loader.getSnapshot().catalog, null)
+      await session.login({})
+      await loader.load(customer, session.getSnapshot().epoch)
+      const current = loader.getSnapshot()
+      assert.equal(current.phase, 'ready')
+      assert.deepEqual(current.catalog.topics.map(topic => topic.id), ['customer-buy', 'customer-orders'])
+      assert.deepEqual(current.catalog.images, {})
+      oldBody.resolve(adminCatalog)
+      await old
+      assert.equal(loader.getSnapshot(), current)
+    })
+  })
+}
 
 test('runtime fetch uses the frozen endpoint, same-origin Cookie and no-store', async () => {
   let request
@@ -122,6 +176,7 @@ test('non-200, unreadable JSON, malformed catalog and transport failures close t
 test('runtime contract refuses gate/variants, duplicate IDs, foreign paths and leaked metadata', () => {
   for (const mutate of [
     value => { value.version = 2 },
+    value => { Object.setPrototypeOf(value, { version: value.version }); delete value.version },
     value => { value.topics.push(value.topics[0]) },
     value => { value.topics[0].gate = 'internal' },
     value => { value.topics[0].variants = [] },
@@ -173,22 +228,6 @@ const withSignalAny = async (any, run) => {
     else delete AbortSignal.any
   }
 }
-const { getEventListeners } = await import('node:events')
-const hangUntilAbort = signal => new Promise((resolve, reject) => {
-  if (signal.aborted) reject(signal.reason)
-  else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
-})
-
-const manualRequestOver = (session, transport) => {
-  const sessionFetch = createSessionFetch(session, transport)
-  // 与 main.jsx 的 manualRequest 同形：正文读取留在 consume 内，组合信号才能覆盖到 body。
-  return (path, options) => sessionFetch(path.slice('/api'.length), options, async response => {
-    if (!response.ok) return response
-    const body = await response.json()
-    return { ok: true, status: response.status, json: async () => body }
-  })
-}
-
 test('without AbortSignal.any an aborted manual request rejects instead of waiting for the deadline', () => withSignalAny(undefined, async () => {
   assert.equal(AbortSignal.any, undefined)
   const controller = new AbortController()
@@ -196,6 +235,22 @@ test('without AbortSignal.any an aborted manual request rejects instead of waiti
   await assert.rejects(pending, error => error?.name === 'AbortError' || /手册/.test(error?.message))
   assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
 }))
+
+test('a caller abort still rejects as AbortError when AbortSignal.reason is unavailable', async () => {
+  const payload = catalog(admin)
+  const descriptor = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'reason')
+  delete AbortSignal.prototype.reason
+  try {
+    const caller = new AbortController()
+    const pending = fetchManualCatalog(async () => ({ ok: true, json: async () => {
+      caller.abort()
+      return payload
+    } }), { signal: caller.signal })
+    await assert.rejects(pending, { name: 'AbortError' })
+  } finally {
+    Object.defineProperty(AbortSignal.prototype, 'reason', descriptor)
+  }
+})
 
 test('without AbortSignal.any logout interrupts a body still streaming and unmount releases listeners', () => withSignalAny(undefined, async () => {
   const session = createSessionController({ readSession: async () => admin, logout: async () => {} })
@@ -220,3 +275,41 @@ test('without AbortSignal.any logout interrupts a body still streaming and unmou
   assert.equal(reloaded.getSnapshot().catalog, null)
   assert.equal(getEventListeners(session.requestTicket().signal, 'abort').length, 0)
 }))
+
+test('manual deadline stays active through the body and releases timers and listeners on completion', async context => {
+  const payload = catalog(admin)
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  await withMissingBrowserApis('all six', async () => {
+    for (const outcome of ['success', 'failure', 'caller', 'deadline', 'late body']) {
+      const caller = new AbortController(), body = Promise.withResolvers(), reading = Promise.withResolvers()
+      const callerReason = new Error('caller cancelled')
+      let requestSignal
+      const pending = fetchManualCatalog(async (path, { signal }) => {
+        requestSignal = signal
+        return { ok: true, json: () => {
+          reading.resolve()
+          return ['deadline', 'caller'].includes(outcome) ? hangUntilAbort(signal) : body.promise
+        } }
+      }, { signal: caller.signal })
+      const result = pending.catch(error => error)
+      await flush()
+      assert.ok(requestSignal)
+      await reading.promise
+      context.mock.timers.tick(19999)
+      assert.equal(requestSignal.aborted, false)
+      if (outcome === 'caller') caller.abort(callerReason)
+      if (outcome === 'deadline' || outcome === 'late body') {
+        context.mock.timers.tick(1)
+        assert.equal(requestSignal.reason?.name, 'TimeoutError')
+      }
+      if (outcome === 'failure') body.reject(new Error('private transport detail'))
+      else body.resolve(payload)
+      if (outcome === 'success') assert.equal(await result, payload)
+      else if (outcome === 'caller') assert.equal(await result, callerReason)
+      else assert.equal((await result).message, '手册暂时无法加载，请稍后重试。')
+      assert.equal(getEventListeners(caller.signal, 'abort').length, 0)
+      context.mock.timers.tick(20000)
+      if (outcome === 'success' || outcome === 'failure') assert.equal(requestSignal.aborted, false)
+    }
+  })
+})

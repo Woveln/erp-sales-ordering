@@ -14,7 +14,8 @@
   overflow-wrap: anywhere;
 }
 .card-body > .form-grid { padding: 0; }
-.card-body > :where(.inline-alert, .preview),
+.card-body > .inline-alert,
+.card-body > .preview,
 .rg-dialog-body .inline-alert { margin: 0; }
 .card-body > .button { justify-self: start; }
 .actions, .rg-form-action {
@@ -38,8 +39,19 @@
 .form-grid > .business-type-notice { margin: 0; }
 
 /* ---------- 使用手册 ---------- */
-.help-manual { display: grid; grid-template-columns: 14rem minmax(0, 1fr); align-items: start; gap: var(--section-gap); min-inline-size: 0; inline-size: 100%; margin-inline: auto; }
-.manual-topics { display: grid; gap: 0.75rem; min-inline-size: 0; padding: 1rem; position: sticky; inset-block-start: 1rem; max-block-size: calc(100svh - 3rem); overflow-y: auto; }
+.help-manual { display: grid; grid-template-columns: 14rem minmax(0, 1fr); align-items: start; gap: var(--section-gap); min-inline-size: 0; inline-size: 100%; }
+.manual-topics {
+  display: grid;
+  gap: 0.75rem;
+  min-inline-size: 0;
+  padding: 1rem;
+  position: sticky;
+  top: 1rem;
+  inset-block-start: 1rem;
+  max-block-size: calc(100vh - 3rem);
+  max-block-size: calc(100svh - 3rem);
+  overflow-y: auto;
+}
 .manual-topics h2, .manual-topic-group h3 { color: var(--muted); font-size: 0.8125rem; }
 .manual-directory { display: grid; gap: 1.25rem; }
 .manual-directory-toggle { display: none; }
@@ -95,7 +107,7 @@
 .manual-tip { display: grid; align-content: start; gap: 0.375rem; padding: 1rem; }
 .manual-tip h4 { margin: 0; color: var(--accent); font-size: 0.875rem; }
 .manual-contact { padding: var(--card-space); font-size: 0.875rem; }
-.rg-dialog.manual-preview { inline-size: 96vw; max-inline-size: 96vw; max-block-size: 94svh; }
+.rg-dialog.manual-preview { inline-size: 96vw; max-inline-size: 96vw; max-block-size: 94vh; max-block-size: 94svh; }
 /* 弹窗本体是 auto/minmax(0,1fr)/auto 的 grid：中间层用可收缩的 flex 列，
    内层滚动区按实际可用高度收缩，矮屏（如 390×320）也能滚到图片底部。 */
 .manual-preview .rg-dialog-body { display: flex; flex-direction: column; min-block-size: 0; padding: 0; overflow: hidden; }
@@ -113,7 +125,7 @@
   .manual-directory-toggle { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-block-size: var(--control-height); padding: 0; border: 0; background: transparent; color: var(--ink); text-align: start; overflow-wrap: anywhere; }
   .manual-directory-toggle > span:nth-child(2) { flex: 1; color: var(--muted); font-size: 0.8125rem; }
   .manual-directory:not(.is-open) { display: none; }
-  .manual-directory { max-block-size: 55svh; overflow-y: auto; }
+  .manual-directory { max-block-size: 55vh; max-block-size: 55svh; overflow-y: auto; }
   .manual-topic-button { inline-size: 100%; }
   .manual-step-copy, .manual-topics { padding: 1rem; }
   .manual-figure { padding: 0 1rem 1rem; }
@@ -144,6 +156,7 @@
 }
 .search-control .search-glyph {
   position: absolute;
+  left: 0.6875rem;
   inset-inline-start: 0.6875rem;
   inline-size: 1rem;
   block-size: 1rem;
@@ -171,6 +184,8 @@
 .tip-bubble {
   position: fixed;
   z-index: 90;
+  top: -9999px;
+  left: -9999px;
   inset-block-start: -9999px;
   inset-inline-start: -9999px;
   inline-size: max-content;
@@ -223,7 +238,7 @@
 }
 .date-range-part { flex: 1 1 8.75rem; min-inline-size: 0; }
 .date-range-part-label { font-size: 0.75rem; font-weight: 600; color: var(--muted); }
-.date-range-part input { min-block-size: var(--control-height); padding-inline: 0.5rem; font-size: 0.875rem; }
+.date-range-part input { min-block-size: var(--control-height); padding-inline-start: 0.5rem; padding-inline-end: 0.5rem; font-size: 0.875rem; }
 .date-range-sep { align-self: flex-end; padding-block-end: 0.8125rem; color: var(--muted); font-size: 0.8125rem; }
 .date-range-error {
   min-block-size: 1.0625rem;
@@ -259,6 +274,11 @@
 @container workspace (min-width: 52rem) {
   .order-filter-grid .filter-span-2 { grid-column: span 2; }
 }
+@supports not (container-type: inline-size) {
+  @media (min-width: 74rem) {
+    .order-filter-grid .filter-span-2 { grid-column: span 2; }
+  }
+}
 .filter-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -272,7 +292,8 @@
   display: inline-grid;
   place-items: center;
   min-inline-size: 1.125rem;
-  padding-inline: 0.3125rem;
+  padding-inline-start: 0.3125rem;
+  padding-inline-end: 0.3125rem;
   border-radius: 999px;
   background: var(--accent);
   color: #fff;
@@ -331,9 +352,9 @@
 .result-divider { color: var(--border); }
 
 /* ---------- 订单表格 ---------- */
-.orders-scroll { max-block-size: 68svh; overflow: auto; -webkit-overflow-scrolling: touch; }
+.orders-scroll { max-block-size: 68vh; max-block-size: 68svh; overflow: auto; -webkit-overflow-scrolling: touch; }
 .orders-table { min-inline-size: 56rem; }
-.orders-table thead th { position: sticky; inset-block-start: 0; z-index: 1; }
+.orders-table thead th { position: sticky; top: 0; inset-block-start: 0; z-index: 1; }
 .orders-table tbody tr { transition: background-color 0.12s ease; }
 .orders-table tbody tr:hover { background: #eef6f3; }
 .orders-table td { vertical-align: middle; }
@@ -361,8 +382,8 @@
 .order-dialog[open] {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
+  overscroll-behavior: contain;
 }
-.order-dialog:modal { overscroll-behavior: contain; }
 .order-dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
@@ -371,6 +392,7 @@
 }
 .order-dialog-head {
   position: sticky;
+  top: 0;
   inset-block-start: 0;
   z-index: 2;
   display: flex;
@@ -428,6 +450,7 @@
 .order-dialog-subhead h2 { margin: 0; font-size: 0.9375rem; }
 .order-dialog-foot {
   position: sticky;
+  bottom: 0;
   inset-block-end: 0;
   z-index: 2;
   display: flex;
@@ -461,7 +484,7 @@
 .order-dialog-body > .card > .fulfillment { padding: var(--card-space); }
 .order-dialog-section .inline-alert,
 .order-dialog-section .preview,
-.order-dialog-section .order-events { margin-inline: 0; }
+.order-dialog-section .order-events { margin-inline-start: 0; margin-inline-end: 0; }
 .order-dialog-section .detail-actions { padding: 0; align-items: center; }
 .order-dialog-section .table-scroll { margin-block-start: 0.5rem; }
 .order-dialog-section > .table-scroll > table { min-inline-size: 52rem; }
@@ -566,7 +589,7 @@
   font-weight: 700;
 }
 .role-filter .chip-button[aria-pressed="true"]::before { content: "✓"; margin-inline-end: 0.1875rem; }
-.personnel-form { display: grid; gap: 0.875rem; padding-block: var(--card-space); }
+.personnel-form { display: grid; gap: 0.875rem; padding-block-start: var(--card-space); padding-block-end: var(--card-space); }
 .personnel-role-field { margin: 0; padding: 0 var(--card-space); border: 0; min-inline-size: 0; }
 .personnel-role-field legend { padding: 0; margin-block-end: 0.375rem; }
 .role-picker { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 0.625rem; }
@@ -610,14 +633,14 @@
 .personnel-form-actions p { margin: 0; font-size: 0.8125rem; }
 .password-control { display: flex; align-items: center; gap: 0.5rem; min-inline-size: 0; }
 .password-control input { flex: 1 1 auto; min-inline-size: 0; }
-.password-toggle { flex: 0 0 auto; min-block-size: var(--control-height); padding-inline: 0.5rem; }
+.password-toggle { flex: 0 0 auto; min-block-size: var(--control-height); padding-inline-start: 0.5rem; padding-inline-end: 0.5rem; }
 .personnel-load-error { display: grid; gap: 0.5rem; justify-items: start; padding: 0 var(--card-space) var(--card-space); }
 .personnel-load-error p { margin: 0; }
 .personnel-accounts .card-title h2 { margin: 0; }
 .personnel-table-scroll { margin: 0 var(--card-space) var(--card-space); }
 .account-table { min-inline-size: 44rem; }
 .account-table th, .account-table td { text-align: start; vertical-align: middle; }
-.account-table th { position: sticky; inset-block-start: 0; z-index: 1; white-space: nowrap; }
+.account-table th { position: sticky; top: 0; inset-block-start: 0; z-index: 1; white-space: nowrap; }
 .account-table td { white-space: nowrap; }
 .account-customer { white-space: normal; min-inline-size: 8rem; overflow-wrap: anywhere; }
 .account-name .badge { margin-inline-start: 0.375rem; }
@@ -647,8 +670,7 @@
   box-shadow: var(--shadow);
   overflow: hidden;
 }
-.personnel-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
-.personnel-dialog:modal { overscroll-behavior: contain; }
+.personnel-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; overscroll-behavior: contain; }
 .personnel-dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
@@ -698,10 +720,11 @@
   .order-dialog {
     inline-size: 96vw;
     max-inline-size: 96vw;
+    max-block-size: 94vh;
     max-block-size: 94svh;
   }
   .order-dialog-head { padding: 0.75rem 1rem; }
-  .order-dialog-section { padding-inline: 1rem; }
+  .order-dialog-section { padding-inline-start: 1rem; padding-inline-end: 1rem; }
   .order-dialog-foot { padding: 0.75rem 1rem; justify-content: stretch; }
   .order-dialog-foot .detail-actions { justify-content: stretch; }
   .order-dialog-foot .button { flex: 1 1 auto; }
@@ -714,6 +737,7 @@
   .personnel-dialog {
     inline-size: 96vw;
     max-inline-size: 96vw;
+    max-block-size: 94vh;
     max-block-size: 94svh;
   }
   .personnel-dialog-foot { justify-content: stretch; }
@@ -749,7 +773,8 @@
 .rg-tabs {
   display: flex;
   gap: 0.5rem;
-  padding-block: 0.25rem 0.125rem;
+  padding-block-start: 0.25rem;
+  padding-block-end: 0.125rem;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scrollbar-width: thin;
@@ -867,8 +892,16 @@
   box-shadow: 0 1.5rem 4rem #102f3940;
   overflow: hidden;
 }
-.rg-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
-.rg-dialog:modal { overscroll-behavior: contain; }
+.rg-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; overscroll-behavior: contain; }
+@supports not selector(:modal) {
+  .order-dialog[open], .personnel-dialog[open], .rg-dialog[open], .rule-dialog[open] {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    block-size: fit-content;
+    margin: auto;
+  }
+}
 .rg-dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
@@ -1048,6 +1081,7 @@
   .rg-dialog[open] {
     inline-size: 96vw;
     max-inline-size: 96vw;
+    max-block-size: 94vh;
     max-block-size: 94svh;
   }
   .rg-dialog-foot { justify-content: stretch; }
@@ -1107,7 +1141,7 @@
 .draft-box-list table { min-inline-size: 32rem; }
 
 /* 仅屏幕阅读器可见（表格 caption 等）：仍保留在可访问性树与朗读顺序里 */
-.visually-hidden:where(:not(:focus-within, :active)) {
+.visually-hidden:not(:focus-within):not(:active) {
   position: absolute !important;
   clip-path: inset(50%) !important;
   overflow: hidden !important;

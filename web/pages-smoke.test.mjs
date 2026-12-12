@@ -17,12 +17,61 @@ import { manualShotStems } from './manual-shots.mjs'
 import { manualIdentityKey, manualGateAllows } from './src/manual/index.js'
 import { manualCatalogFixture } from './manual-contract.helper.mjs'
 import { validateManualCatalog } from './src/manual/client.js'
+import { withMissingBrowserApis } from './browser-capabilities.helper.mjs'
+import { attachDialogBackdropFallback } from './src/dialog-backdrop.js'
 
 // SSR 渲染冒烟：页面模块必须在服务端可独立渲染，缺失 import（如 SearchField）
 // 会在这一步以 ReferenceError 暴露，避免上线白屏。
 const [bundle] = await buildPages(['pages-smoke.render.jsx'])
 const ui = await import(bundle)
 after(stop)
+
+test('advanced settings preserve inherited defaults without Object.hasOwn', async () => {
+  const native = ui.renderZhibangSettings()
+  assert.match(native, /value="inherit" selected="">使用默认或启动配置/)
+  await withMissingBrowserApis('Object.hasOwn', () => assert.equal(ui.renderZhibangSettings(), native))
+})
+
+test('general rule controls have a native fieldset fallback on browsers without inert', () => {
+  assert.doesNotMatch(ui.renderCustomerPoliciesTab('general'), /<fieldset class="rg-tier-fieldset"/)
+  globalThis.HTMLElement = class {}
+  try {
+    const html = ui.renderCustomerPoliciesTab('general')
+    assert.match(html, /<fieldset class="rg-tier-fieldset">/)
+    assert.match(html, /客户类别返利/)
+  } finally {
+    delete globalThis.HTMLElement
+  }
+})
+
+test('backdrop fallback honors the native dialog, drag, cancellation, busy lock and cleanup', () => {
+  let closeCount = 0, locked = false
+  const dialog = Object.assign(new EventTarget(), {
+    getBoundingClientRect: () => ({ left: 10, right: 30, top: 10, bottom: 30 }),
+    close: () => { closeCount++ },
+  })
+  const pointer = (type, point = 0) => dialog.dispatchEvent(Object.assign(new Event(type), { clientX: point, clientY: point }))
+  dialog.closedBy = 'any'
+  const native = attachDialogBackdropFallback(dialog)
+  pointer('pointerdown'); pointer('pointerup')
+  assert.equal(closeCount, 0)
+  native()
+  delete dialog.closedBy
+
+  const dispose = attachDialogBackdropFallback(dialog, () => !locked)
+  pointer('pointerdown', 20); pointer('pointerup')
+  pointer('pointerdown'); pointer('pointerup', 20); pointer('pointerup')
+  pointer('pointerdown'); pointer('pointercancel'); pointer('pointerup')
+  locked = true
+  pointer('pointerdown'); pointer('pointerup')
+  assert.equal(closeCount, 0)
+  locked = false
+  pointer('pointerdown'); pointer('pointerup')
+  assert.equal(closeCount, 1)
+  dispose()
+  pointer('pointerdown'); pointer('pointerup')
+  assert.equal(closeCount, 1)
+})
 
 // The existing CI entry point must run the new real controller/reducer timing suites as well.
 test('PR63 convergence: real deferred controller/reducer suites', async () => {

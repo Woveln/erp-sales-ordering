@@ -39,6 +39,7 @@ import { defaultPage, pageDeclaresTabs, pageLabel, pageTabs, pageTitle, resolveP
   visibleNavigationItems } from './navigation.js'
 import { createSessionController, createSessionFetch, staleSessionError, reportAccess } from './session-refresh.js'
 import { composeAbortSignals } from './abort-signals.js'
+import { attachDialogBackdropFallback } from './dialog-backdrop.js'
 
 const status = { pending: '待审核', approved: '已审核', returned: '已退回', cancelled: '已取消' }
 const contractLabels = { pending: '待关联', uncertain: '写入结果待确认', linked: '已关联' }
@@ -1498,31 +1499,10 @@ function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat }) {
       closeRef.current?.()
     }
     node.addEventListener('close', handleClose)
-    // closedby="any" 让点击遮罩关闭弹窗；Safari 等尚未实现的浏览器补齐同样行为。
-    let downOutside = false
-    const outside = event => {
-      const rect = node.getBoundingClientRect()
-      return event.clientX < rect.left || event.clientX > rect.right
-        || event.clientY < rect.top || event.clientY > rect.bottom
-    }
-    const handlePointerDown = event => { downOutside = outside(event) }
-    const handlePointerUp = event => {
-      if (!downOutside || !outside(event)) return
-      downOutside = false
-      node.close()
-    }
-    const handlePointerCancel = () => { downOutside = false }
-    const supportsClosedBy = 'closedBy' in HTMLDialogElement.prototype
-    if (!supportsClosedBy) {
-      node.addEventListener('pointerdown', handlePointerDown)
-      node.addEventListener('pointerup', handlePointerUp)
-      node.addEventListener('pointercancel', handlePointerCancel)
-    }
+    const disposeBackdrop = attachDialogBackdropFallback(node)
     return () => {
       node.removeEventListener('close', handleClose)
-      node.removeEventListener('pointerdown', handlePointerDown)
-      node.removeEventListener('pointerup', handlePointerUp)
-      node.removeEventListener('pointercancel', handlePointerCancel)
+      disposeBackdrop()
       if (node.open) node.close()
     }
   }, [])
@@ -1691,9 +1671,20 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
     desktop.addEventListener('change', closeOnDesktop)
     return () => desktop.removeEventListener('change', closeOnDesktop)
   }, [closeMenu])
+  useEffect(() => {
+    if (!menuOpen) return
+    const root = document.scrollingElement
+    const scrollbarWidth = window.innerWidth - root.clientWidth
+    root.style.setProperty('--mobile-menu-scrollbar', `${scrollbarWidth}px`)
+    root.classList.add('mobile-menu-scroll-locked')
+    return () => {
+      root.classList.remove('mobile-menu-scroll-locked')
+      root.style.removeProperty('--mobile-menu-scrollbar')
+    }
+  }, [menuOpen])
   function openMenu() {
     drawer.current.showModal()
-    closeMenuButton.current.focus()
+    closeMenuButton.current.focus({ preventScroll: true })
     setMenuOpen(true)
   }
 

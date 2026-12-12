@@ -902,7 +902,7 @@ export function renderGeneralPolicy() {
     onOpenCustomerPolicy={() => {}} />)
 }
 
-export function renderCustomerPoliciesTab() {
+export function renderCustomerPoliciesTab(tab = 'customer') {
   const useResource = path => {
     if (String(path).includes('rebate-rules?scope=customer_all')) return { value: [], error: null, refresh: () => {} }
     if (String(path).includes('rebate-rules?scope=customer_product')) return { value: policyRebates, error: null, refresh: () => {} }
@@ -913,7 +913,7 @@ export function renderCustomerPoliciesTab() {
     if (String(path).startsWith('/customers')) return { value: [{ id: 1, name: '禾川商贸', category: '5' }], error: null, refresh: () => {} }
     return { value: [], error: null, refresh: () => {} }
   }
-  return renderToString(<CustomerPoliciesPage tab="customer" onTabChange={() => {}}
+  return renderToString(<CustomerPoliciesPage tab={tab} onTabChange={() => {}}
     useResource={useResource} api={api} sessionFetch={api} identity={{ staff: true, can_manage_rules: true }} />)
 }
 

@@ -40,12 +40,20 @@
 
 ## 测试门禁
 
-提交前在仓库根目录运行 `scripts/ci.sh`，它依次执行格式检查、clippy（warning 不得超过 4 条既有基线）、Rust 测试、前端构建、前端查询串与页面 SSR 冒烟、mock 单测和强制三层 e2e。
+提交前在仓库根目录运行 `scripts/ci.sh`，它覆盖格式检查、clippy（warning 不得超过 4 条既有基线）、Rust 测试、前端构建与 Chromium 86 兼容检查、前端查询串与页面 SSR 冒烟、mock 单测和强制三层 e2e。
 
 - 本机若装有 kache（见 [AGENTS.md](AGENTS.md) 的「构建缓存（kache）」），`scripts/ci.sh` 里的 Rust 编译会走缓存：首次跑在填充缓存，之后的 worktree 更容易命中；首次慢不等于门禁变严，缓存未命中也不影响检查结果。
 - 只改前端时至少运行：`cd web && npm ci && node build.mjs` 与 `cd web && node --test query.test.mjs pages-smoke.test.mjs`。
 - 三层 e2e 需要 `../zhibang-bridge` 的二进制，或用 `MOCK_TEST_BRIDGE_BIN` 指定；缺环境时 CI 直接失败，不用跳过代替通过。
 - 跑不了的检查如实写进 PR 的“未跑及原因”，不要宣称未执行的验收通过。
+
+### 浏览器兼容性
+
+360 极速模式的最低内核目标为 Chromium 86。`web/build.mjs` 对最终浏览器 JS、打包进来的依赖和 CSS 使用 esbuild 的 `chrome86` 目标。构建脚本、手册打包工具和测试在 Node.js 上运行。
+
+在仓库根目录执行 `node web/build.mjs && node --test web/chrome86-artifacts.test.mjs`。检查从 `web/dist/index.html` 读取带指纹的 JS/CSS 入口，以 esbuild 比较产物规范化前后的目标降级差异，并验证能拒绝未降级的语法样例。版本 Tag 复用同一套 CI，镜像构建也检查实际进入镜像的前端产物。
+
+esbuild 只处理它识别的语法和 CSS 转换。浏览器运行时 API 由现有前端用例模拟缺失后验证，新增 API 需核对 Chromium 86 支持情况，并为受影响流程补充回归用例。Node 测试无法覆盖 360 客户端的真实解析、DOM 行为、样式布局和兼容模式，现场验收需使用目标内核。
 
 ## 数据与安全
 
