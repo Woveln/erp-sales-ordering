@@ -229,7 +229,7 @@ test('sharedImageCases 保留原权限文字，缺背景权限没有alt或图片
   }
 })
 
-test('逐行配置镜头保留独立授权，员工仍可查看拆分结果', async () => {
+test('商品单位配置说明和镜头保留独立授权，员工仍可查看拆分结果', async () => {
   const registry = await loadManualTopics()
   const assets = await loadManualAssets(registry)
   const adminImages = [
@@ -250,6 +250,19 @@ test('逐行配置镜头保留独立授权，员工仍可查看拆分结果', as
   }
   assert.ok(employee['gift-split-04-order'])
   assert.ok(employee['gift-split-05-detail'])
+  const stepsFor = (topicId, stepKey) => manualCatalogFixture(admin, registry, assets).topics
+    .find(topic => topic.id === topicId).steps.find(step => step.key === stepKey)
+  for (const [topicId, stepKey] of [
+    ['rebate-rules', 'product'], ['rebate-rules', 'remark'], ['gift-rules', 'customer'],
+    ['gift-rules', 'block'], ['gift-split', 'config'], ['freight', 'set'],
+  ]) {
+    const step = stepsFor(topicId, stepKey)
+    assert.match(step.text, /保存本商品/)
+    assert.doesNotMatch(step.text, /保存本行|该行「保存」/)
+  }
+  assert.match(stepsFor('gift-split', 'entry').image.alt, /按件、包分行/)
+  assert.match(stepsFor('gift-split', 'config').image.alt, /买 3 件送 2 包/)
+  assert.match(stepsFor('freight', 'set').text, /运费与来源/)
 })
 
 test('商品备注维护只向规则维护者交付，开单人员可读合计长度提示', async () => {

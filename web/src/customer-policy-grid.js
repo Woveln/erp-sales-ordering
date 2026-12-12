@@ -1,4 +1,4 @@
-import { blankGiftTier, createPolicyEditor, diffPolicy, policySnapshot, rebateForm } from './policy-editor-state.js'
+import { blankGiftTier, coordinate, createPolicyEditor, diffPolicy, giftForm, giftValue, policyDraft, policySnapshot, rebateForm } from './policy-editor-state.js'
 import { isPolicyRemark, readPolicyRemarks, readPolicySnapshot } from './use-policy-editor.js'
 import { POLICY_ACCESS } from './session-refresh.js'
 
@@ -49,10 +49,20 @@ export function createCustomerPolicyRow({ api, customerId, product, baseline, va
         { product_id: Number(product.id), ...body }, 'PUT', POLICY_ACCESS)
       const remarkMatches = !body.remark ? response?.remark === undefined : body.remark.text === null ? response?.remark === null :
         isPolicyRemark(response?.remark, customerId, product.id) && response.remark.remark === body.remark.text
-      if (String(response?.customer_id) !== String(customerId) || String(response?.product_id) !== product.id ||
-        response.rebates?.length !== (body.rebates?.length ?? 0) ||
-        (body.gift && (body.gift.op === 'delete' ? response.gift !== null : !response.gift)) ||
-        (body.freight && response.freight?.unit_cents !== body.freight.unit_cents) || !remarkMatches) {
+      const sameProduct = row => String(row?.customer_id) === String(customerId) && String(row?.product_id) === product.id
+      const operations = new Map((body.rebates ?? []).map(op => [coordinate(op), op]))
+      const rebateMatches = Array.isArray(response?.rebates) && response.rebates.length === operations.size &&
+        response.rebates.every(result => {
+          if (!result || !Object.prototype.hasOwnProperty.call(result, 'unit_id') || !result.type_id) return false
+          const key = coordinate(result), op = operations.get(key)
+          operations.delete(key)
+          return op && (op.op === 'delete' ? result.rule === null : sameProduct(result.rule) &&
+            coordinate(result.rule) === key && Object.keys(op.value).every(field => (result.rule[field] ?? null) === op.value[field]))
+        })
+      const giftMatches = !body.gift ? response?.gift === undefined : body.gift.op === 'delete' ? response?.gift === null :
+        sameProduct(response?.gift) && giftReadbackMatches(response.gift, body.gift.value)
+      if (!sameProduct(response) || !rebateMatches || !giftMatches ||
+        (body.freight ? response.freight?.unit_cents !== body.freight.unit_cents : response.freight !== undefined) || !remarkMatches) {
         throw new Error('保存读回结果不完整或坐标不匹配，请核对最新规则。')
       }
       return response
@@ -61,9 +71,57 @@ export function createCustomerPolicyRow({ api, customerId, product, baseline, va
   })
 }
 
+function giftReadbackMatches(rule, value) {
+  if (!Array.isArray(rule.tiers)) return false
+  const orderTiers = gift => ({ ...gift, tiers: [...gift.tiers].sort((left, right) =>
+    (left.buy_unit_id ?? 0) - (right.buy_unit_id ?? 0) || left.buy_quantity - right.buy_quantity) })
+  return JSON.stringify(orderTiers(giftValue(giftForm(rule)))) === JSON.stringify(orderTiers(value))
+}
+
 export const rowIsDirty = editor => {
   const { baseline, draft } = editor.getSnapshot()
   return diffPolicy(baseline, draft).dirty
+}
+
+const policyUnit = value => String(value ?? '')
+const validUnit = id => Number.isSafeInteger(id) && id > 0
+
+export async function readProductUnitDirectory(api, id, signal) {
+  const request = new AbortController()
+  const cancel = () => request.abort()
+  if (signal?.aborted) cancel()
+  else signal?.addEventListener('abort', cancel, { once: true })
+  const timer = setTimeout(cancel, 30000)
+  try {
+    const result = await api('/products/units?product_id=' + id, undefined, 'GET', { ...POLICY_ACCESS, signal: request.signal })
+    if (String(result?.product_id) !== id || !Array.isArray(result.units)) throw new Error('单位档案返回不完整')
+    const units = new Map()
+    for (const { unit_id, name } of result.units) {
+      if (!validUnit(unit_id) || typeof name !== 'string' || !name.trim() || units.has(String(unit_id))) {
+        throw new Error('单位档案返回不完整')
+      }
+      units.set(String(unit_id), name.trim())
+    }
+    return { status: units.size ? 'ready' : 'missing', units,
+      defaultUnit: units.has(policyUnit(result.default_unit_id)) ? policyUnit(result.default_unit_id) : null }
+  } catch (error) {
+    if (signal?.aborted) throw error
+    return { status: error.status === 404 ? 'missing' : 'error', units: new Map(), defaultUnit: null }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', cancel)
+  }
+}
+
+export function productUnitRows(baseline, draft, preferred, defaultUnit) {
+  const used = new Set([
+    ...baseline.rebates.map(rule => policyUnit(rule.unit_id)), ...draft.rebates.map(rule => policyUnit(rule.unit_id)),
+    ...((baseline.gift?.tiers ?? []).map(tier => policyUnit(tier.buy_unit_id))),
+    ...(draft.gift.state === 'present' ? draft.gift.form.tiers.map(tier => policyUnit(tier.buy_unit_id)) : []),
+  ])
+  if ((baseline.gift && !baseline.gift.tiers?.length) || (draft.gift.state === 'present' && draft.gift.form.no_auto_gift)) used.add('')
+  const rows = [...new Set([...preferred, ...used])].filter(id => id !== null || !used.size)
+  return (rows.length ? rows : [defaultUnit]).map(id => ({ id, assigned: used.has(id) }))
 }
 
 const editableRule = rule => rule.enabled && !rule.starts_on && !rule.ends_on
@@ -83,39 +141,66 @@ export function newProductRebate(draft, typeId) {
   return { ...rebateForm(null, 'new-row-' + sequence), type_id: String(typeId), method: 'unit' }
 }
 
-export function quickRebate(draft, baseline) {
-  if (!draft.rebates.length) return baseline.rebates.length ? null :
-    { ...rebateForm(null), method: draft.quickRebateMethod ?? 'unit' }
-  const [rule] = draft.rebates
-  return draft.rebates.length === 1 && baseline.rebates.length <= 1 && rule.type_id === '1' &&
-    !rule.unit_id && editableRule(rule) ? rule : null
+export function quickRebate(draft, baseline, unitId) {
+  if (unitId === null) return null
+  const current = draft.rebates.filter(rule => policyUnit(rule.unit_id) === unitId)
+  const saved = baseline.rebates.filter(rule => policyUnit(rule.unit_id) === unitId)
+  const [rule] = current
+  if (!current.length) return !unitId || saved.length ? null :
+    { ...newProductRebate(draft, 1), unit_id: unitId, method: draft.quickRebateMethods?.[unitId] ?? 'unit' }
+  return current.length === 1 && saved.length <= 1 && (!saved.length || rule.persistedId === saved[0].id) &&
+    rule.type_id === '1' && editableRule(rule) ? rule : null
 }
 
-export function quickGift(draft, productId) {
+export function quickGift(draft, baseline, productId, unitId) {
   const { state, form } = draft.gift
-  if (state === 'absent') return { ...blankGiftTier(), gift_quantity: '' }
-  const [tier] = form.tiers
-  return state === 'present' && editableRule(form) && !form.no_auto_gift && form.tiers.length === 1 &&
-    (!tier.gift_product || String(tier.gift_product.id) === String(productId)) &&
-    !tier.buy_unit_id && !tier.gift_unit_id && tier.repeat === 'once' && !tier.split?.length ? tier : null
+  if (unitId === null || state === 'deleted' || !editableRule(form) || form.no_auto_gift) return null
+  const tiers = state === 'present' ? form.tiers.filter(tier => policyUnit(tier.buy_unit_id) === unitId) : []
+  if (!tiers.length) {
+    const hasSavedTier = baseline.gift?.tiers?.some(tier => policyUnit(tier.buy_unit_id) === unitId)
+    return unitId && !hasSavedTier ? { ...blankGiftTier(), buy_unit_id: unitId, gift_quantity: '' } : null
+  }
+  const [tier] = tiers
+  return tiers.length === 1 && String(tier.gift_product?.id) === String(productId) &&
+    tier.repeat === 'once' && !tier.max_uses && !tier.split?.length ? tier : null
 }
 
-export function changeQuickRebate(draft, baseline, value) {
-  const rule = quickRebate(draft, baseline)
+export function changeQuickRebate(draft, baseline, unitId, value) {
+  const rule = quickRebate(draft, baseline, unitId)
   if (!rule) return draft
-  return { ...draft, quickRebateMethod: rule.method, rebates: value === '' && !rule.persistedId ? [] : [{ ...rule, value }] }
+  if (draft.rebates.includes(rule)) {
+    return { ...draft, rebates: draft.rebates.map(row => row === rule ? { ...row, value } : row) }
+  }
+  if (!value.trim()) return draft
+  const quickRebateMethods = { ...draft.quickRebateMethods }
+  delete quickRebateMethods[unitId]
+  return { ...draft, quickRebateMethods, rebates: [...draft.rebates, { ...rule, value }] }
 }
 
-export function changeQuickRebateMethod(draft, baseline, method) {
-  const rule = quickRebate(draft, baseline)
+export function changeQuickRebateMethod(draft, baseline, unitId, method) {
+  const rule = quickRebate(draft, baseline, unitId)
   if (!rule || rule.method === method) return draft
-  return { ...draft, quickRebateMethod: method, rebates: rule.persistedId ? [{ ...rule, method, value: '' }] : [] }
+  if (draft.rebates.includes(rule)) {
+    return { ...draft, rebates: draft.rebates.map(row => row === rule ? { ...row, method, value: '' } : row) }
+  }
+  return { ...draft, quickRebateMethods: { ...draft.quickRebateMethods, [unitId]: method } }
 }
 
-export function changeQuickGift(draft, baseline, product, key, value) {
-  const tier = quickGift(draft, product.id)
+export function changeQuickGift(draft, baseline, product, unitId, key, value) {
+  const tier = quickGift(draft, baseline, product.id, unitId)
   if (!tier) return draft
-  const next = { ...changeGiftTierQuantity(tier, key, value), gift_product: product }
-  const state = !baseline.gift && !next.buy_quantity && !next.gift_quantity ? 'absent' : 'present'
-  return { ...draft, gift: { state, form: { ...draft.gift.form, tiers: [next] } } }
+  const { form, state } = draft.gift
+  const next = { ...changeGiftTierQuantity(tier, key, value),
+    gift_product: tier.gift_product ?? { id: product.id, label: product.label } }
+  const tiers = state === 'present' ? [...form.tiers] : []
+  const index = tiers.indexOf(tier)
+  const hasSavedTier = baseline.gift?.tiers?.some(saved => policyUnit(saved.buy_unit_id) === unitId)
+  const isEmpty = !next.buy_quantity.trim() && !next.gift_quantity.trim() && (key !== 'gift_unit_id' || !value)
+  if (!hasSavedTier && isEmpty) {
+    if (index === -1) return draft
+    tiers.splice(index, 1)
+  } else if (index === -1) tiers.push(next)
+  else tiers[index] = next
+  const gift = !tiers.length && !baseline.gift ? policyDraft(baseline).gift : { state: 'present', form: { ...form, tiers } }
+  return { ...draft, gift }
 }

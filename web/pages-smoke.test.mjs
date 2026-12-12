@@ -84,6 +84,7 @@ test('PR63 convergence: real deferred controller/reducer suites', async () => {
   await promisify(execFile)(process.execPath, ['--test', 'session-refresh.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
   await promisify(execFile)(process.execPath, ['--test', 'policy-editor-state.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
   await promisify(execFile)(process.execPath, ['--test', 'customer-policy-grid.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
+  await promisify(execFile)(process.execPath, ['--test', 'customer-policy-details.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
   await promisify(execFile)(process.execPath, ['--test', 'manual.test.mjs', 'manual-client.test.mjs'], { cwd: webDir, maxBuffer: 1024 * 1024 })
 })
 
@@ -108,9 +109,9 @@ test('P2-1 page preview latch freezes all unified rule inputs, not only the impo
   const html = ui.renderPreviewLockedProductPolicyEditor()
   assert.match(html, /id="rebate-value-0"[^>]*disabled=""/)
   assert.match(html, /id="policy-freight"[^>]*disabled=""/)
-  const row = ui.renderPolicyGridRow({ busy: true })
-  assert.match(row, /aria-label="红糖馒头 正常返利（%）"[^>]*disabled=""/)
-  assert.match(row, /aria-label="红糖馒头 搭赠购买数量"[^>]*disabled=""/)
+  const row = ui.renderPolicyGridRow({ busy: true, crossUnit: true })
+  assert.match(row, /aria-label="红糖馒头 历史单位范围 正常返利（%）"[^>]*disabled=""/)
+  assert.match(row, /aria-label="红糖馒头 件 搭赠购买数量"[^>]*disabled=""/)
   assert.match(row, /aria-label="红糖馒头 每单位运费（元）"[^>]*disabled=""/)
   assert.match(row, /aria-label="红糖馒头 备注"[^>]*disabled=""/)
 })
@@ -434,7 +435,7 @@ test('ZhibangSettings 渲染设置页', () => {
   assert.match(ui.renderZhibangSettings(), /测试连接/)
 })
 
-test('客户配置显示紧凑选择区，复杂商品规则保留卡片正文', () => {
+test('客户配置显示紧凑选择区，复杂商品规则保留共用详情和首开分区', () => {
   const overview = ui.renderCustomerPoliciesTab()
   assert.match(overview, /class="card policy-grid-toolbar"/)
   assert.match(overview, /<button[^>]*>设置全部商品返利/)
@@ -442,17 +443,24 @@ test('客户配置显示紧凑选择区，复杂商品规则保留卡片正文',
   assert.match(all, /<form class="card-body"[^>]*><div class="rg-form-grid">/)
   assert.match(all, /返回商品明细/)
   const editor = ui.renderProductPolicyEditor()
-  assert.match(editor, /class="card card-body rg-form-card"/)
+  const sections = [...editor.matchAll(/<div role="tabpanel"[^>]*data-policy-panel="(\w+)"[^>]*>/g)]
+  assert.equal(sections.length, 3)
+  assert.deepEqual(sections.filter(([tag]) => !tag.includes(' hidden=""')).map(([, key]) => key), ['rebate'])
+  assert.match(editor, /aria-label="指定商品返利"/)
   assert.match(editor, /<h3>规则来源<\/h3>/)
-  assert.match(editor, /<div class="card-body"><p[^>]*role="alert"|<div class="card-body"><div class="rg-fieldset">/)
-  assert.match(ui.renderProductPolicyEditorUnconfigured(), /class="card-body"><div class="actions"><button[^>]*>添加搭赠规则/)
+  assert.match(editor, /aria-label="客户商品搭赠"/)
+  const empty = ui.renderProductPolicyEditorUnconfigured()
+  assert.match(empty, /<button[^>]*>添加搭赠规则/)
+  assert.doesNotMatch(empty, /请至少添加一个搭赠档位|请选择赠品商品/)
 })
 
-test('折叠卡片标题与正文分离，运费默认关闭且保留可读摘要', () => {
+test('各卡片保留展开结构，运费分区显示零元且遵守读锁', () => {
   const freight = ui.renderFreightPolicyZero()
-  assert.match(freight, /<details class="card-details"><summary>每单位运费/)
-  assert.match(freight, /<\/summary><div class="card-body">/)
-  assert.doesNotMatch(freight, /<details[^>]* open=/)
+  assert.match(freight, /aria-label="每单位运费".*id="policy-freight"[^>]*value="0.00"/)
+  assert.match(freight, /已保存 ¥0\.00\/单位/)
+  assert.match(freight, /<details class="policy-detail-settings"><summary>运费适用说明<\/summary>/)
+  assert.match(ui.renderFreightPolicyUnknown(), /id="policy-freight"[^>]*disabled=""/)
+  assert.match(ui.renderPreviewLockedProductPolicyEditor(), /data-policy-panel="freight"[^>]*hidden="".*id="policy-freight"[^>]*disabled=""/)
   assert.match(ui.renderZhibangSettings(), /<details class="card-details"><summary class="card-title">/)
   assert.match(ui.renderOrderEditorPickup(), /<details class="card card-details order-entry-more">/)
 })
@@ -1994,29 +2002,41 @@ test('联合保存：200 权威行回填、400 path 就地错误与 409 差异',
   assert.equal(ui.ruleStateText({ enabled: true, starts_on: '2999-01-01' }), '未生效或已到期')
 })
 
-test('商品明细直接编辑简单规则，组合规则留在同一行的详情', () => {
-  const row = ui.renderPolicyGridRow()
-  assert.match(row, /P002.+红糖馒头.+400g.+箱/)
-  assert.match(row, /aria-label="红糖馒头 正常返利（%）"[^>]*value="1.5"/)
-  assert.match(ui.renderPolicyGridRow({ unconfigured: true }), /正常返利（元\/销售单位）"[^>]*value=""/)
-  const piece = { unit_id: 6, name: '件' }, box = { unit_id: 7, name: '箱' }
-  assert.match(ui.renderPolicyGridRow({ unconfigured: true, product: { id: '2', unit: '件', unit_id: 6, units: [piece] } }),
-    /正常返利（元\/件）"/)
-  for (const units of [[piece, box], [piece], []]) {
-    assert.match(ui.renderPolicyGridRow({ unconfigured: true, product: { id: '2', unit: '箱', unit_id: 7, units } }),
-      /正常返利（元\/销售单位）"/)
+test('商品单位分行，历史范围、共享字段和复杂详情在各自位置', () => {
+  const row = ui.renderPolicyGridRow({ crossUnit: true })
+  assert.match(row, /红糖馒头.+P002 · 400g.+全部 \/ 任意单位/)
+  assert.match(row, /aria-label="红糖馒头 历史单位范围 正常返利（%）"[^>]*value="1.5"/)
+  assert.match(row, /买10件送2包/)
+  assert.equal(row.match(/class="policy-unit-row"/g).length, 2)
+  assert.equal(row.match(/aria-label="保存本商品/g).length, 1)
+  assert.equal(row.match(/aria-label="红糖馒头 备注"/g).length, 1)
+  assert.equal(row.match(/aria-label="红糖馒头 每单位运费（元）"/g).length, 1)
+  const fresh = ui.renderPolicyGridRow({ unconfigured: true })
+  assert.match(fresh, /<option value="368" selected="">包（默认）<\/option>/)
+  assert.match(fresh, /正常返利（元\/包）"[^>]*value=""/)
+  const withSecond = ui.renderPolicyGridRow({ unconfigured: true, preferred: ['368', '369'] })
+  assert.equal(withSecond.match(/class="policy-unit-row"/g).length, 2)
+  assert.match(withSecond, /正常返利（元\/件）"[^>]*value=""/)
+  assert.match(withSecond, /<option value="369" disabled="">件<\/option>/)
+  for (const status of ['loading', 'missing', 'error']) {
+    const directory = { status, defaultUnit: null, units: new Map() }
+    assert.doesNotMatch(ui.renderPolicyGridRow({ unconfigured: true, directory }), /正常返利（|赠品单位/)
+    assert.match(ui.renderPolicyGridRow({ unitSpecific: true, directory }), /单位 368/)
   }
   const unitSpecific = ui.renderPolicyGridRow({ unitSpecific: true })
-  assert.match(unitSpecific, /data-label="返利"><span>1 条<\/span>/)
-  assert.doesNotMatch(unitSpecific, /正常返利（|返利方式/)
+  assert.match(unitSpecific, /包 正常返利（%）/)
+  assert.doesNotMatch(unitSpecific, /全部 \/ 任意单位/)
   const remarkOnly = ui.renderPolicyGridRow({ unconfigured: true, freight: null,
     remark: { customer_id: 1, product_id: 2, remark: '季度结算', version: 'v1' } })
-  assert.match(remarkOnly, /<td data-label="备注"><textarea[^>]*aria-label="红糖馒头 备注"[^>]*aria-describedby="contract-remark-hint"[^>]*>季度结算<\/textarea>/)
+  assert.match(remarkOnly, /<textarea[^>]*aria-label="红糖馒头 备注"[^>]*aria-describedby="contract-remark-hint"[^>]*>季度结算<\/textarea>/)
   assert.match(remarkOnly, /已设备注/)
-  assert.doesNotMatch(remarkOnly, /移除空行/)
-  assert.match(row, /aria-label="红糖馒头 搭赠购买数量"/)
+  assert.doesNotMatch(remarkOnly, /移除空商品/)
+  const open = ui.renderPolicyGridRow({ expanded: true, crossUnit: true })
+  assert.match(open, /aria-controls="policy-item-2-details"/)
+  assert.doesNotMatch(open, /aria-label="红糖馒头 每单位运费（元）"/)
+  assert.match(row, /aria-label="红糖馒头 件 搭赠购买数量"/)
   assert.match(row, /aria-label="红糖馒头 每单位运费（元）"[^>]*value="0.00"/)
-  assert.match(ui.renderPolicyGridRow({ complex: true }), /2 条/)
+  assert.match(ui.renderPolicyGridRow({ complex: true }), /1 条 · 详情/)
   assert.match(ui.renderProductPolicyEditor(null, undefined, []), /<option value="2" selected="">陈列费<\/option>/)
   const entries = ui.customerPolicyEntries({ customerId: 1,
     rebateRows: [
@@ -2030,10 +2050,10 @@ test('商品明细直接编辑简单规则，组合规则留在同一行的详�
   assert.deepEqual(ui.customerPolicyEntries({ customerId: null }), [])
 
   const editor = ui.renderProductPolicyEditor()
-  // 返利多行 × 单位：正常返利（全部单位）与陈列费（单位 368）同屏。
-  assert.match(editor, /指定商品返利/)
-  assert.match(editor, /正常返利 · 全部单位/)
-  assert.match(editor, /陈列费 · 单位 368/)
+  const rebatePanel = /<section[^>]*aria-label="指定商品返利"[^>]*>(.*?)<\/section>/.exec(editor)?.[1]
+  assert.ok(rebatePanel)
+  assert.deepEqual([...rebatePanel.matchAll(/class="rg-tier-head"><h3>([^<]+)<\/h3>/g)].map(match => match[1]),
+    ['正常返利 · 全部单位', '陈列费 · 单位 368'])
   assert.match(editor, /按销售单位定额/)
   // 已存坐标锁定、可显式删除。
   assert.match(editor, /<select id="rebate-type-0" disabled=""><option value="1" selected="">正常返利/)

@@ -1,0 +1,214 @@
+.policy-detail-editor,
+.policy-detail-editor .policy-detail-panel,
+.policy-detail-editor .policy-detail-section {
+  display: grid;
+  align-content: start;
+  gap: 0.625rem;
+  min-inline-size: 0;
+}
+
+.policy-detail-editor .policy-detail-panel[hidden] {
+  display: none;
+}
+
+.policy-detail-editor .policy-detail-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.125rem 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.policy-detail-editor .policy-detail-context .muted {
+  font-size: 0.8125rem;
+}
+
+.policy-detail-editor .rg-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.25rem;
+  max-inline-size: 39rem;
+  padding: 0;
+}
+
+.policy-detail-editor .rg-tab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 0.125rem 0.5rem;
+  min-inline-size: 0;
+  padding: 0.5rem;
+  line-height: 1.25;
+  white-space: normal;
+}
+
+.policy-detail-editor .rg-tab small {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.policy-detail-editor .rg-tab .policy-detail-tab-error {
+  color: var(--error, #963022);
+  font-weight: 650;
+}
+
+.policy-detail-editor .policy-detail-panel {
+  border-block-start: 1px solid var(--border);
+  padding-block-start: 0.625rem;
+}
+
+.policy-detail-editor .policy-detail-panel p,
+.policy-detail-editor .policy-detail-panel h3 {
+  margin: 0;
+}
+
+.policy-detail-editor .rg-tier {
+  gap: 0.5rem;
+  padding: 0.625rem 0 0;
+  border: 0;
+  border-block-start: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+}
+
+.policy-detail-editor .policy-detail-rebates > .rg-tier:first-child {
+  padding-block-start: 0;
+  border: 0;
+}
+
+.policy-detail-editor .policy-detail-rebate-fields,
+.policy-detail-editor .policy-detail-dates,
+.policy-detail-editor .policy-detail-gift .rg-tier-fields {
+  display: grid;
+  align-items: start;
+  gap: 0.375rem 0.75rem;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.policy-detail-editor .policy-detail-rebates > .rg-tier {
+  max-inline-size: 56rem;
+}
+
+.policy-detail-editor .policy-detail-dates {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-inline-size: 25rem;
+}
+
+.policy-detail-editor .policy-detail-settings,
+.policy-detail-editor .policy-detail-settings-body {
+  min-inline-size: 0;
+  font-size: 0.8125rem;
+}
+
+.policy-detail-editor .policy-detail-settings summary {
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  padding-block: 0.25rem;
+  cursor: pointer;
+  color: var(--accent);
+  line-height: 1.4;
+}
+
+.policy-detail-editor .policy-detail-settings-body {
+  display: grid;
+  gap: 0.375rem;
+  padding-block: 0.25rem;
+}
+
+.policy-detail-editor .policy-detail-actions,
+.policy-detail-editor .policy-detail-gift-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.875rem;
+  min-inline-size: 0;
+}
+
+.policy-detail-editor .policy-detail-gift-settings {
+  justify-content: space-between;
+}
+
+.policy-detail-editor .policy-detail-gift .rg-tier-fields {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.policy-detail-editor .policy-detail-gift .rg-tier-fields > :nth-child(6) {
+  grid-column: span 2;
+}
+
+.policy-detail-editor .rg-tier-head-actions,
+.policy-detail-editor .rg-split-foot {
+  gap: 0.25rem 0.625rem;
+}
+
+.policy-detail-editor .rg-split {
+  gap: 0.375rem;
+  padding: 0.5rem 0.625rem;
+  border: 0;
+  border-inline-start: 2px solid var(--border);
+  border-radius: 0;
+  background: var(--surface-subtle);
+}
+
+.policy-detail-editor .rg-split-segment {
+  grid-template-columns: minmax(0, 8rem) minmax(0, 13rem) auto;
+  align-items: end;
+  justify-content: start;
+  gap: 0.375rem 0.625rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.policy-detail-editor .policy-detail-freight-field {
+  max-inline-size: 13rem;
+}
+
+.policy-detail-editor .policy-detail-sources {
+  border-block-start: 1px solid var(--border);
+  padding-block-start: 0.625rem;
+}
+
+.policy-detail-editor .rg-source {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.policy-detail-editor .rg-source > div {
+  grid-template-columns: minmax(0, 8rem) minmax(0, 1fr);
+}
+
+.policy-detail-editor .rg-guidance {
+  padding: 0.5rem 0.625rem;
+}
+
+.policy-detail-editor .field,
+.policy-detail-editor .rg-field,
+.policy-detail-editor select,
+.policy-detail-editor input {
+  min-inline-size: 0;
+}
+
+@media (max-width: 47.99rem) {
+  .policy-detail-editor .policy-detail-rebate-fields,
+  .policy-detail-editor .policy-detail-gift .rg-tier-fields,
+  .policy-detail-editor .rg-split-segment {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .policy-detail-editor .policy-detail-gift .rg-tier-fields > :nth-child(3),
+  .policy-detail-editor .policy-detail-gift .rg-tier-fields > :nth-child(6) {
+    grid-column: 1 / -1;
+  }
+
+  .policy-detail-editor .rg-split-remove {
+    justify-self: start;
+  }
+
+  .policy-detail-editor .rg-source > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
