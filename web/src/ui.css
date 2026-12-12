@@ -1196,12 +1196,12 @@
 .policy-grid-extra .rg-loading { padding: 0.5rem 0; }
 .policy-grid-extra pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .policy-grid-details { display: grid; gap: 0.75rem; min-inline-size: 0; padding: 0.5rem; }
-.policy-grid .policy-product-group-expanded > tr > td { background: var(--surface-subtle); }
+.policy-grid .policy-product-group-expanded > tr > td { background: var(--accent-light); }
 .policy-grid .policy-product-group-expanded > tr > td:first-child { box-shadow: inset 3px 0 var(--accent); }
-.policy-grid .policy-product-group-expanded > .policy-grid-extra > td {
-  border-block-end: 2px solid var(--border);
+.policy-grid .policy-product-group-expanded > .policy-grid-extra > td:first-child {
+  border-block-end: 2px solid var(--accent);
   padding-block-end: 0.875rem;
-  box-shadow: inset 3px 0 var(--accent), inset 0 -2px var(--border);
+  box-shadow: inset 3px 0 var(--accent), inset 0 -2px var(--accent);
 }
 .policy-product-group-expanded + .policy-product-group .policy-product-row > td { border-block-start: 6px solid var(--surface); }
 .policy-grid-pagination { justify-content: flex-end; padding: 0.75rem var(--card-space); font-size: 0.8125rem; }
@@ -1221,10 +1221,11 @@
   .policy-unit-row td { padding: 0; border: 0; min-inline-size: 0; text-align: start; }
   .policy-unit-row td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); margin-block-end: 0.125rem; }
   .policy-grid-details { padding: 0; }
-  .policy-grid .policy-product-group-expanded { background: var(--surface-subtle); box-shadow: inset 3px 0 var(--accent); }
+  .policy-grid .policy-product-group-expanded { background: var(--accent-light); box-shadow: inset 3px 0 var(--accent); }
+  .policy-grid .policy-product-group-expanded > tr:not(:focus):not(:focus-within) { background: transparent; }
   .policy-grid .policy-product-group-expanded > tr > td { background: transparent; }
   .policy-grid .policy-product-group-expanded > tr > td:first-child { box-shadow: none; }
-  .policy-grid .policy-product-group-expanded > .policy-grid-extra > td { box-shadow: inset 0 -2px var(--border); }
+  .policy-grid .policy-product-group-expanded > .policy-grid-extra > td:first-child { box-shadow: inset 0 -2px var(--accent); }
   .policy-product-group-expanded + .policy-product-group { border-block-start: 6px solid var(--surface); }
   .policy-product-group-expanded + .policy-product-group .policy-product-row > td { border-block-start: 1px solid var(--border); }
 }
