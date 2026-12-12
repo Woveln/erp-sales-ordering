@@ -479,6 +479,7 @@ function PolicyUnitRow({ unit, rows, directory, product, label, state, locked, l
   const ready = directory.status === 'ready'
   const unitLocked = locked || !ready || (id !== '' && !known)
   const rebate = quickRebate(draft, baseline, id), gift = quickGift(draft, baseline, product.id, id)
+  const emptyRebateDraft = rebate && rebate.persistedId == null && !rebate.value.trim() && draft.rebates.includes(rebate)
   const rebateUnit = '元/' + (id === '' ? '销售单位' : name ?? ('单位 ' + id))
   const rebateCount = draft.rebates.filter(rule => rule.unit_id === id).length
   const rebateDeleted = baseline.rebates.some(rule => String(rule.unit_id ?? '') === id && !draft.rebates.some(row => row.persistedId === rule.id))
@@ -516,7 +517,13 @@ function PolicyUnitRow({ unit, rows, directory, product, label, state, locked, l
         <select aria-label={scopedLabel + ' 返利方式'} value={rebate.method} disabled={unitLocked}
           onChange={event => { const method = event.target.value; onEdit(next => changeQuickRebateMethod(next, baseline, id, method)) }}>
           <option value="unit">{rebateUnit}</option><option value="rate">%</option>
-        </select></div>{rebateIssue && <small className="field-error" id={issuePrefix + '-rebate-error'} role="alert">{rebateIssue}</small>}</>
+        </select></div>
+        {emptyRebateDraft && <div>
+          <small className="muted">空白暂不保存</small>{' '}
+          <button type="button" className="text-button" disabled={locked} aria-label={'移除返利草稿 ' + scopedLabel}
+            onClick={() => onEdit(next => ({ ...next, rebates: next.rebates.filter(row => row.uid !== rebate.uid) }))}>移除草稿</button>
+        </div>}
+        {rebateIssue && <small className="field-error" id={issuePrefix + '-rebate-error'} role="alert">{rebateIssue}</small>}</>
         : <span>{rebateCount ? rebateCount + ' 条 · 详情' : rebateDeleted ? '待删除 · 详情' : '—'}</span>}
     </td>
     <td role="cell" data-label="搭赠">
@@ -597,7 +604,7 @@ export function PolicyGridRow({ product, model, state, busy, expanded, directory
         <div className="policy-grid-actions">
           <span className={'badge ' + (Object.keys(state.errors).length || state.latest ? 'source-error' :
             diff.dirty ? 'source-inactive' : ['生效中', '已设运费', '已设备注'].includes(status) ? 'source-active' : 'source-none')}>{status}</span>
-          <button type="button" className="text-button" disabled={locked || !diff.dirty} onClick={onSave}
+          <button type="button" className="text-button" disabled={locked || (diff.empty && !Object.keys(diff.errors).length)} onClick={onSave}
             aria-label={'保存本商品 ' + label}>保存本商品</button>
           <button type="button" className="text-button" aria-expanded={expanded} aria-controls={expanded ? rowId(product.id) + '-details' : undefined}
             aria-label={(expanded ? '收起 ' : '展开 ') + label} onClick={onToggle}>{expanded ? '收起' : '展开详情'}</button>

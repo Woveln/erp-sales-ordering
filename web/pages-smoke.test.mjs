@@ -2050,10 +2050,10 @@ test('商品单位分行，历史范围、共享字段和复杂详情在各自�
   assert.deepEqual(ui.customerPolicyEntries({ customerId: null }), [])
 
   const editor = ui.renderProductPolicyEditor()
-  // 返利多行 × 单位：正常返利（全部单位）与陈列费（单位 368）同屏。
-  assert.match(editor, /指定商品返利/)
-  assert.match(editor, /正常返利 · 全部单位/)
-  assert.match(editor, /陈列费 · 单位 368/)
+  const rebatePanel = /<section[^>]*aria-label="指定商品返利"[^>]*>(.*?)<\/section>/.exec(editor)?.[1]
+  assert.ok(rebatePanel)
+  assert.deepEqual([...rebatePanel.matchAll(/class="rg-tier-head"><h3>([^<]+)<\/h3>/g)].map(match => match[1]),
+    ['正常返利 · 全部单位', '陈列费 · 单位 368'])
   assert.match(editor, /按销售单位定额/)
   // 已存坐标锁定、可显式删除。
   assert.match(editor, /<select id="rebate-type-0" disabled=""><option value="1" selected="">正常返利/)

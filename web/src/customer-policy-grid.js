@@ -1,4 +1,4 @@
-import { blankGiftTier, coordinate, createPolicyEditor, diffPolicy, giftForm, giftValue, policySnapshot, rebateForm } from './policy-editor-state.js'
+import { blankGiftTier, coordinate, createPolicyEditor, diffPolicy, giftForm, giftValue, policyDraft, policySnapshot, rebateForm } from './policy-editor-state.js'
 import { isPolicyRemark, readPolicyRemarks, readPolicySnapshot } from './use-policy-editor.js'
 import { POLICY_ACCESS } from './session-refresh.js'
 
@@ -168,21 +168,22 @@ export function quickGift(draft, baseline, productId, unitId) {
 export function changeQuickRebate(draft, baseline, unitId, value) {
   const rule = quickRebate(draft, baseline, unitId)
   if (!rule) return draft
-  const index = draft.rebates.findIndex(row => row.uid === rule.uid)
-  const rebates = [...draft.rebates]
-  if (!value.trim() && !rule.persistedId) {
-    if (index >= 0) rebates.splice(index, 1)
-  } else if (index >= 0) rebates[index] = { ...rule, value }
-  else rebates.push({ ...rule, value })
-  return { ...draft, quickRebateMethods: { ...draft.quickRebateMethods, [unitId]: rule.method }, rebates }
+  if (draft.rebates.includes(rule)) {
+    return { ...draft, rebates: draft.rebates.map(row => row === rule ? { ...row, value } : row) }
+  }
+  if (!value.trim()) return draft
+  const quickRebateMethods = { ...draft.quickRebateMethods }
+  delete quickRebateMethods[unitId]
+  return { ...draft, quickRebateMethods, rebates: [...draft.rebates, { ...rule, value }] }
 }
 
 export function changeQuickRebateMethod(draft, baseline, unitId, method) {
   const rule = quickRebate(draft, baseline, unitId)
   if (!rule || rule.method === method) return draft
-  const next = changeQuickRebate(draft, baseline, unitId, '')
-  return { ...next, quickRebateMethods: { ...next.quickRebateMethods, [unitId]: method },
-    rebates: next.rebates.map(row => row.uid === rule.uid ? { ...row, method } : row) }
+  if (draft.rebates.includes(rule)) {
+    return { ...draft, rebates: draft.rebates.map(row => row === rule ? { ...row, method, value: '' } : row) }
+  }
+  return { ...draft, quickRebateMethods: { ...draft.quickRebateMethods, [unitId]: method } }
 }
 
 export function changeQuickGift(draft, baseline, product, unitId, key, value) {
