@@ -365,7 +365,12 @@ fn preview_payload(
             .into_iter()
             .flat_map(|snapshot| &snapshot.products)
             .filter(|product| product_ids.contains(&product.id))
-            .map(|product| (product.id, (product.default_unit_id, &product.units)))
+            .map(|product| {
+                (
+                    product.id,
+                    (product.default_unit_id, &product.units, &product.gift_units),
+                )
+            })
             .collect();
         serde_json::to_vec(&(payload, change_context.overwrite, matched_units))?
     } else {
@@ -1244,6 +1249,15 @@ impl<'a> DirectoryView<'a> {
             .map(String::as_str)
     }
 
+    fn gift_unit_name(&self, product_id: i64, unit_id: i64) -> Option<&'a str> {
+        self.products
+            .get(&product_id)?
+            .gift_units
+            .as_ref()?
+            .get(&unit_id)
+            .map(String::as_str)
+    }
+
     fn tier(&self, tier: Tier, product_id: i64, unified: bool) -> PreviewTier<'a> {
         PreviewTier {
             buy_unit_name: tier
@@ -1253,7 +1267,7 @@ impl<'a> DirectoryView<'a> {
             gift_unit_name: tier
                 .gift_unit_id
                 .filter(|_| unified)
-                .and_then(|id| self.unit_name(tier.gift_product_id, id)),
+                .and_then(|id| self.gift_unit_name(tier.gift_product_id, id)),
             gift_product: self.product(Some(tier.gift_product_id)),
             tier,
         }

@@ -163,21 +163,35 @@ fn match_unit<'a>(
         return None;
     }
     let product = product?;
+    let units = if column == GIFT_UNIT {
+        let Some(units) = product.gift_units.as_ref() else {
+            validation.issue(
+                Some(column),
+                "unit_not_found",
+                "赠品单位档案无效，请先修正商品的单位档案",
+            );
+            return None;
+        };
+        units
+    } else {
+        &product.units
+    };
     if name == special {
         return Some(MatchedUnit {
             id: None,
             name: special,
         });
     }
-    let mut candidates = product.units.iter().filter(|(_, unit)| unit.trim() == name);
+    let mut candidates = units.iter().filter(|(_, unit)| unit.trim() == name);
     match (candidates.next(), candidates.next()) {
         (Some((&id, name)), None) => Some(MatchedUnit { id: Some(id), name }),
         (None, _) => {
-            validation.issue(
-                Some(column),
-                "unit_not_found",
-                "该商品档案没有此单位，请核对单位名称与档案",
-            );
+            let message = if column == GIFT_UNIT {
+                "该商品档案没有可固定指定的同名赠品单位。如需随商品默认单位，请填写「默认单位」"
+            } else {
+                "该商品档案没有此单位，请核对单位名称与档案"
+            };
+            validation.issue(Some(column), "unit_not_found", message);
             None
         }
         _ => {
@@ -442,12 +456,25 @@ impl TierDraft {
                 return None;
             }
         };
-        if gift_unit_id.is_some_and(|id| directory.unit_name(self.gift_product_id, id).is_none()) {
+        let Some(available) = directory
+            .products
+            .get(&self.gift_product_id)
+            .and_then(|product| product.gift_units.as_ref())
+        else {
             issues.push(issue(
                 line,
                 GIFT_UNIT,
                 "unit_not_found",
-                "原赠品单位已不在档案中，请指定新的赠品单位",
+                "赠品单位档案无效，请先修正商品的单位档案",
+            ));
+            return None;
+        };
+        if gift_unit_id.is_some_and(|id| !available.contains_key(&id)) {
+            issues.push(issue(
+                line,
+                GIFT_UNIT,
+                "unit_not_found",
+                "档案已无法使用原赠品单位，请先核对档案。如需随商品默认单位，请填写「默认单位」",
             ));
             return None;
         }

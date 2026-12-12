@@ -36,17 +36,19 @@ pub(super) struct ProductChoice {
     pub unit: String,
     pub default_unit_id: Option<i64>,
     pub units: std::collections::BTreeMap<i64, String>,
+    pub gift_units: Option<std::collections::BTreeMap<i64, String>>,
 }
 
 impl From<super::Product> for ProductChoice {
     fn from(product: super::Product) -> Self {
         let default_unit_id = (product.unit_id > 0).then_some(product.unit_id);
-        let mut units = product
+        let gift_units: std::collections::BTreeMap<_, _> = product
             .units
             .into_iter()
             .filter(|unit| unit.unit_id > 0)
             .map(|unit| (unit.unit_id, unit.name))
-            .collect::<std::collections::BTreeMap<_, _>>();
+            .collect();
+        let mut units = gift_units.clone();
         if let Some(unit_id) = default_unit_id
             && !product.unit.trim().is_empty()
         {
@@ -59,6 +61,7 @@ impl From<super::Product> for ProductChoice {
             unit: product.unit,
             default_unit_id,
             units,
+            gift_units: Some(gift_units),
         }
     }
 }

@@ -2487,6 +2487,16 @@ impl LiveCatalog {
                                 .and_then(integer)
                                 .filter(|id| *id > 0);
                             let units = self.directory_units(table, row, default_unit_id, &unit);
+                            let gift_units = self
+                                .checked_product_units(table, row, default_unit_id.unwrap_or(0))
+                                .ok()
+                                .map(|units| {
+                                    units
+                                        .into_iter()
+                                        .filter(|unit| unit.unit_id > 0)
+                                        .map(|unit| (unit.unit_id, unit.name))
+                                        .collect()
+                                });
                             Ok((
                                 id,
                                 super::directory::ProductChoice {
@@ -2498,6 +2508,7 @@ impl LiveCatalog {
                                     unit,
                                     default_unit_id,
                                     units,
+                                    gift_units,
                                 },
                             ))
                         })
@@ -2717,13 +2728,7 @@ impl LiveCatalog {
                     .unwrap_or(0);
                 // 销售单位字典：units 提供单位名、unitPrices 提供按单位档案价；
                 // 两者与 unit_id 同源配置，缺失时视为单单位商品（units 为空）。
-                let units = self.product_units(&table, row)?;
-                if unit_id > 0
-                    && !units.is_empty()
-                    && !units.iter().any(|unit| unit.unit_id == unit_id)
-                {
-                    return Err(upstream("智邦商品默认单位不在销售单位字典中"));
-                }
+                let units = self.checked_product_units(&table, row, unit_id)?;
                 rows.push(ProductRow {
                     table: table_index,
                     row: row_index,
@@ -2877,6 +2882,22 @@ impl LiveCatalog {
             units.entry(id).or_insert_with(|| default_name.to_owned());
         }
         units
+    }
+
+    fn checked_product_units(
+        &self,
+        table: &Table,
+        row: &[Value],
+        default_unit_id: i64,
+    ) -> Result<Vec<ProductUnit>> {
+        let units = self.product_units(table, row)?;
+        if default_unit_id > 0
+            && !units.is_empty()
+            && !units.iter().any(|unit| unit.unit_id == default_unit_id)
+        {
+            return Err(upstream("智邦商品默认单位不在销售单位字典中"));
+        }
+        Ok(units)
     }
 
     /// 解析商品销售单位字典：units/{单位ID:名称} + unitPrices/{单位ID:单价}，

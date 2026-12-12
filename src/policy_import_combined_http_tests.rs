@@ -113,6 +113,150 @@ async fn freight_versions(db: &SqlitePool) -> i64 {
         .unwrap()
 }
 
+const LEGACY_CASE: &[(usize, &str)] = &[
+    (0, "模拟甲"),
+    (1, "模拟点心"),
+    (2, "件"),
+    (3, "1.25"),
+    (5, "10"),
+    (6, "2"),
+    (8, "0.50"),
+];
+
+fn gift_unit_catalog(dictionary: bool) -> Catalog {
+    fn response(path: &str, units: Value) -> (StatusCode, Value) {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return (
+                StatusCode::OK,
+                json!({"ok":true,"lookup":{"found":false,"effective_now":false,"price_e4":null}}),
+            );
+        }
+        let (columns, rows) = if path.ends_with("/custom/list.asp") {
+            (vec!["customer_id", "customer_name"], json!([[7, "模拟甲"]]))
+        } else {
+            assert!(path.ends_with("/product/billlist.asp"), "{path}");
+            (
+                vec![
+                    "product_id",
+                    "product_code",
+                    "product_name",
+                    "unit",
+                    "unit_id",
+                    "price",
+                    "unit_names",
+                    "unit_prices",
+                ],
+                json!([[1, "SKU-1", "模拟点心", "件", 7, 12, units, {"7":12}]]),
+            )
+        };
+        let columns: Vec<_> = columns.into_iter().map(|id| json!({"id": id})).collect();
+        (
+            StatusCode::OK,
+            json!({"source":{"table":{"cols":columns,"rows":rows,"page":{"total":1}}}}),
+        )
+    }
+    if dictionary {
+        catalog::test_catalog_unit_fields(|path, _| Ok(response(path, json!({"7":"件","8":"包"}))))
+    } else {
+        catalog::test_catalog(|path, _| Ok(response(path, Value::Null)))
+    }
+}
+
+fn gift_unit_csv(unit: &str) -> String {
+    let mut fields = LEGACY_CASE.to_vec();
+    fields.push((7, unit));
+    csv(&[&fields])
+}
+
+async fn quote_gift_case(router: &Router, cookie: &str) -> Value {
+    let response = respond_with_cookie(
+        router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4(),
+            "customer_id": 7,
+            "items": [{"product_id":1,"unit_id":7,"quantity":10}]
+        })),
+        Some(cookie),
+    )
+    .await;
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn legacy_sales_fallback_cannot_be_imported_as_a_fixed_gift_unit() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (router, cookie, _) = router_for(&db, gift_unit_catalog(false)).await;
+    let good_row = &[(0, "模拟甲"), (1, "模拟点心"), (2, "件"), (8, "0.50")];
+    let mut bad_row = LEGACY_CASE.to_vec();
+    bad_row.push((7, "件"));
+    let file = csv(&[good_row, &bad_row]);
+    let checked = inspect(&router, &cookie, &file, false).await;
+    assert!(checked["preview_token"].is_null(), "{checked}");
+    let issue = &checked["issues"][0];
+    assert_eq!(issue["line"], 3, "{checked}");
+    assert_eq!(issue["field"], "赠品单位", "{checked}");
+    assert!(issue["message"].as_str().unwrap().contains("默认单位"));
+    assert_eq!(counts(&db).await, (0, 0, 0, 0));
+    assert_eq!(freight_versions(&db).await, 0);
+    let quote = quote_gift_case(&router, &cookie).await;
+    assert_eq!(quote["lines"].as_array().unwrap().len(), 1, "{quote}");
+    assert_eq!(quote["freight_cents"], 0);
+}
+
+#[tokio::test]
+async fn confirmed_default_and_dictionary_gift_units_quote_with_the_selected_unit() {
+    for (dictionary, gift_label, gift_id) in [(false, "默认单位", 7), (true, "包", 8)] {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let (router, cookie, _) = router_for(&db, gift_unit_catalog(dictionary)).await;
+        let file = gift_unit_csv(gift_label);
+        let checked = inspect(&router, &cookie, &file, false).await;
+        assert_eq!(checked["issues"], json!([]), "{checked}");
+        let (status, receipt) =
+            apply(&router, &cookie, &confirm_body(&file, &checked, false)).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        let quote = quote_gift_case(&router, &cookie).await;
+        assert_eq!(quote["lines"].as_array().unwrap().len(), 2, "{quote}");
+        assert_eq!(quote["lines"][0]["unit_id"], 7);
+        assert_eq!(quote["lines"][0]["quantity"], 10);
+        assert_eq!(quote["lines"][1]["unit_id"], gift_id);
+        assert_eq!(quote["lines"][1]["quantity"], 2);
+        assert_eq!(quote["lines"][1]["gift"], true);
+        assert_eq!(quote["freight_cents"], 600);
+    }
+}
+
+#[tokio::test]
+async fn lost_gift_dictionary_rejects_confirmation_and_retained_fixed_unit() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (complete, complete_cookie, _) = router_for(&db, gift_unit_catalog(true)).await;
+    let (legacy, legacy_cookie, _) = router_for(&db, gift_unit_catalog(false)).await;
+    let file = gift_unit_csv("件");
+    let checked = inspect(&complete, &complete_cookie, &file, false).await;
+    let submit = confirm_body(&file, &checked, false);
+    let (status, rejected) = apply(&legacy, &legacy_cookie, &submit).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["code"], "preview_stale");
+    assert_eq!(rejected["issues"][0]["field"], "赠品单位");
+    assert_eq!(counts(&db).await, (0, 0, 0, 1));
+    assert_eq!(freight_versions(&db).await, 0);
+
+    let submit = confirm_body(&file, &checked, false);
+    let (status, receipt) = apply(&complete, &complete_cookie, &submit).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let retained = inspect(&legacy, &legacy_cookie, &gift_unit_csv(""), true).await;
+    assert!(retained["preview_token"].is_null(), "{retained}");
+    assert_eq!(retained["issues"][0]["field"], "赠品单位");
+    assert_eq!(counts(&db).await, (1, 1, 2, 2));
+    assert_eq!(freight_versions(&db).await, 1);
+}
+
 #[tokio::test]
 async fn template_merges_matching_freight_and_creates_independent_units_once() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
