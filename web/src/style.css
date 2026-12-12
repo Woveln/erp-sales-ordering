@@ -170,13 +170,8 @@ textarea:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 .nav-toggle.sidebar-toggle { position: relative; display: none; }
 .nav-label { min-inline-size: 0; overflow-wrap: anywhere; }
 .mobile-menu .nav-toggle:hover { background: var(--rail-hover); color: #fff; }
-body:has(.mobile-menu[open]) { overflow: hidden; }
-@supports not selector(:has(*)) {
-  .mobile-menu[open] { overflow-y: auto; }
-  .mobile-menu[open]::-webkit-scrollbar { display: none; }
-  .mobile-menu[open]::after { display: block; block-size: 1px; content: ""; }
-  .mobile-menu-content { position: sticky; top: 0; }
-}
+.mobile-menu-scroll-locked { overflow: hidden; }
+.mobile-menu-scroll-locked body { padding-inline-end: var(--mobile-menu-scrollbar); }
 
 .top {
   display: flex;

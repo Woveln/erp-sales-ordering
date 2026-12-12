@@ -1671,9 +1671,20 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
     desktop.addEventListener('change', closeOnDesktop)
     return () => desktop.removeEventListener('change', closeOnDesktop)
   }, [closeMenu])
+  useEffect(() => {
+    if (!menuOpen) return
+    const root = document.scrollingElement
+    const scrollbarWidth = window.innerWidth - root.clientWidth
+    root.style.setProperty('--mobile-menu-scrollbar', `${scrollbarWidth}px`)
+    root.classList.add('mobile-menu-scroll-locked')
+    return () => {
+      root.classList.remove('mobile-menu-scroll-locked')
+      root.style.removeProperty('--mobile-menu-scrollbar')
+    }
+  }, [menuOpen])
   function openMenu() {
     drawer.current.showModal()
-    closeMenuButton.current.focus()
+    closeMenuButton.current.focus({ preventScroll: true })
     setMenuOpen(true)
   }
 
