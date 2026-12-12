@@ -12802,6 +12802,238 @@ async fn body_json_lossy(response: Response) -> Value {
 }
 
 #[tokio::test]
+async fn customer_product_remark_updates_are_versioned_and_atomic() {
+    let (router, cookie, db, auth) = admin_app().await;
+    let path = "/api/admin/customer-policies/1";
+    let read = |path| respond_with_cookie(&router, path, None, Some(&cookie));
+    let put = |body| policy_put(&router, &cookie, 1, body);
+    assert_eq!(body_json(read(path).await).await, json!([]));
+    let staff = auth
+        .issue(Identity {
+            username: "staff".into(),
+            token: None,
+            admin: false,
+            review_finance: false,
+            access: Default::default(),
+        })
+        .await;
+    let staff = format!("sales_session={staff}");
+    assert_eq!(
+        respond_with_cookie(&router, path, None, Some(&staff))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for input in [
+        json!({"product_id":null,"remark":{"expected_version":null,"text":"模拟备注"}}),
+        json!({"product_id":1,"remark":{"text":null}}),
+        json!({"product_id":1,"remark":{"expected_version":null}}),
+        json!({"product_id":1,"remark":{"expected_version":null,"text":"😀".repeat(101)}}),
+    ] {
+        assert_eq!(put(input).await.status(), StatusCode::BAD_REQUEST);
+    }
+    let saved = body_json(
+        put(json!({"product_id":1,
+            "freight":{"expected_unit_cents":null,"unit_cents":10},
+            "remark":{"expected_version":null,"text":"  模拟首行\n模拟次行  "}}))
+        .await,
+    )
+    .await;
+    let first = &saved["remark"];
+    assert_eq!(first["customer_id"], 1);
+    assert_eq!(first["product_id"], 1);
+    assert_eq!(first["remark"], "模拟首行\n模拟次行");
+    assert_eq!(body_json(read(path).await).await, json!([first]));
+    assert_eq!(
+        body_json(read("/api/admin/customer-policies/1?product_id=2").await).await,
+        json!([])
+    );
+    assert_eq!(
+        body_json(read("/api/admin/customer-policies/2").await).await,
+        json!([])
+    );
+    let old = body_json(
+        put(json!({"product_id":1,"freight":{"expected_unit_cents":10,"unit_cents":20}})).await,
+    )
+    .await;
+    assert!(old.get("remark").is_none());
+    assert_eq!(body_json(read(path).await).await, json!([first]));
+
+    let update = |text| {
+        put(json!({"product_id":1,"remark":{"expected_version":first["version"],"text":text}}))
+    };
+    let (left, right) = tokio::join!(update("模拟左"), update("模拟右"));
+    let (winner, loser) = if left.status() == StatusCode::OK {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!(loser.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json_lossy(loser).await["path"], "remark");
+    let winner = body_json(winner).await["remark"].clone();
+    assert_ne!(winner["version"], first["version"]);
+    let stale = put(json!({"product_id":1,
+        "freight":{"expected_unit_cents":20,"unit_cents":99},
+        "remark":{"expected_version":first["version"],"text":null}}))
+    .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json_lossy(stale).await["path"], "remark");
+
+    sqlx::query(
+        "CREATE TRIGGER reject_remark BEFORE INSERT ON customer_product_remarks
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let rejected = put(json!({"product_id":1,
+        "freight":{"expected_unit_cents":20,"unit_cents":99},
+        "remark":{"expected_version":winner["version"],"text":"模拟写入失败"}}))
+    .await;
+    assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body_json_lossy(rejected).await["path"], "remark");
+    assert_eq!(body_json(read(path).await).await, json!([winner]));
+    sqlx::query("DROP TRIGGER reject_remark")
+        .execute(&db)
+        .await
+        .unwrap();
+    let cleared = body_json(
+        put(
+            json!({"product_id":1,"freight":{"expected_unit_cents":20,"unit_cents":21},
+            "remark":{"expected_version":winner["version"],"text":" \n\t "}}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cleared.get("remark"), Some(&Value::Null));
+    assert_eq!(body_json(read(path).await).await, json!([]));
+    let recreated = body_json(
+        put(json!({"product_id":1,"remark":{"expected_version":null,"text":winner["remark"]}}))
+            .await,
+    )
+    .await;
+    assert_ne!(recreated["remark"]["version"], winner["version"]);
+}
+
+#[tokio::test]
+async fn customer_product_remarks_migration_preserves_legacy_order_and_freight() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let current = sqlx::migrate!();
+    let old = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            current
+                .iter()
+                .filter(|migration| migration.version < 22)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(&db).await.unwrap();
+    let snapshot = r#"{"customer_name":"模拟","zhibang_name":"模拟","address":"","rebate_bps":0,"total_cents":10,"lines":[]}"#;
+    sqlx::query(
+        "INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,remark,request_body)
+         VALUES('legacy','SO-LEGACY',1,'pending','2026-01-01',?,10,'历史开单备注','{}')",
+    )
+    .bind(snapshot)
+    .execute(&db)
+    .await
+    .unwrap();
+    let mut conn = db.acquire().await.unwrap();
+    freight::upsert_unit_cents(&mut conn, 1, 2, 15)
+        .await
+        .unwrap();
+    drop(conn);
+    current.run(&db).await.unwrap();
+    current.run(&db).await.unwrap();
+    let mut conn = db.acquire().await.unwrap();
+    assert!(
+        policy_remarks::for_customer(&mut conn, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        freight::current_unit_cents(&mut conn, 1, 2).await.unwrap(),
+        Some(15)
+    );
+    let order: Order = sqlx::query_as(&format!("{ORDER_FIELDS} WHERE o.id='legacy'"))
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(order.snapshot, snapshot);
+    let snapshot = serde_json::from_str(&order.snapshot).unwrap();
+    assert_eq!(
+        contract_payload(&Catalog::Demo, &order, &snapshot).0["Remark"],
+        "历史开单备注"
+    );
+    drop(conn);
+    assert!(matches!(
+        old.run(&db).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(22))
+    ));
+}
+
+#[tokio::test]
+async fn customer_product_remark_requires_a_payable_rebate_of_the_matching_unit_and_type() {
+    let (state, identity) = rule_units_fixture().await;
+    let mut conn = state.db.acquire().await.unwrap();
+    policy_remarks::save(&mut conn, 7, 1, Some("模拟返利备注"))
+        .await
+        .unwrap();
+    let kind =
+        sqlx::query_scalar("INSERT INTO rebate_types(name) VALUES('模拟分类返利') RETURNING id")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    rebate_gift_rules::upsert_rebate(
+        &mut conn,
+        rebate_gift_rules::RebateSave {
+            scope: "customer_product".into(),
+            category: None,
+            customer_id: Some(7),
+            product_id: Some(1),
+            unit_id: Some(6),
+            type_id: kind,
+            rate_bps: 1,
+            per_unit_cents: None,
+            enabled: true,
+            starts_on: None,
+            ends_on: None,
+        },
+        "fixture",
+        "manual",
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    for (unit, quantity, discount, business_type, amount) in [
+        (7, 100, 0, None, 0),
+        (6, 1, 0, None, 0),
+        (6, 100, 10_000, None, 0),
+        (6, 100, 0, Some("促销"), 0),
+        (6, 100, 0, None, 1),
+    ] {
+        let mut item = unit_item(1, unit, quantity);
+        item.business_type = business_type.map(str::to_owned);
+        let mut input = unit_rule_input(vec![item]);
+        input.header.discount_value = discount;
+        let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.rebate_by_type.get(&kind).copied().unwrap_or(0),
+            amount
+        );
+        assert_eq!(
+            snapshot.contract_remark.as_deref(),
+            (amount > 0).then_some("模拟返利备注"),
+            "{unit} {quantity} {discount} {business_type:?}",
+        );
+    }
+}
+
+#[tokio::test]
 async fn customer_policy_requires_admin_and_rejects_malformed_operations() {
     let (router, cookie, _db, auth) = admin_app().await;
     let body = json!({"product_id": 1, "rebates": [{

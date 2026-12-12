@@ -492,6 +492,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       const number = text(body.HTId)
       const customer = text(body.CompanyName)
       const title = text(body.Title)
+      const remark = body.Remark ?? ''
       const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(text(value))
       const freightCents = body.Extras === undefined ? 0 : Math.round(body.Extras * 100)
       if (items.some(line => !record(line) || ![0, 1, 3, 6, 9, 13].includes(line.TaxRate) || line.IsTax !== 1)) {
@@ -504,6 +505,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           ![1, 2, 3, 4, 5].includes(body.InvoiceStatus) || ![0, 1, 2].includes(body.InvoiceMode) ||
           (contractListJsonText && typeof body.contractList !== 'string') ||
           (body.Extras !== undefined && (typeof body.Extras !== 'number' || !Number.isSafeInteger(freightCents) || freightCents < 0)) ||
+          typeof remark !== 'string' || remark.length > 200 ||
           !items.length || items.length > 200 || !items.every(validLine)) {
         return reply(200, { Code: 300, Msg: 'Invalid mock contract fields or lines' })
       }
@@ -526,7 +528,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           'PaymentStatus', 'PaybackMode', 'CKAccModel', 'InvoiceStatus', 'InvoiceMode', 'AutoCreateType'].includes(key)
           && !key.startsWith('!B__SysCusmf_')))
       contracts.set(number, { id: nextId++, number, customer, title, items, policy, headerFields,
-        remark: text(body.Remark),
+        remark,
         invoiceMode: body.InvoiceMode,
         deliveryAddress: text(body.DeliveryAddress), deliveryWay: text(body.DeliveryWay) })
       return reply(200, { Code: 200, Msg: 'Mock contract stored' })
