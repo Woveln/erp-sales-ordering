@@ -10,8 +10,9 @@ const rebate = (overrides = {}) => ({ id: 1, version: 1, updated_at: '2026-12-01
   customer_id: 1, product_id: 2, type_id: 1, unit_id: null, rate_bps: 250, enabled: true, ...overrides })
 const gift = (overrides = {}) => ({ id: 2, version: 1, enabled: true, customer_id: 1, product_id: 2,
   tiers: [{ buy_quantity: 10, gift_quantity: 2, gift_product_id: 2 }], ...overrides })
+const remark = (overrides = {}) => ({ customer_id: 1, product_id: 2, remark: '按季度结算', version: 'v1', ...overrides })
 
-test('客户清单批量汇总指定返利、搭赠和分页运费，包含仅有零运费的商品', async () => {
+test('客户清单批量汇总指定返利、搭赠、分页运费与备注，包含仅有备注的商品', async () => {
   const paths = []
   const signal = new AbortController().signal
   const rows = await readCustomerPolicyRows(async (path, _body, method, options) => {
@@ -21,23 +22,30 @@ test('客户清单批量汇总指定返利、搭赠和分页运费，包含仅�
     assert.equal(options.capability, 'can_manage_rules')
     if (path.includes('rebate-rules')) return [rebate(), rebate({ customer_id: 9, product_id: 4 })]
     if (path.includes('gift-rules')) return [gift({ product_id: 3 })]
+    if (path === '/admin/customer-policies/1') return [remark({ product_id: 6 })]
     if (path.includes('offset=0')) return { rates: [{ customer_id: 1, product_id: 2, unit_cents: 125 }], next_offset: 50 }
     return { rates: [{ customer_id: 1, product_id: 5, product_code: 'P05', unit_cents: 0 }], next_offset: null }
   }, '1', signal)
-  assert.deepEqual([...rows.keys()], ['2', '3', '5'])
+  assert.deepEqual([...rows.keys()], ['2', '3', '5', '6'])
   assert.equal(rows.get('2').baseline.rebates.length, 1)
   assert.equal(rows.get('2').baseline.freight, 125)
   assert.equal(rows.get('3').baseline.gift.id, 2)
   assert.equal(rows.get('3').baseline.freight, null)
   assert.equal(rows.get('5').baseline.freight, 0)
   assert.equal(rows.get('5').product.code, 'P05')
-  assert.equal(paths.length, 4)
+  assert.equal(rows.get('6').baseline.remark.remark, '按季度结算')
+  assert.deepEqual(rows.get('6').baseline.rebates, [])
+  assert.equal(rows.get('6').baseline.gift, null)
+  assert.equal(rows.get('6').baseline.freight, null)
+  assert.equal(paths.length, 5)
   assert.ok(paths.filter(path => path.includes('freight')).every(path => path.includes('customer_id=1')))
 })
 
 test('未完整读取时不产生空基线', async () => {
   await assert.rejects(readCustomerPolicyRows(async path => path.includes('freight')
     ? { rates: [], next_offset: 0 } : [], '1'), /运费清单读取结果不完整/)
+  await assert.rejects(readCustomerPolicyRows(async path => path.includes('freight') ? { rates: [] } :
+    path === '/admin/customer-policies/1' ? [remark({ customer_id: 9 })] : [], '1'), /备注读取结果不完整或坐标不匹配/)
 })
 
 test('常用输入可新增同品搭赠和显式零返利；删除与清空分开', () => {
@@ -205,6 +213,7 @@ test('冲突只重读本行；采用最新值后，未修改的规则不进入�
     }
     if (path.includes('rebate-rules')) return [latest]
     if (path.includes('gift-rules')) return [gift({ version: 3, no_auto_gift: true, tiers: [] })]
+    if (path === '/admin/customer-policies/1?product_id=2') return []
     assert.match(path, /customer_id=1&product_id=2/)
     return { rates: [{ customer_id: 1, product_id: 2, unit_cents: 0 }] }
   } })
@@ -219,4 +228,90 @@ test('冲突只重读本行；采用最新值后，未修改的规则不进入�
   assert.equal(writes[1].rebates[0].expected.version, 2)
   assert.equal(writes[1].gift, undefined)
   assert.equal(writes[1].freight, undefined)
+})
+
+test('备注可独立保存和清空，回填权威版本，同行保存锁住输入并保留另一行草稿', async () => {
+  const writes = []
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const baseline = policySnapshot({ remark: null, freight: null })
+  const row = createCustomerPolicyRow({ customerId: '1', product, baseline, api: async (path, body, method, options) => {
+    assert.equal(path, '/admin/customer-policies/1')
+    assert.equal(method, 'PUT')
+    assert.equal(options.capability, 'can_manage_rules')
+    writes.push(body)
+    if (writes.length === 1) await pending
+    return { customer_id: 1, product_id: 2, rebates: [],
+      remark: body.remark.text === null ? null : remark({ remark: body.remark.text }) }
+  } })
+  const other = createCustomerPolicyRow({ customerId: '1', product: { id: '3' }, baseline })
+  other.edit(next => ({ ...next, remark: '另一行备注' }))
+  const guard = createPolicyActionGuard({ confirmDiscard: () => false })
+  guard.register('grid', { dirty: () => [row, other].some(rowIsDirty) })
+  row.edit(next => ({ ...next, remark: ' 按季度结算 ' }))
+  const saving = row.save()
+  assert.equal(row.getSnapshot().phase, 'saving')
+  assert.equal(guard.canLeave('切换客户'), false)
+  row.edit(next => ({ ...next, remark: '保存中的误修改' }))
+  assert.equal(await row.save(), false)
+  assert.equal(row.getSnapshot().draft.remark, ' 按季度结算 ')
+  release()
+  assert.equal(await saving, true)
+  assert.deepEqual(row.getSnapshot().baseline.remark, remark())
+  assert.equal(row.getSnapshot().draft.remark, '按季度结算')
+  assert.equal(other.getSnapshot().draft.remark, '另一行备注')
+  assert.equal(rowIsDirty(row), false)
+  row.edit(next => ({ ...next, remark: '  ' }))
+  assert.equal(await row.save(), true)
+  assert.equal(row.getSnapshot().baseline.remark, null)
+  assert.equal(row.getSnapshot().draft.remark, '')
+  assert.deepEqual(writes, [
+    { product_id: 2, remark: { expected_version: null, text: '按季度结算' } },
+    { product_id: 2, remark: { expected_version: 'v1', text: null } },
+  ])
+})
+
+test('备注版本冲突读取同一坐标，采用最新基线前禁止重试并保留清空意图', async () => {
+  const baseline = policySnapshot({ remark: remark(), freight: null })
+  const latest = remark({ remark: '服务端更新', version: 'v2' })
+  const writes = []
+  const row = createCustomerPolicyRow({ customerId: '1', product, baseline, api: async (path, body) => {
+    if (body) {
+      writes.push(body)
+      if (writes.length === 1) throw Object.assign(new Error('备注版本冲突'), { status: 409, path: 'remark' })
+      return { customer_id: 1, product_id: 2, rebates: [], remark: null, freight: { unit_cents: 100 } }
+    }
+    if (path === '/admin/customer-policies/1?product_id=2') return [latest]
+    if (path.includes('/admin/freight?')) return { rates: [] }
+    return []
+  } })
+  row.edit(next => ({ ...next, remark: '', freight: { value: '1' } }))
+  assert.equal(await row.save(), false)
+  const conflict = row.getSnapshot()
+  assert.equal(conflict.phase, 'conflict')
+  assert.deepEqual(conflict.latest.remark, latest)
+  assert.equal(conflict.draft.remark, '')
+  assert.equal(conflict.draft.freight.value, '1')
+  const [difference] = reconcilePolicy(conflict.baseline, conflict.draft, conflict.latest).items.filter(item => item.key === 'remark')
+  assert.equal(difference.kind, 'conflict')
+  assert.equal(difference.S, '服务端更新')
+  assert.equal(await row.save(), false)
+  assert.equal(writes.length, 1)
+  row.adopt()
+  assert.equal(await row.save(), true)
+  assert.deepEqual(writes, ['v1', 'v2'].map(expected_version =>
+    ({ product_id: 2, remark: { expected_version, text: null }, freight: { expected_unit_cents: null, unit_cents: 100 } })))
+})
+
+test('备注按修剪后的 UTF-16 单元校验，超长时保留原文并阻止整行写入', async () => {
+  const baseline = policySnapshot({ remark: null, freight: null })
+  const draft = { ...policyDraft(baseline), remark: ' ' + '😀'.repeat(100) + ' ' }
+  assert.deepEqual(diffPolicy(baseline, draft).errors, {})
+  assert.equal(diffPolicy(baseline, draft).body.remark.text.length, 200)
+  assert.equal(diffPolicy(baseline, { ...draft, remark: '  ' }).body.remark, undefined)
+  const row = createCustomerPolicyRow({ customerId: '1', product, baseline, api: async () => assert.fail('无效备注不能提交') })
+  row.edit(next => ({ ...next, remark: draft.remark + '字', freight: { value: '1' } }))
+  assert.equal(await row.save(), false)
+  assert.match(row.getSnapshot().errors.remark, /200 个 UTF-16/)
+  assert.equal(row.getSnapshot().draft.remark, draft.remark + '字')
 })

@@ -1144,14 +1144,15 @@
 .policy-grid-toolbar h2 { font-size: 1rem; }
 .policy-grid-toolbar p { margin: 0.25rem 0 0; font-size: 0.8125rem; }
 .policy-grid-scroll { min-inline-size: 0; max-inline-size: 100%; overflow-x: auto; }
-.policy-grid { table-layout: fixed; min-inline-size: 55rem; }
+.policy-grid { table-layout: fixed; min-inline-size: 63rem; }
 .policy-col-index { width: 3rem; }
-.policy-col-code { width: 9%; }
-.policy-col-model { width: 9%; }
+.policy-col-code { width: 7%; }
+.policy-col-model { width: 7%; }
 .policy-col-unit { width: 3rem; }
 .policy-col-rebate { width: 12rem; }
 .policy-col-gift { width: 9.5rem; }
 .policy-col-freight { width: 6.25rem; }
+.policy-col-remark { width: 8rem; }
 .policy-col-status { width: 5.5rem; }
 .policy-col-action { width: 7.25rem; }
 .policy-grid th, .policy-grid td { padding: 0.375rem 0.5rem; overflow-wrap: anywhere; vertical-align: middle; }
@@ -1172,6 +1173,13 @@
   text-align: end;
   font-variant-numeric: tabular-nums;
 }
+.policy-grid td[data-label="备注"] textarea {
+  display: block;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 2.25rem;
+  padding: 0.25rem 0.375rem;
+}
 .policy-grid .policy-grid-actions .actions { gap: 0.25rem 0.5rem; }
 .policy-grid-actions .text-button { font-size: inherit; min-block-size: 2rem; }
 .policy-grid-actions .text-button:first-child:not(:disabled) { font-weight: 700; }
@@ -1181,7 +1189,7 @@
 .policy-grid-extra pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .policy-grid-details { display: grid; gap: 0.75rem; min-inline-size: 0; padding: 0.5rem; }
 .policy-grid-pagination { justify-content: flex-end; padding: 0.75rem var(--card-space); font-size: 0.8125rem; }
-@media (max-width: 65rem) {
+@media (max-width: 81rem) {
   .policy-grid-scroll { overflow: visible; }
   .policy-grid, .policy-grid tbody { display: block; min-inline-size: 0; }
   .policy-grid colgroup { display: none; }
@@ -1208,8 +1216,9 @@
   .policy-grid td[data-label="返利"] .policy-grid-value { align-items: stretch; flex-direction: column; }
   .policy-grid td[data-label="返利"] select { flex: auto; }
   .policy-grid td[data-label="搭赠"] { grid-area: 5 / 1 / auto / -1; }
-  .policy-grid td[data-label="状态"] { grid-area: 6 / 1; }
-  .policy-grid .policy-grid-actions { grid-area: 6 / 2; }
+  .policy-grid td[data-label="备注"] { grid-area: 6 / 1 / auto / -1; }
+  .policy-grid td[data-label="状态"] { grid-area: 7 / 1; }
+  .policy-grid .policy-grid-actions { grid-area: 7 / 2; }
 }
 @media (max-width: 47.99rem) {
   .rg-source > div { grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }

@@ -107,6 +107,7 @@ test('P2-1 page preview latch freezes all unified rule inputs, not only the impo
   assert.match(row, /aria-label="红糖馒头 正常返利（%）"[^>]*disabled=""/)
   assert.match(row, /aria-label="红糖馒头 搭赠购买数量"[^>]*disabled=""/)
   assert.match(row, /aria-label="红糖馒头 每单位运费（元）"[^>]*disabled=""/)
+  assert.match(row, /aria-label="红糖馒头 备注"[^>]*disabled=""/)
 })
 
 test('P1-3 parent import refresh signals auxiliary/general lists without advancing unified editor generation', () => {
@@ -1795,6 +1796,11 @@ test('商品明细直接编辑简单规则，组合规则留在同一行的详�
   const unitSpecific = ui.renderPolicyGridRow({ unitSpecific: true })
   assert.match(unitSpecific, /data-label="返利"><span>1 条<\/span>/)
   assert.doesNotMatch(unitSpecific, /正常返利（|返利方式/)
+  const remarkOnly = ui.renderPolicyGridRow({ unconfigured: true, freight: null,
+    remark: { customer_id: 1, product_id: 2, remark: '季度结算', version: 'v1' } })
+  assert.match(remarkOnly, /<td data-label="备注"><textarea[^>]*aria-label="红糖馒头 备注"[^>]*aria-describedby="contract-remark-hint"[^>]*>季度结算<\/textarea>/)
+  assert.match(remarkOnly, /已设备注/)
+  assert.doesNotMatch(remarkOnly, /移除空行/)
   assert.match(row, /aria-label="红糖馒头 搭赠购买数量"/)
   assert.match(row, /aria-label="红糖馒头 每单位运费（元）"[^>]*value="0.00"/)
   assert.match(ui.renderPolicyGridRow({ complex: true }), /2 条/)

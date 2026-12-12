@@ -1,5 +1,5 @@
 import { blankGiftTier, createPolicyEditor, diffPolicy, policySnapshot, rebateForm } from './policy-editor-state.js'
-import { readPolicySnapshot } from './use-policy-editor.js'
+import { isPolicyRemark, readPolicyRemarks, readPolicySnapshot } from './use-policy-editor.js'
 import { POLICY_ACCESS } from './session-refresh.js'
 
 export async function readCustomerPolicyRows(api, customerId, signal) {
@@ -18,15 +18,16 @@ export async function readCustomerPolicyRows(api, customerId, signal) {
     } while (offset != null && !signal?.aborted)
     return rates
   }
-  const [rebates, gifts, freight] = await Promise.all([
+  const [rebates, gifts, freight, remarks] = await Promise.all([
     read('/admin/rebate-rules?scope=customer_product'), read('/admin/gift-rules?scope=customer'), readFreight(),
+    readPolicyRemarks(api, customerId, null, signal),
   ])
   if (!Array.isArray(rebates) || !Array.isArray(gifts)) throw new Error('商品规则读取结果不完整，请重试。')
   const rows = new Map()
   function add(rule, update) {
     if (String(rule.customer_id) !== String(customerId) || !rule.product_id) return
     const id = String(rule.product_id)
-    if (!rows.has(id)) rows.set(id, { product: { id, label: rule.product_name }, baseline: policySnapshot({ freight: null }) })
+    if (!rows.has(id)) rows.set(id, { product: { id, label: rule.product_name }, baseline: policySnapshot({ freight: null, remark: null }) })
     const row = rows.get(id)
     if (!row.product.label && rule.product_name) row.product.label = rule.product_name
     update(row, rule)
@@ -34,6 +35,7 @@ export async function readCustomerPolicyRows(api, customerId, signal) {
   for (const rule of rebates) add(rule, row => row.baseline.rebates.push(rule))
   for (const rule of gifts) add(rule, row => { row.baseline.gift = rule })
   for (const rate of freight) add(rate, row => { row.baseline.freight = rate.unit_cents; row.product.code = rate.product_code })
+  for (const remark of remarks) add(remark, row => { row.baseline.remark = remark })
   return new Map([...rows].sort(([left], [right]) => Number(left) - Number(right)))
 }
 
@@ -45,10 +47,12 @@ export function createCustomerPolicyRow({ api, customerId, product, baseline, va
     async write(body) {
       const response = await api('/admin/customer-policies/' + customerId,
         { product_id: Number(product.id), ...body }, 'PUT', POLICY_ACCESS)
+      const remarkMatches = !body.remark ? response?.remark === undefined : body.remark.text === null ? response?.remark === null :
+        isPolicyRemark(response?.remark, customerId, product.id) && response.remark.remark === body.remark.text
       if (String(response?.customer_id) !== String(customerId) || String(response?.product_id) !== product.id ||
         response.rebates?.length !== (body.rebates?.length ?? 0) ||
         (body.gift && (body.gift.op === 'delete' ? response.gift !== null : !response.gift)) ||
-        (body.freight && response.freight?.unit_cents !== body.freight.unit_cents)) {
+        (body.freight && response.freight?.unit_cents !== body.freight.unit_cents) || !remarkMatches) {
         throw new Error('保存读回结果不完整或坐标不匹配，请核对最新规则。')
       }
       return response

@@ -817,12 +817,13 @@ export function renderProductPolicyEditor(guard = null, baseline = { rebates: po
     api={api} useResource={okResource([])} onOpenFreightTab={() => {}} />)
 }
 
-export function renderPolicyGridRow({ busy = false, complex = false, unconfigured = false, unitSpecific = false, product = policyProduct } = {}) {
+export function renderPolicyGridRow({ busy = false, complex = false, unconfigured = false, unitSpecific = false,
+  product = policyProduct, remark = null, freight = 0 } = {}) {
   const rebates = unconfigured ? [] : complex ? policyRebates : policyRebates.slice(0, 1)
   const baseline = { rebates: unitSpecific ? rebates.map(rule => ({ ...rule, unit_id: 368 })) : rebates,
-    gift: complex ? policyGift : null, freight: 0 }
+    gift: complex ? policyGift : null, freight, remark }
   return renderToString(<table><tbody><PolicyGridRow number={1} product={product} model="400g"
-    state={createPolicyState('1/product/2', 0, baseline)} busy={busy} /></tbody></table>)
+    state={createPolicyState('1/product/2', 0, baseline)} busy={busy} remarkHintId="contract-remark-hint" /></tbody></table>)
 }
 
 export function renderFreightPolicyUnknown() {

@@ -11,6 +11,7 @@ export const coordinate = row => String(Number(row.type_id) || 1) + ':' + (row.u
 export const stamp = rule => rule?.id == null ? null : { id: rule.id, version: rule.version, updated_at: rule.updated_at }
 const numberId = value => value == null || value === '' ? null : Number(value)
 const integer = value => /^\d+$/.test(String(value ?? '').trim()) ? Number(value) : NaN
+const remarkText = value => String(value ?? '').trim() || null
 export function moneyCents(value) {
   const text = String(value ?? '').trim()
   if (!text) return null
@@ -82,13 +83,14 @@ export function normalizeRebateDrafts(rules, rows) {
   }
   return { byCoordinate, placeholders, duplicates, businessRows }
 }
-export function policySnapshot({ rebates = [], gift = null, freight = undefined } = {}) {
-  return copy({ rebates, gift, freight })
+export function policySnapshot({ rebates = [], gift = null, freight = undefined, remark } = {}) {
+  return copy({ rebates, gift, freight, ...(remark !== undefined && { remark }) })
 }
 export function policyDraft(snapshot) {
   return { rebates: snapshot.rebates.map(rule => rebateForm(rule)),
     gift: { state: snapshot.gift ? 'present' : 'absent', form: giftForm(snapshot.gift) },
-    freight: { value: snapshot.freight == null ? '' : (snapshot.freight / 100).toFixed(2) } }
+    freight: { value: snapshot.freight == null ? '' : (snapshot.freight / 100).toFixed(2) },
+    ...(snapshot.remark !== undefined && { remark: snapshot.remark?.remark ?? '' }) }
 }
 
 /** Only this diff determines writes, summaries and dirty. Raw invalid input is never coerced to zero. */
@@ -132,7 +134,14 @@ export function diffPolicy(baseline, draft) {
   else if (cents !== null && cents > 1_000_000) errors.freight = '每单位运费须为 0 至 10000 元。'
   else if (cents !== null && cents !== baseline.freight) freight = { expected_unit_cents: baseline.freight, unit_cents: cents }
   if (!raw && baseline.freight != null) rawDirty = true
-  const body = { ...(rebates.length ? { rebates } : {}), ...(gift ? { gift } : {}), ...(freight ? { freight } : {}) }
+  let remark
+  if (baseline.remark !== undefined) {
+    const text = remarkText(draft.remark)
+    if ((text?.length ?? 0) > 200) errors.remark = '备注最多 200 个 UTF-16 单元，部分字符（如表情）占两个。'
+    if (text !== (baseline.remark?.remark ?? null)) remark = { expected_version: baseline.remark?.version ?? null, text }
+  }
+  const body = { ...(rebates.length ? { rebates } : {}), ...(gift ? { gift } : {}), ...(freight ? { freight } : {}),
+    ...(remark ? { remark } : {}) }
   const empty = !Object.keys(body).length
   return { body, targets, errors, empty, dirty: rawDirty || !empty || !!Object.keys(errors).length }
 }
@@ -210,6 +219,15 @@ export function reconcilePolicy(B, D, S) {
       items.push(describe('freight', S.freight === B.freight ? 'pending' : 'conflict', B.freight, cents, S.freight))
     }
   }
+  const originalRemark = B.remark?.remark ?? null, localRemark = remarkText(D.remark), latestRemark = S.remark?.remark ?? null
+  if (B.remark !== undefined && localRemark !== originalRemark) {
+    if (localRemark === latestRemark) items.push(describe('remark', 'saved', originalRemark, localRemark, latestRemark))
+    else {
+      draft.remark = D.remark
+      const kind = B.remark?.version === S.remark?.version ? 'pending' : 'conflict'
+      items.push(describe('remark', kind, originalRemark, localRemark, latestRemark))
+    }
+  }
   const baseline = copy(S), diff = diffPolicy(baseline, draft)
   return { baseline, draft, items, diff }
 }
@@ -266,6 +284,10 @@ export function policyEditorReducer(state, action) {
     if (action.response.freight) {
       baseline.freight = action.response.freight.unit_cents ?? null
       draft.freight = policyDraft(baseline).freight
+    }
+    if (Object.prototype.hasOwnProperty.call(action.response, 'remark')) {
+      baseline.remark = action.response.remark
+      draft.remark = baseline.remark?.remark ?? ''
     }
     return { ...state, phase: 'ready', baseline, draft, errors: {}, notice: '设置已保存，已更新服务端权威基线。' }
   }

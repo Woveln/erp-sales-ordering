@@ -42,7 +42,7 @@ function PolicyEditorStatus({ editor }) {
     {merged && <div className="inline-alert error" role="alert">
       <p>规则已变化或上次保存结果待核对。已读取最新值，请核对原值、本地输入和最新值。</p>
       <ul className="rg-diff-list">{merged.items.map(item => <li key={item.key}>
-        <strong>{item.key === 'gift' ? '客户商品搭赠' : item.key === 'freight' ? '每单位运费' : '返利 ' + item.key}</strong>：
+        <strong>{{ gift: '客户商品搭赠', freight: '每单位运费', remark: '备注' }[item.key] ?? '返利 ' + item.key}</strong>：
         {{ saved: '已落库', pending: '待保存', conflict: '冲突', gone: '服务端已删除', new: '待新增', deleteChanged: '删除最新版本' }[item.kind]}
         {' · '}{item.detail}<details><summary>查看原值、本地输入和最新值</summary>
           <pre>{JSON.stringify({ 原值: item.B, 本地输入: item.D, 最新值: item.S, 冲突字段: item.fields }, null, 2)}</pre></details>
@@ -235,7 +235,7 @@ export function ProductPolicyDetails({ customer, product, editor, locked, splitT
 
 const POLICY_PAGE_SIZE = 20
 const rowId = id => 'policy-item-' + id
-const presentRule = baseline => baseline.rebates.length > 0 || baseline.gift || baseline.freight != null
+const presentRule = baseline => baseline.rebates.length > 0 || baseline.gift || baseline.freight != null || baseline.remark != null
 
 function productIdentity(product) {
   const separator = product.detail?.lastIndexOf(' · ') ?? -1
@@ -284,7 +284,7 @@ function useVisibleProductDetails(api, customerId, ids) {
   return choices
 }
 
-export function PolicyGridRow({ number, product, model, state, busy, expanded, rebateScopeHintId, onToggle, onEdit, onSave, onRemove }) {
+export function PolicyGridRow({ number, product, model, state, busy, expanded, rebateScopeHintId, remarkHintId, onToggle, onEdit, onSave, onRemove }) {
   const { baseline, draft } = state
   const diff = diffPolicy(baseline, draft)
   const locked = busy || state.phase !== 'ready'
@@ -298,7 +298,7 @@ export function PolicyGridRow({ number, product, model, state, busy, expanded, r
   const foldedState = statuses.some(status => status !== statuses[0]) ? '状态混合' : statuses[0]
   const status = state.phase === 'conflict' ? '待核对' : state.phase === 'saving' ? '保存中' :
     state.phase === 'rechecking' ? '读取中' : Object.keys(state.errors).length ? '有错误' :
-    diff.dirty ? '未保存' : foldedState ?? (baseline.freight != null ? '已设运费' : '未设置')
+    diff.dirty ? '未保存' : foldedState ?? (baseline.freight != null ? '已设运费' : baseline.remark ? '已设备注' : '未设置')
   const label = identity.label
   const giftSummary = draft.gift.state === 'deleted' ? '待删除' : draft.gift.form.no_auto_gift ? '不自动搭赠' :
     draft.gift.form.tiers.length + ' 档' + (draft.gift.form.tiers.some(tier => tier.split?.length) ? ' · 含拆分' : '')
@@ -334,8 +334,11 @@ export function PolicyGridRow({ number, product, model, state, busy, expanded, r
       aria-label={label + ' 每单位运费（元）'} placeholder="未设" disabled={locked} value={freightValue}
       onChange={event => { const value = event.target.value; onEdit(next => ({ ...next, freight: { value } })) }}
       onBlur={() => { if (!freightValue.trim() && baseline.freight != null) onEdit(next => ({ ...next, freight: policyDraft(baseline).freight })) }} /></td>
+    <td data-label="备注"><textarea rows={1} aria-label={label + ' 备注'} aria-describedby={remarkHintId}
+      aria-invalid={state.errors.remark ? true : undefined} placeholder="未设" disabled={locked} value={draft.remark ?? ''}
+      onChange={event => { const remark = event.target.value; onEdit(next => ({ ...next, remark })) }} /></td>
     <td data-label="状态"><span className={'badge ' + (Object.keys(state.errors).length || state.latest ? 'source-error' :
-      diff.dirty ? 'source-inactive' : status === '生效中' || status === '已设运费' ? 'source-active' : 'source-none')}>{status}</span></td>
+      diff.dirty ? 'source-inactive' : ['生效中', '已设运费', '已设备注'].includes(status) ? 'source-active' : 'source-none')}>{status}</span></td>
     <td className="policy-grid-actions"><div className="actions">
       <button type="button" className="text-button" disabled={locked || (!diff.dirty && diff.empty)} onClick={onSave}
         aria-label={'保存 ' + label}>保存</button>
@@ -360,6 +363,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
   const [expanded, setExpanded] = useState(null)
   const [locate, setLocate] = useState(null)
   const rebateScopeHintId = useId()
+  const remarkHintId = useId()
   const splitTypes = useGiftSplitTypes(api)
   latestSplit.current = splitTypes
   const sourceKey = refreshKey + sourceRevision
@@ -389,7 +393,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
       pendingProduct.current = null
       if (seed && !next.has(String(seed.id))) {
         const product = { ...seed, id: String(seed.id) }
-        next.set(product.id, attach(product, policySnapshot({ freight: null })))
+        next.set(product.id, attach(product, policySnapshot({ freight: null, remark: null })))
       }
       rows.current = next
       setPage(0)
@@ -438,7 +442,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
     const product = { ...choice, id: String(choice.id) }
     const existing = rows.current.get(product.id)
     if (existing) existing.product = product
-    else rows.current = new Map([[product.id, attach(product, policySnapshot({ freight: null }))], ...rows.current])
+    else rows.current = new Map([[product.id, attach(product, policySnapshot({ freight: null, remark: null }))], ...rows.current])
     setExpanded(null)
     setLocate(product.id)
     publish()
@@ -463,6 +467,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
       <div className="policy-grid-toolbar">
         <div><h2 id="policy-grid-title">商品明细</h2><p className="muted">全部商品返利：{allRebateLabel}　·　{items.length} 项商品</p>
           {visible.length > 0 && <p id={rebateScopeHintId} className="muted">快捷定额按实际销售单位计，适用全部单位。指定单位请展开本行设置。</p>}
+          {visible.length > 0 && <p id={remarkHintId} className="muted">命中返利或搭赠时，商品备注随开单备注上传至智邦合同表头。清空后保存可移除备注。</p>}
         </div>
         <CatalogSelect useResource={useResource} kind="products" label="添加或定位商品" disabled={blocked} onChange={addProduct} />
       </div>
@@ -471,9 +476,9 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
       {!loadState.loading && !loadState.error && !items.length && <EmptyState title="该客户暂无商品设置"
         hint="搜索添加商品后可逐行设置返利、搭赠和运费。" />}
       {visible.length > 0 && <div className="policy-grid-scroll"><table className="policy-grid" role="table" aria-label="客户商品明细">
-        <colgroup>{['index', 'code', 'name', 'model', 'unit', 'rebate', 'gift', 'freight', 'status', 'action'].map(column =>
+        <colgroup>{['index', 'code', 'name', 'model', 'unit', 'rebate', 'gift', 'freight', 'remark', 'status', 'action'].map(column =>
           <col key={column} className={'policy-col-' + column} />)}</colgroup>
-        <thead role="rowgroup"><tr role="row">{['行号', '编码', '商品名称', '规格', '单位', '返利', '搭赠', '每单位运费（元）', '状态', '行操作'].map(title =>
+        <thead role="rowgroup"><tr role="row">{['行号', '编码', '商品名称', '规格', '单位', '返利', '搭赠', '每单位运费（元）', '备注', '状态', '行操作'].map(title =>
           <th scope="col" role="columnheader" key={title}>{title}</th>)}</tr></thead>
         <tbody role="rowgroup">{visible.map(({ product: original, controller }, index) => {
           const product = { ...original, ...details.get(original.id), id: original.id }
@@ -493,10 +498,10 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
           const feedback = state.phase !== 'ready' || state.notice || Object.keys(state.errors).length > 0
           return <Fragment key={product.id}>
             <PolicyGridRow number={visiblePage * POLICY_PAGE_SIZE + index + 1} product={product} model={product.model}
-              busy={blocked} state={state} expanded={isOpen} rebateScopeHintId={rebateScopeHintId} onEdit={edit} onSave={save}
+              busy={blocked} state={state} expanded={isOpen} rebateScopeHintId={rebateScopeHintId} remarkHintId={remarkHintId} onEdit={edit} onSave={save}
               onToggle={() => setExpanded(isOpen ? null : product.id)}
               onRemove={() => { controller.dispose(); rows.current.delete(product.id); if (isOpen) setExpanded(null); publish() }} />
-            {(feedback || isOpen) && <tr className="policy-grid-extra" role="row"><td role="cell" colSpan={10}>
+            {(feedback || isOpen) && <tr className="policy-grid-extra" role="row"><td role="cell" colSpan={11}>
               <PolicyEditorStatus editor={editor} />
               {isOpen && <div id={rowId(product.id) + '-details'} className="policy-grid-details">
                 <ProductPolicyDetails customer={customer} product={product} editor={editor} locked={blocked || state.phase !== 'ready'}
