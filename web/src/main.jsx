@@ -126,6 +126,7 @@ function manualRequest(path, options) {
   })
 }
 
+
 async function api(path, data, method = data === undefined ? 'GET' : 'POST', options = {}) {
   const epoch = sessionController?.getSnapshot().epoch
   return sessionFetch(path, {
