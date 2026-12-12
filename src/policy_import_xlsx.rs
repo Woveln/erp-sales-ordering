@@ -20,6 +20,10 @@ const MAX_XLSX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_XML_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: u64 = 32 * 1024 * 1024;
 static PARSERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+#[path = "policy_import_xlsx_formats.rs"]
+mod formats;
+#[cfg(test)]
+use formats::numeric;
 
 pub(crate) async fn template_xlsx(
     _: batch::ImportAccount,
@@ -179,6 +183,9 @@ fn template_bytes(types: &[String]) -> Result<Vec<u8>> {
         "返利启用、搭赠启用可选是/否，空白沿用已有状态，新规则默认启用。日期填写YYYY-MM-DD，截止日含当天；填写不限以清除已有日期。",
         "自动搭赠安排：按本页档位赠送/不自动搭赠；赠送方式：达标只赠一次/每满门槛赠一次；次数上限填整数或不限。",
         "编号列已设文本以保留前导零；请勿先按数字输入长编号。不得包含公式、合并单元格或换行，公式请复制并粘贴为值。",
+        "仅支持常规数字、单个实际百分号、明确日历日期和文本格式，分段格式按实际数值选段；条件格式、隐藏值、缩放、分数和未知地区格式请改为文本。",
+        "时间和累计时长不可作为金额、比例或日期导入。日期时间只接受午夜整日；日期列普通数字会拒绝，请填写YYYY-MM-DD文本。",
+        "名称、单位及选项请用文本；数量和次数须为整数，启用可填是/否或数字0/1。数字编号最多15位且非负，纯零补位最多100位。",
         "文件最大2 MiB，解压内容最大32 MiB、单个文件8 MiB，最多256个内部文件；转换CSV最大512 KiB，最多1000数据行。",
         "上传只转换，不保存规则。须继续预检并确认；覆盖范围、单位、档位和日期以原有CSV预检结果为准。",
         "虚构示例页仅说明填法，不会被导入。请勿将模拟名称当作真实档案。",
@@ -425,20 +432,9 @@ fn convert(bytes: &[u8]) -> Result<String> {
         "<styleSheet/>".into()
     };
     let styles_doc = document(&styles_xml)?;
-    let styles: Vec<_> = styles_doc
-        .descendants()
-        .find(|node| node.has_tag_name("cellXfs"))
-        .into_iter()
-        .flat_map(|node| node.children().filter(|node| node.has_tag_name("xf")))
-        .map(|node| {
-            node.attribute("numFmtId")
-                .unwrap_or("0")
-                .parse::<u32>()
-                .map_err(|_| invalid())
-        })
-        .collect::<Result<_>>()?;
     let sheet_xml = xml(&mut archive, &path)?;
     let sheet = document(&sheet_xml)?;
+    let mut styles = formats::Styles::new(&styles_doc, &sheet, names.contains("xl/styles.xml"));
     if sheet
         .descendants()
         .any(|node| node.has_tag_name("mergeCell"))
@@ -474,24 +470,6 @@ fn convert(bytes: &[u8]) -> Result<String> {
             return Err(cell_error(row, column, "不支持公式，请复制并粘贴为值"));
         }
         let raw = child_text(cell, "v");
-        let style = cell
-            .attribute("s")
-            .map(|value| value.parse::<usize>().map_err(|_| invalid()))
-            .transpose()?;
-        let format_id = match style {
-            Some(index) => *styles.get(index).ok_or_else(invalid)?,
-            None => 0,
-        };
-        let custom_format = styles_doc
-            .descendants()
-            .find(|node| {
-                node.has_tag_name("numFmt")
-                    && node
-                        .attribute("numFmtId")
-                        .and_then(|id| id.parse::<u32>().ok())
-                        == Some(format_id)
-            })
-            .and_then(|node| node.attribute("formatCode"));
         let mut value = match cell.attribute("t").unwrap_or("n") {
             "s" => strings
                 .get(
@@ -507,13 +485,21 @@ fn convert(bytes: &[u8]) -> Result<String> {
                     .strip_suffix("T00:00:00")
                     .or_else(|| raw.strip_suffix("T00:00:00Z"))
                     .unwrap_or(&raw);
+                if day.len() != 10 || day.starts_with('-') {
+                    return Err(cell_error(
+                        row,
+                        column,
+                        "日期须为YYYY-MM-DD且不含时间，请改用文本填写",
+                    ));
+                }
                 NaiveDate::parse_from_str(day, "%Y-%m-%d")
                     .map_err(|_| cell_error(row, column, "日期须为YYYY-MM-DD且不含时间"))?
                     .to_string()
             }
             "n" if raw.is_empty() => String::new(),
-            "n" => numeric(&raw, column, format_id, custom_format, date1904)
-                .ok_or_else(|| cell_error(row, column, "数字、日期或格式有歧义，请改用文本填写"))?,
+            "n" => styles
+                .convert(cell, parent, column, &raw, date1904)
+                .map_err(|message| cell_error(row, column, message))?,
             _ => {
                 return Err(cell_error(
                     row,
@@ -575,64 +561,6 @@ fn convert(bytes: &[u8]) -> Result<String> {
         return Err(Error::bad("Excel 转换后的 CSV 最大 512 KiB，请分批导入"));
     }
     String::from_utf8(csv).map_err(|_| invalid())
-}
-
-fn numeric(
-    raw: &str,
-    column: usize,
-    format_id: u32,
-    format: Option<&str>,
-    date1904: bool,
-) -> Option<String> {
-    if format.is_some_and(|format| {
-        format.contains('%') && (format.contains('"') || format.contains('\\'))
-    }) {
-        return None;
-    }
-    let percent = matches!(format_id, 9 | 10) || format.is_some_and(|format| format.contains('%'));
-    let date = matches!(format_id, 14..=17 | 22 | 27..=36 | 50..=58)
-        || format.is_some_and(|format| {
-            let lower = format.to_ascii_lowercase();
-            lower.contains('y') && lower.contains('d')
-        });
-    if percent {
-        return (column == 4).then(|| decimal(raw, 2)).flatten();
-    }
-    if date {
-        if !matches!(column, 17 | 18 | 25 | 26) {
-            return None;
-        }
-        let serial = decimal(raw, 0)?.parse::<i64>().ok()?;
-        if !(0..=2_958_465).contains(&serial) || (!date1904 && serial == 60) {
-            return None;
-        }
-        let base = if date1904 {
-            NaiveDate::from_ymd_opt(1904, 1, 1)?
-        } else {
-            NaiveDate::from_ymd_opt(1899, 12, 31)?
-        };
-        let days = if !date1904 && serial > 60 {
-            serial - 1
-        } else {
-            serial
-        };
-        return Some(base.checked_add_signed(Duration::days(days))?.to_string());
-    }
-    let number = decimal(raw, 0)?;
-    if matches!(column, 9 | 10 | 12) {
-        if number.contains('.') || number.trim_start_matches('-').len() > 15 {
-            return None;
-        }
-        if let Some(format) =
-            format.filter(|format| !format.is_empty() && format.bytes().all(|byte| byte == b'0'))
-        {
-            return Some(format!("{number:0>width$}", width = format.len().min(100)));
-        }
-        if !matches!(format_id, 0 | 1 | 49) && format != Some("General") && format != Some("@") {
-            return None;
-        }
-    }
-    Some(number)
 }
 
 #[cfg(test)]

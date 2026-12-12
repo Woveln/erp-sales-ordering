@@ -235,6 +235,8 @@ fn numeric_formats_do_not_silently_round_or_drop_zeroes() {
     );
     assert_eq!(numeric("1234567890123456", 9, 0, None, false), None);
     assert_eq!(numeric("12", 9, 164, Some("000-000"), false), None);
+    assert_eq!(numeric("12", 9, 164, Some(r"000\-000"), false), None);
+    assert_eq!(numeric("12", 9, 164, Some("000\"-\"000"), false), None);
 }
 
 #[test]
@@ -284,4 +286,236 @@ fn reads_iso_dates_and_bounds_repeated_shared_string_expansion() {
             .message
             .contains("512 KiB")
     );
+}
+
+#[test]
+fn format_sections_follow_value_and_only_active_percent_scales() {
+    for code in [
+        "0.00;[Red]-0.00%",
+        "0.00;[RED]\\-0.00%",
+        "0.00;0\";y%\"",
+        "0.00;[Red]-0.00%;0;@",
+    ] {
+        assert_eq!(
+            numeric("0.25", 4, 164, Some(code), false).as_deref(),
+            Some("0.25"),
+            "{code}"
+        );
+    }
+    for (raw, code, expected) in [
+        ("0.25", "0.00%;[Red]-0.00", "25"),
+        ("-0.25", "0.00;[Red]-0.00%", "-25"),
+        ("0", "0%;0;0.00", "0"),
+        ("-0", "0%;0;0.00", "0"),
+        ("2.5", "0.00", "2.5"),
+        ("0.025", "0.0%", "2.5"),
+        ("1.2345", "#,##0.00", "1.2345"),
+    ] {
+        assert_eq!(
+            numeric(raw, 4, 164, Some(code), false).as_deref(),
+            Some(expected),
+            "{code}"
+        );
+    }
+    for code in [
+        "[>=1]0%;0",
+        r"0\%",
+        "0\"%\"",
+        "0%%",
+        "0;;",
+        "\"incomplete",
+        "0;0;0;@;0",
+        "0,",
+        "# ?/?",
+        "0元",
+        "yyyy-mm-dd%",
+        "0[Unknown]",
+    ] {
+        let raw = if code == "0;;" { "-1" } else { "0.25" };
+        assert_eq!(numeric(raw, 4, 164, Some(code), false), None, "{code}");
+    }
+    for column in [3, 8, 5, 9, 17] {
+        assert_eq!(numeric("0.25", column, 9, None, false), None);
+    }
+}
+
+#[test]
+fn finite_formats_enforce_column_types_dates_and_identifiers() {
+    for column in [17, 18, 25, 26] {
+        for id in [14, 15, 16, 17, 22] {
+            assert_eq!(
+                numeric("61", column, id, None, false).as_deref(),
+                Some("1900-03-01")
+            );
+        }
+        for code in [
+            "yyyy-mm-dd",
+            "yyyy/mm/dd",
+            "yyyy\"年\"m\"月\"d\"日\"",
+            "m/d",
+            "mmm-yy",
+            r"yyyy\-mm\-dd",
+            "yyyy-mm-dd hh:mm:ss",
+        ] {
+            assert_eq!(
+                numeric("61", column, 164, Some(code), false).as_deref(),
+                Some("1900-03-01"),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            numeric("59", column, 14, None, false).as_deref(),
+            Some("1900-02-28")
+        );
+        assert_eq!(
+            numeric("2958465", column, 14, None, false).as_deref(),
+            Some("9999-12-31")
+        );
+        assert_eq!(
+            numeric("2957003", column, 14, None, true).as_deref(),
+            Some("9999-12-31")
+        );
+        for raw in ["0", "60", "2958466", "61.5"] {
+            assert_eq!(numeric(raw, column, 14, None, false), None, "{raw}");
+        }
+        assert_eq!(numeric("2957004", column, 14, None, true), None);
+        assert_eq!(numeric("61", column, 0, None, false), None);
+    }
+    for column in [3, 4, 5, 8, 16, 17] {
+        for id in [18, 19, 20, 21, 32, 33, 45, 46, 47] {
+            for raw in ["0.5", "1"] {
+                assert_eq!(numeric(raw, column, id, None, false), None, "{id} {column}");
+            }
+        }
+        for code in ["h:mm", "mm:ss", "[h]:mm", "h:mm AM/PM", "[m]", "[s]"] {
+            assert_eq!(numeric("1", column, 164, Some(code), false), None, "{code}");
+        }
+    }
+    for column in [9, 10, 12] {
+        for (raw, code, expected) in [
+            ("12", "00000", "00012"),
+            ("0", "000", "000"),
+            ("123456789012345", "General", "123456789012345"),
+        ] {
+            assert_eq!(
+                numeric(raw, column, 164, Some(code), false).as_deref(),
+                Some(expected)
+            );
+        }
+        for raw in ["-1", "1.2", "1234567890123456"] {
+            assert_eq!(numeric(raw, column, 0, None, false), None);
+        }
+        assert_eq!(
+            numeric("1", column, 164, Some(&"0".repeat(101)), false),
+            None
+        );
+    }
+    for column in [0, 1, 2, 7, 11, 13, 14, 15, 19, 20, 21, 22] {
+        assert_eq!(numeric("12", column, 0, None, false), None);
+    }
+    for column in [5, 6, 23] {
+        assert_eq!(
+            numeric("12", column, 49, None, false).as_deref(),
+            Some("12")
+        );
+        assert_eq!(numeric("1.5", column, 0, None, false), None);
+    }
+    for column in [16, 24] {
+        for raw in ["0", "1"] {
+            assert_eq!(numeric(raw, column, 0, None, false).as_deref(), Some(raw));
+        }
+        assert_eq!(numeric("2", column, 0, None, false), None);
+    }
+    assert_eq!(numeric("0.5", 8, 0, None, false).as_deref(), Some("0.5"));
+    assert_eq!(numeric("1", 8, 999, None, false), None);
+    assert_eq!(numeric("1", 8, 14, None, false), None);
+    assert_eq!(numeric("0.025", 4, 10, None, false).as_deref(), Some("2.5"));
+}
+
+fn styles_fixture(
+    styles: &str,
+    sheet_prefix: &str,
+    row_attributes: &str,
+    cell_attributes: &str,
+) -> Vec<u8> {
+    let bytes = workbook().save_to_buffer().unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    let sheet = xml(&mut archive, "xl/worksheets/sheet1.xml").unwrap();
+    let sheet = sheet.replace("<sheetData>",&format!("{sheet_prefix}<sheetData>")).replace("</sheetData>",&format!("<row r=\"7\" {row_attributes}><c r=\"E7\" {cell_attributes}><v>0.25</v></c></row></sheetData>"));
+    rewrite(
+        &rewrite(&bytes, "xl/styles.xml", styles),
+        "xl/worksheets/sheet1.xml",
+        &sheet,
+    )
+}
+
+#[test]
+fn effective_styles_respect_cell_row_column_defaults_and_parent_flags() {
+    let styles = "<styleSheet><numFmts><numFmt numFmtId=\"164\" formatCode=\"General\"/><numFmt numFmtId=\"165\" formatCode=\"@\"/></numFmts><cellStyleXfs><xf numFmtId=\"9\"/></cellStyleXfs><cellXfs><xf numFmtId=\"164\"/><xf numFmtId=\"9\"/><xf numFmtId=\"165\"/><xf numFmtId=\"0\" applyNumberFormat=\"false\" xfId=\"0\"/></cellXfs><dxfs><dxf><numFmt numFmtId=\"164\" formatCode=\"0%\"/></dxf></dxfs></styleSheet>";
+    for (cols, row, cell, expected) in [
+        ("", "", "", "0.25"),
+        (
+            "<cols><col min=\"5\" max=\"5\" style=\"1\"/></cols>",
+            "",
+            "",
+            "25",
+        ),
+        (
+            "<cols><col min=\"5\" max=\"5\" style=\"1\"/></cols>",
+            "s=\"2\" customFormat=\"1\"",
+            "",
+            "0.25",
+        ),
+        (
+            "<cols><col min=\"5\" max=\"5\" style=\"1\"/></cols>",
+            "s=\"1\" customFormat=\"1\"",
+            "s=\"0\"",
+            "0.25",
+        ),
+        ("", "", "s=\"3\"", "25"),
+    ] {
+        let csv = convert(&styles_fixture(styles, cols, row, cell)).unwrap();
+        assert_eq!(&records(&csv)[5][4], expected);
+    }
+    for (style, cols, row, cell) in [
+        (styles, "", "", "s=\"99\""),
+        (
+            "<styleSheet><cellXfs><xf numFmtId=\"0\"/></cellXfs><cellXfs><xf numFmtId=\"9\"/></cellXfs></styleSheet>",
+            "",
+            "",
+            "",
+        ),
+        (
+            "<styleSheet><cellXfs><xf numFmtId=\"0\" applyNumberFormat=\"0\" xfId=\"99\"/></cellXfs></styleSheet>",
+            "",
+            "",
+            "",
+        ),
+        (
+            styles,
+            "<cols><col min=\"5\" max=\"5\" style=\"0\"/><col min=\"5\" max=\"6\" style=\"1\"/></cols>",
+            "",
+            "",
+        ),
+        (styles, "", "customFormat=\"1\"", ""),
+        (
+            "<styleSheet><cellXfs><xf numFmtId=\"164\"/></cellXfs></styleSheet>",
+            "",
+            "",
+            "",
+        ),
+        (
+            "<styleSheet><numFmts><numFmt numFmtId=\"164\" formatCode=\"0\"/><numFmt numFmtId=\"164\" formatCode=\"0%\"/></numFmts><cellXfs><xf numFmtId=\"164\"/></cellXfs></styleSheet>",
+            "",
+            "",
+            "",
+        ),
+    ] {
+        let error = convert(&styles_fixture(style, cols, row, cell)).unwrap_err();
+        assert!(
+            error.1.message.contains("第 7 行第 5 列（返利比例（%））"),
+            "{}",
+            error.1.message
+        );
+    }
 }

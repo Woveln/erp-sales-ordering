@@ -12,6 +12,8 @@ const TEST_ADMIN: &str = "tester";
 
 #[path = "policy_import_combined_http_tests.rs"]
 mod combined;
+#[path = "policy_import_xlsx_http_tests.rs"]
+mod xlsx_formats;
 
 fn account_request(
     method: axum::http::Method,
@@ -362,7 +364,7 @@ async fn xlsx_import_enforces_accounts_permissions_limits_and_existing_preview()
     }
     sheet.write_string(2, 0, "禾川商贸（演示）").unwrap();
     sheet.write_string(2, 1, "荞麦窝窝头").unwrap();
-    sheet.write_string(2, 2, "箱").unwrap();
+    sheet.write_string(2, 2, "全部单位").unwrap();
     sheet.write_number(2, 8, 0).unwrap();
     let valid = workbook.save_to_buffer().unwrap();
     for (bytes, expected, message) in [
@@ -395,6 +397,12 @@ async fn xlsx_import_enforces_accounts_permissions_limits_and_existing_preview()
             let csv = body["csv"].as_str().unwrap();
             let preview = preview(&router, &cookie, prefix, csv).await;
             assert_eq!(preview["rows"][0]["line"], 3, "{preview}");
+            assert_eq!(preview["issues"], json!([]), "{preview}");
+            assert!(preview["preview_token"].as_str().is_some(), "{preview}");
+            assert_eq!(
+                preview["impacts"][0]["new_state"]["unit_cents"], 0,
+                "{preview}"
+            );
             assert_eq!(counts(&db).await, (0, 0, 0, 0));
         } else {
             assert!(body["error"].as_str().unwrap().contains(message), "{body}");
