@@ -3752,6 +3752,10 @@ fn app_with_manuals(state: AppState, web: PathBuf, manuals: manual::Manuals) -> 
             "/api/admin/policy-import/{kind}/batches/{batch_id}",
             get(policy_import::batch_status),
         )
+        .route(
+            "/api/admin/policy-import/{kind}/batches/{batch_id}/close",
+            post(policy_import::close_batch),
+        )
         .route("/api/customers", get(customers))
         .route("/api/products", get(products))
         .route("/api/products/units", get(product_units))

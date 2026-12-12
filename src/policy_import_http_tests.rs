@@ -17,6 +17,14 @@ async fn get_receipt(router: &Router, cookie: &str, path: &str, id: &str) -> (St
     .await
 }
 
+async fn close_batch(router: &Router, cookie: &str, path: &str, id: &str) -> (StatusCode, Value) {
+    let request = Request::post(format!("{path}/batches/{id}/close"))
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap();
+    status_json(router.clone().oneshot(request).await.unwrap()).await
+}
+
 async fn status_json(response: Response) -> (StatusCode, Value) {
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -246,9 +254,13 @@ async fn gift_preview_replaces_entire_group_and_unchanged_skips_audit() {
         .await
         .unwrap();
     assert_eq!(stored.0, 2);
+    let mut expected_tiers = impact["new_tiers"].clone();
+    for tier in expected_tiers.as_array_mut().unwrap() {
+        tier.as_object_mut().unwrap().remove("gift_product");
+    }
     assert_eq!(
         serde_json::from_str::<Value>(&stored.1).unwrap(),
-        impact["new_tiers"]
+        expected_tiers
     );
 
     let unchanged = preview(&router, &cookie, GIFT_PATH, &gift_csv(&[10, 20])).await;
@@ -272,6 +284,48 @@ async fn gift_preview_replaces_entire_group_and_unchanged_skips_audit() {
         StatusCode::CONFLICT
     );
     assert_eq!(counts(&db).await, (0, 1, 2, 2));
+}
+
+#[tokio::test]
+async fn gift_preview_matches_every_old_tier_by_id_even_when_gift_is_absent_from_csv() {
+    let (router, cookie, db, _) = admin_app().await;
+    let tiers = json!([
+        {"buy_quantity":5, "gift_product_id":1, "gift_quantity":1, "label":"模拟仅出现在销售列"},
+        {"buy_quantity":10, "gift_product_id":3, "gift_quantity":1, "label":"模拟未出现在文件"},
+        {"buy_quantity":15, "gift_product_id":999, "gift_quantity":1, "label":"模拟缺档"}
+    ]);
+    sqlx::query(
+        "INSERT INTO gift_rules_v2(scope,customer_id,product_id,tiers_json,updated_at)
+         VALUES ('customer',1,1,?,'2026-12-01')",
+    )
+    .bind(tiers.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    let csv = gift_csv(&[20]);
+    let checked = preview(&router, &cookie, GIFT_PATH, &csv).await;
+    let impact = &checked["impacts"][0];
+    assert_eq!(impact["action"], "overwrite");
+    assert_eq!(
+        impact["old_tiers"][0]["gift_product"],
+        checked["rows"][0]["product"]
+    );
+    assert_eq!(
+        impact["old_tiers"][1]["gift_product"],
+        json!({"id":3,"code":"DEMO-003","name":"杂粮发糕"})
+    );
+    assert_eq!(impact["old_tiers"][2]["gift_product"], Value::Null);
+    assert_eq!(impact["old_tiers"][2]["gift_product_id"], 999);
+    assert_eq!(
+        impact["new_tiers"][0]["gift_product"],
+        checked["rows"][0]["gift_product"]
+    );
+    assert_eq!(counts(&db).await, (0, 1, 0, 0));
+    let stored: String = sqlx::query_scalar("SELECT tiers_json FROM gift_rules_v2")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), tiers);
 }
 
 #[tokio::test]
@@ -317,6 +371,286 @@ async fn concurrent_confirmations_only_apply_once_and_receipts_survive_reopen() 
         );
     }
     db.close().await;
+}
+
+#[tokio::test]
+async fn close_seals_only_selected_batch_and_survives_reopen() {
+    let file = TestDb::new();
+    let db = file.connect().await;
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (router, cookie, auth) = router_for(&db, Catalog::Demo).await;
+    let csv = category_csv(&[("模拟关闭", 3)]);
+    let checked = preview(&router, &cookie, REBATE_PATH, &csv).await;
+    let submit = confirmation(&csv, &checked);
+    let id = submit["batch_id"].as_str().unwrap();
+    let staff = session_cookie(&auth, "fixture-close-staff", false).await;
+    let other = session_cookie(&auth, "fixture-close-other", true).await;
+
+    assert_eq!(
+        get_receipt(&router, &cookie, REBATE_PATH, id).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        close_batch(&router, &staff, REBATE_PATH, id).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        close_batch(&router, &cookie, REBATE_PATH, "invalid")
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(counts(&db).await, (0, 0, 0, 0));
+    let closed = close_batch(&router, &cookie, REBATE_PATH, id).await;
+    assert_eq!(closed.0, StatusCode::OK);
+    assert_eq!(closed.1["batch_id"], id);
+    assert_eq!(closed.1["kind"], "rebate-rules");
+    assert_eq!(closed.1["status"], "rejected");
+    assert_eq!(closed.1["code"], "batch_closed");
+    assert_eq!(closed.1["issues"], json!([]));
+    for key in ["count", "created", "overwritten", "unchanged"] {
+        assert_eq!(closed.1[key], 0);
+    }
+    assert_eq!(close_batch(&router, &cookie, REBATE_PATH, id).await, closed);
+    assert_eq!(
+        get_receipt(&router, &other, REBATE_PATH, id).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        close_batch(&router, &other, GIFT_PATH, id).await.1["kind"],
+        "gift-rules"
+    );
+    assert_eq!(
+        close_batch(&router, &cookie, GIFT_PATH, id).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get_receipt(&router, &cookie, GIFT_PATH, id).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let gift = gift_csv(&[10]);
+    let gift_preview = preview(&router, &cookie, GIFT_PATH, &gift).await;
+    let mut wrong_kind = confirmation(&gift, &gift_preview);
+    wrong_kind["batch_id"] = json!(id);
+    let (status, body) = post(
+        &router,
+        &cookie,
+        &format!("{GIFT_PATH}/confirm"),
+        wrong_kind,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"].is_string(), "{body}");
+    assert_eq!(counts(&db).await, (0, 0, 0, 2));
+    db.close().await;
+    drop(router);
+
+    let db = file.connect().await;
+    let (router, cookie, _) = router_for(&db, Catalog::Demo).await;
+    assert_eq!(get_receipt(&router, &cookie, REBATE_PATH, id).await, closed);
+    assert_eq!(close_batch(&router, &cookie, REBATE_PATH, id).await, closed);
+    let (status, body) = post(
+        &router,
+        &cookie,
+        &format!("{REBATE_PATH}/confirm"),
+        submit.clone(),
+    )
+    .await;
+    assert_eq!((status, body), (StatusCode::CONFLICT, closed.1));
+    assert_eq!(counts(&db).await, (0, 0, 0, 2));
+    db.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_wins_while_confirmation_is_rechecking_directory() {
+    type CatalogGate = (
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+    static GATE: std::sync::Mutex<Option<CatalogGate>> = std::sync::Mutex::new(None);
+    let catalog = catalog::test_catalog(|path, _| {
+        if path.ends_with("/custom/list.asp") {
+            let gate = GATE.lock().unwrap().take();
+            if let Some((started, release)) = gate {
+                started.send(()).unwrap();
+                release
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+            return Ok((
+                StatusCode::OK,
+                json!({"source":{"table":{
+                    "cols":[{"id":"customer_id"},{"id":"customer_name"}],
+                    "rows":[[1,"模拟客户"]], "page":{"total":1}
+                }}}),
+            ));
+        }
+        assert!(path.ends_with("/product/billlist.asp"), "{path}");
+        Ok((
+            StatusCode::OK,
+            json!({"source":{"table":{
+                "cols":[{"id":"product_id"},{"id":"product_code"},{"id":"product_name"},{"id":"unit"}],
+                "rows":[[1,"FIXTURE-1","模拟商品","盒"]], "page":{"total":1}
+            }}}),
+        ))
+    });
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (router, cookie, _) = router_for(&db, catalog).await;
+    let csv =
+        format!("{REBATE_HEADER}\n客户指定商品,,,模拟客户,FIXTURE-1,,正常返利,成交额比例,3,是,,\n");
+    let checked = preview(&router, &cookie, REBATE_PATH, &csv).await;
+    let submit = confirmation(&csv, &checked);
+    assert!(submit["preview_token"].is_string(), "{checked}");
+    let id = submit["batch_id"].as_str().unwrap().to_owned();
+    let (started, reached_directory) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    *GATE.lock().unwrap() = Some((started, gate));
+    let running = tokio::spawn({
+        let router = router.clone();
+        let cookie = cookie.clone();
+        async move { post(&router, &cookie, &format!("{REBATE_PATH}/confirm"), submit).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), reached_directory)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        get_receipt(&router, &cookie, REBATE_PATH, &id).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let closed = close_batch(&router, &cookie, REBATE_PATH, &id).await;
+    assert_eq!(closed.0, StatusCode::OK);
+    assert_eq!(closed.1["code"], "batch_closed");
+    release.send(()).unwrap();
+    assert_eq!(running.await.unwrap(), (StatusCode::CONFLICT, closed.1));
+    assert_eq!(counts(&db).await, (0, 0, 0, 1));
+}
+
+#[tokio::test]
+async fn close_returns_committed_confirmation_even_while_response_is_pending() {
+    let (router, cookie, db, _) = admin_app().await;
+    let csv = gift_csv(&[10]);
+    let checked = preview(&router, &cookie, GIFT_PATH, &csv).await;
+    let submit = confirmation(&csv, &checked);
+    let id = submit["batch_id"].as_str().unwrap().to_owned();
+    let committed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let delayed = router.clone().layer(axum::middleware::from_fn({
+        let committed = committed.clone();
+        let release = release.clone();
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let committed = committed.clone();
+            let release = release.clone();
+            async move {
+                let response = next.run(request).await;
+                committed.notify_one();
+                release.notified().await;
+                response
+            }
+        }
+    }));
+    let running = tokio::spawn({
+        let cookie = cookie.clone();
+        async move { post(&delayed, &cookie, &format!("{GIFT_PATH}/confirm"), submit).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), committed.notified())
+        .await
+        .unwrap();
+    let closed = close_batch(&router, &cookie, GIFT_PATH, &id).await;
+    release.notify_one();
+    assert_eq!(closed, running.await.unwrap());
+    assert_eq!(closed.0, StatusCode::OK);
+    assert_eq!(closed.1["code"], "committed");
+    assert_eq!(get_receipt(&router, &cookie, GIFT_PATH, &id).await, closed);
+    assert_eq!(counts(&db).await, (0, 1, 1, 1));
+
+    let stale = confirmation(&csv, &checked);
+    let stale_id = stale["batch_id"].as_str().unwrap().to_owned();
+    let (status, rejection) = post(&router, &cookie, &format!("{GIFT_PATH}/confirm"), stale).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(rejection["code"], "preview_stale");
+    assert_eq!(
+        close_batch(&router, &cookie, GIFT_PATH, &stale_id).await,
+        (StatusCode::OK, rejection)
+    );
+    assert_eq!(counts(&db).await, (0, 1, 1, 2));
+}
+
+#[tokio::test]
+async fn preview_exposes_normalized_old_and_new_rule_state_for_rebates_and_gifts() {
+    let (router, cookie, db, _) = admin_app().await;
+    let rebate = category_csv(&[("模拟规则状态", 3)]);
+    let gift = gift_csv(&[10]);
+    let default_state = json!({"enabled":true,"starts_on":null,"ends_on":null});
+    let disabled = json!({"enabled":false,"starts_on":null,"ends_on":null});
+    let dated = json!({"enabled":true,"starts_on":"2028-01-01","ends_on":"2028-02-01"});
+    let extended = json!({"enabled":true,"starts_on":"2028-01-01","ends_on":"2028-03-01"});
+    let postponed = json!({"enabled":true,"starts_on":"2028-01-15","ends_on":"2028-02-01"});
+
+    for (path, enabled_csv) in [(REBATE_PATH, rebate), (GIFT_PATH, gift)] {
+        let default_csv = enabled_csv.replace(",是,,\n", ",,,\n");
+        let fresh = preview(&router, &cookie, path, &default_csv).await;
+        assert_eq!(fresh["impacts"][0]["action"], "create");
+        assert_eq!(fresh["impacts"][0]["old_state"], Value::Null);
+        assert_eq!(fresh["impacts"][0]["new_state"], default_state);
+        let confirm = format!("{path}/confirm");
+        assert_eq!(
+            post(
+                &router,
+                &cookie,
+                &confirm,
+                confirmation(&default_csv, &fresh)
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        let unchanged = preview(&router, &cookie, path, &enabled_csv).await;
+        assert_eq!(unchanged["impacts"][0]["action"], "unchanged");
+        assert_eq!(unchanged["impacts"][0]["old_state"], default_state);
+        assert_eq!(unchanged["impacts"][0]["new_state"], default_state);
+
+        let disabled_csv = enabled_csv.replace(",是,,\n", ",否,,\n");
+        let checked = preview(&router, &cookie, path, &disabled_csv).await;
+        assert_eq!(checked["impacts"][0]["action"], "overwrite");
+        assert_eq!(checked["impacts"][0]["old_state"], default_state);
+        assert_eq!(checked["impacts"][0]["new_state"], disabled);
+
+        let dated_csv = enabled_csv.replace(",是,,\n", ",是,2028-01-01,2028-02-01\n");
+        let checked = preview(&router, &cookie, path, &dated_csv).await;
+        assert_eq!(
+            post(
+                &router,
+                &cookie,
+                &confirm,
+                confirmation(&dated_csv, &checked)
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let extended_csv = dated_csv.replace("2028-02-01", "2028-03-01");
+        let checked = preview(&router, &cookie, path, &extended_csv).await;
+        assert_eq!(checked["impacts"][0]["action"], "overwrite");
+        assert_eq!(checked["impacts"][0]["old_state"], dated);
+        assert_eq!(checked["impacts"][0]["new_state"], extended);
+        let postponed_csv = dated_csv.replace("2028-01-01", "2028-01-15");
+        let checked = preview(&router, &cookie, path, &postponed_csv).await;
+        assert_eq!(checked["impacts"][0]["action"], "overwrite");
+        assert_eq!(checked["impacts"][0]["old_state"], dated);
+        assert_eq!(checked["impacts"][0]["new_state"], postponed);
+        assert_eq!(
+            checked["impacts"][0]["old_tiers"],
+            checked["impacts"][0]["new_tiers"]
+        );
+        let unlimited = preview(&router, &cookie, path, &default_csv).await;
+        assert_eq!(unlimited["impacts"][0]["old_state"], dated);
+        assert_eq!(unlimited["impacts"][0]["new_state"], default_state);
+    }
+    assert_eq!(counts(&db).await, (1, 1, 4, 4));
 }
 
 #[tokio::test]

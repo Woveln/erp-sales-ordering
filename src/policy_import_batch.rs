@@ -67,7 +67,7 @@ enum Action {
 }
 
 #[derive(Serialize)]
-struct Impact {
+struct Impact<'a> {
     scope: String,
     category: Option<String>,
     customer_id: Option<i64>,
@@ -78,9 +78,39 @@ struct Impact {
     action: Action,
     rule_id: Option<i64>,
     version: Option<i64>,
+    old_state: Option<RuleState>,
+    new_state: RuleState,
     replaces_entire_group: bool,
-    old_tiers: Vec<Tier>,
-    new_tiers: Vec<Tier>,
+    old_tiers: Vec<PreviewTier<'a>>,
+    new_tiers: Vec<PreviewTier<'a>>,
+}
+
+#[derive(Serialize)]
+struct PreviewTier<'a> {
+    #[serde(flatten)]
+    tier: Tier,
+    gift_product: Option<Matched<'a>>,
+}
+
+#[derive(Clone, FromRow, PartialEq, Serialize)]
+struct RuleState {
+    enabled: bool,
+    starts_on: Option<String>,
+    ends_on: Option<String>,
+}
+
+impl RuleState {
+    fn from_rule(rule: &Rule) -> Self {
+        let (enabled, starts_on, ends_on) = match rule {
+            Rule::Rebate(rule) => (rule.enabled, rule.starts_on, rule.ends_on),
+            Rule::Gift(rule) => (rule.enabled, rule.starts_on, rule.ends_on),
+        };
+        Self {
+            enabled,
+            starts_on: starts_on.map(|day| day.to_string()),
+            ends_on: ends_on.map(|day| day.to_string()),
+        }
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -91,13 +121,13 @@ struct Plan<'a> {
     #[serde(flatten)]
     counts: Counts,
     #[serde(rename = "impacts")]
-    changes: Vec<Change>,
+    changes: Vec<Change<'a>>,
 }
 
 #[derive(Serialize)]
-struct Change {
+struct Change<'a> {
     #[serde(flatten)]
-    impact: Impact,
+    impact: Impact<'a>,
     #[serde(skip)]
     rule: Rule,
     #[serde(skip)]
@@ -122,7 +152,7 @@ pub(crate) struct Receipt {
     batch_id: String,
     kind: String,
     status: BatchStatus,
-    code: String,
+    code: ReceiptCode,
     message: String,
     issues: Vec<Issue>,
     #[serde(flatten)]
@@ -134,6 +164,14 @@ pub(crate) struct Receipt {
 enum BatchStatus {
     Succeeded,
     Rejected,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReceiptCode {
+    Committed,
+    PreviewStale,
+    BatchClosed,
 }
 
 impl Receipt {
@@ -286,12 +324,53 @@ async fn receipt(
         .transpose()
 }
 
-fn replay(stored: Option<(String, Receipt)>, request_digest: &str) -> Result<Option<Receipt>> {
+fn replay(
+    stored: Option<(String, Receipt)>,
+    kind: &str,
+    request_digest: &str,
+) -> Result<Option<Receipt>> {
     match stored {
-        Some((digest, receipt)) if digest == request_digest => Ok(Some(receipt)),
+        Some((digest, receipt))
+            if receipt.kind == kind
+                && (digest == request_digest || receipt.code == ReceiptCode::BatchClosed) =>
+        {
+            Ok(Some(receipt))
+        }
         Some(_) => Err(Error::conflict("批次号已用于其他请求，请核对原批次结果")),
         None => Ok(None),
     }
+}
+
+pub(crate) async fn close_batch(
+    identity: Identity,
+    State(state): State<AppState>,
+    Path((kind, raw_id)): Path<(String, String)>,
+) -> Result<Json<Receipt>> {
+    rules::require_admin(identity.clone())?;
+    batch_columns(&kind)?;
+    let id = batch_id(&raw_id)?;
+    let mut transaction = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let result =
+        if let Some((_, existing)) = receipt(&mut transaction, &identity.username, &id).await? {
+            if existing.kind != kind {
+                return Err(Error::missing("该批次尚无最终结果"));
+            }
+            existing
+        } else {
+            let closed = Receipt {
+                batch_id: id,
+                kind,
+                status: BatchStatus::Rejected,
+                code: ReceiptCode::BatchClosed,
+                message: "批次已结束，未导入任何规则".to_owned(),
+                issues: Vec::new(),
+                counts: Counts::default(),
+            };
+            store_receipt(&mut transaction, &identity.username, "", &closed).await?;
+            closed
+        };
+    transaction.commit().await?;
+    Ok(Json(result))
 }
 
 pub(crate) async fn batch_status(
@@ -335,7 +414,7 @@ pub(crate) async fn confirm(
         &input.preview_token,
     ))?);
     let stored = receipt(&mut *state.db.acquire().await?, context.actor, &id).await?;
-    if let Some(receipt) = replay(stored, &request_digest)? {
+    if let Some(receipt) = replay(stored, &kind, &request_digest)? {
         return Ok((receipt.http_status(), Json(receipt)));
     }
     let (rows, issues) = read_file(&input.csv, columns);
@@ -400,7 +479,7 @@ async fn commit_plan(
 ) -> Result<Receipt> {
     let mut transaction = db.begin_with("BEGIN IMMEDIATE").await?;
     let stored = receipt(&mut transaction, context.actor, confirmation.id).await?;
-    if let Some(receipt) = replay(stored, confirmation.request_digest)? {
+    if let Some(receipt) = replay(stored, context.kind, confirmation.request_digest)? {
         transaction.commit().await?;
         return Ok(receipt);
     }
@@ -417,7 +496,7 @@ async fn commit_plan(
             batch_id: confirmation.id.to_owned(),
             kind: context.kind.to_owned(),
             status: BatchStatus::Succeeded,
-            code: "committed".to_owned(),
+            code: ReceiptCode::Committed,
             message: "导入已完成".to_owned(),
             issues: Vec::new(),
             counts: plan.counts,
@@ -427,25 +506,41 @@ async fn commit_plan(
             batch_id: confirmation.id.to_owned(),
             kind: context.kind.to_owned(),
             status: BatchStatus::Rejected,
-            code: "preview_stale".to_owned(),
+            code: ReceiptCode::PreviewStale,
             message: "文件或相关档案、规则已变更，请重新预检整份文件".to_owned(),
             issues: plan.issues,
             counts: Counts::default(),
         }
     };
+    store_receipt(
+        &mut transaction,
+        context.actor,
+        confirmation.request_digest,
+        &receipt,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(receipt)
+}
+
+async fn store_receipt(
+    conn: &mut SqliteConnection,
+    actor: &str,
+    request_digest: &str,
+    receipt: &Receipt,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO policy_import_batches (actor, batch_id, request_digest, receipt, created_at)
          VALUES (?, ?, ?, ?, ?)",
     )
-    .bind(context.actor)
-    .bind(confirmation.id)
-    .bind(confirmation.request_digest)
-    .bind(serde_json::to_string(&receipt)?)
+    .bind(actor)
+    .bind(&receipt.batch_id)
+    .bind(request_digest)
+    .bind(serde_json::to_string(receipt)?)
     .bind(crate::local_time().to_rfc3339())
-    .execute(&mut *transaction)
+    .execute(conn)
     .await?;
-    transaction.commit().await?;
-    Ok(receipt)
+    Ok(())
 }
 
 impl<'a> Plan<'a> {
@@ -481,12 +576,13 @@ impl<'a> Plan<'a> {
         conn: &mut SqliteConnection,
         lines: Vec<u64>,
         rule: Rule,
+        directory: &DirectoryView<'a>,
     ) -> Result<()> {
-        let (mut impact, revision) = describe_change(conn, &rule, lines).await?;
+        let (mut impact, revision) = describe_change(conn, &rule, lines, directory).await?;
         if impact
             .old_tiers
             .iter()
-            .any(rebate_gift_rules::tier_has_split)
+            .any(|preview| rebate_gift_rules::tier_has_split(&preview.tier))
         {
             for line in impact.lines {
                 self.issues.push(Issue {
@@ -522,9 +618,9 @@ struct CurrentRebate {
     updated_at: String,
     rate_bps: i64,
     per_unit_cents: Option<i64>,
-    enabled: bool,
-    starts_on: Option<String>,
-    ends_on: Option<String>,
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    state: RuleState,
 }
 
 #[derive(FromRow, Serialize)]
@@ -533,17 +629,18 @@ struct CurrentGift {
     version: i64,
     updated_at: String,
     no_auto_gift: bool,
-    enabled: bool,
-    starts_on: Option<String>,
-    ends_on: Option<String>,
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    state: RuleState,
     tiers_json: String,
 }
 
-async fn describe_change(
+async fn describe_change<'a>(
     conn: &mut SqliteConnection,
     rule: &Rule,
     lines: Vec<u64>,
-) -> Result<(Impact, serde_json::Value)> {
+    directory: &DirectoryView<'a>,
+) -> Result<(Impact<'a>, serde_json::Value)> {
     let mut impact = Impact {
         scope: String::new(),
         category: None,
@@ -555,6 +652,8 @@ async fn describe_change(
         action: Action::Create,
         rule_id: None,
         version: None,
+        old_state: None,
+        new_state: RuleState::from_rule(rule),
         replaces_entire_group: false,
         old_tiers: Vec::new(),
         new_tiers: Vec::new(),
@@ -586,15 +685,11 @@ async fn describe_change(
             if let Some(current) = &current {
                 impact.rule_id = Some(current.id);
                 impact.version = Some(current.version);
+                impact.old_state = Some(current.state.clone());
                 impact.action = if current.rate_bps == rule.rate_bps
                     && current.per_unit_cents == rule.per_unit_cents
-                    && current.enabled == rule.enabled
-                    && equal_dates(
-                        &current.starts_on,
-                        rule.starts_on,
-                        &current.ends_on,
-                        rule.ends_on,
-                    ) {
+                    && current.state == impact.new_state
+                {
                     Action::Unchanged
                 } else {
                     Action::Overwrite
@@ -606,7 +701,12 @@ async fn describe_change(
             impact.scope.clone_from(&rule.scope);
             impact.customer_id = rule.customer_id;
             impact.product_id = Some(rule.product_id);
-            impact.new_tiers.clone_from(&rule.tiers);
+            impact.new_tiers = rule
+                .tiers
+                .iter()
+                .cloned()
+                .map(|tier| directory.tier(tier))
+                .collect();
             let coordinate = if rule.scope == "all" {
                 "scope='all'"
             } else {
@@ -622,26 +722,23 @@ async fn describe_change(
             }
             let current: Option<CurrentGift> = query.fetch_optional(&mut *conn).await?;
             if let Some(current) = &current {
-                impact.old_tiers = serde_json::from_str(&current.tiers_json)?;
-                impact
-                    .old_tiers
-                    .sort_by_key(|tier| (tier.buy_unit_id, tier.buy_quantity));
+                let mut old_tiers: Vec<Tier> = serde_json::from_str(&current.tiers_json)?;
+                old_tiers.sort_by_key(|tier| (tier.buy_unit_id, tier.buy_quantity));
                 impact.rule_id = Some(current.id);
                 impact.version = Some(current.version);
+                impact.old_state = Some(current.state.clone());
                 impact.action = if current.no_auto_gift == rule.no_auto_gift
-                    && current.enabled == rule.enabled
-                    && equal_dates(
-                        &current.starts_on,
-                        rule.starts_on,
-                        &current.ends_on,
-                        rule.ends_on,
-                    )
-                    && impact.old_tiers == rule.tiers
+                    && current.state == impact.new_state
+                    && old_tiers == rule.tiers
                 {
                     Action::Unchanged
                 } else {
                     Action::Overwrite
                 };
+                impact.old_tiers = old_tiers
+                    .into_iter()
+                    .map(|tier| directory.tier(tier))
+                    .collect();
             }
             ("gift", serde_json::to_value(current)?)
         }
@@ -656,15 +753,6 @@ async fn describe_change(
         None
     };
     Ok((impact, json!([revision, audit_id])))
-}
-
-fn equal_dates(
-    old_start: &Option<String>,
-    start: Option<NaiveDate>,
-    old_end: &Option<String>,
-    end: Option<NaiveDate>,
-) -> bool {
-    *old_start == start.map(|day| day.to_string()) && *old_end == end.map(|day| day.to_string())
 }
 
 struct RowValidation<'a> {
@@ -859,6 +947,13 @@ impl<'a> DirectoryView<'a> {
             code: Some(&product.code),
             name: &product.name,
         })
+    }
+
+    fn tier(&self, tier: Tier) -> PreviewTier<'a> {
+        PreviewTier {
+            gift_product: self.product(Some(tier.gift_product_id)),
+            tier,
+        }
     }
 }
 
@@ -1189,7 +1284,7 @@ async fn build_plan<'a>(
     let mut rebates: Vec<_> = rebates.into_values().collect();
     rebates.sort_by_key(|(line, _)| *line);
     for (line, rule) in rebates {
-        plan.add_change(conn, vec![line], Rule::Rebate(rule))
+        plan.add_change(conn, vec![line], Rule::Rebate(rule), &directory)
             .await?;
     }
     for (_, mut group) in gifts {
@@ -1202,7 +1297,7 @@ async fn build_plan<'a>(
             });
             continue;
         }
-        plan.add_change(conn, group.lines, Rule::Gift(group.rule))
+        plan.add_change(conn, group.lines, Rule::Gift(group.rule), &directory)
             .await?;
     }
     Ok(plan)
