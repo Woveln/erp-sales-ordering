@@ -20,6 +20,9 @@ use std::{
 #[path = "policy_import_batch.rs"]
 mod batch;
 pub(super) use batch::{batch_status, close_batch, confirm, preview, template};
+#[path = "policy_import_xlsx.rs"]
+mod xlsx;
+pub(super) use xlsx::{parse_xlsx, template_xlsx};
 
 const MAX_CSV_BYTES: usize = 512 * 1024;
 const MAX_ROWS: usize = 1000;

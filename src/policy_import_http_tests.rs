@@ -266,6 +266,158 @@ async fn phased_import_validates_one_exact_account_header_after_permissions() {
 }
 
 #[tokio::test]
+async fn xlsx_import_enforces_accounts_permissions_limits_and_existing_preview() {
+    use axum::http::Method;
+    let prefix = "/api/admin/policy-import/customer-policies";
+    let (router, cookie, db, auth) = admin_app().await;
+    sqlx::query("INSERT INTO rebate_types(name) VALUES ('虚构陈列费')")
+        .execute(&db)
+        .await
+        .unwrap();
+    let staff = session_cookie(&auth, "模拟员工", false).await;
+    let encoded = URL_SAFE_NO_PAD.encode(TEST_ADMIN);
+    for (method, suffix) in [
+        (Method::GET, "/template.xlsx"),
+        (Method::POST, "/parse-xlsx"),
+    ] {
+        for (session, accounts, expected) in [
+            (None, vec![], StatusCode::UNAUTHORIZED),
+            (Some(staff.as_str()), vec![], StatusCode::FORBIDDEN),
+            (Some(cookie.as_str()), vec![], StatusCode::CONFLICT),
+            (Some(cookie.as_str()), vec!["wrong"], StatusCode::CONFLICT),
+            (
+                Some(cookie.as_str()),
+                vec![encoded.as_str(), encoded.as_str()],
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let request = account_request(
+                method.clone(),
+                &format!("{prefix}{suffix}"),
+                session,
+                &accounts,
+                None,
+            );
+            let (status, body) = status_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, expected, "{suffix}: {body}");
+        }
+    }
+    let request = account_request(
+        Method::GET,
+        &format!("{prefix}/template.xlsx"),
+        Some(&cookie),
+        &[&encoded],
+        None,
+    );
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let template = response.into_body().collect().await.unwrap().to_bytes();
+    let mut archive = zip::ZipArchive::new(Cursor::new(template.as_ref())).unwrap();
+    let mut workbook_xml = String::new();
+    archive
+        .by_name("xl/workbook.xml")
+        .unwrap()
+        .read_to_string(&mut workbook_xml)
+        .unwrap();
+    assert!(workbook_xml.contains("导入表"));
+    let mut strings_xml = String::new();
+    archive
+        .by_name("xl/sharedStrings.xml")
+        .unwrap()
+        .read_to_string(&mut strings_xml)
+        .unwrap();
+    assert!(strings_xml.contains("虚构陈列费"));
+
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let sheet = workbook.add_worksheet();
+    sheet.set_name("导入表").unwrap();
+    let template_request = account_request(
+        Method::GET,
+        &format!("{prefix}/template"),
+        Some(&cookie),
+        &[],
+        None,
+    );
+    let template_csv = router
+        .clone()
+        .oneshot(template_request)
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let template_csv = std::str::from_utf8(&template_csv)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let csv_template = template_csv.lines().next().unwrap();
+    for (column, name) in csv_template.split(',').enumerate() {
+        sheet.write_string(0, column as u16, name).unwrap();
+    }
+    sheet.write_string(2, 0, "禾川商贸（演示）").unwrap();
+    sheet.write_string(2, 1, "荞麦窝窝头").unwrap();
+    sheet.write_string(2, 2, "箱").unwrap();
+    sheet.write_number(2, 8, 0).unwrap();
+    let valid = workbook.save_to_buffer().unwrap();
+    for (bytes, expected, message) in [
+        (b"bad xlsx".to_vec(), StatusCode::BAD_REQUEST, "无效"),
+        (
+            vec![0; 2 * 1024 * 1024 + 1],
+            StatusCode::BAD_REQUEST,
+            "2 MiB",
+        ),
+        (valid.clone(), StatusCode::OK, ""),
+    ] {
+        let mut request = account_request(
+            Method::POST,
+            &format!("{prefix}/parse-xlsx"),
+            Some(&cookie),
+            &[&encoded],
+            None,
+        );
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+        );
+        *request.body_mut() = Body::from(bytes);
+        let (status, body) = status_json(router.clone().oneshot(request).await.unwrap()).await;
+        assert_eq!(status, expected, "{body}");
+        if status == StatusCode::OK {
+            assert_eq!(body.as_object().unwrap().len(), 1);
+            let csv = body["csv"].as_str().unwrap();
+            let preview = preview(&router, &cookie, prefix, csv).await;
+            assert_eq!(preview["rows"][0]["line"], 3, "{preview}");
+            assert_eq!(counts(&db).await, (0, 0, 0, 0));
+        } else {
+            assert!(body["error"].as_str().unwrap().contains(message), "{body}");
+        }
+    }
+    let mut request = account_request(
+        Method::POST,
+        &format!("{prefix}/parse-xlsx"),
+        Some(&cookie),
+        &[&encoded],
+        None,
+    );
+    request
+        .headers_mut()
+        .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    *request.body_mut() = Body::from(valid);
+    assert_eq!(
+        router.oneshot(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn phased_import_preserves_receipt_ownership_across_admin_switches() {
     use axum::http::Method;
 
