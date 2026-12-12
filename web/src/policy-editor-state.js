@@ -37,9 +37,12 @@ export function giftForm(rule) {
       split: tier.split?.length ? tier.split.map(segment => ({ quantity: String(segment.quantity), business_type: segment.business_type })) : null,
     })) : [blankGiftTier()] }
 }
-export function rebateValue(form) {
+function rebateAmount(form) {
   const raw = String(form.value ?? '').trim()
-  const amount = raw ? Number(raw) : NaN
+  return /^[+-]?(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(raw) ? Number(raw) : NaN
+}
+export function rebateValue(form) {
+  const amount = rebateAmount(form)
   return { rate_bps: form.method === 'unit' ? 0 : Math.round(amount * 100),
     per_unit_cents: form.method === 'unit' ? Math.round(amount * 100) : null, enabled: !!form.enabled,
     starts_on: form.starts_on || null, ends_on: form.ends_on || null }
@@ -105,7 +108,7 @@ export function diffPolicy(baseline, draft) {
     if (local.get(key) !== row) continue
     if (old && same(ruleValue(old), value) && raw) continue
     rawDirty = true
-    if (!raw || !Number.isFinite(Number(raw))) errors['draft:' + row.uid] = '请填写有效的返利数字。'
+    if (!Number.isFinite(rebateAmount(row))) errors['draft:' + row.uid] = '请填写有效的返利数字，最多两位小数。'
     else if (Number(raw) < 0 || Number(raw) > (row.method === 'unit' ? 10000 : 100)) errors['draft:' + row.uid] = row.method === 'unit' ? '每销售单位返利应为 0 至 10000 元。' : '返利比例需在 0 到 100 之间。'
     else if (row.starts_on && row.ends_on && row.ends_on < row.starts_on) errors['draft:' + row.uid] = '截止日不能早于生效日。'
     rebates.push({ type_id: Number(row.type_id), unit_id: numberId(row.unit_id), op: 'save', expected: stamp(old), value })
@@ -157,7 +160,7 @@ const describe = (key, kind, B, D, S, fields = []) => ({ key, kind, B, D, S, fie
 
 /** Three-way merge by business coordinate, never by UID, array index or stale version. */
 export function reconcilePolicy(B, D, S) {
-  const draft = policyDraft(S), items = [], base = mapRows(B.rebates), latest = mapRows(S.rebates)
+  const draft = { ...policyDraft(S), quickRebateMethod: D.quickRebateMethod }, items = [], base = mapRows(B.rebates), latest = mapRows(S.rebates)
   const { byCoordinate: local, placeholders, duplicates } = normalizeRebateDrafts(B.rebates, D.rebates)
   draft.rebates = []
   for (const key of new Set([...base.keys(), ...local.keys(), ...latest.keys()])) {
@@ -178,7 +181,7 @@ export function reconcilePolicy(B, D, S) {
     const merged = b ? mergeRebateFields(bv, dv, sv) : { value: dv, conflicts: ['coordinate'] }
     const row = rebateForm({ ...s, ...merged.value }, d.uid)
     // Invalid/unfinished raw input must survive a merge and still fail validation.
-    if (!String(d.value ?? '').trim() || !Number.isFinite(Number(d.value))) row.value = d.value
+    if (!Number.isFinite(rebateAmount(d))) row.value = d.value
     draft.rebates.push(row)
     items.push(describe(key, merged.conflicts.length ? 'conflict' : 'pending', bv, dv, sv, merged.conflicts))
   }

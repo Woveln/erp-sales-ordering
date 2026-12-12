@@ -2603,6 +2603,13 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     current = await api('/quote', orderInput(10))
     assert.equal(current.rebate_cents, 1840)
     assert.deepEqual(current.lines.filter(line => line.gift).map(line => line.policy), ['买 10 箱赠 2 箱'])
+    const fixed = await putPolicy({ product_id: 1,
+      rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: rebateStamp,
+        value: { ...rebateValue(0), per_unit_cents: 200 } }] })
+    assert.equal(fixed.status, 200, JSON.stringify(fixed.body))
+    rebateStamp = stamp(fixed.body.rebates[0].rule)
+    const pieces = await api('/quote', orderInput(10, [{ product_id: 1, quantity: 10, unit_id: 6, business_type: '正常' }]))
+    assert.equal(pieces.rebate_cents, 2000)
   } finally {
     if (rebateStamp) {
       const removedRebate = await putPolicy({

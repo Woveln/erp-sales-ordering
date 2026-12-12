@@ -64,8 +64,24 @@ export const rowIsDirty = editor => {
 
 const editableRule = rule => rule.enabled && !rule.starts_on && !rule.ends_on
 const quickGiftLabel = tier => tier.buy_quantity && tier.gift_quantity ? '买' + tier.buy_quantity + '送' + tier.gift_quantity : ''
+export function changeGiftTierQuantity(tier, key, value) {
+  const next = { ...tier, [key]: value }
+  if (['buy_quantity', 'gift_quantity'].includes(key) && (!tier.label || tier.label === quickGiftLabel(tier))) {
+    next.label = quickGiftLabel(next)
+  }
+  return next
+}
+
+export function newProductRebate(draft, typeId) {
+  const ids = new Set(draft.rebates.map(rule => rule.uid))
+  let sequence = 1
+  while (ids.has('new-row-' + sequence)) sequence += 1
+  return { ...rebateForm(null, 'new-row-' + sequence), type_id: String(typeId), method: 'unit' }
+}
+
 export function quickRebate(draft, baseline) {
-  if (!draft.rebates.length) return baseline.rebates.length ? null : rebateForm(null)
+  if (!draft.rebates.length) return baseline.rebates.length ? null :
+    { ...rebateForm(null), method: draft.quickRebateMethod ?? 'unit' }
   const [rule] = draft.rebates
   return draft.rebates.length === 1 && baseline.rebates.length <= 1 && rule.type_id === '1' &&
     !rule.unit_id && editableRule(rule) ? rule : null
@@ -83,14 +99,19 @@ export function quickGift(draft, productId) {
 export function changeQuickRebate(draft, baseline, value) {
   const rule = quickRebate(draft, baseline)
   if (!rule) return draft
-  return { ...draft, rebates: value === '' && !rule.persistedId ? [] : [{ ...rule, value }] }
+  return { ...draft, quickRebateMethod: rule.method, rebates: value === '' && !rule.persistedId ? [] : [{ ...rule, value }] }
+}
+
+export function changeQuickRebateMethod(draft, baseline, method) {
+  const rule = quickRebate(draft, baseline)
+  if (!rule || rule.method === method) return draft
+  return { ...draft, quickRebateMethod: method, rebates: rule.persistedId ? [{ ...rule, method, value: '' }] : [] }
 }
 
 export function changeQuickGift(draft, baseline, product, key, value) {
   const tier = quickGift(draft, product.id)
   if (!tier) return draft
-  const next = { ...tier, gift_product: product, [key]: value }
-  if (!tier.label || tier.label === quickGiftLabel(tier)) next.label = quickGiftLabel(next)
+  const next = { ...changeGiftTierQuantity(tier, key, value), gift_product: product }
   const state = !baseline.gift && !next.buy_quantity && !next.gift_quantity ? 'absent' : 'present'
   return { ...draft, gift: { state, form: { ...draft.gift.form, tiers: [next] } } }
 }

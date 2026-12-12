@@ -817,9 +817,9 @@ export function renderProductPolicyEditor(guard = null, baseline = { rebates: po
     api={api} useResource={okResource([])} onOpenFreightTab={() => {}} />)
 }
 
-export function renderPolicyGridRow({ busy = false, complex = false } = {}) {
-  const baseline = { rebates: complex ? policyRebates : policyRebates.slice(0, 1), gift: complex ? policyGift : null, freight: 0 }
-  return renderToString(<table><tbody><PolicyGridRow number={1} product={policyProduct} model="400g"
+export function renderPolicyGridRow({ busy = false, complex = false, unconfigured = false, product = policyProduct } = {}) {
+  const baseline = { rebates: unconfigured ? [] : complex ? policyRebates : policyRebates.slice(0, 1), gift: complex ? policyGift : null, freight: 0 }
+  return renderToString(<table><tbody><PolicyGridRow number={1} product={product} model="400g"
     state={createPolicyState('1/product/2', 0, baseline)} busy={busy} /></tbody></table>)
 }
 

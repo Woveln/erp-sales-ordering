@@ -15,7 +15,7 @@ import { createPolicyActionGuard, diffPolicy, reconcilePolicy, policySnapshot, p
 import { usePolicyEditor } from './use-policy-editor.js'
 import { protectPolicyRequests } from './session-refresh.js'
 import { rebateLabel, ruleStateText, validatePolicyGift } from './policy-form-helpers.jsx'
-import { changeQuickGift, changeQuickRebate, createCustomerPolicyRow, quickGift, quickRebate,
+import { changeGiftTierQuantity, changeQuickGift, changeQuickRebate, changeQuickRebateMethod, createCustomerPolicyRow, newProductRebate, quickGift, quickRebate,
   readCustomerPolicyRows, rowIsDirty } from './customer-policy-grid.js'
 export { rebateCoordinate, rebateStamp, rebateDraftFromRule, blankRebateDraft, nextRebateRowKey,
   rebateDraftValue, giftFormFromRule, giftPayloadFromForm, giftSignature, parseMoneyCents,
@@ -113,7 +113,7 @@ export function RebateLinesEditor({ drafts, deleted, onChange, onDelete, onResto
         <UnitSelect label="单位" value={draft.unit_id} units={units} disabled={!!draft.rule || busy} placeholder="全部单位"
           hint="同种类可并存指定单位；留空表示全部单位。" onChange={unit_id => onChange(index, { unit_id })} />
         <Field label="返利方式" htmlFor={'rebate-method-' + index}><select id={'rebate-method-' + index} value={draft.method} disabled={busy}
-          onChange={event => onChange(index, { method: event.target.value })}><option value="rate">按成交额比例</option><option value="unit">按销售单位定额</option></select></Field>
+          onChange={event => onChange(index, { method: event.target.value, value: '' })}><option value="rate">按成交额比例</option><option value="unit">按销售单位定额</option></select></Field>
         <Field label={draft.method === 'unit' ? '每销售单位返利（元）' : '返利比例（%）'} htmlFor={'rebate-value-' + index}>
           <input id={'rebate-value-' + index} type="number" min="0" step="0.01" value={draft.value} disabled={busy}
             onChange={event => onChange(index, { value: event.target.value })} /></Field>
@@ -151,7 +151,7 @@ export function GiftPolicySection({ form, baseline, splitTypes, api, useResource
     <label className="check-field"><input type="checkbox" checked={form.enabled} disabled={busy || deleted} onChange={event => update({ enabled: event.target.checked })} /> 启用规则</label>
     {form.no_auto_gift ? <p className="rg-guidance">保存后该客户购买此商品时不会自动搭赠；停用或删除后恢复通用商品搭赠。</p>
       : <TierFields useResource={useResource} api={api} productId={form.productId} tiers={form.tiers} errors={errors} busy={busy || deleted}
-        splitTypesOverride={splitTypes} onChange={tiers => update({ tiers })}
+        splitTypesOverride={splitTypes} onChange={tiers => update({ tiers })} updateTier={changeGiftTierQuantity}
         onToggleSplit={index => event => update({ tiers: form.tiers.map((tier, i) => i === index
           ? { ...tier, split: toggleSplit(tier, event.target.checked, splitTypes.options[0]?.value ?? '') } : tier) })} />}
     {baseline && <label className="check-field"><input type="checkbox" checked={deleted} disabled={busy} onChange={event => onDelete(event.target.checked)} /> 删除这条客户商品搭赠</label>}
@@ -199,7 +199,6 @@ export function PolicySourceSummary({ categoryState, allRebate, allRebateState =
 export function ProductPolicyDetails({ customer, product, editor, locked, splitTypes, sources, types = [], api,
   useResource, onOpenFreightTab }) {
   const unitsState = useProductUnits(api, product.id)
-  const sequence = useRef(0)
   const { state, diff } = editor
   const B = state.baseline ?? policySnapshot(), D = state.draft ?? policyDraft(B)
   const drafts = D.rebates.map(row => ({ ...row, rule: persistedRebateRule(row, B.rebates) }))
@@ -209,7 +208,7 @@ export function ProductPolicyDetails({ customer, product, editor, locked, splitT
     if (index < 0) {
       const used = new Set(next.rebates.map(coordinate))
       const type = (types.length ? types : [NORMAL_REBATE_TYPE]).find(type => !used.has(coordinate({ type_id: type.id }))) ?? NORMAL_REBATE_TYPE
-      next.rebates.push({ ...rebateForm(null, 'new-row-' + ++sequence.current), type_id: String(type.id) })
+      next.rebates.push(newProductRebate(next, type.id))
     } else next.rebates[index] = { ...next.rebates[index], ...patch }
     return next
   })
@@ -290,6 +289,7 @@ export function PolicyGridRow({ number, product, model, state, busy, expanded, o
   const locked = busy || state.phase !== 'ready'
   const rebate = quickRebate(draft, baseline), gift = quickGift(draft, product.id)
   const identity = productIdentity(product)
+  const rebateUnit = '元/' + (identity.unit || '销售单位')
   const statuses = [...baseline.rebates, ...(baseline.gift ? [baseline.gift] : [])].map(rule => ruleStateText(rule))
   const foldedState = statuses.some(status => status !== statuses[0]) ? '状态混合' : statuses[0]
   const status = state.phase === 'conflict' ? '待核对' : state.phase === 'saving' ? '保存中' :
@@ -307,10 +307,13 @@ export function PolicyGridRow({ number, product, model, state, busy, expanded, o
     <td data-label="单位">{identity.unit || '—'}</td>
     <td data-label="返利">
       {rebate ? <div className="policy-grid-value"><input type="text" inputMode="decimal" maxLength={12}
-        aria-label={label + (rebate.method === 'unit' ? ' 每销售单位返利（元）' : ' 正常返利（%）')}
+        aria-label={label + ' 正常返利（' + (rebate.method === 'unit' ? rebateUnit : '%') + '）'}
         placeholder="未设" disabled={locked} value={rebate.value}
         onChange={event => { const value = event.target.value; onEdit(next => changeQuickRebate(next, baseline, value)) }} />
-        <span>{rebate.method === 'unit' ? '元' : '%'}</span></div>
+        <select aria-label={label + ' 返利方式'} value={rebate.method} disabled={locked}
+          onChange={event => { const method = event.target.value; onEdit(next => changeQuickRebateMethod(next, baseline, method)) }}>
+          <option value="unit">{rebateUnit}</option><option value="rate">%</option>
+        </select></div>
         : <span>{draft.rebates.length ? draft.rebates.length + ' 条' : '待删除'}</span>}
     </td>
     <td data-label="搭赠">

@@ -1149,7 +1149,7 @@
 .policy-col-code { width: 9%; }
 .policy-col-model { width: 9%; }
 .policy-col-unit { width: 3rem; }
-.policy-col-rebate { width: 9%; }
+.policy-col-rebate { width: 11rem; }
 .policy-col-gift { width: 9.5rem; }
 .policy-col-freight { width: 6.25rem; }
 .policy-col-status { width: 5.5rem; }
@@ -1163,6 +1163,7 @@
 .policy-grid tr:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .policy-grid-value { display: flex; align-items: center; gap: 0.25rem; }
 .policy-grid-value span { flex: none; color: var(--muted); }
+.policy-grid-value select { flex: 0 0 7.25rem; min-inline-size: 0; min-block-size: 2rem; }
 .policy-grid td[data-label] input {
   inline-size: 100%;
   min-inline-size: 0;
@@ -1204,6 +1205,8 @@
   .policy-grid-toolbar .catalog-select { flex: 1 1 100%; }
   .policy-grid tbody > tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .policy-grid td[data-label="每单位运费（元）"] { grid-area: 4 / 2; }
+  .policy-grid td[data-label="返利"] .policy-grid-value { align-items: stretch; flex-direction: column; }
+  .policy-grid td[data-label="返利"] select { flex: auto; }
   .policy-grid td[data-label="搭赠"] { grid-area: 5 / 1 / auto / -1; }
   .policy-grid td[data-label="状态"] { grid-area: 6 / 1; }
   .policy-grid .policy-grid-actions { grid-area: 6 / 2; }
