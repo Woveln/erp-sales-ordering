@@ -657,12 +657,7 @@ impl Catalog {
                     .products(1, &[], "", CatalogRead::Cached)
                     .await?
                     .into_iter()
-                    .map(|product| super::directory::ProductChoice {
-                        id: product.id,
-                        code: product.code,
-                        name: product.name,
-                        unit: product.unit,
-                    })
+                    .map(super::directory::ProductChoice::from)
                     .collect(),
             })),
             Self::Unconfigured => Err(unconfigured()),
@@ -1165,7 +1160,11 @@ pub(super) type TestTransport = fn(&str, Value) -> Result<(StatusCode, Value)>;
 
 #[cfg(test)]
 pub(super) fn test_catalog_unit_fields(transport: TestTransport) -> Catalog {
-    test_catalog_policy_fields(transport, None, &["unit_names", "unit_prices"])
+    test_catalog_policy_fields(
+        transport,
+        None,
+        &["unit_names", "unit_prices", "customer_code"],
+    )
 }
 
 /// 给测试目录挂上合同明细映射：开单页预览（Issue #14）需要真实 Settings。
@@ -2480,6 +2479,14 @@ impl LiveCatalog {
                             let id = integer(self.field(table, row, "product_id")?)
                                 .filter(|id| super::rules::valid_id(*id))
                                 .ok_or_else(|| upstream("智邦商品 ID 格式无效"))?;
+                            let unit = self.product_unit(table, row)?;
+                            let default_unit_id = self
+                                .fields
+                                .get("unit_id")
+                                .and_then(|column| table.read(row, column))
+                                .and_then(integer)
+                                .filter(|id| *id > 0);
+                            let units = self.directory_units(table, row, default_unit_id, &unit);
                             Ok((
                                 id,
                                 super::directory::ProductChoice {
@@ -2488,7 +2495,9 @@ impl LiveCatalog {
                                     // 整页分页计数保持准确，随后再统一跳过。
                                     code: self.product_code(table, row)?.unwrap_or_default(),
                                     name: self.text(table, row, "product_name")?,
-                                    unit: self.product_unit(table, row)?,
+                                    unit,
+                                    default_unit_id,
+                                    units,
                                 },
                             ))
                         })
@@ -2839,6 +2848,35 @@ impl LiveCatalog {
         string(&self.unit_value(table, row, "unit_names")?)
             .filter(|unit| !unit.trim().is_empty())
             .ok_or_else(|| upstream("智邦销售单位名称为空"))
+    }
+
+    fn directory_units(
+        &self,
+        table: &Table,
+        row: &[Value],
+        default_unit_id: Option<i64>,
+        default_name: &str,
+    ) -> std::collections::BTreeMap<i64, String> {
+        let names = if self.fields.contains_key("unit_names") {
+            let Ok(names) = self.unit_dictionary(table, row, "unit_names") else {
+                return Default::default();
+            };
+            names
+        } else {
+            serde_json::Map::new()
+        };
+        let mut units: std::collections::BTreeMap<_, _> = names
+            .iter()
+            .filter_map(|(key, value)| {
+                let id = key.parse::<i64>().ok().filter(|id| *id > 0)?;
+                let name = value.as_str()?.trim();
+                (!name.is_empty()).then(|| (id, name.to_owned()))
+            })
+            .collect();
+        if let Some(id) = default_unit_id {
+            units.entry(id).or_insert_with(|| default_name.to_owned());
+        }
+        units
     }
 
     /// 解析商品销售单位字典：units/{单位ID:名称} + unitPrices/{单位ID:单价}，

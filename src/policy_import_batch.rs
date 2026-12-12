@@ -15,6 +15,9 @@ use serde_json::json;
 use sqlx::FromRow;
 use uuid::Uuid;
 
+#[path = "policy_import_combined.rs"]
+mod combined;
+
 const EXPECTED_ACCOUNT_HEADER: &str = "X-Policy-Expected-Account";
 
 pub(crate) struct ImportAccount(Identity);
@@ -100,6 +103,8 @@ struct OriginalRow<'a> {
     customer: Option<Matched<'a>>,
     product: Option<Matched<'a>>,
     gift_product: Option<Matched<'a>>,
+    #[serde(flatten)]
+    units: Option<combined::RowUnits<'a>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -120,6 +125,8 @@ enum Action {
 
 #[derive(Serialize)]
 struct Impact<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
     scope: String,
     category: Option<String>,
     customer_id: Option<i64>,
@@ -130,8 +137,8 @@ struct Impact<'a> {
     action: Action,
     rule_id: Option<i64>,
     version: Option<i64>,
-    old_state: Option<RuleState>,
-    new_state: RuleState,
+    old_state: Option<serde_json::Value>,
+    new_state: serde_json::Value,
     replaces_entire_group: bool,
     old_tiers: Vec<PreviewTier<'a>>,
     new_tiers: Vec<PreviewTier<'a>>,
@@ -142,6 +149,10 @@ struct PreviewTier<'a> {
     #[serde(flatten)]
     tier: Tier,
     gift_product: Option<Matched<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buy_unit_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gift_unit_name: Option<&'a str>,
 }
 
 #[derive(Clone, FromRow, PartialEq, Serialize)]
@@ -152,11 +163,7 @@ struct RuleState {
 }
 
 impl RuleState {
-    fn from_rule(rule: &Rule) -> Self {
-        let (enabled, starts_on, ends_on) = match rule {
-            Rule::Rebate(rule) => (rule.enabled, rule.starts_on, rule.ends_on),
-            Rule::Gift(rule) => (rule.enabled, rule.starts_on, rule.ends_on),
-        };
+    fn new(enabled: bool, starts_on: Option<NaiveDate>, ends_on: Option<NaiveDate>) -> Self {
         Self {
             enabled,
             starts_on: starts_on.map(|day| day.to_string()),
@@ -190,6 +197,14 @@ struct Change<'a> {
 enum Rule {
     Rebate(RebateSave),
     Gift(GiftSave),
+    Freight(combined::FreightSave),
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PreviewInput {
+    csv: String,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 #[derive(Deserialize)]
@@ -197,6 +212,8 @@ pub(crate) struct ConfirmInput {
     csv: String,
     preview_token: String,
     batch_id: String,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -252,8 +269,33 @@ fn batch_columns(kind: &str) -> Result<&'static [&'static str]> {
     match kind {
         "rebate-rules" => Ok(&REBATE_RULES),
         "gift-rules" => Ok(&GIFT_RULES),
+        combined::KIND => Ok(&combined::COLUMNS),
         _ => Err(Error::missing("未知的政策导入类型")),
     }
+}
+
+fn batch_needs_directory(kind: &str, rows: &[CsvRow]) -> bool {
+    if kind == combined::KIND {
+        combined::needs_directory(rows)
+    } else {
+        needs_directory(kind, rows)
+    }
+}
+
+pub(crate) async fn template(identity: Identity) -> Result<Response> {
+    rules::require_admin(identity)?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"customer-policies-import.csv\"",
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        combined::template_csv(),
+    )
+        .into_response())
 }
 
 fn read_file(csv: &str, columns: &[&str]) -> (Vec<CsvRow>, Vec<Issue>) {
@@ -308,7 +350,7 @@ fn preview_payload(
         .iter()
         .map(|change| (&change.impact, &change.rule, &change.revision))
         .collect();
-    let content = serde_json::to_vec(&(
+    let payload = (
         "policy-import-v1",
         change_context.actor,
         change_context.kind,
@@ -317,7 +359,18 @@ fn preview_payload(
         &plan.rows,
         revisions,
         units,
-    ))?;
+    );
+    let content = if change_context.kind == combined::KIND {
+        let matched_units: BTreeMap<_, _> = snapshot
+            .into_iter()
+            .flat_map(|snapshot| &snapshot.products)
+            .filter(|product| product_ids.contains(&product.id))
+            .map(|product| (product.id, (product.default_unit_id, &product.units)))
+            .collect();
+        serde_json::to_vec(&(payload, change_context.overwrite, matched_units))?
+    } else {
+        serde_json::to_vec(&payload)?
+    };
     Ok(Some(content))
 }
 
@@ -326,24 +379,32 @@ struct ChangeContext<'a> {
     kind: &'a str,
     file_digest: &'a str,
     directory_source: Option<String>,
+    overwrite: bool,
 }
 
 pub(crate) async fn preview(
     ImportAccount(identity): ImportAccount,
     State(state): State<AppState>,
     Path(kind): Path<String>,
-    PolicyJson(input): PolicyJson<ImportInput>,
+    PolicyJson(input): PolicyJson<PreviewInput>,
 ) -> Result<Json<serde_json::Value>> {
     let columns = batch_columns(&kind)?;
     let (rows, issues) = read_file(&input.csv, columns);
     let directory_source = state.catalog.zhibang_url();
-    let snapshot = if needs_directory(&kind, &rows) {
+    let snapshot = if batch_needs_directory(&kind, &rows) {
         Some(state.catalog.directory_for_import().await?)
     } else {
         None
     };
     let mut transaction = state.db.begin().await?;
-    let mut plan = build_plan(&mut transaction, &kind, &rows, snapshot.as_deref()).await?;
+    let mut plan = build_plan(
+        &mut transaction,
+        &kind,
+        &rows,
+        snapshot.as_deref(),
+        input.overwrite,
+    )
+    .await?;
     transaction.commit().await?;
     plan.issues.extend(issues);
     plan.sort_issues();
@@ -352,6 +413,7 @@ pub(crate) async fn preview(
         kind: &kind,
         file_digest: &hex_digest(input.csv.as_bytes()),
         directory_source,
+        overwrite: input.overwrite,
     };
     let mut body = serde_json::to_value(&plan)?;
     let token = preview_payload(&plan, &context, snapshot.as_deref())?
@@ -491,12 +553,14 @@ pub(crate) async fn confirm(
         kind: &kind,
         file_digest: &hex_digest(input.csv.as_bytes()),
         directory_source: state.catalog.zhibang_url(),
+        overwrite: input.overwrite,
     };
-    let request_digest = hex_digest(&serde_json::to_vec(&(
-        &kind,
-        context.file_digest,
-        &input.preview_token,
-    ))?);
+    let request = (&kind, context.file_digest, &input.preview_token);
+    let request_digest = hex_digest(&if kind == combined::KIND {
+        serde_json::to_vec(&(request, input.overwrite))?
+    } else {
+        serde_json::to_vec(&request)?
+    });
     let stored = receipt(&mut *state.db.acquire().await?, context.actor, &id).await?;
     if let Some(receipt) = replay(stored, &kind, &request_digest)? {
         return Ok(ReceiptResponse {
@@ -506,7 +570,7 @@ pub(crate) async fn confirm(
         .with_status());
     }
     let (rows, issues) = read_file(&input.csv, columns);
-    let snapshot = if needs_directory(&kind, &rows) {
+    let snapshot = if batch_needs_directory(&kind, &rows) {
         Some(state.catalog.directory_for_import().await?)
     } else {
         None
@@ -575,14 +639,21 @@ async fn commit_plan(
         transaction.commit().await?;
         return Ok(receipt);
     }
-    let mut plan = build_plan(&mut transaction, context.kind, rows, snapshot).await?;
+    let mut plan = build_plan(
+        &mut transaction,
+        context.kind,
+        rows,
+        snapshot,
+        context.overwrite,
+    )
+    .await?;
     plan.issues.extend(issues);
     plan.sort_issues();
     let payload = preview_payload(&plan, context, snapshot)?;
     let verified = payload
         .is_some_and(|payload| hmac::verify(&PREVIEW_KEY, &payload, &confirmation.token).is_ok());
     let receipt = if verified {
-        plan.write_changes(&mut transaction, context.actor, false)
+        plan.write_changes(&mut transaction, context.actor, Some(confirmation.id))
             .await?;
         Receipt {
             batch_id: confirmation.id.to_owned(),
@@ -644,10 +715,10 @@ impl<'a> Plan<'a> {
         &mut self,
         conn: &mut SqliteConnection,
         actor: &str,
-        write_unchanged: bool,
+        batch_id: Option<&str>,
     ) -> Result<()> {
         for Change { impact, rule, .. } in self.changes.drain(..) {
-            if impact.action == Action::Unchanged && !write_unchanged {
+            if impact.action == Action::Unchanged && batch_id.is_some() {
                 continue;
             }
             let result = match rule {
@@ -656,6 +727,10 @@ impl<'a> Plan<'a> {
                 }
                 Rule::Gift(rule) => {
                     rebate_gift_rules::upsert_gift(conn, rule, actor, "import").await
+                }
+                Rule::Freight(rule) => {
+                    rule.write(conn, actor, batch_id.expect("freight import uses a batch"))
+                        .await
                 }
             };
             result.map_err(|error| row_error(impact.lines[0], error))?;
@@ -670,7 +745,15 @@ impl<'a> Plan<'a> {
         rule: Rule,
         directory: &DirectoryView<'a>,
     ) -> Result<()> {
-        let (mut impact, revision) = describe_change(conn, &rule, lines, directory).await?;
+        let current = match &rule {
+            Rule::Rebate(rule) => CurrentRule::Rebate(current_rebate(conn, rule).await?),
+            Rule::Gift(rule) => CurrentRule::Gift(
+                current_gift(conn, &rule.scope, rule.customer_id, rule.product_id).await?,
+            ),
+            Rule::Freight(_) => unreachable!("legacy imports have no freight batch"),
+        };
+        let (mut impact, revision) =
+            describe_change(conn, &rule, lines, directory, current, false).await?;
         if impact
             .old_tiers
             .iter()
@@ -686,20 +769,24 @@ impl<'a> Plan<'a> {
             }
             return Ok(());
         }
+        impact.replaces_entire_group =
+            matches!(rule, Rule::Gift(_)) && impact.action == Action::Overwrite;
+        self.record_change(impact, rule, revision);
+        Ok(())
+    }
+
+    fn record_change(&mut self, impact: Impact<'a>, rule: Rule, revision: serde_json::Value) {
         self.counts.count += 1;
         match impact.action {
             Action::Create => self.counts.created += 1,
             Action::Overwrite => self.counts.overwritten += 1,
             Action::Unchanged => self.counts.unchanged += 1,
         }
-        impact.replaces_entire_group =
-            matches!(rule, Rule::Gift(_)) && impact.action == Action::Overwrite;
         self.changes.push(Change {
             impact,
             rule,
             revision,
         });
-        Ok(())
     }
 }
 
@@ -727,13 +814,86 @@ struct CurrentGift {
     tiers_json: String,
 }
 
+impl CurrentGift {
+    fn tiers(&self) -> Result<Vec<Tier>> {
+        let mut tiers: Vec<Tier> = serde_json::from_str(&self.tiers_json)?;
+        tiers.sort_by_key(|tier| (tier.buy_unit_id, tier.buy_quantity));
+        Ok(tiers)
+    }
+}
+
+enum CurrentRule {
+    Rebate(Option<CurrentRebate>),
+    Gift(Option<CurrentGift>),
+    Freight(combined::CurrentFreight),
+}
+
+async fn current_rebate(
+    conn: &mut SqliteConnection,
+    rule: &RebateSave,
+) -> Result<Option<CurrentRebate>> {
+    let coordinate = match rule.scope.as_str() {
+        "category" => "scope='category' AND category=?1",
+        "customer_all" => "scope='customer_all' AND customer_id=?2",
+        _ => "scope='customer_product' AND customer_id=?2 AND product_id=?3",
+    };
+    let query = format!(
+        "SELECT id,version,updated_at,rate_bps,per_unit_cents,enabled,starts_on,ends_on
+         FROM rebate_rules WHERE {coordinate} AND type_id=?4 AND COALESCE(unit_id,0)=?5",
+    );
+    Ok(sqlx::query_as(&query)
+        .bind(&rule.category)
+        .bind(rule.customer_id)
+        .bind(rule.product_id)
+        .bind(rule.type_id)
+        .bind(rule.unit_id.unwrap_or_default())
+        .fetch_optional(conn)
+        .await?)
+}
+
+async fn current_gift(
+    conn: &mut SqliteConnection,
+    scope: &str,
+    customer_id: Option<i64>,
+    product_id: i64,
+) -> Result<Option<CurrentGift>> {
+    let coordinate = if scope == "all" {
+        "scope='all'"
+    } else {
+        "scope='customer' AND customer_id=?2"
+    };
+    let query = format!(
+        "SELECT id,version,updated_at,no_auto_gift,enabled,starts_on,ends_on,tiers_json
+         FROM gift_rules_v2 WHERE {coordinate} AND product_id=?1",
+    );
+    let mut query = sqlx::query_as(&query).bind(product_id);
+    if scope != "all" {
+        query = query.bind(customer_id);
+    }
+    Ok(query.fetch_optional(conn).await?)
+}
+
+fn state_json(state: &RuleState, details: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    #[derive(Serialize)]
+    struct StateWithDetails<'a> {
+        #[serde(flatten)]
+        state: &'a RuleState,
+        #[serde(flatten)]
+        details: Option<serde_json::Value>,
+    }
+    Ok(serde_json::to_value(StateWithDetails { state, details })?)
+}
+
 async fn describe_change<'a>(
     conn: &mut SqliteConnection,
     rule: &Rule,
     lines: Vec<u64>,
     directory: &DirectoryView<'a>,
+    current: CurrentRule,
+    unified: bool,
 ) -> Result<(Impact<'a>, serde_json::Value)> {
     let mut impact = Impact {
+        kind: None,
         scope: String::new(),
         category: None,
         customer_id: None,
@@ -745,42 +905,34 @@ async fn describe_change<'a>(
         rule_id: None,
         version: None,
         old_state: None,
-        new_state: RuleState::from_rule(rule),
+        new_state: serde_json::Value::Null,
         replaces_entire_group: false,
         old_tiers: Vec::new(),
         new_tiers: Vec::new(),
     };
-    let (kind, revision) = match rule {
-        Rule::Rebate(rule) => {
+    let (kind, revision) = match (rule, current) {
+        (Rule::Rebate(rule), CurrentRule::Rebate(current)) => {
             impact.scope.clone_from(&rule.scope);
             impact.category.clone_from(&rule.category);
             impact.customer_id = rule.customer_id;
             impact.product_id = rule.product_id;
             impact.type_id = Some(rule.type_id);
             impact.unit_id = rule.unit_id;
-            let coordinate = match rule.scope.as_str() {
-                "category" => "scope='category' AND category=?1",
-                "customer_all" => "scope='customer_all' AND customer_id=?2",
-                _ => "scope='customer_product' AND customer_id=?2 AND product_id=?3",
+            let state = RuleState::new(rule.enabled, rule.starts_on, rule.ends_on);
+            let amounts = |rate_bps, per_unit_cents| {
+                unified.then(|| json!({"rate_bps":rate_bps, "per_unit_cents":per_unit_cents}))
             };
-            let query = format!(
-                "SELECT id,version,updated_at,rate_bps,per_unit_cents,enabled,starts_on,ends_on
-                 FROM rebate_rules WHERE {coordinate} AND type_id=?4 AND COALESCE(unit_id,0)=0",
-            );
-            let current: Option<CurrentRebate> = sqlx::query_as(&query)
-                .bind(&rule.category)
-                .bind(rule.customer_id)
-                .bind(rule.product_id)
-                .bind(rule.type_id)
-                .fetch_optional(&mut *conn)
-                .await?;
+            impact.new_state = state_json(&state, amounts(rule.rate_bps, rule.per_unit_cents))?;
             if let Some(current) = &current {
                 impact.rule_id = Some(current.id);
                 impact.version = Some(current.version);
-                impact.old_state = Some(current.state.clone());
+                impact.old_state = Some(state_json(
+                    &current.state,
+                    amounts(current.rate_bps, current.per_unit_cents),
+                )?);
                 impact.action = if current.rate_bps == rule.rate_bps
                     && current.per_unit_cents == rule.per_unit_cents
-                    && current.state == impact.new_state
+                    && current.state == state
                 {
                     Action::Unchanged
                 } else {
@@ -789,38 +941,29 @@ async fn describe_change<'a>(
             }
             ("rebate", serde_json::to_value(current)?)
         }
-        Rule::Gift(rule) => {
+        (Rule::Gift(rule), CurrentRule::Gift(current)) => {
             impact.scope.clone_from(&rule.scope);
             impact.customer_id = rule.customer_id;
             impact.product_id = Some(rule.product_id);
+            let state = RuleState::new(rule.enabled, rule.starts_on, rule.ends_on);
+            let arrangement = |no_auto_gift| unified.then(|| json!({"no_auto_gift":no_auto_gift}));
+            impact.new_state = state_json(&state, arrangement(rule.no_auto_gift))?;
             impact.new_tiers = rule
                 .tiers
                 .iter()
                 .cloned()
-                .map(|tier| directory.tier(tier))
+                .map(|tier| directory.tier(tier, rule.product_id, unified))
                 .collect();
-            let coordinate = if rule.scope == "all" {
-                "scope='all'"
-            } else {
-                "scope='customer' AND customer_id=?2"
-            };
-            let query = format!(
-                "SELECT id,version,updated_at,no_auto_gift,enabled,starts_on,ends_on,tiers_json
-                 FROM gift_rules_v2 WHERE {coordinate} AND product_id=?1",
-            );
-            let mut query = sqlx::query_as(&query).bind(rule.product_id);
-            if rule.scope != "all" {
-                query = query.bind(rule.customer_id);
-            }
-            let current: Option<CurrentGift> = query.fetch_optional(&mut *conn).await?;
             if let Some(current) = &current {
-                let mut old_tiers: Vec<Tier> = serde_json::from_str(&current.tiers_json)?;
-                old_tiers.sort_by_key(|tier| (tier.buy_unit_id, tier.buy_quantity));
+                let old_tiers = current.tiers()?;
                 impact.rule_id = Some(current.id);
                 impact.version = Some(current.version);
-                impact.old_state = Some(current.state.clone());
+                impact.old_state = Some(state_json(
+                    &current.state,
+                    arrangement(current.no_auto_gift),
+                )?);
                 impact.action = if current.no_auto_gift == rule.no_auto_gift
-                    && current.state == impact.new_state
+                    && current.state == state
                     && old_tiers == rule.tiers
                 {
                     Action::Unchanged
@@ -829,12 +972,30 @@ async fn describe_change<'a>(
                 };
                 impact.old_tiers = old_tiers
                     .into_iter()
-                    .map(|tier| directory.tier(tier))
+                    .map(|tier| directory.tier(tier, rule.product_id, unified))
                     .collect();
             }
             ("gift", serde_json::to_value(current)?)
         }
+        (Rule::Freight(rule), CurrentRule::Freight(current)) => {
+            impact.scope = "customer_product".into();
+            impact.customer_id = Some(rule.customer_id);
+            impact.product_id = Some(rule.product_id);
+            impact.version = current.revision;
+            impact.new_state = json!({"unit_cents": rule.unit_cents});
+            if let Some(unit_cents) = current.unit_cents {
+                impact.old_state = Some(json!({"unit_cents": unit_cents}));
+                impact.action = if unit_cents == rule.unit_cents {
+                    Action::Unchanged
+                } else {
+                    Action::Overwrite
+                };
+            }
+            ("freight", serde_json::to_value(current)?)
+        }
+        _ => unreachable!("current rule and proposed change have the same kind"),
     };
+    impact.kind = unified.then_some(kind);
     let audit_id: Option<i64> = if let Some(id) = impact.rule_id {
         sqlx::query_scalar("SELECT MAX(id) FROM rule_audit WHERE kind=? AND rule_id=?")
             .bind(kind)
@@ -904,6 +1065,14 @@ impl<'a> RowValidation<'a> {
         None
     }
 
+    fn choice_or<T: Copy>(&mut self, index: usize, default: T, choices: &[(&str, T)]) -> Option<T> {
+        if self.source.text(index).is_empty() {
+            Some(default)
+        } else {
+            self.choice(index, choices)
+        }
+    }
+
     fn blank(&mut self, indices: &[usize], message: &str) {
         for &index in indices {
             if !self.source.text(index).is_empty() {
@@ -933,16 +1102,17 @@ impl<'a> RowValidation<'a> {
 
     fn directory_match(
         &mut self,
-        index: usize,
+        code_index: usize,
+        name_index: usize,
         kind: &str,
         names: &HashMap<&str, Vec<i64>>,
         codes: &HashMap<String, Vec<i64>>,
     ) -> Option<i64> {
         let row = self.source;
         match match_directory(
-            row.text(index),
-            row.text(index + 1),
-            self.columns[index + 1],
+            row.text(code_index),
+            row.text(name_index),
+            self.columns[name_index],
             kind,
             names,
             codes,
@@ -950,15 +1120,19 @@ impl<'a> RowValidation<'a> {
             Ok(Some(id)) if rules::valid_id(id) => Some(id),
             Ok(_) => {
                 self.issue(
-                    Some(index),
+                    Some(code_index),
                     "directory_required",
-                    &format!("请填写{}或{kind}编号", self.columns[index + 1]),
+                    &format!("请填写{}或{kind}编号", self.columns[name_index]),
                 );
                 None
             }
             Err(problems) => {
                 for problem in problems {
-                    let index = index + usize::from(problem.name_field);
+                    let index = if problem.name_field {
+                        name_index
+                    } else {
+                        code_index
+                    };
                     self.issue(Some(index), problem.code, &problem.message);
                 }
                 None
@@ -967,8 +1141,18 @@ impl<'a> RowValidation<'a> {
     }
 
     fn customer(&mut self, index: usize, directory: &DirectoryIndex<'_>) -> Option<i64> {
+        self.customer_fields(index, index + 1, directory)
+    }
+
+    fn customer_fields(
+        &mut self,
+        code_index: usize,
+        name_index: usize,
+        directory: &DirectoryIndex<'_>,
+    ) -> Option<i64> {
         self.directory_match(
-            index,
+            code_index,
+            name_index,
             "客户",
             &directory.customer_names,
             &directory.customer_codes,
@@ -976,8 +1160,18 @@ impl<'a> RowValidation<'a> {
     }
 
     fn product(&mut self, index: usize, directory: &DirectoryIndex<'_>) -> Option<i64> {
+        self.product_fields(index, index + 1, directory)
+    }
+
+    fn product_fields(
+        &mut self,
+        code_index: usize,
+        name_index: usize,
+        directory: &DirectoryIndex<'_>,
+    ) -> Option<i64> {
         self.directory_match(
-            index,
+            code_index,
+            name_index,
             "商品",
             &directory.product_names,
             &directory.product_codes,
@@ -996,6 +1190,7 @@ impl<'a> RowValidation<'a> {
             customer: None,
             product: None,
             gift_product: None,
+            units: None,
         }
     }
 }
@@ -1041,8 +1236,24 @@ impl<'a> DirectoryView<'a> {
         })
     }
 
-    fn tier(&self, tier: Tier) -> PreviewTier<'a> {
+    fn unit_name(&self, product_id: i64, unit_id: i64) -> Option<&'a str> {
+        self.products
+            .get(&product_id)?
+            .units
+            .get(&unit_id)
+            .map(String::as_str)
+    }
+
+    fn tier(&self, tier: Tier, product_id: i64, unified: bool) -> PreviewTier<'a> {
         PreviewTier {
+            buy_unit_name: tier
+                .buy_unit_id
+                .filter(|_| unified)
+                .and_then(|id| self.unit_name(product_id, id)),
+            gift_unit_name: tier
+                .gift_unit_id
+                .filter(|_| unified)
+                .and_then(|id| self.unit_name(tier.gift_product_id, id)),
             gift_product: self.product(Some(tier.gift_product_id)),
             tier,
         }
@@ -1318,7 +1529,11 @@ async fn build_plan<'a>(
     kind: &str,
     rows: &'a [CsvRow],
     snapshot: Option<&'a Snapshot>,
+    overwrite: bool,
 ) -> Result<Plan<'a>> {
+    if kind == combined::KIND {
+        return combined::build_plan(conn, rows, snapshot, overwrite).await;
+    }
     let columns = batch_columns(kind)?;
     let directory = DirectoryView::new(snapshot);
     let mut plan = Plan {
@@ -1402,7 +1617,7 @@ pub(super) async fn import_legacy_unified(
     snapshot: Option<&Snapshot>,
     actor: &str,
 ) -> Result<usize> {
-    let mut plan = build_plan(conn, kind, rows, snapshot).await?;
+    let mut plan = build_plan(conn, kind, rows, snapshot, false).await?;
     plan.sort_issues();
     if let Some(issue) = plan.issues.first() {
         let line = issue.line.unwrap_or(1);
@@ -1411,6 +1626,6 @@ pub(super) async fn import_legacy_unified(
         }
         return Err(line_error(line, &issue.message));
     }
-    plan.write_changes(conn, actor, true).await?;
+    plan.write_changes(conn, actor, None).await?;
     Ok(plan.counts.count)
 }
