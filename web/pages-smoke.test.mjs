@@ -20,7 +20,7 @@ import { validateManualCatalog } from './src/manual/client.js'
 import { withMissingBrowserApis } from './browser-capabilities.helper.mjs'
 import { attachDialogBackdropFallback } from './src/dialog-backdrop.js'
 import {
-  canConfirmPolicyPreview, confirmPolicyImport, policyBatchId, policyBatchStorage,
+  canConfirmPolicyPreview, closePolicyBatch, confirmPolicyImport, policyBatchId, policyBatchStorage,
   previewPolicyImport, queryPolicyBatch, readPolicyCsv,
 } from './src/policy-import-batch.js'
 import { POLICY_ACCESS } from './src/session-refresh.js'
@@ -251,10 +251,51 @@ test('政策预检集中展示文件与行级错误、部分统计、匹配档�
   assert.match(html, /整个文件.*模板列不符.*第 8 行.*赠品商品编号.*请核对档案编号/)
   assert.match(html, /合计.*3.*组.*新增.*覆盖.*未变/)
   assert.match(html, /模拟客户.*C01.*模拟商品.*P01/)
-  assert.match(html, /文件中缺少的旧档位也会移除.*现有档位.*旧档.*档案 ID 9.*文件档位.*新档.*模拟赠品/)
+  assert.match(html, /文件中缺少的旧档位也会移除.*现有档位.*旧档.*档案未找到（ID 9）.*文件档位.*新档.*模拟赠品/)
   assert.equal(canConfirmPolicyPreview({ ...preview, preview_token: 'mock-token' }), false)
   assert.equal(canConfirmPolicyPreview({ ...preview, issues: [] }), false)
   assert.equal(canConfirmPolicyPreview({ ...preview, issues: [], preview_token: 'mock-token' }), true)
+})
+
+test('搭赠旧档位优先使用服务端匹配，可按同 ID 找到销售商品或明确显示档案缺失', () => {
+  const sales = { id: 1, code: 'P01', name: '仅在销售列' }
+  const after = { id: 2, code: 'P02', name: '文件赠品' }
+  const catalogOnly = { id: 3, code: 'P03', name: '仅在档案中' }
+  const tier = (label, gift_product_id, gift_product = null) =>
+    ({ label, gift_product_id, gift_product, buy_quantity: 10, gift_quantity: 1 })
+  const preview = {
+    preview_token: 'mock-token', issues: [], row_count: 1, count: 1, created: 0, overwritten: 1, unchanged: 0,
+    rows: [{ line: 2, fields: {}, product: sales, gift_product: after }],
+    impacts: [{ scope: 'all', lines: [2], action: 'overwrite', replaces_entire_group: true,
+      old_tiers: [tier('旧档甲', 1), tier('旧档乙', 3, catalogOnly), tier('旧档丙', 9, after)],
+      new_tiers: [tier('新档', 2, { ...after, name: '优先使用档位匹配' })] }],
+  }
+  const html = ui.renderPolicyImportReview(preview, '组').replaceAll('<!-- -->', '')
+  assert.match(html, /现有档位.*旧档甲.*赠 仅在销售列.*P01.*旧档乙.*赠 仅在档案中.*P03.*旧档丙.*赠 档案未找到（ID 9）/)
+  assert.match(html, /文件档位.*新档.*赠 优先使用档位匹配.*P02/)
+})
+
+test('返利与搭赠影响项对照单独停用、延期和新增规则的启停及不限日期', () => {
+  const enabled = { enabled: true, starts_on: null, ends_on: null }
+  const cases = [
+    { old: enabled, next: { ...enabled, enabled: false }, expected:
+      /现有规则.*启停状态.*启用.*生效日.*不限.*截止日.*不限.*文件规则.*启停状态.*停用.*生效日.*不限.*截止日.*不限/ },
+    { old: { ...enabled, starts_on: '2027-01-01' }, next: { ...enabled, starts_on: '2028-01-01' }, expected:
+      /现有规则.*启停状态.*启用.*生效日.*2027-01-01.*截止日.*不限.*文件规则.*启停状态.*启用.*生效日.*2028-01-01.*截止日.*不限/ },
+    { old: null, next: enabled, expected:
+      /现有规则.*无现有规则.*文件规则.*启停状态.*启用.*生效日.*不限.*截止日.*不限/ },
+  ]
+  for (const [scope, unit] of [['customer_product', '行'], ['customer', '组']]) {
+    for (const { old, next, expected } of cases) {
+      const preview = {
+        preview_token: 'mock-token', issues: [], row_count: 1, count: 1,
+        created: Number(!old), overwritten: Number(!!old), unchanged: 0, rows: [],
+        impacts: [{ scope, lines: [2], action: old ? 'overwrite' : 'create', old_state: old, new_state: next,
+          old_tiers: [], new_tiers: [] }],
+      }
+      assert.match(ui.renderPolicyImportReview(preview, unit), expected)
+    }
+  }
 })
 
 test('模拟政策接口使用原始 CSV、按账号和类型保存批次号，并区分无回执和预检冲突', async () => {
@@ -320,6 +361,33 @@ test('模拟政策接口使用原始 CSV、按账号和类型保存批次号，�
   assert.equal(batch.read(), id)
   batch.clear(id)
   assert.equal(batch.read(), null)
+})
+
+test('结束导入批次仅接受同类型同号终态，支持封存及竞态中的原回执', async () => {
+  const id = 'ffffffff-ffff-4fff-bfff-ffffffffffff'
+  const kind = 'rebate-rules'
+  const closed = { batch_id: id, kind, status: 'rejected', code: 'batch_closed',
+    count: 0, created: 0, overwritten: 0, unchanged: 0, issues: [] }
+  const committed = { ...closed, status: 'succeeded', code: 'committed', count: 1, created: 1 }
+  const stale = { ...closed, code: 'preview_stale', issues: [{ line: 2, field: '客户编号', message: '档案已变化' }] }
+  for (const expected of [closed, committed, stale]) {
+    const result = await closePolicyBatch(async (...args) => {
+      assert.deepEqual(args, [`/admin/policy-import/${kind}/batches/${id}/close`, undefined, 'POST', POLICY_ACCESS])
+      return expected
+    }, kind, id)
+    assert.deepEqual(result, expected)
+  }
+  assert.deepEqual(await queryPolicyBatch(async () => closed, kind, id), closed)
+  assert.deepEqual(await confirmPolicyImport(async () => {
+    throw Object.assign(new Error('closed'), { status: 409, body: closed })
+  }, kind, { batch_id: id }), closed)
+  for (const invalid of [null, { ...closed, kind: 'gift-rules' }, { ...closed, batch_id: 'other-id' },
+    { ...closed, code: 'unknown' }, { ...closed, count: 1, created: 1 }]) {
+    await assert.rejects(closePolicyBatch(async () => invalid, kind, id), /终态回执/)
+  }
+  for (const error of [new TypeError('request interrupted'), Object.assign(new Error('missing'), { status: 404 })]) {
+    await assert.rejects(closePolicyBatch(async () => { throw error }, kind, id), reason => reason === error)
+  }
 })
 
 test('政策导入保留服务端行号与修正原因，区分未写入和结果待核对', () => {

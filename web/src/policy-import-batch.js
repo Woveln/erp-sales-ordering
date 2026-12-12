@@ -61,7 +61,8 @@ export async function previewPolicyImport(api, kind, csv) {
 function checkedReceipt(receipt, kind, batch) {
   if (!validCounts(receipt) || receipt.kind !== kind || receipt.batch_id !== batch || !Array.isArray(receipt.issues)
     || !((receipt.status === 'succeeded' && receipt.code === 'committed')
-      || (receipt.status === 'rejected' && receipt.code === 'preview_stale'))) {
+      || (receipt.status === 'rejected' && receipt.count === 0
+        && ['preview_stale', 'batch_closed'].includes(receipt.code)))) {
     throw new Error('服务未返回本批次的终态回执，请按批次号查询。')
   }
   return receipt
@@ -72,7 +73,7 @@ export async function confirmPolicyImport(api, kind, payload) {
   try {
     receipt = await api(`/admin/policy-import/${kind}/confirm`, payload, 'POST', POLICY_ACCESS)
   } catch (error) {
-    if (error.status !== 409 || error.body?.code !== 'preview_stale') throw error
+    if (error.status !== 409 || !['preview_stale', 'batch_closed'].includes(error.body?.code)) throw error
     receipt = error.body
   }
   return checkedReceipt(receipt, kind, payload.batch_id)
@@ -86,5 +87,11 @@ export async function queryPolicyBatch(api, kind, batch) {
     if (error.status === 404) return null
     throw error
   }
+  return checkedReceipt(receipt, kind, batch)
+}
+
+export async function closePolicyBatch(api, kind, batch) {
+  const receipt = await api(`/admin/policy-import/${kind}/batches/${encodeURIComponent(batch)}/close`,
+    undefined, 'POST', POLICY_ACCESS)
   return checkedReceipt(receipt, kind, batch)
 }

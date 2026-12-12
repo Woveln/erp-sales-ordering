@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { guardedPolicyImport } from './policy-editor-state.js'
 import { POLICY_ACCESS } from './session-refresh.js'
 import {
-  canConfirmPolicyPreview, confirmPolicyImport, policyBatchId, policyBatchStorage,
+  canConfirmPolicyPreview, closePolicyBatch, confirmPolicyImport, policyBatchId, policyBatchStorage,
   previewPolicyImport, queryPolicyBatch, readPolicyCsv,
 } from './policy-import-batch.js'
 import { PolicyImportCounts, PolicyImportIssues, PolicyImportReview } from './policy-import-review.jsx'
@@ -355,6 +355,7 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
 
   const locked = !!busy || disabled
   const successful = receipt?.status === 'succeeded'
+  const closed = receipt?.code === 'batch_closed'
   const ready = canConfirmPolicyPreview(review?.preview)
 
   async function open() {
@@ -436,13 +437,21 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
 
   async function applyReceipt(result) {
     if (!alive.current) return
+    try {
+      const store = policyBatchStorage(account, kind)
+      const currentBatchId = store.read()
+      if (currentBatchId && currentBatchId !== result.batch_id) {
+        resetDialog()
+        setBatch({ id: currentBatchId, payload: null, missing: false })
+        return
+      }
+      store.clear(result.batch_id)
+    } catch { setFeedback('无法清除本页记录的批次号，下次打开时可以再次查询。') }
     setBatch(null)
     setReview(null)
     setReceipt(result)
-    try { policyBatchStorage(account, kind).clear(result.batch_id) }
-    catch { setFeedback('无法清除本页记录的批次号，下次打开时可以再次查询。') }
+    if (result.code === 'batch_closed' || result.status === 'succeeded') setFile(null)
     if (result.status !== 'succeeded') return
-    setFile(null)
     setNotice(`导入完成，共核对 ${result.count} ${config.countUnit}${config.title}。`)
     try { await imported.current?.() }
     catch { if (alive.current) setFeedback('导入已完成，规则列表刷新失败，请关闭窗口后重新读取。') }
@@ -506,6 +515,23 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
     return run('正在用原批次重试…', () => sendBatch(batch), true)
   }
 
+  function closeBatch() {
+    if (!batch?.missing || pending.current || locked) return
+    if (!window.confirm('确定结束本批次？如果已写入，将返回原导入结果。如果尚未写入，服务会封存该批次，之后可重新选择文件。')) return
+    return run('正在核对并结束批次…', async () => {
+      const currentBatchId = policyBatchStorage(account, kind).read()
+      if (currentBatchId !== batch.id) {
+        if (currentBatchId) resetDialog()
+        setBatch(currentBatchId ? { id: currentBatchId, payload: null, missing: false } : { ...batch, missing: false })
+        setFeedback('本页记录的批次号已变化，请核对当前批次结果。')
+        return
+      }
+      setBatch({ ...batch, missing: false })
+      const result = await closePolicyBatch(api, kind, batch.id)
+      await applyReceipt(result)
+    }, true)
+  }
+
   return <div>
     <button className="button secondary" type="button" disabled={locked} onClick={open}>{`批量导入${config.title}`}</button>
     {showNotice && notice && <p className="inline-alert success" role="status">{notice}</p>}
@@ -532,11 +558,11 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
               <h3>核对导入批次</h3>
               <p>批次号 <code>{batch.id}</code></p>
               <p role="status">{batch.missing ? '暂未查到终态回执，服务可能仍在处理。' : '请按批次查询结果。'}</p>
-              {batch.missing && !batch.payload && <p className="muted">原文件和预检凭证已从本页清除。请保留批次号并继续查询。</p>}
-              {batch.missing && batch.payload && <p className="muted">可以继续查询，或用原文件和同一批次号重试。</p>}
+              {batch.missing && !batch.payload && <p className="muted">原文件和预检凭证已从本页清除。</p>}
+              {batch.missing && <p className="muted">{batch.payload && '可以用原文件和同一批次号重试。'}如选择结束本批次，服务会返回已有结果，或封存尚未写入的批次以便重新选文件。</p>}
             </section>}
             {receipt && <section className="policy-import-review-section">
-              <h3 role="status">{successful ? '导入完成' : '本批未写入，请重新预检'}</h3>
+              <h3 role="status">{successful ? '导入完成' : closed ? '本批次已封存，可以重新选择文件' : '本批未写入，请重新预检'}</h3>
               <p>批次号 <code>{receipt.batch_id}</code></p>
               {receipt.message && <p>{receipt.message}</p>}
               {successful && <PolicyImportCounts result={receipt} unit={config.countUnit} />}
@@ -552,6 +578,8 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
           {batch ? <>
             {batch.missing && batch.payload && <button className="button secondary" type="button" disabled={locked}
               onClick={retryBatch}>用同一批次重试</button>}
+            {batch.missing && <button className="button secondary" type="button" disabled={locked}
+              onClick={closeBatch}>结束本批次并重新选文件</button>}
             <button className="button primary" type="button" disabled={locked} onClick={checkBatch}>查询批次结果</button>
           </> : !successful && (ready
             ? <button className="button primary" type="button" disabled={locked} onClick={confirmFile}>确认写入{config.title}</button>

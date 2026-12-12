@@ -52,21 +52,36 @@ function TierList({ title, tiers, gifts }) {
   return <div className="policy-import-tier-list">
     <h4>{title}（{tiers.length} 档）</h4>
     {tiers.length === 0 ? <p className="muted">无档位</p> : <ul>
-      {tiers.map((tier, index) => <li key={index}>
-        <strong>{tier.label}</strong>
-        <p>买入 {tier.buy_quantity}，赠 <ArchiveName match={gifts.get(tier.gift_product_id)} fallback={tier.gift_product_id} /> × {tier.gift_quantity}</p>
-        <p className="muted">{tier.repeat ? '每满门槛赠一次' : '达标只赠一次'}{tier.max_uses != null && `，每单最多 ${tier.max_uses} 次`}
-          {tier.buy_unit_id != null && `，买入单位 ID ${tier.buy_unit_id}`}
-          {tier.gift_unit_id != null && `，赠品单位 ID ${tier.gift_unit_id}`}</p>
-      </li>)}
+      {tiers.map((tier, index) => {
+        const gift = tier.gift_product?.id === tier.gift_product_id ? tier.gift_product : gifts.get(tier.gift_product_id)
+        return <li key={index}>
+          <strong>{tier.label}</strong>
+          <p>买入 {tier.buy_quantity}，赠 {gift ? <ArchiveName match={gift} /> : `档案未找到（ID ${tier.gift_product_id}）`} × {tier.gift_quantity}</p>
+          <p className="muted">{tier.repeat ? '每满门槛赠一次' : '达标只赠一次'}{tier.max_uses != null && `，每单最多 ${tier.max_uses} 次`}
+            {tier.buy_unit_id != null && `，买入单位 ID ${tier.buy_unit_id}`}
+            {tier.gift_unit_id != null && `，赠品单位 ID ${tier.gift_unit_id}`}</p>
+        </li>
+      })}
     </ul>}
+  </div>
+}
+
+function RuleState({ title, state }) {
+  return <div>
+    <h4>{title}</h4>
+    {state ? <dl>
+      <div><dt>启停状态</dt><dd>{state.enabled ? '启用' : '停用'}</dd></div>
+      <div><dt>生效日</dt><dd>{state.starts_on ?? '不限'}</dd></div>
+      <div><dt>截止日</dt><dd>{state.ends_on ?? '不限'}</dd></div>
+    </dl> : <p className="muted">无现有规则</p>}
   </div>
 }
 
 function ImpactList({ impacts, rows, isGift, partial }) {
   if (!impacts.length) return null
   const rowsByLine = new Map(rows.map(row => [row.line, row]))
-  const gifts = new Map(rows.filter(row => row.gift_product).map(row => [row.gift_product.id, row.gift_product]))
+  const gifts = new Map(rows.flatMap(({ product, gift_product }) =>
+    [product, gift_product].filter(Boolean).map(match => [match.id, match])))
   return <section className="policy-import-review-section">
     <h3>规则变更明细</h3>
     <ReviewPage items={impacts} label="规则变更">{page => <ul className="policy-import-review-list">
@@ -86,6 +101,10 @@ function ImpactList({ impacts, rows, isGift, partial }) {
             {!isGift && fields['返利种类'] && <div><dt>返利</dt><dd>{fields['返利种类']} · {fields['返利方式']} · {fields['返利值']}</dd></div>}
             {isGift && fields['自动搭赠安排'] && <div><dt>自动搭赠</dt><dd>{fields['自动搭赠安排']}</dd></div>}
           </dl>
+          {impact.new_state && <div className="policy-import-state-compare" role="group" aria-label="启停与有效期对照">
+            <RuleState title="现有规则" state={impact.old_state} />
+            <RuleState title="文件规则" state={impact.new_state} />
+          </div>}
           {impact.replaces_entire_group && <p className="policy-import-overwrite">
             {partial ? '该坐标的覆盖将整组替换旧档位。' : '确认后整组替换旧档位。'}文件中缺少的旧档位也会移除。
           </p>}

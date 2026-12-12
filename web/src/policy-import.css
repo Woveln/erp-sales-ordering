@@ -186,6 +186,7 @@
 .policy-import-overwrite { color: var(--error); }
 
 .policy-import-coordinate,
+.policy-import-state-compare,
 .policy-import-tier-compare {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -193,6 +194,15 @@
   margin: 0;
 }
 .policy-import-coordinate dd { margin: 0; }
+.policy-import-state-compare > div {
+  padding: 0.625rem 0.75rem;
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+}
+.policy-import-state-compare h4 { margin: 0 0 0.25rem; }
+.policy-import-state-compare dl { margin: 0; }
+.policy-import-state-compare dl > div { display: flex; flex-wrap: wrap; column-gap: 0.5rem; }
+.policy-import-state-compare dd { margin: 0; }
 .policy-import-tier-compare, .policy-import-matches { padding: 0 0.75rem 0.75rem; }
 .policy-import-tier-list h4 { margin: 0 0 0.25rem; }
 .policy-import-tier-list li { padding: 0.5rem; background: var(--surface); border-radius: var(--control-radius); }
