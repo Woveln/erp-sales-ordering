@@ -240,6 +240,10 @@ pub(super) fn numerator(line: &Line, rate_bps: i64, per_unit_cents: Option<i64>)
     }
 }
 
+pub(super) fn round_cents(numerator: i128) -> i64 {
+    ((numerator + 5000) / 10_000) as i64
+}
+
 pub(super) fn calculate(
     lines: &[Line],
     policies: &[Policy],
@@ -295,6 +299,6 @@ pub(super) fn calculate(
     }
     totals
         .into_iter()
-        .map(|(kind, amount)| (kind, ((amount + 5000) / 10_000) as i64))
+        .map(|(kind, amount)| (kind, round_cents(amount)))
         .collect()
 }

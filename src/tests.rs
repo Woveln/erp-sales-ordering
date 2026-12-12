@@ -13034,6 +13034,203 @@ async fn customer_product_remark_requires_a_payable_rebate_of_the_matching_unit_
 }
 
 #[tokio::test]
+async fn customer_product_remark_rounds_by_product_and_type_before_triggering() {
+    let (router, cookie, db, _) = admin_app().await;
+    let kind = save_rule(
+        &router,
+        &cookie,
+        "/api/admin/rebate-types",
+        json!({"name":"模拟陈列费"}),
+    )
+    .await["id"]
+        .clone();
+    let rate = |kind| {
+        json!({"type_id":kind,"unit_id":null,"op":"save","expected":null,
+        "value":{"rate_bps":1,"per_unit_cents":null,"enabled":true}})
+    };
+    body_json(
+        policy_put(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id":2,"rebates":[rate(json!(1)),rate(kind.clone())],
+                "remark":{"expected_version":null,"text":"only2"}}),
+        )
+        .await,
+    )
+    .await;
+    body_json(
+        policy_put(
+            &router,
+            &cookie,
+            1,
+            json!({"product_id":3,"rebates":[{"type_id":1,"op":"save","expected":null,
+                "value":{"rate_bps":0,"per_unit_cents":100,"enabled":true}}]}),
+        )
+        .await,
+    )
+    .await;
+    let make_input = |products: &[i64], remark: String| {
+        json!({
+            "request_id":Uuid::new_v4(), "customer_id":1, "delivery_method":"pickup",
+            "header":{"discount_mode":"rate","discount_value":6000,"invoice_type":"模拟票据","invoice_tax_rate":13},
+            "items":products.iter().map(|id| json!({"product_id":id,"quantity":1})).collect::<Vec<_>>(),
+            "remark":remark
+        })
+    };
+    let call = |path, payload| respond_with_cookie(&router, path, payload, Some(&cookie));
+    for (products, total, normal_rebate, other_rebate, base, combined) in [
+        (&[2][..], 3440, 0, 0, "plain".into(), None),
+        (&[3][..], 4480, 100, 0, "plain".into(), None),
+        (&[2, 3][..], 7920, 100, 0, "plain".into(), None),
+        (&[2, 3][..], 7920, 100, 0, "原".repeat(200), None),
+        (
+            &[2, 3, 2][..],
+            11_360,
+            101,
+            1,
+            "原".repeat(194),
+            Some(format!("{}\nonly2", "原".repeat(194))),
+        ),
+    ] {
+        let mut input = make_input(products, base);
+        let quote = body_json(call("/api/quote", Some(input.clone())).await).await;
+        assert_eq!(quote["total_cents"], total);
+        assert_eq!(quote["rebate_by_type"]["1"], normal_rebate);
+        let kind_key = kind.as_i64().unwrap().to_string();
+        assert_eq!(
+            quote["rebate_by_type"][kind_key].as_i64().unwrap_or(0),
+            other_rebate
+        );
+        assert_eq!(
+            quote["lines"][0]["rebate_cents"],
+            i64::from(products[0] == 3) * 100
+        );
+        input["expected"] = quote;
+        let created = body_json(call("/api/orders", Some(input.clone())).await).await;
+        let stored: String = sqlx::query_scalar("SELECT snapshot FROM orders WHERE id=?")
+            .bind(created["order"]["id"].as_str().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let stored: Snapshot = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored.contract_remark, combined);
+        if combined.is_some() {
+            input["request_id"] = json!(Uuid::new_v4());
+            input["remark"] = json!("原".repeat(195));
+            let quote = call("/api/quote", Some(input.clone())).await;
+            assert_eq!(quote.status(), StatusCode::BAD_REQUEST);
+            let submit = call("/api/orders", Some(input)).await;
+            assert_eq!(submit.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                body_json_lossy(submit).await["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("200")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_contract_remark_preview_and_reconciliation_preserve_the_original_text() {
+    fn transport(path: &str, data: Value) -> Result<(StatusCode, Value)> {
+        if path.ends_with("/contract/billlist.asp") {
+            let number = data["datas"][0]["val"].as_str().unwrap();
+            let ord = if number.contains("UNSENT") { 41 } else { 42 };
+            return Ok((
+                StatusCode::OK,
+                json!({"header":{"status":0},"source":{"table":{
+                    "cols":[{"id":"htbh"},{"id":"CompanyName"},{"id":"ord"}],
+                    "rows":[[number,"模拟历史客户",ord]],"page":{"total":1}
+                }}}),
+            ));
+        }
+        assert!(path.ends_with("/sales/contract/detail"), "{path}");
+        let number = if data["ord"] == 41 {
+            "SO-LEGACY-UNSENT"
+        } else {
+            "SO-LEGACY-SENT"
+        };
+        Ok((
+            StatusCode::OK,
+            json!({"Code":200,"Data":{
+                "Htid":number, "Money1":12, "Intro2":"😀".repeat(101), "InvoiceMode":2,
+                "contractlist":[{"Order1":"MOCK-A","UnitName":"箱","num1":1,"priceAfterTax":12,
+                    "InvoiceType":"增值税专用发票（13%）","taxRate":13,"isTax":"是","concessions":0,"Intro":""}]
+            }}),
+        ))
+    }
+    let catalog =
+        catalog::with_contract_write(catalog::test_catalog_without_policy(transport), json!({}));
+    let (state, identity) = two_product_state(catalog).await;
+    let original = "😀".repeat(101);
+    let legacy_snapshot = json!({
+        "customer_name":"模拟历史客户","zhibang_name":"模拟历史客户","address":"",
+        "rebate_bps":0,"total_cents":1200,
+        "header":{"date":"2026-12-01","invoice_type":"增值税专用发票（13%）","invoice_tax_rate":13},
+        "lines":[{"product_id":1,"code":"MOCK-A","name":"模拟货品","unit":"箱",
+            "quantity":1,"price_cents":1200,"gift":false}]
+    });
+    for (id, number, has_saved_payload) in [
+        ("unsent", "SO-LEGACY-UNSENT", false),
+        ("sent", "SO-LEGACY-SENT", true),
+        ("oversized", "SO-NEW", false),
+    ] {
+        let mut snapshot = legacy_snapshot.clone();
+        if id == "oversized" {
+            snapshot["contract_remark"] = json!(format!("{}\n模拟", "原".repeat(200)));
+        }
+        let remark = if has_saved_payload {
+            "本地文本不同"
+        } else {
+            &original
+        };
+        sqlx::query(
+            "INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,remark,request_body,created_by)
+             VALUES(?,?,1,'approved','2026-12-01',?,1200,?,'{}',?)",
+        )
+        .bind(id).bind(number).bind(snapshot.to_string()).bind(remark).bind(&identity.username)
+        .execute(&state.db).await.unwrap();
+        if has_saved_payload {
+            let mut conn = state.db.acquire().await.unwrap();
+            let order = read_order(&mut conn, id, &identity).await.unwrap();
+            let snapshot: Snapshot = serde_json::from_str(&order.snapshot).unwrap();
+            let (mut payload, _, _) = contract_payload(&state.catalog, &order, &snapshot);
+            state.catalog.contract_write_settings().unwrap().fill(
+                &mut payload,
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+                &snapshot.header,
+            );
+            payload["Remark"] = json!(&original);
+            sqlx::query("INSERT INTO contract_exports(order_id,external_number,submitted_payload) VALUES(?,?,?)")
+                .bind(id).bind(number).bind(payload.to_string()).execute(&mut *conn).await.unwrap();
+        }
+        let preview =
+            contract_preview(identity.clone(), State(state.clone()), Path(id.into())).await;
+        let submit =
+            contract_write::submit(identity.clone(), State(state.clone()), Path(id.into())).await;
+        if id == "oversized" {
+            assert_eq!(preview.unwrap_err().0, StatusCode::BAD_REQUEST);
+            assert_eq!(submit.unwrap_err().0, StatusCode::BAD_REQUEST);
+        } else {
+            assert_eq!(preview.unwrap().0["contract"]["Remark"], original);
+            let linked = submit.unwrap().0;
+            assert!(linked["order"]["zhibang_id"].is_string(), "{linked}");
+            let retried =
+                contract_write::submit(identity.clone(), State(state.clone()), Path(id.into()))
+                    .await
+                    .unwrap()
+                    .0;
+            assert_eq!(
+                retried["order"]["zhibang_id"],
+                linked["order"]["zhibang_id"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn customer_policy_requires_admin_and_rejects_malformed_operations() {
     let (router, cookie, _db, auth) = admin_app().await;
     let body = json!({"product_id": 1, "rebates": [{

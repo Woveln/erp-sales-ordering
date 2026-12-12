@@ -1,10 +1,19 @@
-use super::Result;
+use super::{Error, Result};
 use serde::Serialize;
 use sqlx::{FromRow, SqliteConnection};
 use std::collections::HashMap;
 use uuid::Uuid;
 
 pub(super) const CONTRACT_REMARK_LIMIT: usize = 200;
+
+pub(super) fn validate_contract_length(remark: &str) -> Result<()> {
+    if remark.encode_utf16().count() > CONTRACT_REMARK_LIMIT {
+        return Err(Error::bad(
+            "智邦合同备注合计不可超过 200 字，请缩短开单备注或联系管理员",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(FromRow, Serialize)]
 pub(super) struct Remark {

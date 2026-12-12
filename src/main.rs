@@ -742,15 +742,14 @@ impl Snapshot {
         self.contract_remark.as_deref().unwrap_or(order_remark)
     }
 
-    fn validate_contract_remark(&self, order_remark: &str) -> Result<()> {
-        if self.contract_remark(order_remark).encode_utf16().count()
-            > policy_remarks::CONTRACT_REMARK_LIMIT
-        {
-            return Err(Error::bad(
-                "智邦合同备注合计不可超过 200 字，请缩短开单备注或联系管理员",
-            ));
-        }
-        Ok(())
+    fn validate_new_contract_remark(&self, order_remark: &str) -> Result<()> {
+        policy_remarks::validate_contract_length(self.contract_remark(order_remark))
+    }
+
+    fn validate_frozen_contract_remark(&self) -> Result<()> {
+        self.contract_remark
+            .as_deref()
+            .map_or(Ok(()), policy_remarks::validate_contract_length)
     }
 
     fn for_viewer(mut self, identity: &Identity) -> Self {
@@ -1773,7 +1772,8 @@ async fn calculate_with_history(
         .iter()
         .filter_map(|item| item.row_key.clone())
         .collect::<std::collections::HashSet<_>>();
-    let mut remark_candidates = Vec::new();
+    let mut triggered_remarks = std::collections::HashSet::new();
+    let mut remark_rebate_lines = Vec::new();
     for (index, item) in input.items.iter().enumerate() {
         if failed.contains(&index) {
             continue;
@@ -2147,12 +2147,14 @@ async fn calculate_with_history(
         line_hits.push(normal.cloned());
         line_rule_eligible.push(line_eligible);
         if remarks.contains_key(&item.product_id) {
-            let customer_gift = gift_lines.iter().any(|line| {
+            if gift_lines.iter().any(|line| {
                 line.quantity > 0
                     && line.rule_source.as_deref() == Some(rebate_gift_rules::SOURCE_GIFT_CUSTOMER)
-            });
-            if customer_gift || line_eligible {
-                remark_candidates.push((index, lines.len(), customer_gift));
+            }) {
+                triggered_remarks.insert(item.product_id);
+            }
+            if line_eligible {
+                remark_rebate_lines.push((index, lines.len()));
             }
         }
         lines.push(sale);
@@ -2236,17 +2238,24 @@ async fn calculate_with_history(
         &mut product_rebate_bps,
         &mut product_rebate_per_unit_cents,
     );
-    let mut triggered_remarks = std::collections::HashSet::new();
-    for (input_index, line_index, customer_gift) in remark_candidates {
-        let customer_rebate = rebates.lines[input_index].iter().any(|(kind, hit)| {
-            hit.source == rebate_gift_rules::SOURCE_CUSTOMER_PRODUCT
-                && rebate_by_type.get(kind).is_some_and(|amount| *amount > 0)
-                && rebate_types::numerator(&lines[line_index], hit.rate_bps, hit.per_unit_cents) > 0
-        });
-        if customer_gift || customer_rebate {
-            triggered_remarks.insert(input.items[input_index].product_id);
+    let mut customer_rebate_numerators = std::collections::HashMap::new();
+    for (input_index, line_index) in remark_rebate_lines {
+        let line = &lines[line_index];
+        for (kind, hit) in &rebates.lines[input_index] {
+            if hit.source == rebate_gift_rules::SOURCE_CUSTOMER_PRODUCT {
+                *customer_rebate_numerators
+                    .entry((line.product_id, *kind))
+                    .or_default() +=
+                    rebate_types::numerator(line, hit.rate_bps, hit.per_unit_cents);
+            }
         }
     }
+    triggered_remarks.extend(
+        customer_rebate_numerators
+            .into_iter()
+            .filter(|(_, numerator)| rebate_types::round_cents(*numerator) > 0)
+            .map(|((product_id, _), _)| product_id),
+    );
     let contract_remark = if triggered_remarks.is_empty() {
         None
     } else {
@@ -2429,7 +2438,7 @@ async fn quote(
 ) -> Result<Json<Snapshot>> {
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached).await?;
     if snapshot.line_errors.is_empty() {
-        snapshot.validate_contract_remark(&input.remark)?;
+        snapshot.validate_new_contract_remark(&input.remark)?;
     }
     let mut snapshot = snapshot.for_viewer(&identity);
     snapshot.attach_contract_detail(state.catalog.contract_write_settings());
@@ -2562,7 +2571,7 @@ async fn create_order(
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Fresh).await?;
     // 试算可以逐行降级，但提交必须全部行可计价：服务端重新算过，不信任客户端的部分价格。
     ensure_all_lines_priced(&snapshot)?;
-    snapshot.validate_contract_remark(&input.remark)?;
+    snapshot.validate_new_contract_remark(&input.remark)?;
     require_logistics_company_for_delivery(&state, &identity, &snapshot).await?;
     validate_logistics_company_mapping(&state, &snapshot)?;
     if input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
@@ -2674,7 +2683,7 @@ async fn create_and_submit(
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Fresh).await?;
     // 试算可以逐行降级，但提交必须全部行可计价：服务端重新算过，不信任客户端的部分价格。
     ensure_all_lines_priced(&snapshot)?;
-    snapshot.validate_contract_remark(&input.remark)?;
+    snapshot.validate_new_contract_remark(&input.remark)?;
     require_logistics_company_for_delivery(&state, &identity, &snapshot).await?;
     if input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
         return Err(Error::conflict(
@@ -2830,7 +2839,7 @@ async fn resubmit_order(
     )
     .await?;
     ensure_all_lines_priced(&snapshot)?;
-    snapshot.validate_contract_remark(&edit.input.remark)?;
+    snapshot.validate_new_contract_remark(&edit.input.remark)?;
     require_logistics_company_for_delivery(&state, &identity, &snapshot).await?;
     validate_logistics_company_mapping(&state, &snapshot)?;
     if edit.input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
@@ -3565,7 +3574,7 @@ async fn contract_preview(
                 .await?;
         contract = serde_json::from_str(&stored)?;
     } else {
-        snapshot.validate_contract_remark(&order.remark)?;
+        snapshot.validate_frozen_contract_remark()?;
         state
             .catalog
             .require_contract_freight_mapping(snapshot.freight_cents)?;

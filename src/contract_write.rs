@@ -2568,7 +2568,7 @@ async fn submit_order(
     let payload = if let Some(saved) = &saved_payload {
         serde_json::from_str(saved)?
     } else {
-        snapshot.validate_contract_remark(&order.remark)?;
+        snapshot.validate_frozen_contract_remark()?;
         catalog.require_contract_freight_mapping(snapshot.freight_cents)?;
         catalog.require_contract_freight_mode_mapping(snapshot.freight_mode.as_deref())?;
         settings.validate_order_mappings(&snapshot)?;
