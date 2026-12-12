@@ -3567,21 +3567,32 @@ async fn contract_lookup(
     Ok(Json(result))
 }
 
-/// 静态资源缓存策略：入口 HTML 每次回源校验，带内容哈希的产物可长期缓存。
-/// 只处理非 /api 请求，接口响应不在本中间件的职责内。
+/// 仅包裹 ServeDir fallback；已匹配的业务 API 和授权手册路由不经过静态校验。
+async fn static_path_guard(request: Request, next: Next) -> Response {
+    if manual::unsafe_static_path(request.uri().path()) {
+        let mut response = StatusCode::FORBIDDEN.into_response();
+        manual::private_headers(&mut response);
+        return response;
+    }
+    next.run(request).await
+}
+
+/// 静态入口每次回源校验，哈希产物长期缓存；手册成功与失败均不可共享缓存。
 async fn static_cache_control(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
-    if manual::static_manual_alias(&path) {
+    let manual_path = path == "/manual" || path.starts_with("/manual/");
+    // 保持授权路由在静态 fallback 外；非法编码不交给 Path 提取器造成 400/500。
+    if manual_path && manual::noncanonical_path(&path) {
         let mut response = StatusCode::FORBIDDEN.into_response();
         manual::private_headers(&mut response);
         return response;
     }
     let mut response = next.run(request).await;
-    if path == "/api/manual" || path == "/manual" || path.starts_with("/manual/") {
+    if path == "/api/manual" || manual_path {
         manual::private_headers(&mut response);
         return response;
     }
-    if path.starts_with("/api/") {
+    if path.starts_with("/api/") || response.headers().contains_key(header::CACHE_CONTROL) {
         return response;
     }
     let cache_control = if response.status().is_success() && hashed_asset(&path) {
@@ -3773,7 +3784,11 @@ fn app_with_manuals(state: AppState, web: PathBuf, manuals: manual::Manuals) -> 
             state.clone(),
             auth::private_api,
         ))
-        .fallback_service(ServeDir::new(web))
+        .fallback_service(
+            Router::new()
+                .fallback_service(ServeDir::new(web))
+                .layer(axum::middleware::from_fn(static_path_guard)),
+        )
         .layer(axum::middleware::from_fn(static_cache_control))
         .layer(axum::Extension(manuals))
         .with_state(state)

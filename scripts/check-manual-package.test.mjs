@@ -2,14 +2,16 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { MANUAL_ALIAS_VECTORS, assertManualAliasVectors, checkManualPackage } from './check-manual-package.mjs'
+import { MANUAL_STATIC_CASES, assertManualAliasVectors, checkManualPackage, unsafeStaticPath } from './check-manual-package.mjs'
 
-test('多重百分号与分隔符编码向量都固定为拒绝，非法编码不抛错', () => {
+test('静态向量覆盖深层编码、字面百分号、非法编码及 Windows 别名', () => {
   assertManualAliasVectors()
-  assert.equal(MANUAL_ALIAS_VECTORS.length, 15)
-  for (const path of ['/%zzmanual/topics.json', '/%ffmanual/topics.json', '/%00manual/topics.json']) {
-    assert.doesNotThrow(() => assertManualAliasVectors())
+  assert.deepEqual(MANUAL_STATIC_CASES.filter(vector => vector.layers).map(vector => vector.layers), [8, 9, 12, 64])
+  for (const vector of MANUAL_STATIC_CASES) assert(unsafeStaticPath(vector.path), vector.name)
+  for (const layers of [1, 8, 9, 12, 64, 4096]) {
+    assert(unsafeStaticPath('/%' + '25'.repeat(layers - 1) + '6danual/topics.json'), layers + ' layers')
   }
+  for (const path of ['/%', '/raw\u00ff', '/nul\0', '/foo\\bar']) assert(unsafeStaticPath(path), path)
 })
 
 // CI 在实际构建后运行；每个负向样本独占 target/ 临时目录，不改原构建产物。

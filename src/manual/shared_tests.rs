@@ -1,49 +1,42 @@
 use super::*;
 use serde_json::json;
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StaticVector {
+    pub(super) name: String,
+    pub(super) path: String,
+    pub(super) file: Option<String>,
+    #[serde(default)]
+    pub(super) old_leaks: bool,
+}
+
+pub(super) fn static_vectors() -> Vec<StaticVector> {
+    serde_json::from_str(include_str!("../../scripts/manual-static-vectors.json")).unwrap()
+}
+
 #[test]
-fn repeated_percent_decoding_reaches_fixpoint_for_every_manual_alias_vector() {
-    for path in [
-        "/%6danual/topics.json",
-        "/%6DANUAL/topics.json",
-        "/%256danual/topics.json",
-        "/%256danual%2ftopics.json",
-        "/%256danual/%74opics.json",
-        "/%256danual/topics%2ejson",
-        "/%25256danual/topics.json",
-        "/%25252fmanual/topics.json",
-        "/%252f%252fmanual/topics.json",
-        "/%6danual%5ctopics.json",
-        "/%256danual%255ctopics.json",
-        "/%252525252525256danual/topics.json",
-        "//manual/topics.json",
-        "/./manual/topics.json",
-    ] {
-        assert!(static_manual_alias(path), "{path}");
+fn static_guard_rejects_every_shared_alias_and_arbitrary_encoding_depth() {
+    for vector in static_vectors() {
+        assert!(unsafe_static_path(&vector.path), "{}", vector.name);
+    }
+    for layers in [1, 8, 9, 12, 64, 4096] {
+        let path = format!("/%{}6danual/topics.json", "25".repeat(layers - 1));
+        assert!(unsafe_static_path(&path), "{layers} layers");
+    }
+    for path in ["/foo\\bar", "/nul\0", "/raw\u{ff}", "/%", "/name:stream"] {
+        assert!(unsafe_static_path(path), "{path}");
     }
     for path in [
-        "/manual/topics.json",
         "/",
         "/index.html",
         "/main.0123456789ab.js",
         "/favicon.ico",
         "/api/manual",
         "/manualish/topics.json",
+        "/assets/icon-1_a.svg",
     ] {
-        assert!(!static_manual_alias(path), "{path}");
-    }
-}
-
-#[test]
-fn malformed_percent_or_non_utf8_paths_fail_closed_without_panic() {
-    for path in [
-        "/%zzmanual/topics.json",
-        "/%6manual/topics.json",
-        "/%ffmanual/topics.json",
-        "/%25ffmanual/topics.json",
-    ] {
-        assert!(!static_manual_alias(path), "{path}");
-        assert!(decode_path_to_fixpoint(path).is_none(), "{path}");
+        assert!(!unsafe_static_path(path), "{path}");
     }
 }
 

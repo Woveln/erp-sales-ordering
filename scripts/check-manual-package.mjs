@@ -2,48 +2,26 @@
 // 构建机检查：无第三方依赖，也可对解压后的离线包执行，不需要专题源码。
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { inflateSync } from 'node:zlib'
 
-export const MANUAL_ALIAS_VECTORS = Object.freeze([
-  '/manual/topics.json',
-  '/%6danual/topics.json',
-  '/%6DANUAL/topics.json',
-  '/%256danual/topics.json',
-  '/%256danual%2ftopics.json',
-  '/%256danual/%74opics.json',
-  '/%256danual/topics%2ejson',
-  '/%25256danual/topics.json',
-  '/%25252fmanual/topics.json',
-  '/%252f%252fmanual/topics.json',
-  '/%6danual%5ctopics.json',
-  '/%256danual%255ctopics.json',
-  '/%252525252525256danual/topics.json',
-  '//manual/topics.json',
-  '/./manual/topics.json',
-])
+export const MANUAL_STATIC_CASES = Object.freeze(JSON.parse(readFileSync(new URL('./manual-static-vectors.json', import.meta.url), 'utf8')))
+export const MANUAL_ALIAS_VECTORS = Object.freeze(MANUAL_STATIC_CASES.map(vector => vector.path))
 
-function decodedManualAlias(path) {
-  try {
-    let current = path
-    for (let depth = 0; depth < 8; depth++) {
-      const decoded = decodeURIComponent(current)
-      if (decoded === current) break
-      current = decoded
-      if (current.includes('\0')) return false
-    }
-    return current.split(/[\\/]/).find(part => part && part !== '.')?.toLowerCase() === 'manual'
-  } catch {
-    return false
-  }
+// 检查构建机所用拒绝向量；真实 Router + ServeDir 的同根哨兵由 Rust 与离线 HTTP 测试核验。
+export function unsafeStaticPath(path) {
+  const parts = path.split('/')
+  return parts.some(part => part.endsWith('.') || /[^a-zA-Z0-9_.-]/.test(part)) ||
+    parts.find(part => part)?.toLowerCase() === 'manual'
 }
 
 export function assertManualAliasVectors() {
-  for (const path of MANUAL_ALIAS_VECTORS) assert(decodedManualAlias(path), '别名向量未固定：' + path)
+  for (const path of MANUAL_ALIAS_VECTORS) assert(unsafeStaticPath(path), '别名向量未固定：' + path)
   for (const path of ['/', '/index.html', '/main.0123456789ab.js', '/favicon.ico', '/api/manual', '/manualish/topics.json']) {
-    assert(!decodedManualAlias(path), '正常路径误判：' + path)
+    assert(!unsafeStaticPath(path), '正常路径误判：' + path)
   }
 }
 

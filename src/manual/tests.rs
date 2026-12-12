@@ -266,35 +266,111 @@ async fn current_session_filters_text_alt_mapping_and_original_image_for_each_ro
 }
 
 #[tokio::test]
-async fn static_manual_alias_decodes_repeatedly_until_manual_is_exposed() {
+async fn static_guard_denies_same_root_sentinels_readable_through_serve_dir() {
+    const SENTINEL: &[u8] = b"STATIC_MANUAL_SENTINEL";
     let fixture = Fixture::new();
     let (manuals, _) = fixture.populate();
-    let state = state().await;
-    let router = app_with_manuals(state.clone(), fixture.web(), manuals);
-    for path in [
-        "/%256danual/topics.json",
-        "/%256danual%2ftopics.json",
-        "/%256danual%252ftopics.json",
-        "/%256danual/%74opics.json",
-        "/%256danual/topics%2ejson",
-        "/%25256danual/topics.json",
-        "/%25252Fmanual/topics.json",
-        "/%6danual%5ctopics.json",
-        "/%256danual%255ctopics.json",
-        "/%252525252525256danual/topics.json",
-    ] {
-        for method in ["GET", "HEAD"] {
-            let response = request(&router, path, None, method, true).await;
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "$method $path");
-            private(&response);
+    let vectors = super::shared_tests::static_vectors();
+    for vector in &vectors {
+        if let Some(file) = &vector.file {
+            let file = fixture.web().join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, SENTINEL).unwrap();
         }
     }
-    for path in ["/", "/index.html"] {
-        let response = request(&router, path, None, "GET", false).await;
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let router = app_with_manuals(state().await, fixture.web(), manuals);
+    let unguarded =
+        Router::new().fallback_service(tower_http::services::ServeDir::new(fixture.web()));
+    for vector in vectors {
+        if vector.old_leaks {
+            // 和修复版使用同一个 web 根；先证明路径确实可经 ServeDir 读出哨兵，而非只测 404。
+            let response = request(&unguarded, &vector.path, None, "GET", false).await;
+            assert_eq!(response.status(), StatusCode::OK, "{}", vector.name);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                SENTINEL
+            );
+        }
+        for method in ["GET", "HEAD"] {
+            for conditional in [false, true] {
+                let response = request(&router, &vector.path, None, method, conditional).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{method} {}",
+                    vector.name
+                );
+                private(&response);
+                assert!(
+                    response
+                        .into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes()
+                        .is_empty()
+                );
+            }
+        }
     }
-    let manual = request(&router, "/api/manual", None, "GET", false).await;
-    assert_eq!(manual.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn static_guard_leaves_normal_assets_queries_and_api_path_parameters_unchanged() {
+    let fixture = Fixture::new();
+    let (manuals, _) = fixture.populate();
+    fs::write(
+        fixture.web().join("main.0123456789ab.js"),
+        "normal-hashed-js",
+    )
+    .unwrap();
+    fs::write(
+        fixture.web().join("main.0123456789ab.css"),
+        "normal-hashed-css",
+    )
+    .unwrap();
+    let state = state().await;
+    let staff = cookie(&state, "path-worker", "staff").await;
+    let router = app_with_manuals(state, fixture.web(), manuals);
+    for path in [
+        "/",
+        "/index.html",
+        "/main.0123456789ab.js",
+        "/main.0123456789ab.css",
+    ] {
+        for method in ["GET", "HEAD"] {
+            let response = request(&router, path, None, method, false).await;
+            assert_eq!(response.status(), StatusCode::OK, "{method} {path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                if path.ends_with(".js") || path.ends_with(".css") {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-cache, must-revalidate"
+                }
+            );
+        }
+    }
+    let response = request(&router, "/index.html?literal=%ff%00%25", None, "GET", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // 使用真实业务路由，证明静态守卫不会把合法编码的业务参数误判成静态路径。
+    for path in ["/api/orders/customer%2F100%25", "/api/orders/%2e%2e"] {
+        let anonymous = request(&router, path, None, "GET", false).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{path}");
+        let response = request(&router, path, Some(&staff), "GET", false).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body(response).await["error"], "订单不存在");
+    }
+    assert_eq!(
+        request(&router, "/api/health", None, "GET", false)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let response = request(&router, "/api/manual", Some(&staff), "GET", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    private(&response);
 }
 
 #[tokio::test]
