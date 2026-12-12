@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
+import { attachDialogBackdropFallback } from './dialog-backdrop.js'
 import { confirmLineGuard, contractDetailFields, freightInputState,
   freightRequestValue, giftSwitchPlan, giftUnitHint, giftUnitOf, lineFreightOf, manualPriceDecision, moneyText, shouldRequestQuote,
   unitPriceOf } from './order-lines.js'
@@ -61,8 +62,11 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   useEffect(() => {
     const node = ref.current
     if (!node) return
-    if (open && !node.open) node.showModal()
-    else if (!open && node.open) node.close()
+    if (open) {
+      if (!node.open) node.showModal()
+      return attachDialogBackdropFallback(node)
+    }
+    if (node.open) node.close()
   }, [open])
 
   // 每次打开都从干净的一行开始，避免继承上一行选过的商品与单价。

@@ -5,6 +5,7 @@ import {
   importStatusClass, importStatusLabel, importSummaryText,
 } from './freight-import.js'
 import { POLICY_ACCESS } from './session-refresh.js'
+import { attachDialogBackdropFallback } from './dialog-backdrop.js'
 
 const previewPath = '/admin/freight/import/preview'
 const confirmPath = '/admin/freight/import/confirm'
@@ -34,7 +35,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
   const requestRef = useRef(0)
   const current = useRef(null)
   const alive = useRef(true)
-  current.current = { open, disabled, beforeCommit, onImported, acquire, onBusyChange }
+  current.current = { open, disabled, busy, beforeCommit, onImported, acquire, onBusyChange }
   const [operation] = useState(() => createFreightImportOperation({
     canRun: () => alive.current && current.current.open && !current.current.disabled,
     beforeCommit: () => current.current.beforeCommit(), acquire: phase => current.current.acquire(phase),
@@ -46,8 +47,11 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
   useEffect(() => {
     const node = ref.current
     if (!node) return
-    if (open && !node.open) node.showModal()
-    else if (!open && node.open && !operation.isPending()) node.close()
+    if (open) {
+      if (!node.open) node.showModal()
+      return attachDialogBackdropFallback(node, () => !current.current.busy && !operation.isPending())
+    }
+    if (node.open && !operation.isPending()) node.close()
   }, [open])
 
   // 预览出现在弹窗滚动区下方，出结果后把滚动区定位到预览段落，否则只能看到表头。

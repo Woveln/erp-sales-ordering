@@ -352,6 +352,7 @@ export function CustomerPoliciesPage({ useResource, api, sessionFetch, identity,
   const [notice, setNotice] = useState(''), [freightSeed, setFreightSeed] = useState(null)
   const [target, setTarget] = useState({ customer: initialCustomer, product: initialProduct, nonce: 0 })
   const busy = operation.phase !== 'idle'
+  const GeneralRegion = typeof HTMLElement !== 'undefined' && !('inert' in HTMLElement.prototype) ? 'fieldset' : 'div'
   useEffect(() => {
     registerPolicyGuard?.(guard)
     const unsubscribe = guard.subscribe(next => { setOperation(next); onPolicyDirtyChange?.(next.dirty); onPolicyBusyChange?.(next.phase !== 'idle') })
@@ -400,9 +401,12 @@ export function CustomerPoliciesPage({ useResource, api, sessionFetch, identity,
       {tab === 'customer' && <CustomerPolicyPanel useResource={useResource} api={api} guard={guard} pageBusy={busy} refreshKey={refreshKey}
         initialTarget={target} editorRefreshKey={editorRefreshKey} onDirtyChange={guard.changed}
         onOpenFreightTab={async seed => { if (await guard.guardPolicyAction('打开客户商品运费')) { setFreightSeed(seed); setTab('freight'); setImportKind('') } }} />}
-      {tab === 'general' && <div inert={busy ? '' : undefined}><GeneralPolicyPanel useResource={useResource} api={guardedApi} sessionFetch={sessionFetch} refreshKey={refreshKey}
+      {tab === 'general' && <GeneralRegion {...(GeneralRegion === 'fieldset'
+        ? { className: 'rg-tier-fieldset', disabled: busy } : { inert: busy ? '' : undefined })}>
+        <GeneralPolicyPanel useResource={useResource} api={guardedApi} sessionFetch={sessionFetch} refreshKey={refreshKey}
         onOpenCustomerPolicy={async (product, options) => { if (!await guard.guardPolicyAction('按客户配置')) return
-          setTarget(current => ({ customer: options?.clearCustomer ? null : current.customer, product, nonce: current.nonce + 1 })); setTab('customer') }} /></div>}
+          setTarget(current => ({ customer: options?.clearCustomer ? null : current.customer, product, nonce: current.nonce + 1 })); setTab('customer') }} />
+      </GeneralRegion>}
       {tab === 'freight' && <FreightManagement api={api} sessionFetch={sessionFetch} embedded guard={guard} pageBusy={busy} initialFilters={freightSeed} refreshKey={editorRefreshKey}
         useResource={(path, key = 0, timeout, options) => useResource(path, key + refreshKey, timeout, options)} />}
     </div>

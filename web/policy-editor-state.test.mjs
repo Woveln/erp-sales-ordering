@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { createPolicyEditor, createPolicyState, policyEditorReducer, policySnapshot, policyDraft, rebateForm,
   diffPolicy, reconcilePolicy, createPolicyActionGuard, guardedPolicyImport, moneyCents,
   persistedRebateRule, normalizeRebateDrafts } from './src/policy-editor-state.js'
+import { browserModes, withMissingBrowserApis } from './browser-capabilities.helper.mjs'
+import { readPolicySnapshot } from './src/use-policy-editor.js'
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
 const rule = (id = 1, type_id = 1, rate_bps = 100, extras = {}) => ({ id, type_id, customer_id: 1, product_id: 2, unit_id: null,
@@ -12,6 +14,58 @@ const editValue = (editor, value, index = 0) => editor.edit(D => { D.rebates[ind
 const setup = async (options = {}) => {
   const e = createPolicyEditor({ contextKey: '1/product/2', read: async () => snapshot(), write: async () => ({}), ...options })
   await e.reload(); return e
+}
+
+for (const mode of browserModes) {
+  test(`joint policy editing and authoritative save (${mode})`, () => withMissingBrowserApis(mode, async () => {
+    const tier = (buy_unit_id, buy_quantity) => ({ buy_unit_id, buy_quantity, gift_quantity: 2, label: undefined,
+      split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }] })
+    const gift = { id: 20, customer_id: 1, product_id: 2, version: 1, enabled: true, tiers: [tier(null, 10), tier(2, 5)] }
+    const unknown = policySnapshot({ gift, freight: undefined })
+    assert.deepEqual(unknown, { rebates: [], gift, freight: undefined })
+    assert.notEqual(unknown.gift.tiers[0].split[0], gift.tiers[0].split[0])
+    let writes = 0
+    const read = ticket => readPolicySnapshot(async path => {
+      if (path === '/admin/rebate-rules?scope=customer_product') return [rule()]
+      if (path === '/admin/gift-rules?scope=customer') return [gift]
+      assert.equal(path, '/admin/freight?customer_id=1&product_id=2')
+      return { rates: [] }
+    }, 1, 2, ticket)
+    const editor = await setup({ read, write: async body => {
+      writes++
+      if (writes === 2) {
+        assert.deepEqual(body, { gift: { op: 'delete', expected: { id: 20, version: 2, updated_at: undefined } } })
+        return { gift: null }
+      }
+      assert.deepEqual(Object.keys(body), ['rebates', 'gift'])
+      assert.equal(body.rebates[0].value.rate_bps, 250)
+      assert.equal(body.gift.expected.version, 1)
+      assert.deepEqual(body.gift.value.tiers.map(row => row.buy_unit_id), [2, null])
+      assert.deepEqual(body.gift.value.tiers[1].split, gift.tiers[0].split)
+      return { rebates: [{ type_id: 1, unit_id: null, rule: rule(1, 1, 250, { version: 2 }) }],
+        gift: { ...body.gift.value, id: 20, version: 2, tiers: [...body.gift.value.tiers].reverse() } }
+    } })
+    const initial = editor.getSnapshot()
+    assert.equal(initial.phase, 'ready')
+    editor.edit(draft => { draft.gift.form.tiers.reverse(); return draft })
+    const reordered = editor.getSnapshot()
+    assert.equal(diffPolicy(reordered.baseline, reordered.draft).dirty, false)
+    assert.deepEqual(reordered.draft.gift.form.tiers.map(row => row.buy_unit_id), ['2', ''])
+    assert.deepEqual(initial.draft.gift.form.tiers.map(row => row.buy_unit_id), ['', '2'])
+    editor.edit(draft => { draft.gift.form.tiers[0].split[0].business_type = '样品'; draft.rebates[0].value = '2.5'; return draft })
+    assert.equal(reordered.draft.gift.form.tiers[0].split[0].business_type, '赠送')
+    assert.equal(await editor.save(), true)
+    const saved = editor.getSnapshot()
+    assert.equal(saved.baseline.gift.version, 2)
+    assert.equal(saved.baseline.rebates[0].version, 2)
+    assert.equal(diffPolicy(saved.baseline, saved.draft).dirty, false)
+    editor.edit(draft => { draft.gift.state = 'deleted'; return draft })
+    assert.equal(await editor.save(), true)
+    assert.equal(editor.getSnapshot().baseline.gift, null)
+    assert.equal(editor.getSnapshot().draft.gift.state, 'absent')
+    assert.equal(writes, 2)
+    editor.dispose()
+  }))
 }
 
 test('P1-C untouched B row adopts S amount/version, only local A is in PUT', () => {

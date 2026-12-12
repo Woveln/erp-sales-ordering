@@ -142,7 +142,7 @@ function AdvancedSettings({ useResource, api }) {
         <fieldset disabled={busy || !resource.value}>
           <div className="settings-fields settings-advanced-fields">
             {advancedFields.map(([key, label, kind, required]) => {
-              const inherited = !Object.hasOwn(overrides, key)
+              const inherited = !Object.prototype.hasOwnProperty.call(overrides, key)
               const disabled = overrides[key] === null
               const env = resource.value?.environment[key] ?? ''
               const value = inherited ? env : overrides[key] ?? ''
