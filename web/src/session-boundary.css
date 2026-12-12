@@ -1,4 +1,4 @@
 /* Keep sensitive editors mounted, but neither visible nor focusable during an access check. */
 .sensitive-region { position: relative; }
 .sensitive-obscured { visibility: hidden; pointer-events: none; }
-.sensitive-mask { position: absolute; inset: 0 0 auto; z-index: 2; }
+.sensitive-mask { position: absolute; top: 0; right: 0; left: 0; z-index: 2; }
