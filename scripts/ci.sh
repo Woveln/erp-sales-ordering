@@ -45,6 +45,10 @@ step 'cd web && node build.mjs'
 ( cd web && node build.mjs ) || fail 'cd web && node build.mjs'
 ok 'cd web && node build.mjs'
 
+step 'node --test web/chrome86-artifacts.test.mjs（浏览器产物兼容性）'
+node --test web/chrome86-artifacts.test.mjs || fail 'Chromium 86 前端产物'
+ok 'Chromium 86 前端产物'
+
 step 'node scripts/check-manual-package.mjs（私有正文/原图与公共包隔离）'
 node scripts/check-manual-package.mjs || fail '手册受控产物与公共包隔离'
 node --test scripts/check-manual-package.test.mjs web/manual.test.mjs web/manual-client.test.mjs || fail '手册产物负向、授权漂移与身份时序用例'

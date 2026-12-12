@@ -20,6 +20,7 @@ COPY web/ ./
 COPY Cargo.toml /build/Cargo.toml
 COPY scripts/check-manual-package.mjs scripts/manual-static-vectors.json /build/scripts/
 RUN node build.mjs \
+ && node --test chrome86-artifacts.test.mjs \
  && node /build/scripts/check-manual-package.mjs /build
 
 # 构建阶段 2：musl 静态二进制（x86_64-unknown-linux-musl）。
