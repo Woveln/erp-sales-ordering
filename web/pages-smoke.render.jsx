@@ -13,11 +13,11 @@ import { Brand, SidebarToggle, WorkspaceHelpLink, WorkspaceNav } from './src/sid
 import { defaultPage, pageDeclaresTabs, pageTabs, pageTitle, resolvePage, resolveTab,
   visibleNavigationItems } from './src/navigation.js'
 import { DraftBox, DraftList, draftEditorKey, draftCountText, draftBoxSummary } from './src/draft-box.jsx'
-import { CustomerPoliciesPage, CustomerPolicyPanel, ProductPolicyEditor, GeneralPolicyPanel, CustomerPolicyPanel as _CustomerPolicyPanel, RebateLinesEditor, GiftPolicySection, FreightPolicySection, PolicySourceSummary, AllProductsRebateEditor, buildPolicyPayload, applyRebateResponse, policyPathError, conflictDiffText, customerPolicyEntries, giftFormFromRule, giftSignature, parseMoneyCents, rebateCoordinate, rebateDraftFromRule, blankRebateDraft, ruleStateText, validateRebateDraft,
+import { CustomerPoliciesPage, ProductPolicyDetails, PolicyGridRow, GeneralPolicyPanel, RebateLinesEditor, GiftPolicySection, FreightPolicySection, PolicySourceSummary, AllProductsRebateEditor, buildPolicyPayload, applyRebateResponse, policyPathError, conflictDiffText, customerPolicyEntries, giftFormFromRule, giftSignature, parseMoneyCents, rebateCoordinate, rebateDraftFromRule, blankRebateDraft, ruleStateText, validateRebateDraft,
   duplicateRebateCoordinates, policyConflictItems, nextRebateRowKey, POLICY_TABS } from './src/customer-policies.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 import { createSingleFlight } from './src/session-refresh.js'
-import { createPolicyActionGuard, persistedRebateRule, rebateForm } from './src/policy-editor-state.js'
+import { createPolicyActionGuard, createPolicyState, diffPolicy, persistedRebateRule, rebateForm } from './src/policy-editor-state.js'
 import { ManualTermsSummary } from './src/manual-summary.jsx'
 import { OrderEntryHelp } from './src/order-entry-help.jsx'
 import { HelpManual, ManualContent, ManualImagePreview } from './src/help-manual.jsx'
@@ -804,17 +804,26 @@ const policyGift = {
     split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }] }],
 }
 
-export function renderProductPolicyEditor(guard = null) {
-  const useResource = path => ({ value: String(path).startsWith('/admin/freight')
-    ? { rates: [{ customer_id: 1, product_id: 2, unit_cents: 0 }] } : [], error: null, refresh: () => {} })
-  return renderToString(<ProductPolicyEditor customer={{ id: '1', label: '禾川商贸' }}
-    product={{ id: '2', label: '红糖馒头' }} guard={guard} initialSnapshot={{ rebates: policyRebates, gift: policyGift, freight: 0 }}
-    allGift={{ ...policyGift, scope: 'all', customer_id: null, customer_name: null, id: 31 }}
-    categoryRule={{ id: 41, scope: 'category', category: '5', rate_bps: 100, enabled: true,
-      starts_on: null, ends_on: null, version: 1 }}
-    categoryState="ready" categoryLabelText="餐饮渠道" allRebate={null} types={policyTypes}
-    api={api} useResource={useResource} onSaved={() => {}} onBack={() => {}} onDirtyChange={() => {}}
-    onOpenFreightTab={() => {}} onConflictRefresh={() => {}} />)
+const policyProduct = { id: '2', label: '红糖馒头', detail: 'P002 · 箱' }
+export function renderProductPolicyEditor(guard = null, baseline = { rebates: policyRebates, gift: policyGift, freight: 0 }, types = policyTypes) {
+  const state = createPolicyState('1/product/2', 0, baseline)
+  const editor = { state, diff: diffPolicy(state.baseline, state.draft), edit() {} }
+  return renderToString(<ProductPolicyDetails customer={{ id: '1', label: '禾川商贸' }} product={policyProduct}
+    locked={Boolean(guard && guard.getSnapshot().phase !== 'idle')} editor={editor} splitTypes={{ options: [], ready: true }}
+    sources={{ allGift: { ...policyGift, scope: 'all', customer_id: null, customer_name: null, id: 31 },
+    categoryRule: { id: 41, scope: 'category', category: '5', rate_bps: 100, enabled: true,
+      starts_on: null, ends_on: null, version: 1 },
+    categoryState: 'ready', categoryLabelText: '餐饮渠道', allRebate: null }} types={types}
+    api={api} useResource={okResource([])} onOpenFreightTab={() => {}} />)
+}
+
+export function renderPolicyGridRow({ busy = false, complex = false, unconfigured = false, unitSpecific = false,
+  product = policyProduct, remark = null, freight = 0 } = {}) {
+  const rebates = unconfigured ? [] : complex ? policyRebates : policyRebates.slice(0, 1)
+  const baseline = { rebates: unitSpecific ? rebates.map(rule => ({ ...rule, unit_id: 368 })) : rebates,
+    gift: complex ? policyGift : null, freight, remark }
+  return renderToString(<table><tbody><PolicyGridRow number={1} product={product} model="400g"
+    state={createPolicyState('1/product/2', 0, baseline)} busy={busy} remarkHintId="contract-remark-hint" /></tbody></table>)
 }
 
 export function renderFreightPolicyUnknown() {
@@ -867,13 +876,7 @@ function ui_blank_new() {
 }
 
 export function renderProductPolicyEditorUnconfigured() {
-  const useResource = path => ({ value: String(path).startsWith('/admin/freight')
-    ? { rates: [] } : [], error: null, refresh: () => {} })
-  return renderToString(<ProductPolicyEditor customer={{ id: '1', label: '禾川商贸' }}
-    product={{ id: '2', label: '红糖馒头' }} initialSnapshot={{ rebates: [], gift: null, freight: null }}
-    allGift={null} categoryState="ready" categoryLabelText="餐饮渠道" allRebate={null}
-    allRebateState="ready" types={policyTypes} api={api} useResource={useResource}
-    onSaved={() => {}} onBack={() => {}} onDirtyChange={() => {}} onConflictRefresh={() => {}} />)
+  return renderProductPolicyEditor(null, { rebates: [], gift: null, freight: null })
 }
 
 export function renderPolicySourceWithBlock() {

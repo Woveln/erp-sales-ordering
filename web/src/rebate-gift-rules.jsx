@@ -1468,7 +1468,7 @@ export function GiftSplitFields({ split = [], total = 0, errors = {}, options = 
 }
 
 export function TierFields({ useResource, api, productId, tiers, errors = {}, onChange, splitTypes = null,
-  onToggleSplit = null, splitTypesOverride = null, busy = false }) {
+  onToggleSplit = null, splitTypesOverride = null, busy = false, updateTier = null }) {
   const base = useId()
   const unitNames = useUnitNames(api, [productId, ...tiers.map(tier => tier.gift_product?.id)])
   const effectiveSplitTypes = splitTypesOverride ?? splitTypes
@@ -1478,7 +1478,7 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
   const splitToggleReason = !effectiveSplitTypes || effectiveSplitTypes.loading ? ''
     : effectiveSplitTypes.error || '当前无法核验业务类型选项，暂不能新增拆分。'
   function update(index, key, value) {
-    onChange(tiers.map((tier, position) => position === index ? { ...tier, [key]: value } : tier))
+    onChange(tiers.map((tier, position) => position === index ? (updateTier?.(tier, key, value) ?? { ...tier, [key]: value }) : tier))
   }
   function remove(index) {
     onChange(tiers.filter((tier, position) => position !== index))

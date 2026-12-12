@@ -229,7 +229,7 @@ pub(super) async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn numerator(line: &Line, rate_bps: i64, per_unit_cents: Option<i64>) -> i128 {
+pub(super) fn numerator(line: &Line, rate_bps: i64, per_unit_cents: Option<i64>) -> i128 {
     let units = i128::from(line.quantity);
     match per_unit_cents {
         Some(amount) => units * i128::from(amount) * 10_000,
@@ -238,6 +238,10 @@ fn numerator(line: &Line, rate_bps: i64, per_unit_cents: Option<i64>) -> i128 {
                 * i128::from(rate_bps)
         }
     }
+}
+
+pub(super) fn round_cents(numerator: i128) -> i64 {
+    ((numerator + 5000) / 10_000) as i64
 }
 
 pub(super) fn calculate(
@@ -295,6 +299,6 @@ pub(super) fn calculate(
     }
     totals
         .into_iter()
-        .map(|(kind, amount)| (kind, ((amount + 5000) / 10_000) as i64))
+        .map(|(kind, amount)| (kind, round_cents(amount)))
         .collect()
 }

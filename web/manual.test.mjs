@@ -218,3 +218,38 @@ test('sharedImageCases 保留原权限文字，缺背景权限没有alt或图片
     if (!sample.imageVisible) assert.ok(!JSON.stringify(catalog).includes(sample.stem), sample.name)
   }
 })
+
+test('逐行配置镜头保留独立授权，员工仍可查看拆分结果', async () => {
+  const registry = await loadManualTopics()
+  const assets = await loadManualAssets(registry)
+  const adminImages = [
+    'gift-rules-01-customer', 'gift-rules-03-block',
+    'gift-split-01-entry', 'gift-split-02-config', 'gift-split-03-saved',
+  ]
+  const maintenanceImages = ['rebate-rules-02-all', 'rebate-rules-03-product', 'freight-01-set']
+  const imagesFor = identity => manualCatalogFixture(identity, registry, assets).images
+  const full = imagesFor(admin)
+  const maintenance = imagesFor({ ...admin, can_open_order: false })
+  const employee = imagesFor(staff)
+  const buyer = imagesFor(customer)
+  for (const stem of [...adminImages, ...maintenanceImages]) {
+    assert.match(full[stem], new RegExp(`^/manual/${stem}\\.[a-f0-9]{12}\\.png$`))
+    assert.equal(Object.hasOwn(maintenance, stem), maintenanceImages.includes(stem))
+    assert.equal(Object.hasOwn(employee, stem), false)
+    assert.equal(Object.hasOwn(buyer, stem), false)
+  }
+  assert.ok(employee['gift-split-04-order'])
+  assert.ok(employee['gift-split-05-detail'])
+})
+
+test('商品备注维护只向规则维护者交付，开单人员可读合计长度提示', async () => {
+  const registry = await loadManualTopics()
+  const topicsFor = identity => manualCatalogFixture(identity, registry).topics
+  const managerSteps = topicsFor(admin).find(topic => topic.id === 'rebate-rules').steps
+  assert.match(managerSteps.find(step => step.key === 'remark').text, /200 个 UTF-16 单元/)
+  const salesTopics = topicsFor(staff)
+  assert.ok(!salesTopics.some(topic => topic.steps.some(step => step.key === 'remark')))
+  const salesTips = salesTopics.find(topic => topic.id === 'sales-entry').tips
+  assert.match(salesTips.find(tip => tip.title === '合同备注的合计长度').text, /200 个 UTF-16 单元/)
+  assert.doesNotMatch(JSON.stringify(topicsFor(customer)), /商品备注|合同备注|UTF-16/)
+})

@@ -1993,6 +1993,27 @@ test('unit switch reprices lines by the chosen sales unit and persists unit on s
     items: badItems }, browser)
   assert.equal(badSubmit.status, 400)
   assert.equal(badSubmit.body.line_errors[0].code, 'unit_unknown')
+
+  const policyPath = '/api/admin/customer-policies/1'
+  const savedPolicy = await http(mirrorSales, policyPath, { product_id: 1,
+    rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: null,
+      value: { rate_bps: 0, per_unit_cents: 200, enabled: true, starts_on: null, ends_on: null } }] }, browser, 'PUT')
+  assert.equal(savedPolicy.status, 200, JSON.stringify(savedPolicy.body))
+  const rule = savedPolicy.body.rebates[0].rule
+  try {
+    assert.equal(rule.per_unit_cents, 200)
+    const pieces = await api('/quote', { ...input, request_id: randomUUID(),
+      items: [{ product_id: 1, quantity: 10, unit_id: 6, business_type: '正常' }] })
+    const piecesLine = pieces.lines.find(item => !item.gift)
+    assert.equal(piecesLine.unit, '件')
+    assert.equal(piecesLine.rebate_cents, 2000)
+    assert.equal(pieces.rebate_cents, 2000)
+  } finally {
+    const removed = await http(mirrorSales, policyPath, { product_id: 1,
+      rebates: [{ type_id: 1, unit_id: null, op: 'delete',
+        expected: { id: rule.id, version: rule.version, updated_at: rule.updated_at } }] }, browser, 'PUT')
+    assert.equal(removed.status, 200, JSON.stringify(removed.body))
+  }
 })
 
 test('orders without an explicit unit keep the default unit and its scheme price', {
@@ -2359,7 +2380,7 @@ test('only normal business type lines earn rebate and gifts on the contract', {
 // 顺带覆盖堆叠、门槛未达走通用、停用恢复、不自动搭赠阻断和选项拒绝的同批原子性。
 test('unified customer policy writes rebate, split gift and freight in one transaction', {
   skip: skipFullRun,
-}, async () => {
+}, async t => {
   // 一个账号覆盖两件事：mock 既是本地管理员（组合保存要管理员），也有智邦合同写入权限。
   // 登录接口限制每分钟 30 次，全量套件跑得快时最后几个用例可能撞上 429，这里短暂退避重试。
   let login = null
@@ -2603,6 +2624,47 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     current = await api('/quote', orderInput(10))
     assert.equal(current.rebate_cents, 1840)
     assert.deepEqual(current.lines.filter(line => line.gift).map(line => line.policy), ['买 10 箱赠 2 箱'])
+
+    const [catalogProduct] = await api('/products?customer_id=1&product_id=1')
+    assert.equal(catalogProduct.id, 1)
+    assert.equal(catalogProduct.unit, '箱')
+    const previousRebate = rebateStamp
+    const fixed = await putPolicy({ product_id: 1,
+      rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: previousRebate,
+        value: { ...rebateValue(0), per_unit_cents: 200 } }] })
+    assert.equal(fixed.status, 200, JSON.stringify(fixed.body))
+    const fixedRule = fixed.body.rebates[0].rule
+    rebateStamp = stamp(fixedRule)
+    assert.equal(fixedRule.id, previousRebate.id)
+    assert.equal(fixedRule.version, previousRebate.version + 1)
+    assert.equal(fixedRule.rate_bps, 0)
+    assert.equal(fixedRule.per_unit_cents, 200)
+    const fixedRules = await adminApi('/admin/rebate-rules?scope=customer_product&customer_id=1&product_id=1')
+    assert.equal(fixedRules.length, 1)
+    assert.deepEqual(stamp(fixedRules[0]), rebateStamp)
+    assert.equal(fixedRules[0].unit_id, null)
+    assert.equal(fixedRules[0].rate_bps, 0)
+    assert.equal(fixedRules[0].per_unit_cents, 200)
+
+    const sale = { product_id: 1, quantity: 10, business_type: '正常' }
+    const invalidUnit = await api('/quote', orderInput(10, [{ ...sale, unit_id: 6 }]))
+    assert.deepEqual(invalidUnit.line_errors, [{ index: 0, product_id: 1,
+      code: 'unit_unknown', message: '所选单位不在该商品的销售单位中' }])
+    assert.deepEqual(invalidUnit.lines, [])
+    assert.equal(invalidUnit.rebate_cents, 0)
+
+    const validUnit = await api('/quote', orderInput(10, [{ ...sale, unit_id: catalogProduct.unit_id || undefined }]))
+    assert.deepEqual(validUnit.line_errors ?? [], [])
+    const salesLines = validUnit.lines.filter(line => !line.gift)
+    const giftLines = validUnit.lines.filter(line => line.gift)
+    assert.deepEqual(salesLines.map(line => [line.product_id, line.unit, line.unit_id, line.quantity, line.rebate_cents]),
+      [[1, '箱', catalogProduct.unit_id || undefined, 10, 2000]])
+    assert.deepEqual(giftLines.map(line => [line.unit, line.quantity, line.price_cents, line.rebate_cents ?? 0]),
+      [['箱', 2, 0, 0]])
+    assert.equal(validUnit.rebate_cents, 2000)
+    t.diagnostic(`原聚合商品销售单位 ${catalogProduct.unit}，默认单位 ID ${catalogProduct.unit_id ?? '未返回'}，` +
+      `销售单位字典 ${JSON.stringify(catalogProduct.units ?? [])}；显式单位 6 返回 ${invalidUnit.line_errors[0].code}` +
+      `、${invalidUnit.lines.length} 条明细、返利 ${invalidUnit.rebate_cents} 分；有效单位返利 ${validUnit.rebate_cents} 分。`)
   } finally {
     if (rebateStamp) {
       const removedRebate = await putPolicy({
@@ -2624,4 +2686,169 @@ test('unified customer policy writes rebate, split gift and freight in one trans
         label: '买 10 箱赠 2 箱', repeat: true }],
     })
   }
+})
+
+test('customer product policy remarks stay private and write once from the order snapshot', {
+  skip: skipFullRun,
+}, async t => {
+  const login = async (username, password) => {
+    const result = await ok(headerTypeSales, '/api/auth/login', { username, password })
+    return { Cookie: result.headers['set-cookie'][0].split(';')[0] }
+  }
+  const admin = await login('mock', 'mock-password')
+  const customer = await login('customer', 'mock-sales-customer')
+  const call = (path, body, headers = admin, method) => http(headerTypeSales, '/api' + path, body, headers, method)
+  const api = (path, body, headers = admin) => ok(headerTypeSales, '/api' + path, body, headers).then(result => result.body)
+  const policyPath = '/admin/customer-policies/1'
+  const put = async body => {
+    const result = await call(policyPath, body, admin, 'PUT')
+    assert.equal(result.status, 200, JSON.stringify(result.body))
+    return result.body
+  }
+  const input = (items, remark = '  模拟原始开单备注  ') => ({
+    request_id: randomUUID(), customer_id: 1, items, remark,
+    header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+    delivery_method: 'pickup',
+  })
+  const withQuote = async (order, headers = admin) => ({ ...order, expected: await api('/quote', order, headers) })
+  const approve = async id => {
+    const path = `/orders/${id}/actions`
+    let result = await call(path, 'approve')
+    if (result.status === 409 && result.body.error.includes('尚未返回')) result = await call(path, 'approve')
+    assert.equal(result.status, 200, JSON.stringify(result.body))
+    return result.body.order
+  }
+  const lastAdd = async () => (await ok(mock, '/__test/last-contract-add')).body.body
+  const counters = async () => (await ok(mock, '/__test/counters')).body
+  const mockLogin = (await ok(mock, paths.login, { datas: [
+    { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+    { id: 'serialnum', val: 'txt:policyremarks' },
+  ] })).body.header.session
+  const assertWrittenRemark = async (order, expected) => {
+    const sent = await lastAdd()
+    assert.equal(sent.HTId, order.number)
+    assert.equal(sent.Remark, expected)
+    const detail = (await ok(mock, paths.contractDetail,
+      { ord: Number(order.zhibang_id) }, detailAuthHeader(mockLogin))).body.Data
+    assert.equal(detail.Intro2, expected)
+    return { detail, sent }
+  }
+
+  const saleOne = { product_id: 1, quantity: 10, note: '模拟明细原备注' }
+  const saleTwo = { product_id: 2, quantity: 2 }
+  const legacy = input([saleOne])
+  const legacyOrder = (await api('/orders', await withQuote(legacy))).order
+  assert.deepEqual(await api(policyPath), [])
+  assert.equal((await call(policyPath, undefined, customer)).status, 403)
+  assert.equal((await call(policyPath, { product_id: 1,
+    remark: { expected_version: null, text: '模拟越权' } }, customer, 'PUT')).status, 403)
+  const firstNote = '模拟商品一搭赠备注'
+  const secondNote = '模拟商品二返利备注'
+  const gift = await put({
+    product_id: 1,
+    remark: { expected_version: null, text: firstNote },
+    freight: { expected_unit_cents: null, unit_cents: 25 },
+    gift: { op: 'save', expected: null, value: {
+      no_auto_gift: false, enabled: true, tiers: [
+        { buy_quantity: 20, gift_product_id: 2, gift_quantity: 2, label: '模拟客户满20赠2' },
+      ],
+    } },
+  })
+  const rebate = await put({
+    product_id: 2,
+    remark: { expected_version: null, text: secondNote },
+    rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: null,
+      value: { rate_bps: 0, per_unit_cents: 100, enabled: true } }],
+  })
+  t.after(async () => {
+    for (const row of await api(policyPath)) {
+      await put({ product_id: row.product_id, remark: { expected_version: row.version, text: null } })
+    }
+    assert.equal((await call('/admin/gift-rules/' + gift.gift.id, undefined, admin, 'DELETE')).status, 204)
+    assert.equal((await call('/admin/rebate-rules/' + rebate.rebates[0].rule.id, undefined, admin, 'DELETE')).status, 204)
+    assert.equal((await call('/admin/freight/1/1', undefined, admin, 'DELETE')).status, 204)
+  })
+  assert.deepEqual(await api(policyPath + '?product_id=2'), [rebate.remark])
+  const beforeLegacy = (await counters()).addCount
+  await ok(mock, '/__test/drop-next-add?on=1')
+  await assertWrittenRemark(await approve(legacyOrder.id), legacy.remark)
+  assert.equal((await counters()).addCount, beforeLegacy + 1)
+
+  const negative = input([saleOne, { ...saleTwo, business_type: '赠送' }])
+  const negativePayload = await withQuote(negative)
+  assert(negativePayload.expected.freight_cents > 0)
+  assert(negativePayload.expected.rebate_cents > 0)
+  assert(negativePayload.expected.lines.some(row => row.rule_source === 'product_default'))
+  assert(negativePayload.expected.lines.some(row => row.rule_source === 'manual'))
+  const negativeOrder = (await api('/sales-contracts', negativePayload)).order
+  await assertWrittenRemark(negativeOrder, negative.remark)
+
+  const positive = input([saleOne, saleTwo, { ...saleOne, quantity: 20 }, saleTwo])
+  const payload = await withQuote(positive)
+  const fake = { ...payload, expected: { ...payload.expected, contract_remark: '客户端伪造备注' } }
+  assert.equal((await call('/orders', fake)).status, 409)
+  const created = await api('/orders', payload)
+  assert.equal(created.order.remark, positive.remark)
+  const privateOrder = await api(`/orders/${created.order.id}`, undefined, customer)
+  assert.equal(privateOrder.order.remark, positive.remark)
+  assert(!JSON.stringify(privateOrder).includes(firstNote))
+  assert(!JSON.stringify(privateOrder).includes(secondNote))
+  const customerQuote = await api('/quote', positive, customer)
+  assert(!JSON.stringify(customerQuote).includes(firstNote))
+  assert(!JSON.stringify(customerQuote).includes(secondNote))
+  assert.equal((await call(`/orders/${created.order.id}/contract-preview`, undefined, customer)).status, 403)
+
+  const revisedNote = '模拟更新的商品二备注'
+  const update = await put({ product_id: 2, remark: { expected_version: rebate.remark.version, text: revisedNote } })
+  const expected = [positive.remark, firstNote, secondNote].join('\n')
+  const beforeAdd = (await counters()).addCount
+  await ok(mock, '/__test/drop-next-add?on=1')
+  const uncertain = await call(`/orders/${created.order.id}/actions`, 'approve')
+  assert.equal(uncertain.status, 409, JSON.stringify(uncertain.body))
+  assert.match(uncertain.body.error, /尚未返回/)
+  assert.equal((await lastAdd()).Remark, expected)
+  const cleared = await put({ product_id: 1, remark: { expected_version: gift.remark.version, text: null } })
+  assert.equal(cleared.remark, null)
+  const linked = await approve(created.order.id)
+  assert.equal((await counters()).addCount, beforeAdd + 1)
+  const { detail, sent } = await assertWrittenRemark(linked, expected)
+  assert.equal(Math.round(detail.Money1 * 100), payload.expected.total_cents)
+  const sentLines = JSON.parse(sent.contractList)
+  assert.equal(sentLines[0].Intro, saleOne.note)
+  assert(sentLines.some(row => row.Intro === '搭赠｜模拟客户满20赠2'))
+  assert(sentLines.every(row => !row.Intro.includes(firstNote) && !row.Intro.includes(secondNote)))
+  assert.equal((await api(`/orders/${linked.id}/contract-preview`)).contract.Remark, expected)
+  assert.equal((await api(`/orders/${linked.id}/contract-submit`, {})).order.zhibang_id, linked.zhibang_id)
+  assert.equal((await counters()).addCount, beforeAdd + 1)
+
+  const returnedOrder = (await api('/orders', await withQuote(input([saleTwo])))).order
+  const returned = (await api(`/orders/${returnedOrder.id}/actions`, 'return')).order
+  const newestNote = '模拟退回后新备注'
+  await put({ product_id: 2, remark: { expected_version: update.remark.version, text: newestNote } })
+  const resubmit = await withQuote(input([saleTwo], ''))
+  const revised = await api(`/orders/${returned.id}/resubmit`, { return_revision: returned.return_revision, input: resubmit })
+  assert.equal(revised.order.remark, '')
+  await assertWrittenRemark(await approve(returned.id), newestNote)
+
+  const max = '录'.repeat(200 - newestNote.length - 1)
+  const edge = input([saleTwo], max)
+  const edgePayload = await withQuote(edge)
+  const direct = (await api('/sales-contracts', edgePayload)).order
+  await assertWrittenRemark(direct, `${max}\n${newestNote}`)
+  const countAtLimit = (await counters()).addCount
+  const over = input([saleTwo], max + '长')
+  for (const headers of [admin, customer]) {
+    const invalidQuote = await call('/quote', over, headers)
+    assert.equal(invalidQuote.status, 400, JSON.stringify(invalidQuote.body))
+    assert.match(invalidQuote.body.error, /200.*缩短开单备注/)
+    assert(!JSON.stringify(invalidQuote.body).includes(newestNote))
+  }
+  const partial = await api('/quote', { ...over, items: [saleTwo, { ...saleTwo, quantity: 1 }] })
+  assert.equal(partial.line_errors[0].code, 'quantity_rule')
+  assert.equal(partial.lines.length, 1)
+  const rejected = await call('/sales-contracts', { ...over, expected: edgePayload.expected })
+  assert.equal(rejected.status, 400, JSON.stringify(rejected.body))
+  assert.match(rejected.body.error, /200/)
+  assert.equal((await counters()).addCount, countAtLimit)
+  assert.equal((await call(`/orders/${over.request_id}`)).status, 404)
 })

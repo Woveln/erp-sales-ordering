@@ -2,6 +2,21 @@ import { useEffect, useRef, useState } from 'react'
 import { POLICY_ACCESS } from './session-refresh.js'
 import { createPolicyEditor, diffPolicy, policySnapshot } from './policy-editor-state.js'
 
+export function isPolicyRemark(row, customerId, productId = null) {
+  return String(row?.customer_id) === String(customerId) && Number.isSafeInteger(row.product_id) && row.product_id > 0 &&
+    (productId == null || String(row.product_id) === String(productId)) &&
+    typeof row.remark === 'string' && row.remark.length <= 200 && row.remark.trim() === row.remark && row.remark !== '' &&
+    typeof row.version === 'string' && row.version !== ''
+}
+
+export async function readPolicyRemarks(api, customerId, productId, signal) {
+  const suffix = productId == null ? '' : '?' + new URLSearchParams({ product_id: productId })
+  const remarks = await api('/admin/customer-policies/' + customerId + suffix, undefined, 'GET', { ...POLICY_ACCESS, signal })
+  if (!Array.isArray(remarks) || !remarks.every(row => isPolicyRemark(row, customerId, productId)) ||
+    new Set(remarks.map(row => row.product_id)).size !== remarks.length) throw new Error('备注读取结果不完整或坐标不匹配，请重试。')
+  return remarks
+}
+
 /** One read publishes one complete snapshot; auxiliary source lists cannot hydrate editors. */
 export async function readPolicySnapshot(api, customerId, productId, { signal } = {}) {
   const options = { ...POLICY_ACCESS, signal }
@@ -9,11 +24,13 @@ export async function readPolicySnapshot(api, customerId, productId, { signal } 
   const rebates = api('/admin/rebate-rules?scope=' + (all ? 'customer_all' : 'customer_product'), undefined, 'GET', options)
   const gifts = all ? Promise.resolve([]) : api('/admin/gift-rules?scope=customer', undefined, 'GET', options)
   const freight = all ? Promise.resolve(null) : api('/admin/freight?' + new URLSearchParams({ customer_id: customerId, product_id: productId }), undefined, 'GET', options)
-  const [rows, giftRows, rates] = await Promise.all([rebates, gifts, freight])
+  const [rows, giftRows, rates, remarks] = await Promise.all([rebates, gifts, freight,
+    all ? [] : readPolicyRemarks(api, customerId, productId, signal)])
   if (!Array.isArray(rows) || !Array.isArray(giftRows) || (!all && !Array.isArray(rates?.rates))) throw new Error('规则读取结果不完整，请重试。')
   const matches = row => String(row.customer_id) === String(customerId) && (all || String(row.product_id) === String(productId))
   return policySnapshot({ rebates: rows.filter(matches), gift: giftRows.find(matches) ?? null,
-    freight: all ? undefined : rates.rates.find(row => matches(row))?.unit_cents ?? null })
+    freight: all ? undefined : rates.rates.find(row => matches(row))?.unit_cents ?? null,
+    remark: all ? undefined : remarks[0] ?? null })
 }
 
 export function usePolicyEditor({ customerId, productId = null, api, initial = null, refreshKey = 0,

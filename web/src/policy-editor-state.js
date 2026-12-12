@@ -11,6 +11,7 @@ export const coordinate = row => String(Number(row.type_id) || 1) + ':' + (row.u
 export const stamp = rule => rule?.id == null ? null : { id: rule.id, version: rule.version, updated_at: rule.updated_at }
 const numberId = value => value == null || value === '' ? null : Number(value)
 const integer = value => /^\d+$/.test(String(value ?? '').trim()) ? Number(value) : NaN
+const remarkText = value => String(value ?? '').trim() || null
 export function moneyCents(value) {
   const text = String(value ?? '').trim()
   if (!text) return null
@@ -37,9 +38,12 @@ export function giftForm(rule) {
       split: tier.split?.length ? tier.split.map(segment => ({ quantity: String(segment.quantity), business_type: segment.business_type })) : null,
     })) : [blankGiftTier()] }
 }
-export function rebateValue(form) {
+function rebateAmount(form) {
   const raw = String(form.value ?? '').trim()
-  const amount = raw ? Number(raw) : NaN
+  return /^[+-]?(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(raw) ? Number(raw) : NaN
+}
+export function rebateValue(form) {
+  const amount = rebateAmount(form)
   return { rate_bps: form.method === 'unit' ? 0 : Math.round(amount * 100),
     per_unit_cents: form.method === 'unit' ? Math.round(amount * 100) : null, enabled: !!form.enabled,
     starts_on: form.starts_on || null, ends_on: form.ends_on || null }
@@ -79,13 +83,14 @@ export function normalizeRebateDrafts(rules, rows) {
   }
   return { byCoordinate, placeholders, duplicates, businessRows }
 }
-export function policySnapshot({ rebates = [], gift = null, freight = undefined } = {}) {
-  return copy({ rebates, gift, freight })
+export function policySnapshot({ rebates = [], gift = null, freight = undefined, remark } = {}) {
+  return copy({ rebates, gift, freight, ...(remark !== undefined && { remark }) })
 }
 export function policyDraft(snapshot) {
   return { rebates: snapshot.rebates.map(rule => rebateForm(rule)),
     gift: { state: snapshot.gift ? 'present' : 'absent', form: giftForm(snapshot.gift) },
-    freight: { value: snapshot.freight == null ? '' : (snapshot.freight / 100).toFixed(2) } }
+    freight: { value: snapshot.freight == null ? '' : (snapshot.freight / 100).toFixed(2) },
+    ...(snapshot.remark !== undefined && { remark: snapshot.remark?.remark ?? '' }) }
 }
 
 /** Only this diff determines writes, summaries and dirty. Raw invalid input is never coerced to zero. */
@@ -105,7 +110,7 @@ export function diffPolicy(baseline, draft) {
     if (local.get(key) !== row) continue
     if (old && same(ruleValue(old), value) && raw) continue
     rawDirty = true
-    if (!raw || !Number.isFinite(Number(raw))) errors['draft:' + row.uid] = '请填写有效的返利数字。'
+    if (!Number.isFinite(rebateAmount(row))) errors['draft:' + row.uid] = '请填写有效的返利数字，最多两位小数。'
     else if (Number(raw) < 0 || Number(raw) > (row.method === 'unit' ? 10000 : 100)) errors['draft:' + row.uid] = row.method === 'unit' ? '每销售单位返利应为 0 至 10000 元。' : '返利比例需在 0 到 100 之间。'
     else if (row.starts_on && row.ends_on && row.ends_on < row.starts_on) errors['draft:' + row.uid] = '截止日不能早于生效日。'
     rebates.push({ type_id: Number(row.type_id), unit_id: numberId(row.unit_id), op: 'save', expected: stamp(old), value })
@@ -129,7 +134,14 @@ export function diffPolicy(baseline, draft) {
   else if (cents !== null && cents > 1_000_000) errors.freight = '每单位运费须为 0 至 10000 元。'
   else if (cents !== null && cents !== baseline.freight) freight = { expected_unit_cents: baseline.freight, unit_cents: cents }
   if (!raw && baseline.freight != null) rawDirty = true
-  const body = { ...(rebates.length ? { rebates } : {}), ...(gift ? { gift } : {}), ...(freight ? { freight } : {}) }
+  let remark
+  if (baseline.remark !== undefined) {
+    const text = remarkText(draft.remark)
+    if ((text?.length ?? 0) > 200) errors.remark = '备注最多 200 个 UTF-16 单元，部分字符（如表情）占两个。'
+    if (text !== (baseline.remark?.remark ?? null)) remark = { expected_version: baseline.remark?.version ?? null, text }
+  }
+  const body = { ...(rebates.length ? { rebates } : {}), ...(gift ? { gift } : {}), ...(freight ? { freight } : {}),
+    ...(remark ? { remark } : {}) }
   const empty = !Object.keys(body).length
   return { body, targets, errors, empty, dirty: rawDirty || !empty || !!Object.keys(errors).length }
 }
@@ -157,7 +169,7 @@ const describe = (key, kind, B, D, S, fields = []) => ({ key, kind, B, D, S, fie
 
 /** Three-way merge by business coordinate, never by UID, array index or stale version. */
 export function reconcilePolicy(B, D, S) {
-  const draft = policyDraft(S), items = [], base = mapRows(B.rebates), latest = mapRows(S.rebates)
+  const draft = { ...policyDraft(S), quickRebateMethod: D.quickRebateMethod }, items = [], base = mapRows(B.rebates), latest = mapRows(S.rebates)
   const { byCoordinate: local, placeholders, duplicates } = normalizeRebateDrafts(B.rebates, D.rebates)
   draft.rebates = []
   for (const key of new Set([...base.keys(), ...local.keys(), ...latest.keys()])) {
@@ -178,7 +190,7 @@ export function reconcilePolicy(B, D, S) {
     const merged = b ? mergeRebateFields(bv, dv, sv) : { value: dv, conflicts: ['coordinate'] }
     const row = rebateForm({ ...s, ...merged.value }, d.uid)
     // Invalid/unfinished raw input must survive a merge and still fail validation.
-    if (!String(d.value ?? '').trim() || !Number.isFinite(Number(d.value))) row.value = d.value
+    if (!Number.isFinite(rebateAmount(d))) row.value = d.value
     draft.rebates.push(row)
     items.push(describe(key, merged.conflicts.length ? 'conflict' : 'pending', bv, dv, sv, merged.conflicts))
   }
@@ -205,6 +217,15 @@ export function reconcilePolicy(B, D, S) {
     else {
       draft.freight = copy(D.freight)
       items.push(describe('freight', S.freight === B.freight ? 'pending' : 'conflict', B.freight, cents, S.freight))
+    }
+  }
+  const originalRemark = B.remark?.remark ?? null, localRemark = remarkText(D.remark), latestRemark = S.remark?.remark ?? null
+  if (B.remark !== undefined && localRemark !== originalRemark) {
+    if (localRemark === latestRemark) items.push(describe('remark', 'saved', originalRemark, localRemark, latestRemark))
+    else {
+      draft.remark = D.remark
+      const kind = B.remark?.version === S.remark?.version ? 'pending' : 'conflict'
+      items.push(describe('remark', kind, originalRemark, localRemark, latestRemark))
     }
   }
   const baseline = copy(S), diff = diffPolicy(baseline, draft)
@@ -263,6 +284,10 @@ export function policyEditorReducer(state, action) {
     if (action.response.freight) {
       baseline.freight = action.response.freight.unit_cents ?? null
       draft.freight = policyDraft(baseline).freight
+    }
+    if (Object.prototype.hasOwnProperty.call(action.response, 'remark')) {
+      baseline.remark = action.response.remark
+      draft.remark = baseline.remark?.remark ?? ''
     }
     return { ...state, phase: 'ready', baseline, draft, errors: {}, notice: '设置已保存，已更新服务端权威基线。' }
   }

@@ -1,20 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { FreightManagement } from './freight-management.jsx'
 import { FreightImportDialog } from './freight-import.jsx'
 import { PolicyImport } from './policy-import.jsx'
-import { blankTier, dateInput, enabledOf, giftSplitEnabledSubmitError, CategoryRebatePanel, EmptyState,
-  GiftAllPanel, ListFilters, LoadError, Modal, RebateTypesPanel, StatusBadge, Tabs, TierFields,
-  toggleSplit, typeNameFor, useGiftSplitTypes, useRuleFilters, validateGiftForm, validityText, sortedTiers,
+import { giftSplitEnabledSubmitError, CategoryRebatePanel, EmptyState,
+  GiftAllPanel, LoadError, Modal, RebateTypesPanel, Tabs, TierFields,
+  toggleSplit, typeNameFor, useGiftSplitTypes, validateGiftForm, validityText, sortedTiers,
 } from './rebate-gift-rules.jsx'
 import { Field } from './ui.jsx'
-import { giftTierBrief, rebateRateText, unitDisplay } from './rule-units.js'
-import { UnitSelect, useProductUnits, useUnitNames } from './rule-units.jsx'
+import { giftTierBrief, rebateRateText } from './rule-units.js'
+import { UnitSelect, useProductUnits } from './rule-units.jsx'
 import { createPolicyActionGuard, diffPolicy, reconcilePolicy, policySnapshot, policyDraft, rebateForm, coordinate,
   persistedRebateRule, normalizeRebateDrafts, refreshImportedPolicies } from './policy-editor-state.js'
 import { usePolicyEditor } from './use-policy-editor.js'
 import { protectPolicyRequests } from './session-refresh.js'
-import { rebateLabel, ruleStateText, customerPolicyEntries, validatePolicyGift } from './policy-form-helpers.jsx'
+import { rebateLabel, ruleStateText, validatePolicyGift } from './policy-form-helpers.jsx'
+import { changeGiftTierQuantity, changeQuickGift, changeQuickRebate, changeQuickRebateMethod, createCustomerPolicyRow, newProductRebate, quickGift, quickRebate,
+  readCustomerPolicyRows, rowIsDirty } from './customer-policy-grid.js'
 export { rebateCoordinate, rebateStamp, rebateDraftFromRule, blankRebateDraft, nextRebateRowKey,
   rebateDraftValue, giftFormFromRule, giftPayloadFromForm, giftSignature, parseMoneyCents,
   validateRebateDraft, duplicateRebateCoordinates, buildPolicyPayload, applyRebateResponse,
@@ -24,7 +26,6 @@ export { rebateCoordinate, rebateStamp, rebateDraftFromRule, blankRebateDraft, n
 export const POLICY_TABS = [{ key: 'customer', label: '按客户配置' }, { key: 'general', label: '通用规则' }, { key: 'freight', label: '客户商品运费' }]
 export const NORMAL_REBATE_TYPE = { id: 1, name: '正常返利' }
 const COPY = {
-  intro: '先选客户查看该客户全部返利与搭赠，再按「全部商品」或「指定商品」维护精确设置。',
   customerNote: '按客户设置优先于客户类别；同一客户与商品下，正常返利与其他种类分别计算后相加。',
   sourceNote: '规则来源按北京时间的当天与闭区间计算，只说明适用条件；最终以试算结果为准。',
   freightNote: '运费按客户 × 商品唯一价维护，没有单位维度；空值或未改动不写，明确输入 0 会写入有效零价。删除已有运费和采纳手动记录请到「客户商品运费」。',
@@ -35,16 +36,16 @@ function PolicyEditorStatus({ editor }) {
   const { state } = editor
   const merged = state.latest ? reconcilePolicy(state.baseline, state.draft, state.latest) : null
   return <>
-    {['loading', 'rechecking'].includes(state.phase) && <p className="rg-loading" role="status">正在重读当前坐标完整基线，暂不能编辑或保存…</p>}
+    {['loading', 'rechecking'].includes(state.phase) && <p className="rg-loading" role="status">正在重新读取规则，暂不能编辑或保存…</p>}
     {Object.entries(state.errors).map(([key, message]) => <p className="inline-alert error" key={key} role="alert">{message}</p>)}
     {state.phase === 'loadError' && <button type="button" className="button secondary" onClick={editor.reload}>重试完整读取</button>}
     {merged && <div className="inline-alert error" role="alert">
-      <p>已成功重新读取服务端最新值；本地输入保留，请逐项核对 B（原基线）/ D（本地）/ S（最新）。</p>
+      <p>规则已变化或上次保存结果待核对。已读取最新值，请核对原值、本地输入和最新值。</p>
       <ul className="rg-diff-list">{merged.items.map(item => <li key={item.key}>
-        <strong>{item.key === 'gift' ? '客户商品搭赠' : item.key === 'freight' ? '每单位运费' : '返利 ' + item.key}</strong>：
+        <strong>{{ gift: '客户商品搭赠', freight: '每单位运费', remark: '备注' }[item.key] ?? '返利 ' + item.key}</strong>：
         {{ saved: '已落库', pending: '待保存', conflict: '冲突', gone: '服务端已删除', new: '待新增', deleteChanged: '删除最新版本' }[item.kind]}
-        {' · '}{item.detail}<details><summary>查看 B / D / S 差异</summary>
-          <pre>{JSON.stringify({ B: item.B, D: item.D, S: item.S, 冲突字段: item.fields }, null, 2)}</pre></details>
+        {' · '}{item.detail}<details><summary>查看原值、本地输入和最新值</summary>
+          <pre>{JSON.stringify({ 原值: item.B, 本地输入: item.D, 最新值: item.S, 冲突字段: item.fields }, null, 2)}</pre></details>
       </li>)}</ul>
       <div className="rg-form-action"><button type="button" className="button secondary" onClick={editor.reload}>重新读取核对</button>
         <button type="button" className="button primary" disabled={state.phase !== 'conflict' || state.readStatus.status !== 'success'}
@@ -66,7 +67,9 @@ export function AllProductsRebateEditor({ customer, api, onSaved, onBack, onDirt
   const change = patch => editor.edit(D => ({ ...D, rebates: [{ ...draft, ...patch }] }))
   return <div className="column">
     <section className="card rg-intro"><div className="card-title">
-      <button type="button" className="text-button" disabled={locked} onClick={onBack}>返回客户总览</button>
+      <button type="button" className="text-button" disabled={editor.locked} onClick={() => {
+        if (!rowIsDirty(editor.controller) || window.confirm('全部商品返利有未保存的修改，确定返回商品明细？')) onBack()
+      }}>返回商品明细</button>
       <h2>全部商品返利</h2><p className="muted">客户“{customer.label ?? customer.id}”的全部商品使用同一正常返利比例。</p>
     </div><div className="card-body"><p className="rg-note">{COPY.customerNote}</p></div></section>
     <section className="card rg-form-card"><form className="card-body" onSubmit={event => { event.preventDefault(); void editor.save() }} noValidate>
@@ -87,7 +90,7 @@ export function AllProductsRebateEditor({ customer, api, onSaved, onBack, onDirt
       {baseline && <label className="check-field"><input type="checkbox" checked={deleting} disabled={locked}
         onChange={event => editor.edit(D => ({ ...D, rebates: event.target.checked ? [] : [rebateForm(baseline)] }))} /> 删除这条全部商品返利</label>}
       <p className="rg-note">全部商品返利只使用正常返利，不区分单位。</p>
-      <div className="rg-form-action"><button type="button" className="button secondary" disabled={locked} onClick={onBack}>返回</button>
+      <div className="rg-form-action">
         <button type="submit" className="button primary" disabled={locked}>{state.phase === 'saving' ? '正在保存…' : '保存设置'}</button></div>
     </form></section>
   </div>
@@ -99,15 +102,18 @@ export function RebateLinesEditor({ drafts, deleted, onChange, onDelete, onResto
     <span className="rg-note">同一 (返利种类, 单位) 只保留一条；已存坐标锁定</span></div>
     {!drafts.length && <p className="rg-note">还没有指定商品返利。添加后按覆盖顺序计算。</p>}
     {drafts.map((draft, index) => <div className="rg-tier" key={draft.uid}>
-      <div className="rg-tier-head"><h3>{rebateLabel({ ...draft, type_name: typeNameFor(draft, choices) })}</h3>
+      <div className="rg-tier-head"><h3>{rebateLabel({ ...draft, type_name: typeNameFor(draft.rule ?? draft, choices) })}</h3>
         <button type="button" className="text-button danger-text" disabled={busy} onClick={() => onDelete(draft)}>{draft.rule ? '删除这条返利' : '移除这行'}</button></div>
       <div className="rg-tier-fields">
         <Field label="返利种类" htmlFor={'rebate-type-' + index}><select id={'rebate-type-' + index} value={draft.type_id} disabled={!!draft.rule || busy}
-          onChange={event => onChange(index, { type_id: event.target.value })}>{choices.map(type => <option key={type.id} value={String(type.id)}>{type.name}</option>)}</select></Field>
+          onChange={event => onChange(index, { type_id: event.target.value })}>
+          {choices.map(type => <option key={type.id} value={String(type.id)}>{type.name}</option>)}
+          {!choices.some(type => String(type.id) === draft.type_id) && <option value={draft.type_id}>{typeNameFor(draft.rule ?? draft, choices)}</option>}
+        </select></Field>
         <UnitSelect label="单位" value={draft.unit_id} units={units} disabled={!!draft.rule || busy} placeholder="全部单位"
           hint="同种类可并存指定单位；留空表示全部单位。" onChange={unit_id => onChange(index, { unit_id })} />
         <Field label="返利方式" htmlFor={'rebate-method-' + index}><select id={'rebate-method-' + index} value={draft.method} disabled={busy}
-          onChange={event => onChange(index, { method: event.target.value })}><option value="rate">按成交额比例</option><option value="unit">按销售单位定额</option></select></Field>
+          onChange={event => onChange(index, { method: event.target.value, value: '' })}><option value="rate">按成交额比例</option><option value="unit">按销售单位定额</option></select></Field>
         <Field label={draft.method === 'unit' ? '每销售单位返利（元）' : '返利比例（%）'} htmlFor={'rebate-value-' + index}>
           <input id={'rebate-value-' + index} type="number" min="0" step="0.01" value={draft.value} disabled={busy}
             onChange={event => onChange(index, { value: event.target.value })} /></Field>
@@ -145,7 +151,7 @@ export function GiftPolicySection({ form, baseline, splitTypes, api, useResource
     <label className="check-field"><input type="checkbox" checked={form.enabled} disabled={busy || deleted} onChange={event => update({ enabled: event.target.checked })} /> 启用规则</label>
     {form.no_auto_gift ? <p className="rg-guidance">保存后该客户购买此商品时不会自动搭赠；停用或删除后恢复通用商品搭赠。</p>
       : <TierFields useResource={useResource} api={api} productId={form.productId} tiers={form.tiers} errors={errors} busy={busy || deleted}
-        splitTypesOverride={splitTypes} onChange={tiers => update({ tiers })}
+        splitTypesOverride={splitTypes} onChange={tiers => update({ tiers })} updateTier={changeGiftTierQuantity}
         onToggleSplit={index => event => update({ tiers: form.tiers.map((tier, i) => i === index
           ? { ...tier, split: toggleSplit(tier, event.target.checked, splitTypes.options[0]?.value ?? '') } : tier) })} />}
     {baseline && <label className="check-field"><input type="checkbox" checked={deleted} disabled={busy} onChange={event => onDelete(event.target.checked)} /> 删除这条客户商品搭赠</label>}
@@ -190,17 +196,11 @@ export function PolicySourceSummary({ categoryState, allRebate, allRebateState =
     <p className="rg-note">正常返利按「商品指定单位 → 商品全部单位 → 客户全部商品 → 客户类别」逐层覆盖；生效中的显式 0 会阻断下层同种类返利；停用、未生效或过期后继续向下回退，其他返利种类独立累加。最终以试算结果为准。</p></>
 }
 
-export function ProductPolicyEditor({ customer, product, allGift, categoryRule, categoryState, categoryLabelText,
-  allRebate, allRebateState = null, types = [], api, useResource, onSaved, onBack, onDirtyChange, onBusyChange,
-  onOpenFreightTab, guard = null, refreshKey = 0, initialSnapshot = null }) {
-  const splitTypes = useGiftSplitTypes(api)
+export function ProductPolicyDetails({ customer, product, editor, locked, splitTypes, sources, types = [], api,
+  useResource, onOpenFreightTab }) {
   const unitsState = useProductUnits(api, product.id)
-  const sequence = useRef(0)
-  const editor = usePolicyEditor({ customerId: customer.id, productId: product.id, api, guard, refreshKey, initial: initialSnapshot,
-    onSaved, onDirtyChange, onBusyChange, validate: (diff, state) => validatePolicyGift(diff, state.draft, product.id, splitTypes) })
   const { state, diff } = editor
   const B = state.baseline ?? policySnapshot(), D = state.draft ?? policyDraft(B)
-  const locked = !editor.ready || Boolean(guard && guard.getSnapshot().phase !== 'idle')
   const drafts = D.rebates.map(row => ({ ...row, rule: persistedRebateRule(row, B.rebates) }))
   const { byCoordinate } = normalizeRebateDrafts(B.rebates, D.rebates)
   const deleted = B.rebates.filter(rule => !byCoordinate.has(coordinate(rule)))
@@ -208,15 +208,11 @@ export function ProductPolicyEditor({ customer, product, allGift, categoryRule, 
     if (index < 0) {
       const used = new Set(next.rebates.map(coordinate))
       const type = (types.length ? types : [NORMAL_REBATE_TYPE]).find(type => !used.has(coordinate({ type_id: type.id }))) ?? NORMAL_REBATE_TYPE
-      next.rebates.push({ ...rebateForm(null, 'new-row-' + ++sequence.current), type_id: String(type.id) })
+      next.rebates.push(newProductRebate(next, type.id))
     } else next.rebates[index] = { ...next.rebates[index], ...patch }
     return next
   })
   return <div className="column">
-    <section className="card rg-intro"><div className="card-title"><button type="button" className="text-button" disabled={locked} onClick={onBack}>返回客户总览</button>
-      <h2>客户 + 指定商品联合配置</h2><p className="muted">客户与商品只在顶部选择一次；返利、搭赠与运费在同一次保存中提交。</p></div>
-      <div className="card-body"><p className="rg-note">{COPY.sourceNote}</p><PolicySourceSummary categoryState={categoryState} categoryRule={categoryRule} categoryLabelText={categoryLabelText}
-        allRebate={allRebate} allRebateState={allRebateState} allGift={allGift} productRebates={B.rebates} giftBaseline={B.gift} /></div></section>
     <RebateLinesEditor drafts={drafts} deleted={deleted} onChange={change} busy={locked} types={types} units={unitsState.units} errors={state.errors}
       onDelete={row => editor.edit(next => ({ ...next, rebates: next.rebates.filter(item => item.uid !== row.uid) }))}
       onRestore={rule => editor.edit(next => ({ ...next, rebates: [...next.rebates, rebateForm(rule)] }))} />
@@ -230,97 +226,331 @@ export function ProductPolicyEditor({ customer, product, allGift, categoryRule, 
       value={{ ...D.freight, changed: Boolean(diff.body.freight) }} busy={locked} onRetry={editor.reload}
       onChange={freight => editor.edit(next => ({ ...next, freight }))}
       onOpenFreightTab={() => onOpenFreightTab?.({ customer_id: customer.id, product_id: product.id })} />
-    <section className="card card-body"><PolicyEditorStatus editor={editor} /><div className="rg-form-action">
-      <button type="button" className="button secondary" disabled={locked} onClick={onBack}>返回</button>
-      <button type="button" className="button primary" disabled={locked} onClick={editor.save}>{state.phase === 'saving' ? '正在保存…' : '保存设置'}</button>
-    </div></section>
+    {D.gift.state === 'present' && !B.gift && <button type="button" className="text-button" disabled={locked}
+      onClick={() => editor.edit(next => ({ ...next, gift: policyDraft(B).gift }))}>移除未保存搭赠</button>}
+    <section className="card card-body"><h3>规则来源</h3><p className="rg-note">{COPY.sourceNote}</p>
+      <PolicySourceSummary {...sources} productRebates={B.rebates} giftBaseline={B.gift} /></section>
   </div>
 }
 
-function entryRange(entry) {
-  return entry.entryKind === 'all' ? <span className="badge">全部商品</span> : <><span className="rg-name">{entry.product_name ?? '商品 ' + entry.product_id}</span><small>商品 {entry.product_id}</small></>
-}
-function entryContent(entry, unitNames, types) {
-  return entry.entryKind === 'gift' ? entry.no_auto_gift ? <span className="badge cancelled">不自动搭赠</span>
-    : <span className="rg-tier-brief"><span className="rg-tier-text">{giftTierBrief(entry, unitNames)}</span>{sortedTiers(entry).some(tier => tier.split?.length) && <span className="badge">含拆分</span>}</span>
-    : <>{typeNameFor(entry, types)} · {rebateRateText(entry, unitDisplay(unitNames[entry.product_id], entry.unit_id))}</>
+const POLICY_PAGE_SIZE = 20
+const rowId = id => 'policy-item-' + id
+const presentRule = baseline => baseline.rebates.length > 0 || baseline.gift || baseline.freight != null || baseline.remark != null
+
+function productIdentity(product) {
+  const separator = product.detail?.lastIndexOf(' · ') ?? -1
+  return {
+    code: separator === -1 ? product.code : product.detail.slice(0, separator),
+    unit: separator === -1 ? product.unit : product.detail.slice(separator + 3),
+    label: product.label ?? '商品 ' + product.id,
+  }
 }
 
-export function CustomerPolicyPanel({ useResource, api, initialTarget = null, refreshKey = 0, editorRefreshKey = refreshKey, onDirtyChange,
-  onBusyChange, onOpenFreightTab, guard, pageBusy = false, registerReload }) {
-  const [customer, setCustomer] = useState(initialTarget?.customer ?? null)
-  const [product, setProduct] = useState(initialTarget?.product ?? null)
-  const [mode, setMode] = useState(initialTarget?.product ? 'product' : 'overview')
-  const [revision, setRevision] = useState(0)
-  const key = refreshKey + revision
-  // These lists are only overview/source information, never an editor baseline or freshness credential.
-  const rebateCategory = useResource('/admin/rebate-rules?scope=category', key)
-  const rebateAll = useResource('/admin/rebate-rules?scope=customer_all', key)
-  const rebateProduct = useResource('/admin/rebate-rules?scope=customer_product', key)
-  const giftAll = useResource('/admin/gift-rules?scope=all', key)
-  const giftCustomer = useResource('/admin/gift-rules?scope=customer', key)
-  const typesResource = useResource('/admin/rebate-types', key)
-  const categories = useResource('/catalog?kind=categories', key)
-  const profile = useResource(customer?.id ? '/customers?customer_id=' + customer.id : null, key)
-  const resources = [rebateAll, rebateProduct, giftCustomer]
-  const entries = customerPolicyEntries({ customerId: customer?.id, rebateRows: [...(rebateAll.value ?? []), ...(rebateProduct.value ?? [])], giftRows: giftCustomer.value ?? [] })
-  const types = typesResource.value ?? []
-  const unitNames = useUnitNames(api, entries.map(row => row.product_id).filter(Boolean))
-  const filters = useRuleFilters(entries, row => [row.product_name, row.customer_name, row.type_name, row.product_id])
-  const latest = useRef(null)
-  latest.current = { guard }
-  useEffect(() => { registerReload?.(() => setRevision(value => value + 1)); return () => registerReload?.(null) }, [registerReload])
+function useVisibleProductDetails(api, customerId, ids) {
+  const [choices, setChoices] = useState(() => new Map())
+  const completed = useRef(new Set())
+  const key = ids.join(',')
   useEffect(() => {
-    if (!initialTarget?.nonce) return
-    setCustomer(initialTarget.customer ?? null); setProduct(initialTarget.product ?? null)
-    setMode(initialTarget.product ? 'product' : 'overview')
-  }, [initialTarget?.nonce])
-  async function navigate(what, action) {
-    if (guard ? !await guard.guardPolicyAction(what) : false) return
-    action()
+    if (!key) return
+    const controller = new AbortController()
+    const remaining = key.split(',').filter(id => !completed.current.has(id))
+    async function read() {
+      while (remaining.length && !controller.signal.aborted) {
+        const id = remaining.shift()
+        try {
+          const get = (path, params) => api(path + '?' + new URLSearchParams(params), undefined, 'GET', { signal: controller.signal })
+          const details = await get('/products', { customer_id: customerId, product_id: id })
+            .catch(error => {
+              if (controller.signal.aborted || error.status === 401 || error.status === 403) throw error
+              return []
+            })
+          if (controller.signal.aborted) return
+          const product = details.find(item => String(item.id) === id)
+          const choice = product ? { label: product.name, code: product.code, model: product.model,
+            unit: product.unit, unit_id: product.unit_id, units: product.units } :
+            (await get('/catalog', { kind: 'products', search: id, selected: id })).find(item => String(item.id) === id)
+          if (controller.signal.aborted) return
+          completed.current.add(id)
+          if (choice) setChoices(previous => new Map(previous).set(id, choice))
+        } catch {
+          if (!controller.signal.aborted) completed.current.add(id)
+        }
+      }
+    }
+    const workers = Math.min(3, remaining.length)
+    for (let worker = 0; worker < workers; worker += 1) void read()
+    return () => controller.abort()
+  }, [api, customerId, key])
+  return choices
+}
+
+export function PolicyGridRow({ number, product, model, state, busy, expanded, rebateScopeHintId, remarkHintId, onToggle, onEdit, onSave, onRemove }) {
+  const { baseline, draft } = state
+  const diff = diffPolicy(baseline, draft)
+  const locked = busy || state.phase !== 'ready'
+  const rebate = quickRebate(draft, baseline), gift = quickGift(draft, product.id)
+  const identity = productIdentity(product)
+  const onlyUnit = product.units?.length === 1 ? product.units[0] : null
+  const onlyUnitName = onlyUnit?.name?.trim()
+  const singleUnit = onlyUnitName && (product.unit_id ? onlyUnit.unit_id === product.unit_id : onlyUnitName === identity.unit)
+  const rebateUnit = '元/' + (singleUnit ? onlyUnitName : '销售单位')
+  const statuses = [...baseline.rebates, ...(baseline.gift ? [baseline.gift] : [])].map(rule => ruleStateText(rule))
+  const foldedState = statuses.some(status => status !== statuses[0]) ? '状态混合' : statuses[0]
+  const status = state.phase === 'conflict' ? '待核对' : state.phase === 'saving' ? '保存中' :
+    state.phase === 'rechecking' ? '读取中' : Object.keys(state.errors).length ? '有错误' :
+    diff.dirty ? '未保存' : foldedState ?? (baseline.freight != null ? '已设运费' : baseline.remark ? '已设备注' : '未设置')
+  const label = identity.label
+  const giftSummary = draft.gift.state === 'deleted' ? '待删除' : draft.gift.form.no_auto_gift ? '不自动搭赠' :
+    draft.gift.form.tiers.length + ' 档' + (draft.gift.form.tiers.some(tier => tier.split?.length) ? ' · 含拆分' : '')
+  const freightValue = draft.freight.value
+  return <tr role="row" id={rowId(product.id)} tabIndex={-1} className={expanded ? 'policy-grid-active' : undefined}>
+    <td data-label="行号" className="policy-grid-index">{number}</td>
+    <td data-label="编码" className="policy-grid-code">{identity.code || '—'}</td>
+    <th scope="row" className="policy-grid-name">{label}</th>
+    <td data-label="规格">{model || '—'}</td>
+    <td data-label="单位">{identity.unit || '—'}</td>
+    <td data-label="返利">
+      {rebate ? <div className="policy-grid-value"><input type="text" inputMode="decimal" maxLength={12}
+        aria-label={label + ' 正常返利（' + (rebate.method === 'unit' ? rebateUnit : '%') + '）'}
+        placeholder="未设" disabled={locked} value={rebate.value}
+        onChange={event => { const value = event.target.value; onEdit(next => changeQuickRebate(next, baseline, value)) }} />
+        <select aria-label={label + ' 返利方式'} aria-describedby={rebateScopeHintId} value={rebate.method} disabled={locked}
+          onChange={event => { const method = event.target.value; onEdit(next => changeQuickRebateMethod(next, baseline, method)) }}>
+          <option value="unit">{rebateUnit}</option><option value="rate">%</option>
+        </select></div>
+        : <span>{draft.rebates.length ? draft.rebates.length + ' 条' : '待删除'}</span>}
+    </td>
+    <td data-label="搭赠">
+      {gift ? <div className="policy-grid-value policy-grid-gift">
+        <span>买</span><input type="text" inputMode="numeric" maxLength={10} aria-label={label + ' 搭赠购买数量'}
+          placeholder="—" disabled={locked} value={gift.buy_quantity}
+          onChange={event => { const value = event.target.value; onEdit(next => changeQuickGift(next, baseline, product, 'buy_quantity', value)) }} />
+        <span>送</span><input type="text" inputMode="numeric" maxLength={10} aria-label={label + ' 搭赠赠送数量'}
+          placeholder="—" disabled={locked} value={gift.gift_quantity}
+          onChange={event => { const value = event.target.value; onEdit(next => changeQuickGift(next, baseline, product, 'gift_quantity', value)) }} />
+      </div> : <span>{giftSummary}</span>}
+    </td>
+    <td data-label="每单位运费（元）"><input type="text" inputMode="decimal" maxLength={12}
+      aria-label={label + ' 每单位运费（元）'} placeholder="未设" disabled={locked} value={freightValue}
+      onChange={event => { const value = event.target.value; onEdit(next => ({ ...next, freight: { value } })) }}
+      onBlur={() => { if (!freightValue.trim() && baseline.freight != null) onEdit(next => ({ ...next, freight: policyDraft(baseline).freight })) }} /></td>
+    <td data-label="备注"><textarea rows={1} aria-label={label + ' 备注'} aria-describedby={remarkHintId}
+      aria-invalid={state.errors.remark ? true : undefined} placeholder="未设" disabled={locked} value={draft.remark ?? ''}
+      onChange={event => { const remark = event.target.value; onEdit(next => ({ ...next, remark })) }} /></td>
+    <td data-label="状态"><span className={'badge ' + (Object.keys(state.errors).length || state.latest ? 'source-error' :
+      diff.dirty ? 'source-inactive' : ['生效中', '已设运费', '已设备注'].includes(status) ? 'source-active' : 'source-none')}>{status}</span></td>
+    <td className="policy-grid-actions"><div className="actions">
+      <button type="button" className="text-button" disabled={locked || (!diff.dirty && diff.empty)} onClick={onSave}
+        aria-label={'保存 ' + label}>保存</button>
+      <button type="button" className="text-button" aria-expanded={expanded} aria-controls={expanded ? rowId(product.id) + '-details' : undefined}
+        aria-label={(expanded ? '收起 ' : '展开 ') + label} onClick={onToggle}>{expanded ? '收起' : '展开'}</button>
+      {!presentRule(baseline) && !diff.dirty && state.phase === 'ready' && <button type="button" className="text-button" disabled={busy}
+        aria-label={'移除空行 ' + label} onClick={onRemove}>移除</button>}
+    </div></td>
+  </tr>
+}
+
+function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard, pageBusy, refreshKey, editorRefreshKey, types,
+  allOpen, onCloseAll, onOpenFreightTab }) {
+  const rows = useRef(new Map())
+  const loading = useRef(null)
+  const pendingProduct = useRef(initialProduct)
+  const latestSplit = useRef(null)
+  const [loadState, setLoadState] = useState({ loading: true, error: '' })
+  const [, setRevision] = useState(0)
+  const [sourceRevision, setSourceRevision] = useState(0)
+  const [page, setPage] = useState(0)
+  const [expanded, setExpanded] = useState(null)
+  const [locate, setLocate] = useState(null)
+  const rebateScopeHintId = useId()
+  const remarkHintId = useId()
+  const splitTypes = useGiftSplitTypes(api)
+  latestSplit.current = splitTypes
+  const sourceKey = refreshKey + sourceRevision
+  const rebateCategory = useResource('/admin/rebate-rules?scope=category', sourceKey)
+  const rebateAll = useResource('/admin/rebate-rules?scope=customer_all', sourceKey)
+  const giftAll = useResource('/admin/gift-rules?scope=all', sourceKey)
+  const categories = useResource('/catalog?kind=categories', sourceKey)
+  const profile = useResource('/customers?customer_id=' + customer.id, sourceKey)
+  function publish() { setRevision(value => value + 1); guard?.changed() }
+  function attach(product, baseline) {
+    const controller = createCustomerPolicyRow({ api, customerId: customer.id, product, baseline,
+      validate: (diff, state) => validatePolicyGift(diff, state.draft, product.id, latestSplit.current) })
+    controller.subscribe(publish)
+    return { product, controller }
   }
+  const reload = async (refreshSources = true) => {
+    loading.current?.abort()
+    const request = new AbortController()
+    loading.current = request
+    setLoadState({ loading: true, error: '' })
+    try {
+      const result = await readCustomerPolicyRows(api, customer.id, request.signal)
+      if (request.signal.aborted) return false
+      rows.current.forEach(row => row.controller.dispose())
+      const next = new Map([...result].map(([id, row]) => [id, attach(row.product, row.baseline)]))
+      const seed = pendingProduct.current
+      pendingProduct.current = null
+      if (seed && !next.has(String(seed.id))) {
+        const product = { ...seed, id: String(seed.id) }
+        next.set(product.id, attach(product, policySnapshot({ freight: null, remark: null })))
+      }
+      rows.current = next
+      setPage(0)
+      setExpanded(null)
+      if (seed) setLocate(String(seed.id))
+      setLoadState({ loading: false, error: '' })
+      if (refreshSources) setSourceRevision(value => value + 1)
+      publish()
+      return true
+    } catch (error) {
+      if (!request.signal.aborted) setLoadState({ loading: false, error: error.message })
+      return false
+    }
+  }
+  const readGrid = useRef(reload)
+  readGrid.current = reload
+  useEffect(() => {
+    const unregister = guard?.register(customer.id + '/grid', {
+      dirty: () => [...rows.current.values()].some(row => rowIsDirty(row.controller)),
+      reload: () => readGrid.current(),
+    })
+    return () => { loading.current?.abort(); rows.current.forEach(row => row.controller.dispose()); unregister?.() }
+  }, [guard, customer.id])
+  useEffect(() => { void readGrid.current(false) }, [editorRefreshKey])
+
+  const items = [...rows.current.values()]
+  const count = Math.max(1, Math.ceil(items.length / POLICY_PAGE_SIZE))
+  const visiblePage = Math.min(page, count - 1)
+  const visible = items.slice(visiblePage * POLICY_PAGE_SIZE, (visiblePage + 1) * POLICY_PAGE_SIZE)
+  const details = useVisibleProductDetails(api, customer.id, visible.map(({ product }) => product.id))
+  const blocked = pageBusy || loadState.loading || !!loadState.error
+  useEffect(() => {
+    if (!locate) return
+    const index = [...rows.current.keys()].indexOf(locate)
+    if (index === -1) return
+    const targetPage = Math.floor(index / POLICY_PAGE_SIZE)
+    if (visiblePage !== targetPage) { setPage(targetPage); return }
+    const target = document.getElementById(rowId(locate))
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: 'nearest' })
+    setLocate(null)
+  }, [locate, visiblePage, items.length])
+
+  function addProduct(choice) {
+    if (!choice || blocked || (guard && guard.getSnapshot().phase !== 'idle')) return
+    const product = { ...choice, id: String(choice.id) }
+    const existing = rows.current.get(product.id)
+    if (existing) existing.product = product
+    else rows.current = new Map([[product.id, attach(product, policySnapshot({ freight: null, remark: null }))], ...rows.current])
+    setExpanded(null)
+    setLocate(product.id)
+    publish()
+  }
+  async function withLock(phase, operation) {
+    const release = guard?.acquire(phase)
+    if (guard && !release) return
+    try { await operation() } finally { release?.() }
+  }
+  const retry = () => withLock('reloading', reload)
   const categoryId = profile.value?.[0]?.category
   const categoryRule = rebateCategory.value?.find(rule => String(rule.category) === String(categoryId))
   const categoryLabel = categories.value?.find(row => String(row.id) === String(categoryId))?.label ?? String(categoryId ?? '—')
-  return <div className="column rg-page"><section className="card rg-intro"><div className="card-title"><h2>按客户配置</h2><p className="muted">{COPY.intro}</p></div>
-    <div className="card-body"><p className="rg-note">{COPY.customerNote}</p><div className="rg-form-grid">
+  const allRebate = rebateAll.value?.find(rule => String(rule.customer_id) === String(customer.id))
+  const statusOf = resource => resource.error ? 'error' : resource.value === null ? 'loading' : 'ready'
+  const allRebateLabel = rebateAll.error ? '读取失败' : allRebate ? rebateRateText(allRebate) + ' · ' + ruleStateText(allRebate) :
+    rebateAll.value ? '未设置' : '读取中'
+  return <>
+    {allOpen && <AllProductsRebateEditor customer={customer} api={api} guard={guard} refreshKey={editorRefreshKey}
+      onBack={onCloseAll} onSaved={rebateAll.refresh} />}
+    <section className="card policy-grid-card" aria-labelledby="policy-grid-title">
+      <div className="policy-grid-toolbar">
+        <div><h2 id="policy-grid-title">商品明细</h2><p className="muted">全部商品返利：{allRebateLabel}　·　{items.length} 项商品</p>
+          {visible.length > 0 && <p id={rebateScopeHintId} className="muted">快捷定额按实际销售单位计，适用全部单位。指定单位请展开本行设置。</p>}
+          {visible.length > 0 && <p id={remarkHintId} className="muted">命中返利或搭赠时，商品备注随开单备注上传至智邦合同表头。清空后保存可移除备注。</p>}
+        </div>
+        <CatalogSelect useResource={useResource} kind="products" label="添加或定位商品" disabled={blocked} onChange={addProduct} />
+      </div>
+      {loadState.error && <LoadError message={loadState.error} onRetry={retry} />}
+      {loadState.loading && <p className="rg-loading" role="status">正在读取客户商品规则和运费…</p>}
+      {!loadState.loading && !loadState.error && !items.length && <EmptyState title="该客户暂无商品设置"
+        hint="搜索添加商品后可逐行设置返利、搭赠和运费。" />}
+      {visible.length > 0 && <div className="policy-grid-scroll"><table className="policy-grid" role="table" aria-label="客户商品明细">
+        <colgroup>{['index', 'code', 'name', 'model', 'unit', 'rebate', 'gift', 'freight', 'remark', 'status', 'action'].map(column =>
+          <col key={column} className={'policy-col-' + column} />)}</colgroup>
+        <thead role="rowgroup"><tr role="row">{['行号', '编码', '商品名称', '规格', '单位', '返利', '搭赠', '每单位运费（元）', '备注', '状态', '行操作'].map(title =>
+          <th scope="col" role="columnheader" key={title}>{title}</th>)}</tr></thead>
+        <tbody role="rowgroup">{visible.map(({ product: original, controller }, index) => {
+          const product = { ...original, ...details.get(original.id), id: original.id }
+          const state = controller.getSnapshot()
+          const isOpen = expanded === product.id
+          const edit = update => {
+            if (loadState.loading || loadState.error || (guard && guard.getSnapshot().phase !== 'idle')) return
+            controller.edit(update)
+          }
+          const editor = { state, diff: diffPolicy(state.baseline, state.draft), edit,
+            adopt: () => { if (!blocked && (!guard || guard.getSnapshot().phase === 'idle')) controller.adopt() },
+            reload: () => withLock('reloading', controller.reload) }
+          const save = () => withLock('saving', controller.save)
+          const sources = { categoryState: statusOf(profile) === 'ready' ? statusOf(rebateCategory) : statusOf(profile),
+            categoryRule, categoryLabelText: categoryLabel, allRebate, allRebateState: statusOf(rebateAll),
+            allGift: giftAll.error ? 'error' : giftAll.value?.find(rule => String(rule.product_id) === product.id) ?? (giftAll.value ? null : undefined) }
+          const feedback = state.phase !== 'ready' || state.notice || Object.keys(state.errors).length > 0
+          return <Fragment key={product.id}>
+            <PolicyGridRow number={visiblePage * POLICY_PAGE_SIZE + index + 1} product={product} model={product.model}
+              busy={blocked} state={state} expanded={isOpen} rebateScopeHintId={rebateScopeHintId} remarkHintId={remarkHintId} onEdit={edit} onSave={save}
+              onToggle={() => setExpanded(isOpen ? null : product.id)}
+              onRemove={() => { controller.dispose(); rows.current.delete(product.id); if (isOpen) setExpanded(null); publish() }} />
+            {(feedback || isOpen) && <tr className="policy-grid-extra" role="row"><td role="cell" colSpan={11}>
+              <PolicyEditorStatus editor={editor} />
+              {isOpen && <div id={rowId(product.id) + '-details'} className="policy-grid-details">
+                <ProductPolicyDetails customer={customer} product={product} editor={editor} locked={blocked || state.phase !== 'ready'}
+                  splitTypes={splitTypes} sources={sources} types={types} api={api} useResource={useResource} onOpenFreightTab={onOpenFreightTab} />
+                <div className="actions"><button type="button" className="button primary" disabled={blocked || state.phase !== 'ready' || !editor.diff.dirty}
+                  onClick={save}>保存本行</button>
+                {editor.diff.dirty && <button type="button" className="button secondary" disabled={blocked || state.phase !== 'ready'}
+                  onClick={() => edit(() => policyDraft(state.baseline))}>撤销本行修改</button>}</div>
+              </div>}
+            </td></tr>}
+          </Fragment>
+        })}</tbody>
+      </table></div>}
+      {count > 1 && <div className="policy-grid-pagination actions" aria-label="商品分页">
+        <button type="button" className="button secondary" disabled={visiblePage === 0} onClick={() => { setExpanded(null); setPage(visiblePage - 1) }}>上一页</button>
+        <span>第 {visiblePage + 1} / {count} 页</span>
+        <button type="button" className="button secondary" disabled={visiblePage + 1 === count} onClick={() => { setExpanded(null); setPage(visiblePage + 1) }}>下一页</button>
+      </div>}
+    </section>
+  </>
+}
+
+export function CustomerPolicyPanel({ useResource, api, initialTarget, refreshKey, editorRefreshKey, types,
+  onOpenFreightTab, onReloadTypes, guard, pageBusy }) {
+  const [customer, setCustomer] = useState(initialTarget?.customer ?? null)
+  const [allOpen, setAllOpen] = useState(false)
+  const [seed, setSeed] = useState(initialTarget?.product)
+  return <div className="column rg-page">
+    <section className="card policy-grid-toolbar">
       <CatalogSelect useResource={useResource} kind="customers" label="客户" required disabled={pageBusy} value={customer?.id ?? ''}
-        onChange={choice => navigate('切换客户', () => { setCustomer(choice); setMode(product ? 'product' : 'overview') })} />
-      {mode !== 'overview' && <CatalogSelect useResource={useResource} kind="products" label="销售商品" required disabled={pageBusy} value={product?.id ?? ''}
-        onChange={choice => navigate('切换商品', () => { setProduct(choice); setMode(choice ? 'product' : 'overview') })} />}</div>
-    <div className="rg-form-action"><button type="button" className="button secondary" disabled={!customer || pageBusy}
-      onClick={() => navigate('设置全部商品', () => { setProduct(null); setMode('all') })}>设置全部商品返利</button>
-      <button type="button" className="button primary" disabled={!customer || pageBusy} onClick={() => navigate('选择商品配置', () => setMode('product'))}>选择商品配置</button>
-      <button type="button" className="button secondary" disabled={pageBusy} onClick={async () => {
-        if (!guard || await guard.guardPolicyAction('重新加载', { reload: true })) setRevision(value => value + 1)
-      }}>重新加载</button></div></div>
-  </section>
-    {!customer && <section className="card"><EmptyState title="请先选择客户" hint="选客户后默认显示该客户全部返利与搭赠聚合总览，再进入具体范围编辑。" /></section>}
-    {customer && mode === 'overview' && <>
-      {resources.some(resource => resource.error) && <LoadError message={resources.find(resource => resource.error).error} onRetry={() => setRevision(value => value + 1)} />}
-      {resources.some(resource => resource.value === null) && <p className="rg-loading" role="status">正在读取该客户的规则…</p>}
-      <ListFilters id="customer-policy" searchLabel="搜索客户规则" searchPlaceholder="商品、种类或客户" searchTip="匹配商品与返利种类；日期按有效期重叠筛选。"
-        query={filters.query} onQuery={filters.setQuery} range={filters.range} onRange={filters.setRange} status={filters.status} onStatus={filters.setStatus}
-        total={entries.length} filtered={filters.filtered.length} filtering={filters.filtering} chips={filters.chips} onClear={filters.clear} />
-      <section className="card">{!filters.filtered.length ? <EmptyState title="该客户暂无返利或搭赠设置" hint="可以设置全部商品返利，或选择一个商品做联合配置。" />
-        : <div className="table-scroll"><table className="rg-table"><caption className="visually-hidden">该客户全部返利与搭赠</caption>
-          <thead><tr><th scope="col">范围</th><th scope="col">内容</th><th scope="col">状态</th><th scope="col">有效期（首尾包含）</th><th scope="col">操作</th></tr></thead>
-          <tbody>{filters.filtered.map(entry => <tr key={entry.entryKey}><td>{entryRange(entry)}</td><td>{entryContent(entry, unitNames, types)}</td>
-            <td><StatusBadge enabled={enabledOf(entry)} /></td><td>{validityText(entry)}</td><td><button type="button" className="text-button" disabled={pageBusy}
-              onClick={() => navigate('编辑规则', () => { setMode(entry.entryKind === 'all' ? 'all' : 'product'); setProduct(entry.entryKind === 'all' ? null : { id: String(entry.product_id), label: entry.product_name }) })}>编辑</button></td></tr>)}</tbody>
-        </table></div>}</section>
-    </>}
-    {customer && mode === 'all' && <AllProductsRebateEditor key={customer.id + '/all'} customer={customer} api={api} guard={guard} refreshKey={editorRefreshKey}
-      onDirtyChange={onDirtyChange} onBusyChange={onBusyChange} onBack={() => navigate('返回客户总览', () => setMode('overview'))}
-      onSaved={() => { rebateAll.refresh(); rebateProduct.refresh(); giftCustomer.refresh() }} />}
-    {customer && mode === 'product' && !product && <section className="card"><EmptyState title="请选择要配置的商品" hint="客户已在顶部选定；选商品后同屏编辑返利、搭赠与运费。" /></section>}
-    {customer && mode === 'product' && product && <ProductPolicyEditor key={customer.id + '/product/' + product.id} customer={customer} product={product}
-      api={api} useResource={useResource} guard={guard} refreshKey={editorRefreshKey} types={types}
-      categoryState={profile.error ? 'error' : profile.value === null ? 'loading' : 'ready'} categoryRule={categoryRule} categoryLabelText={categoryLabel}
-      allRebate={rebateAll.value?.find(rule => String(rule.customer_id) === String(customer.id)) ?? null} allRebateState={rebateAll.error ? 'error' : rebateAll.value === null ? 'loading' : 'ready'}
-      allGift={giftAll.error ? 'error' : giftAll.value?.find(rule => String(rule.product_id) === String(product.id)) ?? (giftAll.value ? null : undefined)}
-      onDirtyChange={onDirtyChange} onBusyChange={onBusyChange} onOpenFreightTab={onOpenFreightTab}
-      onBack={() => navigate('返回客户总览', () => setMode('overview'))} onSaved={() => { rebateAll.refresh(); rebateProduct.refresh(); giftCustomer.refresh() }} />}
+        onChange={async choice => {
+          if (choice?.id === customer?.id || (guard && !await guard.guardPolicyAction('切换客户', { discard: false }))) return
+          if (customer) setSeed(null)
+          setAllOpen(false)
+          setCustomer(choice)
+        }} />
+      <div className="actions">
+        <button type="button" className="button secondary" disabled={!customer || pageBusy || allOpen}
+          onClick={() => setAllOpen(true)}>设置全部商品返利</button>
+        <button type="button" className="button secondary" disabled={!customer || pageBusy}
+          onClick={async () => {
+            if (await guard?.guardPolicyAction('重新加载', { reload: true })) onReloadTypes?.()
+          }}>重新加载</button>
+      </div>
+    </section>
+    {customer ? <CustomerPolicyGrid key={customer.id} customer={customer} initialProduct={seed}
+      api={api} useResource={useResource} guard={guard} refreshKey={refreshKey} editorRefreshKey={editorRefreshKey} types={types}
+      pageBusy={pageBusy} allOpen={allOpen} onCloseAll={() => setAllOpen(false)} onOpenFreightTab={onOpenFreightTab} />
+      : <section className="card"><EmptyState title="请先选择客户" hint="选择客户后可逐行设置商品优惠。" /></section>}
   </div>
 }
 
@@ -369,7 +599,7 @@ export function CustomerPoliciesPage({ useResource, api, sessionFetch, identity,
       if (ok) { setRefreshKey(value => value + 1); setEditorRefreshKey(value => value + 1) }
     }) }
   }, [retryRevision])
-  const typesResource = useResource('/admin/rebate-types', refreshKey)
+  const typesResource = useResource(identity?.can_manage_rules === false ? null : '/admin/rebate-types', refreshKey)
   const go = async next => { if (next !== tab && !await guard.guardPolicyAction('切换页签')) return; setTab(next); setImportKind('') }
   const beforeImport = () => guard.guardPolicyAction('批量导入')
   const imported = async () => {
@@ -398,8 +628,8 @@ export function CustomerPoliciesPage({ useResource, api, sessionFetch, identity,
       <FreightImportDialog open={freightOpen} onClose={() => setFreightOpen(false)} api={api} sessionFetch={sessionFetch} disabled={busy}
         beforeCommit={beforeImport} acquire={guard.acquire} onBusyChange={guard.changed} onImported={imported} /></section>}
     <div role="tabpanel" id={'policies-panel-' + tab} aria-labelledby={'policies-tab-' + tab}>
-      {tab === 'customer' && <CustomerPolicyPanel useResource={useResource} api={api} guard={guard} pageBusy={busy} refreshKey={refreshKey}
-        initialTarget={target} editorRefreshKey={editorRefreshKey} onDirtyChange={guard.changed}
+      {tab === 'customer' && <CustomerPolicyPanel key={target.nonce} useResource={useResource} api={api} guard={guard} pageBusy={busy} refreshKey={refreshKey}
+        initialTarget={target} editorRefreshKey={editorRefreshKey} types={typesResource.value ?? []} onReloadTypes={typesResource.refresh}
         onOpenFreightTab={async seed => { if (await guard.guardPolicyAction('打开客户商品运费')) { setFreightSeed(seed); setTab('freight'); setImportKind('') } }} />}
       {tab === 'general' && <GeneralRegion {...(GeneralRegion === 'fieldset'
         ? { className: 'rg-tier-fieldset', disabled: busy } : { inert: busy ? '' : undefined })}>

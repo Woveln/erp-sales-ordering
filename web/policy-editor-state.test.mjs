@@ -28,6 +28,7 @@ for (const mode of browserModes) {
     const read = ticket => readPolicySnapshot(async path => {
       if (path === '/admin/rebate-rules?scope=customer_product') return [rule()]
       if (path === '/admin/gift-rules?scope=customer') return [gift]
+      if (path === '/admin/customer-policies/1?product_id=2') return []
       assert.equal(path, '/admin/freight?customer_id=1&product_id=2')
       return { rates: [] }
     }, 1, 2, ticket)

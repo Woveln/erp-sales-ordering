@@ -1,4 +1,4 @@
-use super::{AppState, Error, Identity, Result, local_time, rebate_types, rules};
+use super::{AppState, Error, Identity, Result, local_time, policy_remarks, rebate_types, rules};
 use axum::{
     Json,
     extract::{FromRequest, Path, Query, Request, State},
@@ -9,6 +9,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
 
 /// 严格 JSON 提取器：把 axum 默认的英文 422/400 反序列化错误映射成中文 400。
 /// 拆分档位等结构由强类型字段解析，`quantity: 1.5` 这类错误必须返回可读中文
@@ -1573,6 +1574,18 @@ pub(super) struct PolicyFreight {
     unit_cents: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyRemarkInput {
+    expected_version: RequiredOption<String>,
+    text: RequiredOption<String>,
+}
+
+struct PreparedRemark {
+    expected_version: Option<String>,
+    text: Option<String>,
+}
+
 /// `product_id` 必须显式出现：`Option<i64>` 字段缺省时 serde 会当 `None`，
 /// 那样商品级保存漏传字段会被静默写成「客户全部商品」返利，所以用非 Option 的包装强制要求。
 #[derive(Deserialize)]
@@ -1593,6 +1606,8 @@ pub(super) struct CustomerPolicyInput {
     gift: Option<PolicyGiftOp>,
     #[serde(default)]
     freight: Option<PolicyFreightInput>,
+    #[serde(default)]
+    remark: Option<PolicyRemarkInput>,
 }
 
 #[derive(Serialize)]
@@ -1612,6 +1627,8 @@ pub(super) struct CustomerPolicyResponse {
     gift: Option<Option<GiftRuleRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     freight: Option<super::freight::RateView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remark: Option<Option<policy_remarks::Remark>>,
 }
 
 fn checked_stamp(stamp: &Stamp) -> Result<()> {
@@ -1632,6 +1649,7 @@ struct PreparedPolicies {
     rebates: Vec<PreparedRebate>,
     gift: Option<PreparedGift>,
     freight: Option<PolicyFreight>,
+    remark: Option<PreparedRemark>,
 }
 
 struct PreparedRebate {
@@ -1749,7 +1767,11 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
     {
         return Err(Error::bad("请输入有效的销售商品 ID").at("product_id"));
     }
-    if input.rebates.is_empty() && input.gift.is_none() && input.freight.is_none() {
+    if input.rebates.is_empty()
+        && input.gift.is_none()
+        && input.freight.is_none()
+        && input.remark.is_none()
+    {
         return Err(Error::bad("请至少提交一项规则修改"));
     }
     let coordinate_product = match product_id {
@@ -1761,6 +1783,9 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
             }
             if input.freight.is_some() {
                 return Err(Error::bad("客户全部商品范围不支持运费，请先选择商品").at("freight"));
+            }
+            if input.remark.is_some() {
+                return Err(Error::bad("客户商品备注须指定商品").at("remark"));
             }
             if let Some((index, _)) = input
                 .rebates
@@ -1904,12 +1929,82 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
         }
         None => None,
     };
+    let remark = input
+        .remark
+        .map(|remark| {
+            let expected_version = remark.expected_version.into_option();
+            if expected_version
+                .as_deref()
+                .is_some_and(|version| Uuid::parse_str(version).is_err())
+            {
+                return Err(Error::bad("备注基线版本无效，请重新读取后再保存").at("remark"));
+            }
+            let text = remark
+                .text
+                .into_option()
+                .map(|text| {
+                    text.trim_matches(|ch: char| {
+                        ch == '\u{feff}' || (ch.is_whitespace() && ch != '\u{85}')
+                    })
+                    .to_owned()
+                })
+                .filter(|text| !text.is_empty());
+            if text.as_deref().is_some_and(|text| {
+                text.encode_utf16().count() > policy_remarks::CONTRACT_REMARK_LIMIT
+                    || text
+                        .chars()
+                        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            }) {
+                return Err(
+                    Error::bad("客户商品备注不可超过 200 字或包含无效控制字符").at("remark")
+                );
+            }
+            Ok(PreparedRemark {
+                expected_version,
+                text,
+            })
+        })
+        .transpose()?;
     Ok(PreparedPolicies {
         product_id,
         rebates,
         gift,
         freight,
+        remark,
     })
+}
+
+fn policy_customer_id(raw: &str) -> Result<i64> {
+    let id = raw
+        .parse()
+        .map_err(|_| Error::bad("客户 ID 无效，请重新选择客户"))?;
+    if !rules::valid_id(id) {
+        return Err(Error::bad("请选择有效的智邦客户"));
+    }
+    Ok(id)
+}
+
+#[derive(Deserialize)]
+pub(super) struct PolicyRemarkQuery {
+    product_id: Option<i64>,
+}
+
+pub(super) async fn list_customer_policy_remarks(
+    user: Identity,
+    State(db): State<SqlitePool>,
+    Path(raw_customer_id): Path<String>,
+    query: std::result::Result<Query<PolicyRemarkQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Vec<policy_remarks::Remark>>> {
+    rules::require_admin(user)?;
+    let customer_id = policy_customer_id(&raw_customer_id)?;
+    let Query(query) = query.map_err(|_| Error::bad("商品 ID 无效").at("product_id"))?;
+    if query.product_id.is_some_and(|id| !rules::valid_id(id)) {
+        return Err(Error::bad("商品 ID 无效").at("product_id"));
+    }
+    let mut conn = db.acquire().await?;
+    Ok(Json(
+        policy_remarks::list(&mut conn, customer_id, query.product_id).await?,
+    ))
 }
 
 /// `PUT /api/admin/customer-policies/{customer_id}`：一次确认、一次提交。
@@ -1924,14 +2019,8 @@ pub(super) async fn save_customer_policies(
     Path(raw_customer_id): Path<String>,
     PolicyJson(input): PolicyJson<CustomerPolicyInput>,
 ) -> Result<Response> {
-    // 路径拒绝走本地中文 JSON：非数字（如 abc）不透出 axum 的英文纯文本。
-    let customer_id: i64 = raw_customer_id
-        .parse()
-        .map_err(|_| Error::bad("客户 ID 无效，请重新选择客户"))?;
     rules::require_admin(user.clone())?;
-    if !rules::valid_id(customer_id) {
-        return Err(Error::bad("请选择有效的智邦客户"));
-    }
+    let customer_id = policy_customer_id(&raw_customer_id)?;
     let mut prepared = prepare_policies(customer_id, input)?;
     // 结构归一后再做拆分业务类型的启用校验：该 helper 会经连接池读写 system_settings，
     // 必须在借写连接之前完成，否则单连接池会死锁。只校验本次写入的搭赠。
@@ -1993,6 +2082,15 @@ pub(super) async fn save_customer_policies(
             return Err(conflict_at(
                 "freight",
                 "运费规则已被其他操作修改，请重新读取后再保存",
+            ));
+        }
+    }
+    if let (Some(remark), Some(product_id)) = (prepared.remark.as_ref(), prepared.product_id) {
+        let current = policy_remarks::current_version(&mut tx, customer_id, product_id).await?;
+        if current != remark.expected_version {
+            return Err(conflict_at(
+                "remark",
+                "客户商品备注已被其他操作修改，请重新读取后再保存",
             ));
         }
     }
@@ -2071,6 +2169,14 @@ pub(super) async fn save_customer_policies(
         }
         _ => None,
     };
+    let remark_result = match (prepared.remark, prepared.product_id) {
+        (Some(remark), Some(product_id)) => Some(
+            policy_remarks::save(&mut tx, customer_id, product_id, remark.text.as_deref())
+                .await
+                .map_err(|error| error.at("remark"))?,
+        ),
+        _ => None,
+    };
     // 3) 提交前已在同一事务读回权威行；commit 成功后才应答。
     tx.commit().await?;
     Ok(Json(CustomerPolicyResponse {
@@ -2079,6 +2185,7 @@ pub(super) async fn save_customer_policies(
         rebates: rebate_results,
         gift: gift_result,
         freight: freight_result,
+        remark: remark_result,
     })
     .into_response())
 }

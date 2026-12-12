@@ -12,6 +12,7 @@ mod launch;
 mod manual;
 mod manual_terms;
 mod policy_import;
+mod policy_remarks;
 mod price_schemes;
 mod rebate_gift_rules;
 mod rebate_types;
@@ -717,6 +718,8 @@ struct Snapshot {
     total_cents: i64,
     #[serde(default)]
     freight_cents: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contract_remark: Option<String>,
     lines: Vec<Line>,
     /// 逐行降级：试算里无法计价的行单独列出，其余行照常返回价格与合同明细。
     /// 正常订单快照不写该字段（空数组不序列化），旧快照读回时默认为空。
@@ -735,7 +738,22 @@ impl Snapshot {
         self.total_cents
     }
 
+    fn contract_remark<'a>(&'a self, order_remark: &'a str) -> &'a str {
+        self.contract_remark.as_deref().unwrap_or(order_remark)
+    }
+
+    fn validate_new_contract_remark(&self, order_remark: &str) -> Result<()> {
+        policy_remarks::validate_contract_length(self.contract_remark(order_remark))
+    }
+
+    fn validate_frozen_contract_remark(&self) -> Result<()> {
+        self.contract_remark
+            .as_deref()
+            .map_or(Ok(()), policy_remarks::validate_contract_length)
+    }
+
     fn for_viewer(mut self, identity: &Identity) -> Self {
+        self.contract_remark = None;
         if identity.customer().is_some() {
             self.manual_terms = None;
             self.rebate_bps = 0;
@@ -1605,6 +1623,7 @@ async fn calculate_with_history(
         .map(|item| (item.id, item.name))
         .collect::<std::collections::BTreeMap<_, _>>();
     let freight_rates = freight::for_customer(&mut policy_read, customer.id).await?;
+    let remarks = policy_remarks::for_customer(&mut policy_read, customer.id).await?;
     policy_read.commit().await?;
     // 命中拆分档后在事务外汇总类型、一次取真实选项校验：该 helper 会经池读写
     // system_settings，放在 policy_read 事务内可能与持有连接互相等待耗尽连接池。
@@ -1753,6 +1772,8 @@ async fn calculate_with_history(
         .iter()
         .filter_map(|item| item.row_key.clone())
         .collect::<std::collections::HashSet<_>>();
+    let mut triggered_remarks = std::collections::HashSet::new();
+    let mut remark_rebate_lines = Vec::new();
     for (index, item) in input.items.iter().enumerate() {
         if failed.contains(&index) {
             continue;
@@ -2125,6 +2146,17 @@ async fn calculate_with_history(
         freight_cents += sale.freight_cents;
         line_hits.push(normal.cloned());
         line_rule_eligible.push(line_eligible);
+        if remarks.contains_key(&item.product_id) {
+            if gift_lines.iter().any(|line| {
+                line.quantity > 0
+                    && line.rule_source.as_deref() == Some(rebate_gift_rules::SOURCE_GIFT_CUSTOMER)
+            }) {
+                triggered_remarks.insert(item.product_id);
+            }
+            if line_eligible {
+                remark_rebate_lines.push((index, lines.len()));
+            }
+        }
         lines.push(sale);
         for line in gift_lines {
             freight_cents += line.freight_cents;
@@ -2206,6 +2238,39 @@ async fn calculate_with_history(
         &mut product_rebate_bps,
         &mut product_rebate_per_unit_cents,
     );
+    let mut customer_rebate_numerators = std::collections::HashMap::new();
+    for (input_index, line_index) in remark_rebate_lines {
+        let line = &lines[line_index];
+        for (kind, hit) in &rebates.lines[input_index] {
+            if hit.source == rebate_gift_rules::SOURCE_CUSTOMER_PRODUCT {
+                *customer_rebate_numerators
+                    .entry((line.product_id, *kind))
+                    .or_default() +=
+                    rebate_types::numerator(line, hit.rate_bps, hit.per_unit_cents);
+            }
+        }
+    }
+    triggered_remarks.extend(
+        customer_rebate_numerators
+            .into_iter()
+            .filter(|(_, numerator)| rebate_types::round_cents(*numerator) > 0)
+            .map(|((product_id, _), _)| product_id),
+    );
+    let contract_remark = if triggered_remarks.is_empty() {
+        None
+    } else {
+        let parts = std::iter::once(input.remark.as_str())
+            .filter(|remark| !remark.is_empty())
+            .chain(
+                input
+                    .items
+                    .iter()
+                    .filter(|item| triggered_remarks.remove(&item.product_id))
+                    .map(|item| remarks[&item.product_id].as_str()),
+            )
+            .collect::<Vec<_>>();
+        Some(parts.join("\n"))
+    };
     line_errors.sort_by_key(|error| error.index);
     Ok(Snapshot {
         customer_name: customer.name.clone(),
@@ -2225,6 +2290,7 @@ async fn calculate_with_history(
         product_rebate_per_unit_cents,
         total_cents: total - discount_cents,
         freight_cents,
+        contract_remark,
         lines,
         line_errors,
     })
@@ -2370,9 +2436,11 @@ async fn quote(
     State(state): State<AppState>,
     Json(input): Json<OrderInput>,
 ) -> Result<Json<Snapshot>> {
-    let mut snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached)
-        .await?
-        .for_viewer(&identity);
+    let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Cached).await?;
+    if snapshot.line_errors.is_empty() {
+        snapshot.validate_new_contract_remark(&input.remark)?;
+    }
+    let mut snapshot = snapshot.for_viewer(&identity);
     snapshot.attach_contract_detail(state.catalog.contract_write_settings());
     if identity.customer().is_some() {
         // 派生预览也会按行值回填业务类型；客户视图同样裁掉，避免绕过快照裁剪。
@@ -2503,6 +2571,7 @@ async fn create_order(
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Fresh).await?;
     // 试算可以逐行降级，但提交必须全部行可计价：服务端重新算过，不信任客户端的部分价格。
     ensure_all_lines_priced(&snapshot)?;
+    snapshot.validate_new_contract_remark(&input.remark)?;
     require_logistics_company_for_delivery(&state, &identity, &snapshot).await?;
     validate_logistics_company_mapping(&state, &snapshot)?;
     if input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
@@ -2522,7 +2591,7 @@ async fn create_order(
     sqlx::query("INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,remark,request_body,created_by,source)
                  VALUES(?,?,?,'pending',?,?,?,?,?,?,?)")
         .bind(&id).bind(number.as_str()).bind(input.customer_id).bind(now.to_rfc3339())
-        .bind(serde_json::to_string(&snapshot)?).bind(snapshot.contract_total_cents()).bind(input.remark.trim())
+        .bind(serde_json::to_string(&snapshot)?).bind(snapshot.contract_total_cents()).bind(&input.remark)
         .bind(request_body).bind(Some(identity.username.as_str()))
         .bind(if identity.customer().is_some() { "customer" } else { "staff" })
         .execute(&mut *tx).await?;
@@ -2614,6 +2683,7 @@ async fn create_and_submit(
     let snapshot = calculate(&state, &identity, &input, catalog::CatalogRead::Fresh).await?;
     // 试算可以逐行降级，但提交必须全部行可计价：服务端重新算过，不信任客户端的部分价格。
     ensure_all_lines_priced(&snapshot)?;
+    snapshot.validate_new_contract_remark(&input.remark)?;
     require_logistics_company_for_delivery(&state, &identity, &snapshot).await?;
     if input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
         return Err(Error::conflict(
@@ -2649,7 +2719,7 @@ async fn create_and_submit(
     .bind(now.to_rfc3339())
     .bind(serde_json::to_string(&snapshot)?)
     .bind(snapshot.contract_total_cents())
-    .bind(input.remark.trim())
+    .bind(&input.remark)
     .bind(request_body)
     .bind(Some(identity.username.as_str()))
     .execute(&mut *tx)
@@ -2769,6 +2839,7 @@ async fn resubmit_order(
     )
     .await?;
     ensure_all_lines_priced(&snapshot)?;
+    snapshot.validate_new_contract_remark(&edit.input.remark)?;
     require_logistics_company_for_delivery(&state, &identity, &snapshot).await?;
     validate_logistics_company_mapping(&state, &snapshot)?;
     if edit.input.expected.as_ref() != Some(&snapshot.clone().for_viewer(&identity)) {
@@ -2792,7 +2863,7 @@ async fn resubmit_order(
     .execute(&mut *tx).await?;
     sqlx::query("UPDATE orders SET customer_id=?,state='pending',snapshot=?,total_cents=?,remark=? WHERE id=?")
         .bind(edit.input.customer_id).bind(serde_json::to_string(&snapshot)?)
-        .bind(snapshot.contract_total_cents()).bind(edit.input.remark.trim()).bind(&id)
+        .bind(snapshot.contract_total_cents()).bind(&edit.input.remark).bind(&id)
         .execute(&mut *tx).await?;
     // 重提会替换快照，手填运费留档跟着换成最近一次提交的口径：先清掉该订单的旧记录，
     // 再按新快照写入；同一订单重复重提不会叠加出重复留档，全部在同一事务内提交或回滚。
@@ -3328,7 +3399,7 @@ fn contract_payload(
     let contract_settings = catalog.contract_write_settings();
     let mut contract = json!({
         "HTId":order.number,"Title":title,"CompanyName":snapshot.zhibang_name,
-        "DeliveryAddress":snapshot.address,"Remark":order.remark.trim(),
+        "DeliveryAddress":snapshot.address,"Remark":snapshot.contract_remark(&order.remark),
         "contractList":snapshot.lines.iter().map(|line| {
             let intro = if line.gift {
                 let prefix = if line.is_manual_gift() {
@@ -3503,6 +3574,7 @@ async fn contract_preview(
                 .await?;
         contract = serde_json::from_str(&stored)?;
     } else {
+        snapshot.validate_frozen_contract_remark()?;
         state
             .catalog
             .require_contract_freight_mapping(snapshot.freight_cents)?;
@@ -3729,7 +3801,8 @@ fn app_with_manuals(state: AppState, web: PathBuf, manuals: manual::Manuals) -> 
         )
         .route(
             "/api/admin/customer-policies/{customer_id}",
-            axum::routing::put(rebate_gift_rules::save_customer_policies),
+            get(rebate_gift_rules::list_customer_policy_remarks)
+                .put(rebate_gift_rules::save_customer_policies),
         )
         .route("/api/admin/rebate-policies", get(rebate_types::policies))
         .route(

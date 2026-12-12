@@ -2052,10 +2052,13 @@ impl Settings {
                 .into_iter()
                 .all(|field| {
                     sent.get(field).is_none_or(|expected| {
-                        if expected
-                            .as_str()
-                            .is_some_and(|value| value.trim().is_empty())
-                        {
+                        if expected.as_str().is_some_and(|value| {
+                            if field == "Remark" {
+                                value.is_empty()
+                            } else {
+                                value.trim().is_empty()
+                            }
+                        }) {
                             return true;
                         }
                         contract_detail_value(saved, field)
@@ -2565,6 +2568,7 @@ async fn submit_order(
     let payload = if let Some(saved) = &saved_payload {
         serde_json::from_str(saved)?
     } else {
+        snapshot.validate_frozen_contract_remark()?;
         catalog.require_contract_freight_mapping(snapshot.freight_cents)?;
         catalog.require_contract_freight_mode_mapping(snapshot.freight_mode.as_deref())?;
         settings.validate_order_mappings(&snapshot)?;
@@ -5476,6 +5480,23 @@ mod tests {
         let detail = contract_detail("12.000000000000");
         assert!(settings.verify(&detail, &request, 1200, None).is_ok());
         assert!(settings.verify(&detail, &request, 1300, None).is_err());
+    }
+
+    #[test]
+    fn verifies_entire_contract_remark_including_appended_lines() {
+        let settings = Settings::configure(Some(
+            include_str!("../zhibang-contract-defaults.json").into(),
+        ))
+        .unwrap()
+        .unwrap();
+        let mut request = contract_request();
+        request["Remark"] = json!("  开单原文  \n商品一备注\n商品二备注");
+        let mut detail = contract_detail("12.000000000000");
+        detail["Intro2"] = json!("  开单原文  \n商品一备注");
+        let error = settings.verify(&detail, &request, 1200, None).unwrap_err();
+        assert_eq!(error.0, axum::http::StatusCode::CONFLICT);
+        detail["Intro2"] = request["Remark"].clone();
+        assert!(settings.verify(&detail, &request, 1200, None).is_ok());
     }
 
     #[test]

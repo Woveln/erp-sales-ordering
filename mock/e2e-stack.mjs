@@ -199,6 +199,7 @@ function startSales(bin, options) {
     ...process.env,
     SALES_PORT: String(options.salesPort ?? 0), SALES_DB_PATH: options.db, SALES_WEB_DIST: join(root, 'web/dist'),
     SALES_CATALOG: 'zhibang', SALES_COOKIE_SECURE: '0',
+    ...(options.orderNumberPrefix && { SALES_ORDER_NUMBER_PREFIX: options.orderNumberPrefix }),
     SALES_ADMIN_PASSWORD_HASH: options.adminHash,
     ZHIBANG_URL: options.bridgeBase, ZHIBANG_BRIDGE_TOKEN: BRIDGE_TOKEN,
     ZHIBANG_CATALOG_FIELDS: JSON.stringify(options.catalogFields),
@@ -291,7 +292,7 @@ async function start(options) {
     started.headerType = startSales(salesBin, {
       db: headerTypeDb, catalogFields: CATALOG_FIELDS, adminHash, bridgeBase,
       log: log('header-type'), errorLog: errorLog('header-type'), salesPort: 0,
-      contractWrite: headerTypeWrite,
+      contractWrite: headerTypeWrite, orderNumberPrefix: 'HEAD-',
     })
     const salesBase = await waitFor('sales', async () => {
       const parsed = salesUrl(log('sales'), 'sales')
