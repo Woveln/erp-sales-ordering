@@ -825,11 +825,14 @@ export function renderProductPolicyEditor(guard = null, baseline = { rebates: po
 }
 
 export function renderPolicyGridRow({ busy = false, complex = false, unconfigured = false, unitSpecific = false,
-  product = policyProduct, remark = null, freight = 0 } = {}) {
+  product = policyProduct, remark = null, freight = 0, expanded = false, directory,
+  preferred = [], crossUnit = false } = {}) {
   const rebates = unconfigured ? [] : complex ? policyRebates : policyRebates.slice(0, 1)
   const baseline = { rebates: unitSpecific ? rebates.map(rule => ({ ...rule, unit_id: 368 })) : rebates,
-    gift: complex ? policyGift : null, freight, remark }
-  return renderToString(<table><tbody><PolicyGridRow number={1} product={product} model="400g"
+    gift: complex ? policyGift : crossUnit ? { ...policyGift, tiers: [{ buy_quantity: 10, buy_unit_id: 369,
+      gift_quantity: 2, gift_product_id: 2, gift_unit_id: 368 }] } : null, freight, remark }
+  return renderToString(<table><tbody><PolicyGridRow product={product} model="400g" expanded={expanded} preferred={preferred}
+    directory={directory ?? { status: 'ready', defaultUnit: '368', units: new Map([['368', '包'], ['369', '件']]) }}
     state={createPolicyState('1/product/2', 0, baseline)} busy={busy} remarkHintId="contract-remark-hint" /></tbody></table>)
 }
 

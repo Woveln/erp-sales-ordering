@@ -1143,82 +1143,92 @@
 .policy-grid-toolbar .catalog-select { flex: 0 1 23rem; min-inline-size: 0; }
 .policy-grid-toolbar h2 { font-size: 1rem; }
 .policy-grid-toolbar p { margin: 0.25rem 0 0; font-size: 0.8125rem; }
-.policy-grid-scroll { min-inline-size: 0; max-inline-size: 100%; overflow-x: auto; }
-.policy-grid { table-layout: fixed; min-inline-size: 63rem; }
-.policy-col-index { width: 3rem; }
-.policy-col-code { width: 7%; }
-.policy-col-model { width: 7%; }
-.policy-col-unit { width: 3rem; }
-.policy-col-rebate { width: 12rem; }
-.policy-col-gift { width: 9.5rem; }
-.policy-col-freight { width: 6.25rem; }
-.policy-col-remark { width: 8rem; }
-.policy-col-status { width: 5.5rem; }
-.policy-col-action { width: 7.25rem; }
-.policy-grid th, .policy-grid td { padding: 0.375rem 0.5rem; overflow-wrap: anywhere; vertical-align: middle; }
-.policy-grid thead th { white-space: normal; line-height: 1.35; }
-.policy-grid th.policy-grid-name { color: var(--ink); background: transparent; white-space: normal; }
-.policy-grid-index { text-align: center; color: var(--muted); }
-.policy-grid-code { color: var(--muted); }
+.policy-grid-scroll { min-inline-size: 0; }
+.policy-grid { table-layout: fixed; }
+.policy-col-unit { width: 23%; }
+.policy-col-rebate { width: 26%; }
+.policy-grid th, .policy-grid td { padding: 0.375rem var(--card-space); overflow-wrap: anywhere; vertical-align: middle; }
+.policy-grid thead th { text-align: start; white-space: normal; line-height: 1.35; }
+.policy-grid .policy-product-row > td { background: var(--surface-subtle); padding-block: 0.625rem; }
+.policy-product-group + .policy-product-group .policy-product-row > td { border-block-start: 1px solid var(--border); }
+.policy-product-head {
+  display: grid;
+  grid-template-columns: minmax(9rem, 1.35fr) minmax(6.5rem, 0.6fr) minmax(8rem, 1fr) minmax(12rem, 1.35fr);
+  gap: 0.375rem 0.75rem;
+  align-items: center;
+}
+.policy-grid-active .policy-product-head { grid-template-columns: minmax(9rem, 1.35fr) minmax(8rem, 1.6fr) minmax(12rem, 1.35fr); }
+.policy-grid-name, .policy-shared-field { display: grid; min-inline-size: 0; gap: 0.125rem; }
+.policy-product-units { display: flex; align-items: center; flex-wrap: wrap; gap: 0.125rem 0.5rem; }
+.policy-product-units:empty { display: none; }
+.policy-product-units .text-button, .policy-grid-actions .text-button { font-size: inherit; min-block-size: 1.75rem; }
+.policy-grid-name strong, .policy-unit-name { color: var(--ink); }
+.policy-shared-field small { color: var(--muted); }
 .policy-grid tr:focus, .policy-grid-active { background: var(--accent-light); }
+.policy-grid .policy-grid-active > td { background: var(--accent-light); }
 .policy-grid tr:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
-.policy-grid-value { display: flex; align-items: center; gap: 0.25rem; }
-.policy-grid-value span { flex: none; color: var(--muted); }
-.policy-grid-value select { flex: 0 0 7.25rem; min-inline-size: 0; min-block-size: 2rem; }
-.policy-grid td[data-label] input {
-  inline-size: 100%;
-  min-inline-size: 0;
+.policy-grid-value { display: flex; align-items: center; min-inline-size: 0; gap: 0.375rem; }
+.policy-grid-value .text-button { flex: none; }
+.policy-grid-value select { min-inline-size: 0; max-inline-size: 100%; }
+.policy-grid-value select, .policy-grid-value input, .policy-shared-field :is(input, textarea) {
   min-block-size: 2rem;
   padding: 0.25rem 0.375rem;
-  text-align: end;
-  font-variant-numeric: tabular-nums;
+  font-size: inherit;
 }
-.policy-grid td[data-label="备注"] textarea {
-  display: block;
+.policy-grid-value input, .policy-shared-field :is(input, textarea) {
   inline-size: 100%;
   min-inline-size: 0;
-  min-block-size: 2.25rem;
-  padding: 0.25rem 0.375rem;
+  font-variant-numeric: tabular-nums;
 }
-.policy-grid .policy-grid-actions .actions { gap: 0.25rem 0.5rem; }
-.policy-grid-actions .text-button { font-size: inherit; min-block-size: 2rem; }
-.policy-grid-actions .text-button:first-child:not(:disabled) { font-weight: 700; }
+.policy-grid-value input { text-align: end; }
+.policy-unit-row td[data-label="返利"] select { flex: 0 1 8rem; }
+.policy-unit-row td[data-label="销售单位"] select { flex: 0 1 8rem; }
+.policy-grid-gift {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.125rem 0.75rem;
+}
+.policy-gift-quantity span { color: var(--muted); }
+.policy-gift-quantity input { width: 3.5rem; }
+.policy-gift-quantity select { width: 9rem; }
+.policy-gift-summary { flex-basis: 100%; }
+.policy-grid-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.125rem 0.625rem; }
+.policy-grid-actions button[aria-label^="保存本商品"]:not(:disabled) { font-weight: 700; }
 .policy-grid-extra > td { background: var(--surface-subtle); }
 .policy-grid-extra .inline-alert { margin: 0.25rem 0; }
 .policy-grid-extra .rg-loading { padding: 0.5rem 0; }
 .policy-grid-extra pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .policy-grid-details { display: grid; gap: 0.75rem; min-inline-size: 0; padding: 0.5rem; }
 .policy-grid-pagination { justify-content: flex-end; padding: 0.75rem var(--card-space); font-size: 0.8125rem; }
-@media (max-width: 81rem) {
-  .policy-grid-scroll { overflow: visible; }
+@media (max-width: 65rem) {
   .policy-grid, .policy-grid tbody { display: block; min-inline-size: 0; }
   .policy-grid colgroup { display: none; }
   .policy-grid thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
-  .policy-grid tbody > tr {
+  .policy-product-group { border-block-start: 1px solid var(--border); }
+  .policy-grid tbody > tr, .policy-grid .policy-product-row > td, .policy-grid-extra > td { display: block; }
+  .policy-grid tbody > .policy-unit-row {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    padding: 0.625rem var(--card-space);
-    gap: 0.5rem 0.75rem;
-    border-block-start: 1px solid var(--border);
+    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1fr) minmax(0, 1.6fr);
+    padding: 0.5rem var(--card-space);
+    gap: 0.375rem 0.625rem;
+    border-block-end: 1px solid var(--border);
   }
-  .policy-grid td, .policy-grid th { padding: 0; border: 0; min-inline-size: 0; text-align: start; }
-  .policy-grid td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); margin-block-end: 0.125rem; }
-  .policy-grid .policy-grid-name { grid-row: 1; grid-column: 1 / -1; }
-  .policy-grid .policy-grid-actions { grid-column: span 2; align-self: end; }
-  .policy-grid tbody > .policy-grid-extra { display: block; }
-  .policy-grid-extra > td { display: block; background: transparent; }
+  .policy-unit-row td { padding: 0; border: 0; min-inline-size: 0; text-align: start; }
+  .policy-unit-row td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); margin-block-end: 0.125rem; }
   .policy-grid-details { padding: 0; }
+}
+@media (max-width: 48rem) {
+  .policy-product-head, .policy-grid-active .policy-product-head { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .policy-grid-name, .policy-grid-actions, .policy-grid-active .policy-shared-field { grid-column: 1 / -1; }
+  .policy-grid tbody > .policy-unit-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .policy-unit-row td[data-label="搭赠"] { grid-column: 1 / -1; }
+  .policy-grid .policy-product-row > td { border-block-start: 0; }
 }
 @media (max-width: 33rem) {
   .policy-grid-toolbar .catalog-select { flex: 1 1 100%; }
-  .policy-grid tbody > tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .policy-grid td[data-label="每单位运费（元）"] { grid-area: 4 / 2; }
-  .policy-grid td[data-label="返利"] .policy-grid-value { align-items: stretch; flex-direction: column; }
-  .policy-grid td[data-label="返利"] select { flex: auto; }
-  .policy-grid td[data-label="搭赠"] { grid-area: 5 / 1 / auto / -1; }
-  .policy-grid td[data-label="备注"] { grid-area: 6 / 1 / auto / -1; }
-  .policy-grid td[data-label="状态"] { grid-area: 7 / 1; }
-  .policy-grid .policy-grid-actions { grid-area: 7 / 2; }
+  .policy-unit-row td[data-label="返利"] select { flex: 0 0 auto; max-inline-size: 65%; }
+  .policy-gift-quantity select { width: 7.5rem; }
 }
 @media (max-width: 47.99rem) {
   .rg-source > div { grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }
