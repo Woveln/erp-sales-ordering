@@ -5,6 +5,11 @@ const countFields = ['count', 'created', 'overwritten', 'unchanged']
 const rejectedCodes = ['preview_stale', 'batch_closed']
 export const combinedPolicyKind = 'customer-policies'
 const combinedTemplatePath = `/admin/policy-import/${combinedPolicyKind}/template`
+const combinedXlsxTemplatePath = combinedTemplatePath + '.xlsx'
+const combinedXlsxParsePath = `/admin/policy-import/${combinedPolicyKind}/parse-xlsx`
+export const policyCsvMaxBytes = 512 * 1024
+export const policyXlsxMaxBytes = 2 * 1024 * 1024
+export const policyXlsxMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 const accountChanged = '登录账号已变更。请在本标签页重新登录原账号，再打开批量导入查询批次。尚未确认的文件请重新预检。'
 
 export function isPolicyBatchQuery(path) {
@@ -41,11 +46,17 @@ export function createPolicyImportApi({ api, sessionFetch, controller, epoch, ac
     let result
     let failure
     try {
-      const [path, , method, options] = args
-      result = path === combinedTemplatePath && method === 'GET'
-        ? await sessionFetch(path, options, response => {
-          if (!response.ok) throw Object.assign(new Error(`模板下载失败（${response.status}）`), { status: response.status })
-          return response.text()
+      const [path, data, method, options] = args
+      const template = [combinedTemplatePath, combinedXlsxTemplatePath].includes(path) && method === 'GET'
+      const parseXlsx = path === combinedXlsxParsePath && method === 'POST'
+      result = template || parseXlsx
+        ? await sessionFetch(path, { ...options, method, ...(parseXlsx ? { body: data } : {}) }, async response => {
+          if (!response.ok) {
+            const problem = await response.json().catch(() => null)
+            throw Object.assign(new Error(problem?.error ?? problem?.message ?? `请求失败（${response.status}）`),
+              { status: response.status, body: problem })
+          }
+          return parseXlsx ? response.json() : path === combinedXlsxTemplatePath ? response.blob() : response.text()
         })
         : await api(...args)
     }
@@ -135,6 +146,49 @@ export async function readCombinedPolicyTemplate(api, account) {
   const template = await api(combinedTemplatePath, undefined, 'GET', batchOptions(account))
   if (typeof template !== 'string' || !template.trim()) throw new Error('服务未返回可用的 CSV 模板。')
   return template.startsWith('\uFEFF') ? template : '\uFEFF' + template
+}
+
+export async function readCombinedPolicyXlsxTemplate(api, account) {
+  const template = await api(combinedXlsxTemplatePath, undefined, 'GET', batchOptions(account))
+  if (!(template instanceof Blob) || !template.size) throw new Error('服务未返回可用的 Excel 模板。')
+  return template
+}
+
+export function isPolicyXlsx(file) {
+  return /\.xlsx$/i.test(file?.name ?? '')
+}
+
+export function policyFileError(file) {
+  if (!/\.(xlsx|csv)$/i.test(file?.name ?? '')) return '请选择 .xlsx 或 .csv 文件；旧版 .xls 请先另存为 .xlsx。'
+  if (file.size > (isPolicyXlsx(file) ? policyXlsxMaxBytes : policyCsvMaxBytes)) {
+    return isPolicyXlsx(file) ? 'Excel 文件超过 2 MB，请拆分后重试。' : 'CSV 内容超过 512 KB，请拆分后重试。'
+  }
+  return ''
+}
+
+export async function readCombinedPolicyFile(api, account, file, current = () => true) {
+  const problem = policyFileError(file)
+  if (problem) throw new Error(problem)
+  let csv
+  if (isPolicyXlsx(file)) {
+    let bytes
+    try { bytes = await file.arrayBuffer() }
+    catch { throw new Error('请确认文件仍可读取，然后重新选择文件。') }
+    if (!current()) throw staleSessionError()
+    if (bytes.byteLength > policyXlsxMaxBytes) throw new Error('Excel 文件超过 2 MB，请拆分后重试。')
+    const options = batchOptions(account)
+    const result = await api(combinedXlsxParsePath, bytes, 'POST', {
+      ...options, headers: { ...options.headers, 'Content-Type': policyXlsxMime },
+    })
+    if (!current()) throw staleSessionError()
+    if (typeof result?.csv !== 'string' || !result.csv.trim()) throw new Error('服务未返回可用的导入表内容，请重新选择文件并预检。')
+    csv = result.csv
+  } else {
+    csv = await readPolicyCsv(file)
+  }
+  if (!current()) throw staleSessionError()
+  if (new TextEncoder().encode(csv).length > policyCsvMaxBytes) throw new Error('CSV 内容超过 512 KB，请拆分后重试。')
+  return csv
 }
 
 export async function previewPolicyImport(api, account, kind, csv, overwrite) {

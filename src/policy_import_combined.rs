@@ -27,7 +27,7 @@ const GIFT_REPEAT: usize = 22;
 const GIFT_MAX_USES: usize = 23;
 const GIFT_ENABLED: usize = 24;
 
-pub(super) const COLUMNS: [&str; 27] = [
+pub(in crate::policy_import) const COLUMNS: [&str; 27] = [
     "客户名称",
     "销售商品名称",
     "销售单位",

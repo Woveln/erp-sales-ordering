@@ -3818,6 +3818,15 @@ fn app_with_manuals(state: AppState, web: PathBuf, manuals: manual::Manuals) -> 
             post(policy_import::preview),
         )
         .route(
+            "/api/admin/policy-import/customer-policies/template.xlsx",
+            get(policy_import::template_xlsx),
+        )
+        .route(
+            "/api/admin/policy-import/customer-policies/parse-xlsx",
+            post(policy_import::parse_xlsx)
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .route(
             "/api/admin/policy-import/customer-policies/template",
             get(policy_import::template),
         )

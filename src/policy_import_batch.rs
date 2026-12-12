@@ -16,7 +16,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 #[path = "policy_import_combined.rs"]
-mod combined;
+pub(super) mod combined;
 
 const EXPECTED_ACCOUNT_HEADER: &str = "X-Policy-Expected-Account";
 

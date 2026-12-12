@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { MANUAL_CATALOG, MANUAL_GATES, manualAudience, manualGateAllows, manualGroupsFor,
   manualIdentityKey, manualTopicsFor, resolveManualTopic } from './src/manual/index.js'
 import { assertManualText, loadManualTopics, validateManualTopics } from './manual-topics.mjs'
@@ -162,7 +163,24 @@ test('导入手册说明同一模板、整批确认和原批次恢复', async ()
   const registry = await loadManualTopics()
   const topic = manualTopicsFor(admin, registry.topics).find(({ id }) => id === 'imports')
   const copy = JSON.stringify(topic)
-  assert.match(copy, /一份 CSV 可同时维护返利、搭赠与运费/)
+  assert.match(copy, /首选 Excel 模板.*一份表可同时维护返利、搭赠与运费/)
+  assert.match(copy, /下载 Excel 模板.*「导入表」填写.*下拉选项/)
+  assert.match(copy, /只读取「导入表」，示例页及其他工作表不写入/)
+  assert.match(copy, /直接上传 .xlsx，无需另存 CSV/)
+  assert.match(copy, /原始 XLSX 最大 2 MiB（2,097,152 字节），转换后 CSV 最大 512 KiB（524,288 字节）/)
+  assert.match(copy, /旧版 .xls 请先另存为 .xlsx/)
+  assert.match(copy, /下载 CSV 模板.*CSV UTF-8.*选择文件或粘贴含表头/)
+  assert.match(copy, /「导入表」原始行号、列名和原因.*表头和空行都计入行号/)
+  assert.match(copy, /修改 Excel 后保存并重新选择文件/)
+  assert.match(copy, /「虚构示例（不导入）」/)
+  assert.match(copy, /返利种类.*下载时.*配置.*重新下载/)
+  assert.match(copy, /客户、商品和客户类别.*不提供档案下拉/)
+  assert.match(copy, /全部单位.*默认单位/)
+  assert.match(copy, /普通数值 2.5 或百分比 2.5%，都表示 2.5% 返利/)
+  assert.match(copy, /运费按元填写数字.*不要填时间或百分比/)
+  assert.match(copy, /日期填 YYYY-MM-DD，不带时间/)
+  assert.match(copy, /格式不明确.*行、列及原因.*重新选择文件并预检/)
+  assert.match(topic.steps.find(step => step.key === 'template').image.alt, /下载 Excel 模板.*Excel 或 CSV/)
   assert.match(copy, /纯客户类别比例行.*客户名称和编号、销售商品名称和编号、销售单位均留空/)
   assert.match(copy, /客户全部商品.*指定客户并填比例，商品与销售单位留空/)
   assert.match(copy, /混填时按同一行其他政策的需要补列，各项政策的范围不变/)
@@ -181,6 +199,26 @@ test('导入手册说明同一模板、整批确认和原批次恢复', async ()
   assert.match(copy, /在原标签页用原账号.*查询批次结果.*历史返利规则.*历史搭赠规则/)
   assert.doesNotMatch(copy, /三套模板|部分成功|合法行可成功写入|打开运费批量导入|确认写入返利规则|确认写入搭赠规则/)
   assert.ok(!manualTopicsFor(customer, registry.topics).some(({ id }) => id === 'imports'))
+})
+
+test('关联专题与用户指南同步 Excel 入口，保留 CSV 兼容说明', async () => {
+  const registry = await loadManualTopics()
+  const topics = manualTopicsFor(admin, registry.topics)
+  for (const id of ['freight', 'gift-split']) {
+    const copy = JSON.stringify(topics.find(topic => topic.id === id))
+    assert.match(copy, /批量导入.*下载 Excel 模板.*导入表/)
+    assert.match(copy, /原 CSV/)
+    assert.doesNotMatch(copy, /统一 CSV/)
+  }
+  const guide = await readFile(new URL('../docs/user-guide.md', import.meta.url), 'utf8')
+  assert.match(guide, /首选「下载 Excel 模板」.*「导入表」填写.*下拉选项/)
+  assert.match(guide, /示例页及其他工作表不写入/)
+  assert.match(guide, /原始 XLSX 最大 2 MiB（2,097,152 字节），转换后 CSV 最大 512 KiB（524,288 字节）/)
+  assert.match(guide, /表头和空行都计入/)
+  assert.match(guide, /原 CSV 方式继续可用/)
+  assert.match(guide, /普通数值 2.5 或百分比 2.5%，都表示 2.5% 返利/)
+  assert.match(guide, /编号有前导零时按文本填写.*日期填 YYYY-MM-DD，不带时间/)
+  assert.match(guide, /任一错误阻止整批确认.*本批已保存.*不要重新导入/s)
 })
 
 test('商品维护手册说明详情归属和保存成功提示', async () => {
