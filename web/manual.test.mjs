@@ -4,7 +4,9 @@ import { MANUAL_CATALOG, MANUAL_GATES, manualAudience, manualGateAllows, manualG
   manualIdentityKey, manualTopicsFor, resolveManualTopic } from './src/manual/index.js'
 import { assertManualText, loadManualTopics, validateManualTopics } from './manual-topics.mjs'
 import { loadManualAssets } from './manual-assets.mjs'
-import { canSeeNavItem, pageTabs } from './src/navigation.js'
+import { canSeeNavItem, pageTabs, visibleNavigationPages } from './src/navigation.js'
+import { manualGateFromTable, manualNavigationFromTable, validateManualAuthz } from './manual-authorization.mjs'
+import { manualShotHeight } from './manual-shots.mjs'
 
 const admin = { role: 'admin', staff: true, username: '沈禾', can_open_order: true,
   can_manage_rules: true, can_view_rebates: true, can_manage_personnel: true, can_manage_settings: true,
@@ -130,26 +132,10 @@ test('topic schema, gates, protected shots, normalized wording and final checkli
 
 // 服务端隔离表与前端判定必须同源：任何一侧改动都会在这里暴露。
 const authz = JSON.parse(await import('node:fs/promises').then(fs => fs.readFile(new URL('./manual-authz.json', import.meta.url), 'utf8')))
-// authz 用 internal/customer 两档；manualAudience 细分为 manager/staff/customer/unknown。
-const audienceOf = identity => {
-  const value = manualAudience(identity)
-  return value === 'manager' || value === 'staff' ? 'internal' : value
-}
-function evaluateAuthz(name, identity, seen = new Set()) {
-  const gate = authz.gates[name]
-  if (!gate || seen.has(name)) return false
-  const next = new Set(seen).add(name)
-  if (gate.audience && audienceOf(identity) !== gate.audience) return false
-  if (gate.capabilities && Object.entries(gate.capabilities).some(([key, value]) => identity?.[key] !== value)) return false
-  if (gate.roleIn && !gate.roleIn.includes(identity?.role)) return false
-  if (gate.page && !canSeeNavItem(gate.page, identity)) return false
-  if (gate.tabs && !gate.tabs.every(tab => pageTabs(gate.page, identity).some(item => item.key === tab))) return false
-  if (gate.all && !gate.all.every(item => evaluateAuthz(item, identity, next))) return false
-  if (gate.not && gate.not.some(item => evaluateAuthz(item, identity, next))) return false
-  return true
-}
+const evaluateAuthz = (gate, identity) => manualGateFromTable(authz, gate, identity)
 
 test('manual-authz.json 与 manualGateAllows 逐门逐身份一致，专题与镜头表同源', () => {
+  validateManualAuthz(authz)
   assert.deepEqual(Object.keys(authz.gates).sort(), [...MANUAL_GATES].sort())
   assert.deepEqual(authz.topics.map(topic => topic.id), MANUAL_CATALOG.map(topic => topic.id))
   const identities = [admin, staff, customer,
@@ -161,4 +147,43 @@ test('manual-authz.json 与 manualGateAllows 逐门逐身份一致，专题与�
   for (const identity of identities)
     for (const gate of MANUAL_GATES)
       assert.equal(manualGateAllows(gate, identity), evaluateAuthz(gate, identity), gate + ' @ ' + JSON.stringify(identity))
+})
+
+test('navigation 与 sharedCases 是 Node/Rust 共用的精确授权矩阵', async () => {
+  const registry = await loadManualTopics()
+  for (const sample of authz.sharedCases) {
+    const identity = sample.identity
+    const actualGates = MANUAL_GATES.filter(gate => manualGateAllows(gate, identity))
+    assert.deepEqual(actualGates, sample.gates, sample.name)
+    assert.deepEqual(MANUAL_GATES.filter(gate => evaluateAuthz(gate, identity)), sample.gates, sample.name)
+    const nav = visibleNavigationPages(identity).map(page => ({ key: page.key, tabs: pageTabs(page.key, identity).map(tab => tab.key) }))
+    assert.deepEqual(manualNavigationFromTable(authz, identity), nav, sample.name)
+    assert.deepEqual(nav, sample.navigation, sample.name)
+    assert.deepEqual(ids(identity), sample.topicIds, sample.name)
+    const split = manualTopicsFor(identity, registry.topics).find(topic => topic.id === 'gift-split')
+    assert.deepEqual(split ? { page: split.page, key: split.key, stepKeys: split.steps.map(step => step.key) } : null, sample.giftSplit, sample.name)
+  }
+  for (const sample of authz.sharedCases) {
+    for (const page of authz.navigation) assert.equal(manualNavigationFromTable(authz, sample.identity).some(item => item.key === page.key), canSeeNavItem(page.key, sample.identity))
+  }
+})
+
+test('图片和图注按独立交集收窄，规则文字保留；三张长表单严格定高', () => {
+  const image = { stem: 'rebate-rules-03-product', alt: '指定商品返利', width: 1440, height: 1160, gate: 'rules-maintenance-image' }
+  const topic = { id: 'rebate-rules', variants: [{ key: 'default', title: '返利规则', intro: '维护日常返利。',
+    steps: [{ ...step('product', 'manage-rules'), image }] }] }
+  assert.equal(validateManualTopics([topic]).images.length, 1)
+  const limited = manualTopicsFor({ role: 'staff', staff: true, can_manage_rules: true }, [topic])[0]
+  assert.equal(limited.steps.length, 1)
+  assert.equal(limited.steps[0].image, undefined)
+  assert.doesNotMatch(JSON.stringify(limited), /指定商品返利|rebate-rules-03-product/)
+  assert.deepEqual(manualTopicsFor({ ...admin, can_open_order: false }, [topic])[0].steps[0].image, image)
+  assert.equal(manualGateAllows('rules-admin-image', { ...admin, can_open_order: false }), false)
+  assert.equal(manualGateAllows('rules-maintenance-image', { ...admin, can_open_order: false }), true)
+  for (const stem of ['drafts-01-save', 'gift-split-02-config', 'rebate-rules-03-product']) assert.equal(manualShotHeight(stem), 1160)
+  assert.equal(manualShotHeight('orders-01-filter'), 900)
+  assert.throws(() => validateManualTopics([{ ...topic, variants: [{ ...topic.variants[0], steps: [{ ...step('product', 'manage-rules'), image: { ...image, height: 900 } }] }] }]), /图片尺寸/)
+  const illegal = structuredClone(authz)
+  illegal.gates.internal.all = ['internal']
+  assert.throws(() => validateManualAuthz(illegal), /循环/)
 })

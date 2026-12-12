@@ -6,6 +6,7 @@ export const MANUAL_GATES = Object.freeze([
   'manage-personnel', 'manage-settings', 'manual-terms', 'submit-contract',
   'submit-review', 'review-orders', 'edit-returned', 'lookup-contract',
   'manage-contract', 'admin-price-sync', 'customer-open-order', 'order-lookup-image', 'order-review-image',
+  'rules-admin-image', 'rules-maintenance-image',
 ])
 
 // 名称、顺序、入口和镜头属于公共契约，专题只提供文字与图片描述。
@@ -62,6 +63,9 @@ export function manualGateAllows(gate, identity) {
     case 'manage-contract': return isInternal && identity.can_submit_contract === true
     case 'order-lookup-image': return open && manualGateAllows('lookup-contract', identity)
     case 'order-review-image': return manualGateAllows('review-orders', identity) && manualGateAllows('submit-contract', identity)
+    case 'rules-admin-image': return manualGateAllows('open-order', identity) && manualGateAllows('rules-maintenance-image', identity)
+    case 'rules-maintenance-image': return ['manage-rules', 'view-rebates', 'manage-personnel', 'manage-settings']
+      .every(name => manualGateAllows(name, identity))
     case 'admin-price-sync': return isInternal && identity.role === 'admin'
     case 'customer-open-order': return manualAudience(identity) === 'customer' && identity.can_open_order === true && at(identity, 'new')
     default: return false
@@ -99,7 +103,13 @@ export function manualTopicsFor(identity, topics = availableTopics) {
     const variant = source?.variants.find(item => item.key === variantKey)
     if (!variant) return []
     const visible = item => !item.gate || manualGateAllows(item.gate, identity)
-    const steps = variant.steps.filter(visible).filter((step, index, all) => all.findIndex(item => item.key === step.key) === index)
+    const steps = variant.steps.filter(visible)
+      .filter((step, index, all) => all.findIndex(item => item.key === step.key) === index)
+      .map(step => {
+        if (!step.image || visible(step.image)) return step
+        const { image, ...textOnly } = step
+        return textOnly
+      })
     if (!steps.length) return []
     return [{ id: entry.id, page, ...variant, steps, ...(variant.tips ? { tips: variant.tips.filter(visible) } : {}) }]
   }).sort((a, b) => navigationPages.findIndex(page => page.key === a.page) - navigationPages.findIndex(page => page.key === b.page))

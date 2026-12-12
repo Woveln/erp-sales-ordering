@@ -16,8 +16,10 @@ export const MANUAL_SHOTS = Object.freeze({
   'customer-buy': [], 'customer-orders': [],
 })
 export const manualShotStems = id => (MANUAL_SHOTS[id] ?? []).map((slug, index) => `${id}-${String(index + 1).padStart(2, '0')}-${slug}`)
-// 仅以下两个镜头经协调者批准可用完整文字替代。其余最终必须带齐。
+// 仅以下镜头经协调者批准可用完整文字替代。其余最终必须带齐。
 export const OPTIONAL_MANUAL_SHOTS = ['settings-01-address']
-// 只有两个长表单镜头允许 1160 高；其余固定 1440×900。
-export const MANUAL_SHOT_HEIGHTS = Object.freeze({ 'gift-split-02-config': 1160, 'drafts-01-save': 1160 })
+// 只有这三个长表单镜头允许 1160 高；其余固定 1440×900。
+export const MANUAL_SHOT_HEIGHTS = Object.freeze({
+  'gift-split-02-config': 1160, 'drafts-01-save': 1160, 'rebate-rules-03-product': 1160,
+})
 export const manualShotHeight = stem => MANUAL_SHOT_HEIGHTS[stem] ?? 900

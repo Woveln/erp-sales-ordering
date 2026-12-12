@@ -24,7 +24,7 @@ function text(value, customer, context) {
 function gate(value) {
   if (value !== undefined && !MANUAL_GATES.includes(value)) throw new Error('未知手册 gate：' + value)
 }
-const shotGate = {
+export const MANUAL_SHOT_GATES = {
   'sales-entry-02-line': 'manual-terms', 'sales-entry-03-total': 'submit-review',
   'sales-entry-04-adjust': 'manual-terms', 'sales-entry-05-submit': 'submit-contract',
   'orders-01-filter': 'open-order', 'orders-02-detail': 'open-order', 'orders-03-progress': 'order-lookup-image',
@@ -33,6 +33,15 @@ const shotGate = {
   'rebate-report-01-month': 'open-order', 'rebate-report-02-expand': 'open-order',
   'gift-report-01-source': 'open-order', 'gift-report-02-lines': 'open-order',
   'gift-split-04-order': 'open-order',
+  ...Object.fromEntries([
+    'gift-rules-01-customer', 'gift-rules-02-general', 'gift-rules-03-block',
+    'gift-split-01-entry', 'gift-split-02-config', 'gift-split-03-saved',
+  ].map(stem => [stem, 'rules-admin-image'])),
+  ...Object.fromEntries([
+    'rebate-rules-01-types', 'rebate-rules-02-all', 'rebate-rules-03-product', 'rebate-rules-04-general',
+    'freight-01-set', 'freight-02-list', 'freight-03-adopt',
+    'imports-01-rebate', 'imports-02-gift', 'imports-03-preview', 'imports-04-result',
+  ].map(stem => [stem, 'rules-maintenance-image'])),
 }
 
 export function validateManualTopics(topics, { final = false, requireShots = false } = {}) {
@@ -59,11 +68,14 @@ export function validateManualTopics(topics, { final = false, requireShots = fal
         keys.add(step.key)
         text(step.title, customer, '步骤标题'); text(step.text, customer, '步骤正文'); gate(step.gate)
         if (step.image) {
-          shape(step.image, ['stem', 'alt', 'width', 'height'], ['stem', 'alt', 'width', 'height'], '图片')
+          shape(step.image, ['stem', 'alt', 'width', 'height', 'gate'], ['stem', 'alt', 'width', 'height'], '图片')
           const image = step.image
+          gate(image.gate)
           const allowed = manualShotStems(topic.id)
           if (customer || !allowed.includes(image.stem)) throw new Error('图片不属于固定镜头：' + image.stem)
-          if (shotGate[image.stem] && step.gate !== shotGate[image.stem]) throw new Error('图片必须使用指定 gate：' + image.stem)
+          const requiredGate = MANUAL_SHOT_GATES[image.stem]
+          if (requiredGate && (image.gate ?? step.gate) !== requiredGate) throw new Error('图片必须使用指定 gate：' + image.stem)
+          if (['rules-admin-image', 'rules-maintenance-image'].includes(requiredGate) && image.gate !== requiredGate) throw new Error('管理背景图必须独立使用 image.gate：' + image.stem)
           if (topic.id === 'gift-split' && /^gift-split-0[123]-/.test(image.stem) && variant.key !== 'rules') throw new Error('配置图只属于规则变体')
           if (image.width !== 1440 || image.height !== manualShotHeight(image.stem)) throw new Error('图片尺寸不符合契约：' + image.stem + ' 应为 1440×' + manualShotHeight(image.stem))
           text(image.alt, customer, '图片描述')
@@ -122,6 +134,9 @@ export async function loadManualTopics(options = {}) {
 /** 供服务端隔离使用的私有产物；不含可执行代码，字段与前端注册表同源。 */
 export async function manualPrivateArtifacts(registry, assets, authz) {
   const table = authz ?? JSON.parse(await readFile(new URL('./manual-authz.json', import.meta.url), 'utf8'))
+  const { validateManualAuthz } = await import('./manual-authorization.mjs')
+  validateManualAuthz(table)
+  validateManualTopics(registry.topics, { requireShots: true })
   const imageMap = Object.fromEntries(assets.map(({ stem, filename }) => [stem, '/manual/' + filename]))
   return {
     'manual/authz.json': JSON.stringify(table, null, 2) + '\n',
