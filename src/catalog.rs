@@ -668,6 +668,13 @@ impl Catalog {
             Self::Unconfigured => Err(unconfigured()),
         }
     }
+
+    pub(super) async fn directory_for_import(&self) -> Result<Arc<super::directory::Snapshot>> {
+        match self {
+            Self::Live(live) => live.directory().load_for_import(live).await,
+            _ => self.directory_snapshot(None).await,
+        }
+    }
 }
 
 fn require_token(token: Option<&str>) -> Result<&str> {

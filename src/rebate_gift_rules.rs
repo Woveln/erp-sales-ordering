@@ -182,6 +182,7 @@ fn enabled_by_default() -> bool {
     true
 }
 
+#[derive(Serialize)]
 pub(super) struct RebateSave {
     pub(super) scope: String,
     pub(super) category: Option<String>,
@@ -196,7 +197,7 @@ pub(super) struct RebateSave {
     pub(super) ends_on: Option<NaiveDate>,
 }
 
-fn checked_rebate(input: &RebateSave) -> Result<()> {
+pub(super) fn checked_rebate(input: &RebateSave) -> Result<()> {
     let category = input.category.as_deref().map(str::trim).unwrap_or_default();
     let coordinate_ok = match input.scope.as_str() {
         "category" => {
@@ -378,6 +379,7 @@ pub(super) async fn upsert_rebate(
     Ok(id)
 }
 
+#[derive(Serialize)]
 pub(super) struct GiftSave {
     pub(super) scope: String,
     pub(super) customer_id: Option<i64>,
@@ -389,7 +391,7 @@ pub(super) struct GiftSave {
     pub(super) tiers: Vec<Tier>,
 }
 
-fn checked_gift(input: &mut GiftSave) -> Result<()> {
+pub(super) fn checked_gift(input: &mut GiftSave) -> Result<()> {
     match input.scope.as_str() {
         "all" if input.customer_id.is_none() => {}
         "customer" if input.customer_id.is_some_and(rules::valid_id) => {}

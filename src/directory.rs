@@ -129,6 +129,23 @@ impl Directory {
         *self.entry.cached.write().await = None;
     }
 
+    pub(super) async fn load_for_import(&self, live: &LiveCatalog) -> Result<Arc<Snapshot>> {
+        let generation = self.entry.generation.load(Ordering::SeqCst);
+        let snapshot = with_rebuild_deadline(self.rebuild_timeout(), async {
+            let _guard = self.entry.refresh.lock().await;
+            live.download_directory(super::catalog::GATEWAY_SESSION)
+                .await
+        })
+        .await?;
+        if self.entry.generation.load(Ordering::SeqCst) != generation {
+            return Err(Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "智邦连接已变更，请重新预检".into(),
+            ));
+        }
+        Ok(Arc::new(snapshot))
+    }
+
     pub(super) async fn load(&self, live: Arc<LiveCatalog>) -> Result<Arc<Snapshot>> {
         if let Some((snapshot, fresh)) = self.cached().await {
             if !fresh {
