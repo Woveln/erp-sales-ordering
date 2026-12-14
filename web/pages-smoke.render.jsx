@@ -32,7 +32,7 @@ export const renderManualImagePreview = (step, catalog) => renderToString(<Manua
   catalog={catalog} onClose={() => {}} />)
 
 import { OrderSnapshotLines } from './src/order-snapshot-lines.jsx'
-export const renderOrderSnapshotLines = snapshot => renderToString(<OrderSnapshotLines snapshot={snapshot} />)
+export const renderOrderSnapshotLines = (snapshot, staff = true) => renderToString(<OrderSnapshotLines snapshot={snapshot} staff={staff} />)
 
 export const renderOrderEntryHelp = () => renderToString(<OrderEntryHelp onClose={() => {}} />)
 export const renderCompactManualSummary = () => renderToString(<ManualTermsSummary compact
