@@ -6260,10 +6260,11 @@ async fn quote_rejects_missing_or_ambiguous_base_quantity_instead_of_guessing() 
 
 #[tokio::test]
 async fn base_quantity_bridge_write_verifies_each_row_and_retries_without_duplicate_add() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     static ADD_CALLS: AtomicUsize = AtomicUsize::new(0);
     static DETAIL_CALLS: AtomicUsize = AtomicUsize::new(0);
     static BRIDGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SWAP_READBACK: AtomicBool = AtomicBool::new(false);
     ADD_CALLS.store(0, Ordering::SeqCst);
     DETAIL_CALLS.store(0, Ordering::SeqCst);
     BRIDGE_CALLS.store(0, Ordering::SeqCst);
@@ -6297,9 +6298,15 @@ async fn base_quantity_bridge_write_verifies_each_row_and_retries_without_duplic
             DETAIL_CALLS.fetch_add(1, Ordering::SeqCst);
             let mut rows = vec![
                 json!({"Id":"103", "Order1":"SKU-1", "UnitName":"件", "num1":"2.000000000000", "priceAfterTax":"0.000000000000", "Title":"商品一", "InvoiceType":"增值税专用发票（13%）", "taxRate":13,"concessions":0,"Intro":""}),
-                json!({"Id":"104", "Order1":"SKU-2", "UnitName":"包", "num1":"3.000000000000", "priceAfterTax":"0.000000000000", "Title":"商品二", "InvoiceType":"增值税专用发票（13%）", "taxRate":13,"concessions":0,"Intro":"手工赠送"}),
+                json!({"Id":"104", "Order1":"SKU-1", "UnitName":"包", "num1":"3.000000000000", "priceAfterTax":"0.000000000000", "Title":"商品一", "InvoiceType":"增值税专用发票（13%）", "taxRate":13,"concessions":0,"Intro":"手工赠送"}),
             ];
             let saves = BRIDGE_CALLS.load(Ordering::SeqCst);
+            if SWAP_READBACK.swap(false, Ordering::SeqCst) {
+                let (first, second) = rows.split_at_mut(1);
+                for field in ["UnitName", "num1", "Intro"] {
+                    std::mem::swap(&mut first[0][field], &mut second[0][field]);
+                }
+            }
             if saves > 0 {
                 rows[0][base_quantity::FIELD] = json!(2.123456789123);
                 rows[1][base_quantity::FIELD] = if saves == 1 {
@@ -6327,11 +6334,18 @@ async fn base_quantity_bridge_write_verifies_each_row_and_retries_without_duplic
                 assert_eq!(row["business_type"], kind);
                 assert_eq!(row["fields"][base_quantity::FIELD], expected);
             }
-            let skipped = BRIDGE_CALLS.fetch_add(1, Ordering::SeqCst) == 1;
-            let notes = if skipped {
-                vec!["跳过 sysIcusIInheritIdIidI4637"]
-            } else {
-                vec![]
+            let notes = match BRIDGE_CALLS.fetch_add(1, Ordering::SeqCst) {
+                1 => vec![
+                    "明细列 sysIcusIInheritIdIidI4637 不在合同明细可保存列中，已跳过（行 Id=104）",
+                ],
+                2 => {
+                    SWAP_READBACK.store(true, Ordering::SeqCst);
+                    vec![]
+                }
+                3 => vec![
+                    "明细列 sysIcusIInheritIdIidI4090 不在合同明细可保存列中，已跳过（行 Id=14637）",
+                ],
+                _ => vec![],
             };
             return Ok((
                 StatusCode::OK,
@@ -6371,7 +6385,7 @@ async fn base_quantity_bridge_write_verifies_each_row_and_retries_without_duplic
         "header":{"invoice_type":"增值税专用发票（13%）", "invoice_tax_rate":13, "date":"2026-12-01"},
         "lines":[
             {"product_id":1,"code":"SKU-1","name":"商品一","unit":"件","unit_id":1,"quantity":2,"price_cents":0,"gift":false,"base_quantity":"2.123456789123","business_type":"样品","business_type_verified":"样品"},
-            {"product_id":2,"code":"SKU-2","name":"商品二","unit":"包","unit_id":2,"quantity":3,"price_cents":0,"gift":true,"rule_source":"manual","base_quantity":"3","business_type":"赠送","business_type_verified":"赠送"}
+            {"product_id":1,"code":"SKU-1","name":"商品一","unit":"包","unit_id":2,"quantity":3,"price_cents":0,"gift":true,"rule_source":"manual","base_quantity":"3","business_type":"赠送","business_type_verified":"赠送"}
         ]
     })).unwrap();
     sqlx::query("INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body,created_by) VALUES('qty-4637','SO-QTY-4637',1,'pending','2026-12-01T00:00:00+08:00',?,0,'{}','owner')")
@@ -6402,6 +6416,16 @@ async fn base_quantity_bridge_write_verifies_each_row_and_retries_without_duplic
             .await
             .unwrap_err();
     assert!(skipped.1.contains("被 Bridge 跳过"), "{}", skipped.1);
+    let swapped =
+        contract_write::approve_and_submit(identity.clone(), state.clone(), "qty-4637".into(), 0)
+            .await
+            .expect_err("同商品两行原生字段互换但 Id 和 4637 未变时不得关联");
+    assert_eq!(swapped.0, StatusCode::CONFLICT);
+    assert!(
+        swapped.1.contains("原生字段") && swapped.1.contains("4637"),
+        "{}",
+        swapped.1
+    );
     let _ = contract_write::approve_and_submit(identity, state, "qty-4637".into(), 0)
         .await
         .unwrap();
@@ -6411,8 +6435,18 @@ async fn base_quantity_bridge_write_verifies_each_row_and_retries_without_duplic
             .await
             .unwrap();
     assert_eq!(linked, "71");
+    let notes: Vec<String> =
+        sqlx::query_scalar("SELECT detail FROM contract_write_notes WHERE order_id='qty-4637'")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("sysIcusIInheritIdIidI4090"))
+    );
     assert_eq!(ADD_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(BRIDGE_CALLS.load(Ordering::SeqCst), 3);
+    assert_eq!(BRIDGE_CALLS.load(Ordering::SeqCst), 4);
 }
 
 fn business_type_options_response() -> Value {

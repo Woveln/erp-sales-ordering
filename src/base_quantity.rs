@@ -6,6 +6,12 @@ use std::collections::{BTreeMap, HashMap};
 
 pub(super) const FIELD: &str = "sysIcusIInheritIdIidI4637";
 
+pub(super) fn skipped(note: &str) -> bool {
+    note.split_once(" 不在合同明细可保存列中，已跳过（行 Id=")
+        .and_then(|(column, _)| column.split_whitespace().next_back())
+        == Some(FIELD)
+}
+
 pub(super) fn restore_numbers(body: &[u8], parsed: &mut Value) -> Result<()> {
     #[derive(Deserialize)]
     struct Document<'body> {
@@ -84,39 +90,67 @@ fn readback_number(text: &str) -> Option<(u128, i64)> {
     Some((coefficient, exponent))
 }
 
-fn cells(row: ElementRef<'_>) -> Vec<String> {
+fn cells(row: ElementRef<'_>) -> impl Iterator<Item = ElementRef<'_>> {
     row.child_elements()
         .filter(|cell| matches!(cell.value().name(), "td" | "th"))
         .take(3)
-        .map(|cell| cell.text().collect::<String>().trim().to_owned())
-        .collect()
 }
 
-fn quantity_group(html: &str, base: &str) -> Option<HashMap<String, String>> {
+fn cell_text(cell: ElementRef<'_>) -> String {
+    cell.text().collect::<String>().trim().to_owned()
+}
+
+struct RatioCell {
+    number: String,
+    target_unit: String,
+}
+
+impl RatioCell {
+    fn parse(cell: ElementRef<'_>) -> Self {
+        let mut fragments = cell.text().skip_while(|part| part.trim().is_empty());
+        let first = fragments.next().unwrap_or_default().trim_start();
+        let boundary = first
+            .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+            .unwrap_or(first.len());
+        let (number, target) = first.split_at(boundary);
+        let mut target_unit = target.to_owned();
+        target_unit.extend(fragments);
+        Self {
+            number: number.to_owned(),
+            target_unit: target_unit.trim().to_owned(),
+        }
+    }
+
+    fn number_for(&self, unit: &str) -> Option<&str> {
+        (self.target_unit == unit && !self.number.is_empty()).then_some(self.number.as_str())
+    }
+}
+
+fn quantity_group(html: &str, base: &str) -> Option<HashMap<String, RatioCell>> {
     let page = Html::parse_document(html);
     let tables = Selector::parse("table").ok()?;
     let rows = Selector::parse(":scope > tr, :scope > tbody > tr, :scope > thead > tr").ok()?;
     let mut group = None;
     for table in page.select(&tables) {
         let mut entries = table.select(&rows).map(cells);
-        if !entries.any(|row| row == ["单位分组", "单位", "换算比例"]) {
+        if !entries.any(|row| row.map(cell_text).eq(["单位分组", "单位", "换算比例"])) {
             continue;
         }
         if group.is_some() {
             return None;
         }
         let mut factors = HashMap::new();
-        for row in entries {
-            if row.first().is_none_or(|name| name != "数量组") {
+        for mut row in entries {
+            if row.next().map(cell_text).as_deref() != Some("数量组") {
                 continue;
             }
-            let unit = row.get(1)?;
-            let ratio = row.get(2)?;
-            if unit.is_empty() || factors.insert(unit.clone(), ratio.clone()).is_some() {
+            let unit = cell_text(row.next()?);
+            let ratio = RatioCell::parse(row.next()?);
+            if unit.is_empty() || factors.insert(unit, ratio).is_some() {
                 return None;
             }
         }
-        if multiply(factors.get(base)?, 1).as_deref() != Some("1") {
+        if multiply(factors.get(base)?.number_for("")?, 1).as_deref() != Some("1") {
             return None;
         }
         group = Some(factors);
@@ -182,7 +216,7 @@ pub(super) async fn fill(
             }
             groups[&product.id]
                 .get(unit)
-                .and_then(|ratio| ratio.strip_suffix(base))
+                .and_then(|ratio| ratio.number_for(base))
                 .ok_or_else(|| problem("换算比例缺失或目标单位与基本单位不一致"))?
         };
         line.base_quantity = Some(
@@ -253,10 +287,25 @@ mod tests {
     const PAGE: &str = r#"<table><tr class="top"><td><div>单位分组</div></td><td><div>单位</div></td><td><div>换算比例</div></td><td>ignored</td></tr><tr><td>数量组</td><td class="red"><div>包</div></td><td><div>1.000000</div></td><td>ignored</td></tr><tr><td>数量组</td><td><div>件</div></td><td><div>20.000000<font>包</font></div></td></tr></table>"#;
 
     #[test]
+    fn skip_notes_match_the_column_instead_of_row_numbers() {
+        assert!(skipped(
+            "明细列 sysIcusIInheritIdIidI4637 不在合同明细可保存列中，已跳过（行 Id=103）"
+        ));
+        for other in [
+            "明细列 sysIcusIInheritIdIidI4090 不在合同明细可保存列中，已跳过（行 Id=14637）",
+            "明细列 sysIcusIInheritIdIidI4090 不在合同明细可保存列中，已跳过（行 Id=4637）",
+            "明细列 sysIcusIInheritIdIidI46370 不在合同明细可保存列中，已跳过（行 Id=103）",
+            "明细列 sysIcusIInheritIdIidI4090 已跳过，请核对 sysIcusIInheritIdIidI4637",
+        ] {
+            assert!(!skipped(other), "{other}");
+        }
+    }
+
+    #[test]
     fn page_parser_uses_columns_and_normalizes_nested_text() {
         let parsed = quantity_group(PAGE, "包").unwrap();
-        assert_eq!(parsed["件"], "20.000000包");
-        assert_eq!(multiply("20.000000", 2).as_deref(), Some("40"));
+        let ratio = parsed["件"].number_for("包").unwrap();
+        assert_eq!(multiply(ratio, 2).as_deref(), Some("40"));
         assert_eq!(
             multiply("0.333333333333", 2).as_deref(),
             Some("0.666666666666")
@@ -265,6 +314,38 @@ mod tests {
             multiply("2.123456789123", 1).as_deref(),
             Some("2.123456789123")
         );
+    }
+
+    #[test]
+    fn ratio_and_complete_unit_are_distinct_even_when_unit_starts_with_digits() {
+        let page = PAGE
+            .replace('包', "箱")
+            .replace("20.000000<font>箱", "2<font>10箱");
+        let converted = |html: &str, base: &str| {
+            let group = quantity_group(html, base)?;
+            multiply(group["件"].number_for(base)?, 3)
+        };
+        assert!(converted(&page, "箱").is_none());
+        let valid = page.replace("<div>箱</div>", "<div>10箱</div>");
+        assert_eq!(converted(&valid, "10箱").as_deref(), Some("6"));
+        let segmented = valid.replace("<font>10箱</font>", "<font>10<b>箱</b></font>");
+        assert_eq!(converted(&segmented, "10箱").as_deref(), Some("6"));
+        for text in [
+            "2<br>0箱",
+            "2<span>0</span>箱",
+            "2 10箱",
+            "2箱 3箱",
+            "2<font>大箱</font>",
+        ] {
+            assert!(
+                converted(&page.replace("2<font>10箱</font>", text), "箱").is_none(),
+                "{text}"
+            );
+        }
+        for text in ["2箱", "2 箱", "<span>2</span><font><b> 箱</b></font>"] {
+            let valid = page.replace("2<font>10箱</font>", text);
+            assert_eq!(converted(&valid, "箱").as_deref(), Some("6"));
+        }
     }
 
     #[test]

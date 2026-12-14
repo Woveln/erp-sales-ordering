@@ -968,6 +968,14 @@ test('base quantities round-trip through Bridge with ordinary decimal text', {
   const detail = (await ok(mock, paths.contractDetail,
     { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
   assert.deepEqual(detail.contractlist.map(row => [row.num1, row[field]]), [[2, '2'], [3, '2.123456789123000001']])
+
+  const missingColumn = { ...input, request_id: randomUUID(), remark: 'MOCK-SKIP-4637' }
+  const expected = await api('/quote', missingColumn)
+  const { order: pending } = await api('/orders', { ...missingColumn, expected })
+  const rejected = await http(mirrorSales, `/api/orders/${pending.id}/actions`, 'approve', browser)
+  assert.equal(rejected.status, 409, JSON.stringify(rejected.body))
+  assert.match(rejected.body.error, /4637.*被 Bridge 跳过/)
+  assert.equal((await api(`/orders/${pending.id}`)).order.zhibang_id, null)
 })
 
 // 智邦升级后的真实回读形状：contract/detail 明细不再返回发送侧固定键 productUnitName，

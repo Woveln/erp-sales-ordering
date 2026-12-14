@@ -1601,6 +1601,33 @@ impl Settings {
         Ok(index)
     }
 
+    fn verify_quantity_rows(
+        &self,
+        plan: &[DetailRowWrite],
+        before: &Value,
+        saved: &std::collections::BTreeMap<i64, &Value>,
+    ) -> Result<()> {
+        let original = self.detail_rows_by_id(before)?;
+        let signature = |row| {
+            line_signature(
+                row,
+                ["Order1", "Type1", "num1", &self.detail_price, "InvoiceType"],
+                UnitKey::Detail(self.detail_unit_key()),
+            )
+        };
+        for write in plan {
+            let expected = original.get(&write.row_id).and_then(|row| signature(row));
+            let actual = saved.get(&write.row_id).and_then(|row| signature(row));
+            if expected.is_none() || actual != expected {
+                return Err(base_quantity::unconfirmed(&format!(
+                    "明细行 {} 回读的商品、单位、数量或其他原生字段与补写前不一致",
+                    write.row_id
+                )));
+            }
+        }
+        base_quantity::verify(plan, saved)
+    }
+
     pub(super) fn bridged_detail_conflicts(
         &self,
         saved_rows: &std::collections::BTreeMap<i64, &Value>,
@@ -2483,27 +2510,33 @@ fn unit_text<'a>(line: &'a Value, key: UnitKey<'_>) -> Option<&'a str> {
     }
 }
 
+fn line_signature<'a>(
+    line: &'a Value,
+    [code, model, qty, price, invoice_type]: [&str; 5],
+    unit: UnitKey<'_>,
+) -> Option<ContractLineSignature<'a>> {
+    Some((
+        clean_text(&line[code])?,
+        unit_text(line, unit)?,
+        clean_text(&line[model])
+            .or_else(|| clean_text(&line["ProductType"]))
+            .unwrap_or_default(),
+        catalog::whole_quantity(&line[qty])?,
+        catalog::hundredths(&line[price])?,
+        clean_text(&line[invoice_type]).or_else(|| clean_text(&line["InvoiceTypeName"]))?,
+        clean_text(&line["Intro"]).unwrap_or_default(),
+    ))
+}
+
 fn line_signatures<'a>(
     rows: &'a Value,
-    [code, model, qty, price, invoice_type]: [&str; 5],
+    keys: [&str; 5],
     unit: UnitKey<'_>,
 ) -> Option<Vec<ContractLineSignature<'a>>> {
     let mut lines = rows
         .as_array()?
         .iter()
-        .map(|line| {
-            Some((
-                clean_text(&line[code])?,
-                unit_text(line, unit)?,
-                clean_text(&line[model])
-                    .or_else(|| clean_text(&line["ProductType"]))
-                    .unwrap_or_default(),
-                catalog::whole_quantity(&line[qty])?,
-                catalog::hundredths(&line[price])?,
-                clean_text(&line[invoice_type]).or_else(|| clean_text(&line["InvoiceTypeName"]))?,
-                clean_text(&line["Intro"]).unwrap_or_default(),
-            ))
-        })
+        .map(|line| line_signature(line, keys, unit))
         .collect::<Option<Vec<_>>>()?;
     lines.sort_unstable();
     Some(lines)
@@ -2694,7 +2727,7 @@ async fn submit_order(
         };
         return Err(Error::conflict(message));
     };
-    let mut detail = catalog.contract_detail(token, &remote_id).await?;
+    let detail = catalog.contract_detail(token, &remote_id).await?;
     let policy_keys = catalog.contract_policy_keys();
     let verified = settings.verify(
         &detail,
@@ -2735,11 +2768,7 @@ async fn submit_order(
                 // Bridge 会跳过实例上不存在的列并写在 report.notes 里；列名写错时
                 // 不回读就只剩「键缺失」一条模糊告警，这里把原因带进明细告警。
                 let skipped = bridge_skip_notes(&response);
-                if check_quantity
-                    && skipped
-                        .iter()
-                        .any(|note| note.contains("4637") || note.contains("常用单位数量"))
-                {
+                if check_quantity && skipped.iter().any(|note| base_quantity::skipped(note)) {
                     return Err(base_quantity::unconfirmed("被 Bridge 跳过"));
                 }
                 if !skipped.is_empty() {
@@ -2748,12 +2777,10 @@ async fn submit_order(
                         skipped.join("；")
                     ));
                 }
-                // 补写已成功后详情回读请求本身失败（如 503/502）：可读 409 分支
-                // 严格限定拆分订单——拆分无法确认 4102/4089 回读，转 409 保留
-                // 原单号核查指引与 submitted 不关联。非拆分订单保持既有行为：
-                // 原样传播详情错误（保留提交待核对），不降级关联。
-                match catalog.contract_detail(token, &remote_id).await {
-                    Ok(refreshed) => detail = refreshed,
+                // 补写成功但详情回读请求失败时，4637 或拆分搭赠订单返回 409 和原单号核查指引。
+                // 其余订单原样传播详情错误，保留提交待核对状态。
+                let refreshed = match catalog.contract_detail(token, &remote_id).await {
+                    Ok(refreshed) => refreshed,
                     Err(error) => {
                         if check_quantity {
                             return Err(base_quantity::unconfirmed(&format!(
@@ -2770,15 +2797,15 @@ async fn submit_order(
                             error.1
                         )));
                     }
-                }
+                };
                 // 补写后的详情一次性构建唯一正整数行 ID 索引：重复/无效 ID 或拆分
                 // 目标丢失都不能靠「取第一个同 ID 行」蒙混过关（否则错误副本的
                 // 4102/4089 会被正确副本掩盖后自动关联），直接返回可读 409 并保留
                 // submitted 状态与原查回入口。拆分 4102/4089 回读与一般 Bridge
                 // 回读共用同一索引。
-                let saved_rows = settings.detail_rows_by_id(&detail)?;
+                let saved_rows = settings.detail_rows_by_id(&refreshed)?;
                 if check_quantity {
-                    base_quantity::verify(&detail_rows, &saved_rows)?;
+                    settings.verify_quantity_rows(&detail_rows, &detail, &saved_rows)?;
                 }
                 let find_saved = |row_id: i64| saved_rows.get(&row_id);
                 if split_order {
@@ -2850,7 +2877,7 @@ async fn submit_order(
                 // 业务类型已用专用回读核对，不再按「智邦未回写明细字段」告警；
                 // 其余明细列用回写后的详情重做三态核对：缺键 / 回读为空 / 值不一致。
                 // 桥接专用列不在 add 报文里，改按 Bridge 实际补写的值逐行核对。
-                advisory = settings.advisory_conflicts(&detail, &payload);
+                advisory = settings.advisory_conflicts(&refreshed, &payload);
                 advisory.retain(|(_, _, field)| *field != BUSINESS_TYPE_DBNAME);
                 advisory.extend(settings.bridged_detail_conflicts(&saved_rows, &detail_rows));
             }

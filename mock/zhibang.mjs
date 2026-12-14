@@ -244,6 +244,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     const items = (contract.remark ?? '').includes('MOCK-SHUFFLE-DETAILS')
       ? [...contract.items].sort((a, b) => b.Id - a.Id)
       : contract.items
+    const columns = (contract.remark ?? '').includes('MOCK-SKIP-4637')
+      ? LEGACY_COLUMNS.filter(dbname => dbname !== mockContractFields.baseQuantity)
+      : LEGACY_COLUMNS
     const page = {
       ord: contract.id, tempord: -1, uistate: 'modify', uistatetext: '合同修改',
       savetimestamp: timestamp,
@@ -256,7 +259,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       ],
       contractlist: {
         id: 'contractlist',
-        headers: LEGACY_COLUMNS.map(dbname => ({ dbname, cansave: true })),
+        headers: columns.map(dbname => ({ dbname, cansave: true })),
         rows: items.map(line => [
           line.Id, contract.id, line.ProductName, line.ProductCode,
           line.productUnitName, line.Num, line.Price, '否', line.businessType ?? '',
@@ -264,7 +267,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       },
     }
     // 明细行单元格按 dbname 取当前值，让 Bridge 只 patch 传入列、其余列原样回传。
-    page.contractlist.rows = items.map(line => LEGACY_COLUMNS.map(dbname => {
+    page.contractlist.rows = items.map(line => columns.map(dbname => {
       if (dbname === BUSINESS_TYPE_COLUMN) return line.businessType ?? ''
       if (BRIDGED_DETAIL_COLUMNS.includes(dbname)) return (line.detail ?? {})[dbname] ?? ''
       return {
