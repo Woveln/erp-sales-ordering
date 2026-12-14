@@ -305,6 +305,13 @@ test('#14 合同明细：1840 分/10 件显示 ¥18.40 与 ¥184.00', () => {
   assert.equal(contractDetailValue(configuredDetail, 'logistics_company'), '顺丰')
 })
 
+test('常用单位数量沿用后端十进制文本，赠品不显示为金额', () => {
+  const detail = { configured: true, mapped: ['base_quantity'], base_quantity: '2.123456789123' }
+  const fields = contractDetailFields(detail, { gift: true })
+  assert.equal(fields.find(field => field.key === 'base_quantity').value, '2.123456789123')
+  assert.ok(!contractDetailFields(configuredDetail).some(field => field.key === 'base_quantity'))
+})
+
 test('#14 合同明细：未配置的字段显示「未配置」而不是 0.00', () => {
   assert.equal(contractDetailValue(null, 'rebate_total_cents'), '未配置')
   assert.equal(contractDetailValue({ configured: false, rebate_total_cents: 0 }, 'rebate_total_cents'), '未配置')

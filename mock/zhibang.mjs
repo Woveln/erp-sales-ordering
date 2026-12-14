@@ -24,6 +24,7 @@ export const mockContractFields = {
   giftSummary: '!B__SysCusmf_0_11001_9002_0',
   freightAmount: '!B__SysCusmf_0_11001_9003_0',
   freightMode: '!B__SysCusmf_0_11001_9004_0',
+  baseQuantity: 'sysIcusIInheritIdIidI4637',
   // 生产实例 OpenAPI 对合同头 506_0（业务类型）静默忽略：写入返回 200 但详情不回写，
   // mock 同样不保存不回显，常量仅保留供告警路径断言使用。
   businessType: '!B__SysCusmf_0_11001_506_0',
@@ -115,6 +116,7 @@ const BRIDGED_DETAIL_COLUMNS = [
   'sysIcusIInheritIdIidI4023', 'sysIcusIInheritIdIidI4088',
   // 优惠政策 4089 已改为单行文本，与其它自定义明细列一样只能经老版修改页补写。
   'sysIcusIInheritIdIidI4089',
+  mockContractFields.baseQuantity,
 ]
 const BUSINESS_TYPE_COLUMN = 'sysIcusIInheritIdIidI4102'
 // 合同新增页（view=Add）里供 Bridge 解析的下拉选项。业务类型是自定义字段，
@@ -339,6 +341,13 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
 
     if (path === '/health' && method === 'GET') return reply(200, { status: 'ok', service: 'zhibang-mock' })
 
+    if (path.toLowerCase() === '/sysa/product/content.asp' && method === 'GET') {
+      if (query.get('ord') !== '1') return rawReply('<script>alert("商品不存在")</script>')
+      return rawReply('<table><tr><td>单位分组</td><td>单位</td><td>换算比例</td></tr>' +
+        '<tr><td>数量组</td><td>箱</td><td>1.000000</td></tr>' +
+        '<tr><td>数量组</td><td>件</td><td><div>0.707818929707666667<font> 箱</font></div></td></tr></table>')
+    }
+
     // 老版 WebForms 登录：Bridge 用 ZB_SAVE_USER/ZB_SAVE_PASSWORD 建立独立的 UI 会话。
     if (path === paths.webLogin && method === 'POST') {
       if (body.__msgid !== 'DoLogin') return reply(200, { result: 1, message: '缺少登录参数' })
@@ -451,11 +460,11 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
             const unitPriceMap = p.id === 1 ? { [unitId]: price, 6: 9.2 } : { [unitId]: price }
             return [p.id, p.code, p.name, p.model, '箱', price,
               p.id === 2 ? 2 : 1, p.id === 2 ? 2 : 1, p.stock, p.auxiliary_unit, p.freight,
-              unitId, JSON.stringify(unitNames), JSON.stringify(unitPriceMap)]
+              unitId, JSON.stringify(unitNames), JSON.stringify(unitPriceMap), p.id]
           })
         return reply(200, table(['product_id', 'product_code', 'product_name', 'product_model', 'unit', 'price',
           'minimum_quantity', 'quantity_multiple', 'stock', 'auxiliary_unit', 'freight',
-          'unitjb', 'units', 'unitPrices'], rows, filters))
+          'unitjb', 'units', 'unitPrices', 'ord'], rows, filters))
       }
       if (path === paths.shipmentList) {
         const id = integer(filters.get('ord'))

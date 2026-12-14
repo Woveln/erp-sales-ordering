@@ -1435,6 +1435,20 @@ impl LiveCatalog {
         // 部署恒为经 Bridge 接入的原点实例：已保存的高级设置按内置默认值做一次升级兼容归一。
         if let Some(write) = &mut contract_write {
             write.apply_origin_invoice_defaults()?;
+            let base_quantity_columns = [
+                ("product_id", "ord"),
+                ("unit_id", "unitjb"),
+                ("unit_names", "units"),
+            ];
+            if write.writes_base_quantity()
+                && base_quantity_columns
+                    .iter()
+                    .any(|(key, column)| fields.get(*key).is_none_or(|field| field != column))
+            {
+                return Err(Error::bad(
+                    "常用单位数量需要商品映射 product_id=ord、unit_id=unitjb、unit_names=units",
+                ));
+            }
         }
         if contract_write.is_some() && contract_columns.is_none() {
             return Err(Error::bad("启用智邦合同写入前须配置合同回查列"));
@@ -1671,7 +1685,16 @@ impl LiveCatalog {
             }
             return Err(upstream("智邦返回 HTTP 错误"));
         }
-        let value = parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))?;
+        let mut value = parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))?;
+        if path == CONTRACT_DETAIL
+            && self
+                .contract_write
+                .as_ref()
+                .is_some_and(|settings| settings.writes_base_quantity())
+            && value["Data"]["contractlist"].is_array()
+        {
+            super::base_quantity::restore_numbers(&body, &mut value)?;
+        }
         Ok((status, value))
     }
 
@@ -1787,6 +1810,11 @@ impl LiveCatalog {
         }
         if !status.is_success() {
             return Err(upstream("智邦返回 HTTP 错误"));
+        }
+        if path == "/v1/raw" {
+            return String::from_utf8(body)
+                .map(Value::String)
+                .map_err(|_| upstream("智邦商品详情不是 UTF-8 页面"));
         }
         parsed.map_err(|_| upstream("智邦返回不是有效的 JSON"))
     }

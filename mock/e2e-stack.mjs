@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
+import { mockContractFields } from './zhibang.mjs'
 
 const mockFile = fileURLToPath(import.meta.url)
 const root = resolve(dirname(mockFile), '..')
@@ -60,7 +61,7 @@ const CATALOG_FIELDS = {
 }
 // 取价镜像要求商品档案映射整数单位键；另带销售单位字典让单位名/单位价也走真实列。
 const MIRROR_CATALOG_FIELDS = {
-  ...CATALOG_FIELDS, unit_id: 'unitjb', unit_names: 'units', unit_prices: 'unitPrices',
+  ...CATALOG_FIELDS, product_id: 'ord', unit_id: 'unitjb', unit_names: 'units', unit_prices: 'unitPrices',
 }
 const CONTRACT_LIST_FIELDS = { number: 'htbh', customer: 'CompanyName', id: 'ord' }
 const CONTRACT_POLICY_FIELDS = {
@@ -279,7 +280,14 @@ async function start(options) {
       salesPort: label === 'sales' ? options.salesPort : 0,
     })
     started.sales = startSales(salesBin, salesOptions('sales', salesDb, CATALOG_FIELDS))
-    started.mirror = startSales(salesBin, salesOptions('mirror', mirrorDb, MIRROR_CATALOG_FIELDS))
+    started.mirror = startSales(salesBin, {
+      ...salesOptions('mirror', mirrorDb, MIRROR_CATALOG_FIELDS),
+      orderNumberPrefix: 'MIRROR-',
+      contractWrite: {
+        ...CONTRACT_WRITE,
+        detail_fields: { ...CONTRACT_WRITE.detail_fields, base_quantity: mockContractFields.baseQuantity },
+      },
+    })
     // 头业务类型实例：保留旧配置映射 506_0，用于验证合同头业务类型不再写入、也不告警。
     const headerTypeDb = join(runDir, 'header-type.sqlite')
     const headerTypeWrite = {

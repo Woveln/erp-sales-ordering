@@ -1,4 +1,5 @@
 use super::*;
+use crate::contract_write::BUSINESS_TYPE_DBNAME;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
     body::Body,
@@ -5604,11 +5605,11 @@ async fn contract_preview_marks_bridged_detail_fields_as_pending_writeback() {
             {"product_id": 1, "code": "SKU-1", "name": "测试商品", "unit": "箱",
              "quantity": 2, "price_cents": 1200, "gift": false,
              "policy": Value::Null, "source_product_id": Value::Null,
-             "freight_cents": 500, "rebate_cents": 100},
+             "freight_cents": 500, "rebate_cents": 100, "base_quantity":"40"},
             {"product_id": 2, "code": "SKU-2", "name": "搭赠商品", "unit": "箱",
              "quantity": 1, "price_cents": 0, "gift": true,
              "policy": "买10送1", "source_product_id": 1,
-             "freight_cents": 0}
+             "freight_cents": 0, "base_quantity":"12"}
         ]
     });
     sqlx::query(
@@ -5638,6 +5639,7 @@ async fn contract_preview_marks_bridged_detail_fields_as_pending_writeback() {
                 json!({
                     "business_type": "sysIcusIInheritIdIidI4102",
                     "gift_flag": "IsGift",
+                    "base_quantity": base_quantity::FIELD,
                     "freight_unit": "sysIcusIInheritIdIidI4090",
                     "rebate_total": "sysIcusIInheritIdIidI4093"
                 }),
@@ -5669,6 +5671,21 @@ async fn contract_preview_marks_bridged_detail_fields_as_pending_writeback() {
     assert_eq!(status("业务类型"), "已提交·待补写");
     assert_eq!(status("单件运费"), "已提交·待补写");
     assert_eq!(status("合计返利"), "已提交·待补写");
+    assert_eq!(status("常用单位数量"), "已提交·待补写");
+    for (index, expected) in ["40", "12"].into_iter().enumerate() {
+        let quantity = preview["detail_status"][index]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["field"] == base_quantity::FIELD)
+            .unwrap();
+        assert_eq!(quantity["value"], expected);
+        assert!(
+            preview["contract"]["contractList"][index]
+                .get(base_quantity::FIELD)
+                .is_none()
+        );
+    }
     // 赠送标记不再映射/上传，也不出现在明细字段状态里。
     assert!(
         fields.iter().all(|field| field["label"] != "赠送标记"),
@@ -6040,6 +6057,362 @@ fn two_product_unit_table() -> Value {
         ],
         "page": {"recordcount": 2},
     }}}})
+}
+
+fn quantity_page(unit: &str, ratio: &str) -> String {
+    format!(
+        "<table><tr><td>单位分组</td><td>单位</td><td>换算比例</td><td>多余列</td></tr>\
+         <tr><td>数量组</td><td>包</td><td><div>1.000000</div></td><td>忽略</td></tr>\
+         <tr><td>数量组</td><td class=\"red\"><div>{unit}</div></td><td><div>{ratio}<font> 包</font></div></td></tr></table>"
+    )
+}
+
+#[test]
+fn base_quantity_mapping_and_history_are_explicit() {
+    let mut config: Value =
+        serde_json::from_str(include_str!("../zhibang-contract-defaults.json")).unwrap();
+    let configure = |config: &Value, unit: &str| {
+        catalog::LiveCatalog::configure_for_startup(&|key| match key {
+            "ZHIBANG_URL" => Some("http://mock.invalid".into()),
+            "ZHIBANG_CATALOG_FIELDS" => {
+                Some(include_str!("../catalog-fields.json").replace("unitjb", unit))
+            }
+            "ZHIBANG_CONTRACT_WRITE" => Some(config.to_string()),
+            "ZHIBANG_CONTRACT_LIST_FIELDS" => {
+                Some(json!({"number":"htid","customer":"khmc","id":"ord"}).to_string())
+            }
+            _ => None,
+        })
+    };
+    assert!(configure(&config, "other").is_ok());
+    config["detail_fields"]["base_quantity"] = json!(base_quantity::FIELD);
+    assert!(configure(&config, "unitjb").is_ok());
+    assert!(configure(&config, "cgMainUnit").is_err());
+    config["detail_fields"]["base_quantity"] = json!("other");
+    assert!(configure(&config, "unitjb").is_err());
+    config["detail_fields"] = json!({"base_quantity":base_quantity::FIELD});
+    assert!(configure(&config, "unitjb").is_err());
+    let mut snapshot: Snapshot = serde_json::from_value(json!({
+        "customer_name":"客户", "zhibang_name":"客户", "address":"", "rebate_bps":0,"total_cents":100,
+        "lines":[{"product_id":1,"code":"SKU-1","name":"商品一","unit":"件","quantity":1,"price_cents":100,"gift":false}]
+    })).unwrap();
+    let catalog = base_quantity_catalog();
+    let settings = catalog.contract_write_settings().unwrap();
+    assert!(
+        settings
+            .base_quantity_warning(&snapshot)
+            .unwrap()
+            .unwrap()
+            .contains("历史订单")
+    );
+    let mut line = snapshot.lines[0].clone();
+    line.base_quantity = Some("20".into());
+    assert!(base_quantity::validate_snapshot(std::slice::from_ref(&line), false).is_err());
+    snapshot.lines.push(line);
+    assert!(settings.base_quantity_warning(&snapshot).is_err());
+}
+
+fn base_quantity_table() -> Value {
+    let columns: Vec<Value> = [
+        "price",
+        "product_id",
+        "product_code",
+        "product_name",
+        "unit",
+        "unit_id",
+        "unit_names",
+        "unit_prices",
+    ]
+    .into_iter()
+    .map(|id| json!({"id": id}))
+    .collect();
+    json!({"header":{"status":0},"body":{"source":{"table":{
+        "cols": columns,
+        "rows": [
+            [1, 2139, "SKU-1", "商品一", "包", 369, {"368":"件","369":"包"}, {"368":"10","369":"1"}],
+            [1, 2153, "SKU-2", "商品二", "包", 369, {"368":"件","369":"包"}, {"368":"8","369":"1"}],
+            [1, 2145, "SKU-3", "商品三", "包", 369, {"368":"件","369":"包"}, {"368":"6","369":"1"}],
+            [1, 2162, "SKU-4", "商品四", "个", 370, {"370":"个"}, {"370":"1"}],
+            [1, 9000, "SKU-5", "异常商品", "包", 369, {"368":"件","369":"包"}, {"368":"10","369":"1"}]
+        ], "page":{"recordcount":5}
+    }}}})
+}
+
+static QUANTITY_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn base_quantity_catalog() -> Catalog {
+    let transport = |path: &str, _: Value| {
+        if let Some(product) =
+            path.strip_prefix("/v1/raw?path=%2FSYSA%2Fproduct%2Fcontent.asp%3Ford%3D")
+        {
+            let ratio = match product {
+                "2139" => "20.000000",
+                "2153" => "15",
+                "2145" => "12",
+                "9000" => return Ok((StatusCode::OK, json!(quantity_page("件", "")))),
+                _ => panic!("不应查询 {product}"),
+            };
+            QUANTITY_PAGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok((StatusCode::OK, json!(quantity_page("件", ratio))));
+        }
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        if path.ends_with("/product/billlist.asp") {
+            return Ok((StatusCode::OK, base_quantity_table()));
+        }
+        if path.starts_with("/v1/fields/sysIcusIInheritIdIidI4102/options") {
+            return Ok((StatusCode::OK, business_type_options_response()));
+        }
+        Ok((StatusCode::OK, json!({"Code": 200})))
+    };
+    catalog::with_contract_write(
+        catalog::test_catalog_unit_fields(transport),
+        json!({"business_type": BUSINESS_TYPE_DBNAME, "base_quantity": base_quantity::FIELD}),
+    )
+}
+
+#[tokio::test]
+async fn quote_calculates_base_quantity_per_product_and_line() {
+    let (state, identity) = two_product_state(base_quantity_catalog()).await;
+    sqlx::query("INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+         VALUES ('all', NULL, 2139, 0, ?, 1, 1, 'manual', 'fixture', '2026-12-04T00:00:00+08:00')")
+        .bind(r#"[{"buy_quantity":2,"unit_id":368,"gift_product_id":2145,"gift_unit_id":368,"gift_quantity":2,"label":"买二赠二"}]"#)
+        .execute(&state.db).await.unwrap();
+    let token = state.auth.issue(identity).await;
+    let router = app(state, PathBuf::from("web/dist"));
+    let quote = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [
+                {"product_id": 2139, "quantity": 2, "unit_id": 368},
+                {"product_id": 2139, "quantity": 1, "unit_id": 368, "business_type": "样品"},
+                {"product_id": 2139, "quantity": 3, "unit_id": 369, "business_type":"促销"},
+                {"product_id": 2153, "quantity": 2, "unit_id": 368, "business_type":"促销"},
+                {"product_id": 2153, "quantity": 4, "unit_id": 368, "business_type":"赠送"},
+                {"product_id": 2162, "quantity": 7, "unit_id": 370}
+            ]
+        })),
+        Some(&format!("sales_session={token}")),
+    )
+    .await;
+    assert_eq!(quote.status(), StatusCode::OK, "{}", quote.status());
+    let quote: Value =
+        serde_json::from_slice(&quote.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let lines = quote["lines"].as_array().unwrap();
+    let by_row = |product: i64, quantity: i64| {
+        lines
+            .iter()
+            .find(|line| line["product_id"] == product && line["quantity"] == quantity)
+            .unwrap()
+    };
+    assert_eq!(lines.len(), 7, "{quote}");
+    for (product, quantity, expected) in [
+        (2139, 2, "40"),
+        (2139, 1, "20"),
+        (2139, 3, "3"),
+        (2153, 2, "30"),
+        (2153, 4, "60"),
+        (2145, 2, "24"),
+        (2162, 7, "7"),
+    ] {
+        let line = by_row(product, quantity);
+        assert_eq!(line["base_quantity"], expected);
+        assert_eq!(line["contract_detail"]["base_quantity"], expected);
+    }
+    assert_eq!(by_row(2139, 2)["unit"], "件");
+    assert_eq!(by_row(2139, 3)["unit"], "包");
+    assert_eq!(by_row(2153, 4)["rule_source"], "manual");
+    assert_eq!(by_row(2145, 2)["line_origin"], "rule_gift");
+    assert_eq!(quote["total_cents"], 5600);
+    assert_eq!(QUANTITY_PAGES.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn quote_rejects_missing_or_ambiguous_base_quantity_instead_of_guessing() {
+    let (state, identity) = two_product_state(base_quantity_catalog()).await;
+    let token = state.auth.issue(identity).await;
+    let router = app(state, PathBuf::from("web/dist"));
+    let quote = respond_with_cookie(
+        &router,
+        "/api/quote",
+        Some(json!({
+            "request_id": Uuid::new_v4().to_string(),
+            "customer_id": 7,
+            "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+            "items": [{"product_id": 9000, "quantity": 2, "unit_id": 368}]
+        })),
+        Some(&format!("sales_session={token}")),
+    )
+    .await;
+    assert_eq!(quote.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&quote.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(body["error"].as_str().unwrap().contains("常用单位数量"));
+}
+
+#[tokio::test]
+async fn base_quantity_bridge_write_verifies_each_row_and_retries_without_duplicate_add() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ADD_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static DETAIL_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static BRIDGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    ADD_CALLS.store(0, Ordering::SeqCst);
+    DETAIL_CALLS.store(0, Ordering::SeqCst);
+    BRIDGE_CALLS.store(0, Ordering::SeqCst);
+    let transport = |path: &str, data: Value| {
+        if path.ends_with("/sale/contract/add") {
+            ADD_CALLS.fetch_add(1, Ordering::SeqCst);
+            let rows: Vec<Value> =
+                serde_json::from_str(data["contractList"].as_str().unwrap()).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .all(|row| row.get("sysIcusIInheritIdIidI4637").is_none())
+            );
+            return Ok((StatusCode::OK, json!({"Code": 200})));
+        }
+        if path.ends_with("/contract/billlist.asp") {
+            let rows = if ADD_CALLS.load(Ordering::SeqCst) == 0 {
+                vec![]
+            } else {
+                vec![json!(["SO-QTY-4637", "测试客户", 71])]
+            };
+            return Ok((
+                StatusCode::OK,
+                json!({"header":{"status":0},"source":{"table":{
+                    "cols":[{"id":"htbh"},{"id":"CompanyName"},{"id":"ord"}],
+                    "rows":rows, "page":{"total":rows.len()}
+                }}}),
+            ));
+        }
+        if path.ends_with("/sales/contract/detail") {
+            DETAIL_CALLS.fetch_add(1, Ordering::SeqCst);
+            let mut rows = vec![
+                json!({"Id":"103", "Order1":"SKU-1", "UnitName":"件", "num1":"2.000000000000", "priceAfterTax":"0.000000000000", "Title":"商品一", "InvoiceType":"增值税专用发票（13%）", "taxRate":13,"concessions":0,"Intro":""}),
+                json!({"Id":"104", "Order1":"SKU-2", "UnitName":"包", "num1":"3.000000000000", "priceAfterTax":"0.000000000000", "Title":"商品二", "InvoiceType":"增值税专用发票（13%）", "taxRate":13,"concessions":0,"Intro":"手工赠送"}),
+            ];
+            let saves = BRIDGE_CALLS.load(Ordering::SeqCst);
+            if saves > 0 {
+                rows[0][base_quantity::FIELD] = json!(2.123456789123);
+                rows[1][base_quantity::FIELD] = if saves == 1 {
+                    json!("")
+                } else {
+                    json!("3.0000")
+                };
+                rows[0][BUSINESS_TYPE_DBNAME] = json!("样品");
+                rows[1][BUSINESS_TYPE_DBNAME] = json!("赠送");
+            }
+            rows.reverse();
+            return Ok((
+                StatusCode::OK,
+                json!({"Code":200,"Data":{
+                    "Htid":"SO-QTY-4637", "CompanyName":"测试客户", "Money1":0,
+                    "InvoiceMode":2, "contractlist":rows
+                }}),
+            ));
+        }
+        if path.contains("/detail-fields") {
+            let writes = data["rows"].as_array().unwrap();
+            assert_eq!(writes.len(), 2);
+            for (id, kind, expected) in [(103, "样品", "2.123456789123"), (104, "赠送", "3")] {
+                let row = writes.iter().find(|row| row["row_id"] == id).unwrap();
+                assert_eq!(row["business_type"], kind);
+                assert_eq!(row["fields"][base_quantity::FIELD], expected);
+            }
+            let skipped = BRIDGE_CALLS.fetch_add(1, Ordering::SeqCst) == 1;
+            let notes = if skipped {
+                vec!["跳过 sysIcusIInheritIdIidI4637"]
+            } else {
+                vec![]
+            };
+            return Ok((
+                StatusCode::OK,
+                json!({"ok":true,"report":{"saved":true,"notes":notes}}),
+            ));
+        }
+        if path.ends_with("/login") {
+            return Ok((
+                StatusCode::OK,
+                json!({"header":{"status":0,"session":"tok"}}),
+            ));
+        }
+        Ok((StatusCode::OK, json!({"Code":200})))
+    };
+    let catalog = catalog::with_contract_write(
+        catalog::test_catalog_without_policy(transport),
+        json!({"business_type": BUSINESS_TYPE_DBNAME, "base_quantity": "sysIcusIInheritIdIidI4637"}),
+    );
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState {
+        db: db.clone(),
+        catalog,
+        auth: Auth::new(String::new(), false),
+        order_number_prefix: "SO-".into(),
+    };
+    let identity = Identity {
+        username: "owner".into(),
+        token: Some("owner-token".into()),
+        admin: true,
+        review_finance: false,
+        access: Default::default(),
+    };
+    let snapshot: Snapshot = serde_json::from_value(json!({
+        "customer_name":"测试客户", "zhibang_name":"测试客户", "address":"",
+        "rebate_bps":0, "total_cents":0,
+        "header":{"invoice_type":"增值税专用发票（13%）", "invoice_tax_rate":13, "date":"2026-12-01"},
+        "lines":[
+            {"product_id":1,"code":"SKU-1","name":"商品一","unit":"件","unit_id":1,"quantity":2,"price_cents":0,"gift":false,"base_quantity":"2.123456789123","business_type":"样品","business_type_verified":"样品"},
+            {"product_id":2,"code":"SKU-2","name":"商品二","unit":"包","unit_id":2,"quantity":3,"price_cents":0,"gift":true,"rule_source":"manual","base_quantity":"3","business_type":"赠送","business_type_verified":"赠送"}
+        ]
+    })).unwrap();
+    sqlx::query("INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body,created_by) VALUES('qty-4637','SO-QTY-4637',1,'pending','2026-12-01T00:00:00+08:00',?,0,'{}','owner')")
+        .bind(serde_json::to_string(&snapshot).unwrap()).execute(&db).await.unwrap();
+    let first =
+        contract_write::approve_and_submit(identity.clone(), state.clone(), "qty-4637".into(), 0)
+            .await;
+    let error = first.expect_err("空值不能当成零，也不得自动关联");
+    assert_eq!(error.0, StatusCode::CONFLICT, "{}", error.1);
+    assert!(
+        error.1.contains("4637") && error.1.contains("104"),
+        "{}",
+        error.1
+    );
+    assert_eq!(ADD_CALLS.load(Ordering::SeqCst), 1, "重试前只允许一次 add");
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT submitted_payload FROM contract_exports WHERE order_id='qty-4637'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(stored.is_some());
+    let linked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM contract_exports WHERE order_id='qty-4637' AND zhibang_id IS NOT NULL)").fetch_one(&db).await.unwrap();
+    assert!(!linked);
+    assert!(DETAIL_CALLS.load(Ordering::SeqCst) >= 2);
+    let skipped =
+        contract_write::approve_and_submit(identity.clone(), state.clone(), "qty-4637".into(), 0)
+            .await
+            .unwrap_err();
+    assert!(skipped.1.contains("被 Bridge 跳过"), "{}", skipped.1);
+    let _ = contract_write::approve_and_submit(identity, state, "qty-4637".into(), 0)
+        .await
+        .unwrap();
+    let linked: String =
+        sqlx::query_scalar("SELECT zhibang_id FROM contract_exports WHERE order_id='qty-4637'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(linked, "71");
+    assert_eq!(ADD_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(BRIDGE_CALLS.load(Ordering::SeqCst), 3);
 }
 
 fn business_type_options_response() -> Value {

@@ -1457,7 +1457,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
             <td className="numeric">{line.rebate_cents == null ? '—' : yuan(line.rebate_cents)}</td>
             <td>{line.fields.map((field, fieldIndex) => <span key={fieldIndex}
               className={`badge ${contractFieldStatusClass(field.status)}`}
-              title={field.field}>{field.label} {field.status}</span>)}</td>
+              title={field.field}>{field.label} {field.value} {field.status}</span>)}</td>
           </tr>)}</tbody>
         </table>}
         <pre>{JSON.stringify(preview.contract, null, 2)}</pre>

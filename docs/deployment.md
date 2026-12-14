@@ -274,6 +274,18 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 
 `ZHIBANG_CONTRACT_POLICY_FIELDS` 可选，用于映射本系统算出的订单确认返利合计、赠送摘要、运费参考和运费承担方式。默认保留在本系统，搭赠商品以独立零价明细写入合同。两个必填键为 `rebate_amount`、`gift_summary`，两个可选键为 `freight_amount`、`freight_mode`，四个键必须互不相同；订单有运费但未配置 `freight_amount` 时提交会被拒绝。已配置本映射但缺少 `freight_mode`，且选择了运费承担方式时也拒绝；整个映射未配置时，承担方式仅保存在本系统，不因此拒绝。旧「政策」和「单件返利金额」字段不用配置。
 
+### 启用常用单位数量（合同明细 4637）
+
+此列默认关闭。启用前确认目标实例的合同明细有数值列 `sysIcusIInheritIdIidI4637`，详情可按明细 `Id` 回读。使用具备以下能力的 Bridge（已核对 2.0.5）并确认 `/healthz` 的 `contract_save.configured=true`。
+
+1. 在「系统管理 → 智邦设置 → 智邦高级设置」核对 `ZHIBANG_CATALOG_FIELDS` 中的 `product_id=ord`、`unit_id=unitjb`、`unit_names=units`，保留原有单位价格等映射。`unitjb` 来自商品列表，指向数量组基本单位。
+2. 在现有 `ZHIBANG_CONTRACT_WRITE` 的 `detail_fields` 内加入 `"base_quantity": "sysIcusIInheritIdIidI4637"`，并保留 `"business_type": "sysIcusIInheritIdIidI4102"`。保存后重启服务。通过环境变量配置时也要合并到完整 JSON，并核对是否有数据库覆盖值。显式启用 4637 后，启动和保存都会校验这些映射。
+3. 试算含不同商品、同商品多单位和赠品的订单，核对各行合同明细预览。基本单位直接取本行数量。异单位通过 Bridge `GET /v1/raw` 读取 `/SYSA/product/content.asp?ord=商品ord` 的数量组，每次试算或提交每种商品最多读取一次。原数量乘本商品该单位对应的基本单位数，按十进制计算。单位或比例缺失、重复、目标单位不符或数值无效时，先修正智邦商品档案再试算。
+
+合同回查成功后，由 `POST /v1/contracts/{ord}/detail-fields` 按明细 ID 向 `fields` 写入不带单位的十进制字符串。补写失败、Bridge 报告跳过此列、合同详情 `Data.contractlist` 回读缺失、为空或与快照数值不符时，系统返回 409 并暂停关联。按原单号核查后在原订单重试，已提交的合同只回查和补写。若目标实例会截断小数，先确认其字段精度。
+
+历史订单没有此快照值时会提示并跳过 4637。停用前先处理已留存该值的待审核、待核对订单，再删除 `base_quantity` 映射并重启。映射被移除后，这类未完成订单需要恢复映射才可继续写入。
+
 ### 搭赠档位拆分（10 送 2 拆 1+1）的映射要求
 
 「优惠与规则」的客户商品搭赠（按客户配置 → 选客户/商品）与通用商品搭赠（通用规则 → 通用商品搭赠）中，单个档位都支持把赠品拆成多段（每段各自数量与业务类型，如 10 送 2 拆成 1 件「赠送」+ 1 件「促销」）。每段仍是规则赠品：0 元、各写自己的 4102（业务类型）、4089（优惠政策）都写档位规则名、运费按段数量计、不计入整单金额与返利/搭赠基数。
