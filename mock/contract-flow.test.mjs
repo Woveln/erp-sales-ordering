@@ -954,6 +954,7 @@ test('base quantities round-trip through Bridge with ordinary decimal text', {
   assert.deepEqual(quote.lines.map(line => line.contract_detail.base_quantity), ['2.123456789123000001', '2'])
   const { order, snapshot } = await api('/orders', { ...input, expected: quote })
   assert.deepEqual(snapshot.lines.map(line => line.base_quantity), ['2.123456789123000001', '2'])
+  assert.deepEqual(snapshot.lines.map(line => line.base_unit_name), ['箱', '箱'])
   const { order: linked } = await api(`/orders/${order.id}/actions`, 'approve')
   assert.ok(linked.zhibang_id)
 
@@ -961,6 +962,7 @@ test('base quantities round-trip through Bridge with ordinary decimal text', {
   const sent = JSON.parse((await ok(mock, '/__test/last-contract-add')).body.body.contractList)
   assert.deepEqual(sent.map(row => [row.productUnitName, row.Num]), [['件', 3], ['箱', 2]])
   assert.ok(sent.every(row => !Object.hasOwn(row, field)))
+  assert.ok(sent.every(row => !Object.hasOwn(row, 'base_unit_name')))
   const auth = (await ok(mock, paths.login, { datas: [
     { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
     { id: 'serialnum', val: 'txt:basequantity' },

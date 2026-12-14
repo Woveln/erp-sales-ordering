@@ -183,6 +183,28 @@ test('订单行内快照显示优惠后金额、零价赠品和缺失历史值',
   assert.match(ui.renderOrderSnapshotLines({}), /暂无历史商品快照/)
 })
 
+test('常用换算紧随数量，逐行保留快照精度和单位，客户不显示', () => {
+  const product = { product_id: 1, name: '模拟商品', quantity: 2, unit: '件', base_unit_name: '包' }
+  const snapshot = { lines: [
+    { ...product, base_quantity: '40' },
+    { ...product, business_type: '促销', unit: '包', base_quantity: '2' },
+    { ...product, gift: true, rule_source: 'manual', quantity: 1, base_quantity: '20' },
+    { ...product, gift: true, product_id: 2, line_origin: 'rule_gift', base_quantity: '24' },
+    { ...product, product_id: 3, base_quantity: '2.123456789123000001', base_unit_name: '箱' },
+    { ...product, base_quantity: '40', base_unit_name: undefined, unit_name: '件' },
+    { ...product, base_quantity: undefined },
+    { name: '历史商品', quantity: 1, unit: '袋' },
+  ] }
+  const html = ui.renderOrderSnapshotLines(snapshot)
+  assert.match(html, /数量 \/ 销售单位<\/th><th scope="col" class="numeric">常用换算<\/th><th[^>]*>成交单价/)
+  const rows = [...html.matchAll(/<tr>(<td>.*?)<\/tr>/g)]
+  assert.deepEqual(rows.map(row => row[1].split('</td>')[4]),
+    ['40 包', '2 包', '20 包', '24 包', '2.123456789123000001 箱', '—', '—', '—'].map(text => `<td class="numeric">${text}`))
+  assert.doesNotMatch(ui.renderOrderSnapshotLines(snapshot, false), /常用换算|40 包/)
+  assert.match(ui.renderOrderSnapshotLines({}), /colSpan="8"/i)
+  assert.match(ui.renderOrderSnapshotLines({}, false), /colSpan="7"/i)
+})
+
 test('档案请求超时使用可读文案，其它错误保留后端说明', () => {
   const aborted = Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })
   assert.equal(ui.resourceErrorMessage(aborted, 30000), '加载超时（30 秒），请重试')

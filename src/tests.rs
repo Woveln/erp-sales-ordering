@@ -6225,6 +6225,10 @@ async fn quote_calculates_base_quantity_per_product_and_line() {
     ] {
         let line = by_row(product, quantity);
         assert_eq!(line["base_quantity"], expected);
+        assert_eq!(
+            line["base_unit_name"],
+            if product == 2162 { "个" } else { "包" }
+        );
         assert_eq!(line["contract_detail"]["base_quantity"], expected);
     }
     assert_eq!(by_row(2139, 2)["unit"], "件");
@@ -6233,6 +6237,84 @@ async fn quote_calculates_base_quantity_per_product_and_line() {
     assert_eq!(by_row(2145, 2)["line_origin"], "rule_gift");
     assert_eq!(quote["total_cents"], 5600);
     assert_eq!(QUANTITY_PAGES.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn base_quantity_unit_is_frozen_for_orders_and_retries_and_hidden_from_customers() {
+    let (mut state, identity) = two_product_state(base_quantity_catalog()).await;
+    let cookie = format!("sales_session={}", state.auth.issue(identity.clone()).await);
+    let router = app(state.clone(), PathBuf::new());
+    let id = Uuid::new_v4().to_string();
+    let mut input = json!({
+        "request_id": id, "customer_id": 7,
+        "header": {"invoice_type": "自定义单据票种", "invoice_tax_rate": 13},
+        "items": [{"product_id": 2162, "quantity": 7, "unit_id": 370}]
+    });
+    let quoted = body_json(
+        respond_with_cookie(&router, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    input["expected"] = quoted;
+    let mut tampered = input.clone();
+    tampered["expected"]["lines"][0]["base_unit_name"] = json!("箱");
+    let rejected = respond_with_cookie(&router, "/api/orders", Some(tampered), Some(&cookie)).await;
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    let created = body_json(
+        respond_with_cookie(&router, "/api/orders", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(created["snapshot"]["lines"][0]["base_unit_name"], "个");
+
+    state.catalog = catalog::test_catalog_unit_fields(|path, _| {
+        if path.starts_with("/v1/price-schemes/lookup") {
+            return Ok((StatusCode::OK, miss_lookup_response()));
+        }
+        if path.ends_with("/custom/list.asp") {
+            return Ok((StatusCode::OK, customer_list_row()));
+        }
+        let mut table = base_quantity_table();
+        let product = &mut table["body"]["source"]["table"]["rows"][3];
+        product[4] = json!("袋");
+        product[6] = json!({"370": "袋"});
+        Ok((StatusCode::OK, table))
+    });
+    let customer = state
+        .auth
+        .issue(Identity {
+            username: "shop-7".into(),
+            token: None,
+            access: auth::AccountAccess {
+                customer_id: Some(7),
+            },
+            ..identity
+        })
+        .await;
+    let changed = app(state, PathBuf::new());
+    let fresh = body_json(
+        respond_with_cookie(&changed, "/api/quote", Some(input.clone()), Some(&cookie)).await,
+    )
+    .await;
+    assert_eq!(fresh["lines"][0]["unit"], "袋");
+    assert!(fresh["lines"][0].get("base_unit_name").is_none());
+    assert!(fresh["lines"][0].get("base_quantity").is_none());
+    let path = format!("/api/orders/{id}");
+    let detail = body_json(respond_with_cookie(&changed, &path, None, Some(&cookie)).await).await;
+    let list =
+        body_json(respond_with_cookie(&changed, "/api/orders", None, Some(&cookie)).await).await;
+    let retry =
+        body_json(respond_with_cookie(&changed, "/api/orders", Some(input), Some(&cookie)).await)
+            .await;
+    for view in [&detail, &list[0], &retry] {
+        assert_eq!(view["snapshot"], created["snapshot"]);
+        assert_eq!(view["order"]["id"], id);
+    }
+    let customer_cookie = format!("sales_session={customer}");
+    let view =
+        body_json(respond_with_cookie(&changed, &path, None, Some(&customer_cookie)).await).await;
+    let line = &view["snapshot"]["lines"][0];
+    assert_eq!(line["quantity"], 7);
+    assert!(line.get("base_quantity").is_none());
+    assert!(line.get("base_unit_name").is_none());
 }
 
 #[tokio::test]

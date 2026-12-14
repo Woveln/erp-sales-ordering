@@ -226,6 +226,7 @@ pub(super) async fn fill(
             multiply(ratio, line.quantity)
                 .ok_or_else(|| problem("换算比例或数量无效、超出范围"))?,
         );
+        line.base_unit_name = Some(base.to_owned());
     }
     Ok(())
 }

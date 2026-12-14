@@ -16,7 +16,7 @@ import { Brand, SidebarToggle, WorkspaceHelpLink, WorkspaceNav } from './sidebar
 import { initialSidebarCollapsed, persistSidebarCollapsed, workspaceClass } from './sidebar-state.js'
 import { ManualTermsSummary } from './manual-summary.jsx'
 import { OrderSnapshotLines } from './order-snapshot-lines.jsx'
-import { snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orders-inline.js'
+import { snapshotConversion, snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orders-inline.js'
 import { OrderEntryHelp } from './order-entry-help.jsx'
 import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
@@ -1102,7 +1102,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
             </div></td>
           </tr>
           <tr id={'order-inline-' + order.id} hidden={expandedId !== order.id} className="order-inline-row">
-            <td colSpan={staff ? 10 : 8}>{expandedId === order.id && <OrderSnapshotLines snapshot={snapshot} />}</td>
+            <td colSpan={staff ? 10 : 8}>{expandedId === order.id && <OrderSnapshotLines snapshot={snapshot} staff={staff} />}</td>
           </tr></Fragment>)}</tbody></table>
       </div>}
   </section>
@@ -1385,7 +1385,8 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
       <div className="table-scroll" role="region" aria-label="订单商品明细" tabIndex={0}>
         <table><thead><tr><th scope="col">商品</th><th scope="col">型号</th><th scope="col">类型</th>
           <th scope="col">业务类型</th>
-          <th scope="col">数量</th>
+          <th scope="col" className="numeric">数量</th>
+          {identity.staff && <th scope="col" className="numeric">常用换算</th>}
           <th scope="col" className="numeric">成交单价</th><th scope="col" className="numeric">整单优惠</th>
           <th scope="col" className="numeric">行应收</th>
           {(snapshot.freight_cents ?? 0) > 0 && <th scope="col" className="numeric">行运费</th>}
@@ -1395,7 +1396,8 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
           <td>{line.model || '—'}</td>
           <td>{line.gift ? <span className="badge approved">{giftOriginLabel(line)}</span> : '销售'}</td>
           <td>{snapshotLineBusinessType(line)}</td>
-          <td>{line.quantity} {line.unit}</td>
+          <td className="numeric">{line.quantity} {line.unit}</td>
+          {identity.staff && <td className="numeric">{snapshotConversion(line)}</td>}
           <td className="numeric">{yuan(line.price_cents)}</td><td className="numeric">{yuan(line.discount_cents)}</td>
           <td className="numeric">{yuan(line.price_cents * line.quantity - line.discount_cents)}</td>
           {(snapshot.freight_cents ?? 0) > 0 && <td className="numeric">{yuan(line.freight_cents ?? 0)}</td>}
