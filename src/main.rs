@@ -1,6 +1,7 @@
 mod accounts;
 mod audit;
 mod auth;
+mod base_quantity;
 mod catalog;
 mod contract_write;
 mod default_rules;
@@ -499,6 +500,8 @@ enum DeliveryMethod {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Line {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_quantity: Option<String>,
     product_id: i64,
     code: String,
     name: String,
@@ -642,6 +645,7 @@ impl Line {
             .map(|unit| unit.name.clone());
         Self {
             product_id: product.id,
+            base_quantity: None,
             code: product.code.clone(),
             name: product.name.clone(),
             unit: chosen.clone().unwrap_or_else(|| product.unit.clone()),
@@ -773,6 +777,7 @@ impl Snapshot {
                 line.business_type = None;
                 line.business_type_verified = None;
                 line.contract_detail = None;
+                line.base_quantity = None;
                 // 方案内部信息（名称与有效期窗口）只属员工视图；
                 // 客户保留 price_source/price_note/unit_name 用于徽标展示。
                 line.scheme_title = None;
@@ -2272,6 +2277,13 @@ async fn calculate_with_history(
         Some(parts.join("\n"))
     };
     line_errors.sort_by_key(|error| error.index);
+    if state
+        .catalog
+        .contract_write_settings()
+        .is_some_and(|settings| settings.writes_base_quantity())
+    {
+        base_quantity::fill(&state.catalog, &products, &mut lines).await?;
+    }
     Ok(Snapshot {
         customer_name: customer.name.clone(),
         zhibang_name: customer.name,
@@ -2447,6 +2459,7 @@ async fn quote(
         for line in &mut snapshot.lines {
             if let Some(detail) = &mut line.contract_detail {
                 detail.business_type = None;
+                detail.mapped.retain(|key| *key != "base_quantity");
             }
         }
     }
@@ -3522,7 +3535,13 @@ fn contract_detail_status(catalog: &Catalog, snapshot: &Snapshot, contract: &Val
                     } else {
                         "未映射"
                     };
-                    json!({"label": label, "field": field, "status": status})
+                    let mut entry = json!({"label": label, "field": field, "status": status});
+                    if *field == base_quantity::FIELD
+                        && let Some(value) = bridged.get(*field)
+                    {
+                        entry["value"] = json!(value);
+                    }
+                    entry
                 })
                 .collect::<Vec<_>>();
             let rebate = line_rebate_cents(snapshot, line);
@@ -3597,6 +3616,11 @@ async fn contract_preview(
     .collect();
     // 启动加载的旧配置缺少 Bridge 前置条件时，预览也要明确告警；保存新配置仍会被拒绝。
     if let Some(settings) = state.catalog.contract_write_settings() {
+        if let Some(warning) = settings.base_quantity_warning(&snapshot)?
+            && !notes.contains(&warning)
+        {
+            notes.push(warning);
+        }
         for warning in settings.bridge_config_warnings() {
             if !notes.contains(&warning) {
                 notes.push(warning);

@@ -935,6 +935,49 @@ test('bridged detail columns round-trip and drop detection', {
 })
 
 
+test('base quantities round-trip through Bridge with ordinary decimal text', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(mirrorSales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(mirrorSales, '/api' + path, data, browser).then(result => result.body)
+  const input = {
+    request_id: randomUUID(), customer_id: 2,
+    header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+    items: [
+      { product_id: 1, quantity: 3, unit_id: 6 },
+      { product_id: 1, quantity: 2, unit_id: 7, business_type: '赠送' },
+    ],
+    remark: 'MOCK-SHUFFLE-DETAILS',
+  }
+  const quote = await api('/quote', input)
+  assert.deepEqual(quote.lines.map(line => line.contract_detail.base_quantity), ['2.123456789123000001', '2'])
+  const { order, snapshot } = await api('/orders', { ...input, expected: quote })
+  assert.deepEqual(snapshot.lines.map(line => line.base_quantity), ['2.123456789123000001', '2'])
+  const { order: linked } = await api(`/orders/${order.id}/actions`, 'approve')
+  assert.ok(linked.zhibang_id)
+
+  const field = mockContractFields.baseQuantity
+  const sent = JSON.parse((await ok(mock, '/__test/last-contract-add')).body.body.contractList)
+  assert.deepEqual(sent.map(row => [row.productUnitName, row.Num]), [['件', 3], ['箱', 2]])
+  assert.ok(sent.every(row => !Object.hasOwn(row, field)))
+  const auth = (await ok(mock, paths.login, { datas: [
+    { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+    { id: 'serialnum', val: 'txt:basequantity' },
+  ] })).body.header.session
+  const detail = (await ok(mock, paths.contractDetail,
+    { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+  assert.deepEqual(detail.contractlist.map(row => [row.num1, row[field]]), [[2, '2'], [3, '2.123456789123000001']])
+
+  const missingColumn = { ...input, request_id: randomUUID(), remark: 'MOCK-SKIP-4637' }
+  const expected = await api('/quote', missingColumn)
+  const { order: pending } = await api('/orders', { ...missingColumn, expected })
+  const rejected = await http(mirrorSales, `/api/orders/${pending.id}/actions`, 'approve', browser)
+  assert.equal(rejected.status, 409, JSON.stringify(rejected.body))
+  assert.match(rejected.body.error, /4637.*被 Bridge 跳过/)
+  assert.equal((await api(`/orders/${pending.id}`)).order.zhibang_id, null)
+})
+
 // 智邦升级后的真实回读形状：contract/detail 明细不再返回发送侧固定键 productUnitName，
 // Unit 变成与名称不同的单位 ID，单位名称只在 UnitName。本用例把 mock 切到该形状后
 // 提交带非零整单优惠的合同，验证关联核对读的是 UnitName（旧读法会 409），

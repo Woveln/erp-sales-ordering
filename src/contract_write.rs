@@ -1,5 +1,5 @@
 use super::{
-    AppState, ContractHeader, Error, Identity, Line, Result, Snapshot, catalog,
+    AppState, ContractHeader, Error, Identity, Line, Result, Snapshot, base_quantity, catalog,
     check_contract_manager, contract_payload, local_time, read_order, visible_order,
 };
 use axum::{
@@ -42,7 +42,8 @@ pub(super) fn snapshot_has_split_gift(snapshot: &Snapshot) -> bool {
 ///
 /// 新增同类“仅 Bridge”列时，把它加到这里，并在 `DetailFields::bridge_only_field`
 /// 里补上逻辑键到配置键的映射；不要只改写入列表。
-const BRIDGE_ONLY_DETAIL_KEYS: [&str; 7] = [
+const BRIDGE_ONLY_DETAIL_KEYS: [&str; 8] = [
+    "base_quantity",
     "freight_unit",
     "freight_total",
     "rebate_unit",
@@ -167,6 +168,7 @@ fn unmapped_single_warning(
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct DetailFields {
+    base_quantity: Option<String>,
     auxiliary_unit: Option<String>,
     auxiliary_quantity: Option<String>,
     warehouse: Option<String>,
@@ -197,6 +199,7 @@ impl DetailFields {
     /// 桥接专用逻辑键对应的智邦键；键名与 [`BRIDGE_ONLY_DETAIL_KEYS`] 对应。
     fn bridge_only_field(&self, key: &str) -> Option<&str> {
         match key {
+            "base_quantity" => self.base_quantity.as_deref(),
             "freight_unit" => self.freight_unit.as_deref(),
             "freight_total" => self.freight_total.as_deref(),
             "rebate_unit" => self.rebate_unit.as_deref(),
@@ -211,6 +214,7 @@ impl DetailFields {
     /// 是否配置了任一明细字段映射：开单页据此区分「未配置」与「已配置但本行无值」。
     fn configured(&self) -> bool {
         [
+            self.base_quantity.as_deref(),
             self.auxiliary_unit.as_deref(),
             self.auxiliary_quantity.as_deref(),
             self.warehouse.as_deref(),
@@ -337,6 +341,8 @@ pub(super) struct DetailValues {
 /// 只暴露有映射且有数据的键；未配置映射时 `configured=false`，其余全为 `null`。
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(super) struct ContractDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_quantity: Option<String>,
     pub configured: bool,
     /// 已配置智邦映射的逻辑键（值帧字段名）：前端据此区分「未映射」与「本行无值」。
     pub mapped: Vec<&'static str>,
@@ -363,6 +369,11 @@ impl ContractDetail {
         let values = settings.detail_values(line, context);
         Self {
             configured: settings.detail_fields.configured(),
+            base_quantity: settings
+                .detail_fields
+                .base_quantity
+                .as_ref()
+                .and(line.base_quantity.clone()),
             mapped: settings.contract_detail_mapped_keys(),
             business_type: values.business_type,
             rebate_unit_cents: values.rebate_unit_cents,
@@ -483,8 +494,13 @@ impl Settings {
             return Err(Error::bad("合同写入配置包含无效的计划、类别或字段"));
         }
         settings.check_duplicate_field_mappings()?;
+        if settings.writes_base_quantity()
+            && settings.detail_fields.base_quantity.as_deref() != Some(base_quantity::FIELD)
+        {
+            return Err(Error::bad("常用单位数量须映射到 sysIcusIInheritIdIidI4637"));
+        }
         if settings.bridged_detail_fields() && !settings.bridges_business_type() {
-            if require_bridge_business_type {
+            if require_bridge_business_type || settings.writes_base_quantity() {
                 settings.check_bridged_detail_fields()?;
             }
             return Ok((
@@ -539,7 +555,11 @@ impl Settings {
                 "运费支付方式",
             ),
             (self.detail_fields.logistics_company.as_deref(), "物流公司"),
+            (self.detail_fields.base_quantity.as_deref(), "常用单位数量"),
         ] {
+            if field == Some(base_quantity::FIELD) && label != "常用单位数量" {
+                return Err(Error::bad("明细 4637 仅可配置为常用单位数量 base_quantity"));
+            }
             duplicate(field, label)?;
         }
         Ok(())
@@ -659,8 +679,20 @@ impl Settings {
         self.detail_fields.logistics_company.is_some()
     }
 
+    pub(super) fn writes_base_quantity(&self) -> bool {
+        self.detail_fields.base_quantity.is_some()
+    }
+
+    pub(super) fn base_quantity_warning(&self, snapshot: &Snapshot) -> Result<Option<String>> {
+        let enabled = self.writes_base_quantity();
+        let frozen = base_quantity::validate_snapshot(&snapshot.lines, enabled)?;
+        Ok((enabled && !frozen)
+            .then(|| "历史订单未留存常用单位数量，跳过明细 4637，请在智邦核对".to_owned()))
+    }
+
     fn bridged_detail_fields(&self) -> bool {
         self.detail_fields.rebate_unit.is_some()
+            || self.writes_base_quantity()
             || self.detail_fields.rebate_total.is_some()
             || self.detail_fields.freight_unit.is_some()
             || self.detail_fields.freight_total.is_some()
@@ -708,6 +740,10 @@ impl Settings {
             0
         };
         for (field, value) in [
+            (
+                self.detail_fields.base_quantity.as_ref(),
+                line.base_quantity.clone(),
+            ),
             // 没有运费就不占位：写 "0.00" 会让 ERP 里「未收运费」和「收 0 元」混在一起。
             (
                 self.detail_fields.freight_unit.as_ref(),
@@ -1441,6 +1477,7 @@ impl Settings {
                 self.detail_fields.freight_pay_mode.as_deref(),
             ),
             ("物流公司", self.detail_fields.logistics_company.as_deref()),
+            ("常用单位数量", self.detail_fields.base_quantity.as_deref()),
         ]
         .into_iter()
         .filter_map(|(label, field)| field.map(|field| (label, field)))
@@ -1459,6 +1496,7 @@ impl Settings {
             ("freight_total_cents", fields.freight_total.as_ref()),
             ("freight_pay_mode", fields.freight_pay_mode.as_ref()),
             ("logistics_company", fields.logistics_company.as_ref()),
+            ("base_quantity", fields.base_quantity.as_ref()),
         ]
         .into_iter()
         .filter_map(|(key, field)| field.map(|_| key))
@@ -1563,6 +1601,33 @@ impl Settings {
         Ok(index)
     }
 
+    fn verify_quantity_rows(
+        &self,
+        plan: &[DetailRowWrite],
+        before: &Value,
+        saved: &std::collections::BTreeMap<i64, &Value>,
+    ) -> Result<()> {
+        let original = self.detail_rows_by_id(before)?;
+        let signature = |row| {
+            line_signature(
+                row,
+                ["Order1", "Type1", "num1", &self.detail_price, "InvoiceType"],
+                UnitKey::Detail(self.detail_unit_key()),
+            )
+        };
+        for write in plan {
+            let expected = original.get(&write.row_id).and_then(|row| signature(row));
+            let actual = saved.get(&write.row_id).and_then(|row| signature(row));
+            if expected.is_none() || actual != expected {
+                return Err(base_quantity::unconfirmed(&format!(
+                    "明细行 {} 回读的商品、单位、数量或其他原生字段与补写前不一致",
+                    write.row_id
+                )));
+            }
+        }
+        base_quantity::verify(plan, saved)
+    }
+
     pub(super) fn bridged_detail_conflicts(
         &self,
         saved_rows: &std::collections::BTreeMap<i64, &Value>,
@@ -1575,6 +1640,9 @@ impl Settings {
                 continue;
             };
             for &(label, field) in &labels {
+                if field == base_quantity::FIELD {
+                    continue;
+                }
                 let Some(expected) = row.fields.get(field) else {
                     continue;
                 };
@@ -2442,27 +2510,33 @@ fn unit_text<'a>(line: &'a Value, key: UnitKey<'_>) -> Option<&'a str> {
     }
 }
 
+fn line_signature<'a>(
+    line: &'a Value,
+    [code, model, qty, price, invoice_type]: [&str; 5],
+    unit: UnitKey<'_>,
+) -> Option<ContractLineSignature<'a>> {
+    Some((
+        clean_text(&line[code])?,
+        unit_text(line, unit)?,
+        clean_text(&line[model])
+            .or_else(|| clean_text(&line["ProductType"]))
+            .unwrap_or_default(),
+        catalog::whole_quantity(&line[qty])?,
+        catalog::hundredths(&line[price])?,
+        clean_text(&line[invoice_type]).or_else(|| clean_text(&line["InvoiceTypeName"]))?,
+        clean_text(&line["Intro"]).unwrap_or_default(),
+    ))
+}
+
 fn line_signatures<'a>(
     rows: &'a Value,
-    [code, model, qty, price, invoice_type]: [&str; 5],
+    keys: [&str; 5],
     unit: UnitKey<'_>,
 ) -> Option<Vec<ContractLineSignature<'a>>> {
     let mut lines = rows
         .as_array()?
         .iter()
-        .map(|line| {
-            Some((
-                clean_text(&line[code])?,
-                unit_text(line, unit)?,
-                clean_text(&line[model])
-                    .or_else(|| clean_text(&line["ProductType"]))
-                    .unwrap_or_default(),
-                catalog::whole_quantity(&line[qty])?,
-                catalog::hundredths(&line[price])?,
-                clean_text(&line[invoice_type]).or_else(|| clean_text(&line["InvoiceTypeName"]))?,
-                clean_text(&line["Intro"]).unwrap_or_default(),
-            ))
-        })
+        .map(|line| line_signature(line, keys, unit))
         .collect::<Option<Vec<_>>>()?;
     lines.sort_unstable();
     Some(lines)
@@ -2565,6 +2639,8 @@ async fn submit_order(
             .await?
             .flatten();
     let snapshot: Snapshot = serde_json::from_str(&order.snapshot)?;
+    let quantity_warning = settings.base_quantity_warning(&snapshot)?;
+    let check_quantity = settings.writes_base_quantity() && quantity_warning.is_none();
     let payload = if let Some(saved) = &saved_payload {
         serde_json::from_str(saved)?
     } else {
@@ -2651,7 +2727,7 @@ async fn submit_order(
         };
         return Err(Error::conflict(message));
     };
-    let mut detail = catalog.contract_detail(token, &remote_id).await?;
+    let detail = catalog.contract_detail(token, &remote_id).await?;
     let policy_keys = catalog.contract_policy_keys();
     let verified = settings.verify(
         &detail,
@@ -2674,6 +2750,7 @@ async fn submit_order(
     // 未映射明细列/旧配置降级的不阻断告警：本地有返利/运费但没配对应明细键，
     // 或启动加载的旧配置缺少 4102 映射时，用户至少能在订单告警里看到影响范围。
     let mut detail_warnings: Vec<String> = settings.bridge_config_warnings();
+    detail_warnings.extend(quantity_warning);
     detail_warnings.extend(settings.unmapped_detail_warnings(&snapshot, policy_keys));
     // 明细自定义列（业务类型、返利/运费、运费支付方式）：OpenAPI 静默忽略，
     // 需经 Bridge 按页面列名补写后再回读核对。配对失败（409）时整单零 Bridge 写入，
@@ -2691,19 +2768,26 @@ async fn submit_order(
                 // Bridge 会跳过实例上不存在的列并写在 report.notes 里；列名写错时
                 // 不回读就只剩「键缺失」一条模糊告警，这里把原因带进明细告警。
                 let skipped = bridge_skip_notes(&response);
+                if check_quantity && skipped.iter().any(|note| base_quantity::skipped(note)) {
+                    return Err(base_quantity::unconfirmed("被 Bridge 跳过"));
+                }
                 if !skipped.is_empty() {
                     detail_warnings.push(format!(
                         "智邦合同明细列有跳过项（{}）；请核对配置的明细列名",
                         skipped.join("；")
                     ));
                 }
-                // 补写已成功后详情回读请求本身失败（如 503/502）：可读 409 分支
-                // 严格限定拆分订单——拆分无法确认 4102/4089 回读，转 409 保留
-                // 原单号核查指引与 submitted 不关联。非拆分订单保持既有行为：
-                // 原样传播详情错误（保留提交待核对），不降级关联。
-                match catalog.contract_detail(token, &remote_id).await {
-                    Ok(refreshed) => detail = refreshed,
+                // 补写成功但详情回读请求失败时，4637 或拆分搭赠订单返回 409 和原单号核查指引。
+                // 其余订单原样传播详情错误，保留提交待核对状态。
+                let refreshed = match catalog.contract_detail(token, &remote_id).await {
+                    Ok(refreshed) => refreshed,
                     Err(error) => {
+                        if check_quantity {
+                            return Err(base_quantity::unconfirmed(&format!(
+                                "回读失败（{}）",
+                                error.1
+                            )));
+                        }
                         if !split_order {
                             return Err(error);
                         }
@@ -2713,13 +2797,16 @@ async fn submit_order(
                             error.1
                         )));
                     }
-                }
+                };
                 // 补写后的详情一次性构建唯一正整数行 ID 索引：重复/无效 ID 或拆分
                 // 目标丢失都不能靠「取第一个同 ID 行」蒙混过关（否则错误副本的
                 // 4102/4089 会被正确副本掩盖后自动关联），直接返回可读 409 并保留
                 // submitted 状态与原查回入口。拆分 4102/4089 回读与一般 Bridge
                 // 回读共用同一索引。
-                let saved_rows = settings.detail_rows_by_id(&detail)?;
+                let saved_rows = settings.detail_rows_by_id(&refreshed)?;
+                if check_quantity {
+                    settings.verify_quantity_rows(&detail_rows, &detail, &saved_rows)?;
+                }
                 let find_saved = |row_id: i64| saved_rows.get(&row_id);
                 if split_order {
                     let mut split_problem: Option<String> = None;
@@ -2790,12 +2877,18 @@ async fn submit_order(
                 // 业务类型已用专用回读核对，不再按「智邦未回写明细字段」告警；
                 // 其余明细列用回写后的详情重做三态核对：缺键 / 回读为空 / 值不一致。
                 // 桥接专用列不在 add 报文里，改按 Bridge 实际补写的值逐行核对。
-                advisory = settings.advisory_conflicts(&detail, &payload);
+                advisory = settings.advisory_conflicts(&refreshed, &payload);
                 advisory.retain(|(_, _, field)| *field != BUSINESS_TYPE_DBNAME);
                 advisory.extend(settings.bridged_detail_conflicts(&saved_rows, &detail_rows));
             }
             Err(error) => {
                 super::audit::contract(&order.number, "detail_business_type", "failed");
+                if check_quantity {
+                    return Err(base_quantity::unconfirmed(&format!(
+                        "补写失败（{}）",
+                        error.1
+                    )));
+                }
                 if split_order {
                     return Err(Error::conflict(&format!(
                         "智邦合同明细自定义列写入失败：{}；拆分搭赠行无法确认，暂不自动关联，请按原订单号在智邦核查合同明细后再重试",

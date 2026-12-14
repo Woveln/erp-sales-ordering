@@ -236,6 +236,7 @@ export function priceSourceClass(quoteLine) {
  */
 export const CONTRACT_DETAIL_FIELDS = [
   ['business_type', '业务类型'],
+  ['base_quantity', '常用单位数量'],
   ['rebate_unit_cents', '单件返利'],
   ['rebate_total_cents', '合计返利'],
   ['freight_unit_cents', '单件运费'],
@@ -269,7 +270,7 @@ export function contractDetailValue(detail, key) {
 
 /** 展开区与弹窗共用的一行字段表；搭赠行返利按「不计返利」表达。 */
 export function contractDetailFields(detail, { gift = false } = {}) {
-  return CONTRACT_DETAIL_FIELDS.map(([key, label]) => {
+  return CONTRACT_DETAIL_FIELDS.filter(([key]) => key !== 'base_quantity' || detail?.mapped?.includes(key)).map(([key, label]) => {
     const value = gift && (key === 'rebate_unit_cents' || key === 'rebate_total_cents')
       ? '不计返利'
       : contractDetailValue(detail, key)
