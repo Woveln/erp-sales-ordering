@@ -129,7 +129,10 @@ impl RatioCell {
 fn quantity_group(html: &str, base: &str) -> Option<HashMap<String, RatioCell>> {
     let page = Html::parse_document(html);
     let tables = Selector::parse("table").ok()?;
-    let rows = Selector::parse(":scope > tr, :scope > tbody > tr, :scope > thead > tr").ok()?;
+    let rows = Selector::parse(
+        ":scope > tr, :scope > tbody > tr, :scope > thead > tr, :scope > tfoot > tr",
+    )
+    .ok()?;
     let mut group = None;
     for table in page.select(&tables) {
         let mut entries = table.select(&rows).map(cells);
@@ -346,6 +349,19 @@ mod tests {
             let valid = page.replace("2<font>10箱</font>", text);
             assert_eq!(converted(&valid, "箱").as_deref(), Some("6"));
         }
+    }
+
+    #[test]
+    fn page_parser_rejects_duplicate_unit_in_tfoot() {
+        let rows = "<tr><td>单位分组<td>单位<td>换算比例</tr>
+                    <tr><td>数量组<td>箱<td>1</tr>
+                    <tr><td>数量组<td>件<td>2箱</tr>";
+        let group = quantity_group(&format!("<table>{rows}</table>"), "箱").unwrap();
+        let ratio = group["件"].number_for("箱").unwrap();
+        assert_eq!(multiply(ratio, 3).as_deref(), Some("6"));
+
+        let footer = "<tfoot><tr><td>数量组<td>件<td>9箱</tr></tfoot>";
+        assert!(quantity_group(&format!("<table>{rows}{footer}</table>"), "箱").is_none());
     }
 
     #[test]

@@ -248,7 +248,7 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 - `deferred_invoice_status`：延后开票时使用的开票计划。`deferred_invoice_mode` 可单独覆盖延后时的开票类型。
 - `detail_total`、`detail_price`、可选 `detail_unit`、`contract_list_json_text`：详情响应字段及明细传输格式。旧配置中的 `detail_tax_rate` 被忽略，不再用于写入或回读。智邦升级后详情明细的 `Unit` 变成单位 ID、单位名称在 `UnitName`，`detail_unit` 应配置 `UnitName`（内置默认已从 `Unit` 改为 `UnitName`）：未配置或配置为默认 `UnitName` 时读 `UnitName`——该键已存在且为字符串时只读它（空串/纯空白直接判不一致返回 409，不回退）；仅当该键缺失或为非字符串（`null`/数字等）且旧实例只有 `Unit` 文本时才回退 `Unit`，不再混入发送侧键 `productUnitName`。显式配置其它自定义键（例如 `SalesUnitLabel`，或旧部署的 `Unit`）时**只读该配置键**：键缺失、`null`、非字符串、空串或纯空白都会让合同提交返回 409「智邦合同商品、单位、数量、单价、票据类型或搭赠备注与订单不一致」，不会回退到 `UnitName` / `productUnitName` / `Unit`；因此升级后的实例不要把 `detail_unit` 继续配成 `Unit`（`Unit` 是单位 ID，会与提交的单位名称不符）。发送侧、回查核对与明细补写配对共用同一套读取口径。
 
-配置校验分两条路径，不要混读：环境变量 `ZHIBANG_CONTRACT_WRITE` 和启动时从数据库读出的旧覆盖值都走**启动加载**，即使旧配置配了返利/运费等 Bridge 补写列却没把 `business_type` 映射到 4102，服务也会正常启动——日志打印中文告警、整批 Bridge 明细补写被跳过，合同预览/订单落降级 `detail_field` 告警，桥接列状态显示「未补写」，管理员仍能进入设置页修复。**只有「系统管理 → 智邦设置 → 智邦高级设置」的保存接口**才严格校验，同一份缺前置条件的配置会返回 400 并被拒绝保存，必须补齐 `detail_fields.business_type` 后才能保存。因此升级前已有的环境变量或数据库旧配置不会把服务挡在启动之外，重复预览同一条降级告警也只保留一条。
+配置校验分两条路径，不要混读：环境变量 `ZHIBANG_CONTRACT_WRITE` 和启动时从数据库读出的旧覆盖值都走**启动加载**。对既有返利/运费等 Bridge 补写列，若缺少 `business_type` 到 4102 的映射，服务仍会启动并打印中文告警；整批补写会跳过，合同预览/订单记录降级 `detail_field` 告警，管理员可进入设置页修复。**常用单位数量 4637 是例外**：启用后要求 `business_type` 映射、4637 固定映射及商品 `product_id=ord`、`unit_id=unitjb`、`unit_names=units` 映射；任一缺失或错误都会使启动配置校验失败，以免该字段静默失效。**「系统管理 → 智邦设置 → 智邦高级设置」的保存接口**也会严格校验，缺少前置条件时返回 400。因而旧环境变量或数据库配置若启用了 4637 但映射不完整，须先修正配置才能启动；一般旧 Bridge 列配置的启动兼容行为不变。
 
 原点实例的 `detail_fields` 示例（要写七列桥接明细 + 业务类型时显式加入下列键；出厂默认只有 `points` 与 `business_type`，改为其他实例时逐个核对键名；七列桥接明细只走 Bridge，不会进 contract/add）：
 
@@ -279,10 +279,10 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 此列默认关闭。启用前确认目标实例的合同明细有数值列 `sysIcusIInheritIdIidI4637`，详情可按明细 `Id` 回读。使用具备以下能力的 Bridge（已核对 2.0.5）并确认 `/healthz` 的 `contract_save.configured=true`。
 
 1. 在「系统管理 → 智邦设置 → 智邦高级设置」核对 `ZHIBANG_CATALOG_FIELDS` 中的 `product_id=ord`、`unit_id=unitjb`、`unit_names=units`，保留原有单位价格等映射。`unitjb` 来自商品列表，指向数量组基本单位。
-2. 在现有 `ZHIBANG_CONTRACT_WRITE` 的 `detail_fields` 内加入 `"base_quantity": "sysIcusIInheritIdIidI4637"`，并保留 `"business_type": "sysIcusIInheritIdIidI4102"`。保存后重启服务。通过环境变量配置时也要合并到完整 JSON，并核对是否有数据库覆盖值。显式启用 4637 后，启动和保存都会校验这些映射。
+2. 在现有 `ZHIBANG_CONTRACT_WRITE` 的 `detail_fields` 内加入 `"base_quantity": "sysIcusIInheritIdIidI4637"`，并保留 `"business_type": "sysIcusIInheritIdIidI4102"`。保存后重启服务。通过环境变量配置时也要合并到完整 JSON，并核对是否有数据库覆盖值。显式启用 4637 后，启动和保存都会校验这些映射；环境变量/数据库覆盖若不满足条件，服务不会以该配置启动。
 3. 试算含不同商品、同商品多单位和赠品的订单，核对各行合同明细预览。基本单位直接取本行数量。异单位通过 Bridge `GET /v1/raw` 读取 `/SYSA/product/content.asp?ord=商品ord` 的数量组，每次试算或提交每种商品最多读取一次。原数量乘本商品该单位对应的基本单位数，按十进制计算。单位或比例缺失、重复、目标单位不符或数值无效时，先修正智邦商品档案再试算。
 
-合同回查成功后，由 `POST /v1/contracts/{ord}/detail-fields` 按明细 ID 向 `fields` 写入不带单位的十进制字符串。需要写入 4637 的订单若补写失败（含 Bridge 未配置补写账号）、Bridge 报告跳过此列、合同详情 `Data.contractlist` 同一 ID 的商品、单位或数量发生变化，或 4637 回读缺失、为空或与快照数值不符，系统返回 409 并暂停关联。按原单号核查后在原订单重试，已提交的合同只回查和补写。若目标实例会截断小数，先确认其字段精度。
+合同回查成功后，由 `POST /v1/contracts/{ord}/detail-fields` 按明细 ID 向 `fields` 写入不带单位的十进制字符串。需要写入 4637 的订单若补写失败（含 Bridge 未配置补写账号）、Bridge 报告跳过此列、合同详情 `Data.contractlist` 同一 ID 的商品、单位或数量发生变化，或 4637 回读缺失、为空或与快照数值不符，系统返回 409 并暂停关联。按原单号核查后在原订单重试，已提交的合同只回查和补写。该 409 严格校验是 4637 的例外；其他一般 Bridge 补写列仍按前述规则告警后关联。若目标实例会截断小数，先确认其字段精度。
 
 历史订单没有此快照值时会提示并跳过 4637。停用前先处理已留存该值的待审核、待核对订单，再删除 `base_quantity` 映射并重启。映射被移除后，这类未完成订单需要恢复映射才可继续写入。
 
