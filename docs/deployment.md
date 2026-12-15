@@ -4,7 +4,7 @@
 
 ## 1. 部署前准备
 
-- 使用 GitHub 私有仓库指定的交付提交，准备 Go 1.26 或更新版本、GCC 等 C 编译器（`go-sqlite3` 需要 CGO）、Node.js 22、npm、curl 及 SQLite 命令行。生产容器使用 Ubuntu 24.04 和 glibc；Node.js 和编译工具可装在构建机。
+- 使用 GitHub 私有仓库指定的交付提交，在原生 Linux x86_64 构建机准备固定版本 Go（`.go-version`，当前 1.26.11）、musl 开发工具链（`scripts/toolchain.env`，当前 musl 1.2.4-2）、GCC（竞态测试用）、binutils（`readelf`）、Node.js（`.node-version`，当前 22.24.0）、npm、curl 及 SQLite 命令行；`go-sqlite3` 需要 CGO。生产容器使用固定 digest 的 Ubuntu 24.04 用户空间（CA、时区、curl 与 shell 运维能力），业务程序是静态 musl ELF，运行时不依赖 glibc；Node.js 和编译工具只装在构建机，不进入运行镜像。构建前运行 `scripts/check-toolchain.sh` 核对版本与 `libc.a` 摘要。
 - 确认部署主机能访问真实智邦实例。使用获授权的智邦账号验证每个岗位的客户和商品可见范围。智邦链路优先使用 HTTPS。智邦只提供 HTTP 时，将该链路留在受控内网。开单入口使用 HTTPS。
 - 向智邦管理员取得真实客户和产品列表响应中的 `source.table.cols[].id` 样本。需要核实商品实际成交价和单位，并确认合同明细如何接收单据票据类型。商品税率不从商品档案读取。模拟服务字段 ID 仅适用于模拟联调。
 - 定义业务使用者、入口认证、数据库备份和恢复责任。普通员工可录入和撤回本人未审核订单。审核员与财务通过岗位配置授权，历史订单也按可见客户范围查询。
@@ -15,12 +15,15 @@
 
 ```bash
 (cd web && npm ci --no-audit --no-fund && node build.mjs)
-CGO_ENABLED=1 go build -mod=readonly -trimpath \
-  -ldflags "-X main.version=$(cat VERSION)" -o target/sales-go ./cmd/sales
+GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=1 CC=musl-gcc GOTOOLCHAIN=local \
+  go build -mod=readonly -trimpath -tags netgo \
+  -ldflags "-linkmode external -extldflags -static -X main.version=$(cat VERSION)" \
+  -o target/sales-go ./cmd/sales
+bash scripts/check-static-elf.sh target/sales-go
 target/sales-go --version
 ```
 
-生成的前端位于 `web/dist`，受控手册与手册原图位于 `web/private`，两者都须与同版本二进制一同交付。版本号以根目录 `VERSION` 为唯一来源，`target/sales-go --version` 应与交付版本一致。如需在检出目录直接运行，用 `target/sales-go --mode zhibang --port 3000 --data-root /var/lib/sales-ordering --bind 0.0.0.0 --insecure-http`。正式托管仍建议按本节安装发布包后交给 systemd。
+上述命令与 `scripts/ci-go.sh`、官方 Runner 的发布构建参数一致；`check-static-elf.sh` 确认产物为 ELF64 x86-64 且无动态解释器和动态库依赖。macOS/Windows 上为本地演示构建的原生动态程序不用于生产交付。生成的前端位于 `web/dist`，受控手册与手册原图位于 `web/private`，两者都须与同版本二进制一同交付。版本号以根目录 `VERSION` 为唯一来源，`target/sales-go --version` 应与交付版本一致。如需在检出目录直接运行，用 `target/sales-go --mode zhibang --port 3000 --data-root /var/lib/sales-ordering --bind 0.0.0.0 --insecure-http`。正式托管仍建议按本节安装发布包后交给 systemd。
 
 在目标机创建用户并安装本次发行文件：
 
@@ -408,4 +411,4 @@ ZB_SAVE_PASSWORD=<密码>
 scripts/ci.sh
 ```
 
-脚本依次构建前端，检查 Chromium 86 产物、手册包、前端查询串与页面 SSR 冒烟、发布标签、mock 单测，再运行 `scripts/ci-go.sh`：以真实 VCS 修订和干净标记构建原生 Go 二进制，核对版本和入口包，执行 gofmt、模块校验、vet、竞态测试、旧库升级和强制三层回归。需要本地 Bridge 二进制时设置 `MOCK_TEST_BRIDGE_BIN`；官方 Runner 从固定 digest 镜像提取。随后运行 `scripts/go-image.sh` 可构建隔离的 `linux/amd64` 镜像、核对内外二进制 SHA-256、执行容器烟测与 24→25 升级。Rust 冻结对照只作为离线审计工具，不在此门禁中。
+脚本依次构建前端，检查 Chromium 86 产物、手册包、前端查询串与页面 SSR 冒烟、发布标签、mock 单测，再运行 `scripts/ci-go.sh`：校验原生 Linux x86_64、固定 Go/Node/musl 工具链和 `libc.a` 摘要，以真实 VCS 修订和干净标记构建唯一静态 musl 候选（`-tags netgo`、`-linkmode external -extldflags -static`），核对版本、入口包、buildinfo、无 `-lsqlite3` 与静态 ELF，执行 gofmt、模块校验、vet、GCC 竞态测试、musl 静态非竞态测试、旧库升级和强制三层回归。需要本地 Bridge 二进制时设置 `MOCK_TEST_BRIDGE_BIN`；官方 Runner 从固定 digest 镜像提取。随后运行 `scripts/go-image.sh` 可用同一二进制构建隔离的 `linux/amd64` 镜像、核对内外程序 SHA-256/buildinfo、镜像内无构建工具链，并执行容器烟测、故障对照与 24→25 升级烟测，同时保留 `target/verified.tar` 及摘要供复核。之后在原生 amd64 上运行 `scripts/runtime-network-check.sh sales-ordering:verified`（netgo DNS、HTTPS CA/主机名、时区与随机数）和 `scripts/runtime-compat.sh sales-ordering:verified`（旧正式镜像 clone3=EPERM 负控、ENOSYS 对照、实际 errno、候选受限启动、并发与重启）；macOS、arm64 或模拟架构不能作为运行时兼容通过依据。Rust 冻结对照只作为离线审计工具，不在此门禁中。
