@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -129,12 +131,81 @@ func UUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", value[:4], value[4:6], value[6:8], value[8:10], value[10:])
 }
 func Body(req *http.Request, dest any) error {
+	if err := jsonContent(req); err != nil {
+		return err
+	}
 	data, err := io.ReadAll(io.LimitReader(req.Body, 2<<20+1))
 	if err != nil || len(data) > 2<<20 {
 		return Fail(413, "Failed to buffer the request body: length limit exceeded")
 	}
 	if err := Decode(data, dest); err != nil {
+		if !json.Valid(data) {
+			return malformedJSON(data, err)
+		}
 		return Fail(422, "Failed to deserialize the JSON body into the target type: "+err.Error())
+	}
+	return requiredJSON(req, data)
+}
+
+func jsonContent(req *http.Request) error {
+	kind, _, _ := mime.ParseMediaType(req.Header.Get("Content-Type"))
+	if kind != "application/json" && !(strings.HasPrefix(kind, "application/") && strings.HasSuffix(kind, "+json")) {
+		return Fail(415, "Expected request with `Content-Type: application/json`")
+	}
+	return nil
+}
+
+const syntaxPrefix = "Failed to parse the request body as JSON: "
+
+func jsonPosition(data []byte) string {
+	return fmt.Sprintf(" at line %d column %d", bytes.Count(data, []byte("\n"))+1, len(data)-bytes.LastIndexByte(data, '\n')-1)
+}
+
+func malformedJSON(data []byte, err error) error {
+	message := "expected value"
+	var syntax *json.SyntaxError
+	if errors.As(err, &syntax) {
+		data = data[:syntax.Offset]
+		if strings.Contains(err.Error(), "beginning of object key string") {
+			message = "key must be a string"
+		}
+	} else if err == io.ErrUnexpectedEOF || err == io.EOF {
+		message = "EOF while parsing a value"
+		if bytes.HasSuffix(bytes.TrimSpace(data), []byte("{")) {
+			message = "EOF while parsing an object"
+		}
+	}
+	return Fail(400, syntaxPrefix+message+jsonPosition(data))
+}
+
+func requiredJSON(req *http.Request, data []byte) error {
+	var fields string
+	switch req.Pattern {
+	case "POST /api/auth/login":
+		fields = "username password"
+	case "POST /api/quote", "POST /api/orders", "POST /api/sales-contracts":
+		fields = "request_id customer_id items"
+	case "POST /api/orders/{id}/resubmit":
+		fields = "return_revision input"
+	case "PUT /api/order-drafts/{id}":
+		fields = "draft"
+	case "POST /api/personnel/accounts":
+		fields = "role username"
+	case "POST /api/personnel/accounts/{username}/password":
+		fields = "password"
+	case "POST /api/admin/members", "DELETE /api/admin/members":
+		fields = "username"
+	default:
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return Fail(422, err.Error())
+	}
+	for _, field := range strings.Fields(fields) {
+		if obj[field] == nil || string(obj[field]) == "null" {
+			return Fail(422, "Failed to deserialize the JSON body into the target type: missing field `"+field+"`"+jsonPosition(bytes.TrimRight(data, " \t\r\n")))
+		}
 	}
 	return nil
 }

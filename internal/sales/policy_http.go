@@ -110,6 +110,9 @@ const (
 )
 
 func policyBody(req *http.Request, dest any, mode policyBodyMode) error {
+	if err := jsonContent(req); err != nil {
+		return err
+	}
 	data, err := io.ReadAll(io.LimitReader(req.Body, 2<<20+1))
 	if err != nil || len(data) > 2<<20 {
 		return Fail(413, "Failed to buffer the request body: length limit exceeded")

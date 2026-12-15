@@ -90,6 +90,7 @@ func TestPolicyLateFailureRollsBackAndConcurrentSave(t *testing.T) {
 	for range 2 {
 		go func() {
 			req := httptest.NewRequest("PUT", path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
 			req.SetPathValue("customer_id", "100")
 			<-start
 			results <- save(httptest.NewRecorder(), req, policyAdmin())
@@ -115,6 +116,7 @@ func TestPolicyLateFailureRollsBackAndConcurrentSave(t *testing.T) {
 func policyCall(t *testing.T, handler Handler, method, path string, pathValues map[string]string, body string) (int, Object) {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
 	for name, value := range pathValues {
 		req.SetPathValue(name, value)
 	}

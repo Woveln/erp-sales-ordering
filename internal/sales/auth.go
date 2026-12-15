@@ -236,7 +236,7 @@ func (app *App) protect(pattern string, handler Handler) http.HandlerFunc {
 			delete(app.Auth.sessions, sessionID(req))
 			app.Auth.mu.Unlock()
 		}
-		if failure.Status == 422 || failure.Status == 413 || failure.Status == 415 {
+		if failure.Status == 422 || failure.Status == 413 || failure.Status == 415 || strings.HasPrefix(failure.Message, syntaxPrefix) {
 			writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			writer.WriteHeader(failure.Status)
 			writer.Write([]byte(failure.Message))

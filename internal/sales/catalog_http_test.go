@@ -39,6 +39,7 @@ func catalogFixture(test *testing.T, handler http.HandlerFunc) (*catalogService,
 func catalogHTTP(test *testing.T, routes Routes, user Identity, method, path, body string, status int) any {
 	test.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
 	writer := httptest.NewRecorder()
 	err := routes[method+" "+req.URL.Path](writer, req, user)
 	if status != 200 {

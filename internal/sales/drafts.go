@@ -3,7 +3,10 @@ package sales
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -19,6 +22,33 @@ type draftBody struct {
 	Remark       string       `json:"remark"`
 	Items        []orderItem  `json:"items"`
 	Terms        *manualTerms `json:"manual_terms,omitempty"`
+}
+
+func (draft *draftBody) UnmarshalJSON(data []byte) error {
+	type fields draftBody
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for _, key := range []string{"customer_name", "address", "remark", "items"} {
+		if raw[key] == nil || string(raw[key]) == "null" {
+			return fmt.Errorf("draft: missing field `%s`", key)
+		}
+	}
+	for key := range raw {
+		switch key {
+		case "order_number", "header", "customer_id", "customer_name", "address", "delivery_method", "freight_mode", "logistics_company", "remark", "items", "manual_terms":
+		default:
+			return fmt.Errorf("draft: unknown field `%s`", key)
+		}
+	}
+	if err := Decode(data, (*fields)(draft)); err != nil {
+		return err
+	}
+	if draft.Delivery != nil && !slices.Contains([]string{"delivery", "pickup"}, *draft.Delivery) {
+		return fmt.Errorf("draft.delivery_method: unknown variant `%s`", *draft.Delivery)
+	}
+	return nil
 }
 
 func (draft draftBody) validate() error {
@@ -100,6 +130,9 @@ func (app *App) saveDraft(writer http.ResponseWriter, req *http.Request, user Id
 	}
 	if err := Body(req, &input); err != nil {
 		return err
+	}
+	if input.Revision != nil && !uuidPattern.MatchString(*input.Revision) {
+		return Fail(422, "草稿版本无效")
 	}
 	draft := input.Draft
 	draft.Header.defaults()

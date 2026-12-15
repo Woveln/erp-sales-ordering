@@ -35,8 +35,53 @@ func scanOrder(row scanner) (Object, error) {
 	if Decode([]byte(Str(order["snapshot"])), &snapshot) != nil || snapshot == nil {
 		return nil, Fail(500, "订单数据无法读取")
 	}
+	if err := snapshotDefaults(snapshot); err != nil {
+		return nil, err
+	}
 	order["snapshot"] = snapshot
 	return order, nil
+}
+
+func snapshotDefaults(snapshot Object) error {
+	var header orderHeader
+	if err := Decode([]byte(jsonText(snapshot["header"])), &header); err != nil {
+		return Fail(500, "订单数据无法读取")
+	}
+	header.defaults()
+	snapshot["header"] = toObject(header)
+	for _, key := range []string{"discount_cents", "freight_cents"} {
+		if snapshot[key] == nil {
+			snapshot[key] = int64(0)
+		}
+	}
+	if snapshot["rebate_cents"] == nil {
+		snapshot["rebate_cents"] = nil
+	}
+	for _, line := range Objects(snapshot["lines"]) {
+		if line == nil {
+			return Fail(500, "订单数据无法读取")
+		}
+		delete(line, "contract_detail")
+		for _, key := range []string{"policy", "source_product_id"} {
+			if line[key] == nil {
+				line[key] = nil
+			}
+		}
+		for _, key := range []string{"auxiliary_quantity", "warehouse", "storage_location", "outbound_method", "note"} {
+			if line[key] == nil {
+				line[key] = ""
+			}
+		}
+		for _, key := range []string{"discount_cents", "points", "freight_cents"} {
+			if line[key] == nil {
+				line[key] = int64(0)
+			}
+		}
+		if line["freight_source"] == nil {
+			line["freight_source"] = "none"
+		}
+	}
+	return nil
 }
 
 type orderReader interface {

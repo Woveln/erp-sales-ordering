@@ -82,6 +82,20 @@ type manualTerms struct {
 	Prices []manualPrice `json:"prices"`
 	Gifts  []manualGift  `json:"gifts"`
 }
+
+func (terms *manualTerms) UnmarshalJSON(data []byte) error {
+	type fields manualTerms
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode((*fields)(terms)); err != nil {
+		return err
+	}
+	if terms.Prices == nil || terms.Gifts == nil {
+		return fmt.Errorf("manual_terms requires prices and gifts")
+	}
+	return nil
+}
+
 type draftRef struct {
 	ID       string `json:"id"`
 	Revision string `json:"revision"`
