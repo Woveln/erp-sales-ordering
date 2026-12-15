@@ -16,6 +16,10 @@ func policyRows(ctx context.Context, db policyDB, query string, args ...any) ([]
 	if err != nil {
 		return nil, err
 	}
+	return policyScanRows(rows)
+}
+
+func policyScanRows(rows *sql.Rows) ([]Object, error) {
 	defer rows.Close()
 	columns, err := rows.Columns()
 	if err != nil {

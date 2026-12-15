@@ -2,10 +2,15 @@ package sales
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"slices"
 	"strings"
 )
+
+const policyOverviewRebateQuery = policyRebateQuery + `WHERE r.scope IN ('customer_all','customer_product') AND r.customer_id IS NOT NULL
+ ORDER BY r.customer_id,CASE r.scope WHEN 'customer_all' THEN 0 ELSE 1 END,r.product_id,r.type_id,COALESCE(r.unit_id,0),r.id`
+const policyOverviewGiftQuery = policyGiftQuery + `WHERE scope='customer' AND customer_id IS NOT NULL ORDER BY customer_id,product_id,id`
 
 type policyOverviewDirectory struct {
 	customers map[int64]policyOverviewCustomer
@@ -161,17 +166,84 @@ func policyOverviewTypeFields(row Object) {
 	row["type_missing"] = true
 }
 
+func policyOverviewTiers(row Object) ([]Object, bool) {
+	raw := row["tiers_json"]
+	delete(row, "tiers_json")
+	text, ok := raw.(string)
+	trimmed := strings.TrimSpace(text)
+	if !ok || !strings.HasPrefix(trimmed, "[") {
+		return []Object{}, true
+	}
+	var tiers []*policyTier
+	if err := Decode([]byte(trimmed), &tiers); err != nil {
+		return []Object{}, true
+	}
+	result := make([]Object, len(tiers))
+	for index, tier := range tiers {
+		if tier == nil {
+			return []Object{}, true
+		}
+		value := Object{"buy_quantity": tier.BuyQuantity, "gift_product_id": tier.GiftProductID, "gift_quantity": tier.GiftQuantity, "label": tier.Label, "repeat": tier.Repeat, "max_uses": tier.MaxUses, "buy_unit_id": tier.BuyUnitID, "gift_unit_id": tier.GiftUnitID}
+		if tier.Split != nil {
+			value["split"] = tier.Split
+		}
+		result[index] = value
+	}
+	return result, false
+}
+
+func policyOverviewRuleRows(ctx context.Context, db *sql.DB) ([]Object, []Object, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer conn.Close()
+	rebateStatement, err := conn.PrepareContext(ctx, policyOverviewRebateQuery)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rebateStatement.Close()
+	giftStatement, err := conn.PrepareContext(ctx, policyOverviewGiftQuery)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer giftStatement.Close()
+	if _, err = conn.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+		return nil, nil, err
+	}
+	rolledBack := false
+	defer func() {
+		if !rolledBack {
+			conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	rebates, err := policyOverviewStmtRows(ctx, rebateStatement)
+	if err != nil {
+		return nil, nil, err
+	}
+	gifts, err := policyOverviewStmtRows(ctx, giftStatement)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err = conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		return nil, nil, err
+	}
+	rolledBack = true
+	return rebates, gifts, nil
+}
+
+func policyOverviewStmtRows(ctx context.Context, statement *sql.Stmt) ([]Object, error) {
+	rows, err := statement.QueryContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return policyScanRows(rows)
+}
+
 func (service *policyService) customerPolicyOverview(writer http.ResponseWriter, req *http.Request, user Identity) error {
 	writer.Header().Set("Cache-Control", "no-store")
 	ctx := req.Context()
-	rebates, err := policyRuleRows(ctx, service.app.DB, false,
-		`WHERE r.scope IN ('customer_all','customer_product') AND r.customer_id IS NOT NULL
-		 ORDER BY r.customer_id,CASE r.scope WHEN 'customer_all' THEN 0 ELSE 1 END,r.product_id,r.type_id,COALESCE(r.unit_id,0),r.id`)
-	if err != nil {
-		return err
-	}
-	gifts, err := policyRuleRows(ctx, service.app.DB, true,
-		`WHERE scope='customer' AND customer_id IS NOT NULL ORDER BY customer_id,product_id,id`)
+	rebates, gifts, err := policyOverviewRuleRows(ctx, service.app.DB)
 	if err != nil {
 		return err
 	}
@@ -213,7 +285,9 @@ func (service *policyService) customerPolicyOverview(writer http.ResponseWriter,
 		row["customer_name"] = customer.name
 		productName, productCode, product, productMissing := policyOverviewProductFields(directory, row["product_id"])
 		row["product_name"], row["product_code"], row["product_missing"] = productName, productCode, productMissing
-		for _, tier := range Objects(row["tiers"]) {
+		tiers, invalid := policyOverviewTiers(row)
+		row["tiers"], row["tiers_invalid"] = tiers, invalid
+		for _, tier := range tiers {
 			buyName, buyMissing := policyOverviewUnitFields(tier["buy_unit_id"], product.units)
 			tier["buy_unit_name"], tier["buy_unit_name_missing"] = buyName, buyMissing
 			giftName, giftCode, giftProduct, giftMissing := policyOverviewProductFields(directory, tier["gift_product_id"])
