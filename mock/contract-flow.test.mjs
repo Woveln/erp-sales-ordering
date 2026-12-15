@@ -971,6 +971,18 @@ test('base quantities round-trip through Bridge with ordinary decimal text', {
     { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
   assert.deepEqual(detail.contractlist.map(row => [row.num1, row[field]]), [[2, '2'], [3, '2.123456789123000001']])
 
+  const packs = { ...input, request_id: randomUUID(), remark: '', items: [{ product_id: 3, quantity: 200, unit_id: 369 }] }
+  const preview = await api('/quote', packs)
+  assert.equal(preview.lines[0].contract_detail.base_quantity, '10')
+  assert.equal(preview.total_cents, 20000)
+  const created = await api('/orders', { ...packs, expected: preview })
+  const converted = created.snapshot.lines[0]
+  assert.deepEqual([converted.quantity, converted.unit, converted.base_quantity, converted.base_unit_name], [200, '包', '10', '件'])
+  const approved = await api(`/orders/${created.order.id}/actions`, 'approve')
+  const saved = (await ok(mock, paths.contractDetail,
+    { ord: Number(approved.order.zhibang_id) }, detailAuthHeader(auth))).body.Data
+  assert.deepEqual(saved.contractlist.map(row => [row.num1, row[field]]), [[200, '10']])
+
   const missingColumn = { ...input, request_id: randomUUID(), remark: 'MOCK-SKIP-4637' }
   const expected = await api('/quote', missingColumn)
   const { order: pending } = await api('/orders', { ...missingColumn, expected })

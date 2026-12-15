@@ -345,10 +345,14 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     if (path === '/health' && method === 'GET') return reply(200, { status: 'ok', service: 'zhibang-mock' })
 
     if (path.toLowerCase() === '/sysa/product/content.asp' && method === 'GET') {
-      if (query.get('ord') !== '1') return rawReply('<script>alert("商品不存在")</script>')
-      return rawReply('<table><tr><td>单位分组</td><td>单位</td><td>换算比例</td></tr>' +
-        '<tr><td>数量组</td><td>箱</td><td>1.000000</td></tr>' +
-        '<tr><td>数量组</td><td>件</td><td><div>0.707818929707666667<font> 箱</font></div></td></tr></table>')
+      const units = new Map([
+        ['1', [['箱', '1.000000', '是'], ['件', '<div>0.707818929707666667<font> 箱</font></div>', '']]],
+        ['2', [['箱', '1.000000', '']]],
+        ['3', [['箱', '1.000000', ''], ['包', '0.050000 箱', ''], ['件', '1.000000 箱', '是']]],
+      ]).get(query.get('ord'))
+      if (!units) return rawReply('<script>alert("商品不存在")</script>')
+      return rawReply('<table><tr><td>单位分组</td><td>单位</td><td>换算比例</td><td>采购主单位</td><td>停用</td></tr>' +
+        units.map(([unit, ratio, main]) => `<tr><td>数量组</td><td>${unit}</td><td>${ratio}</td><td>${main}</td><td></td></tr>`).join('') + '</table>')
     }
 
     // 老版 WebForms 登录：Bridge 用 ZB_SAVE_USER/ZB_SAVE_PASSWORD 建立独立的 UI 会话。
@@ -461,6 +465,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
             // 商品 1 提供箱/件两个销售单位，价格分别为橣档价与按件价，供单位下拉与单位计价用例使用。
             const unitNames = p.id === 1 ? { [unitId]: '箱', 6: '件' } : { [unitId]: '箱' }
             const unitPriceMap = p.id === 1 ? { [unitId]: price, 6: 9.2 } : { [unitId]: price }
+            if (p.id === 3) {
+              Object.assign(unitNames, { 368: '件', 369: '包' })
+              Object.assign(unitPriceMap, { 368: price, 369: 1 })
+            }
             return [p.id, p.code, p.name, p.model, '箱', price,
               p.id === 2 ? 2 : 1, p.id === 2 ? 2 : 1, p.stock, p.auxiliary_unit, p.freight,
               unitId, JSON.stringify(unitNames), JSON.stringify(unitPriceMap), p.id]
