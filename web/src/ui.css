@@ -1140,15 +1140,16 @@
 .policy-grid-toolbar p { margin: 0.25rem 0 0; font-size: 0.8125rem; }
 .policy-grid-scroll { min-inline-size: 0; }
 .policy-grid { table-layout: fixed; }
-.policy-col-unit { width: 23%; }
-.policy-col-rebate { width: 26%; }
+.policy-col-unit { width: 18%; }
+.policy-col-rebate { width: 24%; }
+.policy-col-freight { width: 15%; }
 .policy-grid th, .policy-grid td { padding: 0.375rem var(--card-space); overflow-wrap: anywhere; vertical-align: middle; }
 .policy-grid thead th { text-align: start; white-space: normal; line-height: 1.35; }
 .policy-grid .policy-product-row > td { background: var(--surface-subtle); padding-block: 0.625rem; }
 .policy-product-group + .policy-product-group .policy-product-row > td { border-block-start: 1px solid var(--border); }
 .policy-product-head {
   display: grid;
-  grid-template-columns: minmax(9rem, 1.35fr) minmax(6.5rem, 0.6fr) minmax(8rem, 1fr) minmax(12rem, 1.35fr);
+  grid-template-columns: minmax(9rem, 1.35fr) minmax(8rem, 1fr) minmax(12rem, 1.35fr);
   gap: 0.375rem 0.75rem;
   align-items: center;
 }
@@ -1213,7 +1214,7 @@
   .policy-grid tbody > tr, .policy-grid .policy-product-row > td, .policy-grid-extra > td { display: block; }
   .policy-grid tbody > .policy-unit-row {
     display: grid;
-    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1fr) minmax(0, 1.6fr);
+    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1fr) minmax(0, 1.6fr) minmax(0, 0.65fr);
     padding: 0.5rem var(--card-space);
     gap: 0.375rem 0.625rem;
     border-block-end: 1px solid var(--border);

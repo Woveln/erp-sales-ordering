@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { adoptConfirmText, createFreightRuleList, customerDisplayName, manualRecordRow, productDisplayName,
+import { adoptConfirmText, canAdoptFreight, createFreightRuleList, customerDisplayName, manualRecordRow, productDisplayName,
   recordTimeText, unknownName } from './src/freight-records.js'
 
 import { createPolicyActionGuard, createPolicyEditor, policySnapshot, refreshImportedPolicies } from './src/policy-editor-state.js'
@@ -8,7 +8,19 @@ import { createPolicyActionGuard, createPolicyEditor, policySnapshot, refreshImp
 const money = cents => '¥' + (cents / 100).toFixed(2)
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
-const freightPage = cents => ({ rates: [{ customer_id: 1, product_id: 2, unit_cents: cents }], previous_offset: null, next_offset: null })
+const freightPage = cents => ({ rates: [{ customer_id: 1, product_id: 2, unit_id: 368, revision: 1, unit_cents: cents }], previous_offset: null, next_offset: null })
+
+test('同品分单位定位，旧手填记录缺单位或缺版本不能采纳', () => {
+  const initialPage = freightPage(180)
+  initialPage.rates.push({ ...initialPage.rates[0], unit_id: 369, unit_cents: 9 })
+  const list = createFreightRuleList({ initialPage })
+  assert.equal(list.currentRule({ customer_id: 1, product_id: 2, unit_id: 369 }).unit_cents, 9)
+  assert.equal(list.currentRule({ customer_id: 1, product_id: 2 }), null)
+  assert.equal(canAdoptFreight({ unit_id: null, current_revision: null }), false)
+  assert.equal(canAdoptFreight({ unit_id: 369 }), false)
+  assert.equal(canAdoptFreight({ unit_id: 369, current_revision: null }), true)
+  assert.equal(canAdoptFreight({ unit_id: 369, current_revision: 1 }), true)
+})
 
 test('#25 运费清单用名称显示，缺失时明确「未知客户/商品（ID）」', () => {
   assert.equal(customerDisplayName({ customer_id: 1, customer_name: '禾川商贸（模拟）' }), '禾川商贸（模拟）')
@@ -40,10 +52,10 @@ test('#25 手动录入记录：时间只到分钟，金额与数量缺字段不�
 
 test('#25 「设为规则」二次确认写清客户、商品与金额', () => {
   const text = adoptConfirmText({ id: 9, customer_id: 1, customer_name: '禾川商贸（模拟）',
-    product_id: 2, product_name: '红糖馒头', freight_unit_cents: 120 }, money)
+    product_id: 2, product_name: '红糖馒头', unit_id: 368, unit_name: '包', freight_unit_cents: 120 }, money)
   assert.match(text, /禾川商贸（模拟）/)
   assert.match(text, /红糖馒头/)
-  assert.match(text, /¥1\.20\/单位/)
+  assert.match(text, /每包（368）运费设为 ¥1\.20/)
   assert.match(text, /覆盖/)
 })
 

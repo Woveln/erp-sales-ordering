@@ -112,13 +112,21 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     return () => { active = false }
   }, [open, choice, customerId])
 
+  function resetUnitFreight() {
+    setFreight('')
+    setRuleFreightKnown(false)
+    setRuleFreightCents(null)
+    setRuleFreightSource(null)
+    setPreview({ status: 'idle' })
+  }
+
   function selectUnit(nextUnitId) {
     setUnitId(nextUnitId)
     // 改单位即换成该单位的档案价做初始值；试算回来后单价框仍会同步成这一行的试算默认价。
     const cents = unitPriceOf(product, nextUnitId)
     setTouched(false)
     setBaselineCents(null)
-    setFreight('')
+    resetUnitFreight()
     setPrice(cents == null ? '' : (cents / 100).toFixed(2))
   }
 
@@ -135,8 +143,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     setTouched(plan.touched)
     setBaselineCents(plan.baselineCents)
     // 赠品行不写 manual_terms，也不带手动运费；切过去就清掉手填值，避免留着一个不会生效的数。
-    setFreight('')
-    setPreview({ status: 'idle' })
+    resetUnitFreight()
     setError('')
   }
 
@@ -146,8 +153,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     setPrice(plan.priceText)
     setTouched(plan.touched)
     setBaselineCents(plan.baselineCents)
-    setFreight('')
-    setPreview({ status: 'idle' })
+    resetUnitFreight()
     setError('')
   }
 

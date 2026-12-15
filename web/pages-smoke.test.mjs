@@ -129,11 +129,11 @@ test('P1-1 overlapping new rebate placeholder keeps kind/unit editable while per
 test('P2-1 page preview latch freezes all unified rule inputs, not only the import dialog', () => {
   const html = ui.renderPreviewLockedProductPolicyEditor()
   assert.match(html, /id="rebate-value-0"[^>]*disabled=""/)
-  assert.match(html, /id="policy-freight"[^>]*disabled=""/)
+  assert.match(html, /id="policy-freight-368"[^>]*disabled=""/)
   const row = ui.renderPolicyGridRow({ busy: true, crossUnit: true })
   assert.match(row, /aria-label="红糖馒头 历史单位范围 正常返利（%）"[^>]*disabled=""/)
   assert.match(row, /aria-label="红糖馒头 件 搭赠购买数量"[^>]*disabled=""/)
-  assert.match(row, /aria-label="红糖馒头 每单位运费（元）"[^>]*disabled=""/)
+  assert.match(row, /aria-label="红糖馒头 包 每单位运费（元）"[^>]*disabled=""/)
   assert.match(row, /aria-label="红糖馒头 备注"[^>]*disabled=""/)
 })
 
@@ -147,7 +147,7 @@ test('P1-3 parent import refresh signals auxiliary/general lists without advanci
 
 test('P1-E unknown/error freight never enables input; P2-B disabled/expired fallback copy', () => {
   for (const html of [ui.renderFreightPolicyUnknown(), ui.renderFreightPolicyError()]) {
-    assert.match(html, /id="policy-freight"[^>]*disabled=""/)
+    assert.match(html, /id="policy-freight-368"[^>]*disabled=""/)
   }
   assert.match(ui.renderFreightPolicyError(), /精确运费读取失败/)
   const source = ui.renderPolicySourceSummary()
@@ -332,14 +332,14 @@ test('统一预检显示实际 CSV 行号、各销售单位、有效零、共用
   const html = ui.renderCombinedPolicyReview(examplePreview({ invalid: true, overwrite: false })).replaceAll('<!-- -->', '')
   assert.match(html, /行号.*客户.*销售商品.*销售单位.*返利.*搭赠.*每单位运费.*状态/)
   assert.match(html, /整批不可确认/)
-  assert.match(html, /共核对 4 个规则坐标.*搭赠按组、运费按客户商品计数/)
+  assert.match(html, /共核对 5 个规则坐标.*搭赠按组、运费按客户、商品和销售单位计数/)
   assert.match(html, /<th[^>]*>2<\/th>.*模拟禾川（DEMO-C01）.*包.*¥1\.25 \/ 包.*买 10 包 送 1 包.*¥0\.50.*搭赠买入量.*允许覆盖/)
-  assert.match(html, /<th[^>]*>3<\/th>.*件.*2\.5%（仅 件）.*买 10 件 送 2 件.*¥0\.50/)
+  assert.match(html, /<th[^>]*>3<\/th>.*件.*2\.5%（仅 件）.*买 10 件 送 2 件.*件（12）.*¥1\.80/)
   assert.match(html, /<th[^>]*>5<\/th>.*模拟云岭.*客户名称.*匹配多个档案/)
   assert.doesNotMatch(html, /保留原拆分档位|现有值/)
   const good = ui.renderCombinedPolicyReview(examplePreview(), true).replaceAll('<!-- -->', '')
   assert.match(good, /覆盖选项已变更，请重新预检/)
-  assert.match(good, /<th[^>]*>5<\/th>.*模拟云岭.*<td>—<\/td><td>—<\/td><td><small[^>]*>客户商品共用<\/small>¥0\.00<\/td>/)
+  assert.match(good, /<th[^>]*>5<\/th>.*模拟云岭.*<td>—<\/td><td>—<\/td><td><small[^>]*>包（11）<\/small>¥0\.00<\/td>/)
   const units = examplePreview()
   const gift = units.impacts.find(impact => impact.kind === 'gift')
   gift.new_tiers = gift.new_tiers.map(tier => ({ ...tier, gift_unit_name: '档案赠品单位' }))
@@ -367,7 +367,7 @@ test('同一行显示各类规则的实际适用范围，并点明赠品从异�
   const mainRow = html.match(/<tbody><tr>(.*?)<\/tr>/s)[1]
   assert.match(mainRow, /客户全部商品 · 正常返利<\/small>2% → 0%/)
   assert.match(mainRow, /所有客户<\/small>.*原赠品：模拟杂粮发糕（DEMO-G05） · 盒.*新赠品：模拟荞麦点心（DEMO-P01） · 默认单位.*异品将替换为同品/)
-  assert.match(mainRow, /客户商品共用<\/small>¥0\.50/)
+  assert.match(mainRow, /包（11）<\/small>¥0\.50/)
   assert.match(ui.renderPolicyImport(combinedPolicyKind), /整类留空时保留原值。填写搭赠档位且未指定赠品商品时使用销售商品/)
 })
 
@@ -624,11 +624,11 @@ test('客户配置显示紧凑选择区，复杂商品规则保留共用详情�
 
 test('各卡片保留展开结构，运费分区显示零元且遵守读锁', () => {
   const freight = ui.renderFreightPolicyZero()
-  assert.match(freight, /aria-label="每单位运费".*id="policy-freight"[^>]*value="0.00"/)
-  assert.match(freight, /已保存 ¥0\.00\/单位/)
+  assert.match(freight, /aria-label="每单位运费".*id="policy-freight-368"[^>]*value="0.00"/)
+  assert.match(freight, /已保存 ¥0\.00\/包/)
   assert.match(freight, /<details class="policy-detail-settings"><summary>运费适用说明<\/summary>/)
-  assert.match(ui.renderFreightPolicyUnknown(), /id="policy-freight"[^>]*disabled=""/)
-  assert.match(ui.renderPreviewLockedProductPolicyEditor(), /data-policy-panel="freight"[^>]*hidden="".*id="policy-freight"[^>]*disabled=""/)
+  assert.match(ui.renderFreightPolicyUnknown(), /id="policy-freight-368"[^>]*disabled=""/)
+  assert.match(ui.renderPreviewLockedProductPolicyEditor(), /data-policy-panel="freight"[^>]*hidden="".*id="policy-freight-368"[^>]*disabled=""/)
   assert.match(ui.renderZhibangSettings(), /<details class="card-details"><summary class="card-title">/)
   assert.match(ui.renderOrderEditorPickup(), /<details class="card card-details order-entry-more">/)
 })
@@ -1186,7 +1186,7 @@ test('#30 运费清单有「批量导入」入口，弹窗含模板下载与文�
   assert.match(html, /下载 CSV 模板/)
   assert.match(html, /2\. 选择文件或粘贴内容/)
   assert.match(html, /type="file"/)
-  assert.match(html, /customer_code,customer_name,product_code,product_name,unit_price/)
+  assert.match(html, /customer_code,customer_name,product_code,product_name,unit_name,unit_price/)
   assert.match(html, />预览</)
   // 没有内容时预览按钮禁用，避免空提交。
   assert.match(html, /disabled=""[^>]*>预览</)
@@ -2066,24 +2066,24 @@ test('联合保存：搭赠 #59 防退化与运费折叠口径', () => {
   assert.match(ui.buildPolicyPayload({ productId: 2, drafts: [], gift: brokenSplit,
     giftBaseline: baselineGift }).errors.gift, /拆分数量合计 1 须等于每档赠送数量 2/)
   // 运费：折叠只影响显示；未改/空值不写，明确 0 即使折叠也写有效零价。
-  const freightBase = { unit_cents: 120 }
-  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: false, value: '2.00' },
-    freightBaseline: freightBase }).body.freight, { expected_unit_cents: 120, unit_cents: 200 })
-  assert.equal(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '1.20' },
-    freightBaseline: freightBase }).body.freight, undefined)
-  assert.equal(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '' },
-    freightBaseline: freightBase }).body.freight, undefined)
-  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: false, value: '0' },
-    freightBaseline: { unit_cents: 120 } }).body.freight, { expected_unit_cents: 120, unit_cents: 0 })
-  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: false, value: '0' },
-    freightBaseline: null }).body.freight, { expected_unit_cents: null, unit_cents: 0 })
-  assert.match(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '1.234' },
-    freightBaseline: null }).errors.freight, /最多两位小数/)
+  const freightBase = { 368: { unit_cents: 120, revision: 1 } }
+  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { 368: '2.00' },
+    freightBaseline: freightBase }).body.freights, [{ unit_id: 368, expected_revision: 1, expected_unit_cents: 120, unit_cents: 200 }])
+  assert.equal(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { 368: '1.20' },
+    freightBaseline: freightBase }).body.freights, undefined)
+  assert.equal(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { 368: '' },
+    freightBaseline: freightBase }).body.freights, undefined)
+  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { 368: '0' },
+    freightBaseline: freightBase }).body.freights, [{ unit_id: 368, expected_revision: 1, expected_unit_cents: 120, unit_cents: 0 }])
+  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { 368: '0' },
+    freightBaseline: {} }).body.freights, [{ unit_id: 368, expected_revision: null, expected_unit_cents: null, unit_cents: 0 }])
+  assert.match(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { 368: '1.234' },
+    freightBaseline: {} }).errors['freight:368'], /最多两位小数/)
   // 与后端 0..=1_000_000 分边界对齐。
-  assert.equal(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '10000' },
-    freightBaseline: null }).errors.freight, undefined)
-  assert.match(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { open: true, value: '10000.01' },
-    freightBaseline: null }).errors.freight, /0 至 10000 元/)
+  assert.equal(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { 368: '10000' },
+    freightBaseline: {} }).errors['freight:368'], undefined)
+  assert.match(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { 368: '10000.01' },
+    freightBaseline: {} }).errors['freight:368'], /0 至 10000 元/)
   assert.equal(ui.parseMoneyCents('0'), 0)
   assert.equal(ui.parseMoneyCents('1.2'), 120)
 })
@@ -2109,10 +2109,10 @@ test('联合保存 JSON 契约：expected 显式可空，档位与拆分只发�
     return JSON.parse(JSON.stringify(built.body))
   }
   const created = wire({ productId: 2, drafts: [{ ...ui.blankRebateDraft(), value: '2' }],
-    gift, freight: { value: '1.00' }, freightBaseline: null })
+    gift, freight: { 368: '1.00' }, freightBaseline: {} })
   assert.equal(created.rebates[0].expected, null)
   assert.equal(created.gift.expected, null)
-  assert.deepEqual(created.freight, { expected_unit_cents: null, unit_cents: 100 })
+  assert.deepEqual(created.freights, [{ unit_id: 368, expected_revision: null, expected_unit_cents: null, unit_cents: 100 }])
   assert.deepEqual(created.gift.value.tiers, [{
     buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_unit_id: 369,
     gift_quantity: 2, label: '买十送二（改）', repeat: false, max_uses: null,
@@ -2120,10 +2120,10 @@ test('联合保存 JSON 契约：expected 显式可空，档位与拆分只发�
   }])
   const updated = wire({ productId: 2,
     drafts: [{ ...ui.rebateDraftFromRule(rebateRule), value: '2' }], gift, giftBaseline: giftRule,
-    freight: { value: '1.00' }, freightBaseline: { unit_cents: 0 } })
+    freight: { 368: '1.00' }, freightBaseline: { 368: { unit_cents: 0, revision: 1 } } })
   assert.deepEqual(updated.rebates[0].expected, stamp)
   assert.deepEqual(updated.gift.expected, giftStamp)
-  assert.deepEqual(updated.freight, { expected_unit_cents: 0, unit_cents: 100 })
+  assert.deepEqual(updated.freights, [{ unit_id: 368, expected_revision: 1, expected_unit_cents: 0, unit_cents: 100 }])
   assert.deepEqual(updated.gift.value.tiers, created.gift.value.tiers)
   const deleted = wire({ productId: 2, deleted: [rebateRule], giftDeleted: true, giftBaseline: giftRule })
   assert.deepEqual(deleted.rebates[0], { type_id: 1, unit_id: null, op: 'delete', expected: stamp })
@@ -2187,10 +2187,10 @@ test('商品单位分行，历史范围、共享字段和复杂详情在各自�
   assert.match(row, /红糖馒头.+P002 · 400g.+全部 \/ 任意单位/)
   assert.match(row, /aria-label="红糖馒头 历史单位范围 正常返利（%）"[^>]*value="1.5"/)
   assert.match(row, /买10件送2包/)
-  assert.equal(row.match(/class="policy-unit-row"/g).length, 2)
+  assert.equal(row.match(/class="policy-unit-row"/g).length, 3)
   assert.equal(row.match(/aria-label="保存本商品/g).length, 1)
   assert.equal(row.match(/aria-label="红糖馒头 备注"/g).length, 1)
-  assert.equal(row.match(/aria-label="红糖馒头 每单位运费（元）"/g).length, 1)
+  assert.equal(row.match(/aria-label="红糖馒头 包 每单位运费（元）"/g).length, 1)
   const fresh = ui.renderPolicyGridRow({ unconfigured: true })
   assert.match(fresh, /<option value="368" selected="">包（默认）<\/option>/)
   assert.match(fresh, /正常返利（元\/包）"[^>]*value=""/)
@@ -2206,16 +2206,16 @@ test('商品单位分行，历史范围、共享字段和复杂详情在各自�
   const unitSpecific = ui.renderPolicyGridRow({ unitSpecific: true })
   assert.match(unitSpecific, /包 正常返利（%）/)
   assert.doesNotMatch(unitSpecific, /全部 \/ 任意单位/)
-  const remarkOnly = ui.renderPolicyGridRow({ unconfigured: true, freight: null,
+  const remarkOnly = ui.renderPolicyGridRow({ unconfigured: true, freight: {},
     remark: { customer_id: 1, product_id: 2, remark: '季度结算', version: 'v1' } })
   assert.match(remarkOnly, /<textarea[^>]*aria-label="红糖馒头 备注"[^>]*aria-describedby="contract-remark-hint"[^>]*>季度结算<\/textarea>/)
   assert.match(remarkOnly, /已设备注/)
   assert.doesNotMatch(remarkOnly, /移除空商品/)
   const open = ui.renderPolicyGridRow({ expanded: true, crossUnit: true })
   assert.match(open, /aria-controls="policy-item-2-details"/)
-  assert.doesNotMatch(open, /aria-label="红糖馒头 每单位运费（元）"/)
+  assert.match(open, /aria-label="红糖馒头 包 每单位运费（元）"/)
   assert.match(row, /aria-label="红糖馒头 件 搭赠购买数量"/)
-  assert.match(row, /aria-label="红糖馒头 每单位运费（元）"[^>]*value="0.00"/)
+  assert.match(row, /aria-label="红糖馒头 包 每单位运费（元）"[^>]*value="0.00"/)
   assert.match(ui.renderPolicyGridRow({ complex: true }), /1 条 · 详情/)
   assert.match(ui.renderProductPolicyEditor(null, undefined, []), /<option value="2" selected="">陈列费<\/option>/)
   const entries = ui.customerPolicyEntries({ customerId: 1,
@@ -2345,11 +2345,11 @@ test('联合配置 409/断线逐项核对：已落库、冲突、服务端已删
   assert.equal(ui.policyConflictItems({ drafts: [], deleted: [deleted],
     serverRebates: [{ ...baseline, version: 5 }] })[0].state, 'conflict')
   // 运费：输入 0 且服务端已落库 0 算已保存；服务端仍 120 是冲突。
-  const freightZero = { value: '0', baseline: { unit_cents: 120 }, error: '' }
-  assert.equal(ui.policyConflictItems({ freight: freightZero, freightBaseline: freightZero.baseline,
-    serverFreight: 0 })[0].state, 'saved')
-  assert.equal(ui.policyConflictItems({ freight: freightZero, freightBaseline: freightZero.baseline,
-    serverFreight: 120 })[0].state, 'conflict')
+  const freightZero = { 368: '0' }
+  assert.equal(ui.policyConflictItems({ freight: freightZero, freightBaseline: { 368: { unit_cents: 120, revision: 1 } },
+    serverFreight: { 368: { unit_cents: 0, revision: 2 } } })[0].state, 'saved')
+  assert.equal(ui.policyConflictItems({ freight: freightZero, freightBaseline: { 368: { unit_cents: 120, revision: 1 } },
+    serverFreight: { 368: { unit_cents: 120, revision: 2 } } })[0].state, 'conflict')
   // 搭赠删除：服务端 null 是已落库。
   const giftBase = { id: 21, version: 4, updated_at: '2026-12-01T10:00:00+08:00', no_auto_gift: false,
     enabled: true, starts_on: null, ends_on: null, tiers: [] }
@@ -2390,14 +2390,14 @@ test('新返利行可直接移除，行键单调递增且不复用', () => {
 
 test('折叠运费写零与水合不误标脏；有未保存改动时标题提示', () => {
   const zero = ui.renderFreightPolicyZero()
-  assert.match(zero, /¥0\.00\/单位/)
+  assert.match(zero, /¥0\.00\/包/)
   assert.doesNotMatch(zero, /有未保存的运费改动/)
   const changed = ui.renderFreightPolicyChangedCollapsed()
   assert.match(changed, /有未保存的运费改动，保存时一并提交/)
   assert.match(changed, /2\.00/)
   // 折叠不参与报文判断：输入有效零价就提交。
-  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { value: '0' },
-    freightBaseline: null }).body.freight, { expected_unit_cents: null, unit_cents: 0 })
+  assert.deepEqual(ui.buildPolicyPayload({ productId: 2, drafts: [], freight: { 368: '0' },
+    freightBaseline: {} }).body.freights, [{ unit_id: 368, expected_revision: null, expected_unit_cents: null, unit_cents: 0 }])
 })
 
 test('未配置客户商品搭赠只显示添加入口，不预显空档位错误', () => {

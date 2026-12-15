@@ -18,7 +18,7 @@ export const gift = { id: 301, enabled: true, version: 3, tiers: [{
 }] }
 
 export function renderDetails({ baseline = {}, errors = {}, locked = false, sources = {}, editDraft = noop } = {}) {
-  const state = createPolicyState('70/product/701', 0, { rebates: [], gift: null, freight: null, ...baseline })
+  const state = createPolicyState('70/product/701', 0, { rebates: [], gift: null, freight: {}, ...baseline })
   state.errors = errors
   editDraft(state.draft)
   const editor = { state, diff: diffPolicy(state.baseline, state.draft), edit: noop, reload: noop }
@@ -35,6 +35,6 @@ export function renderRebates() {
 }
 
 export function renderFailedFreight() {
-  return renderToString(<FreightPolicySection value={{ value: '2' }} readStatus="error" error="模拟运费读取失败"
+  return renderToString(<FreightPolicySection value={{ 368: '2' }} readStatus="error" error="模拟运费读取失败"
     onRetry={noop} onChange={noop} onOpenFreightTab={noop} />)
 }

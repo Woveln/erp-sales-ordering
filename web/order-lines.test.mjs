@@ -590,6 +590,30 @@ test('#25 未命中规则给可手填提示，清空回落到规则值与 0', ()
   assert.equal(freightRequestValue(freightInputState({ ruleKnown: true, text: '1.234' })), undefined)
 })
 
+test('无规则的包行可手填 0.09 或 0，清空恢复 0；切到件不沿用包手填值', () => {
+  const product = { id: 3, unit: '件', units: [{ unit_id: 368, name: '件' }, { unit_id: 369, name: '包' }] }
+  const noRule = { ruleUnitCents: 0, ruleKnown: true, ruleSource: 'none', unit: '包' }
+  const item = { product_id: 3, product, unit_id: 369, row_key: 'pkg', quantity: 2 }
+  const nine = freightInputState({ ...noRule, text: '0.09' })
+  assert.equal(nine.hasRule, false)
+  assert.equal(nine.overridden, true)
+  assert.equal(freightRequestValue(nine), 9)
+  assert.match(nine.hint, /没有运费规则.*¥0\.09\/包/)
+  assert.equal(salesItemInput(editSalesLine(item, { freightText: '0.09' })).freight_unit_cents, 9)
+  const zero = freightInputState({ ...noRule, text: '0' })
+  assert.equal(zero.overridden, true)
+  assert.equal(freightRequestValue(zero), 0)
+  assert.equal(salesItemInput(editSalesLine(item, { freightText: '0' })).freight_unit_cents, 0)
+  const blank = freightInputState({ ...noRule, text: '' })
+  assert.equal(blank.cents, 0)
+  assert.equal(blank.overridden, false)
+  assert.equal(freightRequestValue(blank), undefined)
+  const switched = editSalesLine(editSalesLine(item, { freightText: '0.09' }), { unit_id: 368 })
+  assert.equal(switched.freightText, '')
+  assert.equal('freight_unit_cents' in salesItemInput(switched), false)
+  assert.equal(salesItemInput(switched).unit_id, 368)
+})
+
 test('#25 B3 非法运费必须拦住「加入明细」，不能静默按规则价落行', () => {
   const product = { id: 2 }
   const invalid = freightInputState({ ruleUnitCents: 125, ruleKnown: true, ruleSource: 'rule', text: '1.234' })

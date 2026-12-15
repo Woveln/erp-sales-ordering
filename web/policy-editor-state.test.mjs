@@ -9,7 +9,7 @@ const deferred = () => { let resolve, reject; const promise = new Promise((yes, 
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
 const rule = (id = 1, type_id = 1, rate_bps = 100, extras = {}) => ({ id, type_id, customer_id: 1, product_id: 2, unit_id: null,
   rate_bps, per_unit_cents: null, enabled: true, starts_on: null, ends_on: null, version: 1, updated_at: 'v1', ...extras })
-const snapshot = (rebates = [rule()], freight = null, gift = null) => policySnapshot({ rebates, freight, gift })
+const snapshot = (rebates = [rule()], freight = null, gift = null) => policySnapshot({ rebates, freight: freight == null ? {} : { 368: { unit_cents: freight, revision: 1 } }, gift })
 const editValue = (editor, value, index = 0) => editor.edit(D => { D.rebates[index].value = value; return D })
 const setup = async (options = {}) => {
   const e = createPolicyEditor({ contextKey: '1/product/2', read: async () => snapshot(), write: async () => ({}), ...options })
@@ -65,7 +65,7 @@ for (const mode of browserModes) {
       if (path === '/admin/rebate-rules?scope=customer_product') return [rule()]
       if (path === '/admin/gift-rules?scope=customer') return [gift]
       if (path === '/admin/customer-policies/1?product_id=2') return []
-      assert.equal(path, '/admin/freight?customer_id=1&product_id=2')
+      assert.equal(path, '/admin/freight?customer_id=1&product_id=2&offset=0')
       return { rates: [] }
     }, 1, 2, ticket)
     const editor = await setup({ read, write: async body => {
@@ -280,26 +280,26 @@ test('P1-E two reads racing publish only complete latest generation, never overw
   b.resolve(snapshot([rule(1, 1, 300)], 0)); await next
   editValue(e, '7')
   a.resolve(snapshot([rule(1, 1, 100)], 120)); await old
-  assert.equal(e.getSnapshot().draft.rebates[0].value, '7'); assert.equal(e.getSnapshot().baseline.freight, 0)
+  assert.equal(e.getSnapshot().draft.rebates[0].value, '7'); assert.equal(e.getSnapshot().baseline.freight[368].unit_cents, 0)
 })
 
 for (const baseline of [null, 120]) test('P1-E freight ' + baseline + ' -> 0 valid, collapsed state irrelevant, expected explicit', async () => {
   let body
-  const e = await setup({ read: async () => snapshot([], baseline), write: async value => { body = value; return { freight: { unit_cents: 0 } } } })
-  e.edit(D => ({ ...D, freight: { value: '0' } }))
+  const e = await setup({ read: async () => snapshot([], baseline), write: async value => { body = value; return { freights: [{ unit_id: 368, unit_cents: 0, revision: 2 }] } } })
+  e.edit(D => ({ ...D, freight: { 368: '0' } }))
   await e.save()
-  assert.deepEqual(body.freight, { expected_unit_cents: baseline, unit_cents: 0 })
-  assert.equal(e.getSnapshot().baseline.freight, 0); assert.equal(diffPolicy(e.getSnapshot().baseline, e.getSnapshot().draft).dirty, false)
+  assert.deepEqual(body.freights, [{ unit_id: 368, expected_revision: baseline == null ? null : 1, expected_unit_cents: baseline, unit_cents: 0 }])
+  assert.equal(e.getSnapshot().baseline.freight[368].unit_cents, 0); assert.equal(diffPolicy(e.getSnapshot().baseline, e.getSnapshot().draft).dirty, false)
 })
 
 test('P1-E freight unknown value and bad raw input are explicit errors, leave blank never deletes', () => {
   const B = policySnapshot({ rebates: [], freight: undefined }), D = policyDraft(B)
-  D.freight.value = '0'
-  assert.match(diffPolicy(B, D).errors.freight, /尚未读取成功/)
-  B.freight = null
-  for (const raw of ['1.234', 'bad', '-1', '10000.01']) { D.freight.value = raw; assert.ok(diffPolicy(B, D).errors.freight) }
-  B.freight = 120; D.freight.value = ''
-  assert.equal(diffPolicy(B, D).body.freight, undefined)
+  D.freight[368] = '0'
+  assert.match(diffPolicy(B, D).errors['freight:368'], /尚未读取成功/)
+  B.freight = {}
+  for (const raw of ['1.234', 'bad', '-1', '10000.01']) { D.freight[368] = raw; assert.ok(diffPolicy(B, D).errors['freight:368']) }
+  B.freight = { 368: { unit_cents: 120, revision: 1 } }; D.freight[368] = ''
+  assert.equal(diffPolicy(B, D).body.freights, undefined)
   assert.equal(diffPolicy(B, D).dirty, true)
   assert.equal(moneyCents('0'), 0)
 })
