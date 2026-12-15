@@ -224,3 +224,27 @@ func TestAdvancedSettingsHTTP(test *testing.T) {
 	call = demoHTTP(test, app)
 	checkWrite(false)
 }
+
+func TestHTTPExtractorParity(test *testing.T) {
+	call := demoHTTP(test, coreApp(test))
+	for _, sample := range []struct {
+		method, path, body string
+		status             int
+		message, allow     string
+	}{
+		{"GET", "/api/nope", "", 404, "", ""},
+		{"POST", "/api/nope", "", 405, "", "GET,HEAD"},
+		{"DELETE", "/api/orders", "", 405, "", "GET,HEAD,POST"},
+		{"GET", "/api/products?customer_id=x", "", 400, "Failed to deserialize query string: customer_id: invalid digit found in string", ""},
+		{"GET", "/api/order-drafts/x", "", 400, "Invalid URL: Cannot parse `id` with value `x`: UUID parsing failed: invalid character: found `x` at 0", ""},
+		{"POST", "/api/quote", `{"request_id":"bad"}`, 422, deserializePrefix + "request_id: UUID parsing failed: invalid length: found 3 at line 1 column 19", ""},
+		{"POST", "/api/quote", `{"request_id":"00112233445566778899aabbccddeeff","customer_id":1,"items":[]}`, 400, `{"error":"商品明细须为 1 至 100 行"}`, ""},
+		{"POST", "/api/quote", `{"request_id":"00112233-4455-6677-8899-aabbccddeeff","customer_id":1,"items":[{"product_id":1,"quantity":1.5}]}`, 422, deserializePrefix + "items[0].quantity: invalid type: floating point `1.5`, expected i64 at line 1 column 108", ""},
+	} {
+		response := call(sample.method, sample.path, sample.body, sample.status)
+		if response.Body.String() != sample.message || response.Header().Get("Allow") != sample.allow {
+			test.Errorf("%s: %s %s", sample.path, response.Body.String(), response.Header().Get("Allow"))
+		}
+	}
+	call("HEAD", "/api/admin/rebate-types", "", 200)
+}

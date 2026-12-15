@@ -147,6 +147,9 @@ func (service *catalogService) request(ctx context.Context, base, method, path, 
 	}
 	response, err := service.client.Do(req)
 	unreachable := catalogUpstream("无法连接智邦、查询超时或响应超限")
+	if path == catalogProbe {
+		unreachable = catalogUpstream("无法连接智邦、连接测试超时或响应超限")
+	}
 	if err != nil {
 		return 0, nil, unreachable
 	}

@@ -203,7 +203,7 @@ func policyShape(decoder *json.Decoder, typ reflect.Type, nullable, strict bool)
 
 func (service *policyService) types(writer http.ResponseWriter, req *http.Request, user Identity) error {
 	ctx := req.Context()
-	if req.Method == "GET" {
+	if req.Method == "GET" || req.Method == "HEAD" {
 		types, err := policyRows(ctx, service.app.DB, "SELECT id,name FROM rebate_types ORDER BY id")
 		if err != nil {
 			return err

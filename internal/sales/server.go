@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -27,7 +28,30 @@ func (app *App) Handler(modules ...Register) (http.Handler, error) {
 	if _, err := app.DB.Exec("DELETE FROM system_settings WHERE key='zhibang_invoice_terms'"); err != nil {
 		return nil, err
 	}
-	return app.Static(mux), nil
+	return app.Static(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		if _, pattern := mux.Handler(req); pattern != "" {
+			mux.ServeHTTP(writer, req)
+			return
+		}
+		probe := req.Clone(req.Context())
+		var methods []string
+		for _, method := range []string{"GET", "HEAD", "POST", "PUT", "DELETE"} {
+			probe.Method = method
+			if _, pattern := mux.Handler(probe); pattern != "" {
+				methods = append(methods, method)
+			}
+		}
+		if len(methods) > 0 {
+			writer.Header().Set("Cache-Control", "no-store")
+			writer.Header().Set("Allow", strings.Join(methods, ","))
+			writer.WriteHeader(http.StatusMethodNotAllowed)
+		} else if req.Method != "GET" && req.Method != "HEAD" {
+			writer.Header().Set("Allow", "GET,HEAD")
+			writer.WriteHeader(http.StatusMethodNotAllowed)
+		} else {
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	})), nil
 }
 
 func (app *App) Router() (http.Handler, error) {

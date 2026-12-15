@@ -81,11 +81,17 @@ func (app *App) drafts(writer http.ResponseWriter, req *http.Request, user Ident
 	if err := Permitted(user.Staff()); err != nil {
 		return err
 	}
-	id := strings.ToLower(req.PathValue("id"))
-	ctx := req.Context()
-	if id != "" && !uuidPattern.MatchString(id) {
-		return Bad("草稿编号无效")
+	for _, key := range []string{"id", "revision"} {
+		if raw := req.PathValue(key); raw != "" {
+			value, reason := canonicalUUID(raw)
+			if reason != "" {
+				return Bad(fmt.Sprintf("Invalid URL: Cannot parse `%s` with value `%s`: UUID parsing failed: %s", key, raw, reason))
+			}
+			req.SetPathValue(key, value)
+		}
 	}
+	id := req.PathValue("id")
+	ctx := req.Context()
 	switch req.Method {
 	case "PUT":
 		return app.saveDraft(writer, req, user, id)

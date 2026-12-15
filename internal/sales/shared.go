@@ -142,7 +142,29 @@ func Body(req *http.Request, dest any) error {
 		if !json.Valid(data) {
 			return malformedJSON(data, err)
 		}
-		return Fail(422, "Failed to deserialize the JSON body into the target type: "+err.Error())
+		var mismatch *json.UnmarshalTypeError
+		if errors.As(err, &mismatch) {
+			expected := map[string]string{"int64": "i64", "uint8": "u8", "bool": "a boolean", "string": "a string"}[mismatch.Type.String()]
+			if mismatch.Field == "request_id" {
+				expected = "a formatted UUID string"
+			}
+			if expected != "" {
+				if reason := invalidType(data, mismatch.Field, expected); reason != nil {
+					return reason
+				}
+			}
+		}
+		return Fail(422, deserializePrefix+err.Error())
+	}
+	switch input := dest.(type) {
+	case *orderInput:
+		if err := validateOrderJSON(data, "", input); err != nil {
+			return err
+		}
+	case *resubmission:
+		if err := validateOrderJSON(data, "input.", &input.Input); err != nil {
+			return err
+		}
 	}
 	return requiredJSON(req, data)
 }
@@ -181,6 +203,8 @@ func malformedJSON(data []byte, err error) error {
 func requiredJSON(req *http.Request, data []byte) error {
 	var fields string
 	switch req.Pattern {
+	case "POST /api/admin/zhibang-settings/test", "PUT /api/admin/zhibang-settings":
+		fields = "url"
 	case "POST /api/auth/login":
 		fields = "username password"
 	case "POST /api/quote", "POST /api/orders", "POST /api/sales-contracts":
@@ -203,8 +227,22 @@ func requiredJSON(req *http.Request, data []byte) error {
 		return Fail(422, err.Error())
 	}
 	for _, field := range strings.Fields(fields) {
-		if obj[field] == nil || string(obj[field]) == "null" {
-			return Fail(422, "Failed to deserialize the JSON body into the target type: missing field `"+field+"`"+jsonPosition(bytes.TrimRight(data, " \t\r\n")))
+		if obj[field] == nil {
+			return Fail(422, deserializePrefix+"missing field `"+field+"`"+jsonPosition(bytes.TrimRight(data, " \t\r\n")))
+		}
+		if string(obj[field]) == "null" {
+			expected := "a string"
+			switch field {
+			case "items":
+				expected = "a sequence"
+			case "customer_id", "return_revision":
+				expected = "i64"
+			case "draft":
+				expected = "struct Draft"
+			case "input":
+				expected = "struct OrderInput"
+			}
+			return invalidType(data, field, expected)
 		}
 	}
 	return nil

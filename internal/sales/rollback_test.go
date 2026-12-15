@@ -6,14 +6,138 @@ import (
 	"database/sql"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestBinaryConnectionProbe(test *testing.T) {
+	goBin, rustBin := os.Getenv("SALES_TEST_GO_BIN"), os.Getenv("SALES_TEST_RUST_BIN")
+	if goBin == "" || rustBin == "" {
+		test.Skip("需指定 SALES_TEST_GO_BIN 和 SALES_TEST_RUST_BIN")
+	}
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		if req.Method != "GET" || req.URL.Path != "/v1/session" {
+			test.Errorf("unexpected %s %s", req.Method, req.URL.Path)
+		}
+		requests.Add(1)
+		writer.WriteHeader(200)
+	}))
+	defer upstream.Close()
+	unreachable := httptest.NewServer(http.NotFoundHandler())
+	unreachable.Close()
+	const password = "mock-test-admin"
+	hash, err := hashPassword(password)
+	if err != nil {
+		test.Fatal(err)
+	}
+	for _, binary := range []string{rustBin, goBin} {
+		test.Run(filepath.Base(binary), func(test *testing.T) {
+			path := filepath.Join(test.TempDir(), "probe.sqlite")
+			db, err := OpenDB(path)
+			if err != nil {
+				test.Fatal(err)
+			}
+			defer db.Close()
+			if _, err = db.Exec(`INSERT INTO accounts VALUES('customer','customer',1,'模拟客户',?,'now','admin')`, hash); err != nil {
+				test.Fatal(err)
+			}
+			process := exec.CommandContext(test.Context(), binary, "--mode", "zhibang", "--port", "0", "--insecure-http", "--db-path", path, "--zhibang-url", upstream.URL)
+			process.Env = []string{"PATH=" + os.Getenv("PATH"), "SALES_ADMIN_PASSWORD_HASH=" + hash}
+			output, err := process.StdoutPipe()
+			if err != nil {
+				test.Fatal(err)
+			}
+			process.Stderr = os.Stderr
+			if err = process.Start(); err != nil {
+				test.Fatal(err)
+			}
+			defer func() { process.Process.Kill(); process.Wait() }()
+			line, err := bufio.NewReader(output).ReadString('\n')
+			base := strings.TrimSpace(strings.TrimPrefix(line, "Sales ordering: "))
+			if err != nil || !strings.HasPrefix(base, "http://127.0.0.1:") {
+				test.Fatal(line, err)
+			}
+			client := http.Client{Timeout: 15 * time.Second}
+			for _, role := range []string{"anonymous", "customer", "admin"} {
+				var cookie *http.Cookie
+				if role != "anonymous" {
+					login, err := client.Post(base+"/api/auth/login", "application/json", strings.NewReader(jsonText(Object{"username": role, "password": password})))
+					if err != nil {
+						test.Fatal(err)
+					}
+					login.Body.Close()
+					if login.StatusCode != 200 || len(login.Cookies()) == 0 {
+						test.Fatal(login.StatusCode)
+					}
+					cookie = login.Cookies()[0]
+				}
+				for _, sample := range []struct {
+					body    string
+					status  int
+					message string
+				}{
+					{`{}`, 422, deserializePrefix + "missing field `url` at line 1 column 2"},
+					{`{"url":null}`, 422, deserializePrefix + "url: invalid type: null, expected a string at line 1 column 11"},
+					{`{"url":1}`, 422, deserializePrefix + "url: invalid type: integer `1`, expected a string at line 1 column 8"},
+					{"", 400, syntaxPrefix + "EOF while parsing a value at line 1 column 0"},
+					{`{"url":""}`, 200, ""},
+					{jsonText(Object{"url": upstream.URL}), 200, ""},
+					{jsonText(Object{"url": unreachable.URL}), 502, `{"error":"无法连接智邦、连接测试超时或响应超限"}`},
+				} {
+					before, err := os.ReadFile(path)
+					if err != nil {
+						test.Fatal(err)
+					}
+					previous := requests.Load()
+					req, err := http.NewRequest("POST", base+"/api/admin/zhibang-settings/test", strings.NewReader(sample.body))
+					if err != nil {
+						test.Fatal(err)
+					}
+					req.Header.Set("Content-Type", "application/json")
+					if cookie != nil {
+						req.AddCookie(cookie)
+					}
+					resp, err := client.Do(req)
+					if err != nil {
+						test.Fatal(err)
+					}
+					body, err := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if err != nil {
+						test.Fatal(err)
+					}
+					if role == "anonymous" {
+						sample.status, sample.message = 401, `{"error":"请登录"}`
+					} else if role != "admin" && (sample.status == 200 || sample.status == 502) {
+						sample.status, sample.message = 403, `{"error":"当前账号无权执行此操作"}`
+					}
+					var calls int32
+					if sample.status == 200 {
+						calls = 1
+						var data Object
+						if Decode(body, &data) != nil || jsonText(data) != `{"endpoint":"/v1/session","http_status":200,"reachable":true,"token_valid":true}` {
+							test.Fatal(string(body))
+						}
+					} else if string(body) != sample.message {
+						test.Errorf("%s %s: %s", role, sample.body, body)
+					}
+					after, err := os.ReadFile(path)
+					if err != nil || !bytes.Equal(before, after) || resp.StatusCode != sample.status || requests.Load()-previous != calls {
+						test.Errorf("%s %s: HTTP %d, upstream calls %d, database unchanged %t", role, sample.body, resp.StatusCode, requests.Load()-previous, bytes.Equal(before, after))
+					}
+				}
+			}
+		})
+	}
+}
 
 func demoProcess(test *testing.T, binary, path string) (func(string, Object, int) Object, func()) {
 	test.Helper()

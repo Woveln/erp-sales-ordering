@@ -169,16 +169,16 @@ func (service *catalogService) connection(writer http.ResponseWriter, req *http.
 }
 
 func (service *catalogService) probe(writer http.ResponseWriter, req *http.Request, user Identity) error {
-	if err := Permitted(user.Admin); err != nil {
-		return err
-	}
 	var input struct {
 		URL string `json:"url"`
 	}
-	if req.ContentLength != 0 {
+	if _, present := req.Header["Content-Type"]; present {
 		if err := Body(req, &input); err != nil {
 			return err
 		}
+	}
+	if err := Permitted(user.Admin); err != nil {
+		return err
 	}
 	if strings.TrimSpace(input.URL) == "" {
 		input.URL = service.URL()
