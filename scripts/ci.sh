@@ -21,6 +21,8 @@ step 'mock 服务与发布标签规则'
 node --test mock/zhibang.test.mjs
 bash scripts/test-release-tags.sh
 bash scripts/test-smoke-fail-path.sh
+step '运行时草稿并发与宿主校验回归'
+node --test scripts/runtime-drafts.test.mjs
 step 'Go 检查、迁移和三层回归'
 bash scripts/ci-go.sh
 printf '\n== 全部检查通过\n'

@@ -1,6 +1,6 @@
 # Go 迁移与验收表
 
-Go 1.0.23 起由原生 Go 后端提供生产入口，React、HTTP 契约、SQLite 迁移历史与资源布局沿用原实现。行为基线为 GitHub `60670bafbef3ebb617911c816660537a56fd2b09`（v1.0.22）；Rust 源码保留作离线对照，不进入 Actions 或发布。Go 1.26+，开启 CGO 并安装本机 C 编译器。`go-sqlite3` 执行同一份 SQLite 脚本、触发器和 JSON 函数，`x/crypto` 复用 Argon2id PHC 格式，`x/term` 在交互启动时关闭密码回显，`x/net/html` 解析数量组页面。
+v1.0.23 起由原生 Go 后端提供生产入口，React、HTTP 契约、SQLite 迁移历史与资源布局沿用原实现。行为基线为 GitHub `60670bafbef3ebb617911c816660537a56fd2b09`（v1.0.22）；Rust 源码保留作离线对照，不进入 Actions 或发布。v1.0.24 起发布候选统一在原生 Linux x86_64 上以固定工具链（`.go-version` 的 Go 1.26.11 与 `scripts/toolchain.env` 的 musl 1.2.4-2）构建：`GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=1 CC=musl-gcc -tags netgo` 与外部静态链接 `-linkmode external -extldflags -static`，运行时不依赖 glibc；`go-sqlite3` 仍经 CGO 静态编译进程序，执行同一份 SQLite 脚本、触发器和 JSON 函数，`x/crypto` 复用 Argon2id PHC 格式，`x/term` 在交互启动时关闭密码回显，`x/net/html` 解析数量组页面。
 
 ## 本地启动与回归
 
@@ -9,13 +9,14 @@ Go 1.0.23 起由原生 Go 后端提供生产入口，React、HTTP 契约、SQLit
 ```sh
 (cd web && npm ci --no-audit --no-fund && node build.mjs)
 mkdir -p target
+# 本机演示可用原生工具链；发布候选必须使用下方静态 musl 参数：
 CGO_ENABLED=1 go build -mod=readonly -o target/sales-go ./cmd/sales
 target/sales-go --mode demo --port 0 --insecure-http --db-path "$(mktemp -d "$PWD/target/demo.XXXXXX")/sales.sqlite"
 ```
 
-指定本地 `MOCK_TEST_BRIDGE_BIN` 后运行 `bash scripts/ci.sh`：构建前端与受控手册产物，运行 Chromium 86、前端、mock 和发布标签检查，再调用 `scripts/ci-go.sh` 完成 gofmt、模块校验、vet、竞态检查、迁移重启及强制三层回归。官方 Runner 执行同一入口。只跑 `go test ./...` 会跳过需要外部二进制和栈清单的用例。`bash scripts/go-parity.sh diagnose` 是单独的历史差分审计，需要 Rust 工具链与冻结对象，不在 CI 或发布中运行。
+指定本地 `MOCK_TEST_BRIDGE_BIN` 后运行 `bash scripts/ci.sh`：构建前端与受控手册产物，运行 Chromium 86、前端、mock 和发布标签检查，再调用 `scripts/ci-go.sh` 完成工具链校验、gofmt、模块校验、vet、GCC 竞态测试、静态 musl 非竞态测试、迁移重启及强制三层回归，并用同一候选构建 `target/sales-go`。静态 musl 构建参数固定为 `GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=1 CC=musl-gcc -tags netgo` 与 `-linkmode external -extldflags -static`，构建前由 `scripts/check-toolchain.sh` 核对版本、`libc.a` 摘要与原生 linux/x86_64 架构。官方 Runner 执行同一入口，此外还会运行 `scripts/go-image.sh`、`scripts/runtime-network-check.sh` 与 `scripts/runtime-compat.sh`。只跑 `go test ./...` 会跳过需要外部二进制和栈清单的用例。`bash scripts/go-parity.sh diagnose` 是单独的历史差分审计，需要 Rust 工具链与冻结对象，不在 CI 或发布中运行。
 
-Orca 的 linked worktree 使用 `.git` 文件，而 Go 的 VCS 戳只识别 `.git` 目录；`scripts/ci-go.sh` 会在这种本地工作树中用同提交的临时普通 clone 构建候选，官方 checkout 仍直接在干净工作树构建。工作树有未提交的已跟踪或未忽略文件时脚本会拒绝构建，避免产生名不副实的 `vcs.modified=false`。版本取自根目录 `VERSION`，通过 `-X main.version` 写入二进制，`target/sales-go --version` 必须与文件一致。
+Orca 的 linked worktree 使用 `.git` 文件，而 Go 的 VCS 戳只识别 `.git` 目录；`scripts/ci-go.sh` 会在这种干净本地工作树中用同提交的临时普通 clone 构建候选，官方 checkout 直接在干净工作树以 `-buildvcs=true` 构建并核对 `vcs.revision`、`vcs.modified=false`。工作树有未提交的已跟踪或未忽略文件时，官方 Runner 直接拒绝；本地只生成不带 VCS 戳的候选并打印警告，仅用于本地验证、不得发布。版本取自根目录 `VERSION`，通过 `-X main.version` 写入二进制，`target/sales-go --version` 必须与文件一致。
 
 |验收入口|检查范围|
 |---|---|
@@ -30,7 +31,7 @@ Orca 的 linked worktree 使用 `.git` 文件，而 Go 的 VCS 戳只识别 `.gi
 
 按原 Rust 结构体的字段定义，数组中的结构体只有声明了默认值的字段才能省略，包括结构体整体声明的默认值。可空字段允许显式 `null` 和对象键缺失。手工价 `Price.row_key` 有默认值，手工赠品 `Gift.source_product_id` 在数组中须给出第三项，允许为 `null`。订单输入和 `expected` 快照都遵循这套规则，缺少必填项和多余元素不放宽。
 
-官方 Linux/amd64 Runner 只在 `scripts/ci-go.sh` 构建一次 `target/sales-go`，使用 `-buildvcs=true`，并要求 `go version -m` 的 `vcs.revision` 等于检出提交、`vcs.modified=false`、`CGO_ENABLED=1` 且入口包为 `cmd/sales`。同一个二进制依次用于 Go 三层回归、冻结 #81 正式 `compare` 和候选镜像，不重复编译或上传产物；`scripts/ci-go.sh`、`scripts/go-parity.sh` 与 `scripts/go-image.sh` 各自复核 SHA-256，正式 `compare` 另将 `target/sales-go.sha256`、清单和 `go version -m` 绑定到同一提交并在结束时再次核对，镜像内用真实 SHA-256 再次核对同一摘要，PR 不推镜像。
+官方 Linux/amd64 Runner 只在 `scripts/ci-go.sh` 构建一次 `target/sales-go`，使用外部静态链接和 `-tags netgo`；要求 `go version -m` 的 `vcs.revision` 等于检出提交、`vcs.modified=false`、`CGO_ENABLED=1`、`GOARCH=amd64`、`GOOS=linux`、`GOAMD64=v1`、`-tags=netgo`、`-trimpath=true` 且入口包为 `cmd/sales`，记录 `target/sales-go.buildinfo`、`target/sales-go.link.txt` 与 `target/sales-go.sha256`，并以 `readelf` 拒绝任何动态解释器或 `DT_NEEDED` 依赖。同一个二进制依次用于 GCC 竞态与静态 musl 非竞态测试、三层回归、容器烟测、升级烟测、默认隔离网络与旧正式负控/ENOSYS 对照、候选镜像；不重复编译。`scripts/ci-go.sh`、`scripts/go-image.sh`、`scripts/runtime-compat.sh` 与 `scripts/verify-image-archive.sh` 各自复核 SHA-256 或 buildinfo，镜像内程序与归档摘要再核对一次，PR 不推镜像。
 
 `scripts/go-parity.sh` 是保留的离线审计入口（基线 `60670bafbef3ebb617911c816660537a56fd2b09`、冻结 #81 `ebe41598b5a7a537bf97815d7c6229c38e84de70`）。正式模式曾由 GitHub Actions 调用，但在本版本已从 CI、发布和缓存链路移除；脚本中的 Actions 校验只属于历史审计。需要时在隔离环境由审计人员显式运行：单独获取两个固定提交、核对除 `tests/parity/` 外无差异、构建冻结 Rust 源码并运行 22 项 `compare` 或本地 `diagnose`，来源与摘要必须真实。升级与回退判断以当前 Go 的实际迁移结果和正式运维流程为准，不用旧 Rust 对照结果替代新版本验收。
 
@@ -43,7 +44,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 - CSV 与联合模板：独立运费 CSV 固定六列，单位必须唯一匹配具体销售单位；同客户、商品、单位重复报错。预检凭证绑定操作者、文件、覆盖选项、档案与当前规则版本，确认时重新解析并核对，任一变化整批拒绝。联合导入的运费坐标包含单位，同坐标同金额合并、不同金额报错，预检 `new_state` 含 `unit_id` 与 `unit_cents`。
 - 计价：试算按行实际 `unit_id` 精确查规则；无规则按 0，手填含显式 0 优先，不按换算率折算。正常行、自动搭赠和手工赠送使用各自实际单位；修改规则不回写旧快照，合同金额只含商品应收，快照 `freight_cents` 与合同运费参考一致。
 
-对应回归位于 `internal/sales/freight_sales_test.go`，并在 `policy_test.go`、`import_batch_test.go`、`integration_test.go` 中覆盖单条版本/同价回执、采纳、列表筛选、组合保存整批回滚、并发保存、直接 CSV 预检改动与旧库升级。日常先跑 `go vet ./...`、`go test -race ./...`；完整三层与镜像使用 `scripts/ci.sh`、`scripts/go-image.sh`。旧 Rust 冻结套件仅作离线对照；它不能覆盖 0025，也不能作为回退到 Rust 的依据。
+对应回归位于 `internal/sales/freight_sales_test.go`，并在 `policy_test.go`、`import_batch_test.go`、`integration_test.go` 中覆盖单条版本/同价回执、采纳、列表筛选、组合保存整批回滚、并发保存、直接 CSV 预检改动与旧库升级；`TestBundledSQLiteRuntimeContract` 核对静态 SQLite 版本、`THREADSAFE=1`、JSON、外键、`busy_timeout`、事务回滚与锁竞争恢复，`scripts/upgrade-smoke.mjs` 核对 1–25 迁移 SHA-384、完整性、历史单、旧运费归档、删包保件与重启。日常先跑 `go vet ./...`、`go test -race ./...`；完整静态 musl 非竞态、三层、镜像与运行时门禁使用 `scripts/ci.sh`、`scripts/go-image.sh`、`scripts/runtime-network-check.sh`、`scripts/runtime-compat.sh`。旧 Rust 冻结套件仅作离线对照；它不能覆盖 0025，也不能作为回退到 Rust 的依据。
 
 ## 对接约定
 
