@@ -263,6 +263,9 @@ func (service *contractService) validateBusiness(ctx context.Context, snapshot O
 	var requested []string
 	for _, line := range Objects(snapshot["lines"]) {
 		if value := contractTrim(line["business_type"]); value != "" && value != line["business_type_verified"] {
+			if !contractValidName(value, 50) {
+				return Bad("业务类型「" + value + "」不合法，请重新选择")
+			}
 			requested = append(requested, value)
 		}
 	}
