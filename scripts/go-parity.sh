@@ -95,17 +95,21 @@ fi
 grep -Eq '^[[:space:]]*build[[:space:]]+CGO_ENABLED=1$' target/parity-candidate.buildinfo
 grep -Eq '^[[:space:]]*build[[:space:]]+vcs.modified=false$' target/parity-candidate.buildinfo
 
-if [[ -n "${PR_HEAD_SHA:-}" ]]; then
-  grep -qx "$PR_HEAD_SHA" <<<"$(git cat-file -p HEAD | sed -n 's/^parent //p')" || {
-    printf '检出提交 %s 不是包含 PR head %s 的合并提交。\n' "$head" "$PR_HEAD_SHA" >&2
+parents=$(git cat-file -p "$head" | sed -n '/^$/q; s/^parent //p')
+if [[ "$mode" == compare && "$GITHUB_EVENT_NAME" == pull_request ]]; then
+  merge_base=$(printf '%s\n' "$parents" | head -1)
+  [[ "$PR_HEAD_SHA" =~ ^[a-f0-9]{40}$ && "$PR_BASE_SHA" =~ ^[a-f0-9]{40}$ &&
+     "$parents" == "$merge_base"$'\n'"$PR_HEAD_SHA" ]] || {
+    printf '合并提交 %s 的父项与 PR head %s 不符。\n' "$head" "$PR_HEAD_SHA" >&2
     exit 1
   }
-fi
-if [[ -n "${PR_BASE_SHA:-}" ]]; then
-  grep -qx "$PR_BASE_SHA" <<<"$(git cat-file -p HEAD | sed -n 's/^parent //p')" || {
-    printf '检出提交 %s 不是包含 PR base %s 的合并提交。\n' "$head" "$PR_BASE_SHA" >&2
-    exit 1
-  }
+  if [[ "$merge_base" != "$PR_BASE_SHA" ]]; then
+    git fetch --no-tags origin "$merge_base"
+    git merge-base --is-ancestor "$PR_BASE_SHA" "$merge_base" || {
+      printf 'PR base %s 并非合并提交第一父项 %s 的祖先。\n' "$PR_BASE_SHA" "$merge_base" >&2
+      exit 1
+    }
+  fi
 fi
 
 ensure_commit() {
@@ -223,6 +227,7 @@ fi
   printf 'candidate_sha256=%s\n' "$candidate_sha"
   printf 'candidate_revision=%s\n' "$revision"
   printf 'detached_head=%s\n' "$head"
+  printf 'detached_parents=%s\n' "${parents//$'\n'/,}"
   printf 'pr_head=%s\n' "${PR_HEAD_SHA:-}"
   printf 'pr_base=%s\n' "${PR_BASE_SHA:-}"
   printf 'baseline=%s\n' "$baseline"

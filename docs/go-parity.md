@@ -31,9 +31,9 @@ Rust 结构体按数组提交时，尾部只有声明了 `serde(default)` 的字
 
 官方 Linux/amd64 Runner 只在 `scripts/ci-go.sh` 构建一次 `target/sales-go`，使用 `-buildvcs=true`，并要求 `go version -m` 的 `vcs.revision` 等于检出提交、`vcs.modified=false`、`CGO_ENABLED=1` 且入口包为 `cmd/sales`。同一个二进制依次用于 Go 三层回归、冻结 #81 正式 `compare` 和候选镜像，不重复编译或上传产物；`scripts/ci-go.sh`、`scripts/go-parity.sh` 与 `scripts/go-image.sh` 各自复核 SHA-256，正式 `compare` 另将 `target/sales-go.sha256`、清单和 `go version -m` 绑定到同一提交并在结束时再次核对，镜像内用真实 SHA-256 再次核对同一摘要，PR 不推镜像。
 
-`scripts/go-parity.sh compare` 只在 GitHub Actions 中接受正式模式。它在 `RUNNER_TEMP` 取得 Rust 基线 `60670bafbef3ebb617911c816660537a56fd2b09` 和冻结提交 `ebe41598b5a7a537bf97815d7c6229c38e84de70` 的对象，建立独立临时仓库并检出冻结提交；不向共享仓库注册 worktree，退出时只删除自己创建的目录。脚本先核对两个提交之间除 `tests/parity/` 外没有文件差异（其中 Rust、迁移、模拟、前端及锁文件必须一致），再用冻结源码构建 Rust release；前端源码与该冻结树一致时复用主工作树刚构建的静态产物，否则在冻结树重新构建。随后读取实际 Bridge 摘要，写出 `origin=ci`、当前 run URL、候选提交与三份摘要的清单，并在日志中打印清单。清单提交取 `git rev-parse HEAD` 并和 `GITHUB_SHA`、Go 的 `vcs.revision` 交叉核对；PR 事件下它是 GitHub 生成的合并提交，日志同时记录 PR head/base 并核对父提交。最后运行完整的 22 项 `compare`，要求 `fullComparison=true`、全部 22 项及所有差异计数为零、93 条路由矩阵存在，报告和清单只在 runner 的 `target/` 留存，不上传。
+`scripts/go-parity.sh compare` 只在 GitHub Actions 中接受正式模式。它在 `RUNNER_TEMP` 取得 Rust 基线 `60670bafbef3ebb617911c816660537a56fd2b09` 和冻结提交 `ebe41598b5a7a537bf97815d7c6229c38e84de70` 的对象，建立独立临时仓库并检出冻结提交；不向共享仓库注册 worktree，退出时只删除自己创建的目录。脚本先核对两个提交之间除 `tests/parity/` 外没有文件差异（其中 Rust、迁移、模拟、前端及锁文件必须一致），再用冻结源码构建 Rust release；前端源码与该冻结树一致时复用主工作树刚构建的静态产物，否则在冻结树重新构建。随后读取实际 Bridge 摘要，写出 `origin=ci`、当前 run URL、候选提交与三份摘要的清单，并在日志中打印清单。清单提交取 `git rev-parse HEAD` 并和 `GITHUB_SHA`、Go 的 `vcs.revision` 交叉核对；PR 事件下它是 GitHub 生成的合并提交，要求恰有两个父项且第二父项等于 PR head，日志同时记录实际父项与 PR base，不假设事件 base 一定是合并提交的直接父项。最后运行完整的 22 项 `compare`，要求 `fullComparison=true`、全部 22 项及所有差异计数为零、93 条路由矩阵存在，报告和清单只在 runner 的 `target/` 留存，不上传。
 
-冻结差分只在相关路径涉及 Go、Rust、迁移、模拟、前端、内嵌默认配置或相关构建与 CI 脚本时运行；纯文档等无关改动不增加这一步的等待。本地只能运行 `diagnose`，其清单来源为 `local`，不能替代官方 `compare`。
+事件中的 PR base 必须等于合并提交第一父项或为其祖先。若主分支在创建 PR 后有更新，脚本会获取第一父项的历史并验证祖先关系。冻结差分只在涉及 Go、Rust、迁移、模拟、前端、内嵌默认配置或相关构建与 CI 脚本时运行。纯文档等无关改动不增加这一步的等待。本地只能运行 `diagnose`，其清单来源为 `local`，不能替代官方 `compare`。
 
 ## 对接约定
 
