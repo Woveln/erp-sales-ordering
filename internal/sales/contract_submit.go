@@ -165,7 +165,7 @@ func (service *contractService) submitHandler(writer http.ResponseWriter, req *h
 	started := time.Now()
 	data := Object{"operation": "contract_submit", "order_id": id}
 	Audit("order.start", data)
-	order, err := service.Submit(req.Context(), user, id, nil)
+	order, err := service.Submit(context.WithValue(req.Context(), auditOrderKey{}, id), user, id, nil)
 	data["elapsed_ms"] = time.Since(started).Milliseconds()
 	if err != nil {
 		data["status"] = contractStatus(err)

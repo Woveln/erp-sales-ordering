@@ -170,6 +170,8 @@ func (app *App) transition(ctx context.Context, user Identity, id, action string
 	return commitView(ctx, tx, id, user)
 }
 
+type auditOrderKey struct{}
+
 func (app *App) mutate(operation string) Handler {
 	return func(writer http.ResponseWriter, req *http.Request, user Identity) error {
 		id, action := req.PathValue("id"), operation
@@ -201,15 +203,16 @@ func (app *App) mutate(operation string) Handler {
 		}
 		started := time.Now()
 		Audit("order.start", Object{"operation": action, "order_id": id})
+		ctx := context.WithValue(req.Context(), auditOrderKey{}, id)
 		var view Object
 		var err error
 		switch operation {
 		case "create", "create_contract":
-			view, err = app.createOrder(req.Context(), user, input, operation == "create_contract")
+			view, err = app.createOrder(ctx, user, input, operation == "create_contract")
 		case "resubmit":
-			view, err = app.resubmit(req.Context(), user, id, edit)
+			view, err = app.resubmit(ctx, user, id, edit)
 		default:
-			view, err = app.transition(req.Context(), user, id, action)
+			view, err = app.transition(ctx, user, id, action)
 		}
 		data := Object{"operation": action, "order_id": id, "elapsed_ms": time.Since(started).Milliseconds(), "status": 200}
 		if err != nil {
