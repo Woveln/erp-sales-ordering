@@ -20,7 +20,7 @@ Orca 的 linked worktree 使用 `.git` 文件，而 Go 的 VCS 戳只识别 `.gi
 |验收入口|检查范围|
 |---|---|
 |`TestDocumentedRoutes`|下表与实际路由注册一致，路径覆盖不代表每种业务组合均已验证。|
-|`TestBinaryOrderRejections`|用冻结 Rust 样本 `testdata/order-errors.json` 对 Go 实际进程发送原始 HTTP。检查试算、建单、直接开合同、退回重提的首错及下标，空配送方式和显式 `remark:null` 均应 422。对比每次拒绝前后的 12 张业务表、单号、Bridge 提交与补写、模拟新增次数。合法重提保留单号，合法直开仅新增一次。|
+|`TestBinaryOrderRejections`|用冻结 Rust 样本 `testdata/order-errors.json` 对 Go 实际进程发送原始 HTTP。检查试算、建单、直接开合同、退回重提的首错及下标，空配送方式和显式 `remark:null` 均应 422。对比每次拒绝前后的 12 张业务表、单号、Bridge 提交与补写、模拟新增次数。合法重提保留单号，合法直开仅新增一次。141 收货地址契约的两项有意变化（`OrderInput` 新增 `shipping_selection`；试算不再回填客户档案地址）由 `testdata/order-errors-shipping-141.json` 具名覆盖 12 条，其余 192 条仍逐字对照冻结样本。|
 |`TestBinaryOrderRejections` 手工调价|四条路径分别提交 `prices` 中的 `[1,100]`、`[1,100,null]` 和带有效行键的 `[1,100,"sale"]`。核对 10 件商品单价 100 分、合计 1000 分，重复提交不重复取号、记账或新增合同。缺必填项返回 422，多余元素返回 400。|
 |`TestBinaryConnectionProbe`|用实际 Bridge 的会话计数区分已登录与未登录。匿名、客户、管理员分别验证地址缺失、错误类型、空串和可达性，确认缺失时不外发。|
 |`TestBinaryReceiptReplay`|检查 Go 的回执字节、同请求重试、异内容冲突，确保不重复新增订单、取号或记账。|
