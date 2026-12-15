@@ -44,7 +44,12 @@ node tests/parity/run.mjs --inject-diff --only quote-basic
 
 ## Go 二进制接入方法（待 Go 可用时执行）
 
-1. 构建 Go 二进制，路径可执行文件任意，能按下列环境契约启动：
+公共约定见 `oveln/go-backend-parity@3be39c64804a9ea29e2e356b44c31ef888294189` 的
+`docs/go-parity.md`（计划：Go 1.26+、CGO 构建 `./cmd/sales`）。本套件只引用该约定、
+不引入实现仓代码，仍以本仓基线 `60670ba` 为唯一行为基准保持独立；接入方若变更
+启动契约，须同时更新本节与 `stack.mjs` 的环境构造并双跑自对照复验。
+
+1. 构建 Go 二进制（`./cmd/sales` 产物即可），能按下列环境契约启动：
    - 必备环境变量：`SALES_PORT`、`SALES_DB_PATH`、`SALES_WEB_DIST`、`SALES_CATALOG=zhibang`、
      `SALES_COOKIE_SECURE=0`、`SALES_ADMIN_PASSWORD_HASH`（argon2 哈希，与参照二进制
      `hash-admin-password` 子命令输出同格式）、`ZHIBANG_URL`、`ZHIBANG_BRIDGE_TOKEN`、
