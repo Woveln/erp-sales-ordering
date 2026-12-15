@@ -221,22 +221,6 @@ func (options launch) open() (*App, error) {
 	default:
 		return nil, errors.New("SALES_CATALOG 值无效")
 	}
-	hash, err := options.password(mode)
-	if err != nil {
-		return nil, err
-	}
-	if err = checkPassword(hash, nil); err != nil {
-		return nil, err
-	}
-	secure := mode != "demo"
-	if options["--insecure-http"] != "" {
-		secure = false
-	} else if value, ok := os.LookupEnv("SALES_COOKIE_SECURE"); ok {
-		if value != "1" && value != "0" {
-			return nil, errors.New("SALES_COOKIE_SECURE 须为 0 或 1")
-		}
-		secure = value == "1"
-	}
 	db, err := OpenDB(options.value("--db-path", "SALES_DB_PATH", filename))
 	if err != nil {
 		return nil, err
@@ -245,6 +229,29 @@ func (options launch) open() (*App, error) {
 	if err != nil {
 		db.Close()
 		return nil, err
+	}
+	if mode == "zhibang" && strings.TrimRight(settings["ZHIBANG_URL"], "/") == "" {
+		db.Close()
+		return nil, Bad("智邦地址未配置：请把 ZHIBANG_URL 设为 zhibang-bridge 的服务地址")
+	}
+	hash, err := options.password(mode)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = checkPassword(hash, nil); err != nil {
+		db.Close()
+		return nil, err
+	}
+	secure := mode != "demo"
+	if options["--insecure-http"] != "" {
+		secure = false
+	} else if value, ok := os.LookupEnv("SALES_COOKIE_SECURE"); ok {
+		if value != "1" && value != "0" {
+			db.Close()
+			return nil, errors.New("SALES_COOKIE_SECURE 须为 0 或 1")
+		}
+		secure = value == "1"
 	}
 	prefix, ok := settings["SALES_ORDER_NUMBER_PREFIX"]
 	if !ok {

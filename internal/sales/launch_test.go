@@ -8,6 +8,14 @@ import (
 	"testing"
 )
 
+func TestMissingCatalogAddressBeforeAdminHash(test *testing.T) {
+	test.Setenv("SALES_ADMIN_PASSWORD_HASH", "invalid")
+	options := launch{"--mode": "zhibang", "--zhibang-url": "", "--db-path": filepath.Join(test.TempDir(), "empty.sqlite")}
+	if _, err := options.open(); err == nil || !strings.Contains(err.Error(), "智邦地址未配置") {
+		test.Fatal(err)
+	}
+}
+
 func TestLaunch(test *testing.T) {
 	for _, args := range [][]string{{"--mode", "unknown"}, {"--bind", "localhost"}, {"--port", "65536"}, {"--db-path", "file", "--data-root", "dir"}, {"--other"}, {"--web-dist"}} {
 		if _, err := parse(args); err == nil {
