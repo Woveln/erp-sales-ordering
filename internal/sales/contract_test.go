@@ -445,6 +445,7 @@ func TestContractFulfillmentRoutes(t *testing.T) {
 	call := func(user Identity, method, body string, status int) Object {
 		t.Helper()
 		req := httptest.NewRequest(method, "/api/orders/order/fulfillment", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
 		req.SetPathValue("id", "order")
 		response := httptest.NewRecorder()
 		err := routes[method+" /api/orders/{id}/fulfillment"](response, req, user)

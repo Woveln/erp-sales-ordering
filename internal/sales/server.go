@@ -30,7 +30,11 @@ func (app *App) Handler(modules ...Register) (http.Handler, error) {
 	return app.Static(mux), nil
 }
 
-func Run(args []string, background func(context.Context, *App), modules ...Register) error {
+func (app *App) Router() (http.Handler, error) {
+	return app.Handler(RegisterCatalog, RegisterContract, RegisterPolicy, RegisterImport, RegisterReport, RegisterCore)
+}
+
+func Run(args []string) error {
 	if len(args) > 0 && args[0] == "hash-admin-password" {
 		password, err := firstLine(os.Stdin, "password required on stdin")
 		if err != nil {
@@ -64,7 +68,7 @@ func Run(args []string, background func(context.Context, *App), modules ...Regis
 		return err
 	}
 	defer app.DB.Close()
-	handler, err := app.Handler(modules...)
+	handler, err := app.Router()
 	if err != nil {
 		return err
 	}
@@ -79,7 +83,7 @@ func Run(args []string, background func(context.Context, *App), modules ...Regis
 	fmt.Printf("Sales ordering: http://%s\n", listener.Addr())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	background(ctx, app)
+	StartShipment(ctx, app)
 	server := http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second}
 	return server.Serve(listener)
 }

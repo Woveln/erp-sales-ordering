@@ -98,7 +98,7 @@ func (app *App) confirmed(ctx context.Context, user Identity, input orderInput, 
 			return nil, Bad("请选择物流公司")
 		}
 	}
-	if !direct && snapshot["logistics_company"] != nil && app.Mode == "zhibang" && app.Settings["ZHIBANG_CONTRACT_WRITE"] != "" {
+	if !direct && snapshot["logistics_company"] != nil && app.Public(user)["contract_write_configured"] == true {
 		var settings Object
 		if Decode([]byte(app.Settings["ZHIBANG_CONTRACT_WRITE"]), &settings) != nil || Obj(settings["detail_fields"])["logistics_company"] == nil {
 			return nil, Bad("智邦合同尚未映射物流公司明细字段")

@@ -41,7 +41,7 @@ func TestDocumentedRoutes(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	modules := map[string]Register{"主干": RegisterCore, "A": RegisterCatalog, "C": RegisterPolicy, "D": RegisterImport, "E": RegisterReport}
+	modules := map[string]Register{"主干": RegisterCore, "A": RegisterCatalog, "B": RegisterContract, "C": RegisterPolicy, "D": RegisterImport, "E": RegisterReport}
 	routes := map[string]Routes{}
 	for name, register := range modules {
 		routes[name] = Routes{}
@@ -55,7 +55,7 @@ func TestDocumentedRoutes(test *testing.T) {
 		name, path := entry[1], entry[3]
 		for _, method := range strings.Split(entry[2], ",") {
 			count++
-			if path == "/manual/" || routes[name] == nil {
+			if path == "/manual/" {
 				continue
 			}
 			pattern := method + " " + strings.ReplaceAll(path, "{*filename}", "{filename...}")
@@ -77,7 +77,7 @@ func TestDocumentedRoutes(test *testing.T) {
 
 func TestFreightImportHTTP(test *testing.T) {
 	app := coreApp(test)
-	call := demoHTTP(test, app, RegisterCore, RegisterCatalog, RegisterPolicy, RegisterReport, RegisterImport)
+	call := demoHTTP(test, app)
 	const base = "/api/admin/freight/import/"
 	template := call("GET", base+"template", "", 200)
 	if template.Body.String() != importFreightTemplate {
@@ -121,14 +121,14 @@ func TestFreightImportHTTP(test *testing.T) {
 	}
 }
 
-func demoHTTP(test *testing.T, app *App, modules ...Register) func(string, string, string, int) *httptest.ResponseRecorder {
+func demoHTTP(test *testing.T, app *App) func(string, string, string, int) *httptest.ResponseRecorder {
 	test.Helper()
 	hash, err := hashPassword("demo-sales-admin")
 	if err != nil {
 		test.Fatal(err)
 	}
 	app.Auth.hash = hash
-	handler, err := app.Handler(modules...)
+	handler, err := app.Router()
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func demoHTTP(test *testing.T, app *App, modules ...Register) func(string, strin
 
 func TestPolicyHTTP(test *testing.T) {
 	app := coreApp(test)
-	call := demoHTTP(test, app, RegisterCore, RegisterCatalog, RegisterPolicy, RegisterReport)
+	call := demoHTTP(test, app)
 	if body := call("GET", "/api/admin/rules", "", 500).Body.String(); body != `{"error":"数据库操作失败"}` {
 		test.Fatal(body)
 	}
