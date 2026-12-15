@@ -278,7 +278,7 @@ func catalogDemoProducts(customer int64, ids []int64, search string) []Object {
 		if id == 1 && customer == 1 {
 			price = 9200
 		}
-		row := Object{"id": id, "code": fmt.Sprintf("DEMO-%03d", id), "name": name, "unit": "箱", "units": []Object{{"unit_id": int64(1), "name": "箱"}}, "price_cents": price, "price_missing": false, "price_source": "catalog", "minimum_quantity": int64(1), "quantity_multiple": int64(1)}
+		row := Object{"id": id, "code": fmt.Sprintf("DEMO-%03d", id), "name": name, "unit": "箱", "unit_id": int64(1), "units": []Object{{"unit_id": int64(1), "name": "箱", "price_cents": price}}, "price_cents": price, "price_missing": false, "price_source": "catalog", "minimum_quantity": int64(1), "quantity_multiple": int64(1)}
 		if (len(ids) == 0 || slices.Contains(ids, id)) && catalogMatches(row, search) {
 			rows = append(rows, row)
 		}

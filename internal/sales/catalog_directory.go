@@ -115,7 +115,7 @@ func (source *catalogSource) snapshot(ctx context.Context, fresh bool) (*catalog
 			for _, unit := range Objects(row["units"]) {
 				units[Int(unit["unit_id"])] = Str(unit["name"])
 			}
-			products[index] = Object{"id": row["id"], "code": row["code"], "name": row["name"], "unit": row["unit"], "default_unit_id": nil, "units": units, "gift_units": maps.Clone(units)}
+			products[index] = Object{"id": row["id"], "code": row["code"], "name": row["name"], "unit": row["unit"], "default_unit_id": row["unit_id"], "units": units, "gift_units": maps.Clone(units)}
 		}
 		return &catalogSnapshot{customers: customers, products: products}, nil
 	}
