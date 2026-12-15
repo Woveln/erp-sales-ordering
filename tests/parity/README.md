@@ -44,13 +44,17 @@ node tests/parity/run.mjs --inject-diff --only quote-basic
 
 ## Go 二进制接入方法（待 Go 可用时执行）
 
-公共约定见 `oveln/go-backend-parity@3be39c64804a9ea29e2e356b44c31ef888294189` 的
-`docs/go-parity.md`（计划：Go 1.26+、CGO 构建 `./cmd/sales`）。本套件只引用该约定、
-不引入实现仓代码，仍以本仓基线 `60670ba` 为唯一行为基准保持独立；接入方若变更
-启动契约，须同时更新本节与 `stack.mjs` 的环境构造并双跑自对照复验。
+公共约定见本仓分支 `oveln/go-backend-parity@3be39c64804a9ea29e2e356b44c31ef888294189`
+的 `docs/go-parity.md`（Go 1.26+、CGO 构建：从根目录
+`go build -o target/sales-go ./cmd/sales`）。本套件只引用该约定、不引入实现代码，
+仍以基线 `60670ba` 为唯一行为基准保持独立；约定中的分组（A catalog / B contract /
+C policy / D import / E report / 主干核心）与本套件场景一一对应，接入时按组看
+COVERAGE.md 定位未过场景。接入方若变更启动契约，须同时更新本节与 `stack.mjs`
+的环境构造并双跑自对照复验。
 
 1. 构建 Go 二进制（`./cmd/sales` 产物即可），能按下列环境契约启动：
-   - 必备环境变量：`SALES_PORT`、`SALES_DB_PATH`、`SALES_WEB_DIST`、`SALES_CATALOG=zhibang`、
+   - 必备环境变量：`SALES_PORT`、`SALES_DB_PATH`、`SALES_WEB_DIST`、`SALES_MANUAL_ROOT`、
+     `SALES_CATALOG=zhibang`、
      `SALES_COOKIE_SECURE=0`、`SALES_ADMIN_PASSWORD_HASH`（argon2 哈希，与参照二进制
      `hash-admin-password` 子命令输出同格式）、`ZHIBANG_URL`、`ZHIBANG_BRIDGE_TOKEN`、
      `ZHIBANG_CATALOG_FIELDS`、`ZHIBANG_CONTRACT_LIST_FIELDS`、`ZHIBANG_CONTRACT_POLICY_FIELDS`、
@@ -64,7 +68,7 @@ node tests/parity/run.mjs --inject-diff --only quote-basic
 2. 运行对照：
 
 ```text
-node tests/parity/run.mjs --candidate-bin /path/to/go-sales --ref-bin target/debug/sales-ordering
+node tests/parity/run.mjs --candidate-bin target/sales-go --ref-bin target/debug/sales-ordering
 ```
 
 3. 结论口径：全 PASS 只能写「在 tests/parity 覆盖范围内与基线黑盒等价」；

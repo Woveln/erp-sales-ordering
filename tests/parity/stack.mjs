@@ -189,6 +189,8 @@ export async function startStack({ label, salesBin, refBin, bridgeBin, dir, lega
       const env = {
         ...baseEnv, SALES_PORT: String(port), SALES_DB_PATH: db, SALES_WEB_DIST: join(root, 'web/dist'),
         SALES_CATALOG: 'zhibang', SALES_COOKIE_SECURE: '0', SALES_ADMIN_PASSWORD_HASH: adminHash,
+        // E 组约定变量：显式指向与 Rust 默认一致的 web/private，避免 Go 侧默认路径漂移
+        SALES_MANUAL_ROOT: join(root, 'web/private'),
         ZHIBANG_URL: bridgeBase, ZHIBANG_BRIDGE_TOKEN: BRIDGE_TOKEN,
         ZHIBANG_CATALOG_FIELDS: JSON.stringify(catalogFields),
         ZHIBANG_CONTRACT_LIST_FIELDS: JSON.stringify(CONTRACT_LIST_FIELDS),
