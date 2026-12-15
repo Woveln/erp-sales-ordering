@@ -104,10 +104,14 @@ jobs:
         run: bash scripts/go-image.sh
 
       - name: 默认隔离 DNS/TLS/时区/随机数与网桥短名核验
-        run: bash scripts/runtime-network-check.sh sales-ordering:verified | tee target/runtime-network.txt
+        run: |
+          set -euo pipefail
+          bash scripts/runtime-network-check.sh sales-ordering:verified 2>&1 | tee target/runtime-network.txt
 
       - name: 原生 amd64 旧正式负控、ENOSYS 对照与受限并发门禁
-        run: bash scripts/runtime-compat.sh sales-ordering:verified | tee target/runtime-compat.txt
+        run: |
+          set -euo pipefail
+          bash scripts/runtime-compat.sh sales-ordering:verified 2>&1 | tee target/runtime-compat.txt
 
       - name: 登记同一候选归档与可复核制品
         id: archive

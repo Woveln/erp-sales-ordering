@@ -184,7 +184,7 @@ echo "[candidate] 候选镜像在 clone3=EPERM 下 --help 与 --version 正常"
   --security-opt no-new-privileges:true \
   --security-opt "seccomp=$work/oldkernel.json" \
   -e SALES_CATALOG=demo -e SALES_PORT=3000 -e TZ=Asia/Shanghai \
-  -v "$volume:/data" "$candidate" >/dev/null
+  -v "$volume:/data" "$candidate" --insecure-http >/dev/null
 
 for attempt in $(seq 1 120); do
   if "$engine" exec "$name" curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
