@@ -302,7 +302,6 @@ func (app *App) readFreightImport(ctx context.Context, tx *sql.Tx, directory *im
 				}
 				name = Str(record["name"])
 			}
-			item.CustomerCode = item.CustomerCode
 			if index == 0 {
 				item.CustomerCode = code
 			} else {
