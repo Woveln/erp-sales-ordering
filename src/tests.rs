@@ -8733,6 +8733,60 @@ async fn manual_freight_endpoints_require_admin() {
 }
 
 #[tokio::test]
+async fn freight_upgrade_preserves_unassigned_manual_entries_and_audit() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let current = sqlx::migrate!();
+    let old = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            current
+                .iter()
+                .filter(|migration| migration.version < 25)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(&db).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO customer_product_freight VALUES(1,1,125);
+         UPDATE customer_product_freight_audit SET actor='admin',batch_id='old';
+         INSERT INTO freight_manual_entries
+         (order_id,order_number,customer_id,product_id,unit_cents,quantity,created_at,created_by)
+         VALUES('o-1','SO-1',1,1,0,2,'2026-12-07T00:00:00+08:00','sales')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    current.run(&db).await.unwrap();
+    let manual: (Option<i64>, i64, i64) = sqlx::query_as(
+        "SELECT unit_id,unit_cents,quantity FROM freight_manual_entries WHERE order_id='o-1'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(manual, (None, 0, 2));
+    let audit: (Option<i64>, i64) = sqlx::query_as(
+        "SELECT unit_id,new_unit_cents FROM customer_product_freight_audit
+         WHERE actor='admin' AND batch_id='old'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audit, (None, 125));
+    let mut conn = db.acquire().await.unwrap();
+    assert_eq!(
+        freight::latest_revision(&mut conn, 1, 1, 1).await.unwrap(),
+        None
+    );
+    assert!(
+        freight::for_customer(&mut conn, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn freight_manual_entries_migration_upgrades_existing_database() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
     let mut names = std::fs::read_dir(format!("{}/migrations", env!("CARGO_MANIFEST_DIR")))
@@ -9791,6 +9845,37 @@ C001,,DEMO-001,,箱,1.50\n";
     .await
     .unwrap();
     assert_eq!(cents, 150);
+}
+
+#[tokio::test]
+async fn freight_import_rejects_changed_options_and_deleted_intervening_rule() {
+    let (router, cookie, db, _auth) = admin_app().await;
+    let csv = "customer_code,customer_name,product_code,product_name,unit_name,unit_price
+C001,,DEMO-001,,箱,1.50\nC001,,DEMO-002,,箱,0\n";
+    let preview = freight_preview(&router, &cookie, csv, true).await;
+    assert!(preview["preview_token"].is_string());
+    for overwrite in [false, true] {
+        if overwrite {
+            seed_freight(&router, &cookie, 1, 2, 125).await;
+            sqlx::query("DELETE FROM customer_product_freight WHERE customer_id=1 AND product_id=2 AND unit_id=1")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let response = respond_with_cookie(
+            &router,
+            "/api/admin/freight/import/confirm",
+            Some(json!({"content":csv,"overwrite":overwrite,"preview_token":preview["preview_token"]})),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM customer_product_freight")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 }
 
 #[tokio::test]

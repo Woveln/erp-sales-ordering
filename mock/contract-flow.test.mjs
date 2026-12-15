@@ -660,7 +660,7 @@ test('gift and rebate matrix preserves calculated snapshots through contract mid
 })
 
 test('customer-product freight is frozen at order creation and written to the contract freight field', {
-  skip: skipCatalogRun,
+  skip: skipFullRun,
 }, async () => {
   const session = async (username, password) => {
     const login = await ok(mirrorSales, '/api/auth/login', { username, password })
@@ -731,6 +731,31 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.equal(detail[mockContractFields.freightAmount], 22.02)
     assert.equal(detail[mockContractFields.freightMode], '公司承担客户代付')
     assert.equal(Math.round(detail.Money1 * 100), quote.total_cents)
+
+    const pieces = { product_id: 3, quantity: 2, unit_id: 368 }
+    const packs = { product_id: 3, quantity: 20, unit_id: 369, freight_unit_cents: null }
+    const mixed = { ...input, request_id: randomUUID(), items: [pieces, packs], remark: 'MOCK-SHUFFLE-DETAILS' }
+    assert.equal((await writeRate(3, 180, 368)).status, 200)
+    const unconfigured = await api('/quote', mixed)
+    assert.deepEqual(unconfigured.lines.map(line => line.freight_cents), [360, 0])
+    assert.equal((await writeRate(3, 11, 369)).status, 200)
+    const overridden = await api('/quote', { ...mixed, items: [pieces, { ...packs, freight_unit_cents: 0 }] })
+    assert.deepEqual(overridden.lines.map(line => line.freight_cents), [360, 0])
+    const expected = await api('/quote', mixed)
+    assert.deepEqual(expected.lines.map(line => line.freight_cents), [360, 220])
+    assert.equal(expected.freight_cents, 580)
+    assert.equal(expected.total_cents, unconfigured.total_cents)
+    const created = await api('/orders', { ...mixed, expected })
+    assert.equal(created.order.total_cents, expected.total_cents)
+    assert.deepEqual(created.snapshot.lines.map(line => [line.unit_id, line.freight_cents]), [[368, 360], [369, 220]])
+    const approved = await api(`/orders/${created.order.id}/actions`, 'approve')
+    const saved = (await ok(mock, paths.contractDetail,
+      { ord: Number(approved.order.zhibang_id) }, detailAuthHeader(auth))).body.Data
+    assert.equal(saved.Extras, undefined)
+    assert.equal(saved[mockContractFields.freightAmount], 5.8)
+    assert.equal(Math.round(saved.Money1 * 100), expected.total_cents)
+    assert.deepEqual(saved.contractlist.map(row => [row.num1, row.sysIcusIInheritIdIidI4090, row.sysIcusIInheritIdIidI4091]),
+      [[20, '0.11', '2.20'], [2, '1.80', '3.60']])
   } finally {
     for (const [path, revision] of revisions) {
       assert.equal((await http(mirrorSales, `${path}?expected_revision=${revision}`, undefined, staff, 'DELETE')).status, 204)
@@ -742,7 +767,7 @@ test('customer-product freight is frozen at order creation and written to the co
 
 // 手填明细运费：提交后留档，管理员清单带名称，可按需采纳为正式规则。
 test('manual line freight is recorded on submission and can be adopted as a rule', {
-  skip: skipCatalogRun,
+  skip: skipFullRun,
 }, async () => {
   const login = await ok(mirrorSales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
   const staff = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
@@ -2732,8 +2757,22 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     assert.deepEqual(giftLines.map(line => [line.unit, line.quantity, line.price_cents, line.rebate_cents ?? 0]),
       [['箱', 2, 0, 0]])
     assert.equal(validUnit.rebate_cents, 2000)
+    const combined = await putPolicy({ product_id: 1, freights: [
+      { unit_id: 6, expected_revision: null, expected_unit_cents: null, unit_cents: 15 },
+      { unit_id: 7, expected_revision: restored.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 150 },
+    ] })
+    assert.equal(combined.status, 200, JSON.stringify(combined.body))
+    assert.deepEqual(combined.body.freights.map(rate => [rate.unit_id, rate.unit_cents]), [[6, 15], [7, 150]])
+    const stale = await putPolicy({ product_id: 1, freights: [
+      { unit_id: 6, expected_revision: combined.body.freights[0].revision, expected_unit_cents: 15, unit_cents: 20 },
+      { unit_id: 7, expected_revision: restored.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 0 },
+    ] })
+    assert.equal(stale.status, 409)
+    assert.equal(stale.body.path, 'freights.1')
+    const retained = await adminApi('/admin/freight?customer_id=1&product_id=1')
+    assert.deepEqual(retained.rates.map(rate => [rate.unit_id, rate.unit_cents]), [[6, 15], [7, 150]])
     t.diagnostic(`原聚合商品销售单位 ${catalogProduct.unit}，默认单位 ID ${catalogProduct.unit_id ?? '未返回'}，` +
-      `销售单位字典 ${JSON.stringify(catalogProduct.units ?? [])}；显式单位 6 返回 ${invalidUnit.line_errors[0].code}` +
+      `销售单位字典 ${JSON.stringify(catalogProduct.units ?? [])}；显式单位 99 返回 ${invalidUnit.line_errors[0].code}` +
       `、${invalidUnit.lines.length} 条明细、返利 ${invalidUnit.rebate_cents} 分；有效单位返利 ${validUnit.rebate_cents} 分。`)
   } finally {
     if (rebateStamp) {
