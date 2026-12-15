@@ -154,6 +154,13 @@ func overviewCustomerByID(t *testing.T, body Object, id int64) Object {
 	return overviewFindByID(t, Objects(body["customers"]), id)
 }
 
+func overviewNullableNil(value any) bool {
+	if pointer, ok := value.(*int64); ok {
+		return pointer == nil
+	}
+	return value == nil
+}
+
 func overviewExec(t *testing.T, db *sql.DB, queries ...string) {
 	t.Helper()
 	for _, query := range queries {
@@ -161,6 +168,16 @@ func overviewExec(t *testing.T, db *sql.DB, queries ...string) {
 			t.Fatalf("%s: %v", query, err)
 		}
 	}
+}
+
+type overviewQueryCountingDB struct {
+	db      *sql.DB
+	queries atomic.Int32
+}
+
+func (counter *overviewQueryCountingDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	counter.queries.Add(1)
+	return counter.db.QueryContext(ctx, query, args...)
 }
 
 func TestCustomerPolicyOverviewAggregatesBatchNamesAndHistory(t *testing.T) {
@@ -177,6 +194,8 @@ func TestCustomerPolicyOverviewAggregatesBatchNamesAndHistory(t *testing.T) {
 		 VALUES(4,'customer_product',NULL,100,10,7,1,200,NULL,1,NULL,NULL,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
 		`INSERT INTO rebate_rules(id,scope,category,customer_id,product_id,unit_id,type_id,rate_bps,per_unit_cents,enabled,starts_on,ends_on,version,source,updated_by,updated_at)
 		 VALUES(5,'category','A类',NULL,NULL,NULL,1,100,NULL,1,NULL,NULL,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
+		`INSERT INTO rebate_rules(id,scope,category,customer_id,product_id,unit_id,type_id,rate_bps,per_unit_cents,enabled,starts_on,ends_on,version,source,updated_by,updated_at)
+		 VALUES(6,'customer_product',NULL,200,10,7,1,0,NULL,1,'2099-01-01',NULL,9,'manual','admin','2026-12-16T09:00:00+08:00')`,
 		`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,version,source,updated_by,updated_at)
 		 VALUES(1,'customer',200,10,0,'[{"buy_quantity":10,"gift_product_id":20,"gift_quantity":2,"label":"买十送二","repeat":true,"max_uses":2,"buy_unit_id":7,"gift_unit_id":1,"split":[{"quantity":1,"business_type":"赠送"},{"quantity":1,"business_type":"促销赠送"}]},{"buy_quantity":5,"gift_product_id":10,"gift_quantity":1,"label":"买五送一","repeat":false,"max_uses":null,"buy_unit_id":null,"gift_unit_id":null}]',1,NULL,NULL,2,'manual','admin','2026-12-16T09:00:00+08:00')`,
 		`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,version,source,updated_by,updated_at)
@@ -223,7 +242,7 @@ func TestCustomerPolicyOverviewAggregatesBatchNamesAndHistory(t *testing.T) {
 		t.Fatalf("customer200=%#v", customer200)
 	}
 	rebates200 := Objects(customer200["rebate_rules"])
-	if len(rebates200) != 3 || Int(rebates200[0]["id"]) != 1 || Str(rebates200[0]["scope"]) != "customer_all" {
+	if len(rebates200) != 4 || Int(rebates200[0]["id"]) != 1 || Str(rebates200[0]["scope"]) != "customer_all" {
 		t.Fatalf("rebates200=%#v", rebates200)
 	}
 	allRule := overviewFindByID(t, rebates200, 1)
@@ -234,6 +253,11 @@ func TestCustomerPolicyOverviewAggregatesBatchNamesAndHistory(t *testing.T) {
 		allRule["starts_on"] != "2026-01-01" || allRule["ends_on"] != nil || Int(allRule["version"]) != 1 ||
 		allRule["source"] != "manual" || allRule["updated_by"] != "admin" || allRule["customer_name"] != "客户乙" {
 		t.Fatalf("customer_all rule=%#v", allRule)
+	}
+	for _, key := range []string{"kind", "no_auto_gift", "tiers_json"} {
+		if _, exists := allRule[key]; exists {
+			t.Fatalf("rebate rule kept placeholder %q: %#v", key, allRule)
+		}
 	}
 	disabled := overviewFindByID(t, rebates200, 2)
 	if disabled["scope"] != "customer_product" || Int(disabled["product_id"]) != 10 || disabled["product_name"] != "商品十" ||
@@ -248,6 +272,12 @@ func TestCustomerPolicyOverviewAggregatesBatchNamesAndHistory(t *testing.T) {
 	if Int(unitRule["unit_id"]) != 6 || unitRule["unit_name"] != "件" || unitRule["unit_name_missing"] != false || unitRule["type_name"] != "正常返利" {
 		t.Fatalf("multi-unit rule=%#v", unitRule)
 	}
+	explicitZero := overviewFindByID(t, rebates200, 6)
+	if explicitZero["scope"] != "customer_product" || Int(explicitZero["rate_bps"]) != 0 || explicitZero["per_unit_cents"] != nil ||
+		explicitZero["enabled"] != true || explicitZero["starts_on"] != "2099-01-01" || explicitZero["ends_on"] != nil ||
+		Int(explicitZero["version"]) != 9 || explicitZero["source"] != "manual" {
+		t.Fatalf("explicit zero/future rule=%#v", explicitZero)
+	}
 	gifts200 := Objects(customer200["gift_rules"])
 	if len(gifts200) != 2 {
 		t.Fatalf("gifts200=%#v", gifts200)
@@ -260,6 +290,11 @@ func TestCustomerPolicyOverviewAggregatesBatchNamesAndHistory(t *testing.T) {
 		gift["starts_on"] != nil || gift["ends_on"] != nil || Int(gift["version"]) != 2 ||
 		gift["source"] != "manual" || gift["updated_by"] != "admin" {
 		t.Fatalf("gift rule=%#v", gift)
+	}
+	for _, key := range []string{"kind", "category", "unit_id", "type_id", "type_name", "rate_bps", "per_unit_cents", "tiers_json"} {
+		if _, exists := gift[key]; exists {
+			t.Fatalf("gift rule kept placeholder %q: %#v", key, gift)
+		}
 	}
 	tiers := Objects(gift["tiers"])
 	if len(tiers) != 2 {
@@ -354,6 +389,8 @@ func TestCustomerPolicyOverviewMissingDirectoryAndHistoricalTiers(t *testing.T) 
 		 VALUES(12,'customer_product',NULL,502,10,99,1,120,NULL,0,NULL,'2020-01-01',4,'legacy','admin','2026-12-16T09:00:00+08:00')`,
 		`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,version,source,updated_by,updated_at)
 		 VALUES(10,'customer',502,10,0,'[{"buy_quantity":3,"gift_product_id":888,"gift_quantity":1,"label":"旧档","repeat":true},{"buy_quantity":2,"gift_product_id":10,"gift_quantity":1,"label":"赠品单位缺失","repeat":false,"buy_unit_id":6,"gift_unit_id":8},{"buy_quantity":4,"gift_product_id":10,"gift_quantity":1,"label":"单位字典回退","repeat":false,"gift_unit_id":7}]',1,NULL,NULL,5,'legacy','admin','2026-12-16T09:00:00+08:00')`,
+		`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,version,source,updated_by,updated_at)
+		 VALUES(11,'customer',503,10,1,'[]',0,NULL,NULL,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
 	)
 	if _, err := db.Exec("PRAGMA foreign_keys=ON"); err != nil {
 		t.Fatal(err)
@@ -367,7 +404,7 @@ func TestCustomerPolicyOverviewMissingDirectoryAndHistoricalTiers(t *testing.T) 
 		t.Fatalf("status=%d body=%s", status, writer.Body.String())
 	}
 	customers := Objects(body["customers"])
-	if len(customers) != 2 || Int(customers[0]["id"]) != 501 || Int(customers[1]["id"]) != 502 {
+	if len(customers) != 3 || Int(customers[0]["id"]) != 501 || Int(customers[1]["id"]) != 502 || Int(customers[2]["id"]) != 503 {
 		t.Fatalf("customers=%#v", customers)
 	}
 	missingCustomer := overviewCustomerByID(t, body, 501)
@@ -424,6 +461,17 @@ func TestCustomerPolicyOverviewMissingDirectoryAndHistoricalTiers(t *testing.T) 
 	if tiers[2]["buy_unit_name"] != nil || tiers[2]["buy_unit_name_missing"] != false ||
 		Int(tiers[2]["gift_unit_id"]) != 7 || tiers[2]["gift_unit_name"] != "箱" || tiers[2]["gift_unit_name_missing"] != false {
 		t.Fatalf("unit dictionary fallback tier=%#v", tiers[2])
+	}
+	giftOnly := overviewCustomerByID(t, body, 503)
+	if giftOnly["name"] != nil || giftOnly["code"] != nil || giftOnly["name_missing"] != true ||
+		len(Objects(giftOnly["rebate_rules"])) != 0 || len(Objects(giftOnly["gift_rules"])) != 1 {
+		t.Fatalf("gift-only customer=%#v", giftOnly)
+	}
+	giftOnlyRule := Objects(giftOnly["gift_rules"])[0]
+	if Int(giftOnlyRule["id"]) != 11 || Int(giftOnlyRule["product_id"]) != 10 || giftOnlyRule["product_name"] != "商品十" ||
+		giftOnlyRule["product_code"] != "P10" || giftOnlyRule["product_missing"] != false || giftOnlyRule["no_auto_gift"] != true ||
+		giftOnlyRule["tiers_invalid"] != false || len(Objects(giftOnlyRule["tiers"])) != 0 {
+		t.Fatalf("gift-only rule=%#v", giftOnlyRule)
 	}
 	if catalog.calls["ImportDirectory"] != 1 || catalog.calls["Customer"] != 0 || catalog.calls["Products"] != 0 || catalog.calls["Bridge"] != 0 {
 		t.Fatalf("catalog calls=%#v", catalog.calls)
@@ -513,20 +561,47 @@ func TestCustomerPolicyOverviewBatchOnlyAndDirectoryFailures(t *testing.T) {
 
 func TestCustomerPolicyOverviewPermissionsAndRoute(t *testing.T) {
 	db := policyMigrations(t, "")
+	var selects atomic.Int32
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = conn.Raw(func(driverConn any) error {
+		driverConn.(*sqlite3.SQLiteConn).RegisterAuthorizer(func(op int, a, b, c string) int {
+			if op == sqlite3.SQLITE_SELECT {
+				selects.Add(1)
+			}
+			return sqlite3.SQLITE_OK
+		})
+		return nil
+	})
+	if closeErr := conn.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 	catalog := &overviewCatalogStub{}
 	routes := policyRoutes(t, db, catalog)
 	status, _, body := policyOverviewCall(t, routes, policyAdmin())
 	if status != 200 || len(Objects(body["customers"])) != 0 {
 		t.Fatalf("admin status=%d body=%#v", status, body)
 	}
+	if selects.Load() != 3 {
+		t.Fatalf("admin selects=%d", selects.Load())
+	}
 	for _, user := range []Identity{
 		{Username: "staff"},
 		{Username: "finance", ReviewFinance: true},
 		{Username: "customer", CustomerID: 100},
 	} {
+		before := selects.Load()
 		status, _, body = policyOverviewCall(t, routes, user)
 		if status != 403 || body["error"] != "只有管理员可以修改和查看规则" {
 			t.Fatalf("user %#v status=%d body=%#v", user, status, body)
+		}
+		if selects.Load() != before || len(catalog.calls) != 0 {
+			t.Fatalf("user %#v executed admin work: selects=%d catalog=%#v", user, selects.Load(), catalog.calls)
 		}
 	}
 
@@ -570,6 +645,8 @@ func TestCustomerPolicyOverviewMalformedTiersPreservedAlongsideValidRows(t *test
 		 VALUES(44,'customer',300,10,0,'[null]',1,NULL,NULL,1,'import','ops','2026-12-16T09:00:00+08:00')`,
 		`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,version,source,updated_by,updated_at)
 		 VALUES(45,'customer',300,30,1,'[]',0,NULL,NULL,2,'manual','admin','2026-12-16T09:00:00+08:00')`,
+		`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,version,source,updated_by,updated_at)
+		 VALUES(46,'customer',300,40,0,'[{"buy_quantity":2,"gift_product_id":20,"gift_quantity":1,"label":"有效档"},{"buy_quantity":0,"gift_product_id":20,"gift_quantity":1,"label":"坏档"}]',1,NULL,NULL,4,'manual','admin','2026-12-16T09:00:00+08:00')`,
 	)
 	catalog := &overviewCatalogStub{
 		customers: []Object{
@@ -661,7 +738,7 @@ func TestCustomerPolicyOverviewMalformedTiersPreservedAlongsideValidRows(t *test
 	}
 	customer300 := overviewCustomerByID(t, body, 300)
 	gifts300 := Objects(customer300["gift_rules"])
-	if len(gifts300) != 2 {
+	if len(gifts300) != 3 {
 		t.Fatalf("customer300 gifts=%#v", gifts300)
 	}
 	nullElement := overviewFindByID(t, gifts300, 44)
@@ -674,6 +751,11 @@ func TestCustomerPolicyOverviewMalformedTiersPreservedAlongsideValidRows(t *test
 		emptyTiers["no_auto_gift"] != true || emptyTiers["enabled"] != false {
 		t.Fatalf("legitimate empty tiers rule=%#v", emptyTiers)
 	}
+	mixed := overviewFindByID(t, gifts300, 46)
+	if mixed["tiers_invalid"] != true || len(Objects(mixed["tiers"])) != 0 ||
+		mixed["no_auto_gift"] != false || mixed["enabled"] != true || Int(mixed["version"]) != 4 {
+		t.Fatalf("mixed valid/invalid rule=%#v", mixed)
+	}
 	if catalog.calls["ImportDirectory"] != 1 || catalog.calls["Customer"] != 0 || catalog.calls["Products"] != 0 ||
 		catalog.calls["Bridge"] != 0 || catalog.calls["UnitScheme"] != 0 {
 		t.Fatalf("catalog calls=%#v", catalog.calls)
@@ -681,7 +763,7 @@ func TestCustomerPolicyOverviewMalformedTiersPreservedAlongsideValidRows(t *test
 }
 
 func TestCustomerPolicyOverviewDatabaseErrorsStayErrors(t *testing.T) {
-	for _, table := range []string{"rebate_rules", "gift_rules_v2"} {
+	for _, table := range []string{"rebate_rules", "gift_rules_v2", "rebate_types"} {
 		t.Run(table, func(t *testing.T) {
 			app := coreApp(t)
 			call := demoHTTP(t, app)
@@ -747,12 +829,15 @@ func TestCustomerPolicyOverviewReadOnlyDatabaseAndDirectoryAfterRelease(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := control.ExecContext(t.Context(), "PRAGMA query_only=ON"); err != nil {
+		t.Fatal(err)
+	}
 	err = control.Raw(func(driverConn any) error {
 		driverConn.(*sqlite3.SQLiteConn).RegisterAuthorizer(func(op int, a, b, c string) int {
 			switch op {
 			case sqlite3.SQLITE_SELECT:
 				selects.Add(1)
-			case sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+			case sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
 				sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_ALTER_TABLE:
 				writes.Add(1)
 				return sqlite3.SQLITE_DENY
@@ -827,7 +912,7 @@ func TestCustomerPolicyOverviewReadOnlyDatabaseAndDirectoryAfterRelease(t *testi
 		if gift200["tiers_invalid"] != true || len(Objects(gift200["tiers"])) != 0 || gift200["enabled"] != false {
 			t.Fatalf("call %d customer200 gift=%#v", call, gift200)
 		}
-		if selects.Load() != int32(2*call) {
+		if selects.Load() != int32(3*call) {
 			t.Fatalf("call %d selects=%d", call, selects.Load())
 		}
 		if writes.Load() != 0 {
@@ -838,39 +923,64 @@ func TestCustomerPolicyOverviewReadOnlyDatabaseAndDirectoryAfterRelease(t *testi
 			t.Fatalf("call %d catalog calls=%#v", call, catalog.calls)
 		}
 	}
+	if writes.Load() != 0 {
+		t.Fatalf("read-only endpoint attempted writes or transactions: %d", writes.Load())
+	}
+	control, err = readOnly.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = control.Raw(func(driverConn any) error {
+		driverConn.(*sqlite3.SQLiteConn).RegisterAuthorizer(nil)
+		return nil
+	})
+	if closeErr := control.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tx, err := readOnly.BeginTx(t.Context(), nil); err == nil {
+		tx.Rollback()
+		t.Fatal("只读库接受了显式事务")
+	}
+	if _, err := readOnly.ExecContext(t.Context(), `INSERT INTO rebate_types(name) VALUES('readonly-denied')`); err == nil {
+		t.Fatal("只读库接受了写入")
+	}
 }
 
 func TestCustomerPolicyOverviewUsesSingleSnapshotWithConcurrentWriter(t *testing.T) {
 	db := policyMigrations(t, "")
 	db.SetMaxOpenConns(2)
 	overviewExec(t, db,
+		"PRAGMA journal_mode=WAL",
 		`INSERT INTO rebate_rules(id,scope,customer_id,type_id,rate_bps,enabled,version,source,updated_by,updated_at)
 		 VALUES(1,'customer_all',1,1,100,1,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
 		`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
-		 VALUES(1,'customer',1,10,0,'[]',1,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
+		 VALUES(1,'customer',1,10,0,'[{"buy_quantity":2,"gift_product_id":10,"gift_quantity":1,"label":"旧档","repeat":true,"max_uses":2,"buy_unit_id":1,"gift_unit_id":1}]',1,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
 	)
-	writerConn, err := db.Conn(t.Context())
+	ctx := t.Context()
+	writerConn, err := db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writerConn.Close()
-	if _, err := writerConn.ExecContext(t.Context(), "PRAGMA busy_timeout=500"); err != nil {
+	if _, err := writerConn.ExecContext(ctx, "PRAGMA busy_timeout=500"); err != nil {
 		t.Fatal(err)
 	}
-	var selects atomic.Int32
-	var targetVersion int64
-	var writeErr error
-	control, err := db.Conn(t.Context())
+	readerConn, err := db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = control.Raw(func(driverConn any) error {
-		driverConn.(*sqlite3.SQLiteConn).RegisterAuthorizer(func(op int, a, b, c string) int {
-			if op != sqlite3.SQLITE_SELECT || selects.Add(1) != 2 {
-				return sqlite3.SQLITE_OK
+	called := 0
+	var writeErr error
+	var transactions atomic.Int32
+	err = readerConn.Raw(func(driverConn any) error {
+		return driverConn.(*sqlite3.SQLiteConn).RegisterFunc("overview_observe", func(version int64) (int64, error) {
+			called++
+			if called != 1 {
+				return version, nil
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
 			writeErr = func() error {
 				if _, err := writerConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 					return err
@@ -881,16 +991,12 @@ func TestCustomerPolicyOverviewUsesSingleSnapshotWithConcurrentWriter(t *testing
 						writerConn.ExecContext(context.Background(), "ROLLBACK")
 					}
 				}()
-				enabled := targetVersion % 2
-				noAutoGift := (targetVersion + 1) % 2
 				if _, err := writerConn.ExecContext(ctx,
-					`UPDATE rebate_rules SET version=?,enabled=?,rate_bps=? WHERE id=1`,
-					targetVersion, enabled, targetVersion*100); err != nil {
+					`UPDATE rebate_rules SET version=2,enabled=0,rate_bps=200 WHERE id=1`); err != nil {
 					return err
 				}
 				if _, err := writerConn.ExecContext(ctx,
-					`UPDATE gift_rules_v2 SET version=?,enabled=?,no_auto_gift=? WHERE id=1`,
-					targetVersion, enabled, noAutoGift); err != nil {
+					`UPDATE gift_rules_v2 SET version=2,enabled=0,no_auto_gift=1,tiers_json='[]' WHERE id=1`); err != nil {
 					return err
 				}
 				if _, err := writerConn.ExecContext(ctx, "COMMIT"); err != nil {
@@ -899,50 +1005,504 @@ func TestCustomerPolicyOverviewUsesSingleSnapshotWithConcurrentWriter(t *testing
 				committed = true
 				return nil
 			}()
+			if writeErr != nil {
+				return 0, writeErr
+			}
+			return version, nil
+		}, false)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readerConn.ExecContext(ctx,
+		`CREATE TEMP VIEW rebate_rules AS SELECT overview_observe(version) AS version,* FROM main.rebate_rules`); err != nil {
+		t.Fatal(err)
+	}
+	err = readerConn.Raw(func(driverConn any) error {
+		driverConn.(*sqlite3.SQLiteConn).RegisterAuthorizer(func(op int, a, b, c string) int {
+			if op == sqlite3.SQLITE_TRANSACTION {
+				transactions.Add(1)
+			}
 			return sqlite3.SQLITE_OK
 		})
 		return nil
 	})
-	if closeErr := control.Close(); err == nil {
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerConn.Close()
+	rebates, gifts, err := policyOverviewRuleRows(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if called != 1 || writeErr != nil || db.Stats().InUse != 1 {
+		t.Fatalf("first snapshot called=%d writeErr=%v inUse=%d", called, writeErr, db.Stats().InUse)
+	}
+	if len(rebates) != 1 || len(gifts) != 1 || Int(rebates[0]["version"]) != 1 || Int(gifts[0]["version"]) != 1 ||
+		rebates[0]["enabled"] != true || gifts[0]["enabled"] != true || gifts[0]["no_auto_gift"] != false {
+		t.Fatalf("first snapshot rebates=%#v gifts=%#v", rebates, gifts)
+	}
+	if _, exists := rebates[0]["no_auto_gift"]; exists {
+		t.Fatalf("rebate placeholder leaked: %#v", rebates[0])
+	}
+	if _, exists := gifts[0]["category"]; exists {
+		t.Fatalf("gift placeholder leaked: %#v", gifts[0])
+	}
+	tiers, invalid := policyOverviewTiers(gifts[0])
+	if invalid || len(tiers) != 1 {
+		t.Fatalf("first snapshot tiers invalid=%v tiers=%#v", invalid, tiers)
+	}
+	rebates, gifts, err = policyOverviewRuleRows(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if called != 2 || db.Stats().InUse != 1 {
+		t.Fatalf("second snapshot called=%d inUse=%d", called, db.Stats().InUse)
+	}
+	if transactions.Load() != 0 {
+		t.Fatalf("overview attempted explicit transactions: %d", transactions.Load())
+	}
+	if len(rebates) != 1 || len(gifts) != 1 || Int(rebates[0]["version"]) != 2 || Int(gifts[0]["version"]) != 2 ||
+		rebates[0]["enabled"] != false || gifts[0]["enabled"] != false || gifts[0]["no_auto_gift"] != true {
+		t.Fatalf("second snapshot rebates=%#v gifts=%#v", rebates, gifts)
+	}
+	tiers, invalid = policyOverviewTiers(gifts[0])
+	if invalid || len(tiers) != 0 {
+		t.Fatalf("second snapshot tiers invalid=%v tiers=%#v", invalid, tiers)
+	}
+	if _, err := db.ExecContext(ctx, "BEGIN IMMEDIATE; ROLLBACK"); err != nil {
+		t.Fatalf("pool reuse: %v", err)
+	}
+}
+
+func TestCustomerPolicyOverviewVolumeAndFixedQueries(t *testing.T) {
+	db := policyMigrations(t, "")
+	overviewExec(t, db,
+		`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+		 INSERT INTO rebate_rules(scope,customer_id,type_id,rate_bps,updated_at)
+		 SELECT 'customer_all',i,1,9999,'2026-12-16T09:00:00+08:00' FROM n`,
+		`INSERT INTO rebate_rules(id,scope,customer_id,product_id,unit_id,type_id,rate_bps,per_unit_cents,updated_at)
+		 VALUES(2000,'customer_product',1,1,7,1,0,999999,'2026-12-16T09:00:00+08:00')`,
+		`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,ends_on,updated_at)
+		 VALUES(2000,'customer',1,1,0,'[{"buy_quantity":10,"gift_product_id":2,"gift_quantity":2,"label":"先档","repeat":true,"max_uses":3,"buy_unit_id":7,"gift_unit_id":8,"split":[{"quantity":1,"business_type":"赠送"},{"quantity":1,"business_type":"促销"}]},{"buy_quantity":5,"gift_product_id":1,"gift_quantity":1,"label":"后档","gift_unit_id":9}]',0,'2020-12-31','2026-12-16T09:00:00+08:00')`,
+	)
+	customers := make([]Object, 0, 999)
+	for id := int64(1); id < 1000; id++ {
+		customers = append(customers, Object{"id": id, "name": fmt.Sprintf("客户%d", id), "code": fmt.Sprintf("C%d", id)})
+	}
+	catalog := &overviewCatalogStub{
+		customers: customers,
+		products: []Object{
+			{"id": int64(1), "name": "商品一", "code": "P1", "units": map[int64]string{7: "箱"}},
+			{"id": int64(2), "name": "赠品二", "code": "P2", "units": map[int64]string{8: "件"}},
+		},
+	}
+	var selects, writes atomic.Int32
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = conn.Raw(func(driverConn any) error {
+		driverConn.(*sqlite3.SQLiteConn).RegisterAuthorizer(func(op int, a, b, c string) int {
+			switch op {
+			case sqlite3.SQLITE_SELECT:
+				selects.Add(1)
+			case sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE:
+				writes.Add(1)
+				return sqlite3.SQLITE_DENY
+			}
+			return sqlite3.SQLITE_OK
+		})
+		return nil
+	})
+	if closeErr := conn.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	routes := policyRoutes(t, db, nil)
-	for nextVersion := int64(2); nextVersion <= 4; nextVersion++ {
-		targetVersion = nextVersion
-		selects.Store(0)
-		writeErr = nil
+	counter := &overviewQueryCountingDB{db: db}
+	rebates, gifts, err := policyOverviewRuleRows(t.Context(), counter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counter.queries.Load() != 1 || selects.Load() != 3 || writes.Load() != 0 {
+		t.Fatalf("helper queries=%d selects=%d writes=%d", counter.queries.Load(), selects.Load(), writes.Load())
+	}
+	if len(rebates) != 1001 || len(gifts) != 1 {
+		t.Fatalf("helper rebates=%d gifts=%d", len(rebates), len(gifts))
+	}
+	routes := policyRoutes(t, db, catalog)
+	started := time.Now()
+	for call := 1; call <= 2; call++ {
+		before := selects.Load()
 		status, writer, body := policyOverviewCall(t, routes, policyAdmin())
 		if status != 200 || writer.Code != 200 {
-			t.Fatalf("version %d status=%d body=%s", nextVersion, status, writer.Body.String())
+			t.Fatalf("call %d status=%d body=%s", call, status, writer.Body.String())
 		}
-		if writeErr != nil {
-			t.Fatalf("version %d concurrent writer: %v", nextVersion, writeErr)
+		if selects.Load()-before != 3 {
+			t.Fatalf("call %d selects=%d", call, selects.Load()-before)
 		}
-		if selects.Load() != 2 {
-			t.Fatalf("version %d selects=%d", nextVersion, selects.Load())
+		rows := Objects(body["customers"])
+		if len(rows) != 1000 || Int(rows[0]["id"]) != 1 || Int(rows[999]["id"]) != 1000 {
+			t.Fatalf("call %d customer count=%d", call, len(rows))
 		}
-		customer := overviewCustomerByID(t, body, 1)
-		rebates := Objects(customer["rebate_rules"])
-		gifts := Objects(customer["gift_rules"])
-		if len(rebates) != 1 || len(gifts) != 1 {
-			t.Fatalf("version %d rebates=%#v gifts=%#v", nextVersion, rebates, gifts)
+		last := rows[999]
+		if last["name"] != nil || last["code"] != nil || last["name_missing"] != true ||
+			len(Objects(last["rebate_rules"])) != 1 || len(Objects(last["gift_rules"])) != 0 {
+			t.Fatalf("call %d missing customer=%#v", call, last)
 		}
-		rebate, gift := rebates[0], gifts[0]
-		rebateVersion, giftVersion := Int(rebate["version"]), Int(gift["version"])
-		if rebateVersion != giftVersion {
-			t.Fatalf("version %d mixed snapshot: rebate=%#v gift=%#v", nextVersion, rebate, gift)
+		first := rows[0]
+		firstRebates := Objects(first["rebate_rules"])
+		if len(firstRebates) != 2 || firstRebates[0]["scope"] != "customer_all" ||
+			Int(firstRebates[0]["rate_bps"]) != 9999 || firstRebates[1]["scope"] != "customer_product" ||
+			Int(firstRebates[1]["per_unit_cents"]) != 999999 {
+			t.Fatalf("call %d rebates=%#v", call, firstRebates)
 		}
-		if rebateVersion != nextVersion && rebateVersion != nextVersion-1 {
-			t.Fatalf("version %d unexpected snapshot version %d", nextVersion, rebateVersion)
+		gift := Objects(first["gift_rules"])[0]
+		if gift["enabled"] != false || gift["ends_on"] != "2020-12-31" || gift["tiers_invalid"] != false ||
+			gift["source"] != "manual" {
+			t.Fatalf("call %d gift=%#v", call, gift)
 		}
-		expectedEnabled := rebateVersion%2 != 0
-		expectedNoAutoGift := rebateVersion%2 == 0
-		if rebate["enabled"] != expectedEnabled || gift["enabled"] != expectedEnabled ||
-			Int(rebate["rate_bps"]) != rebateVersion*100 || gift["no_auto_gift"] != expectedNoAutoGift {
-			t.Fatalf("version %d inconsistent snapshot: rebate=%#v gift=%#v", nextVersion, rebate, gift)
+		tiers := Objects(gift["tiers"])
+		if len(tiers) != 2 {
+			t.Fatalf("call %d tiers=%#v", call, tiers)
 		}
+		if Int(tiers[0]["buy_quantity"]) != 10 || tiers[0]["buy_unit_name"] != "箱" ||
+			tiers[0]["gift_product_name"] != "赠品二" || tiers[0]["gift_unit_name"] != "件" ||
+			tiers[0]["gift_unit_name_missing"] != false || len(Objects(tiers[0]["split"])) != 2 {
+			t.Fatalf("call %d first tier=%#v", call, tiers[0])
+		}
+		if Int(tiers[1]["buy_quantity"]) != 5 || tiers[1]["buy_unit_id"] != nil ||
+			tiers[1]["buy_unit_name_missing"] != false || tiers[1]["gift_product_name"] != "商品一" ||
+			tiers[1]["gift_unit_id"] != nil && Int(tiers[1]["gift_unit_id"]) != 9 ||
+			tiers[1]["gift_unit_name_missing"] != true {
+			t.Fatalf("call %d second tier=%#v", call, tiers[1])
+		}
+		if catalog.calls["ImportDirectory"] != call || catalog.calls["Customer"] != 0 ||
+			catalog.calls["Products"] != 0 || catalog.calls["Bridge"] != 0 ||
+			catalog.calls["UnitScheme"] != 0 || catalog.calls["BusinessTypes"] != 0 {
+			t.Fatalf("call %d catalog calls=%#v", call, catalog.calls)
+		}
+	}
+	if writes.Load() != 0 {
+		t.Fatalf("volume overview attempted writes or transactions: %d", writes.Load())
+	}
+	t.Logf("1000-customer overview: 2 calls in %s, QueryContext=1, authorizer-selects=%d, catalog-imports=%d",
+		time.Since(started), selects.Load(), catalog.calls["ImportDirectory"])
+}
+
+func TestCustomerPolicyOverviewCancellationAndReadFailureRecover(t *testing.T) {
+	for _, mode := range []string{"cancel", "read-error"} {
+		t.Run(mode, func(t *testing.T) {
+			db, err := OpenDB(filepath.Join(t.TempDir(), "recovery.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			db.SetMaxOpenConns(1)
+			db.SetMaxIdleConns(1)
+			t.Cleanup(func() { db.Close() })
+			overviewExec(t, db,
+				`INSERT INTO rebate_rules(id,scope,customer_id,type_id,rate_bps,enabled,version,source,updated_by,updated_at) VALUES
+				 (1,'customer_all',1,1,100,1,1,'manual','admin','2026-12-16T09:00:00+08:00'),
+				 (2,'customer_all',2,1,200,1,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
+				`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at)
+				 VALUES(1,'customer',1,10,1,'[]',0,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
+			)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			conn, err := db.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			var failing atomic.Bool
+			failing.Store(true)
+			err = conn.Raw(func(driverConn any) error {
+				return driverConn.(*sqlite3.SQLiteConn).RegisterFunc("overview_recovery_probe", func(version int64) (int64, error) {
+					call := calls.Add(1)
+					if failing.Load() {
+						if mode == "cancel" {
+							cancel()
+							return 0, context.Canceled
+						}
+						if call >= 2 {
+							return 0, errors.New("private read failure")
+						}
+					}
+					return version, nil
+				}, false)
+			})
+			if err != nil {
+				conn.Close()
+				t.Fatal(err)
+			}
+			if _, err := conn.ExecContext(t.Context(),
+				`CREATE TEMP VIEW rebate_rules AS SELECT overview_recovery_probe(version) AS version,* FROM main.rebate_rules`); err != nil {
+				conn.Close()
+				t.Fatal(err)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			catalog := &overviewCatalogStub{
+				customers: []Object{
+					{"id": int64(1), "name": "客户一", "code": "C1"},
+					{"id": int64(2), "name": "客户二", "code": "C2"},
+				},
+				products: []Object{
+					{"id": int64(10), "name": "商品十", "code": "P10", "units": map[int64]string{7: "箱"}},
+				},
+			}
+			routes := policyRoutes(t, db, catalog)
+			handler := routes["GET /api/admin/customer-policy-overview"]
+			req := httptest.NewRequest("GET", "/api/admin/customer-policy-overview", nil)
+			if mode == "cancel" {
+				req = req.WithContext(ctx)
+			}
+			recorder := httptest.NewRecorder()
+			if err := handler(recorder, req, policyAdmin()); err == nil {
+				t.Fatalf("injected %s did not fail: body=%s", mode, recorder.Body.String())
+			}
+			if recorder.Body.Len() != 0 {
+				t.Fatalf("injected %s wrote partial response: %s", mode, recorder.Body.String())
+			}
+			if catalog.calls["ImportDirectory"] != 0 {
+				t.Fatalf("injected %s reached directory: %#v", mode, catalog.calls)
+			}
+			if db.Stats().InUse != 0 {
+				t.Fatalf("injected %s leaked a connection: inUse=%d", mode, db.Stats().InUse)
+			}
+			failing.Store(false)
+			tx, err := db.BeginTx(context.Background(), nil)
+			if err != nil {
+				t.Fatalf("pool did not recover for a new transaction after %s: %v", mode, err)
+			}
+			if _, err := tx.ExecContext(context.Background(), `UPDATE main.rebate_rules SET version=version+1 WHERE id=1`); err != nil {
+				tx.Rollback()
+				t.Fatalf("write transaction after %s: %v", mode, err)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatalf("rollback after %s: %v", mode, err)
+			}
+			status, writer, body := policyOverviewCall(t, routes, policyAdmin())
+			if status != 200 || writer.Code != 200 || len(Objects(body["customers"])) != 2 {
+				t.Fatalf("overview after %s status=%d body=%s", mode, status, writer.Body.String())
+			}
+			if catalog.calls["ImportDirectory"] != 1 || catalog.calls["Customer"] != 0 || catalog.calls["Bridge"] != 0 {
+				t.Fatalf("catalog calls after %s: %#v", mode, catalog.calls)
+			}
+			if db.Stats().InUse != 0 {
+				t.Fatalf("successful call leaked connection: inUse=%d", db.Stats().InUse)
+			}
+		})
+	}
+}
+
+func TestPolicyOverviewTierValidationEdges(t *testing.T) {
+	const base = `{"buy_quantity":2,"gift_product_id":888,"gift_quantity":1,"label":"旧档"`
+	one := func(extra string) string { return "[" + base + extra + "}]" }
+	cases := []struct {
+		name       string
+		raw        string
+		noAutoGift bool
+		invalid    bool
+		count      int
+	}{
+		{"legacy", one(""), false, false, 1},
+		{"block", "[]", true, false, 0},
+		{"empty", "[]", false, true, 0},
+		{"conflict", one(""), true, true, 0},
+		{"null", "null", true, true, 0},
+		{"emptyobj", "[{}]", false, true, 0},
+		{"nullrepeat", one(`,"repeat":null`), false, true, 0},
+		{"nullsplit", one(`,"split":null`), false, false, 1},
+		{"emptysplit", one(`,"split":[]`), false, true, 0},
+		{"cap", one(`,"max_uses":2`), false, true, 0},
+		{"unit", one(`,"buy_unit_id":0`), false, true, 0},
+		{"dup", "[" + base + "}," + base + "}]", false, true, 0},
+		{"diffunit", "[" + base + "}," + base + `,"buy_unit_id":1}]`, false, false, 2},
+		{"nullmember", "[" + base + "},null]", false, true, 0},
+		{"trailing", one("") + "{}", false, true, 0},
+		{"splitSum", `[{"buy_quantity":2,"gift_product_id":888,"gift_quantity":1,"label":"拆档","split":[{"quantity":1,"business_type":"甲"},{"quantity":1,"business_type":"乙"}]}]`, false, true, 0},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			row := Object{"tiers_json": test.raw, "no_auto_gift": test.noAutoGift}
+			tiers, invalid := policyOverviewTiers(row)
+			if invalid != test.invalid || len(tiers) != test.count {
+				t.Fatalf("invalid=%v tiers=%#v want invalid=%v count=%d", invalid, tiers, test.invalid, test.count)
+			}
+			if _, exists := row["tiers_json"]; exists {
+				t.Fatalf("tiers_json retained: %#v", row)
+			}
+			if invalid && len(tiers) != 0 {
+				t.Fatalf("invalid tiers not cleared: %#v", tiers)
+			}
+		})
+	}
+	legacyRow := Object{"tiers_json": one(""), "no_auto_gift": false}
+	legacy, invalid := policyOverviewTiers(legacyRow)
+	if invalid || len(legacy) != 1 || legacy[0]["repeat"] != false || !overviewNullableNil(legacy[0]["buy_unit_id"]) ||
+		!overviewNullableNil(legacy[0]["gift_unit_id"]) || !overviewNullableNil(legacy[0]["max_uses"]) {
+		t.Fatalf("legacy tier=%#v invalid=%v", legacy, invalid)
+	}
+	diffRow := Object{"tiers_json": "[" + base + "}," + base + `,"buy_unit_id":1}]`, "no_auto_gift": false}
+	diff, invalid := policyOverviewTiers(diffRow)
+	secondUnit, ok := diff[1]["buy_unit_id"].(*int64)
+	if invalid || len(diff) != 2 || !overviewNullableNil(diff[0]["buy_unit_id"]) || !ok || secondUnit == nil || *secondUnit != 1 {
+		t.Fatalf("different-unit tiers=%#v invalid=%v", diff, invalid)
+	}
+}
+
+func TestPolicyOverviewTierValidationBoundaries(t *testing.T) {
+	tierArray := func(count int) string {
+		parts := make([]string, count)
+		for index := range parts {
+			parts[index] = fmt.Sprintf(`{"buy_quantity":%d,"gift_product_id":1,"gift_quantity":1,"label":"档%d"}`, index+1, index+1)
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	}
+	segment := func(quantity int, business string) string {
+		return fmt.Sprintf(`{"quantity":%d,"business_type":%q}`, quantity, business)
+	}
+	splitTier := func(giftQuantity int, segments ...string) string {
+		return fmt.Sprintf(`[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":%d,"label":"拆分","split":[%s]}]`,
+			giftQuantity, strings.Join(segments, ","))
+	}
+	tenSegments := make([]string, 10)
+	for index := range tenSegments {
+		tenSegments[index] = segment(1, "赠送")
+	}
+	elevenSegments := append(append([]string{}, tenSegments...), segment(1, "赠送"))
+	cases := []struct {
+		name    string
+		raw     string
+		invalid bool
+		count   int
+	}{
+		{"twenty_five_tiers", tierArray(25), false, 25},
+		{"twenty_six_tiers", tierArray(26), true, 0},
+		{"buy_min", `[{"buy_quantity":1,"gift_product_id":1,"gift_quantity":1,"label":"下界"}]`, false, 1},
+		{"buy_zero", `[{"buy_quantity":0,"gift_product_id":1,"gift_quantity":1,"label":"零"}]`, true, 0},
+		{"buy_max", `[{"buy_quantity":100000,"gift_product_id":1,"gift_quantity":1,"label":"上界"}]`, false, 1},
+		{"buy_over", `[{"buy_quantity":100001,"gift_product_id":1,"gift_quantity":1,"label":"超界"}]`, true, 0},
+		{"gift_max", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":100000,"label":"上界"}]`, false, 1},
+		{"gift_over", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":100001,"label":"超界"}]`, true, 0},
+		{"gift_id_zero", `[{"buy_quantity":2,"gift_product_id":0,"gift_quantity":1,"label":"零"}]`, true, 0},
+		{"gift_id_over", `[{"buy_quantity":2,"gift_product_id":9007199254740992,"gift_quantity":1,"label":"超"}]`, true, 0},
+		{"gift_id_negative", `[{"buy_quantity":2,"gift_product_id":-1,"gift_quantity":1,"label":"负"}]`, true, 0},
+		{"buy_unit_negative", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"负","buy_unit_id":-1}]`, true, 0},
+		{"gift_unit_zero", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"零","gift_unit_id":0}]`, true, 0},
+		{"repeat_max_min", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"循环","repeat":true,"max_uses":1}]`, false, 1},
+		{"repeat_max_max", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"循环","repeat":true,"max_uses":100000}]`, false, 1},
+		{"repeat_max_zero", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"循环","repeat":true,"max_uses":0}]`, true, 0},
+		{"repeat_max_over", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"循环","repeat":true,"max_uses":100001}]`, true, 0},
+		{"non_repeat_max", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"非循环","repeat":false,"max_uses":1}]`, true, 0},
+		{"blank_label", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"   "}]`, true, 0},
+		{"control_label", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"档\n位"}]`, true, 0},
+		{"label_120", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"` + strings.Repeat("名", 120) + `"}]`, false, 1},
+		{"label_121", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"` + strings.Repeat("名", 121) + `"}]`, true, 0},
+		{"float_quantity", `[{"buy_quantity":1.5,"gift_product_id":1,"gift_quantity":1,"label":"小数"}]`, true, 0},
+		{"string_quantity", `[{"buy_quantity":"2","gift_product_id":1,"gift_quantity":1,"label":"字符串"}]`, true, 0},
+		{"bool_gift_quantity", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":true,"label":"布尔"}]`, true, 0},
+		{"missing_label", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1}]`, true, 0},
+		{"null_quantity", `[{"buy_quantity":null,"gift_product_id":1,"gift_quantity":1,"label":"空"}]`, true, 0},
+		{"duplicate_key", `[{"buy_quantity":2,"buy_quantity":3,"gift_product_id":1,"gift_quantity":1,"label":"重复键"}]`, true, 0},
+		{"duplicate_diff_product", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"甲"},{"buy_quantity":2,"gift_product_id":2,"gift_quantity":1,"label":"乙"}]`, true, 0},
+		{"unknown_field", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"历史","legacy_note":"keep","meta":{"x":1}}]`, false, 1},
+		{"split_two", splitTier(2, segment(1, "赠送"), segment(1, "促销")), false, 1},
+		{"split_one", splitTier(1, segment(1, "赠送")), true, 0},
+		{"split_ten", splitTier(10, tenSegments...), false, 1},
+		{"split_eleven", splitTier(11, elevenSegments...), true, 0},
+		{"split_zero_quantity", splitTier(2, segment(0, "赠送"), segment(2, "促销")), true, 0},
+		{"split_bad_sum", splitTier(2, segment(1, "赠送"), segment(2, "促销")), true, 0},
+		{"split_blank_type", splitTier(2, segment(1, "赠送"), segment(1, "   ")), true, 0},
+		{"split_control_type", splitTier(2, segment(1, "赠送"), segment(1, "促销\n赠送")), true, 0},
+		{"split_type_50", splitTier(2, segment(1, strings.Repeat("类", 50)), segment(1, "赠送")), false, 1},
+		{"split_type_51", splitTier(2, segment(1, strings.Repeat("类", 51)), segment(1, "赠送")), true, 0},
+		{"split_missing_quantity", splitTier(2, `{"business_type":"赠送"}`, segment(1, "促销")), true, 0},
+		{"split_missing_type", splitTier(2, `{"quantity":1}`, segment(1, "促销")), true, 0},
+		{"split_null_quantity", splitTier(2, `{"quantity":null,"business_type":"赠送"}`, segment(1, "促销")), true, 0},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			row := Object{"tiers_json": test.raw, "no_auto_gift": false}
+			tiers, invalid := policyOverviewTiers(row)
+			if invalid != test.invalid || len(tiers) != test.count {
+				t.Fatalf("invalid=%v tiers=%#v want invalid=%v count=%d", invalid, tiers, test.invalid, test.count)
+			}
+			if _, exists := row["tiers_json"]; exists {
+				t.Fatalf("tiers_json retained: %#v", row)
+			}
+			if test.invalid && len(tiers) != 0 {
+				t.Fatalf("invalid tiers not cleared: %#v", tiers)
+			}
+		})
+	}
+	unknown := Object{"tiers_json": `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"历史","legacy_note":"keep"}]`, "no_auto_gift": false}
+	values, invalid := policyOverviewTiers(unknown)
+	if invalid || len(values) != 1 {
+		t.Fatalf("unknown field tier invalid=%v tiers=%#v", invalid, values)
+	}
+	if _, exists := values[0]["legacy_note"]; exists {
+		t.Fatalf("unknown field leaked: %#v", values[0])
+	}
+	invalidUTF8 := Object{
+		"tiers_json":   `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"` + string([]byte{0xff}) + `"}]`,
+		"no_auto_gift": false,
+	}
+	if tiers, invalid := policyOverviewTiers(invalidUTF8); !invalid || len(tiers) != 0 {
+		t.Fatalf("invalid UTF-8 tiers=%#v invalid=%v", tiers, invalid)
+	}
+}
+
+func TestPolicyOverviewTiersKeepStoredOrder(t *testing.T) {
+	raw := `[{"buy_quantity":10,"gift_product_id":2,"gift_quantity":2,"label":"先档","repeat":true,"max_uses":2,"buy_unit_id":7,"gift_unit_id":1,"split":[{"quantity":1,"business_type":"赠送"},{"quantity":1,"business_type":"促销"}]},{"buy_quantity":5,"gift_product_id":1,"gift_quantity":1,"label":"后档"}]`
+	row := Object{"tiers_json": raw, "no_auto_gift": false}
+	tiers, invalid := policyOverviewTiers(row)
+	if invalid || len(tiers) != 2 || Int(tiers[0]["buy_quantity"]) != 10 || tiers[0]["label"] != "先档" ||
+		Int(tiers[1]["buy_quantity"]) != 5 || tiers[1]["label"] != "后档" {
+		t.Fatalf("stored tier order changed: invalid=%v tiers=%#v", invalid, tiers)
+	}
+	segments, ok := tiers[0]["split"].([]policyGiftSplit)
+	if !ok || len(segments) != 2 || segments[0].Quantity != 1 || segments[0].BusinessType != "赠送" ||
+		segments[1].BusinessType != "促销" {
+		t.Fatalf("stored split changed: %#v", tiers[0]["split"])
+	}
+}
+
+func TestPolicyCheckGiftSharedValidationPreservesSaveSemantics(t *testing.T) {
+	customerID := int64(100)
+	rule := policyGiftSave{
+		Scope: "customer", CustomerID: &customerID, ProductID: 10,
+		Tiers: []policyTier{
+			{BuyQuantity: 10, GiftProductID: 20, GiftQuantity: 1, Label: "  十  "},
+			{BuyQuantity: 5, GiftProductID: 20, GiftQuantity: 1, Label: "  五  "},
+		},
+	}
+	if err := policyCheckGift(&rule); err != nil {
+		t.Fatal(err)
+	}
+	if len(rule.Tiers) != 2 || rule.Tiers[0].BuyQuantity != 5 || rule.Tiers[0].Label != "五" ||
+		rule.Tiers[1].BuyQuantity != 10 || rule.Tiers[1].Label != "十" {
+		t.Fatalf("save normalization changed: %#v", rule.Tiers)
+	}
+	blocked := policyGiftSave{Scope: "customer", CustomerID: &customerID, ProductID: 10, NoAutoGift: true}
+	if err := policyCheckGift(&blocked); err != nil {
+		t.Fatal(err)
+	}
+	if blocked.Tiers == nil || len(blocked.Tiers) != 0 {
+		t.Fatalf("nil tiers not normalized to empty slice: %#v", blocked.Tiers)
+	}
+	duplicate := policyGiftSave{
+		Scope: "customer", CustomerID: &customerID, ProductID: 10,
+		Tiers: []policyTier{
+			{BuyQuantity: 2, GiftProductID: 20, GiftQuantity: 1, Label: "重复"},
+			{BuyQuantity: 2, GiftProductID: 20, GiftQuantity: 1, Label: "重复"},
+		},
+	}
+	if err := policyCheckGift(&duplicate); err == nil {
+		t.Fatal("duplicate thresholds accepted on save")
 	}
 }

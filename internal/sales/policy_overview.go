@@ -3,14 +3,25 @@ package sales
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
-const policyOverviewRebateQuery = policyRebateQuery + `WHERE r.scope IN ('customer_all','customer_product') AND r.customer_id IS NOT NULL
- ORDER BY r.customer_id,CASE r.scope WHEN 'customer_all' THEN 0 ELSE 1 END,r.product_id,r.type_id,COALESCE(r.unit_id,0),r.id`
-const policyOverviewGiftQuery = policyGiftQuery + `WHERE scope='customer' AND customer_id IS NOT NULL ORDER BY customer_id,product_id,id`
+const policyOverviewSQL = `SELECT 0 AS kind,r.id,r.scope,r.customer_id,r.product_id,r.enabled,r.starts_on,r.ends_on,r.version,r.source,r.updated_by,r.updated_at,
+ r.category,r.unit_id,r.type_id,t.name AS type_name,r.rate_bps,r.per_unit_cents,NULL AS no_auto_gift,NULL AS tiers_json
+ FROM rebate_rules r LEFT JOIN rebate_types t ON t.id=r.type_id WHERE r.scope IN ('customer_all','customer_product') AND r.customer_id IS NOT NULL
+ UNION ALL
+ SELECT 1,id,scope,customer_id,product_id,enabled,starts_on,ends_on,version,source,updated_by,updated_at,
+ NULL,NULL,NULL,NULL,NULL,NULL,no_auto_gift,tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id IS NOT NULL
+ ORDER BY customer_id,kind,product_id,type_id,unit_id,id`
+
+type policyOverviewQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
 
 type policyOverviewDirectory struct {
 	customers map[int64]policyOverviewCustomer
@@ -170,19 +181,31 @@ func policyOverviewTiers(row Object) ([]Object, bool) {
 	raw := row["tiers_json"]
 	delete(row, "tiers_json")
 	text, ok := raw.(string)
-	trimmed := strings.TrimSpace(text)
-	if !ok || !strings.HasPrefix(trimmed, "[") {
+	if !ok || !utf8.ValidString(text) {
 		return []Object{}, true
 	}
-	var tiers []*policyTier
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "[") {
+		return []Object{}, true
+	}
+	var tiers []policyTier
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	decoder.UseNumber()
+	if !policyShape(decoder, reflect.TypeOf(tiers), false, false) {
+		return []Object{}, true
+	}
 	if err := Decode([]byte(trimmed), &tiers); err != nil {
+		return []Object{}, true
+	}
+	checked := slices.Clone(tiers)
+	for index := range checked {
+		checked[index].Split = slices.Clone(checked[index].Split)
+	}
+	if _, err := policyCheckGiftTiers(row["no_auto_gift"] == true, checked); err != nil {
 		return []Object{}, true
 	}
 	result := make([]Object, len(tiers))
 	for index, tier := range tiers {
-		if tier == nil {
-			return []Object{}, true
-		}
 		value := Object{"buy_quantity": tier.BuyQuantity, "gift_product_id": tier.GiftProductID, "gift_quantity": tier.GiftQuantity, "label": tier.Label, "repeat": tier.Repeat, "max_uses": tier.MaxUses, "buy_unit_id": tier.BuyUnitID, "gift_unit_id": tier.GiftUnitID}
 		if tier.Split != nil {
 			value["split"] = tier.Split
@@ -192,52 +215,32 @@ func policyOverviewTiers(row Object) ([]Object, bool) {
 	return result, false
 }
 
-func policyOverviewRuleRows(ctx context.Context, db *sql.DB) ([]Object, []Object, error) {
-	conn, err := db.Conn(ctx)
+func policyOverviewRuleRows(ctx context.Context, db policyOverviewQuerier) ([]Object, []Object, error) {
+	rows, err := db.QueryContext(ctx, policyOverviewSQL)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer conn.Close()
-	rebateStatement, err := conn.PrepareContext(ctx, policyOverviewRebateQuery)
+	data, err := policyScanRows(rows)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rebateStatement.Close()
-	giftStatement, err := conn.PrepareContext(ctx, policyOverviewGiftQuery)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer giftStatement.Close()
-	if _, err = conn.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
-		return nil, nil, err
-	}
-	rolledBack := false
-	defer func() {
-		if !rolledBack {
-			conn.ExecContext(context.Background(), "ROLLBACK")
+	rebates := []Object{}
+	gifts := []Object{}
+	for _, row := range data {
+		kind := Int(row["kind"])
+		delete(row, "kind")
+		if kind == 0 {
+			delete(row, "no_auto_gift")
+			delete(row, "tiers_json")
+			rebates = append(rebates, row)
+			continue
 		}
-	}()
-	rebates, err := policyOverviewStmtRows(ctx, rebateStatement)
-	if err != nil {
-		return nil, nil, err
+		for _, key := range []string{"category", "unit_id", "type_id", "type_name", "rate_bps", "per_unit_cents"} {
+			delete(row, key)
+		}
+		gifts = append(gifts, row)
 	}
-	gifts, err := policyOverviewStmtRows(ctx, giftStatement)
-	if err != nil {
-		return nil, nil, err
-	}
-	if _, err = conn.ExecContext(ctx, "ROLLBACK"); err != nil {
-		return nil, nil, err
-	}
-	rolledBack = true
 	return rebates, gifts, nil
-}
-
-func policyOverviewStmtRows(ctx context.Context, statement *sql.Stmt) ([]Object, error) {
-	rows, err := statement.QueryContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return policyScanRows(rows)
 }
 
 func (service *policyService) customerPolicyOverview(writer http.ResponseWriter, req *http.Request, user Identity) error {
@@ -249,6 +252,9 @@ func (service *policyService) customerPolicyOverview(writer http.ResponseWriter,
 	}
 	if len(rebates) == 0 && len(gifts) == 0 {
 		return JSON(writer, 200, Object{"customers": []Object{}})
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	directory := policyOverviewLoadDirectory(ctx, service.app.Catalog)
 	customers := map[int64]*policyOverviewCustomerResult{}
