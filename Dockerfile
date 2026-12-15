@@ -23,8 +23,11 @@ RUN node build.mjs \
  && node --test chrome86-artifacts.test.mjs \
  && node /build/scripts/check-manual-package.mjs /build
 
-# 构建阶段 2：只编依赖。版本不参与依赖编译；先把清单版本归一，再编译一个空入口。
-# 清单和锁文件不变时，这一阶段可由本地 BuildKit 缓存恢复，不随源码或版本 Tag 重建。
+FROM rust:1.99-bookworm AS manifests
+WORKDIR /build
+COPY Cargo.toml Cargo.lock docker/normalize-manifests.sh ./
+RUN bash normalize-manifests.sh /normalized
+
 FROM rust:1.99-bookworm AS rust-deps
 
 RUN apt-get update \
@@ -35,23 +38,20 @@ RUN apt-get update \
 WORKDIR /build
 
 # 工作区成员 xtask 的清单也要在，否则 cargo 无法解析根工作区。
-COPY Cargo.toml Cargo.lock ./
+COPY --from=manifests /normalized/ ./
 COPY xtask/Cargo.toml xtask/Cargo.toml
 COPY xtask/src xtask/src
 
-RUN awk 'BEGIN { p = 0 } /^\[package\]$/ { p = 1 } p && /^version = / { print "version = \"0.0.0\""; p = 0; next } { print }' Cargo.toml > Cargo.toml.tmp \
- && mv Cargo.toml.tmp Cargo.toml \
- && awk 'BEGIN { p = 0 } /^name = "sales-ordering"$/ { p = 1 } p && /^version = / { print "version = \"0.0.0\""; p = 0; next } { print }' Cargo.lock > Cargo.lock.tmp \
- && mv Cargo.lock.tmp Cargo.lock \
- && mkdir src \
+RUN mkdir src \
  && printf 'fn main() {}\n' > src/main.rs \
  && cargo build --release --locked --package sales-ordering --bin sales-ordering \
-      --target x86_64-unknown-linux-musl
+      --target x86_64-unknown-linux-musl \
+ && cargo clean --release --package sales-ordering --target x86_64-unknown-linux-musl \
+ && rm src/main.rs
 
-# 构建阶段 3：musl 静态二进制（x86_64-unknown-linux-musl）。复用依赖阶段的目标目录，
-# 只重新编译本包；未提供缓存时这条普通 docker build 路径仍从空目标目录完整编译。
 FROM rust-deps AS builder
 
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
 COPY demo ./demo
