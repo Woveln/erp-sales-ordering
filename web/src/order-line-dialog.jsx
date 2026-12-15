@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { attachDialogBackdropFallback } from './dialog-backdrop.js'
 import { confirmLineGuard, contractDetailFields, freightInputState,
-  freightRequestValue, giftSwitchPlan, giftUnitHint, giftUnitOf, lineFreightOf, manualPriceDecision, moneyText, shouldRequestQuote,
+  freightRequestValue, giftSwitchPlan, giftUnitHint, giftUnitOf, lineFreightOf, manualPriceDecision, salesUnitName, shouldRequestQuote,
   unitPriceOf } from './order-lines.js'
 import { businessTypeChoices, businessTypeNotice, DEFAULT_GIFT_BUSINESS_TYPE,
   DEFAULT_NORMAL_BUSINESS_TYPE, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
@@ -112,14 +112,21 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     return () => { active = false }
   }, [open, choice, customerId])
 
+  function resetUnitFreight() {
+    setFreight('')
+    setRuleFreightKnown(false)
+    setRuleFreightCents(null)
+    setRuleFreightSource(null)
+    setPreview({ status: 'idle' })
+  }
+
   function selectUnit(nextUnitId) {
     setUnitId(nextUnitId)
     // 改单位即换成该单位的档案价做初始值；试算回来后单价框仍会同步成这一行的试算默认价。
     const cents = unitPriceOf(product, nextUnitId)
     setTouched(false)
     setBaselineCents(null)
-    // 运费规则也是按销售单位配置的，换单位后手填值不再可信，回到该单位的规则值。
-    setFreight('')
+    resetUnitFreight()
     setPrice(cents == null ? '' : (cents / 100).toFixed(2))
   }
 
@@ -136,8 +143,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     setTouched(plan.touched)
     setBaselineCents(plan.baselineCents)
     // 赠品行不写 manual_terms，也不带手动运费；切过去就清掉手填值，避免留着一个不会生效的数。
-    setFreight('')
-    setPreview({ status: 'idle' })
+    resetUnitFreight()
     setError('')
   }
 
@@ -147,8 +153,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     setPrice(plan.priceText)
     setTouched(plan.touched)
     setBaselineCents(plan.baselineCents)
-    setFreight('')
-    setPreview({ status: 'idle' })
+    resetUnitFreight()
     setError('')
   }
 
@@ -171,6 +176,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   const giftUnit = giftUnitOf(product)
   // 搭赠行按商品默认单位成交（契约不带 unit_id），单位下拉锁死，不能再让改选单位静默失效。
   const shownUnitId = gift ? (giftUnit.unitId === '' ? '' : String(giftUnit.unitId)) : unitId
+  const unitName = salesUnitName(product, shownUnitId)
   const priceCents = parsePriceCents(price)
   const decision = manualPriceDecision({ canManual, touched, priceCents, baselineCents })
   const priceChanged = decision.changed
@@ -178,7 +184,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   const needsTerms = priceChanged
   const quantityValue = Number(quantity)
   const freightState = freightInputState({ ruleUnitCents: ruleFreightCents, ruleKnown: ruleFreightKnown,
-    ruleSource: ruleFreightSource, text: freight })
+    ruleSource: ruleFreightSource, text: freight, unit: unitName })
   const sentFreight = gift ? undefined : freightRequestValue(freightState)
   // B3：运费格式不对时不能「静默按规则价落行」，必须拦住确认，并把焦点送回运费输入框。
   const freightInvalid = !gift && freightState.invalid
@@ -190,6 +196,10 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   // 试算预览：输入停顿 250ms 后按「当前明细 + 这一行」重新试算，右侧只读展示后端结果。
   // 只有判定为手改时才把 price_cents 传进去；否则请求这一行的默认价，顺便记下判定基准。
   useEffect(() => {
+    if (freightInvalid) {
+      setPreview({ status: 'blocked', message: freightState.hint })
+      return
+    }
     if (!open || !product || !Number.isInteger(quantityValue) || quantityValue < 1) return
     if (!shouldRequestQuote({ gift, touched, priceCents })) return
     if (needsTerms && !reason.trim()) {
@@ -198,8 +208,8 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     }
     const sentPrice = gift ? null : decision.cents
     let active = true
+    setPreview({ status: 'loading' })
     const timer = window.setTimeout(async () => {
-      setPreview({ status: 'loading' })
       try {
         const line = await previewLine({
           product, quantity: quantityValue, unit_id: shownUnitId === '' ? null : Number(shownUnitId),
@@ -243,6 +253,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
   }, [freightInvalid])
 
   function confirm() {
+    if (disabled) return
     const guard = confirmLineGuard({ product, gift, businessType, canManual, quantity: quantityValue, priceCents,
       freightState, needsTerms, reason })
     if (!guard.ok) {
@@ -312,18 +323,18 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
                 : '当前账号无手工调价权限，按客户价成交'}
           </small>
         </label>
-        <label>运费（元/单位）<input ref={freightRef} inputMode="decimal" maxLength={12} value={gift ? '' : freight}
+        <label>{`运费（元/${unitName}）`}<input ref={freightRef} inputMode="decimal" maxLength={12} value={gift ? '' : freight}
           className={[freightState.conflict ? 'is-conflict' : '', freightState.invalid ? 'is-invalid' : '']
             .filter(Boolean).join(' ') || undefined}
-          aria-invalid={freightState.invalid || freightState.conflict || undefined}
+          aria-invalid={freightState.invalid || undefined}
           disabled={disabled || !product || gift}
-          placeholder={gift ? '按规则' : freightState.hasRule ? moneyText(ruleFreightCents)
-            : ruleFreightKnown ? '无规则，可填 0.00' : '留空按规则'}
-          onChange={event => setFreight(event.target.value)} />
+          placeholder={gift ? '按规则' : '可手填，留空按规则'}
+          onChange={event => { setFreight(event.target.value); setError('') }} />
           <small className={freightState.conflict || freightState.invalid ? 'field-warning' : undefined}
             role={freightState.invalid ? 'alert' : undefined}>
             {gift ? '搭赠行运费按客户商品运费规则计算，不能单行手填'
-              : freightState.hint || '按客户商品运费规则自动计算，留空即按规则；手填会覆盖规则'}
+              : <>{freightState.overridden && '手填 · '}{freightState.hint || '留空按规则，填 0 免运费'}
+                {freightState.overridden && '。清空或换单位恢复规则'}</>}
           </small>
         </label>
         <label>审批原因<input maxLength={200} value={reason} disabled={disabled || !canManual}

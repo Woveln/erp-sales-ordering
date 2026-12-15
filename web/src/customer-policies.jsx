@@ -29,7 +29,7 @@ export const NORMAL_REBATE_TYPE = { id: 1, name: '正常返利' }
 const COPY = {
   customerNote: '按客户设置优先于客户类别；同一客户与商品下，正常返利与其他种类分别计算后相加。',
   sourceNote: '规则来源按北京时间的当天与闭区间计算，只说明适用条件；最终以试算结果为准。',
-  freightNote: '运费按客户 × 商品唯一价维护，没有单位维度；空值或未改动不写，明确输入 0 会写入有效零价。删除已有运费和采纳手动记录请到「客户商品运费」。',
+  freightNote: '同一客户、商品的各销售单位分别设价。未设按 0 元，留空保留原规则，填写 0 可保存零价。删除规则和采纳手动记录请到「客户商品运费」。',
 }
 
 /** The only conflict UI consumes the same reconciliation as adoption and the next diff. */
@@ -44,7 +44,7 @@ function PolicyEditorStatus({ editor, localIssues = {} }) {
     {merged && <div className="inline-alert error" role="alert">
       <p>规则已变化或上次保存结果待核对。已读取最新值，请核对原值、本地输入和最新值。</p>
       <ul className="rg-diff-list">{merged.items.map(item => <li key={item.key}>
-        <strong>{{ gift: '客户商品搭赠', freight: '每单位运费', remark: '备注' }[item.key] ?? '返利 ' + item.key}</strong>：
+        <strong>{{ gift: '客户商品搭赠', remark: '备注' }[item.key] ?? (item.key.startsWith('freight:') ? '运费 · 单位 ' + item.key.slice(8) : '返利 ' + item.key)}</strong>：
         {{ saved: '已落库', pending: '待保存', conflict: '冲突', gone: '服务端已删除', new: '待新增', deleteChanged: '删除最新版本' }[item.kind]}
         {' · '}{item.detail}<details><summary>查看原值、本地输入和最新值</summary>
           <pre>{JSON.stringify({ 原值: item.B, 本地输入: item.D, 最新值: item.S, 冲突字段: item.fields }, null, 2)}</pre></details>
@@ -219,20 +219,34 @@ export function GiftPolicySection({ form, baseline, splitTypes, api, useResource
   </section>
 }
 
-export function FreightPolicySection({ value, baseline, readStatus = 'unknown', error = '', onRetry, onChange, onOpenFreightTab, busy }) {
+function FreightField({ id, name, label, value = '', rate, disabled, issue, prefix, onChange }) {
+  const field = prefix + '-freight-' + id
+  return <label className="policy-shared-field"><small>元/{name}</small>
+    <input id={field} type="text" inputMode="decimal" maxLength={12} aria-label={`${label} ${name} 每单位运费（元）`}
+      placeholder="未设" disabled={disabled} value={value} {...gridIssueProps(issue, field + '-error')}
+      onChange={event => onChange(event.target.value)}
+      onBlur={() => { if (!value.trim() && rate) onChange((rate.unit_cents / 100).toFixed(2)) }} />
+    {issue && <small className="field-error" id={field + '-error'} role="alert" data-policy-issue-message>{issue}</small>}
+  </label>
+}
+
+export function FreightPolicySection({ value, baseline, units = [], errors = {}, changed, readStatus = 'unknown', error = '', onRetry, onChange, onOpenFreightTab, busy }) {
   const known = readStatus === 'success'
-  const saveError = value?.error
+  const names = new Map(units.filter(unit => Number.isSafeInteger(unit.unit_id) && unit.unit_id > 0 && unit.name).map(unit => [String(unit.unit_id), unit.name]))
+  const ids = [...new Set([...names.keys(), ...Object.keys(baseline ?? {}), ...Object.keys(value ?? {})])]
   return <section className="policy-detail-section" aria-label="每单位运费">
     {error && <p className="inline-alert error" role="alert">{error} <button type="button" className="text-button"
       data-policy-issue-target onClick={onRetry}>重试读取</button></p>}
-    <Field label="每单位运费（元）" htmlFor="policy-freight" className="policy-detail-freight-field">
-      <input id="policy-freight" type="number" min="0" max="10000" step="0.01" value={value?.value ?? ''} disabled={busy || !known}
-        aria-invalid={!!saveError || undefined} aria-describedby={saveError ? 'policy-freight-error' : undefined}
-        onChange={event => onChange({ value: event.target.value })} /></Field>
-    {saveError && <p className="field-error" id="policy-freight-error" role="alert" tabIndex={-1} data-policy-issue-message>{saveError}</p>}
-    <p className="rg-note">{error ? '当前无法编辑运费' : !known ? '正在读取运费…' :
-      baseline == null ? '未设运费' : '已保存 ¥' + (baseline / 100).toFixed(2) + '/单位'}
-      {known && value?.changed && ' · 有未保存的运费改动，保存时一并提交'}</p>
+    {ids.map(id => {
+      const rate = baseline?.[id], name = names.get(id) ?? rate?.unit_name ?? `单位 ${id}`
+      return <div className="policy-detail-freight-field" key={id}>
+        <FreightField {...{ id, name, rate }} prefix="policy" label="详情" value={value?.[id]} disabled={busy || !known || !names.has(id)}
+          issue={errors['freight:' + id]} onChange={text => onChange({ ...value, [id]: text })} />
+        <small>{rate ? `已保存 ¥${(rate.unit_cents / 100).toFixed(2)}/${name}` : '未设运费'} · ID {id}</small>
+      </div>
+    })}
+    <p className="rg-note">{error ? '当前无法编辑运费' : !known ? '正在读取运费…' : !names.size ? '暂无可用销售单位' : ''}
+      {known && changed && '有未保存的运费改动，保存时一并提交'}</p>
     <div className="policy-detail-actions">
       <button type="button" className="text-button" disabled={busy} onClick={onOpenFreightTab}>到「客户商品运费」删除规则或采纳手动录入</button>
       <details className="policy-detail-settings"><summary>运费适用说明</summary><p className="rg-note">{COPY.freightNote}</p></details>
@@ -270,7 +284,7 @@ export function PolicySourceSummary({ categoryState, allRebate, allRebateState =
 function detailIssueSection(key) {
   if (/^(draft:|deleted:)/.test(key)) return 'rebate'
   if (key === 'gift') return 'gift'
-  if (key === 'freight' || key === 'read') return 'freight'
+  if (key.startsWith('freight') || key === 'read') return 'freight'
   return null
 }
 
@@ -298,7 +312,7 @@ export function ProductPolicyDetails({ customer, product, editor, locked, splitT
   const errorSections = Object.keys(state.errors).map(detailIssueSection).filter(Boolean)
   const firstIssue = focusErrors ? errorSections[0] : null
   const [active, setActive] = useState(() => firstIssue ?? sectionRequest?.section ??
-    (D.rebates.length || B.rebates.length ? 'rebate' : D.gift.state !== 'absent' ? 'gift' : B.freight != null ? 'freight' : 'rebate'))
+    (D.rebates.length || B.rebates.length ? 'rebate' : D.gift.state !== 'absent' ? 'gift' : Object.keys(B.freight ?? {}).length ? 'freight' : 'rebate'))
   const readError = Boolean(state.errors.read)
   useEffect(() => {
     if (!sectionRequest?.section) return
@@ -324,7 +338,7 @@ export function ProductPolicyDetails({ customer, product, editor, locked, splitT
   const giftStatus = D.gift.state === 'absent' ? '未设' : D.gift.state === 'deleted' ? '待删除' :
     giftForm.no_auto_gift ? '不自动搭赠' : giftForm.tiers.length + ' 档'
   const freightStatus = readError ? '读取失败' : state.readStatus.status !== 'success' ? '读取中' :
-    diff.body.freight ? '待保存' : B.freight == null ? '未设运费' : '¥' + (B.freight / 100).toFixed(2)
+    diff.body.freights ? '待保存' : !Object.keys(B.freight ?? {}).length ? '未设运费' : `已设 ${Object.keys(B.freight).length} 个单位`
   const sourceError = sources?.categoryState === 'error' || sources?.allRebateState === 'error' || sources?.allGift === 'error'
   const splitError = D.gift.state === 'present' && !splitTypes?.loading && giftSplitEnabledSubmitError(giftForm, splitTypes)
   const tabs = [
@@ -371,7 +385,7 @@ export function ProductPolicyDetails({ customer, product, editor, locked, splitT
     </div>
     <div {...panel('freight')}>
       <FreightPolicySection baseline={B.freight} readStatus={state.readStatus.status} error={state.errors.read}
-        value={{ ...D.freight, changed: Boolean(diff.body.freight), error: state.errors.freight }} busy={locked} onRetry={editor.reload}
+        value={D.freight} units={unitsState.units} changed={Boolean(diff.body.freights)} errors={state.errors} busy={locked} onRetry={editor.reload}
         onChange={freight => editor.edit(next => ({ ...next, freight }))}
         onOpenFreightTab={() => onOpenFreightTab?.({ customer_id: customer.id, product_id: product.id })} />
       <section className="policy-detail-section policy-detail-sources"><h3>规则来源</h3>
@@ -382,7 +396,7 @@ export function ProductPolicyDetails({ customer, product, editor, locked, splitT
 
 const POLICY_PAGE_SIZE = 20
 const rowId = id => 'policy-item-' + id
-const presentRule = baseline => baseline.rebates.length > 0 || baseline.gift || baseline.freight != null || baseline.remark != null
+const presentRule = baseline => baseline.rebates.length > 0 || baseline.gift || Object.keys(baseline.freight ?? {}).length > 0 || baseline.remark != null
 
 function productIdentity(product) {
   const separator = product.detail?.lastIndexOf(' · ') ?? -1
@@ -443,7 +457,7 @@ function gridSaveIssues(productId, state, diff, directory, expanded) {
   const { baseline, draft, errors } = state
   const local = {}
   if (errors.remark) local.remark = errors.remark
-  if (!expanded && errors.freight && errors.freight === diff.errors.freight) local.freight = errors.freight
+  if (!expanded) for (const [key, message] of Object.entries(errors)) if (key.startsWith('freight:')) local[key] = message
   if (directory.status !== 'ready') return local
   const hasUnit = id => id === '' || directory.units.has(id)
   for (const rule of draft.rebates) {
@@ -555,6 +569,9 @@ function PolicyUnitRow({ unit, rows, directory, product, label, state, locked, l
         <button type="button" className="text-button" aria-label={scopedLabel + ' 查看搭赠详情'} onClick={onOpenGift}>查看搭赠详情</button>
       </div> : '—'}
     </td>
+    <td role="cell" data-label="运费">{id ? <FreightField id={id} name={name ?? `单位 ${id}`} label={label} prefix={rowId(product.id)}
+      value={draft.freight[id]} rate={baseline.freight?.[id]} disabled={unitLocked || baseline.freight === undefined}
+      issue={localIssues['freight:' + id]} onChange={text => onEdit(next => ({ ...next, freight: { ...next.freight, [id]: text } }))} /> : '—'}</td>
   </tr>
 }
 
@@ -570,12 +587,11 @@ export function PolicyGridRow({ product, model, state, busy, expanded, directory
   const foldedState = statuses.some(status => status !== statuses[0]) ? '状态混合' : statuses[0]
   const status = state.phase === 'conflict' ? '待核对' : state.phase === 'saving' ? '保存中' :
     state.phase === 'rechecking' ? '读取中' : Object.keys(state.errors).length ? '有错误' :
-    diff.dirty ? '未保存' : foldedState ?? (baseline.freight != null ? '已设运费' : baseline.remark ? '已设备注' : '未设置')
+    diff.dirty ? '未保存' : foldedState ?? (Object.keys(baseline.freight ?? {}).length ? '已设运费' : baseline.remark ? '已设备注' : '未设置')
   const label = identity.label
-  const freightValue = draft.freight.value
   return <>
     <tr role="row" id={rowId(product.id)} tabIndex={-1} className={'policy-product-row' + (expanded ? ' policy-grid-active' : '')}>
-      <td role="cell" colSpan={3}><div className="policy-product-head">
+      <td role="cell" colSpan={4}><div className="policy-product-head">
         <div className="policy-grid-name"><strong>{label}</strong>
           {(identity.code || model) && <small className="muted">{[identity.code, model].filter(Boolean).join(' · ')}</small>}
           <div className="policy-product-units">
@@ -590,12 +606,6 @@ export function PolicyGridRow({ product, model, state, busy, expanded, directory
               onClick={() => onUnitsChange('add', unused)}>＋ 新增单位行</button>}
           </div>
         </div>
-        {!expanded && <label className="policy-shared-field"><small>共用运费（元/单位）</small><input type="text" inputMode="decimal" maxLength={12}
-          aria-label={label + ' 每单位运费（元）'} placeholder="未设" disabled={locked} value={freightValue}
-          {...gridIssueProps(localIssues.freight, rowId(product.id) + '-freight-error')}
-          onChange={event => { const value = event.target.value; onEdit(next => ({ ...next, freight: { value } })) }}
-          onBlur={() => { if (!freightValue.trim() && baseline.freight != null) onEdit(next => ({ ...next, freight: policyDraft(baseline).freight })) }} />
-          {localIssues.freight && <small className="field-error" id={rowId(product.id) + '-freight-error'} role="alert">{localIssues.freight}</small>}</label>}
         <label className="policy-shared-field"><small>共用备注</small><textarea rows={1} aria-label={label + ' 备注'}
           {...gridIssueProps(localIssues.remark, rowId(product.id) + '-remark-error', remarkHintId)}
           placeholder="未设" disabled={locked} value={draft.remark ?? ''}
@@ -662,7 +672,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
       pendingProduct.current = null
       if (seed && !next.has(String(seed.id))) {
         const product = { ...seed, id: String(seed.id) }
-        next.set(product.id, attach(product, policySnapshot({ freight: null, remark: null })))
+        next.set(product.id, attach(product, policySnapshot({ freight: {}, remark: null })))
       }
       rows.current = next
       setPage(0)
@@ -726,7 +736,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
     const product = { ...choice, id: String(choice.id) }
     const existing = rows.current.get(product.id)
     if (existing) existing.product = product
-    else rows.current = new Map([[product.id, attach(product, policySnapshot({ freight: null, remark: null }))], ...rows.current])
+    else rows.current = new Map([[product.id, attach(product, policySnapshot({ freight: {}, remark: null }))], ...rows.current])
     setExpanded(null)
     setLocate(product.id)
     publish()
@@ -750,7 +760,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
     <section className="card policy-grid-card" aria-labelledby="policy-grid-title">
       <div className="policy-grid-toolbar">
         <div><h2 id="policy-grid-title">商品明细</h2><p className="muted">全部商品返利：{allRebateLabel}　·　{items.length} 项商品</p>
-          {visible.length > 0 && <p className="muted">空行可选销售单位。「保存本商品」一次提交该商品所有单位的改动、共用运费和备注。</p>}
+          {visible.length > 0 && <p className="muted">空行可选销售单位。「保存本商品」一次提交所有单位的返利、搭赠、运费和共用备注。</p>}
           {visible.length > 0 && <p id={remarkHintId} className="muted">命中返利或搭赠时，商品备注随开单备注上传至智邦合同表头。清空后保存可移除备注。</p>}
         </div>
         <CatalogSelect useResource={useResource} kind="products" label="添加或定位商品" disabled={blocked} onChange={addProduct} />
@@ -760,9 +770,9 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
       {!loadState.loading && !loadState.error && !items.length && <EmptyState title="该客户暂无商品设置"
         hint="搜索添加商品后可逐行设置返利、搭赠和运费。" />}
       {visible.length > 0 && <div className="policy-grid-scroll"><table className="policy-grid" role="table" aria-label="客户商品明细">
-        <colgroup>{['unit', 'rebate', 'gift'].map(column =>
+        <colgroup>{['unit', 'rebate', 'gift', 'freight'].map(column =>
           <col key={column} className={'policy-col-' + column} />)}</colgroup>
-        <thead role="rowgroup"><tr role="row">{['销售单位', '返利', '搭赠'].map(title =>
+        <thead role="rowgroup"><tr role="row">{['销售单位', '返利', '搭赠', '运费'].map(title =>
           <th scope="col" role="columnheader" key={title}>{title}</th>)}</tr></thead>
         {visible.map(row => {
           const { product: original, controller, preferred } = row
@@ -809,7 +819,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
               onUnitsChange={changeUnits} onRetryUnits={() => retryUnits(product.id)}
               onUndo={() => edit(() => policyDraft(controller.getSnapshot().baseline))}
               onRemove={() => { if (canEdit()) { controller.dispose(); rows.current.delete(product.id); if (isOpen) setExpanded(null); publish() } }} />
-            {(feedback || isOpen) && <tr className="policy-grid-extra" role="row"><td role="cell" colSpan={3}>
+            {(feedback || isOpen) && <tr className="policy-grid-extra" role="row"><td role="cell" colSpan={4}>
               <PolicyEditorStatus editor={editor} localIssues={localIssues} />
               {isOpen && <div id={rowId(product.id) + '-details'} className="policy-grid-details">
                 <ProductPolicyDetails customer={customer} product={product} editor={editor} locked={blocked || state.phase !== 'ready'}

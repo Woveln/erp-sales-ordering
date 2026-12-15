@@ -20,7 +20,7 @@ func (coreCatalog) Customer(_ context.Context, id int64, _ bool) (Object, error)
 func (coreCatalog) Products(_ context.Context, _ int64, ids []int64, _ bool) ([]Object, error) {
 	result := []Object{}
 	for _, id := range ids {
-		result = append(result, Object{"id": id, "price_cents": int64(25), "name": "演示品", "unit": "箱", "code": "DEMO"})
+		result = append(result, Object{"id": id, "price_cents": int64(25), "name": "演示品", "unit": "箱", "units": []Object{{"unit_id": int64(1), "name": "箱"}}, "code": "DEMO"})
 	}
 	return result, nil
 }

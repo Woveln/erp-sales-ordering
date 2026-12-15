@@ -16,7 +16,7 @@ export function createFreightRuleList({ read, initialPage = null }) {
     try {
       const page = await read(path, { signal: abort.signal })
       if (disposed || requestId !== serial) return false
-      if (!Array.isArray(page?.rates)) throw new Error('运费规则清单读取不完整，请重试。')
+      if (!Array.isArray(page?.rates) || !page.rates.every(isFreightRule)) throw new Error('运费规则清单读取不完整，请重试。')
       publish({ page, phase: 'ready', error: '' })
       return true
     } catch (error) {
@@ -25,13 +25,30 @@ export function createFreightRuleList({ read, initialPage = null }) {
     }
   }
   return { getSnapshot: () => state, reload,
-    currentRule(row) { return state.phase === 'ready' ? state.page.rates.find(current =>
-      String(current.customer_id) === String(row.customer_id) && String(current.product_id) === String(row.product_id)) ?? null : null },
+    currentRule(row) { return state.phase === 'ready' ? state.page.rates.find(current => sameFreightCoordinate(current, row)) ?? null : null },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
     dispose() { disposed = true; abort?.abort(); listeners.clear() } }
 }
 
 const text = value => (typeof value === 'string' ? value.trim() : '')
+const positive = value => Number.isSafeInteger(value) && value > 0
+export const isFreightRule = rate => positive(rate?.customer_id) && positive(rate.product_id) && positive(rate.unit_id) &&
+  positive(rate.revision) && Number.isSafeInteger(rate.unit_cents) && rate.unit_cents >= 0
+export const canAdoptFreight = record => positive(record?.unit_id) && (record.current_revision === null || positive(record.current_revision))
+export const freightUnitLabel = record => positive(record?.unit_id) ? `${text(record.unit_name) || '未知单位'}（${record.unit_id}）` : '缺少销售单位'
+const sameFreightCoordinate = (rate, row) => String(rate.customer_id) === String(row.customer_id) &&
+  String(rate.product_id) === String(row.product_id) && String(rate.unit_id) === String(row.unit_id)
+
+export function matchesFreightReceipt(receipt, coordinate, input, unchanged) {
+  if (!isFreightRule(receipt) || !sameFreightCoordinate(receipt, coordinate) || receipt.unit_cents !== input.unit_cents) return false
+  if (input.expected_revision === null) return true
+  return unchanged ? receipt.revision === input.expected_revision : receipt.revision > input.expected_revision
+}
+
+export function matchesFreightReadback(listed, receipt) {
+  return isFreightRule(listed) && sameFreightCoordinate(listed, receipt) &&
+    listed.unit_cents === receipt.unit_cents && listed.revision === receipt.revision
+}
 
 export function knownName(name) {
   return text(name)
@@ -90,7 +107,6 @@ export function manualRecordRow(record) {
 /** 「设为规则」的二次确认文案：写清会覆盖哪条规则、按什么金额。 */
 export function adoptConfirmText(record, moneyText) {
   const row = manualRecordRow(record)
-  const amount = row.unitCents == null ? '未记录金额' : moneyText(row.unitCents) + '/单位'
-  return '把 ' + row.customer + ' 的 ' + row.product + ' 运费设为 ' + amount
-    + '？该客户此商品的运费规则会被这条手动记录覆盖。'
+  const amount = row.unitCents == null ? '未记录金额' : moneyText(row.unitCents)
+  return `把 ${row.customer} 的 ${row.product} 每${freightUnitLabel(record)}运费设为 ${amount}？仅覆盖该销售单位的规则。`
 }

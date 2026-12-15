@@ -454,7 +454,23 @@ export function parseFreightInput(text) {
   if (raw === '') return { empty: true, cents: null, invalid: false }
   // 非负、最多两位小数；不接受「1.234」这类超过分精度的输入，避免静默四舍五入。
   if (!/^\d{1,6}(?:\.\d{1,2})?$/.test(raw)) return { empty: false, cents: null, invalid: true }
-  return { empty: false, cents: Math.round(Number(raw) * 100), invalid: false }
+  const cents = Math.round(Number(raw) * 100)
+  if (cents > 1_000_000) return { empty: false, cents: null, invalid: true }
+  return { empty: false, cents, invalid: false }
+}
+
+export function salesUnitName(product, unitId) {
+  return product?.units?.find(unit => String(unit.unit_id) === String(unitId))?.name || product?.unit || '单位'
+}
+
+export function editSalesLine(item, patch) {
+  if (patch.business_type === '赠送' || ('unit_id' in patch && patch.unit_id !== item.unit_id)) {
+    return { ...item, ...patch, freightText: '', freight_unit_cents: null }
+  }
+  if ('freightText' in patch) {
+    return { ...item, ...patch, freight_unit_cents: parseFreightInput(patch.freightText).cents }
+  }
+  return { ...item, ...patch }
 }
 
 /**
@@ -464,7 +480,7 @@ export function parseFreightInput(text) {
  * - 有值：算手填；命中规则且与规则不同时 conflict 为真（输入框爆红，但仍可提交）。
  * `ruleKnown` 表示后端已经按新契约返回了运费来源；旧后端没有这些字段时不做「命中/未命中」判断。
  */
-export function freightInputState({ ruleUnitCents = null, ruleKnown = false, ruleSource = null, text = '' } = {}) {
+export function freightInputState({ ruleUnitCents = null, ruleKnown = false, ruleSource = null, text = '', unit = '单位' } = {}) {
   const parsed = parseFreightInput(text)
   // `freight_source` 是后端给的权威口径：'rule' 表示命中规则（0 元规则也算命中），'none' 表示查不到规则。
   // 旧后端没有来源字段时退回「单价大于 0 才算命中」，与接口升级前的表现保持一致。
@@ -473,7 +489,7 @@ export function freightInputState({ ruleUnitCents = null, ruleKnown = false, rul
   if (parsed.invalid) {
     // 输入非法时也要保留「有没有命中规则」，否则提示会被误写成「没有规则」。
     return { cents: null, overridden: false, conflict: false, invalid: true, hasRule, tone: 'invalid',
-      hint: '运费请填写非负数字，最多两位小数，改好之前不能加入明细' }
+      hint: '运费请填写 0 至 10000 元，最多两位小数，改好之前不能加入明细' }
   }
   if (parsed.empty) {
     if (!ruleKnown) {
@@ -484,23 +500,23 @@ export function freightInputState({ ruleUnitCents = null, ruleKnown = false, rul
         hint: '该客户此商品没有运费规则，可手动填写' }
     }
     return { cents: ruleUnitCents, overridden: false, conflict: false, invalid: false, hasRule: true, tone: 'rule',
-      hint: '按规则 ' + moneyText(ruleUnitCents) + '/单位，留空即按规则计算' }
+      hint: '按规则 ' + moneyText(ruleUnitCents) + '/' + unit + '，留空即按规则计算' }
   }
   const conflict = hasRule && parsed.cents !== ruleUnitCents
   if (!ruleKnown) {
     return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: false, tone: 'manual',
-      hint: '按手动值 ' + moneyText(parsed.cents) + '/单位计算' }
+      hint: '按手动值 ' + moneyText(parsed.cents) + '/' + unit + '计算' }
   }
   if (!hasRule) {
     return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: false, tone: 'manual',
-      hint: '该客户此商品没有运费规则，将按手动值 ' + moneyText(parsed.cents) + '/单位计算' }
+      hint: '该客户此商品没有运费规则，将按手动值 ' + moneyText(parsed.cents) + '/' + unit + '计算' }
   }
   if (!conflict) {
     return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: true, tone: 'rule',
-      hint: '与规则一致 ' + moneyText(ruleUnitCents) + '/单位' }
+      hint: '与规则一致 ' + moneyText(ruleUnitCents) + '/' + unit }
   }
   return { cents: parsed.cents, overridden: true, conflict: true, invalid: false, hasRule: true, tone: 'conflict',
-    hint: '已命中规则 ' + moneyText(ruleUnitCents) + '/单位，手动值将覆盖' }
+    hint: '已命中规则 ' + moneyText(ruleUnitCents) + '/' + unit + '，手动值将覆盖' }
 }
 
 /**
@@ -520,7 +536,7 @@ export function confirmLineGuard({ product = null, gift = false, businessType = 
       focus: 'price' }
   }
   if (!gift && freightState?.invalid) {
-    return { ok: false, error: '运费格式不对：请填写非负数字，最多两位小数', focus: 'freight' }
+    return { ok: false, error: '运费格式不对，请填写 0 至 10000 元，最多两位小数', focus: 'freight' }
   }
   if (needsTerms && !String(reason ?? '').trim()) {
     return { ok: false, error: gift ? '请填写手工赠送审批原因' : '手改单价需要填写审批原因', focus: 'reason' }
@@ -561,7 +577,7 @@ export function lineFreightOf(quoteLine, quantity = null) {
 export function freightSourceLabel(source) {
   if (source === 'manual') return '手动'
   if (source === 'rule') return '规则'
-  if (source === 'none') return '不收运费'
+  if (source === 'none') return '无规则'
   return ''
 }
 
@@ -569,13 +585,13 @@ export function freightSourceLabel(source) {
  * 明细展开区的运费口径说明：来源、每单位金额、数量与合计，手动运费额外标注「覆盖规则」。
  * 只做文案拼装，数值来自试算结果。
  */
-export function freightLineText(freight, quantity = null) {
+export function freightLineText(freight, quantity = null, unit = '单位') {
   if (!freight) return ''
   const { unitCents, totalCents, source } = freight
   if (totalCents == null) return ''
   const label = freightSourceLabel(source)
   const pieces = []
-  if (unitCents != null) pieces.push((label && source !== 'none' ? label + '运费 ' : '运费 ') + moneyText(unitCents) + '/单位')
+  if (unitCents != null) pieces.push((label && source !== 'none' ? label + '运费 ' : '运费 ') + moneyText(unitCents) + '/' + unit)
   if (quantity != null && Number(quantity) > 0) pieces.push('× ' + Number(quantity))
   pieces.push('= ' + moneyText(totalCents))
   const base = pieces.join(' ')

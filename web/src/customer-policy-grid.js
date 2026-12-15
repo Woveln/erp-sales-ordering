@@ -1,25 +1,12 @@
 import { blankGiftTier, coordinate, createPolicyEditor, diffPolicy, giftForm, giftValue, policyDraft, policySnapshot, rebateForm } from './policy-editor-state.js'
-import { isPolicyRemark, readPolicyRemarks, readPolicySnapshot } from './use-policy-editor.js'
+import { isPolicyRemark, readPolicyFreight, readPolicyRemarks, readPolicySnapshot } from './use-policy-editor.js'
+import { isFreightRule } from './freight-records.js'
 import { POLICY_ACCESS } from './session-refresh.js'
 
 export async function readCustomerPolicyRows(api, customerId, signal) {
   const read = path => api(path, undefined, 'GET', { ...POLICY_ACCESS, signal })
-  async function readFreight() {
-    const rates = []
-    let offset = 0
-    do {
-      const page = await read('/admin/freight?' + new URLSearchParams({ customer_id: customerId, offset }))
-      if (!Array.isArray(page?.rates) || (page.next_offset != null &&
-        (!Number.isSafeInteger(page.next_offset) || page.next_offset <= offset))) {
-        throw new Error('运费清单读取结果不完整，请重试。')
-      }
-      rates.push(...page.rates)
-      offset = page.next_offset
-    } while (offset != null && !signal?.aborted)
-    return rates
-  }
   const [rebates, gifts, freight, remarks] = await Promise.all([
-    read('/admin/rebate-rules?scope=customer_product'), read('/admin/gift-rules?scope=customer'), readFreight(),
+    read('/admin/rebate-rules?scope=customer_product'), read('/admin/gift-rules?scope=customer'), readPolicyFreight(api, customerId, null, signal),
     readPolicyRemarks(api, customerId, null, signal),
   ])
   if (!Array.isArray(rebates) || !Array.isArray(gifts)) throw new Error('商品规则读取结果不完整，请重试。')
@@ -27,14 +14,14 @@ export async function readCustomerPolicyRows(api, customerId, signal) {
   function add(rule, update) {
     if (String(rule.customer_id) !== String(customerId) || !rule.product_id) return
     const id = String(rule.product_id)
-    if (!rows.has(id)) rows.set(id, { product: { id, label: rule.product_name }, baseline: policySnapshot({ freight: null, remark: null }) })
+    if (!rows.has(id)) rows.set(id, { product: { id, label: rule.product_name }, baseline: policySnapshot({ freight: {}, remark: null }) })
     const row = rows.get(id)
     if (!row.product.label && rule.product_name) row.product.label = rule.product_name
     update(row, rule)
   }
   for (const rule of rebates) add(rule, row => row.baseline.rebates.push(rule))
   for (const rule of gifts) add(rule, row => { row.baseline.gift = rule })
-  for (const rate of freight) add(rate, row => { row.baseline.freight = rate.unit_cents; row.product.code = rate.product_code })
+  for (const rate of freight) add(rate, row => { row.baseline.freight[rate.unit_id] = rate; row.product.code = rate.product_code })
   for (const remark of remarks) add(remark, row => { row.baseline.remark = remark })
   return new Map([...rows].sort(([left], [right]) => Number(left) - Number(right)))
 }
@@ -61,8 +48,14 @@ export function createCustomerPolicyRow({ api, customerId, product, baseline, va
         })
       const giftMatches = !body.gift ? response?.gift === undefined : body.gift.op === 'delete' ? response?.gift === null :
         sameProduct(response?.gift) && giftReadbackMatches(response.gift, body.gift.value)
-      if (!sameProduct(response) || !rebateMatches || !giftMatches ||
-        (body.freight ? response.freight?.unit_cents !== body.freight.unit_cents : response.freight !== undefined) || !remarkMatches) {
+      const expected = new Map((body.freights ?? []).map(rate => [rate.unit_id, rate]))
+      const rates = response?.freights === undefined ? [] : response.freights
+      const freightMatches = Array.isArray(rates) && rates.length === expected.size && rates.every(rate => {
+        const op = expected.get(rate?.unit_id)
+        return op && expected.delete(rate.unit_id) && isFreightRule(rate) && sameProduct(rate) &&
+          rate.unit_cents === op.unit_cents && rate.revision !== op.expected_revision
+      })
+      if (!sameProduct(response) || !rebateMatches || !giftMatches || !freightMatches || !remarkMatches) {
         throw new Error('保存读回结果不完整或坐标不匹配，请核对最新规则。')
       }
       return response
@@ -115,6 +108,7 @@ export async function readProductUnitDirectory(api, id, signal) {
 
 export function productUnitRows(baseline, draft, preferred, defaultUnit) {
   const used = new Set([
+    ...Object.keys(baseline.freight ?? {}), ...Object.keys(draft.freight).filter(id => draft.freight[id].trim()),
     ...baseline.rebates.map(rule => policyUnit(rule.unit_id)), ...draft.rebates.map(rule => policyUnit(rule.unit_id)),
     ...((baseline.gift?.tiers ?? []).map(tier => policyUnit(tier.buy_unit_id))),
     ...(draft.gift.state === 'present' ? draft.gift.form.tiers.map(tier => policyUnit(tier.buy_unit_id)) : []),

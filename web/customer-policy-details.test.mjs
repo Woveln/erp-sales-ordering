@@ -16,9 +16,9 @@ function activePanel(html) {
 
 test('首开优先已有返利、搭赠或运费，只有一个分区可见', () => {
   for (const [baseline, expected] of [
-    [{ rebates: [rebate], gift, freight: 250 }, 'rebate'],
-    [{ gift, freight: 250 }, 'gift'],
-    [{ freight: 0 }, 'freight'],
+    [{ rebates: [rebate], gift, freight: { 368: { unit_cents: 250, revision: 1, unit_name: '包' } } }, 'rebate'],
+    [{ gift, freight: { 368: { unit_cents: 250, revision: 1, unit_name: '包' } } }, 'gift'],
+    [{ freight: { 368: { unit_cents: 0, revision: 1, unit_name: '包' } } }, 'freight'],
     [{}, 'rebate'],
   ]) {
     const html = renderDetails({ baseline })
@@ -47,22 +47,22 @@ test('保存错误优先打开对应分区，字段标注与错误说明关联',
   assert.match(giftError, /id="policy-gift-ends_on"[^>]*aria-invalid="true" aria-describedby="policy-gift-error"/)
   assert.match(giftError, /拆分赠品行/)
   assert.match(giftError, /单订单最多触发次数/)
-  const freightError = renderDetails({ baseline: { gift }, errors: { freight: '模拟金额错误' } })
+  const freightError = renderDetails({ baseline: { gift, freight: { 368: { unit_cents: 0, revision: 1 } } }, errors: { 'freight:368': '模拟金额错误' } })
   assert.equal(activePanel(freightError), 'freight')
-  assert.match(freightError, /id="policy-freight"[^>]*aria-invalid="true" aria-describedby="policy-freight-error"/)
+  assert.match(freightError, /id="policy-freight-368"[^>]*aria-invalid="true" aria-describedby="policy-freight-368-error"/)
 })
 
 test('未读取运费保持锁定并提供重试，成功读取的零元可回显', () => {
   const failed = renderFailedFreight()
   assert.match(failed, /模拟运费读取失败/)
   assert.match(failed, /重试读取/)
-  assert.match(failed, /id="policy-freight"[^>]* disabled=""/)
+  assert.match(failed, /id="policy-freight-368"[^>]* disabled=""/)
   assert.match(failed, /到「客户商品运费」删除规则或采纳手动录入/)
-  const zero = renderDetails({ baseline: { freight: 0 }, sources: { allGift: 'error' }, locked: true })
+  const zero = renderDetails({ baseline: { freight: { 368: { unit_cents: 0, revision: 1, unit_name: '包' } } }, sources: { allGift: 'error' }, locked: true })
   assert.equal(activePanel(zero), 'freight')
-  assert.match(zero, /¥0\.00\/单位/)
+  assert.match(zero, /¥0\.00\/包/)
   assert.match(zero, /来源读取失败/)
-  assert.match(zero, /id="policy-freight"[^>]* disabled=""/)
+  assert.match(zero, /id="policy-freight-368"[^>]* disabled=""/)
 })
 
 test('待删除规则继续显示恢复入口与原版本，未配置搭赠只显示添加入口', () => {

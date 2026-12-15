@@ -2,7 +2,11 @@ package sales
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -211,7 +215,7 @@ func importDirectProducts(ctx context.Context, tx *sql.Tx, rows []importCSVRow, 
 	return len(ids), nil
 }
 
-const importFreightTemplate = "customer_code,customer_name,product_code,product_name,unit_price\nC001,禾川商贸（模拟）,DEMO-001,荞麦窝窝头,12.50\n"
+const importFreightTemplate = "customer_code,customer_name,product_code,product_name,unit_name,unit_price\nC001,禾川商贸（模拟）,DEMO-001,荞麦窝窝头,箱,12.50\n"
 
 func importFreightMatch(code, name, kind string, names, codes map[string][]int64) (int64, string) {
 	id, problem, message := importLookupDirectory(code, name, kind+"名称", kind, names, codes)
@@ -227,11 +231,150 @@ func importFreightMatch(code, name, kind string, names, codes map[string][]int64
 	return id, message
 }
 
+type freightImportRow struct {
+	UnitID         *int64  `json:"unit_id"`
+	UnitName       string  `json:"unit_name"`
+	Line           uint64  `json:"line"`
+	CustomerCode   string  `json:"customer_code"`
+	CustomerName   *string `json:"customer_name"`
+	ProductCode    string  `json:"product_code"`
+	ProductName    *string `json:"product_name"`
+	UnitPriceCents *int64  `json:"unit_price_cents"`
+	Status         string  `json:"status,omitempty"`
+	Message        *string `json:"message,omitempty"`
+	revision       *int64
+	existing       *int64
+	cents          int64
+	key            freightKey
+}
+
+func freightImportPayload(actor, content string, overwrite bool, rows []freightImportRow) []byte {
+	out := make([]any, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, Object{"unit_id": row.UnitID, "unit_name": row.UnitName, "line": row.Line,
+			"customer_code": row.CustomerCode, "customer_name": row.CustomerName, "product_code": row.ProductCode, "product_name": row.ProductName,
+			"unit_price_cents": row.UnitPriceCents, "revision": row.revision, "existing": row.existing})
+	}
+	body, _ := json.Marshal([]any{"freight", actor, content, overwrite, out})
+	return body
+}
+func freightImportToken(payload []byte) string {
+	mac := hmac.New(sha256.New, importPreviewKey)
+	mac.Write(payload)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+func verifyFreightToken(payload []byte, token string) error {
+	expected, err := hex.DecodeString(token)
+	if err != nil || len(token) != 64 || len(expected) != sha256.Size {
+		return Bad("预检凭证无效，请重新预检")
+	}
+	actual, _ := hex.DecodeString(freightImportToken(payload))
+	if !hmac.Equal(expected, actual) {
+		return Conflict("预检后数据已发生变化，请重新预检")
+	}
+	return nil
+}
+func (app *App) readFreightImport(ctx context.Context, tx *sql.Tx, directory *importDirectory, input string, overwrite bool) ([]freightImportRow, error) {
+	parsed, issues := importParse(input, strings.Split("customer_code,customer_name,product_code,product_name,unit_name,unit_price", ","), false)
+	if len(issues) > 0 {
+		return nil, importIssueError(issues[0])
+	}
+	result, seen := []freightImportRow{}, map[freightKey]uint64{}
+	for _, row := range parsed {
+		fields := row.Fields
+		item := freightImportRow{Line: row.Line, UnitName: strings.TrimSpace(fields[4])}
+		customer, message := importFreightMatch(fields[0], fields[1], "客户", directory.customerName, directory.customerCode)
+		var product int64
+		if message == "" {
+			product, message = importFreightMatch(fields[2], fields[3], "商品", directory.productName, directory.productCode)
+		}
+		for index, id := range []int64{customer, product} {
+			code, name := strings.TrimSpace(fields[index*2]), strings.TrimSpace(fields[index*2+1])
+			var record Object
+			if index == 0 {
+				record = directory.customerByID[id]
+			} else {
+				record = directory.productByID[id]
+			}
+			if record != nil {
+				if code == "" {
+					code = Str(record["code"])
+				}
+				name = Str(record["name"])
+			}
+			item.CustomerCode = item.CustomerCode
+			if index == 0 {
+				item.CustomerCode = code
+			} else {
+				item.ProductCode = code
+			}
+			if name != "" {
+				if index == 0 {
+					item.CustomerName = &name
+				} else {
+					item.ProductName = &name
+				}
+			}
+		}
+		units, _ := importProductUnits(directory.productByID[product], false)
+		if message == "" {
+			var matches []int64
+			for id, name := range units {
+				if id > 0 && item.UnitName != "" && strings.TrimSpace(name) == item.UnitName {
+					matches = append(matches, id)
+				}
+			}
+			if len(matches) != 1 {
+				message = "请填写该商品唯一匹配的销售单位名称"
+			} else {
+				item.UnitID = &matches[0]
+				item.key = freightKey{customer, product, matches[0]}
+			}
+		}
+		cents, ok := importDecimalHundredths(fields[5])
+		if message == "" {
+			if !ok || cents < 0 || cents > 1000000 {
+				message = "每单位运费必须为 0 至 10000，最多两位小数"
+			} else {
+				item.UnitPriceCents, item.cents = &cents, cents
+				if first, duplicate := seen[item.key]; duplicate {
+					message = fmt.Sprintf("文件内重复：与第 %d 行指向同一条「客户 × 商品 × 销售单位」，请删掉重复行", first)
+				} else {
+					seen[item.key] = row.Line
+				}
+			}
+		}
+		item.Status = "error"
+		item.Message = nil
+		if message != "" {
+			item.Message = &message
+		} else {
+			current, revision, err := item.key.baseline(ctx, tx)
+			if err != nil {
+				return nil, err
+			}
+			item.existing, item.revision = current, revision
+			switch {
+			case current == nil:
+				item.Status = "new"
+			case *current == cents:
+				item.Status = "unchanged"
+			case overwrite:
+				item.Status = "update"
+			default:
+				item.Status = "conflict"
+			}
+		}
+		result = append(result, item)
+	}
+	return result, nil
+}
 func (app *App) importFreight(confirm bool) Handler {
 	return func(writer http.ResponseWriter, req *http.Request, user Identity) error {
 		var input struct {
-			Content   *string `json:"content"`
-			Overwrite bool    `json:"overwrite"`
+			Content      *string `json:"content"`
+			Overwrite    bool    `json:"overwrite"`
+			PreviewToken *string `json:"preview_token"`
 		}
 		if err := Body(req, &input); err != nil {
 			return err
@@ -239,10 +382,7 @@ func (app *App) importFreight(confirm bool) Handler {
 		if input.Content == nil {
 			return Fail(422, "缺少 CSV")
 		}
-		rows, issues := importParse(*input.Content, strings.Split("customer_code,customer_name,product_code,product_name,unit_price", ","), false)
-		if len(issues) > 0 {
-			return importIssueError(issues[0])
-		}
+		content := *input.Content
 		ctx := req.Context()
 		directory, _, unlock, err := importLoadDirectory(ctx, app, true, false)
 		if err != nil {
@@ -254,85 +394,61 @@ func (app *App) importFreight(confirm bool) Handler {
 			return err
 		}
 		defer tx.Rollback()
+		rows, err := app.readFreightImport(ctx, tx, directory, content, input.Overwrite)
+		if err != nil {
+			return err
+		}
 		summary := map[string]int{"total": len(rows), "new": 0, "update": 0, "unchanged": 0, "conflict": 0, "error": 0}
-		preview := []Object{}
 		problems := []Object{}
-		seen := map[[2]int64]uint64{}
-		for _, row := range rows {
-			fields := row.Fields
-			item := Object{"line": row.Line, "unit_price_cents": nil, "message": nil}
-			customer, message := importFreightMatch(fields[0], fields[1], "客户", directory.customerName, directory.customerCode)
-			var product int64
-			if message == "" {
-				product, message = importFreightMatch(fields[2], fields[3], "商品", directory.productName, directory.productCode)
-			}
-			for index, record := range []Object{directory.customerByID[customer], directory.productByID[product]} {
-				prefix := []string{"customer_", "product_"}[index]
-				code, name := fields[index*2], fields[index*2+1]
-				if record != nil {
-					if Str(record["code"]) != "" {
-						code = Str(record["code"])
-					}
-					name = Str(record["name"])
-				}
-				item[prefix+"code"] = code
-				item[prefix+"name"] = nil
-				if name != "" {
-					item[prefix+"name"] = name
-				}
-			}
-			cents, ok := importDecimalHundredths(fields[4])
-			key := [2]int64{customer, product}
-			if message == "" {
-				if !ok || cents > 1000000 {
-					message = "每单位运费必须为 0 至 10000，最多两位小数"
+		for index := range rows {
+			item := &rows[index]
+			if item.Message == nil && item.existing != nil && *item.existing != item.cents {
+				if input.Overwrite {
+					item.Status = "update"
 				} else {
-					item["unit_price_cents"] = cents
-					if first, duplicate := seen[key]; duplicate {
-						message = fmt.Sprintf("文件内重复：与第 %d 行指向同一条「客户 × 商品」，请删掉重复行", first)
-					} else {
-						seen[key] = row.Line
-					}
+					item.Status = "conflict"
+					message := "已存在规则 " + reportMoney(*item.existing) + " 元，未勾选「覆盖已存在规则」将跳过"
+					item.Message = &message
 				}
 			}
-			status := "error"
-			if message != "" {
-				problems = append(problems, Object{"line": row.Line, "message": message})
-			} else {
-				current, err := policyCurrentFreight(ctx, tx, customer, product)
-				if err != nil {
+			if item.Status == "error" {
+				problems = append(problems, Object{"line": item.Line, "message": *item.Message})
+			}
+			summary[item.Status]++
+		}
+		if !confirm {
+			token := any(nil)
+			if len(problems) == 0 {
+				token = freightImportToken(freightImportPayload(user.Username, content, input.Overwrite, rows))
+			}
+			return JSON(writer, 200, Object{"rows": rows, "summary": summary, "preview_token": token})
+		}
+		if len(problems) > 0 {
+			first := rows[0]
+			for _, item := range rows {
+				if item.Status == "error" {
+					first = item
+					break
+				}
+			}
+			return Bad(fmt.Sprintf("第 %d 行：%s，整批未导入", first.Line, *first.Message))
+		}
+		if input.PreviewToken == nil {
+			return Bad("请先预检运费文件")
+		}
+		if err := verifyFreightToken(freightImportPayload(user.Username, content, input.Overwrite, rows), *input.PreviewToken); err != nil {
+			return err
+		}
+		for _, item := range rows {
+			if item.Status == "new" || item.Status == "update" {
+				if _, err := item.key.save(ctx, tx, item.cents); err != nil {
 					return err
 				}
-				switch {
-				case current == nil:
-					status = "new"
-				case *current == cents:
-					status = "unchanged"
-				case input.Overwrite:
-					status = "update"
-				default:
-					status = "conflict"
-					message = "已存在规则 " + reportMoney(*current) + " 元，未勾选「覆盖已存在规则」将跳过"
-				}
-				if confirm && (status == "new" || status == "update") {
-					if err := policyUpsertFreight(ctx, tx, customer, product, cents); err != nil {
-						return err
-					}
-				}
 			}
-			summary[status]++
-			item["status"] = status
-			if message != "" {
-				item["message"] = message
-			}
-			preview = append(preview, item)
 		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
-		if confirm {
-			return JSON(writer, 200, Object{"created": summary["new"], "updated": summary["update"], "skipped": summary["unchanged"] + summary["conflict"], "errors": problems})
-		}
-		return JSON(writer, 200, Object{"rows": preview, "summary": summary})
+		return JSON(writer, 200, Object{"created": summary["new"], "updated": summary["update"], "skipped": summary["unchanged"] + summary["conflict"], "errors": problems})
 	}
 }

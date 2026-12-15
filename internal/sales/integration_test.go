@@ -83,7 +83,7 @@ func TestFreightImportHTTP(test *testing.T) {
 	if template.Body.String() != importFreightTemplate {
 		test.Fatal(template.Body.String())
 	}
-	body := jsonText(Object{"content": "customer_code,customer_name,product_code,product_name,unit_price\nC001,,DEMO-001,,0.01\nC001,,DEMO-002,,123.45\n"})
+	body := jsonText(Object{"content": "customer_code,customer_name,product_code,product_name,unit_name,unit_price\nC001,,DEMO-001,,箱,0.01\nC001,,DEMO-002,,箱,123.45\n"})
 	preview := call("POST", base+"preview", body, 200)
 	if !strings.Contains(preview.Body.String(), `"new":2`) {
 		test.Fatal(preview.Body.String())
@@ -91,7 +91,12 @@ func TestFreightImportHTTP(test *testing.T) {
 	if _, err := app.DB.Exec(`CREATE TRIGGER fail_second BEFORE INSERT ON customer_product_freight WHEN NEW.product_id=2 BEGIN SELECT RAISE(ABORT,'second row'); END`); err != nil {
 		test.Fatal(err)
 	}
-	call("POST", base+"confirm", body, 500)
+	var previewBody Object
+	if err := Decode(preview.Body.Bytes(), &previewBody); err != nil {
+		test.Fatal(err)
+	}
+	confirmed := jsonText(Object{"content": "customer_code,customer_name,product_code,product_name,unit_name,unit_price\nC001,,DEMO-001,,箱,0.01\nC001,,DEMO-002,,箱,123.45\n", "preview_token": previewBody["preview_token"]})
+	call("POST", base+"confirm", confirmed, 500)
 	var count int
 	if err := app.DB.QueryRow("SELECT count(*) FROM customer_product_freight").Scan(&count); err != nil || count != 0 {
 		test.Fatal(count, err)
@@ -101,20 +106,27 @@ func TestFreightImportHTTP(test *testing.T) {
 	}
 	responses := make(chan *httptest.ResponseRecorder, 2)
 	for range 2 {
-		go func() { responses <- call("POST", base+"confirm", body, 0) }()
+		go func() { responses <- call("POST", base+"confirm", confirmed, 0) }()
 	}
-	var created, skipped int64
+	var created, skipped, stale int
 	for range 2 {
 		response := <-responses
+		if response.Code == 409 {
+			stale++
+			if !strings.Contains(response.Body.String(), "预检后数据已发生变化") {
+				test.Fatal(response.Body.String())
+			}
+			continue
+		}
 		var result Object
 		if err := Decode(response.Body.Bytes(), &result); err != nil || response.Code != 200 {
 			test.Fatal(response.Body.String(), err)
 		}
-		created += Int(result["created"])
-		skipped += Int(result["skipped"])
+		created += int(Int(result["created"]))
+		skipped += int(Int(result["skipped"]))
 	}
-	if created != 2 || skipped != 2 {
-		test.Fatal(created, skipped)
+	if created != 2 || skipped != 0 || stale != 1 {
+		test.Fatal(created, skipped, stale)
 	}
 	if err := app.DB.QueryRow(`SELECT sum(unit_cents) FROM customer_product_freight`).Scan(&count); err != nil || count != 12346 {
 		test.Fatal(count, err)
@@ -159,7 +171,7 @@ func TestPolicyHTTP(test *testing.T) {
 	if body := call("GET", "/api/admin/rules", "", 500).Body.String(); body != `{"error":"数据库操作失败"}` {
 		test.Fatal(body)
 	}
-	body := `{"product_id":1,"rebates":[{"type_id":1,"op":"save","expected":null,"value":{"rate_bps":300,"enabled":true}}],"freight":{"expected_unit_cents":null,"unit_cents":125}}`
+	body := `{"product_id":1,"rebates":[{"type_id":1,"op":"save","expected":null,"value":{"rate_bps":300,"enabled":true}}],"freights":[{"unit_id":1,"expected_revision":null,"expected_unit_cents":null,"unit_cents":125}]}`
 	call("PUT", "/api/admin/customer-policies/1", body, 200)
 	call("PUT", "/api/admin/customer-policies/1", body, 409)
 	input := Object{"request_id": UUID(), "customer_id": 1, "header": Object{"invoice_type": "不开票", "invoice_tax_rate": 0}, "items": []Object{{"product_id": 1, "quantity": 2, "freight_unit_cents": 75}}}

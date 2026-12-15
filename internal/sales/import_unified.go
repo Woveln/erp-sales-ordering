@@ -55,7 +55,7 @@ func importCombinedTemplateCSV() string {
 	builder.WriteString(strings.Join(importCombined, ","))
 	builder.WriteString("\r\n")
 	examples := [][]string{
-		{"模拟甲", "模拟点心", "包", "1.25", "", "10", "1", "包", "0.50"},
+		{"模拟甲", "模拟点心", "包", "1.25", "", "10", "1", "包", "1.50"},
 		{"模拟甲", "模拟点心", "件", "", "2.5", "10", "2", "件", "0.50"},
 		{"模拟乙", "模拟点心", "包", "", "", "", "", "", "0"},
 	}
@@ -442,7 +442,9 @@ type importGiftDraft struct {
 type importFreightDraft struct {
 	lines     []uint64
 	unitCents int64
+	key       importFreightKey
 }
+type importFreightKey struct{ customer, product, unit int64 }
 type importCoordinateKey struct{ customer, product int64 }
 
 func importCompareProduct(left, right importCoordinateKey) int {
@@ -461,11 +463,11 @@ func importCompareRebate(left, right importRebateKey) int {
 type importDrafts struct {
 	rebates  map[importRebateKey]importRebateDraft
 	gifts    map[importCoordinateKey][]importGiftDraft
-	freights map[importCoordinateKey]*importFreightDraft
+	freights map[importFreightKey]*importFreightDraft
 }
 
 func importDraftsNew() *importDrafts {
-	return &importDrafts{rebates: map[importRebateKey]importRebateDraft{}, gifts: map[importCoordinateKey][]importGiftDraft{}, freights: map[importCoordinateKey]*importFreightDraft{}}
+	return &importDrafts{rebates: map[importRebateKey]importRebateDraft{}, gifts: map[importCoordinateKey][]importGiftDraft{}, freights: map[importFreightKey]*importFreightDraft{}}
 }
 
 func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, row importCSVRow, plan *importPlan, drafts *importDrafts) error {
@@ -571,8 +573,18 @@ func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, ro
 	}
 	var freight *importFreightDraft
 	if hasFreight {
-		if cents, ok := v.amount(importColFreight, importColumnName(importColFreight), 1_000_000); ok && customerID != nil && productID != nil {
+		unitID := int64(0)
+		if saleUnit != nil {
+			if saleUnit.ID != nil {
+				unitID = *saleUnit.ID
+			} else {
+				column := importColSaleUnit
+				v.issue(&column, "unit_required", "运费须指定具体销售单位，不能使用全部单位")
+			}
+		}
+		if cents, ok := v.amount(importColFreight, importColumnName(importColFreight), 1_000_000); ok && customerID != nil && productID != nil && unitID > 0 {
 			freight = &importFreightDraft{lines: []uint64{row.Line}, unitCents: cents}
+			freight.key = importFreightKey{*customerID, *productID, unitID}
 		}
 	}
 	plan.Rows = append(plan.Rows, original)
@@ -602,13 +614,13 @@ func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, ro
 		}
 	}
 	if freight != nil {
-		key := importCoordinateKey{*customerID, *productID}
+		key := freight.key
 		if existing, found := drafts.freights[key]; found {
 			if existing.unitCents == freight.unitCents {
 				existing.lines = append(existing.lines, row.Line)
 			} else {
 				column := importColFreight
-				v.issue(&column, "freight_conflict", fmt.Sprintf("运费由同一客户商品的所有单位共用，金额与第 %d 行不一致", existing.lines[0]))
+				v.issue(&column, "freight_conflict", fmt.Sprintf("同一客户、商品和销售单位的运费与第 %d 行不一致", existing.lines[0]))
 			}
 		} else {
 			drafts.freights[key] = freight
@@ -985,9 +997,13 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 			return nil, err
 		}
 	}
-	for _, key := range slices.SortedFunc(maps.Keys(drafts.freights), importCompareProduct) {
+	freightKeys := slices.Collect(maps.Keys(drafts.freights))
+	slices.SortFunc(freightKeys, func(a, b importFreightKey) int {
+		return cmp.Or(cmp.Compare(a.customer, b.customer), cmp.Compare(a.product, b.product), cmp.Compare(a.unit, b.unit))
+	})
+	for _, key := range freightKeys {
 		draft := drafts.freights[key]
-		rule := importRule{Freight: &importFreightSave{CustomerID: key.customer, ProductID: key.product, UnitCents: draft.unitCents}}
+		rule := importRule{Freight: &importFreightSave{CustomerID: key.customer, ProductID: key.product, UnitID: key.unit, UnitCents: draft.unitCents}}
 		if err := plan.addLegacyChange(ctx, tx, draft.lines, rule, d, true, overwrite, importColFreight); err != nil {
 			return nil, err
 		}

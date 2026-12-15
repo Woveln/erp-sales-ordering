@@ -51,10 +51,12 @@ type policyCustomer struct {
 	ProductID *int64           `json:"product_id" policy:"required"`
 	Rebates   []policyRebateOp `json:"rebates" policy:"default"`
 	Gift      *policyGiftOp    `json:"gift"`
-	Freight   *struct {
-		Expected  *int64 `json:"expected_unit_cents" policy:"required"`
-		UnitCents int64  `json:"unit_cents"`
-	} `json:"freight"`
+	Freights  []struct {
+		UnitID           int64  `json:"unit_id"`
+		ExpectedRevision *int64 `json:"expected_revision" policy:"required"`
+		ExpectedCents    *int64 `json:"expected_unit_cents" policy:"required"`
+		UnitCents        int64  `json:"unit_cents"`
+	} `json:"freights" policy:"default"`
 	Remark *struct {
 		Expected *string `json:"expected_version" policy:"required"`
 		Text     *string `json:"text" policy:"required"`
@@ -89,7 +91,7 @@ func (input *policyCustomer) prepare(customerID int64) error {
 	if input.ProductID != nil && !ValidID(*input.ProductID) {
 		return policyAt(Bad("请输入有效的销售商品 ID"), "product_id")
 	}
-	if len(input.Rebates) == 0 && input.Gift == nil && input.Freight == nil && input.Remark == nil {
+	if len(input.Rebates) == 0 && input.Gift == nil && len(input.Freights) == 0 && input.Remark == nil {
 		return Bad("请至少提交一项规则修改")
 	}
 	scope := "customer_product"
@@ -98,7 +100,7 @@ func (input *policyCustomer) prepare(customerID int64) error {
 		if input.Gift != nil {
 			return policyAt(Bad("客户全部商品范围不支持搭赠，请先选择商品"), "gift")
 		}
-		if input.Freight != nil {
+		if len(input.Freights) > 0 {
 			return policyAt(Bad("客户全部商品范围不支持运费，请先选择商品"), "freight")
 		}
 		if input.Remark != nil {
@@ -145,14 +147,25 @@ func (input *policyCustomer) prepare(customerID int64) error {
 			}
 		}
 	}
-	if freight := input.Freight; freight != nil {
-		if !policyCents(policyValue(freight.Expected)) {
-			return policyAt(Bad("每单位运费基线须为 0 至 10000 元"), "freight")
+	units := map[int64]bool{}
+	for index := range input.Freights {
+		freight := &input.Freights[index]
+		path := fmt.Sprintf("freights.%d", index)
+		if freight.UnitID <= 0 || units[freight.UnitID] {
+			return policyAt(Bad("销售单位无效或重复"), path)
+		}
+		units[freight.UnitID] = true
+		if freight.ExpectedRevision != nil && *freight.ExpectedRevision <= 0 || (freight.ExpectedRevision != nil) != (freight.ExpectedCents != nil) {
+			return policyAt(Bad("运费基线版本无效"), path)
+		}
+		if freight.ExpectedCents != nil && !policyCents(*freight.ExpectedCents) {
+			return policyAt(Bad("每单位运费基线须为 0 至 10000 元"), path)
 		}
 		if !policyCents(freight.UnitCents) {
-			return policyAt(Bad("每单位运费须为 0 至 10000 元"), "freight")
+			return policyAt(Bad("每单位运费须为 0 至 10000 元"), path)
 		}
 	}
+
 	if remark := input.Remark; remark != nil {
 		if remark.Expected != nil && !policyUUID.MatchString(*remark.Expected) {
 			return policyAt(Bad("备注基线版本无效，请重新读取后再保存"), "remark")
@@ -201,15 +214,17 @@ func (input *policyCustomer) verify(ctx context.Context, db policyDB, customerID
 			return err
 		}
 	}
-	if freight := input.Freight; freight != nil {
-		current, err := policyCurrentFreight(ctx, db, customerID, *input.ProductID)
+	for index, freight := range input.Freights {
+		key := freightKey{customerID, *input.ProductID, freight.UnitID}
+		current, revision, err := key.current(ctx, db)
 		if err != nil {
 			return err
 		}
-		if !policySame(current, freight.Expected) {
-			return policyAt(Conflict("运费规则已被其他操作修改，请重新读取后再保存"), "freight")
+		if !policySame(revision, freight.ExpectedRevision) || !policySame(current, freight.ExpectedCents) {
+			return policyAt(Conflict("运费规则已被其他操作修改，请重新读取后再保存"), fmt.Sprintf("freights.%d", index))
 		}
 	}
+
 	if remark := input.Remark; remark != nil {
 		var current *string
 		err := db.QueryRowContext(ctx, "SELECT version FROM customer_product_remarks WHERE customer_id=? AND product_id=?", customerID, input.ProductID).Scan(&current)
@@ -256,21 +271,17 @@ func (input *policyCustomer) apply(ctx context.Context, db policyDB, customerID 
 		}
 		result["gift"] = rule
 	}
-	if freight := input.Freight; freight != nil {
-		if err := policyUpsertFreight(ctx, db, customerID, *input.ProductID, freight.UnitCents); err != nil {
-			return nil, policyAt(err, "freight")
-		}
-		stored, err := policyCurrentFreight(ctx, db, customerID, *input.ProductID)
+	freights := []Object{}
+	for index, freight := range input.Freights {
+		key := freightKey{customerID, *input.ProductID, freight.UnitID}
+		row, err := key.save(ctx, db, freight.UnitCents)
 		if err != nil {
-			return nil, policyAt(err, "freight")
+			return nil, policyAt(err, fmt.Sprintf("freights.%d", index))
 		}
-		if stored == nil {
-			return nil, Fail(500, "运费规则写入后读回失败")
-		}
-		if *stored != freight.UnitCents {
-			return nil, Fail(500, "运费规则写入后读回不一致")
-		}
-		result["freight"] = Object{"customer_id": customerID, "product_id": input.ProductID, "unit_cents": *stored}
+		freights = append(freights, row)
+	}
+	if len(input.Freights) > 0 {
+		result["freights"] = freights
 	}
 	if remark := input.Remark; remark != nil {
 		result["remark"] = nil
@@ -321,6 +332,19 @@ func (service *policyService) saveCustomer(writer http.ResponseWriter, req *http
 		if err = policyCheckOptions(ctx, service.app, input.Gift.rule); err != nil {
 			return policyAt(err, "gift")
 		}
+	}
+	if len(input.Freights) > 0 {
+		directory, unlock, err := loadPolicyDirectory(ctx, service.app, customerID, *input.ProductID)
+		if err != nil {
+			return err
+		}
+		for index, freight := range input.Freights {
+			if err := (freightKey{customerID, *input.ProductID, freight.UnitID}).validate(directory); err != nil {
+				unlock()
+				return policyAt(err, fmt.Sprintf("freights.%d", index))
+			}
+		}
+		unlock()
 	}
 	var result Object
 	err = service.write(ctx, func(db policyDB) error {

@@ -45,7 +45,7 @@ func policyRows(ctx context.Context, db policyDB, query string, args ...any) ([]
 }
 
 func (service *policyService) Resolve(ctx context.Context, tx *sql.Tx, customerID int64, category string, refs []PolicyRef, day string) (Policies, error) {
-	result := Policies{Rebates: make([]map[int64]RebateHit, len(refs)), Gifts: make([][]GiftHit, len(refs)), RebateNames: map[int64]string{}, Freight: map[int64]int64{}, Remarks: map[int64]string{}}
+	result := Policies{Rebates: make([]map[int64]RebateHit, len(refs)), Gifts: make([][]GiftHit, len(refs)), RebateNames: map[int64]string{}, Freight: map[freightUnit]int64{}, Remarks: map[int64]string{}}
 	if err := policyResolveRebates(ctx, tx, customerID, category, refs, day, &result); err != nil {
 		return Policies{}, err
 	}
@@ -59,12 +59,12 @@ func (service *policyService) Resolve(ctx context.Context, tx *sql.Tx, customerI
 	for _, row := range types {
 		result.RebateNames[Int(row["id"])] = Str(row["name"])
 	}
-	freight, err := policyRows(ctx, tx, "SELECT product_id,unit_cents FROM customer_product_freight WHERE customer_id=?", customerID)
+	freight, err := policyRows(ctx, tx, "SELECT product_id,unit_id,unit_cents FROM customer_product_freight WHERE customer_id=?", customerID)
 	if err != nil {
 		return Policies{}, err
 	}
 	for _, row := range freight {
-		result.Freight[Int(row["product_id"])] = Int(row["unit_cents"])
+		result.Freight[freightUnit{Int(row["product_id"]), Int(row["unit_id"])}] = Int(row["unit_cents"])
 	}
 	remarks, err := policyRows(ctx, tx, "SELECT product_id,remark FROM customer_product_remarks WHERE customer_id=?", customerID)
 	if err != nil {
@@ -205,8 +205,8 @@ func (service *policyService) RecordFreight(ctx context.Context, tx *sql.Tx, ord
 		if line["freight_source"] != "manual" {
 			continue
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO freight_manual_entries(order_id,order_number,customer_id,product_id,unit_cents,quantity,created_at,created_by)
-  VALUES(?,?,?,?,?,?,?,?)`, orderID, number, customerID, Int(line["product_id"]), Int(line["freight_unit_cents"]), Int(line["quantity"]), created, actor)
+		_, err := tx.ExecContext(ctx, `INSERT INTO freight_manual_entries(order_id,order_number,customer_id,product_id,unit_id,unit_cents,quantity,created_at,created_by)
+  VALUES(?,?,?,?,NULLIF(?,0),?,?,?,?)`, orderID, number, customerID, Int(line["product_id"]), Int(line["unit_id"]), Int(line["freight_unit_cents"]), Int(line["quantity"]), created, actor)
 		if err != nil {
 			return err
 		}

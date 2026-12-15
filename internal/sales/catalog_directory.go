@@ -111,7 +111,11 @@ func (source *catalogSource) snapshot(ctx context.Context, fresh bool) (*catalog
 		customers, _ := source.customerList(ctx, "", "", false)
 		products := catalogDemoProducts(1, nil, "")
 		for index, row := range products {
-			products[index] = Object{"id": row["id"], "code": row["code"], "name": row["name"], "unit": row["unit"], "default_unit_id": nil, "units": map[int64]string{}, "gift_units": map[int64]string{}}
+			units := map[int64]string{}
+			for _, unit := range Objects(row["units"]) {
+				units[Int(unit["unit_id"])] = Str(unit["name"])
+			}
+			products[index] = Object{"id": row["id"], "code": row["code"], "name": row["name"], "unit": row["unit"], "default_unit_id": nil, "units": units, "gift_units": maps.Clone(units)}
 		}
 		return &catalogSnapshot{customers: customers, products: products}, nil
 	}

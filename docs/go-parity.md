@@ -35,6 +35,17 @@ Rust 结构体按数组提交时，尾部只有声明了 `serde(default)` 的字
 
 事件中的 PR base 必须等于合并提交第一父项或为其祖先。若主分支在创建 PR 后有更新，脚本会获取第一父项的历史并验证祖先关系。最终报告必须恰含冻结套件的 22 个唯一场景，每项 `http`、`requests`、`wire`、`db`、`coverage` 均严格为数字零，比较路径为空且 93 条路由矩阵完整；重复、缺项、未知、空集、非零、无效类型及清单摘要错配均失败。冻结差分只在涉及 Go、Rust、迁移、模拟、前端、内嵌默认配置或相关构建与 CI 脚本时运行。纯文档等无关改动不增加这一步的等待。本地只能运行 `diagnose`，其清单来源为 `local`，不能替代官方 `compare`。
 
+## 客户商品运费按销售单位（0025）
+
+Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust 源码。旧 `customer_product_freight` 整表保留为 `legacy_customer_product_freight`，不复制、不推断单位、不参与新列表或计价；旧审计与手填记录保留，新增的 `unit_id` 可空。旧手填记录只供历史单据回看，采纳返回 400；新订单手填记录保存实际销售单位。
+
+- 规则接口：`GET /api/admin/freight` 支持 `unit_id`；`PUT,DELETE /api/admin/freight/{customer_id}/{product_id}/{unit_id}`。写入在同一 `BEGIN IMMEDIATE` 事务中按 `expected_revision` 核对当前版本，写后读回金额和版本。删除必须带正整数 `expected_revision`。相同金额保存返回当前版本回执，不新增无意义审计行。
+- 采纳与联合保存：`POST /api/admin/freight/manual/{id}/adopt` 必须带 `expected_revision`。`PUT /api/admin/customer-policies/{customer_id}` 的 `freights` 可含同一商品多个销售单位；核对单位不重复、目录单位有效、版本与金额基线一致，整批事务失败回滚并返回 `freights.N` 路径。
+- CSV 与联合模板：独立运费 CSV 固定六列，单位必须唯一匹配具体销售单位；同客户、商品、单位重复报错。预检凭证绑定操作者、文件、覆盖选项、档案与当前规则版本，确认时重新解析并核对，任一变化整批拒绝。联合导入的运费坐标包含单位，同坐标同金额合并、不同金额报错，预检 `new_state` 含 `unit_id` 与 `unit_cents`。
+- 计价：试算按行实际 `unit_id` 精确查规则；无规则按 0，手填含显式 0 优先，不按换算率折算。正常行、自动搭赠和手工赠送使用各自实际单位；修改规则不回写旧快照，合同金额只含商品应收，快照 `freight_cents` 与合同运费参考一致。
+
+对应回归位于 `internal/sales/freight_sales_test.go`，并在 `policy_test.go`、`import_batch_test.go`、`integration_test.go` 中覆盖单条版本/同价回执、采纳、列表筛选、组合保存整批回滚、并发保存、直接 CSV 预检改动与旧库升级。日常先跑 `go vet ./...`、`go test -race ./...`；完整三层使用 `scripts/ci-go.sh`。冻结套件仍从独立临时树运行，不与新增功能验收合并成一次通过结论。
+
 ## 对接约定
 
 所有实现位于 `internal/sales` 包。主干负责 `go.mod`、`go.sum`、`shared.go`、`modules.go`、启动与最终注册。每组提供形如 `func RegisterCatalog(app *App, routes Routes) error` 的注册函数，填充 `routes["GET /api/..."] = handler`，各 handler 由主干统一包鉴权、错误处理和 no-store。`Handler` 返回 error 或返回 `JSON(w,200,data)` / `NoContent(w)`。业务权限由各 handler 检查。`Object` 统一原 Rust JSON 字段名，金额用 int64，Decode 保留 json.Number，读用 Int、Str、Obj、Objects。模块私有符号和文件名用对应前缀。主干提供 `OpenDB(path string) (*sql.DB,error)`，测试使用 `t.TempDir()`。
@@ -48,7 +59,7 @@ Rust 结构体按数组提交时，尾部只有声明了 `serde(default)` 的字
 |E `report_`|RegisterReport，提供 (*App).Static(next http.Handler) http.Handler|报表、订单导出、月结、手册、静态 fallback 及其缓存。验证别名、日期和角色。手册路由由主干传入已登录身份，静态由主干转发原 URI。|
 |主干|RegisterCore|账号会话与 admin/members、试算、草稿、订单、sales-contracts、动作与退回重提、流水与事件、行错误和报价过期、权限裁剪、审计。|
 
-主干优先执行 CLI `hash-admin-password`、`-h`、`--help`。其余 CLI `--mode`、`--port`、`--bind`、`--db-path` 或 `--data-root`、`--web-dist`、`--catalog-fields`、`--zhibang-url`、`--admin-password-file`、`--insecure-http` 按 `src/launch.rs` 验证。复用 `migrations/0001` 至 `0024`、`_sqlx_migrations` SHA-384 和 `demo/seed.sql`，验证新建、旧库、重复启动、回退、异常历史。独立库、独立端口，禁止直连生产。
+主干优先执行 CLI `hash-admin-password`、`-h`、`--help`。其余 CLI `--mode`、`--port`、`--bind`、`--db-path` 或 `--data-root`、`--web-dist`、`--catalog-fields`、`--zhibang-url`、`--admin-password-file`、`--insecure-http` 按 `src/launch.rs` 验证。复用 `migrations/0001` 至 `0025`、`_sqlx_migrations` SHA-384 和 `demo/seed.sql`，验证新建、旧库、重复启动、回退、异常历史。独立库、独立端口，禁止直连生产。
 
 环境变量按组核对：主干 `SALES_CATALOG`、`SALES_DB_PATH`、`SALES_WEB_DIST`、`SALES_BIND`、`SALES_PORT`、`SALES_ADMIN_PASSWORD_HASH`、`SALES_COOKIE_SECURE`、`SALES_ORDER_NUMBER_PREFIX`。A `SALES_CATALOG_REBUILD_TIMEOUT_SECS`、`SALES_CATALOG_REFRESH_BACKOFF_SECS`、`ZHIBANG_URL`、`ZHIBANG_CATALOG_FIELDS`、`ZHIBANG_BRIDGE_TOKEN`。B `ZHIBANG_CONTRACT_LIST_FIELDS`、`ZHIBANG_CONTRACT_POLICY_FIELDS`、`ZHIBANG_CONTRACT_WRITE`、`ZHIBANG_SHIPMENT_FIELDS`、`ZHIBANG_SHIPMENT_SYNC_SECONDS`。E `SALES_MANUAL_ROOT`。
 
@@ -102,7 +113,7 @@ Rust 结构体按数组提交时，尾部只有声明了 `serde(default)` 的字
 |C|GET|`/api/admin/freight`|
 |C|GET|`/api/admin/freight/manual`|
 |C|POST|`/api/admin/freight/manual/{id}/adopt`|
-|C|PUT,DELETE|`/api/admin/freight/{customer_id}/{product_id}`|
+|C|PUT,DELETE|`/api/admin/freight/{customer_id}/{product_id}/{unit_id}`|
 |C|GET,POST|`/api/admin/rebate-types`|
 |C|GET,POST|`/api/admin/rebate-rules`|
 |C|DELETE|`/api/admin/rebate-rules/{id}`|

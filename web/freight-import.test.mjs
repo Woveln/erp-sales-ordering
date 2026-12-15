@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  canPreviewImport, createFreightImportOperation, importLineNumber, importResultErrors, importResultText, importRowCustomer,
+  canConfirmFreight, canPreviewImport, createFreightImportOperation, importLineNumber, importResultErrors, importResultText, importRowCustomer,
   importRowPrice, importRowProduct, importRowSkipNote, importRowSkipped, importSkipNote,
   importStatusClass, importStatusLabel, importSummaryText,
 } from './src/freight-import.js'
 
 import { createPolicyActionGuard } from './src/policy-editor-state.js'
+
+test('独立运费导入只确认有凭证且单位完整的无错预览', () => {
+  const preview = { preview_token: '预览', summary: { total: 1, error: 0 }, rows: [{ unit_id: 369, status: 'new' }] }
+  assert.equal(canConfirmFreight(preview), true)
+  for (const patch of [{ preview_token: '' }, { rows: [{ status: 'new' }] }, { rows: [{ unit_id: 369, status: 'error' }] },
+    { summary: { total: 1, error: 1 } }]) assert.equal(canConfirmFreight({ ...preview, ...patch }), false)
+})
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
 

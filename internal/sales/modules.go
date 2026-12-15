@@ -62,7 +62,7 @@ type Policies struct {
 	Rebates              []map[int64]RebateHit
 	Gifts                [][]GiftHit
 	RebateNames, Remarks map[int64]string
-	Freight              map[int64]int64
+	Freight              map[freightUnit]int64
 }
 type PolicyService interface {
 	Resolve(ctx context.Context, tx *sql.Tx, customerID int64, category string, refs []PolicyRef, day string) (Policies, error)

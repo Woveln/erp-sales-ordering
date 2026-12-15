@@ -159,6 +159,18 @@ func importProductUnits(product Object, gift bool) (map[int64]string, bool) {
 	}
 	result := map[int64]string{}
 	switch units := raw.(type) {
+	case []Object:
+		for _, unit := range units {
+			result[Int(unit["unit_id"])] = Str(unit["name"])
+		}
+		return result, true
+	case []any:
+		for _, value := range units {
+			if unit := Obj(value); unit != nil {
+				result[Int(unit["unit_id"])] = Str(unit["name"])
+			}
+		}
+		return result, true
 	case map[int64]string:
 		return units, !gift || units != nil
 	case map[string]any:

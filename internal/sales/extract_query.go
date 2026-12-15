@@ -53,7 +53,9 @@ func queryFields(pattern string) []wireField {
 	case "GET /api/price-schemes":
 		return []wireField{nullableField("query", wireString), nullableField("page", wireString), nullableField("page_size", wireString), nullableField("only_active", wireString)}
 	case "GET /api/admin/freight":
-		return []wireField{nullableField("customer_id", wireInt), nullableField("product_id", wireInt), nullableField("offset", wireInt)}
+		return []wireField{nullableField("customer_id", wireInt), nullableField("product_id", wireInt), nullableField("unit_id", wireInt), nullableField("offset", wireInt)}
+	case "DELETE /api/admin/freight/{customer_id}/{product_id}/{unit_id}":
+		return []wireField{nullableField("expected_revision", wireInt)}
 	case "GET /api/admin/rebate-rules", "GET /api/admin/gift-rules":
 		return []wireField{nullableField("scope", wireString), nullableField("search", wireString), nullableField("enabled", wireBool)}
 	}

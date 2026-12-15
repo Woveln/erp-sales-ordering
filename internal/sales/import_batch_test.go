@@ -101,23 +101,23 @@ func TestImportConfirmConcurrent(t *testing.T) {
 	for range 6 {
 		group.Go(func() {
 			status, result := fixture.post(importTestRoot+"confirm", input)
-			if status != 200 || result["code"] != "committed" || Int(result["created"]) != 5 || result["actor"] != "admin" {
+			if status != 200 || result["code"] != "committed" || Int(result["created"]) != 6 || result["actor"] != "admin" {
 				t.Errorf("%d %v", status, result)
 			}
 		})
 	}
 	group.Wait()
-	for name, want := range map[string]int{"policy_import_batches": 1, "rule_audit": 3, "customer_product_freight_audit": 2, "rebate_rules": 2, "gift_rules_v2": 1} {
+	for name, want := range map[string]int{"policy_import_batches": 1, "rule_audit": 3, "customer_product_freight_audit": 3, "rebate_rules": 2, "gift_rules_v2": 1} {
 		if got := fixture.count(t, name); got != want {
 			t.Errorf("%s got %d want %d", name, got, want)
 		}
 	}
 	var audits int
-	if err := fixture.app.DB.QueryRow("SELECT count(*) FROM customer_product_freight_audit WHERE batch_id=? AND actor='admin'", input["batch_id"]).Scan(&audits); err != nil || audits != 2 {
+	if err := fixture.app.DB.QueryRow("SELECT count(*) FROM customer_product_freight_audit WHERE batch_id=? AND actor='admin'", input["batch_id"]).Scan(&audits); err != nil || audits != 3 {
 		t.Fatal(audits, err)
 	}
 	status, result := fixture.post(importTestRoot+"preview", Object{"csv": csv})
-	if status != 200 || Int(result["unchanged"]) != 5 {
+	if status != 200 || Int(result["unchanged"]) != 6 {
 		t.Fatal(status, result)
 	}
 	input["csv"] = csv + "\n"
@@ -215,13 +215,39 @@ func TestImportDirectAndFreight(t *testing.T) {
 			t.Fatal(kind, status, result)
 		}
 	}
-	input := Object{"content": "customer_code,customer_name,product_code,product_name,unit_price\nA,,P,,12.50\nA,,P,,1\nB,,P,,1.111\n"}
-	if status, result := fixture.post("freight/import/preview", input); status != 200 || Int(Obj(result["summary"])["error"]) != 2 {
+	input := Object{"content": "customer_code,customer_name,product_code,product_name,unit_name,unit_price\nA,,P,,件,12.50\nA,,P,,件,1\nB,,P,,包,1.111\n"}
+	if status, result := fixture.post("freight/import/preview", input); status != 200 || Int(Obj(result["summary"])["error"]) != 2 || result["preview_token"] != nil {
 		t.Fatal(status, result)
 	}
-	if status, result := fixture.post("freight/import/confirm", input); status != 200 || Int(result["created"]) != 1 || len(Objects(result["errors"])) != 2 {
+	if status, result := fixture.post("freight/import/confirm", input); status != 400 {
 		t.Fatal(status, result)
 	}
+	if fixture.count(t, "customer_product_freight") != 0 {
+		t.Fatal("partial bad batch")
+	}
+	input["content"] = "customer_code,customer_name,product_code,product_name,unit_name,unit_price\nA,,P,,件,12.50\n"
+	status, result := fixture.post("freight/import/preview", input)
+	if status != 200 || Int(Obj(result["summary"])["new"]) != 1 {
+		t.Fatal(status, result)
+	}
+	input["preview_token"] = result["preview_token"]
+	input["overwrite"] = true
+	if status, _ := fixture.post("freight/import/confirm", input); status != 409 {
+		t.Fatal("changed option token", status)
+	}
+	input["overwrite"] = false
+	input["preview_token"] = result["preview_token"]
+	if status, result := fixture.post("freight/import/confirm", input); status != 200 || Int(result["created"]) != 1 {
+		t.Fatal(status, result)
+	}
+	if status, _ := fixture.post("freight/import/confirm", input); status != 409 {
+		t.Fatal("stale receipt", status)
+	}
+	status, result = fixture.post("freight/import/preview", input)
+	if status != 200 || Int(Obj(result["summary"])["unchanged"]) != 1 {
+		t.Fatal(status, result)
+	}
+	input["preview_token"] = result["preview_token"]
 	if status, result := fixture.post("freight/import/confirm", input); status != 200 || Int(result["skipped"]) != 1 {
 		t.Fatal(status, result)
 	}

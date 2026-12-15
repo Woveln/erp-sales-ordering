@@ -55,7 +55,7 @@ func applyScheme(line, scheme Object) {
 		}
 	}
 }
-func newLine(product Object, quantity, unitID int64, gift bool, rates map[int64]int64) Object {
+func newLine(product Object, quantity, unitID int64, gift bool, rates map[freightUnit]int64) Object {
 	id := Int(product["id"])
 	line := Object{"product_id": id, "code": product["code"], "name": product["name"], "unit": product["unit"], "quantity": quantity, "price_cents": Int(product["price_cents"]), "discount_cents": int64(0), "gift": gift, "policy": nil, "source_product_id": nil, "auxiliary_quantity": "", "warehouse": "", "storage_location": "", "outbound_method": "", "note": "", "points": int64(0), "freight_cents": int64(0), "freight_source": "none"}
 	if unitID != 0 {
@@ -73,7 +73,7 @@ func newLine(product Object, quantity, unitID int64, gift bool, rates map[int64]
 	if gift {
 		line["price_cents"] = int64(0)
 	}
-	if rate, ok := rates[id]; ok {
+	if rate, ok := rates[freightUnit{id, unitID}]; ok {
 		line["freight_source"] = "rule"
 		line["freight_cents"] = quantity * rate
 	}

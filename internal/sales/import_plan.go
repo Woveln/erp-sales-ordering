@@ -38,6 +38,7 @@ func (state importRuleState) object() Object {
 type importFreightSave struct {
 	CustomerID       int64
 	ProductID        int64
+	UnitID           int64
 	UnitCents        int64
 	PreviousRevision *int64
 }
@@ -297,12 +298,12 @@ func importDescribeChange(ctx context.Context, tx *sql.Tx, rule importRule, line
 	} else if rule.Freight != nil {
 		kind = "freight"
 		item := rule.Freight
-		impact["scope"], impact["customer_id"], impact["product_id"] = "customer_product", item.CustomerID, item.ProductID
-		impact["new_state"] = Object{"unit_cents": item.UnitCents}
+		impact["scope"], impact["customer_id"], impact["product_id"], impact["unit_id"] = "customer_product", item.CustomerID, item.ProductID, item.UnitID
+		impact["new_state"] = Object{"unit_id": item.UnitID, "unit_cents": item.UnitCents}
 		if current != nil {
 			impact["version"] = current["revision"]
 			if current["unit_cents"] != nil {
-				impact["old_state"] = Object{"unit_cents": current["unit_cents"]}
+				impact["old_state"] = Object{"unit_id": item.UnitID, "unit_cents": current["unit_cents"]}
 				if Int(current["unit_cents"]) == item.UnitCents {
 					impact["action"] = "unchanged"
 				} else {
@@ -353,13 +354,10 @@ func (plan *importPlan) addLegacyChange(ctx context.Context, tx *sql.Tx, lines [
 	} else if rule.Gift != nil {
 		current, err = importCurrentGift(ctx, tx, rule.Gift.Scope, rule.Gift.CustomerID, rule.Gift.ProductID)
 	} else if rule.Freight != nil {
-		cents, currentErr := policyCurrentFreight(ctx, tx, rule.Freight.CustomerID, rule.Freight.ProductID)
+		key := freightKey{rule.Freight.CustomerID, rule.Freight.ProductID, rule.Freight.UnitID}
+		cents, revision, currentErr := key.baseline(ctx, tx)
 		if currentErr != nil {
 			return currentErr
-		}
-		var revision *int64
-		if err = tx.QueryRowContext(ctx, "SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=?", rule.Freight.CustomerID, rule.Freight.ProductID).Scan(&revision); err != nil {
-			return err
 		}
 		var value any
 		if cents != nil {
@@ -559,15 +557,18 @@ func (plan *importPlan) writeChanges(ctx context.Context, tx *sql.Tx, actor, bat
 			_, err = policyUpsertGift(ctx, tx, *change.Rule.Gift, actor, "import")
 		} else if change.Rule.Freight != nil {
 			item := change.Rule.Freight
-			if err = policyUpsertFreight(ctx, tx, item.CustomerID, item.ProductID, item.UnitCents); err == nil {
+			key := freightKey{item.CustomerID, item.ProductID, item.UnitID}
+			if _, saveErr := key.save(ctx, tx, item.UnitCents); saveErr == nil {
 				var auditID int64
 				previous := int64(0)
 				if item.PreviousRevision != nil {
 					previous = *item.PreviousRevision
 				}
 				err = tx.QueryRowContext(ctx, `UPDATE customer_product_freight_audit SET actor=?,batch_id=?
- WHERE id=(SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=?) AND id > ? RETURNING id`,
-					actor, batchID, item.CustomerID, item.ProductID, previous).Scan(&auditID)
+ WHERE id=(SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=? AND unit_id=?) AND id > ? RETURNING id`,
+					actor, batchID, item.CustomerID, item.ProductID, item.UnitID, previous).Scan(&auditID)
+			} else if saveErr != nil {
+				err = saveErr
 			}
 		}
 		if err != nil {
