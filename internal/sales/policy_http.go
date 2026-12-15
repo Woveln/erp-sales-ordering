@@ -31,6 +31,7 @@ func RegisterPolicy(app *App, routes Routes) error {
 		"GET /api/admin/gift-rules":                                           service.listGifts,
 		"POST /api/admin/gift-rules":                                          service.saveGift,
 		"DELETE /api/admin/gift-rules/{id}":                                   service.removeRule("gift"),
+		"GET /api/admin/customer-policy-overview":                             service.customerPolicyOverview,
 		"GET /api/admin/customer-policies/{customer_id}":                      service.remarks,
 		"PUT /api/admin/customer-policies/{customer_id}":                      service.saveCustomer,
 		"GET /api/admin/freight":                                              service.listFreight(false),

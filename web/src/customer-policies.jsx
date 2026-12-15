@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
+import { CustomerPolicyOverview } from './customer-policy-overview.jsx'
 import { FreightManagement } from './freight-management.jsx'
 import { PolicyImport } from './policy-import.jsx'
 import { combinedPolicyKind } from './policy-import-batch.js'
@@ -24,7 +25,12 @@ export { rebateCoordinate, rebateStamp, rebateDraftFromRule, blankRebateDraft, n
   policyPathError, rebateLabel, conflictDiffText, policyConflictItems, ruleStateText, customerPolicyEntries,
 } from './policy-form-helpers.jsx'
 
-export const POLICY_TABS = [{ key: 'customer', label: '按客户配置' }, { key: 'general', label: '通用规则' }, { key: 'freight', label: '客户商品运费' }]
+export const POLICY_TABS = [
+  { key: 'overview', label: '客户总览' },
+  { key: 'customer', label: '按客户配置' },
+  { key: 'general', label: '通用规则' },
+  { key: 'freight', label: '客户商品运费' },
+]
 export const NORMAL_REBATE_TYPE = { id: 1, name: '正常返利' }
 const COPY = {
   customerNote: '按客户设置优先于客户类别；同一客户与商品下，正常返利与其他种类分别计算后相加。',
@@ -976,6 +982,8 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
         try { await imported() } catch {} finally { release() }
       }}>重试读取规则</button></p>}
     <div role="tabpanel" id={'policies-panel-' + tab} aria-labelledby={'policies-tab-' + tab}>
+      {tab === 'overview' && <CustomerPolicyOverview useResource={useResource} refreshKey={refreshKey}
+        onOpenCustomerConfig={() => go('customer')} />}
       {tab === 'customer' && <CustomerPolicyPanel key={target.nonce} useResource={useResource} api={api} guard={guard} pageBusy={editingBlocked} refreshKey={refreshKey}
         initialTarget={target} editorRefreshKey={editorRefreshKey} types={typesResource.value ?? []} onReloadTypes={typesResource.refresh}
         onOpenFreightTab={async seed => { if (await guard.guardPolicyAction('打开客户商品运费')) { setFreightSeed(seed); setTab('freight') } }} />}

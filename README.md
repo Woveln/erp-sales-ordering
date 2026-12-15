@@ -15,21 +15,29 @@ Go 后端与 React 前端。销售人员在同一张开单中填写客户、配�
 
 ## 启动和打包
 
-安装 Go 1.26 或更新版本、GCC 等 C 编译器（`go-sqlite3` 需要 CGO）、Node.js 22、npm 和 curl 后，在项目根目录运行：
+安装 Go 1.26（按 `.go-version` 固定为 1.26.11）、GCC 等 C 编译器（`go-sqlite3` 需要 CGO）、Node.js 22（按 `.node-version` 固定为 22.24.0）、npm 和 curl。正式发布候选统一在原生 Linux x86_64 上使用 musl 工具链（`scripts/toolchain.env` 固定 musl 1.2.4-2）静态构建，并与官方 Runner 使用同一组参数。在项目根目录运行：
 
 ```bash
 (cd web && npm ci --no-audit --no-fund && node build.mjs)
+# 本机演示可用原生工具链：
 CGO_ENABLED=1 go build -mod=readonly -trimpath \
   -ldflags "-X main.version=$(cat VERSION)" -o target/sales-go ./cmd/sales
+# 与 CI/发布一致（原生 Linux x86_64；构建前运行 bash scripts/check-toolchain.sh）：
+GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=1 CC=musl-gcc GOTOOLCHAIN=local \
+  go build -mod=readonly -trimpath -tags netgo \
+  -ldflags "-linkmode external -extldflags -static -X main.version=$(cat VERSION)" \
+  -o target/sales-go ./cmd/sales
+bash scripts/check-static-elf.sh target/sales-go
+# macOS/Windows 本机演示使用第一段原生构建；Linux 上静态构建同样可启动本地演示
 target/sales-go --mode demo --port 0 --insecure-http \
   --db-path "$(mktemp -d "$PWD/target/demo.XXXXXX")/sales.sqlite"
 ```
 
-先构建前端和原生 Go 程序。启动后终端会打印实际地址和随机端口，用 `admin` / `demo-sales-admin` 登录。`demo` 模式和独立临时库只用于本地演示，正式环境使用独立数据目录和智邦模式。
+先构建前端和 Go 程序。启动后终端会打印实际地址和随机端口，用 `admin` / `demo-sales-admin` 登录。`demo` 模式和独立临时库只用于本地演示，正式环境使用独立数据目录和智邦模式；macOS/Windows 上按原生工具链构建的动态程序也不用于生产交付。发布候选为启用 CGO 的静态 musl ELF（Go `netgo` 解析器），完整构建、镜像、升级和运行时兼容门禁见[容器镜像发布与运维交接](docs/container-release.md)。
 
 版本号只在根目录 `VERSION` 维护。程序 `--version`、页面页脚、发布标签和容器比对都读取同一版本。
 
-版本发布使用 `vX.Y.Z` Tag（须与 `VERSION` 一致），官方 `ubuntu-24.04` Runner 运行 Go 检查并构建 `linux/amd64` 镜像，Tag 同时发布到 GHCR 与 ACR；CI 不部署生产。镜像所需的 Variables/Secrets、运行契约、持久卷、备份与回滚流程见[容器镜像发布与运维交接](docs/container-release.md)，协作与评审流程见[参与开发](CONTRIBUTING.md)。
+版本发布使用 `vX.Y.Z` Tag（须与 `VERSION` 一致），官方 `ubuntu-24.04` Runner 在原生 linux/amd64 上运行 Go、竞态、静态 musl、三层、镜像、默认隔离网络和旧正式负控/ENOSYS 对照检查，复用同一候选归档构建并推送 `linux/amd64` 镜像，Tag 同时发布到 GHCR 与 ACR；CI 不部署生产。镜像所需的 Variables/Secrets、运行契约、验收制品、持久卷、备份与回滚流程见[容器镜像发布与运维交接](docs/container-release.md)，协作与评审流程见[参与开发](CONTRIBUTING.md)。
 
 接入真实智邦并沿用 Windows 试用数据：
 

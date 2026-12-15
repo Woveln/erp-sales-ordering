@@ -165,6 +165,37 @@ func policyCheckTier(tier *policyTier) error {
 	return nil
 }
 
+func policyCheckGiftTiers(noAutoGift bool, tiers []policyTier) ([]policyTier, error) {
+	if noAutoGift && len(tiers) > 0 {
+		return tiers, Bad("选择不自动搭赠时不能设置档位")
+	}
+	if !noAutoGift && len(tiers) == 0 {
+		return tiers, Bad("启用自动搭赠时需设置 1 至 25 个档位")
+	}
+	if len(tiers) > 25 {
+		return tiers, Bad("同一商品最多 25 个搭赠档位")
+	}
+	if tiers == nil {
+		tiers = []policyTier{}
+	}
+	slices.SortStableFunc(tiers, func(left, right policyTier) int {
+		return slices.Compare([]int64{policyValue(left.BuyUnitID), left.BuyQuantity}, []int64{policyValue(right.BuyUnitID), right.BuyQuantity})
+	})
+	var last [2]int64
+	for index := range tiers {
+		tier := &tiers[index]
+		if err := policyCheckTier(tier); err != nil {
+			return tiers, err
+		}
+		key := [2]int64{policyValue(tier.BuyUnitID), tier.BuyQuantity}
+		if key == last {
+			return tiers, Bad("同一单位下买入门槛不能重复")
+		}
+		last = key
+	}
+	return tiers, nil
+}
+
 func policyCheckGift(rule *policyGiftSave) error {
 	if !(rule.Scope == "all" && rule.CustomerID == nil || rule.Scope == "customer" && ValidID(policyValue(rule.CustomerID))) {
 		return Bad("搭赠规则的适用范围与客户不匹配")
@@ -172,33 +203,11 @@ func policyCheckGift(rule *policyGiftSave) error {
 	if !ValidID(rule.ProductID) {
 		return Bad("请输入有效的销售商品 ID")
 	}
-	if rule.NoAutoGift && len(rule.Tiers) > 0 {
-		return Bad("选择不自动搭赠时不能设置档位")
+	tiers, err := policyCheckGiftTiers(rule.NoAutoGift, rule.Tiers)
+	if err != nil {
+		return err
 	}
-	if !rule.NoAutoGift && len(rule.Tiers) == 0 {
-		return Bad("启用自动搭赠时需设置 1 至 25 个档位")
-	}
-	if len(rule.Tiers) > 25 {
-		return Bad("同一商品最多 25 个搭赠档位")
-	}
-	if rule.Tiers == nil {
-		rule.Tiers = []policyTier{}
-	}
-	slices.SortStableFunc(rule.Tiers, func(left, right policyTier) int {
-		return slices.Compare([]int64{policyValue(left.BuyUnitID), left.BuyQuantity}, []int64{policyValue(right.BuyUnitID), right.BuyQuantity})
-	})
-	var last [2]int64
-	for index := range rule.Tiers {
-		tier := &rule.Tiers[index]
-		if err := policyCheckTier(tier); err != nil {
-			return err
-		}
-		key := [2]int64{policyValue(tier.BuyUnitID), tier.BuyQuantity}
-		if key == last {
-			return Bad("同一单位下买入门槛不能重复")
-		}
-		last = key
-	}
+	rule.Tiers = tiers
 	return policyDates(&rule.StartsOn, &rule.EndsOn)
 }
 

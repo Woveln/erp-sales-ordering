@@ -284,8 +284,8 @@ test('返利与搭赠导入按所选类型显示模板、示例和覆盖范围',
   }
 })
 
-test('优惠与规则三个页签共用一个导入入口、模板和确认流程，非管理员不可见', () => {
-  for (const tab of ['customer', 'general', 'freight']) {
+test('优惠与规则四个页签共用一个导入入口、模板和确认流程，非管理员不可见', () => {
+  for (const tab of ['overview', 'customer', 'general', 'freight']) {
     const html = ui.renderCustomerPoliciesTab(tab)
     assert.equal([...html.matchAll(/<button[^>]*>批量导入<\/button>/g)].length, 1)
     assert.equal([...html.matchAll(/<button[^>]*>下载 CSV 模板<\/button>/g)].length, 1)
@@ -1887,7 +1887,7 @@ test('合并页 Tab：零/单/双 Tab 与隐藏 Tab 不挂载', () => {
   assert.deepEqual(pageTabs('reports', liveAdmin).map(tab => tab.key), ['rebates', 'gifts'])
   assert.deepEqual(pageTabs('reports', plainStaff).map(tab => tab.key), ['gifts'])
   assert.deepEqual(pageTabs('reports', { staff: false }), [])
-  assert.deepEqual(pageTabs('policies', liveAdmin).map(tab => tab.key), ['customer', 'general', 'freight'])
+  assert.deepEqual(pageTabs('policies', liveAdmin).map(tab => tab.key), ['overview', 'customer', 'general', 'freight'])
   assert.deepEqual(pageTabs('policies', plainStaff), [])
   assert.deepEqual(pageTabs('system', demoAdmin).map(tab => tab.key), ['personnel'])
   assert.deepEqual(pageTabs('system', { staff: true, can_manage_settings: true }).map(tab => tab.key), ['settings'])
