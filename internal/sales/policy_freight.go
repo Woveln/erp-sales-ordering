@@ -40,10 +40,6 @@ func loadPolicyDirectory(ctx context.Context, app *App, customerID, productID in
 	return directory, unlock, nil
 }
 
-func policyUpsertFreight(ctx context.Context, db policyDB, customerID, productID, unitCents int64) error {
-	return errors.New("freight requires unit key")
-}
-
 type freightUnit struct{ product, unit int64 }
 type freightKey struct{ customer, product, unit int64 }
 

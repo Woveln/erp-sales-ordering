@@ -9,9 +9,12 @@ node --test web/chrome86-artifacts.test.mjs
 node scripts/check-manual-package.mjs
 
 image="sales-ordering:go-check-$$"
+if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then image=sales-ordering:verified; fi
 docker build --platform linux/amd64 --load --provenance=false --sbom=false \
-  -f docker/go.Dockerfile -t "$image" .
-trap 'docker image rm "$image" >/dev/null' EXIT
+  --label "org.opencontainers.image.source=https://github.com/Woveln/erp-sales-ordering" \
+  --label "org.opencontainers.image.version=$(cat VERSION)" \
+  --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -t "$image" .
+if [[ $image != sales-ordering:verified ]]; then trap 'docker image rm "$image" >/dev/null' EXIT; fi
 
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
 binary_sha=$(awk 'NR == 1 {print $1}' target/sales-go.sha256)
@@ -33,7 +36,10 @@ sed "s|target/sales-go|$binary|" target/sales-go.sha256 |
 grep -Fqx "$binary: OK" target/go-image.sha256
 inside_sha=$(docker run --rm --entrypoint sha256sum "$image" "$binary" | awk 'NR == 1 {print $1}')
 [ "$inside_sha" = "$binary_sha" ]
+test "$(docker run --rm "$image" --version)" = "$(cat VERSION)"
 bash scripts/container-smoke.sh "$image"
+SMOKE_FAILTEST_IMAGE="$image" bash scripts/test-smoke-fail-path.sh
+bash scripts/upgrade-smoke.sh "$image"
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {

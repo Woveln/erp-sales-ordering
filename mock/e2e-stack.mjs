@@ -236,9 +236,9 @@ async function start(options) {
       '。请先构建（cargo build）或用 MOCK_TEST_BRIDGE_BIN 指定路径。')
   }
   const salesBin = options.salesBin ?? process.env.MOCK_TEST_SALES_BIN ??
-    join(root, options.targetDir ?? 'target', 'debug', 'sales-ordering' + exe)
+    join(root, options.targetDir ?? 'target', 'sales-go' + exe)
   if (!existsSync(salesBin)) {
-    throw new Error('找不到开单服务二进制：' + salesBin + '。请先构建（cargo build），或用 --sales-bin 指定。')
+    throw new Error('找不到开单服务二进制：' + salesBin + '。请先构建（go build -o target/sales-go ./cmd/sales），或用 --sales-bin 指定。')
   }
   if (!existsSync(join(root, 'web/dist/index.html'))) {
     throw new Error('缺少前端产物 web/dist，请先运行 cd web && node build.mjs。')

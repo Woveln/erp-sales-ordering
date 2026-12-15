@@ -27,7 +27,7 @@ function bridgeRequiredError(reason) {
     '\n[contract-flow] MOCK_TEST_REQUIRE_BRIDGE=1：三层端到端测试必须真正运行，临时环境未就绪即失败（不再跳过）。\n' +
     reason.trim() + '\n' +
     '排查提示：先在 ../zhibang-bridge 仓库执行 cargo build --locked 构建 Bridge（默认期望二进制：' + bridgeBin + '，' +
-    '也可用 MOCK_TEST_BRIDGE_BIN 指向已有构建产物）；再在开单仓库根目录 cargo build 构建开单服务；' +
+    '也可用 MOCK_TEST_BRIDGE_BIN 指向已有构建产物）；再在开单仓库根目录 go build -o target/sales-go ./cmd/sales 构建开单服务；' +
     '也可以先运行 `node mock/e2e-stack.mjs start`，再用 MOCK_TEST_* 环境变量复用该环境。'
   )
 }
@@ -61,7 +61,7 @@ if (!env.sales) {
     if (requireBridge) throw bridgeRequiredError(stackSkip)
     console.warn('\n[contract-flow] 跳过三层端到端测试：无法自动拉起临时环境。\n' + stackSkip +
       '\n提示：先在 ../zhibang-bridge 执行 cargo build --locked 构建 Bridge（或设置 MOCK_TEST_BRIDGE_BIN 指向已有二进制），' +
-      '再在开单仓库根目录 cargo build；也可以自行运行 mock/e2e-stack.mjs start 后设置 MOCK_TEST_* 环境变量。\n')
+      '再在开单仓库根目录 go build -o target/sales-go ./cmd/sales；也可以自行运行 mock/e2e-stack.mjs start 后设置 MOCK_TEST_* 环境变量。\n')
   }
 }
 
@@ -765,6 +765,12 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.equal(Math.round(saved.Money1 * 100), expected.total_cents)
     assert.deepEqual(saved.contractlist.map(row => [row.num1, row.sysIcusIInheritIdIidI4090, row.sysIcusIInheritIdIidI4091]),
       [[20, '0.11', '2.20'], [2, '1.80', '3.60']])
+    const packPath = '/api/admin/freight/1/3/369'
+    assert.equal((await http(mirrorSales, `${packPath}?expected_revision=${revisions.get(packPath)}`, undefined, staff, 'DELETE')).status, 204)
+    revisions.delete(packPath)
+    assert.deepEqual((await api('/quote', mixed)).lines.map(line => line.freight_cents), [360, 0])
+    const remaining = await api('/admin/freight?customer_id=1&product_id=3&unit_id=368')
+    assert.deepEqual(remaining.rates.map(row => [row.unit_id, row.unit_cents]), [[368, 180]])
   } finally {
     for (const [path, revision] of revisions) {
       assert.equal((await http(mirrorSales, `${path}?expected_revision=${revision}`, undefined, staff, 'DELETE')).status, 204)

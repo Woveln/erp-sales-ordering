@@ -21,13 +21,13 @@ import (
 )
 
 func TestBinaryConnectionProbe(test *testing.T) {
-	goBin, rustBin := os.Getenv("SALES_TEST_GO_BIN"), os.Getenv("SALES_TEST_RUST_BIN")
-	if goBin == "" || rustBin == "" {
-		test.Skip("需指定 SALES_TEST_GO_BIN 和 SALES_TEST_RUST_BIN")
+	goBin := os.Getenv("SALES_TEST_GO_BIN")
+	if goBin == "" {
+		test.Skip("需指定 SALES_TEST_GO_BIN")
 	}
 	manifest := os.Getenv("CONTRACT_TEST_STACK_MANIFEST")
 	if manifest == "" {
-		testConnectionProbe(test, rustBin, goBin, nil)
+		testConnectionProbe(test, goBin, nil)
 		return
 	}
 	data, err := os.ReadFile(manifest)
@@ -73,12 +73,12 @@ func TestBinaryConnectionProbe(test *testing.T) {
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
-			testConnectionProbe(test, rustBin, goBin, httputil.NewSingleHostReverseProxy(target))
+			testConnectionProbe(test, goBin, httputil.NewSingleHostReverseProxy(target))
 		})
 	}
 }
 
-func testConnectionProbe(test *testing.T, rustBin, goBin string, proxy http.Handler) {
+func testConnectionProbe(test *testing.T, goBin string, proxy http.Handler) {
 	var requests atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
 		if req.Method != "GET" || req.URL.Path != "/v1/session" {
@@ -99,7 +99,8 @@ func testConnectionProbe(test *testing.T, rustBin, goBin string, proxy http.Hand
 	if err != nil {
 		test.Fatal(err)
 	}
-	for _, binary := range []string{rustBin, goBin} {
+	{
+		binary := goBin
 		test.Run(filepath.Base(binary), func(test *testing.T) {
 			path := filepath.Join(test.TempDir(), "probe.sqlite")
 			db, err := OpenDB(path)
@@ -263,11 +264,12 @@ func demoProcess(test *testing.T, binary, path string) (func(string, any, int) O
 }
 
 func TestBinaryReceiptReplay(test *testing.T) {
-	goBin, rustBin := os.Getenv("SALES_TEST_GO_BIN"), os.Getenv("SALES_TEST_RUST_BIN")
-	if goBin == "" || rustBin == "" {
-		test.Skip("需指定 SALES_TEST_GO_BIN 和 SALES_TEST_RUST_BIN")
+	goBin := os.Getenv("SALES_TEST_GO_BIN")
+	if goBin == "" {
+		test.Skip("需指定 SALES_TEST_GO_BIN")
 	}
-	for _, pair := range [][2]string{{goBin, rustBin}, {rustBin, goBin}} {
+	{
+		pair := [2]string{goBin, goBin}
 		test.Run(filepath.Base(pair[0]), func(test *testing.T) {
 			path := filepath.Join(test.TempDir(), "replay.sqlite")
 			remarks := []string{"甲\u2028乙", "甲\u2029乙", `甲\u2028乙\u2029`, "\\\u2028\\\\\u2029\\u2028"}
@@ -325,25 +327,28 @@ func TestBinaryReceiptReplay(test *testing.T) {
 	}
 }
 
-func TestBinaryRollback(test *testing.T) {
-	goBin, rustBin := os.Getenv("SALES_TEST_GO_BIN"), os.Getenv("SALES_TEST_RUST_BIN")
-	if goBin == "" || rustBin == "" {
-		test.Skip("需指定 SALES_TEST_GO_BIN 和 SALES_TEST_RUST_BIN")
+func TestBinaryUpgradeRestart(test *testing.T) {
+	goBin := os.Getenv("SALES_TEST_GO_BIN")
+	if goBin == "" {
+		test.Skip("需指定 SALES_TEST_GO_BIN")
 	}
-	for _, version := range []string{"fresh", "v16"} {
-		for _, pair := range [][2]string{{goBin, rustBin}, {rustBin, goBin}} {
+	for _, version := range []string{"fresh", "v16", "v24"} {
+		{
+			pair := [2]string{goBin, goBin}
 			test.Run(version+"-"+filepath.Base(pair[0]), func(test *testing.T) {
 				path := filepath.Join(test.TempDir(), "demo.sqlite")
-				if version == "v16" {
+				if version != "fresh" {
 					old, err := sql.Open("sqlite3", path)
 					if err != nil {
 						test.Fatal(err)
 					}
-					if err = migrate(old, 16); err != nil {
+					if err = migrate(old, map[string]int{"v16": 16, "v24": 24}[version]); err != nil {
 						test.Fatal(err)
 					}
-					if _, err = old.Exec(`INSERT INTO admin_members(username) VALUES('reviewer')`); err != nil {
-						test.Fatal(err)
+					if version == "v16" {
+						if _, err = old.Exec(`INSERT INTO admin_members(username) VALUES('reviewer')`); err != nil {
+							test.Fatal(err)
+						}
 					}
 					old.Close()
 				}

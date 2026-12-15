@@ -4,7 +4,7 @@
 
 ## 开始前
 
-- 需要 Rust（edition 2024，rustc ≥ 1.85）、Node.js 22、npm 和 `curl`；提交前运行 [scripts/ci.sh](scripts/ci.sh)。
+- 需要 Go 1.26 或更新版本、GCC 等 C 编译器（原生 SQLite 需要 CGO）、Node.js 22、npm 和 `curl`；提交前运行 [scripts/ci.sh](scripts/ci.sh)。
 - 先读 [AGENTS.md](AGENTS.md) 与相关文档，再动代码。
 - 不要直接在主工作区开发，也不要在别人的 worktree 或分支上写入。
 
@@ -12,7 +12,7 @@
 
 任务从 Issue 开始，在 Orca 新建的 worktree 里完成：由调度方创建，或自己执行 `orca worktree create --name <任务简称>`。一个任务 = 一个 worktree + 一个分支 + 一个 PR；工作区路径由 Orca 管理，通常在仓库目录之外，不再使用主仓库里的 `target/agent-worktrees/<名字>`（该约定已废弃）。
 
-- 新 worktree 的依赖由仓库根目录 `orca.yaml` 的 `scripts.setup` 自动安装（web 依赖 + `cargo fetch`）；缺工具时按 [AGENTS.md](AGENTS.md) 的环境自检提示补齐，初始化失败可在 worktree 根目录重跑等价的 `npm ci` / `cargo fetch`。
+- 新 worktree 的依赖由仓库根目录 `orca.yaml` 的 `scripts.setup` 自动安装。所需依赖为 `web/` 的 npm 包、Go 模块及本机 C 编译器；缺少工具时请安装后重跑 `npm --prefix web ci --no-audit --no-fund` 和 `go mod download`。
 - 只写自己的 worktree 和分支；不同成员不共用可写目录并发改文件。每个 worktree 用自己的端口、数据库和 `target/` 构建产物。
 - 不动别人的工作区：不 `pull`/`reset`/`clean`/`stash` 他人改动，不覆盖未提交内容。
 - 开工前用 `git status --short` 只读核对；rebase/合并到最新 `main` 由本人或主理协调。
@@ -40,9 +40,8 @@
 
 ## 测试门禁
 
-提交前在仓库根目录运行 `scripts/ci.sh`，它覆盖格式检查、clippy（warning 不得超过 4 条既有基线）、Rust 测试、前端构建与 Chromium 86 兼容检查、前端查询串与页面 SSR 冒烟、mock 单测和强制三层 e2e。
+提交前在仓库根目录运行 `scripts/ci.sh`，它构建前端，覆盖 Chromium 86 受控产物、手册隔离、前端查询串与页面 SSR 冒烟、发布标签规则、mock 单测、Go 格式与模块校验、vet、竞态测试、旧库升级和强制三层 e2e。需要本地 Bridge 二进制时设置 `MOCK_TEST_BRIDGE_BIN`，CI 使用固定的公开 Bridge 镜像。
 
-- 本机若装有 kache（见 [AGENTS.md](AGENTS.md) 的「构建缓存（kache）」），`scripts/ci.sh` 里的 Rust 编译会走缓存：首次跑在填充缓存，之后的 worktree 更容易命中；首次慢不等于门禁变严，缓存未命中也不影响检查结果。
 - 只改前端时至少运行：`cd web && npm ci && node build.mjs` 与 `cd web && node --test query.test.mjs pages-smoke.test.mjs`。
 - 三层 e2e 需要 `../zhibang-bridge` 的二进制，或用 `MOCK_TEST_BRIDGE_BIN` 指定；缺环境时 CI 直接失败，不用跳过代替通过。
 - 跑不了的检查如实写进 PR 的“未跑及原因”，不要宣称未执行的验收通过。
@@ -64,4 +63,4 @@ esbuild 只处理它识别的语法和 CSS 转换。浏览器运行时 API 由�
 
 ## 发布
 
-版本 Tag 由主理在用户确认后创建，格式 `vX.Y.Z`，必须与 `Cargo.toml` 的 `version` 一致。Tag 触发最小镜像构建并发布 GHCR 与 ACR 两个仓库；运维按 digest 部署。完整规则、需要的 Variables/Secrets、失败处理、持久卷与回滚见 [容器镜像发布与运维交接](docs/container-release.md)。
+版本 Tag 由主理在用户确认后创建，格式 `vX.Y.Z`，必须与根目录 `VERSION` 一致。Tag 复用已通过检查的同一 Go 二进制和 `linux/amd64` 镜像，发布 GHCR 与 ACR 两个仓库；运维按 digest 部署。完整规则、需要的 Variables/Secrets、失败处理、持久卷与回滚见 [容器镜像发布与运维交接](docs/container-release.md)。

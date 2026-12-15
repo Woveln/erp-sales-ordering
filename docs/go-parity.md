@@ -1,6 +1,6 @@
 # Go 迁移与验收表
 
-基线为 GitHub `60670bafbef3ebb617911c816660537a56fd2b09`。Go 候选已接入下表各模块，保留 Rust、React 和原发布入口。草稿版仅用于隔离验收。Go 1.26+，开启 CGO 并安装本机 C 编译器。`go-sqlite3` 用于执行同一份 SQLite 脚本、触发器和 JSON 函数，`x/crypto` 复用 Argon2id PHC 格式，`x/term` 在交互启动时关闭密码回显，`x/net/html` 解析数量组页面。
+Go 1.0.23 起由原生 Go 后端提供生产入口，React、HTTP 契约、SQLite 迁移历史与资源布局沿用原实现。行为基线为 GitHub `60670bafbef3ebb617911c816660537a56fd2b09`（v1.0.22）；Rust 源码保留作离线对照，不进入 Actions 或发布。Go 1.26+，开启 CGO 并安装本机 C 编译器。`go-sqlite3` 执行同一份 SQLite 脚本、触发器和 JSON 函数，`x/crypto` 复用 Argon2id PHC 格式，`x/term` 在交互启动时关闭密码回显，`x/net/html` 解析数量组页面。
 
 ## 本地启动与回归
 
@@ -13,27 +13,26 @@ CGO_ENABLED=1 go build -mod=readonly -o target/sales-go ./cmd/sales
 target/sales-go --mode demo --port 0 --insecure-http --db-path "$(mktemp -d "$PWD/target/demo.XXXXXX")/sales.sqlite"
 ```
 
-指定本地 `MOCK_TEST_BRIDGE_BIN` 后，依次执行 `bash scripts/ci.sh` 和 `bash scripts/ci-go.sh`。前者构建 Rust 基线与前端并验证模拟栈，后者运行 gofmt、模块校验、vet、竞态检查、双栈及 Go 三层回归。只跑 `go test ./...` 会跳过需要外部二进制和栈清单的用例。
+指定本地 `MOCK_TEST_BRIDGE_BIN` 后运行 `bash scripts/ci.sh`：构建前端与受控手册产物，运行 Chromium 86、前端、mock 和发布标签检查，再调用 `scripts/ci-go.sh` 完成 gofmt、模块校验、vet、竞态检查、迁移重启及强制三层回归。官方 Runner 执行同一入口。只跑 `go test ./...` 会跳过需要外部二进制和栈清单的用例。`bash scripts/go-parity.sh diagnose` 是单独的历史差分审计，需要 Rust 工具链与冻结对象，不在 CI 或发布中运行。
 
-Orca 的 linked worktree 使用 `.git` 文件，而 Go 的 VCS 戳只识别 `.git` 目录；`scripts/ci-go.sh` 会在这种本地工作树中用同提交的临时普通 clone 构建候选，官方 checkout 仍直接在干净工作树构建。工作树有未提交的已跟踪或未忽略文件时脚本会拒绝构建，避免产生名不副实的 `vcs.modified=false`。
+Orca 的 linked worktree 使用 `.git` 文件，而 Go 的 VCS 戳只识别 `.git` 目录；`scripts/ci-go.sh` 会在这种本地工作树中用同提交的临时普通 clone 构建候选，官方 checkout 仍直接在干净工作树构建。工作树有未提交的已跟踪或未忽略文件时脚本会拒绝构建，避免产生名不副实的 `vcs.modified=false`。版本取自根目录 `VERSION`，通过 `-X main.version` 写入二进制，`target/sales-go --version` 必须与文件一致。
 
 |验收入口|检查范围|
 |---|---|
 |`TestDocumentedRoutes`|下表与实际路由注册一致，路径覆盖不代表每种业务组合均已验证。|
-|`TestBinaryOrderRejections`|对两端发送原始 HTTP。检查试算、建单、直接开合同、退回重提的首错及下标，空配送方式和显式 `remark:null` 均应 422。对比每次拒绝前后的 12 张业务表、单号、Bridge 提交与补写、模拟新增次数。合法重提保留单号，合法直开仅新增一次。|
+|`TestBinaryOrderRejections`|用冻结 Rust 样本 `testdata/order-errors.json` 对 Go 实际进程发送原始 HTTP。检查试算、建单、直接开合同、退回重提的首错及下标，空配送方式和显式 `remark:null` 均应 422。对比每次拒绝前后的 12 张业务表、单号、Bridge 提交与补写、模拟新增次数。合法重提保留单号，合法直开仅新增一次。|
 |`TestBinaryOrderRejections` 手工调价|四条路径分别提交 `prices` 中的 `[1,100]`、`[1,100,null]` 和带有效行键的 `[1,100,"sale"]`。核对 10 件商品单价 100 分、合计 1000 分，重复提交不重复取号、记账或新增合同。缺必填项返回 422，多余元素返回 400。|
 |`TestBinaryConnectionProbe`|用实际 Bridge 的会话计数区分已登录与未登录。匿名、客户、管理员分别验证地址缺失、错误类型、空串和可达性，确认缺失时不外发。|
-|`TestBinaryReceiptReplay`、`TestBinaryRollback`|在隔离副本上顺序切换 Rust 和 Go，检查历史迁移、回执字节、重试、冲突、运费记录和单号。回退时先停写、备份并关闭实例，再让旧程序打开副本验证，不能同时以两套服务写同一库。|
+|`TestBinaryReceiptReplay`|检查 Go 的回执字节、同请求重试、异内容冲突，确保不重复新增订单、取号或记账。|
+|`TestBinaryUpgradeRestart`|用 Go 二进制在隔离副本验证新库、v16、v24 升级到 0025、重启和历史数据保留；0025 保留旧运费表但不推断旧规则单位，正常服务可继续使用 0025。冻结 Rust 回退只由离线审计覆盖，不能把旧 Rust 用于 0025 库。|
 
 `extract_schema.go` 按 Rust DTO 区分必填、默认和可空字段。`extract.go` 依原始顺序验证已知字段和数组元素，过滤允许忽略的字段后再交给业务解码。`extract_query.go` 按路由和原查询顺序处理参数。历史快照、导入、Bridge 响应仍用原有解码流程。提取失败返回纯文本，业务校验保留中文 JSON 与行级错误。管理员旧接口 `GET /api/admin/rules` 的基线 SQL 引用了缺失的 `rebate_bps` 列，原版与候选均返回数据库错误 500，现有 React 使用新的规则接口。
 
-Rust 结构体按数组提交时，尾部只有声明了 `serde(default)` 的字段才能省略，包括结构体整体声明的默认值。`Option` 允许显式 `null` 和对象键缺失。手工价 `Price.row_key` 有默认值，手工赠品 `Gift.source_product_id` 在数组中须给出第三项，允许为 `null`。订单输入和 `expected` 快照都遵循这套规则。
+按原 Rust 结构体的字段定义，数组中的结构体只有声明了默认值的字段才能省略，包括结构体整体声明的默认值。可空字段允许显式 `null` 和对象键缺失。手工价 `Price.row_key` 有默认值，手工赠品 `Gift.source_product_id` 在数组中须给出第三项，允许为 `null`。订单输入和 `expected` 快照都遵循这套规则，缺少必填项和多余元素不放宽。
 
 官方 Linux/amd64 Runner 只在 `scripts/ci-go.sh` 构建一次 `target/sales-go`，使用 `-buildvcs=true`，并要求 `go version -m` 的 `vcs.revision` 等于检出提交、`vcs.modified=false`、`CGO_ENABLED=1` 且入口包为 `cmd/sales`。同一个二进制依次用于 Go 三层回归、冻结 #81 正式 `compare` 和候选镜像，不重复编译或上传产物；`scripts/ci-go.sh`、`scripts/go-parity.sh` 与 `scripts/go-image.sh` 各自复核 SHA-256，正式 `compare` 另将 `target/sales-go.sha256`、清单和 `go version -m` 绑定到同一提交并在结束时再次核对，镜像内用真实 SHA-256 再次核对同一摘要，PR 不推镜像。
 
-`scripts/go-parity.sh compare` 只在 GitHub Actions 中接受正式模式。它在 `RUNNER_TEMP` 取得 Rust 基线 `60670bafbef3ebb617911c816660537a56fd2b09` 和冻结提交 `ebe41598b5a7a537bf97815d7c6229c38e84de70` 的对象，建立独立临时仓库并检出冻结提交；不向共享仓库注册 worktree，退出时只删除自己创建的目录。脚本先核对两个提交之间除 `tests/parity/` 外没有文件差异（其中 Rust、迁移、模拟、前端及锁文件必须一致），再用冻结源码构建 Rust release；前端源码与该冻结树一致时复用主工作树刚构建的静态产物，否则在冻结树重新构建。随后读取实际 Bridge 摘要，写出 `origin=ci`、当前 run URL、候选提交与三份摘要的清单，并在日志中打印清单。清单提交取 `git rev-parse HEAD` 并和 `GITHUB_SHA`、Go 的 `vcs.revision` 交叉核对；PR 事件下它是 GitHub 生成的合并提交，要求恰有两个父项且第二父项等于 PR head，日志同时记录实际父项与 PR base，不假设事件 base 一定是合并提交的直接父项。最后运行完整的 22 项 `compare`，要求 `fullComparison=true`、全部 22 项及所有差异计数为零、93 条路由矩阵存在，报告和清单只在 runner 的 `target/` 留存，不上传。
-
-事件中的 PR base 必须等于合并提交第一父项或为其祖先。若主分支在创建 PR 后有更新，脚本会获取第一父项的历史并验证祖先关系。最终报告必须恰含冻结套件的 22 个唯一场景，每项 `http`、`requests`、`wire`、`db`、`coverage` 均严格为数字零，比较路径为空且 93 条路由矩阵完整；重复、缺项、未知、空集、非零、无效类型及清单摘要错配均失败。冻结差分只在涉及 Go、Rust、迁移、模拟、前端、内嵌默认配置或相关构建与 CI 脚本时运行。纯文档等无关改动不增加这一步的等待。本地只能运行 `diagnose`，其清单来源为 `local`，不能替代官方 `compare`。
+`scripts/go-parity.sh` 是保留的离线审计入口（基线 `60670bafbef3ebb617911c816660537a56fd2b09`、冻结 #81 `ebe41598b5a7a537bf97815d7c6229c38e84de70`）。正式模式曾由 GitHub Actions 调用，但在本版本已从 CI、发布和缓存链路移除；脚本中的 Actions 校验只属于历史审计。需要时在隔离环境由审计人员显式运行：单独获取两个固定提交、核对除 `tests/parity/` 外无差异、构建冻结 Rust 源码并运行 22 项 `compare` 或本地 `diagnose`，来源与摘要必须真实。升级与回退判断以当前 Go 的实际迁移结果和正式运维流程为准，不用旧 Rust 对照结果替代新版本验收。
 
 ## 客户商品运费按销售单位（0025）
 
@@ -44,7 +43,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 - CSV 与联合模板：独立运费 CSV 固定六列，单位必须唯一匹配具体销售单位；同客户、商品、单位重复报错。预检凭证绑定操作者、文件、覆盖选项、档案与当前规则版本，确认时重新解析并核对，任一变化整批拒绝。联合导入的运费坐标包含单位，同坐标同金额合并、不同金额报错，预检 `new_state` 含 `unit_id` 与 `unit_cents`。
 - 计价：试算按行实际 `unit_id` 精确查规则；无规则按 0，手填含显式 0 优先，不按换算率折算。正常行、自动搭赠和手工赠送使用各自实际单位；修改规则不回写旧快照，合同金额只含商品应收，快照 `freight_cents` 与合同运费参考一致。
 
-对应回归位于 `internal/sales/freight_sales_test.go`，并在 `policy_test.go`、`import_batch_test.go`、`integration_test.go` 中覆盖单条版本/同价回执、采纳、列表筛选、组合保存整批回滚、并发保存、直接 CSV 预检改动与旧库升级。日常先跑 `go vet ./...`、`go test -race ./...`；完整三层使用 `scripts/ci-go.sh`。冻结套件仍从独立临时树运行，不与新增功能验收合并成一次通过结论。
+对应回归位于 `internal/sales/freight_sales_test.go`，并在 `policy_test.go`、`import_batch_test.go`、`integration_test.go` 中覆盖单条版本/同价回执、采纳、列表筛选、组合保存整批回滚、并发保存、直接 CSV 预检改动与旧库升级。日常先跑 `go vet ./...`、`go test -race ./...`；完整三层与镜像使用 `scripts/ci.sh`、`scripts/go-image.sh`。旧 Rust 冻结套件仅作离线对照；它不能覆盖 0025，也不能作为回退到 Rust 的依据。
 
 ## 对接约定
 

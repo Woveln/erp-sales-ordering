@@ -1,5 +1,7 @@
 # 原点销售开单 Windows 部署指南
 
+> 当前正式发布入口是 Go 后端的 `linux/amd64` 容器镜像，见[容器镜像发布与运维交接](container-release.md)。本文保留 Windows 原生部署与旧版 Rust 构建流程作历史参考，不代表当前 Go 发布包已提供 Windows 构建或已完成 Windows 验收。
+
 本文用于在 Windows Server 内网主机上构建、安装、运行和维护原点销售开单。系统由 Rust 服务提供 React 页面和 API，订单、规则与返利数据保存在 SQLite。智邦地址及服务账号由服务器进程使用，员工的智邦登录仍由员工在开单页面完成。
 
 本文使用 WinSW 将应用注册为 Windows 服务，并使用 WinSW v2 的 YAML 配置传入环境变量。WinSW 是独立的 Windows 服务包装器，不属于本项目代码。生产使用前应从 WinSW 官方发布页取得固定版本的 x64 程序，并核验发布校验值。示例按 WinSW v2.14.2 写法编写。目标服务器及其反向代理仍需由实施人员在现场验证。[WinSW 发布页](https://github.com/winsw/winsw/releases) · [WinSW v2 安装说明](https://winsw.github.io/v2/doc/installation/) · [WinSW v2 YAML 配置](https://winsw.github.io/v2/doc/yamlConfigFile/)

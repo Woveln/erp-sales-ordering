@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-func TestContractRustMockParity(t *testing.T) {
+func TestContractMockParity(t *testing.T) {
 	manifest := os.Getenv("CONTRACT_TEST_STACK_MANIFEST")
 	if manifest == "" {
 		t.Skip("未提供 mock/e2e-stack.mjs 的本地模拟栈清单")
@@ -105,7 +105,7 @@ func TestContractRustMockParity(t *testing.T) {
 		input["expected"] = call("mirror", "/api/quote", input, 200)
 		created := call("mirror", "/api/orders", input, 200)
 		id := Str(Obj(created["order"])["id"])
-		rust := call("mirror", "/api/orders/"+id+"/actions", "approve", tc.status)
+		approved := call("mirror", "/api/orders/"+id+"/actions", "approve", tc.status)
 		stored := Obj(call("mirror", "/api/orders/"+id, nil, 200)["order"])
 		want := Obj(call("mock", "/__test/last-contract-add", nil, 200)["body"])
 		snapshot := Obj(created["snapshot"])
@@ -132,8 +132,8 @@ func TestContractRustMockParity(t *testing.T) {
 		}
 		revision := int64(0)
 		_, err = app.Contract.Submit(t.Context(), user, id, &revision)
-		if tc.status == 200 && err != nil || tc.status == 409 && (contractStatus(err) != 409 || !strings.Contains(err.Error(), "4637") || Str(rust["error"]) != err.Error()) {
-			t.Fatalf("%s Rust %v Go %v", tc.remark, rust["error"], err)
+		if tc.status == 200 && err != nil || tc.status == 409 && (contractStatus(err) != 409 || !strings.Contains(err.Error(), "4637") || Str(approved["error"]) != err.Error()) {
+			t.Fatalf("%s HTTP %v Submit %v", tc.remark, approved["error"], err)
 		}
 		order, err := ReadOrder(t.Context(), db, id, user)
 		if err != nil || order["state"] != stored["state"] || (order["zhibang_id"] == nil) != (stored["zhibang_id"] == nil) || order["contract_submitted"] != stored["contract_submitted"] {

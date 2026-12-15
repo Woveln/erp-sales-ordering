@@ -450,9 +450,16 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         const id = integer(filters.get('telord'))
         const rows = customers.filter(c =>
           (!id || id === c.id) && matches(search, c.id, c.code, c.name)).map(c => [c.id, c.name, c.address, c.category, c.code])
-        return reply(200, table(['customer_id', 'customer_name', 'address', 'customer_category', 'customer_code'], rows, filters))
+        const columns = process.env.MOCK_DEFAULT_CATALOG === '1'
+          ? ['ord', 'name', 'address', 'sortname', 'khid']
+          : ['customer_id', 'customer_name', 'address', 'customer_category', 'customer_code']
+        return reply(200, table(columns, rows, filters))
       }
       if (path === paths.products) {
+        if (process.env.MOCK_DEFAULT_CATALOG === '1') {
+          return reply(200, table(['ord', 'cpbh', 'cpname', 'cpxh', 'unit', 'unitname', 'unitjb', 'units', 'unitPrices', 'price2jy'],
+            [[3, 'DEMO-003', '模拟商品', '常规', 0, '', 369, '{"368":"件","369":"包"}', '{"368":20,"369":1}', 1]], filters))
+        }
         const id = integer(filters.get('company'))
         const ids = text(filters.get('ords')).split(',').filter(Boolean).map(integer)
         const rows = products.filter(p =>

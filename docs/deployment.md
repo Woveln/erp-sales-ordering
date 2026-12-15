@@ -1,10 +1,10 @@
 # 销售开单生产部署指南
 
-本文以一台能访问智邦的 Linux 内网服务器为例，使用 systemd 托管 Rust 服务，React 和 API 由同一个服务提供。应用默认监听本机回环地址，可用 `SALES_BIND` 或 `--bind` 调整。员工通过智邦登录，后续档案请求使用员工自己的会话。合同写入、客户入口账号和发货同步分别通过部署配置启用。
+本文以一台能访问智邦的 Linux 内网服务器为例，使用 systemd 托管原生 Go 服务，React 和 API 由同一个服务提供。应用默认监听本机回环地址，可用 `SALES_BIND` 或 `--bind` 调整。员工通过智邦登录，后续档案请求使用员工自己的会话。合同写入、客户入口账号和发货同步分别通过部署配置启用。
 
 ## 1. 部署前准备
 
-- 使用 GitHub 私有仓库指定的交付提交，准备可用的 Rust、Node.js 22、npm、curl、C 编译器及 SQLite 命令行。服务机器需要 curl，Node.js 和编译工具可装在构建机。
+- 使用 GitHub 私有仓库指定的交付提交，准备 Go 1.26 或更新版本、GCC 等 C 编译器（`go-sqlite3` 需要 CGO）、Node.js 22、npm、curl 及 SQLite 命令行。生产容器使用 Ubuntu 24.04 和 glibc；Node.js 和编译工具可装在构建机。
 - 确认部署主机能访问真实智邦实例。使用获授权的智邦账号验证每个岗位的客户和商品可见范围。智邦链路优先使用 HTTPS。智邦只提供 HTTP 时，将该链路留在受控内网。开单入口使用 HTTPS。
 - 向智邦管理员取得真实客户和产品列表响应中的 `source.table.cols[].id` 样本。需要核实商品实际成交价和单位，并确认合同明细如何接收单据票据类型。商品税率不从商品档案读取。模拟服务字段 ID 仅适用于模拟联调。
 - 定义业务使用者、入口认证、数据库备份和恢复责任。普通员工可录入和撤回本人未审核订单。审核员与财务通过岗位配置授权，历史订单也按可见客户范围查询。
@@ -14,17 +14,20 @@
 在项目根目录执行：
 
 ```bash
-cargo xtask build
+(cd web && npm ci --no-audit --no-fund && node build.mjs)
+CGO_ENABLED=1 go build -mod=readonly -trimpath \
+  -ldflags "-X main.version=$(cat VERSION)" -o target/sales-go ./cmd/sales
+target/sales-go --version
 ```
 
-如需在检出目录直接构建并运行发布版本，用 `cargo xtask run --release --mode zhibang --port 3000 --db-path ... --bind 0.0.0.0 --insecure-http`；xtask 会先构建前端，再编译并启动发布版二进制。正式托管仍建议按本节安装发布包后交给 systemd。
+生成的前端位于 `web/dist`，受控手册与手册原图位于 `web/private`，两者都须与同版本二进制一同交付。版本号以根目录 `VERSION` 为唯一来源，`target/sales-go --version` 应与交付版本一致。如需在检出目录直接运行，用 `target/sales-go --mode zhibang --port 3000 --data-root /var/lib/sales-ordering --bind 0.0.0.0 --insecure-http`。正式托管仍建议按本节安装发布包后交给 systemd。
 
 在目标机创建用户并安装本次发行文件：
 
 ```bash
 sudo useradd --system --home-dir /var/lib/sales-ordering --shell /usr/sbin/nologin sales-ordering
 sudo install -d -m 0755 /opt/sales-ordering /opt/sales-ordering/web
-sudo install -m 0755 target/release/sales-ordering /opt/sales-ordering/sales-ordering
+sudo install -m 0755 target/sales-go /opt/sales-ordering/sales-ordering
 sudo rm -rf /opt/sales-ordering/web/dist
 sudo cp -a web/dist /opt/sales-ordering/web/
 sudo rm -rf /opt/sales-ordering/web/private
@@ -194,6 +197,8 @@ sudo sqlite3 /var/lib/sales-ordering/sales.sqlite \
 升级前按下节的停写与备份流程保留一致副本。在隔离副本启动新版服务执行 `0025_freight_sales_units.sql`，核对 `_sqlx_migrations` 成功版本 25、`PRAGMA integrity_check` 结果为 `ok`。核对原规则与 `legacy_customer_product_freight` 行数和金额一致，新表 `customer_product_freight` 初始为空，历史订单快照、审计与手填记录不变，旧审计和旧手填的 `unit_id` 为空。不要清表，也不要按默认单位补填旧数据。
 
 前后端同步升级。先核对智邦销售单位字典，再按实际销售单位维护新规则，没有规则的单位运费按 0 计算。用同品不同单位复核订单运费和商品应收。详见[运费接口及导入约定](freight-sales-unit-api.md)。若需回退，停写并核对升级后的新增业务及合同状态，恢复迁移前一致备份与配套旧版前后端。
+
+容器以 `--data-root /data` 启动时实际库为 `/data/data/sales.sqlite`，命令行目录优先于镜像的 `SALES_DB_PATH` 环境变量；显式 `--db-path` 又优先于两者，并与 `--data-root` 互斥。生产升级保持既有启动参数，不额外添加 `--db-path`。升级到 25 后，旧版 Rust 不可继续使用（它会对分单位运费执行跨单位删除），不得仅凭二进制回退连接已迁移库；应停写、核对新增业务和合同影响，再按备份恢复或使用兼容 0025 的 Go 版本前向修复。
 
 ### 0024 运费审计与 1.0.19 升级回退
 
@@ -395,12 +400,12 @@ ZB_SAVE_PASSWORD=<密码>
 
 参考 [systemd 参数说明](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) 和 [Nginx 代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
 
-## 本地强制检查（当前无 CI runner）
+## 本地强制检查
 
-当前 Forgejo 实例已启用 Actions 功能但没有任何 runner（`has_actions=true`、`runners=[]`），推送不会自动触发检查。提交或合并前请在仓库根目录运行：
+提交或合并前请在仓库根目录运行以下检查；GitHub 官方 Runner 执行同一入口。当前检查不调用 Rust、cargo 或冻结对照套件。
 
 ```bash
 scripts/ci.sh
 ```
 
-脚本依次执行 `cargo fmt --check`、`cargo clippy --all-targets`（warning 数超过 4 条既有基线即失败）、`cargo test`、前端构建（`cd web && node build.mjs`）、前端查询串与 SSR 冒烟、`mock/zhibang.test.mjs`、`cargo build` 和 `MOCK_TEST_REQUIRE_BRIDGE=1` 的三层 e2e；每步打印步骤名与结果，任一步失败立即非零退出并打印失败步骤。三层 e2e 需要 `../zhibang-bridge/target/debug/zhibang-bridge` 已构建（或用 `MOCK_TEST_BRIDGE_BIN` 指定），缺失时强制模式会失败并给出构建路径与排查提示。将来接入 CI runner 时直接调用该脚本即可，不需要再维护第二套检查步骤。
+脚本依次构建前端，检查 Chromium 86 产物、手册包、前端查询串与页面 SSR 冒烟、发布标签、mock 单测，再运行 `scripts/ci-go.sh`：以真实 VCS 修订和干净标记构建原生 Go 二进制，核对版本和入口包，执行 gofmt、模块校验、vet、竞态测试、旧库升级和强制三层回归。需要本地 Bridge 二进制时设置 `MOCK_TEST_BRIDGE_BIN`；官方 Runner 从固定 digest 镜像提取。随后运行 `scripts/go-image.sh` 可构建隔离的 `linux/amd64` 镜像、核对内外二进制 SHA-256、执行容器烟测与 24→25 升级。Rust 冻结对照只作为离线审计工具，不在此门禁中。

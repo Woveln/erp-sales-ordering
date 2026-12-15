@@ -17,7 +17,7 @@ import (
 	"golang.org/x/term"
 )
 
-const help = `+原点销售开单
+const help = `原点销售开单
 
 用法：sales-go [启动参数]
 
@@ -31,6 +31,7 @@ const help = `+原点销售开单
   --zhibang-url 地址           智邦默认地址，管理员网页保存后优先使用网页设置
   --admin-password-file 路径   从文件首行读取管理员密码，- 表示标准输入
   --insecure-http              HTTP 访问时关闭 Cookie 的 Secure 要求
+  --version                    显示构建版本
   -h, --help                   显示帮助
 
 智邦模式在交互终端隐藏输入管理员密码。无人值守可使用密码文件或既有的密码哈希配置。`

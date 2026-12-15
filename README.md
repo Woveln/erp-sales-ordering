@@ -1,6 +1,6 @@
 # 原点销售开单
 
-Rust / Axum 后端与 React 前端。销售人员在同一张开单中填写客户、配送、商品、优惠、票据和合同备注，试算本系统的搭赠、分类返利和运费；具备智邦合同权限的员工确认后直接生成合同。管理员在「系统管理 → 人员管理」为账号分配管理员、审核财务、员工或客户角色，并按客户、客户类别和商品维护返利与搭赠规则，可用 Excel 或 CSV 批量导入。
+Go 后端与 React 前端。销售人员在同一张开单中填写客户、配送、商品、优惠、票据和合同备注，试算本系统的搭赠、分类返利和运费；具备智邦合同权限的员工确认后直接生成合同。管理员在「系统管理 → 人员管理」为账号分配管理员、审核财务、员工或客户角色，并按客户、客户类别、商品和销售单位维护规则，可用 Excel 或 CSV 批量导入。
 
 - [Windows 部署指南](docs/deployment-windows.md)
 - [Linux 生产部署指南](docs/deployment.md)
@@ -15,28 +15,29 @@ Rust / Axum 后端与 React 前端。销售人员在同一张开单中填写客�
 
 ## 启动和打包
 
-安装 Rust、Node.js 22、npm 和 curl 后，在项目根目录运行：
+安装 Go 1.26 或更新版本、GCC 等 C 编译器（`go-sqlite3` 需要 CGO）、Node.js 22、npm 和 curl 后，在项目根目录运行：
 
-```text
-cargo xtask run
-cargo xtask build
+```bash
+(cd web && npm ci --no-audit --no-fund && node build.mjs)
+CGO_ENABLED=1 go build -mod=readonly -trimpath \
+  -ldflags "-X main.version=$(cat VERSION)" -o target/sales-go ./cmd/sales
+target/sales-go --mode demo --port 0 --insecure-http \
+  --db-path "$(mktemp -d "$PWD/target/demo.XXXXXX")/sales.sqlite"
 ```
 
-`run` 先在 `web/` 构建前端，再以 debug 模式启动本地演示，因此 PATH 中的 `node` 必须能正常运行。服务器部署使用 `cargo xtask run --release`：同样先构建前端，再以发布模式构建并启动；`--release` 由 xtask 处理，不会传给程序。打开 [127.0.0.1:3000](http://127.0.0.1:3000)，用 `admin` / `demo-sales-admin` 登录。演示数据默认使用 `data/demo.sqlite`。
+先构建前端和原生 Go 程序。启动后终端会打印实际地址和随机端口，用 `admin` / `demo-sales-admin` 登录。`demo` 模式和独立临时库只用于本地演示，正式环境使用独立数据目录和智邦模式。
 
-CentOS 7 等 glibc 2.17 的旧系统不能运行 Node 18+ 的官方预编译包（需要 glibc 2.28），表现为 `GLIBC_2.28 not found` 或 `CXXABI_1.3.11 not found`，`npm` 也随之失效。改用 Node 官方 unofficial-builds 的 glibc-217 构建（例如 `node-v22.23.1-linux-x64-glibc-217`）即可，前端可在该机器上直接构建。
+版本号只在根目录 `VERSION` 维护。程序 `--version`、页面页脚、发布标签和容器比对都读取同一版本。
 
-`build` 构建前后端，在 `dist/` 输出当前操作系统和架构的 ZIP。用 `cargo xtask build --output 路径` 指定输出目录。发布包包含本机程序和前端资源，解压后可直接启动，智邦模式需要 PATH 中的 curl。
-
-版本发布使用 `vX.Y.Z` Tag（须与 `Cargo.toml` 版本一致），自动构建 `linux/amd64` 最小镜像并同时发布到 GHCR 与 ACR；CI 不部署生产。镜像所需的 Variables/Secrets、运行契约、持久卷、备份与回滚流程见[容器镜像发布与运维交接](docs/container-release.md)，协作与评审流程见[参与开发](CONTRIBUTING.md)。
+版本发布使用 `vX.Y.Z` Tag（须与 `VERSION` 一致），官方 `ubuntu-24.04` Runner 运行 Go 检查并构建 `linux/amd64` 镜像，Tag 同时发布到 GHCR 与 ACR；CI 不部署生产。镜像所需的 Variables/Secrets、运行契约、持久卷、备份与回滚流程见[容器镜像发布与运维交接](docs/container-release.md)，协作与评审流程见[参与开发](CONTRIBUTING.md)。
 
 接入真实智邦并沿用 Windows 试用数据：
 
-```text
-cargo xtask run --mode zhibang --port 3082 --data-root D:/YdSales/live-trial --insecure-http
+```bash
+target/sales-go --mode zhibang --port 3082 --data-root /path/to/live-trial --insecure-http
 ```
 
-命令会提示隐藏输入本地管理员密码。若原试用数据已经保存智邦地址，启动后会读取原设置；也可以在「系统管理 → 智邦设置 → 智邦连接」保存。`ZHIBANG_URL` 必须指向 zhibang-bridge 的服务地址，未配置且数据库中没有已保存地址时服务启动即报错，不会探测网络。其他实例可通过 `--catalog-fields 路径` 提供字段映射。使用 `cargo xtask run --help` 查看全部参数。无人值守运行见 [Windows 部署指南](docs/deployment-windows.md) 和 [Linux 部署指南](docs/deployment.md)。
+命令会提示隐藏输入本地管理员密码，无人值守时使用 `--admin-password-file` 或既有的哈希配置。以 `--data-root` 启动时数据库是 `<目录>/data/sales.sqlite`；显式 `--db-path` 优先于 `SALES_DB_PATH`，两者不能同时给。`ZHIBANG_URL` 必须指向 zhibang-bridge 的服务地址，未配置且数据库中没有已保存地址时服务启动即报错，不会探测网络。其他实例可通过 `--catalog-fields 路径` 提供字段映射。使用 `target/sales-go --help` 查看全部参数。无人值守运行和现场参数见 [Linux 部署指南](docs/deployment.md)。
 
 订单退回后，可在订单详情选择「修改后重新提交」。修改内容会自动更新试算；提交后沿用原单号，修改前的订单快照随本次提交记录保留。
 

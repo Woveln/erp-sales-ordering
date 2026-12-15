@@ -105,6 +105,11 @@ func Run(args []string) error {
 	}
 	defer listener.Close()
 	fmt.Printf("Sales ordering: http://%s\n", listener.Addr())
+	if filename := os.Getenv("SALES_HEALTH_PORT_FILE"); filename != "" {
+		if err = os.WriteFile(filename, []byte(strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)), 0600); err != nil {
+			return err
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	StartShipment(ctx, app)
