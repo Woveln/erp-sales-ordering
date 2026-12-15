@@ -116,3 +116,52 @@ func TestReportManualVectors(t *testing.T) {
 		}
 	}
 }
+
+func TestReportManualImageAccess(t *testing.T) {
+	if _, err := os.Stat("../../web/private/manual/assets.json"); os.IsNotExist(err) {
+		t.Skip("须先构建 web/private")
+	}
+	t.Setenv("SALES_MANUAL_ROOT", "../../web/private")
+	app := App{Web: "../../web/dist", Mode: "demo"}
+	routes := Routes{}
+	reportManualRoutes(&app, routes, app.Public)
+	user := Identity{Admin: true, Username: "admin"}
+	handler := app.Static(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		pattern := "GET /manual/{filename...}"
+		if req.URL.Path == "/api/manual" {
+			pattern = "GET /api/manual"
+		}
+		if err := routes[pattern](writer, req, user); err != nil {
+			t.Fatal(err)
+		}
+	}))
+	get := func(method, path string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		out := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Range", "bytes=0-3")
+		handler.ServeHTTP(out, req)
+		if out.Code != want || out.Header().Get("Cache-Control") != "private, no-store" || out.Header().Get("Vary") != "Cookie" || out.Header().Get("X-Content-Type-Options") != "nosniff" || out.Header().Get("Last-Modified") != "" || out.Header().Get("ETag") != "" {
+			t.Fatal(path, out.Code, out.Header())
+		}
+		return out
+	}
+	var result struct{ Images map[string]string }
+	if err := Decode(get("GET", "/api/manual", 200).Body.Bytes(), &result); err != nil || len(result.Images) == 0 {
+		t.Fatal(err)
+	}
+	for _, path := range result.Images {
+		out := get("GET", path, 200)
+		if out.Header().Get("Content-Type") != "image/png" || !strings.HasPrefix(out.Body.String(), "\x89PNG\r\n\x1a\n") {
+			t.Fatal(path)
+		}
+		if get("HEAD", path, 200).Body.Len() != 0 {
+			t.Fatal(path)
+		}
+		user = Identity{CustomerID: 1, Username: "customer"}
+		if get("GET", path, 403).Body.Len() != 0 {
+			t.Fatal(path)
+		}
+		break
+	}
+}

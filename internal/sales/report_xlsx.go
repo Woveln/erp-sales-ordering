@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -67,6 +68,8 @@ func (book *reportBook) bytes() ([]byte, error) {
 	sheets := ""
 	rels := `<Relationship Id="styles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`
 	types := ""
+	var names []string
+	var formats []string
 	for i, sheet := range book.Sheets {
 		sheetName := fmt.Sprintf("sheet%d.xml", i+1)
 		state := ""
@@ -84,10 +87,19 @@ func (book *reportBook) bytes() ([]byte, error) {
 			return nil, fmt.Errorf("sheet exceeds Excel limits")
 		}
 		widths := ""
-		for i, width := range sheet.Widths {
-			widths += fmt.Sprintf(`<col min="%d" max="%d" width="%.1f" customWidth="1"/>`, i+1, i+1, width)
+		for start := 0; start < len(sheet.Widths); {
+			end := start + 1
+			for end < len(sheet.Widths) && sheet.Widths[end] == sheet.Widths[start] {
+				end++
+			}
+			widths += fmt.Sprintf(`<col min="%d" max="%d" width="%g" customWidth="1"/>`, start+1, end, sheet.Widths[start]+0.7109375)
+			start = end
 		}
-		xmlBody := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="3" topLeftCell="A4" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/>`
+		selected := ""
+		if i == 0 {
+			selected = ` tabSelected="1"`
+		}
+		xmlBody := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"` + selected + `><pane ySplit="3" topLeftCell="A4" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/>`
 		if widths != "" {
 			xmlBody += `<cols>` + widths + `</cols>`
 		}
@@ -100,7 +112,11 @@ func (book *reportBook) bytes() ([]byte, error) {
 		body.WriteString(xmlBody)
 		for index, value := range []string{sheet.Name, sheet.Caption} {
 			row := index + 1
-			fmt.Fprintf(&body, `<row r="%d"><c r="A%d" s="%d" t="inlineStr"><is><t>%s</t></is></c>`, row, row, row, reportEscape(value))
+			height := ""
+			if row == 1 {
+				height = ` ht="26.25" customHeight="1"`
+			}
+			fmt.Fprintf(&body, `<row r="%d"%s><c r="A%d" s="%d" t="inlineStr"><is><t>%s</t></is></c>`, row, height, row, row, reportEscape(value))
 			for col := 1; col <= last; col++ {
 				fmt.Fprintf(&body, `<c r="%s%d" s="%d"/>`, reportLetter(col), row, row)
 			}
@@ -115,21 +131,22 @@ func (book *reportBook) bytes() ([]byte, error) {
 			fmt.Fprintf(&body, `<row r="%d">`, rowIndex+4)
 			for col, cell := range row {
 				ref := reportLetter(col) + strconv.Itoa(rowIndex+4)
-				style := 0
-				switch cell.Kind {
-				case "money":
-					style = 4
-				case "integer":
-					style = 5
-				case "date":
-					style = 6
+				kind := cell.Kind
+				if kind != "money" && kind != "date" {
+					kind = "plain"
 				}
-				if style != 0 {
+				index := slices.Index(formats, kind)
+				if index < 0 {
+					index = len(formats)
+					formats = append(formats, kind)
+				}
+				style := index + 4
+				if cell.Kind == "money" || cell.Kind == "date" || cell.Kind == "integer" {
 					fmt.Fprintf(&body, `<c r="%s" s="%d"><v>%s</v></c>`, ref, style, cell.Value)
 				} else if cell.Value == "" {
-					fmt.Fprintf(&body, `<c r="%s"/>`, ref)
+					fmt.Fprintf(&body, `<c r="%s" s="%d"/>`, ref, style)
 				} else {
-					fmt.Fprintf(&body, `<c r="%s" t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>`, ref, reportEscape(cell.Value))
+					fmt.Fprintf(&body, `<c r="%s" s="%d" t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>`, ref, style, reportEscape(cell.Value))
 				}
 			}
 			body.WriteString(`</row>`)
@@ -137,26 +154,24 @@ func (book *reportBook) bytes() ([]byte, error) {
 		body.WriteString(`</sheetData>`)
 		if sheet.Filter && len(sheet.Headers) > 0 {
 			fmt.Fprintf(&body, `<autoFilter ref="A3:%s%d"/>`, reportLetter(last), len(sheet.Rows)+3)
+			names = append(names, fmt.Sprintf(`<definedName name="_xlnm._FilterDatabase" localSheetId="%d" hidden="1">%s!$A$3:$%s$%d</definedName>`, i, reportEscape(sheet.Name), reportLetter(last), len(sheet.Rows)+3))
 		}
 		fmt.Fprintf(&body, `<mergeCells count="2"><mergeCell ref="A1:%s1"/><mergeCell ref="A2:%s2"/></mergeCells></worksheet>`, reportLetter(last), reportLetter(last))
 		if err := put("xl/worksheets/"+sheetName, body.String()); err != nil {
 			return nil, err
 		}
 	}
-	styles := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="5"><font><sz val="10"/><name val="Microsoft YaHei"/></font><font><b/><sz val="15"/><color rgb="FF1F6659"/><name val="Microsoft YaHei"/></font><font><sz val="10"/><color rgb="FF55675E"/><name val="Microsoft YaHei"/></font><font><b/><sz val="10"/><color rgb="FF214D3F"/><name val="Microsoft YaHei"/></font><font><sz val="10"/><name val="Microsoft YaHei"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE6F1EB"/></patternFill></fill></fills><borders count="2"><border/><border><bottom style="thin"><color rgb="FFE6EBE8"/></bottom></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="7"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="0" fontId="3" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/><xf numFmtId="4" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/><xf numFmtId="1" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/><xf numFmtId="14" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/></cellXfs></styleSheet>`
-	if len(book.Sheets) > 0 && book.Sheets[0].XML != "" {
-		var fills, formats strings.Builder
-		formats.WriteString(`<xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`)
-		for index, color := range []string{"E7E6E6", "DDEBF7", "E2F0D9", "FFF2CC"} {
-			fmt.Fprintf(&fills, `<fill><patternFill patternType="solid"><fgColor rgb="FF%s"/></patternFill></fill>`, color)
-			fmt.Fprintf(&formats, `<xf numFmtId="0" fontId="3" fillId="%d" borderId="0" xfId="0" applyFill="1" applyFont="1" applyAlignment="1"><alignment wrapText="1"/></xf>`, index+3)
-		}
-		styles = strings.NewReplacer(`<fills count="3">`, `<fills count="7">`, `</fills>`, fills.String()+`</fills>`, `<cellXfs count="7">`, `<cellXfs count="12">`, `</cellXfs>`, formats.String()+`</cellXfs>`).Replace(styles)
+	_ = put("xl/styles.xml", reportStyles(len(book.Sheets) > 0 && book.Sheets[0].XML != "", formats))
+	defined := ""
+	if len(names) > 0 {
+		slices.SortFunc(names, func(left, right string) int {
+			return strings.Compare(strings.SplitN(left, ">", 2)[1], strings.SplitN(right, ">", 2)[1])
+		})
+		defined = `<definedNames>` + strings.Join(names, "") + `</definedNames>`
 	}
-	_ = put("xl/styles.xml", styles)
 	_ = put("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>`+types+`</Types>`)
 	_ = put("_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`)
-	_ = put("xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>`+sheets+`</sheets></workbook>`)
+	_ = put("xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr defaultThemeVersion="124226"/><sheets>`+sheets+`</sheets>`+defined+`</workbook>`)
 	_ = put("xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`+rels+`</Relationships>`)
 	if failure != nil {
 		return nil, failure

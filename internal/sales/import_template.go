@@ -7,6 +7,7 @@ import (
 )
 
 const importSheetStart = `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`
+const importPlainSheet = importSheetStart + `<sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15"/>`
 
 func importTemplateRow(row int, values []string, headers bool) string {
 	var body strings.Builder
@@ -23,13 +24,13 @@ func importTemplateRow(row int, values []string, headers bool) string {
 		if headers {
 			switch {
 			case column == 3 || column == 4 || column >= 13 && column <= 18:
-				style = 9
+				style = 3
 			case column >= 5 && column <= 7 || column == 11 || column == 12 || column >= 19:
-				style = 10
+				style = 4
 			case column == 8:
-				style = 11
+				style = 5
 			default:
-				style = 8
+				style = 1
 			}
 		}
 		fmt.Fprintf(&body, `<c r="%s%d" t="inlineStr" s="%d"><is><t>%s</t></is></c>`, reportLetter(column), row, style, reportEscape(value))
@@ -55,23 +56,31 @@ func importTemplateBook(types []string) *reportBook {
 		{"Y", "是,否", false, "可留空；空白沿用现有规则状态，新规则默认启用。"},
 	}
 	var sheet strings.Builder
-	sheet.WriteString(importSheetStart + `<sheetViews><sheetView workbookViewId="0"><pane xSplit="3" ySplit="1" topLeftCell="D2" activePane="bottomRight" state="frozen"/></sheetView></sheetViews><cols><col min="1" max="2" width="24" customWidth="1" style="7"/><col min="3" max="27" width="19" customWidth="1" style="7"/></cols><sheetData>` + importTemplateRow(1, importCombined, true) + `</sheetData>`)
+	sheet.WriteString(importSheetStart + `<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane xSplit="3" ySplit="1" topLeftCell="D2" activePane="bottomRight" state="frozen"/><selection pane="topRight" activeCell="D1" sqref="D1"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/><selection pane="bottomRight"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="2" width="24.7109375" customWidth="1" style="2"/><col min="3" max="27" width="19.7109375" customWidth="1" style="2"/></cols><sheetData>` + importTemplateRow(1, importCombined, true) + `</sheetData>`)
 	count := len(validations)
 	if len(types) > 0 {
 		count++
 	}
 	fmt.Fprintf(&sheet, `<dataValidations count="%d">`, count)
 	for _, validation := range validations {
-		fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="%t" promptTitle="填写说明（允许留空）" prompt="%s" errorTitle="请选择下拉选项" error="请使用下拉选项或清空此格，详细规则见填写说明页。" sqref="%s2:%s1001"><formula1>"%s"</formula1></dataValidation>`, !validation.custom, validation.message, validation.column, validation.column, validation.list)
-	}
-	if len(types) > 0 {
-		fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" promptTitle="返利种类" prompt="按下载时的配置提供选项；留空为正常返利。配置变更后请重新下载，导入以预检时配置为准。" sqref="N2:N1001"><formula1>'返利选项'!$A$1:$A$%d</formula1></dataValidation>`, len(types))
+		if validation.column == "O" && len(types) > 0 {
+			fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" promptTitle="返利种类" prompt="按下载时的配置提供选项；留空为正常返利。配置变更后请重新下载，导入以预检时配置为准。" sqref="N2:N1001"><formula1>'返利选项'!$A$1:$A$%d</formula1></dataValidation>`, len(types))
+		}
+		flag := ` showErrorMessage="1"`
+		if validation.custom {
+			flag = ""
+		}
+		fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1"%s promptTitle="填写说明（允许留空）" prompt="%s" errorTitle="请选择下拉选项" error="请使用下拉选项或清空此格，详细规则见填写说明页。" sqref="%s2:%s1001"><formula1>"%s"</formula1></dataValidation>`, flag, validation.message, validation.column, validation.column, validation.list)
 	}
 	sheet.WriteString(`</dataValidations></worksheet>`)
 	book := &reportBook{Sheets: []reportSheet{{Name: "导入表", XML: sheet.String()}}}
 	add := func(name string, values []string, hidden bool) {
 		var body strings.Builder
-		body.WriteString(importSheetStart + `<cols><col min="1" max="1" width="110" customWidth="1"/></cols><sheetData>`)
+		body.WriteString(importPlainSheet)
+		if !hidden {
+			body.WriteString(`<cols><col min="1" max="1" width="110.7109375" customWidth="1"/></cols>`)
+		}
+		body.WriteString(`<sheetData>`)
 		for index, value := range values {
 			body.WriteString(importTemplateRow(index+1, []string{value}, false))
 		}
@@ -98,7 +107,7 @@ func importTemplateBook(types []string) *reportBook {
 		"上传只转换，不保存规则。须继续预检并确认；覆盖范围、单位、档位和日期以原有CSV预检结果为准。",
 		"虚构示例页仅说明填法，不会被导入。请勿将模拟名称当作真实档案。",
 	}, false)
-	example := importSheetStart + `<cols><col min="1" max="27" width="19" customWidth="1"/></cols><sheetData>` + importTemplateRow(1, importCombined, false) + importTemplateRow(2, []string{"虚构甲商贸", "虚构点心", "包", "1.25", "", "10", "1", "默认单位", "0.50", "00001", "00002"}, false) + importTemplateRow(3, []string{"虚构乙商贸", "虚构点心", "件", "", "2.5", "", "", "", "0", "00003"}, false) + `</sheetData></worksheet>`
+	example := importPlainSheet + `<cols><col min="1" max="27" width="19.7109375" customWidth="1"/></cols><sheetData>` + importTemplateRow(1, importCombined, false) + importTemplateRow(2, []string{"虚构甲商贸", "虚构点心", "包", "1.25", "", "10", "1", "默认单位", "0.50", "00001", "00002"}, false) + importTemplateRow(3, []string{"虚构乙商贸", "虚构点心", "件", "", "2.5", "", "", "", "0", "00003"}, false) + `</sheetData></worksheet>`
 	book.Sheets = append(book.Sheets, reportSheet{Name: "虚构示例（不导入）", XML: example})
 	return book
 }
