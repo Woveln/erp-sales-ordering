@@ -318,9 +318,9 @@ export function combinedReviewRows(preview, excel = false) {
           note: `${scope} · ${change.replaces_entire_group ? '作用于整个搭赠组。' : '按单位与买入量合并，保留未涉及档位。'}${lines}` })
       } else if (change.kind === 'freight') {
         cells.freight = yuan(after?.unit_cents)
-        policyScopes.freight = '客户商品共用'
+        policyScopes.freight = `${unit || '销售单位'}（${after?.unit_id ?? '待核对'}）`
         detail.push({ label: '每单位运费', before: before ? yuan(before.unit_cents) : '无现有规则',
-          after: cells.freight, note: `客户商品共用，各销售单位采用同一运费。${lines}` })
+          after: cells.freight, note: `仅适用${policyScopes.freight}。${lines}` })
       }
     }
     const actions = [...new Set(changes.map(change => change.action))]
@@ -345,7 +345,7 @@ export function CustomerPolicyImportReview({ preview, excel = false, rows = comb
             : '服务未返回确认凭证，请重新预检。'}
     </p>
     <PolicyImportIssues pasted excel={excel} issues={issues.filter(issue => !displayed.has(issue.line))} />
-    <p className="muted policy-import-summary">共核对 {preview.count} 个规则坐标 · 新增 {preview.created} · 覆盖 {preview.overwritten} · 未变 {preview.unchanged}。搭赠按组、运费按客户商品计数。</p>
+    <p className="muted policy-import-summary">共核对 {preview.count} 个规则坐标 · 新增 {preview.created} · 覆盖 {preview.overwritten} · 未变 {preview.unchanged}。搭赠按组、运费按客户、商品和销售单位计数。</p>
     <section className="policy-import-review-section">
       <div className="policy-import-table-head"><h3>预检明细</h3>
         <p className="muted">{excel ? '行号对应 Excel「导入表」，包含第 1 行表头和空行。错误按该行及提示的列名修正。' : '行号包含 CSV 表头。'}整类未填写时显示 —，原规则保留。<span className="policy-import-scroll-hint">横向滑动可查看所有列。</span></p></div>

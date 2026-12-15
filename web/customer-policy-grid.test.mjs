@@ -5,7 +5,44 @@ import { changeGiftTierQuantity, changeQuickGift, changeQuickRebate, changeQuick
 import { createPolicyActionGuard, diffPolicy, policyDraft, policySnapshot, reconcilePolicy } from './src/policy-editor-state.js'
 
 const product = { id: '2', label: '商品 A' }
-const blank = policySnapshot({ freight: null })
+const blank = policySnapshot({ freight: {} })
+const rate = (unit_cents, unit_id = 368, revision = 1) => ({ customer_id: 1, product_id: 2, unit_id, unit_cents, revision })
+const newRate = unit_cents => ({ unit_id: 368, expected_revision: null, expected_unit_cents: null, unit_cents })
+
+test('包与件分别保存，逆序回执按单位匹配，二次修改只提交该单位的最新版本', async () => {
+  const writes = []
+  const row = createCustomerPolicyRow({ customerId: '1', product, baseline: blank, api: async (path, body) => {
+    writes.push(body.freights)
+    return { customer_id: 1, product_id: 2, rebates: [], freights: writes.length === 1 ? [rate(9, 369), rate(180)] : [rate(0, 369, 2)] }
+  } })
+  row.edit(next => ({ ...next, freight: { 368: '1.80', 369: '0.09' } }))
+  assert.equal(await row.save(), true)
+  assert.deepEqual(writes[0], [newRate(180), { ...newRate(9), unit_id: 369 }])
+  assert.deepEqual(row.getSnapshot().draft.freight, { 368: '1.80', 369: '0.09' })
+  row.edit(next => ({ ...next, freight: { ...next.freight, 369: '0' } }))
+  assert.equal(await row.save(), true)
+  assert.deepEqual(writes[1], [{ unit_id: 369, expected_revision: 1, expected_unit_cents: 9, unit_cents: 0 }])
+  const { baseline, draft } = row.getSnapshot()
+  assert.deepEqual(draft.freight, { 368: '1.80', 369: '0.00' })
+  assert.deepEqual(productUnitRows(baseline, draft, [], null).map(unit => unit.id), ['368', '369'])
+  assert.equal(rowIsDirty(row), false)
+})
+
+test('运费回执错单位、错版本、错商品、漏项和重复均保留输入并重读所有单位', async () => {
+  for (const freights of [[rate(9, 369)], [rate(9)], [{ ...rate(9, 368, 2), product_id: 1 }], [], [rate(9), rate(9)]]) {
+    const row = createCustomerPolicyRow({ customerId: '1', product, baseline: policySnapshot({ freight: { 368: rate(180) } }),
+      api: async (path, body) => {
+        if (body) return { customer_id: 1, product_id: 2, rebates: [], freights }
+        if (!path.includes('/freight?')) return []
+        return path.includes('offset=0') ? { rates: [rate(180)], next_offset: 1 } : { rates: [rate(25, 369)] }
+      } })
+    row.edit(next => ({ ...next, freight: { 368: '0.09' } }))
+    assert.equal(await row.save(), false)
+    assert.equal(row.getSnapshot().phase, 'conflict')
+    row.adopt()
+    assert.deepEqual(row.getSnapshot().draft.freight, { 368: '0.09', 369: '0.25' })
+  }
+})
 const rebate = (overrides = {}) => ({ id: 1, version: 1, updated_at: '2026-12-01T10:00:00+08:00',
   customer_id: 1, product_id: 2, type_id: 1, unit_id: null, rate_bps: 250, enabled: true, ...overrides })
 const gift = (overrides = {}) => ({ id: 2, version: 1, enabled: true, customer_id: 1, product_id: 2,
@@ -24,20 +61,20 @@ test('客户清单批量汇总指定返利、搭赠、分页运费与备注，�
       rebate({ customer_id: 9, product_id: 4 })]
     if (path.includes('gift-rules')) return [gift({ product_id: 3 })]
     if (path === '/admin/customer-policies/1') return [remark({ product_id: 6 })]
-    if (path.includes('offset=0')) return { rates: [{ customer_id: 1, product_id: 2, unit_cents: 125 }], next_offset: 50 }
-    return { rates: [{ customer_id: 1, product_id: 5, product_code: 'P05', unit_cents: 0 }], next_offset: null }
+    if (path.includes('offset=0')) return { rates: [rate(125)], next_offset: 50 }
+    return { rates: [{ customer_id: 1, product_id: 5, product_code: 'P05', unit_id: 368, revision: 1, unit_cents: 0 }], next_offset: null }
   }, '1', signal)
   assert.deepEqual([...rows.keys()], ['2', '3', '5', '6'])
   assert.deepEqual(rows.get('2').baseline.rebates.map(rule => rule.unit_id), [null, 6, 7])
-  assert.equal(rows.get('2').baseline.freight, 125)
+  assert.equal(rows.get('2').baseline.freight[368].unit_cents, 125)
   assert.equal(rows.get('3').baseline.gift.id, 2)
-  assert.equal(rows.get('3').baseline.freight, null)
-  assert.equal(rows.get('5').baseline.freight, 0)
+  assert.deepEqual(rows.get('3').baseline.freight, {})
+  assert.equal(rows.get('5').baseline.freight[368].unit_cents, 0)
   assert.equal(rows.get('5').product.code, 'P05')
   assert.equal(rows.get('6').baseline.remark.remark, '按季度结算')
   assert.deepEqual(rows.get('6').baseline.rebates, [])
   assert.equal(rows.get('6').baseline.gift, null)
-  assert.equal(rows.get('6').baseline.freight, null)
+  assert.deepEqual(rows.get('6').baseline.freight, {})
   assert.equal(paths.length, 5)
   assert.ok(paths.filter(path => path.includes('freight')).every(path => path.includes('customer_id=1')))
 })
@@ -75,7 +112,7 @@ test('单位档案只采用实际字典和默认 ID，异常时仍按旧坐标�
 })
 
 test('整商品一次写入多个单位、跨单位搭赠和共用字段，按坐标回读并可只删指定单位', async () => {
-  const baseline = policySnapshot({ rebates: [rebate()], freight: null, remark: null })
+  const baseline = policySnapshot({ rebates: [rebate()], freight: {}, remark: null })
   const writes = []
   const row = createCustomerPolicyRow({ customerId: '1', product, baseline, api: async (_path, body) => {
     writes.push(body)
@@ -83,7 +120,7 @@ test('整商品一次写入多个单位、跨单位搭赠和共用字段，按�
       rebates: [...body.rebates].reverse().map((op, index) => ({ type_id: op.type_id, unit_id: op.unit_id,
         rule: op.op === 'delete' ? null : rebate({ id: index + 2, unit_id: op.unit_id, ...op.value }) })),
       ...(body.gift && { gift: gift(body.gift.value) }),
-      ...(body.freight && { freight: { unit_cents: body.freight.unit_cents } }),
+      ...(body.freights && { freights: body.freights.map(op => rate(op.unit_cents, op.unit_id)) }),
       ...(body.remark && { remark: remark({ remark: body.remark.text }) }) }
   } })
   row.edit(draft => changeQuickRebate(draft, baseline, '6', '2'))
@@ -92,17 +129,17 @@ test('整商品一次写入多个单位、跨单位搭赠和共用字段，按�
   row.edit(draft => changeQuickGift(draft, baseline, product, '6', 'buy_quantity', '10'))
   row.edit(draft => changeQuickGift(draft, baseline, product, '6', 'gift_quantity', '2'))
   row.edit(draft => changeQuickGift(draft, baseline, product, '6', 'gift_unit_id', '7'))
-  row.edit(draft => ({ ...draft, freight: { value: '1.25' }, remark: '模拟备注' }))
+  row.edit(draft => ({ ...draft, freight: { 368: '1.25' }, remark: '模拟备注' }))
   assert.equal(await row.save(), true)
   const committed = row.getSnapshot()
   assert.equal(committed.notice, '设置已保存')
   assert.deepEqual(writes[0].rebates.map(op => [op.unit_id, op.value.per_unit_cents, op.value.rate_bps]), [[6, 200, 0], [7, null, 350]])
   assert.deepEqual(committed.baseline.rebates.map(rule => rule.unit_id), [null, 7, 6])
   assert.equal(committed.baseline.rebates[0].rate_bps, 250)
-  assert.equal(committed.baseline.freight, 125)
+  assert.equal(committed.baseline.freight[368].unit_cents, 125)
   assert.equal(committed.baseline.remark.remark, '模拟备注')
   assert.equal(rowIsDirty(row), false)
-  assert.deepEqual(productUnitRows(committed.baseline, committed.draft, ['6', '6'], '7').map(unit => unit.id), ['6', '', '7'])
+  assert.deepEqual(productUnitRows(committed.baseline, committed.draft, ['6', '6'], '7').map(unit => unit.id), ['6', '368', '', '7'])
   row.edit(draft => ({ ...draft, rebates: draft.rebates.filter(rule => rule.unit_id !== '7') }))
   assert.equal(quickRebate(row.getSnapshot().draft, committed.baseline, '7'), null)
   assert.equal(await row.save(), true)
@@ -176,17 +213,17 @@ test('清空最后一档新增搭赠恢复未设置，只保存同商品其他�
   const requests = []
   const row = createCustomerPolicyRow({ customerId: '1', product, baseline: blank, api: async (_path, body) => {
     requests.push(body)
-    return { customer_id: 1, product_id: 2, rebates: [], freight: { unit_cents: 100 } }
+    return { customer_id: 1, product_id: 2, rebates: [], freights: [rate(100)] }
   } })
   row.edit(next => changeQuickGift(next, blank, product, '6', 'buy_quantity', '5'))
   assert.equal(row.getSnapshot().draft.gift.state, 'present')
-  row.edit(next => ({ ...next, freight: { value: '1' } }))
+  row.edit(next => ({ ...next, freight: { 368: '1' } }))
   row.edit(next => changeQuickGift(next, blank, product, '6', 'buy_quantity', ''))
   assert.deepEqual(row.getSnapshot().draft.gift, policyDraft(blank).gift)
   assert.equal(quickGift(row.getSnapshot().draft, blank, product.id, '6').buy_quantity, '')
   assert.deepEqual(diffPolicy(blank, row.getSnapshot().draft).errors, {})
   assert.equal(await row.save(), true)
-  assert.deepEqual(requests, [{ product_id: 2, freight: { expected_unit_cents: null, unit_cents: 100 } }])
+  assert.deepEqual(requests, [{ product_id: 2, freights: [newRate(100)] }])
   assert.equal(row.getSnapshot().baseline.gift, null)
 })
 
@@ -224,15 +261,15 @@ test('常用输入可新增同品搭赠和显式零返利；删除与清空分�
   draft = changeQuickGift(draft, blank, product, '6', 'buy_quantity', '12')
   draft = changeQuickGift(draft, blank, product, '6', 'gift_quantity', '2')
   draft = changeQuickGift(draft, blank, product, '6', 'gift_unit_id', '7')
-  draft.freight.value = '0'
+  draft.freight[368] = '0'
   const { body } = diffPolicy(blank, draft)
   assert.equal(body.rebates[0].value.rate_bps, 0)
   assert.equal(body.rebates[0].value.per_unit_cents, 0)
   assert.equal(body.rebates[0].unit_id, 6)
   assert.deepEqual(body.gift.value.tiers[0], { buy_quantity: 12, buy_unit_id: 6, gift_product_id: 2,
     gift_unit_id: 7, gift_quantity: 2, label: '买12送2', repeat: false, max_uses: null })
-  assert.deepEqual(body.freight, { expected_unit_cents: null, unit_cents: 0 })
-  const saved = policySnapshot({ rebates: [rebate()], gift: gift(), freight: 0 })
+  assert.deepEqual(body.freights, [newRate(0)])
+  const saved = policySnapshot({ rebates: [rebate()], gift: gift(), freight: { 368: rate(0) } })
   const cleared = changeQuickRebate(policyDraft(saved), saved, '', '')
   assert.equal(diffPolicy(saved, cleared).body.rebates[0].op, 'save')
   assert.match(diffPolicy(saved, cleared).errors['draft:saved-1'], /数字/)
@@ -241,8 +278,8 @@ test('常用输入可新增同品搭赠和显式零返利；删除与清空分�
   removed.gift.state = 'deleted'
   assert.equal(diffPolicy(saved, removed).body.rebates[0].op, 'delete')
   assert.equal(diffPolicy(saved, removed).body.gift.op, 'delete')
-  removed.freight.value = ''
-  assert.equal(diffPolicy(saved, removed).body.freight, undefined)
+  removed.freight[368] = ''
+  assert.equal(diffPolicy(saved, removed).body.freights, undefined)
   const custom = policySnapshot({ gift: gift({ tiers: [{ ...gift().tiers[0], label: '常规搭赠' }] }) })
   const updated = changeQuickGift(policyDraft(custom), custom, product, '', 'gift_quantity', '3')
   assert.deepEqual(diffPolicy(custom, updated).body.gift.value.tiers[0], { buy_quantity: 10, buy_unit_id: null,
@@ -256,7 +293,7 @@ test('组合返利、拆分/多档/异品、停用或有效期及阻断规则交
     assert.equal(quickRebate(draft, snapshot, ''), null)
     assert.equal(changeQuickRebate(draft, snapshot, '', '2'), draft)
     assert.equal(changeQuickRebateMethod(draft, snapshot, '', 'unit'), draft)
-    assert.equal(diffPolicy(snapshot, { ...draft, freight: { value: '1' } }).body.rebates, undefined)
+    assert.equal(diffPolicy(snapshot, { ...draft, freight: { 368: '1' } }).body.rebates, undefined)
   }
   const tier = gift().tiers[0]
   for (const rule of [gift({ no_auto_gift: true }), gift({ enabled: false }), gift({ starts_on: '2026-01-01' }),
@@ -305,7 +342,7 @@ test('切换方式清空原数值，空白默认不随搭赠或运费写入，�
   const requests = []
   const row = createCustomerPolicyRow({ customerId: '1', product, baseline: blank, api: async (_path, body) => {
     requests.push(body)
-    return { customer_id: 1, product_id: 2, rebates: [], freight: { unit_cents: 250 },
+    return { customer_id: 1, product_id: 2, rebates: [], freights: [rate(250)],
       gift: gift({ tiers: body.gift.value.tiers }) }
   } })
   assert.equal(quickRebate(row.getSnapshot().draft, blank, '6').method, 'unit')
@@ -323,16 +360,16 @@ test('切换方式清空原数值，空白默认不随搭赠或运费写入，�
     next = changeQuickGift(next, blank, product, '6', 'buy_quantity', '10')
     next = changeQuickGift(next, blank, product, '6', 'gift_quantity', '2')
     next.gift.form.tiers[0] = changeGiftTierQuantity(next.gift.form.tiers[0], 'buy_quantity', '20')
-    next.freight.value = '2.50'
+    next.freight[368] = '2.50'
     return next
   })
   assert.equal(await row.save(), true)
-  assert.deepEqual(requests, [{ product_id: 2, freight: { expected_unit_cents: null, unit_cents: 250 },
+  assert.deepEqual(requests, [{ product_id: 2, freights: [newRate(250)],
     gift: { op: 'save', expected: null, value: { no_auto_gift: false, enabled: true, starts_on: null, ends_on: null,
       tiers: [{ buy_quantity: 20, buy_unit_id: 6, gift_product_id: 2, gift_unit_id: null,
         gift_quantity: 2, label: '买20送2', repeat: false, max_uses: null }] } } }])
   assert.equal(quickRebate(row.getSnapshot().draft, row.getSnapshot().baseline, '6').method, 'rate')
-  const saved = policySnapshot({ rebates: [rebate()], freight: null })
+  const saved = policySnapshot({ rebates: [rebate()], freight: {} })
   const old = policyDraft(saved)
   assert.equal(quickRebate(old, saved, '').method, 'rate')
   assert.equal(quickRebate(old, saved, '').value, '2.5')
@@ -390,12 +427,12 @@ test('详情新增的全部单位与非默认单位分别保留坐标、方式�
 })
 
 test('非法数字阻止组合保存，含已存零返利时也保留原输入', async () => {
-  const saved = policySnapshot({ rebates: [rebate({ rate_bps: 0 })], freight: null })
+  const saved = policySnapshot({ rebates: [rebate({ rate_bps: 0 })], freight: {} })
   const requests = []
   const row = createCustomerPolicyRow({ customerId: '1', product, baseline: saved,
     api: async (_path, body) => requests.push(body) })
   for (const value of ['0x10', '0.001', '1e1']) {
-    row.edit(next => ({ ...changeQuickRebate(next, saved, '', value), freight: { value: '2' } }))
+    row.edit(next => ({ ...changeQuickRebate(next, saved, '', value), freight: { 368: '2' } }))
     assert.equal(await row.save(), false)
     assert.match(row.getSnapshot().errors['draft:saved-1'], /最多两位小数/)
     assert.equal(row.getSnapshot().draft.rebates[0].value, value)
@@ -410,7 +447,7 @@ test('已保存的详情返利与重开后添加的两条草稿分开，移除�
     requests.push(body)
     return { customer_id: 1, product_id: 2,
       rebates: body.rebates?.map(rule => ({ ...rule, rule: rebate(rule.value) })) ?? [],
-      ...(body.freight && { freight: { unit_cents: body.freight.unit_cents } }) }
+      ...(body.freights && { freights: body.freights.map(op => rate(op.unit_cents, op.unit_id)) }) }
   } })
   row.edit(next => ({ ...next, rebates: [{ ...newProductRebate(next, 1), value: '2' }] }))
   assert.equal(await row.save(), true)
@@ -419,16 +456,16 @@ test('已保存的详情返利与重开后添加的两条草稿分开，移除�
     next.rebates.push(newProductRebate(next, 3))
     assert.equal(new Set(next.rebates.map(rule => rule.uid)).size, 3)
     next.rebates = next.rebates.filter(rule => rule.uid !== next.rebates[1].uid && rule.uid !== next.rebates[2].uid)
-    next.freight.value = '1'
+    next.freight[368] = '1'
     return next
   })
   assert.equal(await row.save(), true)
-  assert.deepEqual(requests[1], { product_id: 2, freight: { expected_unit_cents: null, unit_cents: 100 } })
+  assert.deepEqual(requests[1], { product_id: 2, freights: [newRate(100)] })
   assert.equal(row.getSnapshot().baseline.rebates[0].per_unit_cents, 200)
 })
 
 test('冲突只重读本行；采用最新值后，未修改的规则不进入重试', async () => {
-  const original = policySnapshot({ rebates: [rebate()], gift: gift(), freight: null })
+  const original = policySnapshot({ rebates: [rebate()], gift: gift(), freight: {} })
   const latest = rebate({ version: 2, rate_bps: 350 })
   const writes = []
   const row = createCustomerPolicyRow({ customerId: '1', product, baseline: original, api: async (path, body) => {
@@ -441,26 +478,26 @@ test('冲突只重读本行；采用最新值后，未修改的规则不进入�
     if (path.includes('gift-rules')) return [gift({ version: 3, no_auto_gift: true, tiers: [] })]
     if (path === '/admin/customer-policies/1?product_id=2') return []
     assert.match(path, /customer_id=1&product_id=2/)
-    return { rates: [{ customer_id: 1, product_id: 2, unit_cents: 0 }] }
+    return { rates: [rate(0)] }
   } })
   row.edit(draft => changeQuickRebate(draft, original, '', '4.75'))
   assert.equal(await row.save(), false)
   assert.equal(row.getSnapshot().phase, 'conflict')
   assert.equal(row.getSnapshot().draft.rebates[0].value, '4.75')
   row.adopt()
-  assert.equal(row.getSnapshot().draft.freight.value, '0.00')
+  assert.equal(row.getSnapshot().draft.freight[368], '0.00')
   assert.equal(row.getSnapshot().draft.gift.form.no_auto_gift, true)
   assert.equal(await row.save(), true)
   assert.equal(writes[1].rebates[0].expected.version, 2)
   assert.equal(writes[1].gift, undefined)
-  assert.equal(writes[1].freight, undefined)
+  assert.equal(writes[1].freights, undefined)
 })
 
 test('备注可独立保存和清空，回填权威版本，同行保存锁住输入并保留另一行草稿', async () => {
   const writes = []
   let release
   const pending = new Promise(resolve => { release = resolve })
-  const baseline = policySnapshot({ remark: null, freight: null })
+  const baseline = policySnapshot({ remark: null, freight: {} })
   const row = createCustomerPolicyRow({ customerId: '1', product, baseline, api: async (path, body, method, options) => {
     assert.equal(path, '/admin/customer-policies/1')
     assert.equal(method, 'PUT')
@@ -498,26 +535,26 @@ test('备注可独立保存和清空，回填权威版本，同行保存锁住�
 })
 
 test('备注版本冲突读取同一坐标，采用最新基线前禁止重试并保留清空意图', async () => {
-  const baseline = policySnapshot({ remark: remark(), freight: null })
+  const baseline = policySnapshot({ remark: remark(), freight: {} })
   const latest = remark({ remark: '服务端更新', version: 'v2' })
   const writes = []
   const row = createCustomerPolicyRow({ customerId: '1', product, baseline, api: async (path, body) => {
     if (body) {
       writes.push(body)
       if (writes.length === 1) throw Object.assign(new Error('备注版本冲突'), { status: 409, path: 'remark' })
-      return { customer_id: 1, product_id: 2, rebates: [], remark: null, freight: { unit_cents: 100 } }
+      return { customer_id: 1, product_id: 2, rebates: [], remark: null, freights: [rate(100)] }
     }
     if (path === '/admin/customer-policies/1?product_id=2') return [latest]
     if (path.includes('/admin/freight?')) return { rates: [] }
     return []
   } })
-  row.edit(next => ({ ...next, remark: '', freight: { value: '1' } }))
+  row.edit(next => ({ ...next, remark: '', freight: { 368: '1' } }))
   assert.equal(await row.save(), false)
   const conflict = row.getSnapshot()
   assert.equal(conflict.phase, 'conflict')
   assert.deepEqual(conflict.latest.remark, latest)
   assert.equal(conflict.draft.remark, '')
-  assert.equal(conflict.draft.freight.value, '1')
+  assert.equal(conflict.draft.freight[368], '1')
   const [difference] = reconcilePolicy(conflict.baseline, conflict.draft, conflict.latest).items.filter(item => item.key === 'remark')
   assert.equal(difference.kind, 'conflict')
   assert.equal(difference.S, '服务端更新')
@@ -526,17 +563,17 @@ test('备注版本冲突读取同一坐标，采用最新基线前禁止重试�
   row.adopt()
   assert.equal(await row.save(), true)
   assert.deepEqual(writes, ['v1', 'v2'].map(expected_version =>
-    ({ product_id: 2, remark: { expected_version, text: null }, freight: { expected_unit_cents: null, unit_cents: 100 } })))
+    ({ product_id: 2, remark: { expected_version, text: null }, freights: [newRate(100)] })))
 })
 
 test('备注按修剪后的 UTF-16 单元校验，超长时保留原文并阻止整行写入', async () => {
-  const baseline = policySnapshot({ remark: null, freight: null })
+  const baseline = policySnapshot({ remark: null, freight: {} })
   const draft = { ...policyDraft(baseline), remark: ' ' + '😀'.repeat(100) + ' ' }
   assert.deepEqual(diffPolicy(baseline, draft).errors, {})
   assert.equal(diffPolicy(baseline, draft).body.remark.text.length, 200)
   assert.equal(diffPolicy(baseline, { ...draft, remark: '  ' }).body.remark, undefined)
   const row = createCustomerPolicyRow({ customerId: '1', product, baseline, api: async () => assert.fail('无效备注不能提交') })
-  row.edit(next => ({ ...next, remark: draft.remark + '字', freight: { value: '1' } }))
+  row.edit(next => ({ ...next, remark: draft.remark + '字', freight: { 368: '1' } }))
   assert.equal(await row.save(), false)
   assert.match(row.getSnapshot().errors.remark, /200 个 UTF-16/)
   assert.equal(row.getSnapshot().draft.remark, draft.remark + '字')

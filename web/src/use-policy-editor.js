@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { POLICY_ACCESS } from './session-refresh.js'
+import { isFreightRule } from './freight-records.js'
 import { createPolicyEditor, diffPolicy, policySnapshot } from './policy-editor-state.js'
 
 export function isPolicyRemark(row, customerId, productId = null) {
@@ -17,19 +18,39 @@ export async function readPolicyRemarks(api, customerId, productId, signal) {
   return remarks
 }
 
+export async function readPolicyFreight(api, customerId, productId, signal) {
+  const rates = [], seen = new Set()
+  let offset = 0
+  do {
+    const query = new URLSearchParams({ customer_id: customerId, ...(productId != null && { product_id: productId }), offset })
+    const page = await api('/admin/freight?' + query, undefined, 'GET', { ...POLICY_ACCESS, signal })
+    if (signal?.aborted || !Array.isArray(page?.rates) || (page.next_offset != null &&
+      (!Number.isSafeInteger(page.next_offset) || page.next_offset <= offset))) throw new Error('运费清单读取结果不完整，请重试。')
+    for (const rate of page.rates) {
+      const key = `${rate?.product_id}/${rate?.unit_id}`
+      if (!isFreightRule(rate) || String(rate.customer_id) !== String(customerId) || seen.has(key) ||
+        (productId != null && String(rate.product_id) !== String(productId))) throw new Error('运费清单读取结果不完整或坐标不匹配，请重试。')
+      seen.add(key)
+      rates.push(rate)
+    }
+    offset = page.next_offset
+  } while (offset != null)
+  return rates
+}
+
 /** One read publishes one complete snapshot; auxiliary source lists cannot hydrate editors. */
 export async function readPolicySnapshot(api, customerId, productId, { signal } = {}) {
   const options = { ...POLICY_ACCESS, signal }
   const all = productId == null
   const rebates = api('/admin/rebate-rules?scope=' + (all ? 'customer_all' : 'customer_product'), undefined, 'GET', options)
   const gifts = all ? Promise.resolve([]) : api('/admin/gift-rules?scope=customer', undefined, 'GET', options)
-  const freight = all ? Promise.resolve(null) : api('/admin/freight?' + new URLSearchParams({ customer_id: customerId, product_id: productId }), undefined, 'GET', options)
+  const freight = all ? [] : readPolicyFreight(api, customerId, productId, signal)
   const [rows, giftRows, rates, remarks] = await Promise.all([rebates, gifts, freight,
     all ? [] : readPolicyRemarks(api, customerId, productId, signal)])
-  if (!Array.isArray(rows) || !Array.isArray(giftRows) || (!all && !Array.isArray(rates?.rates))) throw new Error('规则读取结果不完整，请重试。')
+  if (!Array.isArray(rows) || !Array.isArray(giftRows)) throw new Error('规则读取结果不完整，请重试。')
   const matches = row => String(row.customer_id) === String(customerId) && (all || String(row.product_id) === String(productId))
   return policySnapshot({ rebates: rows.filter(matches), gift: giftRows.find(matches) ?? null,
-    freight: all ? undefined : rates.rates.find(row => matches(row))?.unit_cents ?? null,
+    freight: all ? undefined : Object.fromEntries(rates.map(rate => [rate.unit_id, rate])),
     remark: all ? undefined : remarks[0] ?? null })
 }
 

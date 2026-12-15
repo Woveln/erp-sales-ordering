@@ -89,7 +89,7 @@ export function policySnapshot({ rebates = [], gift = null, freight = undefined,
 export function policyDraft(snapshot) {
   return { rebates: snapshot.rebates.map(rule => rebateForm(rule)),
     gift: { state: snapshot.gift ? 'present' : 'absent', form: giftForm(snapshot.gift) },
-    freight: { value: snapshot.freight == null ? '' : (snapshot.freight / 100).toFixed(2) },
+    freight: Object.fromEntries(Object.entries(snapshot.freight ?? {}).map(([unit, rate]) => [unit, (rate.unit_cents / 100).toFixed(2)])),
     ...(snapshot.remark !== undefined && { remark: snapshot.remark?.remark ?? '' }) }
 }
 
@@ -127,20 +127,24 @@ export function diffPolicy(baseline, draft) {
     const value = giftValue(draft.gift.form)
     if (!same(normalizedGiftValue(value), giftRuleValue(baseline.gift))) gift = { op: 'save', expected: stamp(baseline.gift), value }
   }
-  const raw = String(draft.freight.value ?? '').trim(), cents = moneyCents(raw)
-  let freight
-  if (raw && baseline.freight === undefined) errors.freight = '运费基线尚未读取成功，请重试后再保存。'
-  else if (Number.isNaN(cents)) errors.freight = '请填写最多两位小数的每单位运费。'
-  else if (cents !== null && cents > 1_000_000) errors.freight = '每单位运费须为 0 至 10000 元。'
-  else if (cents !== null && cents !== baseline.freight) freight = { expected_unit_cents: baseline.freight, unit_cents: cents }
-  if (!raw && baseline.freight != null) rawDirty = true
+  const freights = []
+  for (const [unit, raw] of Object.entries(draft.freight)) {
+    const key = 'freight:' + unit, old = baseline.freight?.[unit], cents = moneyCents(raw)
+    if (cents === null) { if (old) rawDirty = true; continue }
+    if (baseline.freight === undefined) errors[key] = '运费基线尚未读取成功，请重试后再保存。'
+    else if (!/^[1-9]\d*$/.test(unit) || !Number.isSafeInteger(Number(unit))) errors[key] = '请选择有效的销售单位。'
+    else if (Number.isNaN(cents)) errors[key] = '请填写最多两位小数的每单位运费。'
+    else if (cents > 1_000_000) errors[key] = '每单位运费须为 0 至 10000 元。'
+    else if (cents !== old?.unit_cents) freights.push({ unit_id: Number(unit), expected_revision: old?.revision ?? null,
+      expected_unit_cents: old?.unit_cents ?? null, unit_cents: cents })
+  }
   let remark
   if (baseline.remark !== undefined) {
     const text = remarkText(draft.remark)
     if ((text?.length ?? 0) > 200) errors.remark = '备注最多 200 个 UTF-16 单元，部分字符（如表情）占两个。'
     if (text !== (baseline.remark?.remark ?? null)) remark = { expected_version: baseline.remark?.version ?? null, text }
   }
-  const body = { ...(rebates.length ? { rebates } : {}), ...(gift ? { gift } : {}), ...(freight ? { freight } : {}),
+  const body = { ...(rebates.length ? { rebates } : {}), ...(gift ? { gift } : {}), ...(freights.length ? { freights } : {}),
     ...(remark ? { remark } : {}) }
   const empty = !Object.keys(body).length
   return { body, targets, errors, empty, dirty: rawDirty || !empty || !!Object.keys(errors).length }
@@ -211,12 +215,14 @@ export function reconcilePolicy(B, D, S) {
       items.push(describe('gift', merged.conflicts.length ? 'conflict' : 'pending', bv, dv, sv, merged.conflicts))
     }
   }
-  const cents = moneyCents(D.freight.value)
-  if ((cents !== null && cents !== B.freight) || (!String(D.freight.value).trim() && B.freight != null)) {
-    if (cents === S.freight) items.push(describe('freight', 'saved', B.freight, cents, S.freight))
+  for (const [unit, raw] of Object.entries(D.freight)) {
+    const key = 'freight:' + unit, old = B.freight?.[unit], latestRate = S.freight?.[unit]
+    const cents = moneyCents(raw), before = old?.unit_cents ?? null, after = latestRate?.unit_cents ?? null
+    if (cents === before || cents === null) continue
+    if (cents === after) items.push(describe(key, 'saved', before, cents, after))
     else {
-      draft.freight = copy(D.freight)
-      items.push(describe('freight', S.freight === B.freight ? 'pending' : 'conflict', B.freight, cents, S.freight))
+      draft.freight[unit] = raw
+      items.push(describe(key, latestRate?.revision === old?.revision && before === after ? 'pending' : 'conflict', before, cents, after))
     }
   }
   const originalRemark = B.remark?.remark ?? null, localRemark = remarkText(D.remark), latestRemark = S.remark?.remark ?? null
@@ -281,9 +287,9 @@ export function policyEditorReducer(state, action) {
       baseline.gift = action.response.gift
       draft.gift = { state: baseline.gift ? 'present' : 'absent', form: giftForm(baseline.gift) }
     }
-    if (action.response.freight) {
-      baseline.freight = action.response.freight.unit_cents ?? null
-      draft.freight = policyDraft(baseline).freight
+    for (const rate of action.response.freights ?? []) {
+      baseline.freight[rate.unit_id] = rate
+      draft.freight[rate.unit_id] = (rate.unit_cents / 100).toFixed(2)
     }
     if (Object.prototype.hasOwnProperty.call(action.response, 'remark')) {
       baseline.remark = action.response.remark
@@ -338,7 +344,9 @@ export function createPolicyEditor({ contextKey, read, write, validate = () => (
       } else {
         const target = /^rebates\.(\d+)$/.exec(error.path ?? '')
         const row = target ? frozen.targets[Number(target[1])] : null
-        const key = row ? row.kind === 'draft' ? 'draft:' + row.uid : 'deleted:' + row.id : error.path || 'server'
+        const freight = /^freights\.(\d+)$/.exec(error.path ?? '')
+        const rate = freight && frozen.body.freights?.[Number(freight[1])]
+        const key = rate ? 'freight:' + rate.unit_id : row ? row.kind === 'draft' ? 'draft:' + row.uid : 'deleted:' + row.id : error.path || 'server'
         dispatch({ type: 'SAVE_ERROR', ...id, errors: { [key]: error.message } })
       }
       return false

@@ -21,7 +21,7 @@ export const exampleCsv = '\uFEFF' + [
   columns.join(','),
   ...[
     [customer.name, product.name, '包', '1.25', '', '10', '1', '包', '0.50'],
-    [customer.name, product.name, '件', '', '2.5', '10', '2', '件', '0.50'],
+    [customer.name, product.name, '件', '', '2.5', '10', '2', '件', '1.80'],
     [],
     [otherCustomer.name, product.name, '包', '', '', '', '', '', '0'],
   ].map(values => values.length ? columns.map((_, index) => values[index] ?? '').join(',') : ''),
@@ -31,7 +31,7 @@ export function examplePreview({ actor = 'mock-admin', overwrite = true, invalid
   const rows = [
     { line: 2, fields: { '定额返利（元）': '1.25', 搭赠买入量: '10', 搭赠赠送量: '1', '每单位运费（元）': '0.50' },
       customer, product, gift_product: product, sale_unit: pack, gift_unit: pack },
-    { line: 3, fields: { '返利比例（%）': '2.5', 搭赠买入量: '10', 搭赠赠送量: '2', '每单位运费（元）': '0.50' },
+    { line: 3, fields: { '返利比例（%）': '2.5', 搭赠买入量: '10', 搭赠赠送量: '2', '每单位运费（元）': '1.80' },
       customer, product, gift_product: product, sale_unit: caseUnit, gift_unit: caseUnit },
     { line: 5, fields: { '每单位运费（元）': '0', ...(invalid ? { 客户名称: otherCustomer.name } : {}) },
       customer: invalid ? null : otherCustomer, product, gift_product: null, sale_unit: pack, gift_unit: null },
@@ -47,8 +47,9 @@ export function examplePreview({ actor = 'mock-admin', overwrite = true, invalid
     { ...impact, kind: 'gift', scope: 'customer', lines: [2, 3], action: 'overwrite', rule_id: 9, version: 2,
       old_state: { ...ruleState, no_auto_gift: false }, new_state: { ...ruleState, no_auto_gift: false },
       old_tiers: [otherTier], new_tiers: [otherTier, packTier, caseTier] },
-    { ...impact, kind: 'freight', lines: [2, 3], new_state: { unit_cents: 50 } },
-    ...(!invalid ? [{ ...impact, kind: 'freight', lines: [5], customer_id: otherCustomer.id, new_state: { unit_cents: 0 } }] : []),
+    { ...impact, kind: 'freight', lines: [2], unit_id: pack.id, new_state: { unit_id: pack.id, unit_cents: 50 } },
+    { ...impact, kind: 'freight', lines: [3], unit_id: caseUnit.id, new_state: { unit_id: caseUnit.id, unit_cents: 180 } },
+    ...(!invalid ? [{ ...impact, kind: 'freight', lines: [5], unit_id: pack.id, customer_id: otherCustomer.id, new_state: { unit_id: pack.id, unit_cents: 0 } }] : []),
   ]
   const issues = []
   if (invalid) issues.push({ line: 5, field: '客户名称', code: 'ambiguous_customer', message: '客户名称匹配多个档案，请填写客户编号。' })

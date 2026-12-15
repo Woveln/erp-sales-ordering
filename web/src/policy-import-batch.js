@@ -133,11 +133,14 @@ function belongsTo(value, account, kind) {
 
 function validCombinedPreview(preview, overwrite) {
   const lines = new Set(preview.rows.map(row => row?.line))
+  const units = new Map(preview.rows.map(row => [row?.line, row?.sale_unit?.id]))
   return lines.size === preview.rows.length
     && preview.rows.every(row => Number.isSafeInteger(row?.line) && row.line >= 2 && row.fields && typeof row.fields === 'object')
     && preview.impacts.every(impact => ['rebate', 'gift', 'freight'].includes(impact?.kind)
       && ['create', 'overwrite', 'unchanged'].includes(impact.action)
       && Array.isArray(impact.lines) && impact.lines.length > 0 && impact.lines.every(line => lines.has(line))
+      && (impact.kind !== 'freight' || (Number.isSafeInteger(impact.new_state?.unit_id) && impact.new_state.unit_id > 0 &&
+        impact.lines.every(line => units.get(line) === impact.new_state.unit_id)))
       && (impact.kind !== 'gift' || [impact.old_tiers, impact.new_tiers].every(Array.isArray)))
     && (!preview.preview_token || (preview.issues.length === 0 && (overwrite || preview.overwritten === 0)))
 }
