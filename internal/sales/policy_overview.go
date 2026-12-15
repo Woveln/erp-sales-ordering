@@ -1,0 +1,253 @@
+package sales
+
+import (
+	"context"
+	"net/http"
+	"slices"
+	"strings"
+)
+
+type policyOverviewDirectory struct {
+	customers map[int64]policyOverviewCustomer
+	products  map[int64]policyOverviewProduct
+}
+
+type policyOverviewCustomer struct {
+	name, code string
+}
+
+type policyOverviewProduct struct {
+	name, code       string
+	units, giftUnits map[int64]string
+}
+
+type policyOverviewCustomerResult struct {
+	id          int64
+	name, code  any
+	nameMissing bool
+	rebateRules []Object
+	giftRules   []Object
+}
+
+func policyOverviewLoadDirectory(ctx context.Context, catalog CatalogService) policyOverviewDirectory {
+	directory := policyOverviewDirectory{
+		customers: map[int64]policyOverviewCustomer{},
+		products:  map[int64]policyOverviewProduct{},
+	}
+	if catalog == nil {
+		return directory
+	}
+	source, ok := catalog.(policyDirectory)
+	if !ok {
+		return directory
+	}
+	customers, products, _, err := source.ImportDirectory(ctx, false)
+	if err != nil {
+		return directory
+	}
+	for _, customer := range customers {
+		id := Int(customer["id"])
+		if !ValidID(id) {
+			continue
+		}
+		name, code := Str(customer["name"]), Str(customer["code"])
+		if existing, ok := directory.customers[id]; ok {
+			if strings.TrimSpace(existing.name) == "" && strings.TrimSpace(name) != "" {
+				existing.name = name
+			}
+			if existing.code == "" && code != "" {
+				existing.code = code
+			}
+			directory.customers[id] = existing
+			continue
+		}
+		directory.customers[id] = policyOverviewCustomer{name: name, code: code}
+	}
+	for _, product := range products {
+		id := Int(product["id"])
+		if !ValidID(id) {
+			continue
+		}
+		units, _ := importProductUnits(product, false)
+		giftUnits, ok := importProductUnits(product, true)
+		if !ok {
+			giftUnits = nil
+		}
+		name, code := Str(product["name"]), Str(product["code"])
+		if existing, ok := directory.products[id]; ok {
+			if strings.TrimSpace(existing.name) == "" && strings.TrimSpace(name) != "" {
+				existing.name = name
+			}
+			if existing.code == "" && code != "" {
+				existing.code = code
+			}
+			existing.units = policyOverviewMergeUnits(existing.units, units)
+			existing.giftUnits = policyOverviewMergeUnits(existing.giftUnits, giftUnits)
+			directory.products[id] = existing
+			continue
+		}
+		directory.products[id] = policyOverviewProduct{
+			name: name, code: code,
+			units: policyOverviewMergeUnits(nil, units), giftUnits: policyOverviewMergeUnits(nil, giftUnits),
+		}
+	}
+	return directory
+}
+
+func policyOverviewMergeUnits(existing, incoming map[int64]string) map[int64]string {
+	if len(existing) == 0 && len(incoming) == 0 {
+		return nil
+	}
+	merged := make(map[int64]string, len(existing)+len(incoming))
+	for id, name := range existing {
+		merged[id] = name
+	}
+	for id, name := range incoming {
+		if strings.TrimSpace(merged[id]) == "" {
+			merged[id] = name
+		}
+	}
+	return merged
+}
+
+func policyOverviewProductFields(directory policyOverviewDirectory, rawProductID any) (any, any, policyOverviewProduct, bool) {
+	productID, present := policyOverviewID(rawProductID)
+	if !present {
+		return nil, nil, policyOverviewProduct{}, false
+	}
+	product, ok := directory.products[productID]
+	if !ok {
+		return nil, nil, policyOverviewProduct{}, true
+	}
+	var name any
+	missing := strings.TrimSpace(product.name) == ""
+	if !missing {
+		name = product.name
+	}
+	return name, product.code, product, missing
+}
+
+func policyOverviewUnitFields(unitID any, units map[int64]string) (any, bool) {
+	id, present := policyOverviewID(unitID)
+	if !present {
+		return nil, false
+	}
+	if name, ok := units[id]; ok && strings.TrimSpace(name) != "" {
+		return name, false
+	}
+	return nil, true
+}
+
+func policyOverviewID(value any) (int64, bool) {
+	if value == nil {
+		return 0, false
+	}
+	if pointer, ok := value.(*int64); ok {
+		if pointer == nil {
+			return 0, false
+		}
+		return *pointer, true
+	}
+	return Int(value), true
+}
+
+func policyOverviewTypeFields(row Object) {
+	if name, ok := row["type_name"].(string); ok && strings.TrimSpace(name) != "" {
+		row["type_name"] = name
+		row["type_missing"] = false
+		return
+	}
+	row["type_name"] = nil
+	row["type_missing"] = true
+}
+
+func (service *policyService) customerPolicyOverview(writer http.ResponseWriter, req *http.Request, user Identity) error {
+	writer.Header().Set("Cache-Control", "no-store")
+	ctx := req.Context()
+	rebates, err := policyRuleRows(ctx, service.app.DB, false,
+		`WHERE r.scope IN ('customer_all','customer_product') AND r.customer_id IS NOT NULL
+		 ORDER BY r.customer_id,CASE r.scope WHEN 'customer_all' THEN 0 ELSE 1 END,r.product_id,r.type_id,COALESCE(r.unit_id,0),r.id`)
+	if err != nil {
+		return err
+	}
+	gifts, err := policyRuleRows(ctx, service.app.DB, true,
+		`WHERE scope='customer' AND customer_id IS NOT NULL ORDER BY customer_id,product_id,id`)
+	if err != nil {
+		return err
+	}
+	if len(rebates) == 0 && len(gifts) == 0 {
+		return JSON(writer, 200, Object{"customers": []Object{}})
+	}
+	directory := policyOverviewLoadDirectory(ctx, service.app.Catalog)
+	customers := map[int64]*policyOverviewCustomerResult{}
+	ensure := func(id int64) *policyOverviewCustomerResult {
+		if customer := customers[id]; customer != nil {
+			return customer
+		}
+		customer := &policyOverviewCustomerResult{id: id, rebateRules: []Object{}, giftRules: []Object{}}
+		if record, ok := directory.customers[id]; ok {
+			if strings.TrimSpace(record.name) != "" {
+				customer.name = record.name
+			} else {
+				customer.nameMissing = true
+			}
+			customer.code = record.code
+		} else {
+			customer.nameMissing = true
+		}
+		customers[id] = customer
+		return customer
+	}
+	for _, row := range rebates {
+		customer := ensure(Int(row["customer_id"]))
+		row["customer_name"] = customer.name
+		productName, productCode, product, productMissing := policyOverviewProductFields(directory, row["product_id"])
+		row["product_name"], row["product_code"], row["product_missing"] = productName, productCode, productMissing
+		unitName, unitMissing := policyOverviewUnitFields(row["unit_id"], product.units)
+		row["unit_name"], row["unit_name_missing"] = unitName, unitMissing
+		policyOverviewTypeFields(row)
+		customer.rebateRules = append(customer.rebateRules, row)
+	}
+	for _, row := range gifts {
+		customer := ensure(Int(row["customer_id"]))
+		row["customer_name"] = customer.name
+		productName, productCode, product, productMissing := policyOverviewProductFields(directory, row["product_id"])
+		row["product_name"], row["product_code"], row["product_missing"] = productName, productCode, productMissing
+		for _, tier := range Objects(row["tiers"]) {
+			buyName, buyMissing := policyOverviewUnitFields(tier["buy_unit_id"], product.units)
+			tier["buy_unit_name"], tier["buy_unit_name_missing"] = buyName, buyMissing
+			giftName, giftCode, giftProduct, giftMissing := policyOverviewProductFields(directory, tier["gift_product_id"])
+			tier["gift_product_name"], tier["gift_product_code"], tier["gift_product_missing"] = giftName, giftCode, giftMissing
+			giftUnits := giftProduct.giftUnits
+			if len(giftUnits) == 0 {
+				giftUnits = giftProduct.units
+			}
+			unitName, unitMissing := policyOverviewUnitFields(tier["gift_unit_id"], giftUnits)
+			if giftUnitID, present := policyOverviewID(tier["gift_unit_id"]); unitMissing && present {
+				if fallback, ok := giftProduct.units[giftUnitID]; ok && strings.TrimSpace(fallback) != "" {
+					unitName, unitMissing = fallback, false
+				}
+			}
+			tier["gift_unit_name"], tier["gift_unit_name_missing"] = unitName, unitMissing
+			if tier["split"] == nil {
+				tier["split"] = []policyGiftSplit{}
+			}
+		}
+		customer.giftRules = append(customer.giftRules, row)
+	}
+	ids := make([]int64, 0, len(customers))
+	for id := range customers {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	result := make([]Object, 0, len(ids))
+	for _, id := range ids {
+		customer := customers[id]
+		result = append(result, Object{
+			"id": customer.id, "name": customer.name, "code": customer.code,
+			"name_missing": customer.nameMissing,
+			"rebate_rules": customer.rebateRules, "gift_rules": customer.giftRules,
+		})
+	}
+	return JSON(writer, 200, Object{"customers": result})
+}
