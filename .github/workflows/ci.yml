@@ -116,6 +116,8 @@ jobs:
             scripts/ci-go.sh
             scripts/ci.sh
             scripts/check-manual-package.mjs
+            scripts/check-parity-report.mjs
+            scripts/check-parity-report.test.mjs
             scripts/container-smoke.sh
             scripts/go-image.sh
             scripts/go-parity.sh

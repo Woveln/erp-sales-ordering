@@ -261,37 +261,9 @@ if [[ "$mode" == compare ]]; then
   }
 fi
 
-node - "$report" "$mode" "$candidate_sha" "$rust_sha" "$bridge_sha" "$revision" "$run_url" "$baseline" <<'NODE'
-const fs = require('node:fs')
-const [file, mode, candidateSha, rustSha, bridgeSha, revision, runUrl, baseline] = process.argv.slice(2)
-const report = JSON.parse(fs.readFileSync(file, 'utf8'))
-const failures = []
-if (report.mode !== mode) failures.push(`mode ${report.mode}`)
-if (!report.ok) failures.push('ok=false')
-if (mode === 'compare' && report.fullComparison !== true) failures.push('fullComparison!=true')
-if (report.results.length !== 22) failures.push(`results=${report.results.length}`)
-if (report.matrix.length !== 93) failures.push(`matrix=${report.matrix.length}`)
-for (const result of report.results) {
-  if (!result.ok || result.error || result.cleanup) failures.push(`scenario ${result.name}`)
-  const counts = result.comparison?.counts
-  if (!counts || Object.values(counts).some(value => value !== 0)) failures.push(`comparison ${result.name}`)
-}
-const artifacts = report.artifacts
-if (artifacts.candidate.sha256 !== candidateSha) failures.push('candidate sha')
-if (artifacts.candidate.manifest.commit !== revision) failures.push('candidate revision')
-if (artifacts.rust.sha256 !== rustSha) failures.push('rust sha')
-if (artifacts.bridge.sha256 !== bridgeSha) failures.push('bridge sha')
-if (artifacts.baseline !== baseline) failures.push('baseline')
-if (mode === 'compare') {
-  if (artifacts.candidate.manifest.origin !== 'ci') failures.push('origin')
-  if (artifacts.candidate.manifest.ciRun !== runUrl) failures.push('ciRun')
-}
-if (failures.length) {
-  console.error('正式结果校验失败：' + failures.join(', '))
-  process.exit(1)
-}
-console.log(`parity ${mode}: ${report.results.length}/22, fullComparison=${report.fullComparison}, runId=${report.runId}`)
-NODE
+node "$repo_root/scripts/check-parity-report.mjs" \
+  "$report" "$mode" "$candidate_sha" "$rust_sha" "$bridge_sha" \
+  "$revision" "$run_url" "$baseline"
 
 manifest_sha=$(sha256_file "$manifest")
 report_sha=$(sha256_file "$report")
