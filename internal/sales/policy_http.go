@@ -1,0 +1,245 @@
+package sales
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"reflect"
+	"strings"
+	"unicode/utf8"
+)
+
+func RegisterPolicy(app *App, routes Routes) error {
+	service := &policyService{app}
+	app.Policy = service
+	routes["GET /api/rebate-types"] = func(writer http.ResponseWriter, req *http.Request, user Identity) error {
+		if err := Permitted(user.Staff()); err != nil {
+			return err
+		}
+		return service.types(writer, req, user)
+	}
+	for pattern, handler := range (Routes{
+		"GET /api/admin/rebate-types":                                         service.types,
+		"POST /api/admin/rebate-types":                                        service.types,
+		"GET /api/admin/rebate-rules":                                         service.listRebates,
+		"POST /api/admin/rebate-rules":                                        service.saveRebate,
+		"DELETE /api/admin/rebate-rules/{id}":                                 service.removeRule("rebate"),
+		"GET /api/admin/gift-rules":                                           service.listGifts,
+		"POST /api/admin/gift-rules":                                          service.saveGift,
+		"DELETE /api/admin/gift-rules/{id}":                                   service.removeRule("gift"),
+		"GET /api/admin/customer-policies/{customer_id}":                      service.remarks,
+		"PUT /api/admin/customer-policies/{customer_id}":                      service.saveCustomer,
+		"GET /api/admin/freight":                                              service.listFreight(false),
+		"GET /api/admin/freight/manual":                                       service.listFreight(true),
+		"POST /api/admin/freight/manual/{id}/adopt":                           service.freight,
+		"PUT /api/admin/freight/{customer_id}/{product_id}":                   service.freight,
+		"DELETE /api/admin/freight/{customer_id}/{product_id}":                service.freight,
+		"GET /api/admin/rules":                                                service.legacyList,
+		"POST /api/admin/rules/{customer_id}/{product_id}":                    service.legacyRule,
+		"DELETE /api/admin/rules/{customer_id}/{product_id}":                  service.legacyRule,
+		"GET /api/admin/default-rules":                                        service.defaults,
+		"POST /api/admin/default-rules/category":                              service.category,
+		"POST /api/admin/default-rules/product/{product_id}":                  service.product,
+		"DELETE /api/admin/default-rules/product/{product_id}":                service.product,
+		"GET /api/admin/rebate-policies":                                      service.legacyRates,
+		"POST /api/admin/rebate-policies/{customer_id}/{product_id}/{kind}":   service.legacyRates,
+		"DELETE /api/admin/rebate-policies/{customer_id}/{product_id}/{kind}": service.legacyRates,
+	}) {
+		routes[pattern] = func(writer http.ResponseWriter, req *http.Request, user Identity) error {
+			if !user.Admin {
+				return Fail(403, "只有管理员可以修改和查看规则")
+			}
+			return handler(writer, req, user)
+		}
+	}
+	return nil
+}
+
+func (service *policyService) write(ctx context.Context, apply func(policyDB) error) error {
+	conn, err := service.app.DB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	if err = apply(conn); err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, "COMMIT")
+	committed = err == nil
+	return err
+}
+
+func policyAt(err error, path string) error {
+	var api *APIError
+	if errors.As(err, &api) {
+		copyError := *api
+		copyError.Path = path
+		return &copyError
+	}
+	return err
+}
+
+func policyIDs(req *http.Request) (int64, int64, error) {
+	customer, err := PathID(req, "customer_id")
+	if err != nil {
+		return 0, 0, err
+	}
+	product, err := PathID(req, "product_id")
+	return customer, product, err
+}
+
+type policyBodyMode int
+
+const (
+	policyStandard policyBodyMode = iota
+	policyStrict
+	policyCombined
+)
+
+func policyBody(req *http.Request, dest any, mode policyBodyMode) error {
+	data, err := io.ReadAll(io.LimitReader(req.Body, 2<<20+1))
+	if err != nil || len(data) > 2<<20 {
+		return Fail(413, "Failed to buffer the request body: length limit exceeded")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if utf8.Valid(data) && policyShape(decoder, reflect.TypeOf(dest).Elem(), false, mode == policyCombined) && Decode(data, dest) == nil {
+		return nil
+	}
+	switch mode {
+	case policyCombined:
+		return Bad("请求体格式不正确，请核对字段名称与数据类型后重试")
+	case policyStrict:
+		return Bad("请求体格式不正确：请核对字段名称与数据类型后重试")
+	default:
+		return Fail(422, "Failed to deserialize the JSON body into the target type")
+	}
+}
+
+func policyShape(decoder *json.Decoder, typ reflect.Type, nullable, strict bool) bool {
+	token, err := decoder.Token()
+	if err != nil {
+		return false
+	}
+	if token == nil {
+		return nullable || typ.Kind() == reflect.Pointer
+	}
+	if typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	switch typ.Kind() {
+	case reflect.Struct:
+		if token != json.Delim('{') {
+			return false
+		}
+		fields := map[string]reflect.StructField{}
+		for index := 0; index < typ.NumField(); index++ {
+			field := typ.Field(index)
+			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			if name != "-" {
+				fields[name] = field
+			}
+		}
+		seen := map[string]bool{}
+		for decoder.More() {
+			key, err := decoder.Token()
+			if err != nil {
+				return false
+			}
+			name := Str(key)
+			field, known := fields[name]
+			if !known {
+				if strict {
+					return false
+				}
+				var ignore json.RawMessage
+				if decoder.Decode(&ignore) != nil {
+					return false
+				}
+				continue
+			}
+			if seen[name] || !policyShape(decoder, field.Type, field.Tag.Get("policy") == "optional", strict) {
+				return false
+			}
+			seen[name] = true
+		}
+		for name, field := range fields {
+			tag := field.Tag.Get("policy")
+			if !seen[name] && (tag == "required" || tag == "" && field.Type.Kind() != reflect.Pointer) {
+				return false
+			}
+		}
+	case reflect.Slice:
+		if token != json.Delim('[') {
+			return false
+		}
+		for decoder.More() {
+			if !policyShape(decoder, typ.Elem(), false, strict) {
+				return false
+			}
+		}
+	default:
+		return true
+	}
+	_, err = decoder.Token()
+	return err == nil
+}
+
+func (service *policyService) types(writer http.ResponseWriter, req *http.Request, user Identity) error {
+	ctx := req.Context()
+	if req.Method == "GET" {
+		types, err := policyRows(ctx, service.app.DB, "SELECT id,name FROM rebate_types ORDER BY id")
+		if err != nil {
+			return err
+		}
+		return JSON(writer, 200, types)
+	}
+	var input struct {
+		Name string `json:"name"`
+	}
+	if err := policyBody(req, &input, policyStandard); err != nil {
+		return err
+	}
+	name := strings.TrimSpace(input.Name)
+	if !policyText(name, 40) {
+		return Bad("返利种类名称须为 1 至 40 个字符")
+	}
+	var id int64
+	status := 200
+	err := service.app.DB.QueryRowContext(ctx, "INSERT INTO rebate_types(name) VALUES(?) ON CONFLICT(name) DO NOTHING RETURNING id", name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		status = 400
+		id, err = policyTypeID(ctx, service.app.DB, name)
+	}
+	if err != nil {
+		return err
+	}
+	return JSON(writer, status, Object{"id": id, "name": name})
+}
+
+func (service *policyService) removeRule(kind string) Handler {
+	return func(writer http.ResponseWriter, req *http.Request, user Identity) error {
+		id, err := PathID(req, "id")
+		if err != nil {
+			return err
+		}
+		err = service.write(req.Context(), func(db policyDB) error { return policyDelete(req.Context(), db, kind, id, user.Username) })
+		if err != nil {
+			return err
+		}
+		return NoContent(writer)
+	}
+}
