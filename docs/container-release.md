@@ -39,6 +39,13 @@
 - PR 检查只运行只读任务，使用 GitHub 自动提供的 `GITHUB_TOKEN`（无 `packages: write`），不引用 `MIRROR_*`。镜像构建与 ACR 同步只在版本 Tag 或手动 `workflow_dispatch` 校验构建中运行。仓库级 Secrets 对所有工作流配置可见，不能理解为只对某个事件可见；因此发布任务必须限定为非 PR 事件，并按 job 授予最小权限、仅在镜像与同步步骤注入凭据。
 - 仓库为私有，GHCR 包默认也是私有；部署机拉取需要只读凭据（例如 `read:packages` 的令牌）。ACR 侧可见性由运维确认真实拉取方式，任何令牌都不进入部署日志和群聊。
 
+### 镜像构建缓存
+
+- `Dockerfile` 的 `rust-deps` 阶段只编译依赖。它把清单中的本包版本临时归一为空入口的占位版本，清单版本升级不会改变依赖编译输入；后续 `builder` 阶段换成实际源码、版本和锁文件，只重编本包。普通 `docker build` 不依赖预先存在的缓存，缓存缺失时也能完整构建。
+- `docker-deps` job 在推送 `main` 时按依赖键恢复 GitHub Actions 原生缓存，精确命中直接结束，未命中才编译依赖层并保存一次。键包含归一版本后的依赖清单、`Cargo.lock`、`Dockerfile` 和 xtask 输入，不包含本包版本。缓存只保存依赖编译层，不保存最终镜像、前端产物或 BuildKit 的整包导出。
+- 版本 Tag 的 `image` job 只读恢复默认分支（`main`）缓存的同一依赖层，不写缓存；不同 Tag 复用同一份，不再逐 Tag 上传带应用层的整包 BuildKit 缓存。缓存由 Actions 跨引用只读回退提供，不写入 GHCR/ACR，不增加 job 权限。缓存丢失或未命中时退回 Dockerfile 自包含构建。
+- 分支可手动验证镜像而不发布：`gh workflow run ci.yml --ref <分支> -f dry_run=true`。该模式仍先跑完整检查，随后构建、本地加载并执行镜像烟测；不登录镜像仓库、不推送，也跳过 ACR 同步。正式 Tag 的推送、容器烟测、GHCR/ACR 同 digest 校验和安全上下文保持不变。
+
 ## 构建产物与失败处理
 
 - 平台固定 `linux/amd64`；运行镜像基于 alpine，只含 musl 静态二进制、前端构建产物、静态根外的受控手册产物、`curl` 与 CA 证书（访问 zhibang-bridge 需要）；Node、Rust 源码和构建缓存不进入运行镜像。web 构建阶段运行受控产物检查，正文/授权/原图位于 `/app/web/private/manual`，只按会话分发，详见[手册交付与缓存检查](help-manual-resources.md)。
