@@ -504,6 +504,8 @@ struct Line {
     base_quantity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_unit_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    purchase_main_quantity: bool,
     product_id: i64,
     code: String,
     name: String,
@@ -649,6 +651,7 @@ impl Line {
             product_id: product.id,
             base_quantity: None,
             base_unit_name: None,
+            purchase_main_quantity: false,
             code: product.code.clone(),
             name: product.name.clone(),
             unit: chosen.clone().unwrap_or_else(|| product.unit.clone()),
@@ -782,6 +785,7 @@ impl Snapshot {
                 line.contract_detail = None;
                 line.base_quantity = None;
                 line.base_unit_name = None;
+                line.purchase_main_quantity = false;
                 // 方案内部信息（名称与有效期窗口）只属员工视图；
                 // 客户保留 price_source/price_note/unit_name 用于徽标展示。
                 line.scheme_title = None;

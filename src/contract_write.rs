@@ -2639,6 +2639,15 @@ async fn submit_order(
             .await?
             .flatten();
     let snapshot: Snapshot = serde_json::from_str(&order.snapshot)?;
+    if snapshot
+        .lines
+        .iter()
+        .any(|line| line.base_quantity.is_some() && !line.purchase_main_quantity)
+    {
+        return Err(Error::conflict(
+            "旧订单按基本单位计算，已暂停提交，请核对原单及智邦合同明细 4637",
+        ));
+    }
     let quantity_warning = settings.base_quantity_warning(&snapshot)?;
     let check_quantity = settings.writes_base_quantity() && quantity_warning.is_none();
     let payload = if let Some(saved) = &saved_payload {
