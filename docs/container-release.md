@@ -10,7 +10,7 @@ PR、`main` 和版本 Tag 都在 GitHub 托管的 `ubuntu-24.04` Runner 上运�
 
 工具链固定值集中在 `.go-version`（Go 1.26.11）、`.node-version`（Node.js 22.24.0）和 `scripts/toolchain.env`（musl 1.2.4-2、`libc.a` SHA-256、Ubuntu 24.04 基础镜像 digest）。`scripts/check-toolchain.sh` 在构建前校验原生 Linux x86_64、Go/Node/musl 版本与 `libc.a` 摘要，并写出 `target/toolchain.txt`；`Dockerfile` 的默认 `UBUNTU_IMAGE` 必须与 `scripts/toolchain.env` 一致。
 
-本地复现需要原生 Linux x86_64（或使用同一固定工具链镜像）、对应版本的 Go、Node.js、musl 开发包、binutils、Docker BuildKit 与 npm。从工作流 `BRIDGE_IMAGE` 指定的镜像按 digest 提取 `/usr/local/bin/zhibang-bridge`，将 `MOCK_TEST_BRIDGE_BIN` 导出为其可执行文件的绝对路径。在仓库根目录依次运行：
+本地复现需要原生 Linux x86_64（或使用同一固定工具链镜像）、对应版本的 Go、Node.js、musl 开发包、binutils、Docker BuildKit 与 npm。从工作流 `BRIDGE_IMAGE` 指定的镜像按 digest 提取 `/usr/local/bin/zhibang-bridge`，将 `MOCK_TEST_BRIDGE_BIN` 导出为其可执行文件的绝对路径；如需覆盖容器引擎或已加载的旧正式镜像，另设置 `ENGINE` 或 `OLD_IMAGE`，严格归档 buildinfo 核对时设置 `REQUIRE_BUILDINFO=1`。在仓库根目录依次运行：
 
 ```bash
 npm --prefix web ci --no-audit --no-fund
@@ -18,9 +18,12 @@ bash scripts/ci.sh
 bash scripts/go-image.sh
 bash scripts/runtime-network-check.sh sales-ordering:verified
 bash scripts/runtime-compat.sh sales-ordering:verified
+node --test scripts/runtime-drafts.test.mjs
 ```
 
-- `ci.sh` 构建 React 前端与受控手册产物，运行 Chromium 86、手册隔离、前端、mock 和发布标签规则检查，再调用 `ci-go.sh`。`ci-go.sh` 固定 `GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=1 CC=musl-gcc GOTOOLCHAIN=local`，只执行一次生产候选构建：`go build -mod=readonly -trimpath -tags netgo -ldflags "-linkmode external -extldflags -static -X main.version=$version"`。脚本核对 `--version`、入口包、`CGO_ENABLED=1`、`GOARCH=amd64`、`GOOS=linux`、`GOAMD64=v1`、`-tags=netgo`、`-trimpath=true`、内置 go-sqlite3 版本、干净提交的 `vcs.revision` 与 `vcs.modified=false`，禁止 `-lsqlite3`，并用 `readelf` 确认 ELF64 x86-64 且无 `PT_INTERP`、无 `DT_NEEDED`；构建日志与链接摘要保存在 `target/sales-go.link.txt`，buildinfo 保存在 `target/sales-go.buildinfo`。随后分别用 GCC 跑 `-race`、用 musl-gcc 跑同参数静态非竞态测试，再用同一 `target/sales-go` 强制跑完整三层回归并复查 SHA-256。官方 Runner 的脏检出直接失败；本地脏工作树只生成不带 VCS 戳的本地候选并打印警告，不得用于发布。
+`node --test scripts/runtime-drafts.test.mjs` 不需要 Docker：它用 Node 内置回环 HTTP mock 驱动同一份 `scripts/runtime-drafts.sh` 与宿主校验器，覆盖并发屏障、状态码/断流、cookie 与令牌复用、列表与草稿语义反例、输出截断及隔离副本的兼容门禁负向自测；`scripts/ci.sh` 也会执行该回归。
+
+- `ci.sh` 构建 React 前端与受控手册产物，运行 Chromium 86、手册隔离、前端、mock、运行时草稿回归和发布标签规则检查，再调用 `ci-go.sh`。`ci-go.sh` 固定 `GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=1 CC=musl-gcc GOTOOLCHAIN=local`，只执行一次生产候选构建：`go build -mod=readonly -trimpath -tags netgo -ldflags "-linkmode external -extldflags -static -X main.version=$version"`。脚本核对 `--version`、入口包、`CGO_ENABLED=1`、`GOARCH=amd64`、`GOOS=linux`、`GOAMD64=v1`、`-tags=netgo`、`-trimpath=true`、内置 go-sqlite3 版本、干净提交的 `vcs.revision` 与 `vcs.modified=false`，禁止 `-lsqlite3`，并用 `readelf` 确认 ELF64 x86-64 且无 `PT_INTERP`、无 `DT_NEEDED`；构建日志与链接摘要保存在 `target/sales-go.link.txt`，buildinfo 保存在 `target/sales-go.buildinfo`。随后分别用 GCC 跑 `-race`、用 musl-gcc 跑同参数静态非竞态测试，再用同一 `target/sales-go` 强制跑完整三层回归并复查 SHA-256。官方 Runner 的脏检出直接失败；本地脏工作树只生成不带 VCS 戳的本地候选并打印警告，不得用于发布。
 - `go-image.sh` 复查 Chromium 86 产物及手册隔离，不再断言动态 `libc.so.6`，改为静态 ELF 门禁。根目录 `.dockerignore` 只放行 `target/sales-go`、`web/dist` 和 `web/private`；`Dockerfile` 把同一二进制装入固定 digest 的 Ubuntu 24.04 运行层，保留 uid/gid 10001、`/data`、CA、时区、curl 和真实 `HEALTHCHECK`。脚本核对平台、标签、用户、入口、镜像内外程序 SHA-256 与 `go version -m`（忽略仅反映参数路径的首行），确认镜像内不存在 Go、GCC 或 musl-gcc，不重新编译；再跑 `container-smoke.sh`、故障对照和旧库 24→25 升级烟测，始终保存 `target/verified.tar`、`target/verified.tar.sha256` 和 `target/verified-provenance.txt`。随后 `test-image-gates.sh` 验证动态 ELF、非 x86-64 ELF、错误归档摘要、损坏归档、错误镜像配置 ID 和错误程序 SHA-256 都会被拒绝。
 - 官方检查按 `.go-version`、`scripts/toolchain.env`、`go.mod`/`go.sum` 哈希恢复 Go 模块下载目录，前端按 `.node-version`、`package-lock.json` 恢复 npm 缓存，均关闭工具链自动缓存。仅在 `main` 推送且检查成功、未精确命中时保存一次；PR 不保存。Go 编译缓存和 Docker 镜像层不上传，Tag 只复用检查任务上传的同一候选归档。
 
@@ -31,8 +34,10 @@ bash scripts/runtime-compat.sh sales-ordering:verified
 v1.0.23 的动态 glibc 程序在旧 Podman/libseccomp 默认过滤下，未知的 `clone3` 系统调用返回 `EPERM` 而非 `ENOSYS`；glibc 2.39 的 `pthread_create` 只在 `ENOSYS` 时回退到传统 `clone`，遇 `EPERM` 直接中止，Go cgo 运行时在进程早期触发该路径，导致 `--help`、`--version` 也以退出码 2 失败并报 `runtime/cgo: pthread_create failed: Operation not permitted`。v1.0.24 改为静态 musl 外链并启用 `netgo`：线程创建使用传统 `clone` 系统调用，不经过 glibc 与动态加载器，DNS 由 Go 解析器处理。SQLite 仍通过 CGO 编译内置 go-sqlite3，驱动、版本与业务语义保持不变。
 
 - `scripts/runtime-network-check.sh <候选镜像>` 使用隔离的本地 DNS/HTTPS 模拟器验证 `netgo` 行为：短名加搜索域、FQDN、`/etc/hosts`、IP 直连、NXDOMAIN 与解析超时；HTTPS 验证挂载私有 CA 后正确证书通过、未知 CA 与错误主机名被拒绝；同时验证 `TZ=Asia/Shanghai` 为 `+0800`、SQLite 草稿时间为 `+08:00`，以及登录令牌与草稿修订随机数每次不同。全过程 `--network none` 或仅连接本地模拟容器，不访问外网。
-- `scripts/runtime-compat.sh <候选镜像>` 只允许在原生 Linux x86_64 宿主与原生 x86_64 容器引擎上运行，模拟架构或被翻译层吞掉 `clone3` errno 的环境直接失败，不产生假绿。脚本先核对旧正式镜像的配置 ID `sha256:a2b35079…`、revision/version 标签和内置程序 SHA-256 `074aa739…`，再以 Docker 官方默认拒绝型 seccomp 白名单 JSON（摘要固定为 `f559976b…`）为基线，只把 `clone3` 的 errno 改为 1（EPERM）或 38（ENOSYS），并另加 `getrandom=ENOSYS` 模拟旧内核；白名单本身不放宽。C 探针核验实际 errno 后，旧正式镜像在 `clone3=EPERM` 下必须复现 `pthread_create` EPERM，在 `ENOSYS` 对照下必须正常；候选镜像在 `clone3=EPERM` 与 `getrandom=ENOSYS` 限制下必须通过 `--help`、`--version`、真实 `HEALTHCHECK`、静态页、匿名 401、运维命令、`hash-admin-password` 随机盐、12 路并发登录与 SQLite 草稿读写、容器重启后重新登录并保留全部草稿。需要旧镜像时可用 `OLD_IMAGE` 指定已加载的同一旧正式镜像。
-- 局限：该门禁在较新内核上用 Docker 默认 seccomp 仅注入单变量 errno，不等于真实 Podman 1.6.4、旧内核、SELinux、原 UID 与资源限制的完整现场环境；也不替代对其它未知 syscall 缺项的实测。静态链接后 musl/Go 的安全更新必须重新构建并重新发布镜像，不能替换动态库；源码当前不加载 SQLite 外部扩展，静态 musl 下也不支持 `dlopen` 扩展。`netgo` 不覆盖 `nsswitch` 的特殊 NSS 模块；现场若依赖非标准 NSS，需另行验证。真实旧机准入仍须按后续“验收制品与现场复核”另行授权执行。
+- `scripts/runtime-compat.sh <候选镜像>` 只允许在原生 Linux x86_64 宿主与原生 x86_64 容器引擎上运行，模拟架构或被翻译层吞掉 `clone3` errno 的环境直接失败，不产生假绿。脚本先解析候选镜像配置 ID 并按该 ID 运行所有容器，同时核对 `target/sales-go.sha256`、`target/verified.tar` 摘要和 `target/verified-provenance.txt` 的 `image_id`、`archive_sha256`、`binary_sha256`、`version`、`platform`；再核对旧正式镜像的配置 ID `sha256:a2b35079…`、revision/version 标签和内置程序 SHA-256 `074aa739…`。门禁以 Docker 官方默认拒绝型 seccomp 白名单 JSON（摘要固定为 `f559976b…`）为基线，只把 `clone3` 的 errno 改为 1（EPERM）或 38（ENOSYS），并在同一份 `oldkernel.json` 中另加 `getrandom=ENOSYS`；白名单本身不放宽。C 探针逐格核验退出码和完整 errno 字段：`eperm.json` 的 `clone3=1`、`enosys.json` 的 `clone3=38`、`oldkernel.json` 的 `clone3=1` 与 `getrandom=38`。旧正式镜像须在默认限制下 `--help` 成功、在 `clone3=EPERM` 下非零退出并同时报 `pthread_create failed` 与 `Operation not permitted`、在 `ENOSYS` 对照下成功带用法；候选镜像须在 `eperm.json` 与 `oldkernel.json` 两组配置下分别通过 `--help`（含用法）与 `--version`（等于 `VERSION`）。候选在组合限制 `oldkernel.json` 下以无网络、只读根、cap-drop ALL、no-new-privileges、uid 10001、tmpfs 和新临时卷启动，健康检查必须返回精确 HTTP 200 且 `status=ok`；真实 `HEALTHCHECK`、静态页、匿名 `/api/customers` 与 `/api/manual` 精确 401、运维命令、`hash-admin-password` 随机盐均须通过。随后容器内 `scripts/runtime-drafts.sh write` 以 12 个后台子进程各自登录、PUT、GET，严格校验 12 个互异会话、37 份响应（12 登录 + 12 保存 + 12 详情 + 1 列表）及 SQLite 非空；宿主 `scripts/check-runtime-drafts.mjs` 校验完整 JSON 语义。实际重启同一容器与专卷后须确认容器 ID 不变、`StartedAt` 已改变、健康恢复，再由 `runtime-drafts.sh read` 全新登录一次并只读查列表和逐份 GET 12 份详情（14 份响应、零 PUT），严禁重新写入。需要旧镜像时可用 `OLD_IMAGE` 指定已加载的同一旧正式镜像。
+- 现代原生 amd64 CI 跑的是完整单变量对照：上面的四个 errno 格、默认双成功、旧版三对照、两组候选 CLI 以及 `oldkernel.json` 组合限制下的启动/健康/并发/重启全链。注意 CI 使用的 Docker 官方默认白名单允许 `clone3`，所以脚本中 `[baseline]` 的旧正式 `--help` 成功只描述该现代基线，不能当作真实旧 Podman 1.6.4 的现场默认结果，也不可把该成功当作现场前提。
+- 真实旧 Podman 1.6.4 准入必须另行获得授权，在隔离的同环境（原 UID、SELinux、原资源限制、真实旧默认过滤、禁外联、专用临时卷、独立端口）上验证同一归档摘要和 provenance。旧 v1.0.23 在真实旧默认过滤下必须复现 `pthread_create` EPERM 非零退出；候选在真实旧默认过滤下必须通过 CLI（含 `--version`）、健康（HTTP 200 且 `status=ok`）以及上述写入/重启读取完整链。现场必须保留实际 errno 记录与 ENOSYS 对照要求；若旧引擎不识别 seccomp profile、无法用等价命令完成实际 errno 探针或无法完成 ENOSYS 对照，必须记录缺证并暂缓准入，同时附上现代 CI 的完整对照，不能放宽安全限制、切换 unconfined 或静默跳过。
+- 局限：现代 CI 门禁在较新内核上用 Docker 默认 seccomp 仅注入目标 errno，不等于真实 Podman 1.6.4、旧内核、SELinux、原 UID 与资源限制的完整现场环境；也不替代对其它未知 syscall 缺项的实测。静态链接后 musl/Go 的安全更新必须重新构建并重新发布镜像，不能替换动态库；源码当前不加载 SQLite 外部扩展，静态 musl 下也不支持 `dlopen` 扩展。`netgo` 不覆盖 `nsswitch` 的特殊 NSS 模块；现场若依赖非标准 NSS，需另行验证。真实旧机准入仍须按后续“验收制品与现场复核”另行授权执行。
 
 ## 历史版本说明（v1.0.0）
 
@@ -91,7 +96,7 @@ v1.0.23 的动态 glibc 程序在旧 Podman/libseccomp 默认过滤下，未知�
 
 ## 验收制品与现场复核
 
-`check` 任务在 PR、`main`、Tag 和手动触发时都会上传名为 `verified-image` 的 artifact，保留 14 天，包含 `verified.tar`、`verified.tar.sha256`、`verified-provenance.txt`、`sales-go.sha256`、`sales-go.buildinfo`、`sales-go.link.txt`、`toolchain.txt`、`runtime-network.txt` 与 `runtime-compat.txt`。`image` 任务只校验并原样推送同一个已加载镜像，不重新构建。现场要复核候选时也必须使用这组文件，不得用本机重新编译的二进制替代。
+`check` 任务在 PR、`main`、Tag 和手动触发时都会上传名为 `verified-image` 的 artifact，保留 14 天，包含 `verified.tar`、`verified.tar.sha256`、`verified-provenance.txt`、`sales-go.sha256`、`sales-go.buildinfo`、`sales-go.link.txt`、`toolchain.txt`、`runtime-network.txt` 与 `runtime-compat.txt`。`image` 任务只校验并原样推送同一个已加载镜像，不重新构建。`runtime-compat.txt` 只记录脱敏的阶段结论、errno、CLI、负控与并发结果，不包含 cookie、会话令牌、口令、原始响应头或响应正文；草稿响应正文只在容器与宿主校验器之间经管道传输，不写入日志或制品。现场要复核候选时也必须使用这组文件，不得用本机重新编译的二进制替代。
 
 1. 从同一次工作流运行下载并解压 `verified-image`，把压缩包内文件放到仓库根目录的 `target/` 下（`verified.tar.sha256` 记录的路径是 `target/verified.tar`），从 `target/verified-provenance.txt` 抄录 `commit`、`version`、`archive_sha256`、`image_id` 与 `binary_sha256`。
 2. 在仓库根目录校验归档摘要：`sha256sum -c target/verified.tar.sha256`。
@@ -103,14 +108,14 @@ REQUIRE_BUILDINFO=1 bash scripts/verify-image-archive.sh \
 ```
 
 该脚本核对归档 SHA-256、tar 完整性、加载后的镜像配置 ID、平台 `linux/amd64`、revision/version/base 标签、运行用户 `10001:10001`、入口、镜像内外程序 SHA-256、`--version`、静态 ELF、Go buildinfo、镜像内无 Go/GCC/musl-gcc，以及 `target/sales-go.buildinfo` 与镜像内提取程序的稳定内容（忽略仅记录路径的首行）一致。默认使用 `docker`，可通过 `ENGINE=podman` 切换；脚本内置检查项已在 CI 的原生 amd64 Docker 上实测，旧 Podman 引擎需按实际支持的参数等价执行并留存命令与输出。
-4. 另行获得授权后，在隔离的原生 amd64 旧环境（相同旧内核、Podman、默认过滤、SELinux、原 UID 与资源限制、专用临时卷、独立端口、禁外联）加载同一候选归档或按 digest 引用候选，并加载 v1.0.23 旧正式镜像（摘要 `ghcr.io/woveln/erp-sales-ordering@sha256:8409ae1761586611df343b6660ad49096de75712394f83df694d0d49d0f310d7`，配置 ID `sha256:a2b35079…`、内置程序 SHA-256 `074aa739…`）。先跑旧负控与 ENOSYS 对照，再跑候选受限启动；可参考：
+4. 另行获得授权后，在隔离的原生 amd64 旧环境（相同旧内核、Podman、真实旧默认过滤、SELinux、原 UID 与资源限制、专用临时卷、独立端口、禁外联）加载同一候选归档或按 digest 引用候选，并加载 v1.0.23 旧正式镜像（摘要 `ghcr.io/woveln/erp-sales-ordering@sha256:8409ae1761586611df343b6660ad49096de75712394f83df694d0d49d0f310d7`，配置 ID `sha256:a2b35079…`、内置程序 SHA-256 `074aa739…`）。先在真实旧默认过滤下确认旧正式镜像复现 `pthread_create` EPERM 非零退出、记录实际 errno 并完成 ENOSYS 对照，再确认候选在旧默认下通过 CLI、健康与并发写入/重启读取完整链；可参考（参数不兼容时按断言等价执行并留存输出）：
 
 ```bash
 ENGINE=podman OLD_IMAGE=<已加载的旧正式镜像> \
   bash scripts/runtime-compat.sh <候选镜像引用或已加载标签>
 ```
 
-若旧引擎不兼容脚本参数，按 `scripts/runtime-compat.sh` 中的 seccomp 基线、实际 errno 探针和断言清单用等价命令执行；旧版未复现 `pthread_create` EPERM、探针 errno 不符、候选任一受限检查失败、无法确认安全限制或 digest 漂移时，均暂缓准入。
+现代 CI 的 `[baseline]` 旧版默认成功不是现场旧默认过滤的预期结果；旧 Podman 现场以旧版真实默认失败和候选真实默认全链通过为准。若旧引擎不兼容脚本参数或无法识别注入 profile、无法完成实际 errno 探针/ENOSYS 对照，记录缺证并暂缓准入，同时附现代 CI 完整对照；旧版未复现 `pthread_create` EPERM、探针 errno 不符、候选任一受限检查失败、无法确认安全限制、digest 漂移或放宽限制/切换 unconfined 时，均暂缓准入，不能静默跳过。
 5. 现场隔离准入还应覆盖真实 `HEALTHCHECK` 命令、静态页、匿名 401、手册授权与按角色分发、模拟开单重试、重启和备份恢复演练；如依赖非标准 NSS，另验对应解析。归档只是候选验收制品，生产部署必须按 Tag 发布后记录的 GHCR/ACR digest 引用，不按 `latest` 或本地归档标签部署。
 
 ## 运行契约
