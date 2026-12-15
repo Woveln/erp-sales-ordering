@@ -32,7 +32,7 @@ func (draft *draftBody) UnmarshalJSON(data []byte) error {
 	}
 	for _, key := range []string{"customer_name", "address", "remark", "items"} {
 		if raw[key] == nil || string(raw[key]) == "null" {
-			return fmt.Errorf("draft: missing field `%s`", key)
+			return &missingJSONField{"draft", key}
 		}
 	}
 	for key := range raw {

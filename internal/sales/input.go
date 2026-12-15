@@ -90,8 +90,14 @@ func (terms *manualTerms) UnmarshalJSON(data []byte) error {
 	if err := decoder.Decode((*fields)(terms)); err != nil {
 		return err
 	}
-	if terms.Prices == nil || terms.Gifts == nil {
-		return fmt.Errorf("manual_terms requires prices and gifts")
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for _, key := range []string{"reason", "prices", "gifts"} {
+		if raw[key] == nil || string(raw[key]) == "null" {
+			return &missingJSONField{"manual_terms", key}
+		}
 	}
 	return nil
 }

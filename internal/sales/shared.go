@@ -142,6 +142,17 @@ func Body(req *http.Request, dest any) error {
 		if !json.Valid(data) {
 			return malformedJSON(data, err)
 		}
+		var missing *missingJSONField
+		if errors.As(err, &missing) {
+			path := missing.parent
+			if req.Pattern == "PUT /api/order-drafts/{id}" && path != "draft" {
+				path = "draft." + path
+			} else if req.Pattern == "POST /api/orders/{id}/resubmit" {
+				path = "input." + path
+			}
+			_, end := jsonField(data, path)
+			return Fail(422, deserializePrefix+path+": missing field `"+missing.field+"`"+jsonPosition(data[:end]))
+		}
 		var mismatch *json.UnmarshalTypeError
 		if errors.As(err, &mismatch) {
 			expected := map[string]string{"int64": "i64", "uint8": "u8", "bool": "a boolean", "string": "a string"}[mismatch.Type.String()]
@@ -203,6 +214,12 @@ func malformedJSON(data []byte, err error) error {
 func requiredJSON(req *http.Request, data []byte) error {
 	var fields string
 	switch req.Pattern {
+	case "POST /api/orders/{id}/actions":
+		var action string
+		if json.Unmarshal(data, &action) != nil || action != "approve" && action != "return" && action != "cancel" {
+			return Fail(422, deserializePrefix+"unknown variant `"+action+"`, expected one of `approve`, `return`, `cancel`"+jsonPosition(bytes.TrimRight(data, " \t\r\n")))
+		}
+		return nil
 	case "POST /api/admin/zhibang-settings/test", "PUT /api/admin/zhibang-settings":
 		fields = "url"
 	case "POST /api/auth/login":
@@ -227,6 +244,13 @@ func requiredJSON(req *http.Request, data []byte) error {
 		return Fail(422, err.Error())
 	}
 	for _, field := range strings.Fields(fields) {
+		if field == "role" && obj[field] != nil && string(obj[field]) != "null" {
+			var role string
+			if json.Unmarshal(obj[field], &role) != nil || role != "admin" && role != "review_finance" && role != "customer" {
+				_, end := jsonField(data, field)
+				return Fail(422, deserializePrefix+"role: unknown variant `"+role+"`, expected one of `admin`, `review_finance`, `customer`"+jsonPosition(data[:end]))
+			}
+		}
 		if obj[field] == nil {
 			return Fail(422, deserializePrefix+"missing field `"+field+"`"+jsonPosition(bytes.TrimRight(data, " \t\r\n")))
 		}

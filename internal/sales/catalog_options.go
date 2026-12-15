@@ -100,7 +100,7 @@ func (state *catalogOptions) copy(stale bool) Object {
 
 func (state *catalogOptions) read(ctx context.Context, source *catalogSource, logistics, refresh bool) (Object, bool) {
 	ttl := time.Minute
-	path := catalogBusinessPath
+	path := catalogBusinessPath + "?"
 	if logistics {
 		ttl = 5 * time.Minute
 		path = catalogLogisticsPath
@@ -132,7 +132,7 @@ func (state *catalogOptions) read(ctx context.Context, source *catalogSource, lo
 			state.forced = time.Now()
 			path += "&refresh=1"
 		} else {
-			path += "?refresh=1"
+			path += "refresh=1"
 		}
 	}
 	state.mu.Unlock()

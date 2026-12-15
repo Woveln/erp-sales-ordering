@@ -169,6 +169,9 @@ func TestCatalogBridgeErrorsDetailAndOptions(test *testing.T) {
 		case "/unauthorized":
 			writer.WriteHeader(401)
 		case catalogBusinessPath:
+			if req.RequestURI != catalogBusinessPath+"?" {
+				test.Error(req.RequestURI)
+			}
 			fmt.Fprint(writer, `{"options":[{"value":"正常","label":"正常"},{"value":"赠送"},{"value":"","label":"空"},{"value":"空标签","label":" "}]}`)
 		case "/v1/logistics-companies":
 			fmt.Fprint(writer, `{"companies":[{"id":1,"name":"顺达","enabled":true},{"id":2,"name":"顺达"},{"id":3,"name":"停用","enabled":false},{"id":4,"name":" ","enabled":true}],"fetched_at":"now"}`)

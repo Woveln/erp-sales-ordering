@@ -75,23 +75,23 @@ func customerHash(password string) (string, error) {
 	return hashPassword(password)
 }
 func (app *App) personnel(writer http.ResponseWriter, req *http.Request, user Identity) error {
-	if err := Permitted(user.Admin); err != nil {
-		return err
-	}
 	legacy := req.URL.Path == "/api/admin/members"
-	if req.Method == "GET" || req.Method == "HEAD" {
-		return app.listAccounts(writer, legacy)
-	}
 	var input struct {
 		Username, Role string
 		CustomerID     int64   `json:"customer_id"`
 		CustomerName   *string `json:"customer_name"`
 		Password       *string
 	}
-	if legacy || req.Method == "POST" {
+	if legacy && req.Method == "DELETE" || req.Method == "POST" {
 		if err := Body(req, &input); err != nil {
 			return err
 		}
+	}
+	if err := Permitted(user.Admin); err != nil {
+		return err
+	}
+	if req.Method == "GET" || req.Method == "HEAD" {
+		return app.listAccounts(writer, legacy)
 	}
 	name := strings.TrimSpace(input.Username)
 	if req.PathValue("username") != "" {

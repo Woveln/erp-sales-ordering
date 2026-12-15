@@ -11,6 +11,12 @@ import (
 
 const deserializePrefix = "Failed to deserialize the JSON body into the target type: "
 
+type missingJSONField struct{ parent, field string }
+
+func (missing *missingJSONField) Error() string {
+	return missing.parent + ": missing field `" + missing.field + "`"
+}
+
 func canonicalUUID(raw string) (string, string) {
 	if len(raw) == 0 || len(raw) > 45 {
 		return "", fmt.Sprintf("invalid length: found %d", len(raw))

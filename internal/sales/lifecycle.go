@@ -197,9 +197,6 @@ func (app *App) mutate(operation string) Handler {
 			if err := Body(req, &action); err != nil {
 				return err
 			}
-			if action != "approve" && action != "cancel" && action != "return" {
-				return Fail(422, "订单操作无效")
-			}
 		}
 		started := time.Now()
 		Audit("order.start", Object{"operation": action, "order_id": id})

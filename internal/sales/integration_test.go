@@ -233,6 +233,10 @@ func TestHTTPExtractorParity(test *testing.T) {
 		message, allow     string
 	}{
 		{"GET", "/api/nope", "", 404, "", ""},
+		{"GET", "/api/catalog?kind=staff", "", 400, "Failed to deserialize query string: kind: unknown variant `staff`, expected one of `customers`, `products`, `categories`", ""},
+		{"POST", "/api/orders/a/actions", `"unknown"`, 422, deserializePrefix + "unknown variant `unknown`, expected one of `approve`, `return`, `cancel` at line 1 column 9", ""},
+		{"POST", "/api/quote", `{"request_id":"00112233445566778899aabbccddeeff","customer_id":1,"items":[],"manual_terms":{"reason":"a","prices":[]}}`, 422, deserializePrefix + "manual_terms: missing field `gifts` at line 1 column 117", ""},
+		{"PUT", "/api/order-drafts/00112233445566778899aabbccddeeff", `{"draft":{"customer_id":1,"items":[]}}`, 422, deserializePrefix + "draft: missing field `customer_name` at line 1 column 37", ""},
 		{"POST", "/api/nope", "", 405, "", "GET,HEAD"},
 		{"DELETE", "/api/orders", "", 405, "", "GET,HEAD,POST"},
 		{"GET", "/api/products?customer_id=x", "", 400, "Failed to deserialize query string: customer_id: invalid digit found in string", ""},
@@ -247,4 +251,66 @@ func TestHTTPExtractorParity(test *testing.T) {
 		}
 	}
 	call("HEAD", "/api/admin/rebate-types", "", 200)
+}
+
+func TestPersonnelExtraction(test *testing.T) {
+	app := coreApp(test)
+	handler, err := app.Router()
+	if err != nil {
+		test.Fatal(err)
+	}
+	for _, user := range []Identity{{}, {Username: "staff"}, {Username: "finance", ReviewFinance: true}, {Username: "customer", CustomerID: 1}, {Username: "admin", Admin: true}} {
+		login := httptest.NewRecorder()
+		app.Auth.change(login, httptest.NewRequest("GET", "/", nil), &user)
+		for _, role := range []string{"staff", "review_finance"} {
+			body := `{"role":"` + role + `","username":"new-account"}`
+			req := httptest.NewRequest("POST", "/api/personnel/accounts", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			if user.Username != "" {
+				req.AddCookie(login.Result().Cookies()[0])
+			}
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, req)
+			status, count := 403, 0
+			switch {
+			case user.Username == "":
+				status = 401
+			case role == "staff":
+				status = 422
+				if response.Body.String() != deserializePrefix+"role: unknown variant `staff`, expected one of `admin`, `review_finance`, `customer` at line 1 column 15" {
+					test.Fatal(response.Body.String())
+				}
+			case user.Admin:
+				status, count = 201, 1
+			}
+			var actual int
+			if err := app.DB.QueryRow(`SELECT count(*) FROM accounts WHERE username='new-account'`).Scan(&actual); err != nil || actual != count || response.Code != status {
+				test.Fatal(user.Username, role, response.Code, response.Body.String(), actual, err)
+			}
+		}
+	}
+}
+
+func TestDraftUUIDForms(test *testing.T) {
+	call := demoHTTP(test, coreApp(test))
+	id := UUID()
+	path := "/api/order-drafts/"
+	draft := Object{"draft": Object{"customer_id": 1, "customer_name": "模拟", "address": "", "remark": "", "items": []Object{{"product_id": 1, "quantity": 1}}}}
+	var saved Object
+	for _, form := range []string{strings.ReplaceAll(id, "-", ""), "urn:uuid:" + id} {
+		if err := Decode(call("PUT", path+form, jsonText(draft), 200).Body.Bytes(), &saved); err != nil || saved["id"] != id {
+			test.Fatal(saved, err)
+		}
+		draft["revision"] = strings.ReplaceAll(Str(saved["revision"]), "-", "")
+	}
+	input := Object{"request_id": UUID(), "customer_id": 1, "header": Object{"invoice_type": "不开票", "invoice_tax_rate": 0}, "items": []Object{{"product_id": 1, "quantity": 1}}, "draft": Object{"id": "{" + id + "}", "revision": draft["revision"]}}
+	var quote Object
+	if err := Decode(call("POST", "/api/quote", jsonText(input), 200).Body.Bytes(), &quote); err != nil {
+		test.Fatal(err)
+	}
+	input["expected"] = quote
+	call("POST", "/api/orders", jsonText(input), 200)
+	input["draft"] = Object{"id": id, "revision": saved["revision"]}
+	call("POST", "/api/orders", jsonText(input), 200)
+	call("GET", path+id, "", 404)
 }

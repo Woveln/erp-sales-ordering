@@ -332,8 +332,16 @@ func (service *catalogService) handleUnits(writer http.ResponseWriter, req *http
 func (service *catalogService) search(writer http.ResponseWriter, req *http.Request, user Identity) error {
 	params := req.URL.Query()
 	kind := params.Get("kind")
+	if !params.Has("kind") {
+		return Bad("Failed to deserialize query string: missing field `kind`")
+	}
+	for _, field := range []string{"kind", "search", "selected"} {
+		if len(params[field]) > 1 {
+			return Bad("Failed to deserialize query string: duplicate field `" + field + "`")
+		}
+	}
 	if kind != "customers" && kind != "products" && kind != "categories" {
-		return Bad("档案类型无效")
+		return Bad("Failed to deserialize query string: kind: unknown variant `" + kind + "`, expected one of `customers`, `products`, `categories`")
 	}
 	search, err := catalogSearch(req)
 	if err != nil {
