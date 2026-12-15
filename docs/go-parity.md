@@ -19,10 +19,13 @@ target/sales-go --mode demo --port 0 --insecure-http --db-path "$(mktemp -d "$PW
 |---|---|
 |`TestDocumentedRoutes`|下表与实际路由注册一致，路径覆盖不代表每种业务组合均已验证。|
 |`TestBinaryOrderRejections`|对两端发送原始 HTTP。检查试算、建单、直接开合同、退回重提的首错及下标，空配送方式和显式 `remark:null` 均应 422。对比每次拒绝前后的 12 张业务表、单号、Bridge 提交与补写、模拟新增次数。合法重提保留单号，合法直开仅新增一次。|
+|`TestBinaryOrderRejections` 手工调价|四条路径分别提交 `prices` 中的 `[1,100]`、`[1,100,null]` 和带有效行键的 `[1,100,"sale"]`。核对 10 件商品单价 100 分、合计 1000 分，重复提交不重复取号、记账或新增合同。缺必填项返回 422，多余元素返回 400。|
 |`TestBinaryConnectionProbe`|用实际 Bridge 的会话计数区分已登录与未登录。匿名、客户、管理员分别验证地址缺失、错误类型、空串和可达性，确认缺失时不外发。|
 |`TestBinaryReceiptReplay`、`TestBinaryRollback`|在隔离副本上顺序切换 Rust 和 Go，检查历史迁移、回执字节、重试、冲突、运费记录和单号。回退时先停写、备份并关闭实例，再让旧程序打开副本验证，不能同时以两套服务写同一库。|
 
 `extract_schema.go` 按 Rust DTO 区分必填、默认和可空字段。`extract.go` 依原始顺序验证已知字段和数组元素，过滤允许忽略的字段后再交给业务解码。`extract_query.go` 按路由和原查询顺序处理参数。历史快照、导入、Bridge 响应仍用原有解码流程。提取失败返回纯文本，业务校验保留中文 JSON 与行级错误。管理员旧接口 `GET /api/admin/rules` 的基线 SQL 引用了缺失的 `rebate_bps` 列，原版与候选均返回数据库错误 500，现有 React 使用新的规则接口。
+
+Rust 结构体按数组提交时，尾部只有声明了 `serde(default)` 的字段才能省略，包括结构体整体声明的默认值。`Option` 允许显式 `null` 和对象键缺失。手工价 `Price.row_key` 有默认值，手工赠品 `Gift.source_product_id` 在数组中须给出第三项，允许为 `null`。订单输入和 `expected` 快照都遵循这套规则。
 
 官方 Linux/amd64 Runner 在 `scripts/ci-go.sh` 记录 `target/sales-go` 的 SHA-256，三层结束后复核。`scripts/go-image.sh` 在构建前和容器内再次校验同一摘要，运行原容器烟测，PR 不推镜像。当前构建使用 `-buildvcs=false` 且不上传可执行文件。独立差分套件需在干净提交上以 `-buildvcs=true` 另行构建，本地 `diagnose` 结果不能用于证明官方产物通过 `compare`。
 

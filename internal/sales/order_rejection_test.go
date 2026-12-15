@@ -244,6 +244,9 @@ func TestBinaryOrderRejections(test *testing.T) {
 				{"invalid-hex", "quote", `{"remark":"bad\u00zz"}`, 400},
 				{"leading-zero", "quote", `{"customer_id":01}`, 400},
 				{"variant", "quote", `{"delivery_method":{"pickup":3}}`, 422},
+				{"account-missing-position", "personnel/accounts", `["admin","name"]`, 422},
+				{"order-missing-position", "quote", `["00112233445566778899aabbccddeeff",1,null,{},[]]`, 422},
+				{"line-missing-source", "quote", `{"expected":{"lines":[[null,null,false,1,"a","a","a",0,1,1,0,false,false,null,null]]}}`, 422},
 				{"role", "personnel/accounts", invalidRole, 422},
 				{"role-null", "personnel/accounts", `{"role":null}`, 400},
 				{"password", "personnel/accounts/customer/password", `{"password":null}`, 422},
@@ -256,6 +259,7 @@ func TestBinaryOrderRejections(test *testing.T) {
 			compare("member-delete", "DELETE", "admin/members", `{"username":null}`, media, 422)
 			compare("media", "POST", "quote", "{}", "text/plain", 415)
 			const valid = `"customer_id":1,"header":{"invoice_type":"模拟票据","invoice_tax_rate":13},"items":[{"product_id":1,"quantity":10}]`
+			post("quote", `{"request_id":"`+UUID()+`","customer_id":1,"header":[],"items":[[1,10]],"manual_terms":{"reason":"manual","prices":[],"gifts":[[2,1,null]]},"expected":{"customer_name":"","zhibang_name":"","address":"","rebate_bps":0,"total_cents":1000,"lines":[[null,null,false,1,"a","a","a",0,10,100,0,false,false,null,null,null]]}}`, "")
 			quote := post("quote", `{"request_id":"`+UUID()+`",`+valid+`}`, "")
 			input := func(fields string) string {
 				return `{"request_id":"` + UUID() + `",` + fields + `,"expected":` + jsonText(quote) + `}`
@@ -294,6 +298,12 @@ func TestBinaryOrderRejections(test *testing.T) {
 				{"draft", `"draft":{"id":"bad"}`},
 				{"draft-missing", `"draft":{}`},
 				{"manual-price", `"manual_terms":{"prices":[{"price_cents":"2"}]}`},
+				{"price-empty", valid + `,"manual_terms":{"reason":"manual","prices":[[]],"gifts":[]}`},
+				{"price-short", valid + `,"manual_terms":{"reason":"manual","prices":[[1]],"gifts":[]}`},
+				{"price-null", valid + `,"manual_terms":{"reason":"manual","prices":[[1,null]],"gifts":[]}`},
+				{"syntax-price-long", valid + `,"manual_terms":{"reason":"manual","prices":[[1,100,null,  2]],"gifts":[]}`},
+				{"gift-source-missing", valid + `,"manual_terms":{"reason":"manual","prices":[],"gifts":[[2,1]]}`},
+				{"line-missing", `"expected":{"lines":[[]]}`},
 				{"manual-gift", `"manual_terms":{"gifts":[{"product_id":1}]}`},
 				{"manual-unknown", `"manual_terms":{"extra":true}`},
 				{"expected-lines", `"expected":{"lines":[{"gift":null}]}`},
@@ -362,6 +372,71 @@ func TestBinaryOrderRejections(test *testing.T) {
 				body := `{"request_id":"` + UUID() + `",` + fields + `}`
 				confirmed := post("quote", body, "")
 				post("orders", strings.TrimSuffix(body, "}")+`,"expected":`+jsonText(confirmed)+`}`, "")
+			}
+			for _, price := range []string{`[1,100]`, `[1,100,null]`, `[1,100,"sale"]`} {
+				test.Logf("手工调价 %s", price)
+				fields := valid
+				if strings.Contains(price, `"sale"`) {
+					fields = strings.Replace(fields, `"quantity":10`, `"quantity":10,"row_key":"sale"`, 1)
+				}
+				fields += `,"manual_terms":{"reason":"manual","prices":[` + price + `],"gifts":[]}`
+				checkAmount := func(snapshot Object) {
+					test.Helper()
+					lines := Objects(snapshot["lines"])
+					if Int(snapshot["total_cents"]) != 1000 || len(lines) == 0 || Int(lines[0]["price_cents"]) != 100 || Int(lines[0]["quantity"]) != 10 {
+						test.Fatalf("调价后金额不符 %v", snapshot["total_cents"])
+					}
+				}
+				body := func() string { return `{"request_id":"` + UUID() + `",` + fields + `}` }
+				before := state("")
+				priced := post("quote", body(), "")
+				checkAmount(priced)
+				if state("") != before {
+					test.Fatal("试算产生副作用")
+				}
+				expected := Obj(priced["manual_terms"])
+				var prices []any
+				if Decode([]byte(`[`+price+`]`), &prices) != nil || expected == nil {
+					test.Fatal("缺少手工条款")
+				}
+				expected["prices"] = prices
+				submit := func(path string) Object {
+					test.Helper()
+					payload := strings.TrimSuffix(body(), "}") + `,"expected":` + jsonText(priced) + `}`
+					if strings.HasSuffix(path, "/resubmit") {
+						payload = `{"return_revision":1,"input":` + payload + `}`
+					}
+					view := post(path, payload, "")
+					order := Obj(view["order"])
+					checkAmount(Obj(view["snapshot"]))
+					if Int(order["total_cents"]) != 1000 || Str(order["number"]) == "" {
+						test.Fatal(path, "订单金额或单号不符")
+					}
+					after := state("")
+					replays := []string{payload}
+					if price == `[1,100]` {
+						replays = append(replays, strings.ReplaceAll(payload, price, `[1,100,null]`))
+					}
+					for _, replay := range replays {
+						repeated := Obj(post(path, replay, "")["order"])
+						if repeated["id"] != order["id"] || repeated["number"] != order["number"] || state("") != after {
+							test.Fatal(path, "重放改变了订单或重复提交")
+						}
+					}
+					return order
+				}
+				placed := submit("orders")
+				path := "orders/" + Str(placed["id"])
+				post(path+"/actions", `"return"`, "")
+				updated := submit(path + "/resubmit")
+				if updated["number"] != placed["number"] || updated["state"] != "pending" {
+					test.Fatal("重提未沿用原单号")
+				}
+				direct := submit("sales-contracts")
+				after := state("")
+				if direct["state"] != "approved" || after.orders != before.orders+2 || after.sequence != before.sequence+2 || after.resubmissions != before.resubmissions+1 || after.additions != before.additions+1 || after.submissions != before.submissions+1 || after.patches != before.patches+1 {
+					test.Fatalf("调价提交计数异常 %+v -> %+v", before, after)
+				}
 			}
 		})
 	}

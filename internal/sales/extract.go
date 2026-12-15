@@ -104,6 +104,13 @@ func expectedDefaults(snapshot Object) error {
 	if err := snapshotDefaults(snapshot); err != nil {
 		return err
 	}
+	if snapshot["manual_terms"] != nil {
+		var terms manualTerms
+		if err := Decode([]byte(jsonText(snapshot["manual_terms"])), &terms); err != nil {
+			return extraction(422, deserializePrefix+"invalid request body")
+		}
+		snapshot["manual_terms"] = toObject(terms)
+	}
 	for _, field := range wireSnapshot.fields {
 		if field.nullable && field.name != "rebate_cents" && snapshot[field.name] == nil || field.kind == wireAmounts && len(Obj(snapshot[field.name])) == 0 {
 			delete(snapshot, field.name)
@@ -496,7 +503,7 @@ func (cursor *bodyCursor) object(kind *wireType, path string) error {
 		}
 	}
 	for _, field := range kind.fields {
-		if !field.optional && !seen[field.name] {
+		if field.requiredKey() && !seen[field.name] {
 			return cursor.reject(422, path, "missing field `"+field.name+"`", cursor.offset())
 		}
 	}
@@ -518,9 +525,9 @@ func (cursor *bodyCursor) array(kind *wireType, path string) error {
 		}
 		if !more {
 			if structure {
-				for _, field := range kind.fields[index:] {
-					if !field.optional || field.nullable && kind != wireHeader && kind != wireItem {
-						return cursor.reject(422, path, fmt.Sprintf("invalid length %d, expected %s with %d elements", index, kind.name, len(kind.fields)), cursor.offset())
+				for position := index; position < len(kind.fields); position++ {
+					if !kind.fields[position].hasDefault {
+						return cursor.reject(422, path, fmt.Sprintf("invalid length %d, expected %s with %d elements", position, kind.name, len(kind.fields)), cursor.offset())
 					}
 				}
 				cursor.clean.WriteByte('}')
@@ -535,7 +542,7 @@ func (cursor *bodyCursor) array(kind *wireType, path string) error {
 		field := wireField{kind: kind.element}
 		if structure {
 			if index >= len(kind.fields) {
-				return cursor.reject(400, path, "trailing characters", cursor.next()+1)
+				return cursor.reject(400, path, "trailing characters", cursor.tokenStart()+1)
 			}
 			field = kind.fields[index]
 			cursor.clean.WriteString(jsonText(field.name))

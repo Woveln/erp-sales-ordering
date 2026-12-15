@@ -144,7 +144,7 @@ func extractQuery(req *http.Request) error {
 		query.Set(name, value)
 	}
 	for _, field := range fields {
-		if !field.optional && !query.Has(field.name) {
+		if field.requiredKey() && !query.Has(field.name) {
 			return reject("missing field `" + field.name + "`")
 		}
 	}
