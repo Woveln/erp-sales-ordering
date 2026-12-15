@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { adoptConfirmText, canAdoptFreight, createFreightRuleList, customerDisplayName, manualRecordRow, productDisplayName,
+import { adoptConfirmText, canAdoptFreight, createFreightRuleList, customerDisplayName, manualRecordRow, matchesFreightReadback, matchesFreightReceipt, productDisplayName,
   recordTimeText, unknownName } from './src/freight-records.js'
 
 import { createPolicyActionGuard, createPolicyEditor, policySnapshot, refreshImportedPolicies } from './src/policy-editor-state.js'
@@ -9,6 +9,40 @@ const money = cents => '¥' + (cents / 100).toFixed(2)
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
 const freightPage = cents => ({ rates: [{ customer_id: 1, product_id: 2, unit_id: 368, revision: 1, unit_cents: cents }], previous_offset: null, next_offset: null })
+const coordinate = { customer_id: '1', product_id: '2', unit_id: '368' }
+
+test('运费原价保存接受未变的版本，读回可继续使用同一版本编辑', async () => {
+  const receipt = freightPage(125).rates[0]
+  const list = createFreightRuleList({ read: async () => freightPage(125) })
+  assert.equal(matchesFreightReceipt(receipt, coordinate, { unit_cents: 125, expected_revision: 1 }, true), true)
+  assert.equal(await list.reload('/admin/freight?customer_id=1&product_id=2&unit_id=368'), true)
+  assert.equal(matchesFreightReadback(list.currentRule(coordinate), receipt), true)
+})
+
+test('运费变价需要新版回执，拒绝错误金额、单位和旧版本', () => {
+  const input = { unit_cents: 150, expected_revision: 1 }
+  const receipt = { ...freightPage(150).rates[0], revision: 4 }
+  assert.equal(matchesFreightReceipt(receipt, coordinate, input, false), true)
+  for (const invalid of [null, { revision: 1 }, { unit_cents: 125 }, { unit_id: 369 }, { customer_id: 2 }, { product_id: 3 }]) {
+    assert.equal(matchesFreightReceipt(invalid && { ...receipt, ...invalid }, coordinate, input, false), false)
+  }
+  assert.equal(matchesFreightReceipt(receipt, coordinate, input, true), false)
+})
+
+test('运费新增零值、改为零值和零值原价保存都能核对回执', () => {
+  const receipt = { ...freightPage(0).rates[0], revision: 2 }
+  assert.equal(matchesFreightReceipt(receipt, coordinate, { unit_cents: 0, expected_revision: null }, false), true)
+  assert.equal(matchesFreightReceipt(receipt, coordinate, { unit_cents: 0, expected_revision: 1 }, false), true)
+  assert.equal(matchesFreightReceipt(receipt, coordinate, { unit_cents: 0, expected_revision: 2 }, true), true)
+  assert.equal(matchesFreightReadback({ ...receipt }, receipt), true)
+})
+
+test('运费重读发现同价不同版本、金额变化或规则消失均不采纳为编辑基线', () => {
+  const receipt = freightPage(125).rates[0]
+  for (const change of [null, { revision: 3 }, { unit_cents: 0 }, { unit_id: 369 }]) {
+    assert.equal(matchesFreightReadback(change && { ...receipt, ...change }, receipt), false)
+  }
+})
 
 test('同品分单位定位，旧手填记录缺单位或缺版本不能采纳', () => {
   const initialPage = freightPage(180)

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { protectPolicyRequests } from './session-refresh.js'
 import { CatalogSelect } from './catalog-select.jsx'
-import { adoptConfirmText, canAdoptFreight, createFreightRuleList, customerDisplayName, freightUnitLabel, manualRecordRow, productDisplayName } from './freight-records.js'
+import { adoptConfirmText, canAdoptFreight, createFreightRuleList, customerDisplayName, freightUnitLabel, manualRecordRow, matchesFreightReadback, matchesFreightReceipt, productDisplayName } from './freight-records.js'
 import { readProductUnitDirectory } from './customer-policy-grid.js'
 import { FreightImportDialog } from './freight-import.jsx'
 
@@ -126,20 +126,32 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
       return
     }
     const cents = Number(parts[1]) * 100 + Number((parts[2] ?? '').padEnd(2, '0'))
+    const coordinate = { customer_id: customer, product_id: product, unit_id: unit }
+    const input = { unit_cents: cents, expected_revision: revision }
+    const unchanged = formBaseline.current === price(cents)
     await mutate(async () => {
-      await api(`${rulePath}/${customer}/${product}/${unit}`, { unit_cents: cents, expected_revision: revision }, 'PUT')
+      const receipt = await api(`${rulePath}/${customer}/${product}/${unit}`, input, 'PUT')
       if (!alive.current) return
-      resetPrice()
+      if (!matchesFreightReceipt(receipt, coordinate, input, unchanged)) {
+        setError('运费保存回执与提交内容不一致，请重新核对规则后再操作。')
+        return
+      }
+      const ok = await filter(coordinate)
+      if (!alive.current) return
+      if (!ok) {
+        setNotice('运费规则已保存，但清单重读失败，请重试后再编辑。')
+        return
+      }
+      const saved = rules.currentRule(coordinate)
+      if (!matchesFreightReadback(saved, receipt)) {
+        setError('运费保存回执与清单重读不一致，请重新核对规则后再操作。')
+        return
+      }
+      formBaseline.current = live.current = price(saved.unit_cents)
+      setRevision(saved.revision); setAmount(formBaseline.current)
       guard?.changed()
-      const nextFilters = { customer_id: customer, product_id: product, unit_id: unit }
-      const ok = await filter(nextFilters)
-      const saved = ok && rules.currentRule(nextFilters)
-      if (saved && saved.unit_cents === cents && saved.revision !== revision) {
-        formBaseline.current = price(cents)
-        setRevision(saved.revision); setAmount(price(cents))
-      } else if (ok) { setError('运费已提交，读回结果不一致，请重新核对规则。'); return }
       setRefresh(value => value + 1)
-      setNotice(ok ? '运费规则已保存。' : '运费规则已保存，但清单重读失败，请重试后再编辑。')
+      setNotice('运费规则已保存。')
     })
   }
 
