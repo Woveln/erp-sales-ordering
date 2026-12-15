@@ -292,10 +292,8 @@ func (service *contractService) Submit(ctx context.Context, user Identity, id st
 		return nil, Conflict(message)
 	}
 	rawOrdinal := Str(result["id"])
-	if !saved && !claimed {
-		if selectedShipping {
-			service.recordShippingIdentityConflict(ctx, user, order, snapshot, rawOrdinal, Str(result["number"]))
-		}
+	if !saved && !claimed && selectedShipping {
+		service.recordShippingIdentityConflict(ctx, user, order, snapshot, rawOrdinal, Str(result["number"]))
 		return nil, Conflict("智邦已存在同编号合同，但本订单没有对应的写入记录，请人工核对归属")
 	}
 	allowShippingWrite := saved || claimed
