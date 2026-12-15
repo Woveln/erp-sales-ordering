@@ -23,8 +23,12 @@ RUN node build.mjs \
  && node --test chrome86-artifacts.test.mjs \
  && node /build/scripts/check-manual-package.mjs /build
 
-# 构建阶段 2：musl 静态二进制（x86_64-unknown-linux-musl）。
-FROM rust:1.99-bookworm AS builder
+FROM rust:1.99-bookworm AS manifests
+WORKDIR /build
+COPY Cargo.toml Cargo.lock docker/normalize-manifests.sh ./
+RUN bash normalize-manifests.sh /normalized
+
+FROM rust:1.99-bookworm AS rust-deps
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends musl-tools build-essential pkg-config \
@@ -34,10 +38,20 @@ RUN apt-get update \
 WORKDIR /build
 
 # 工作区成员 xtask 的清单也要在，否则 cargo 无法解析根工作区。
-COPY Cargo.toml Cargo.lock ./
+COPY --from=manifests /normalized/ ./
 COPY xtask/Cargo.toml xtask/Cargo.toml
 COPY xtask/src xtask/src
 
+RUN mkdir src \
+ && printf 'fn main() {}\n' > src/main.rs \
+ && cargo build --release --locked --package sales-ordering --bin sales-ordering \
+      --target x86_64-unknown-linux-musl \
+ && cargo clean --release --package sales-ordering --target x86_64-unknown-linux-musl \
+ && rm src/main.rs
+
+FROM rust-deps AS builder
+
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
 COPY demo ./demo

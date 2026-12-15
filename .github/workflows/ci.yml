@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 分支试跑依赖缓存与本地镜像烟测，不发布
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -35,12 +40,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+
+      - uses: actions/cache/restore@v4
+        id: npm
+        with:
+          path: ~/.npm
+          key: node-cache-Linux-x64-npm-${{ hashFiles('web/package-lock.json') }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: check
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       # scripts/ci.sh 只调 `node build.mjs`，不会自己装依赖；干净 runner 上先补 npm ci。
       - name: 安装前端依赖
@@ -176,12 +186,78 @@ jobs:
           path: ~/go/pkg/mod/cache/download
           key: ${{ steps.go-mod.outputs.cache-primary-key }}
 
+      - uses: actions/cache/save@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm.outputs.cache-hit != 'true'
+        with:
+          path: ~/.npm
+          key: ${{ steps.npm.outputs.cache-primary-key }}
+
+  docker-deps:
+    name: docker dependencies cache
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run && github.ref_type == 'branch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检查 Docker 依赖缓存是否存在
+        id: deps-cache
+        uses: ./.github/actions/docker-deps
+        with:
+          lookup-only: true
+
+      - name: 准备 BuildKit（仅缓存未命中）
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: false
+
+      - name: 编译 Docker 依赖层（仅缓存未命中）
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --target rust-deps \
+            --cache-to type=local,dest=target/docker-deps-cache,mode=max \
+            --output type=cacheonly .
+
+      - name: 保存 Docker 依赖缓存（仅缓存未命中）
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/docker-deps-cache
+          key: ${{ steps.deps-cache.outputs.key }}
+
+  smoke:
+    name: docker smoke (no push)
+    needs: [check, docker-deps]
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/docker-deps
+        id: deps-cache
+      - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: false
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: sales-ordering:smoke
+          cache-from: ${{ steps.deps-cache.outputs.source }}
+          provenance: false
+          sbom: false
+      - run: bash scripts/container-smoke.sh sales-ordering:smoke
+
   image:
     name: docker image
     needs: check
     # 只有版本 Tag 或手动触发才进入镜像 job；main 的普通提交只跑检查。
     # 手动触发若落在分支或非法标签上，会由 release-tags.sh 在构建前明确失败。
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    if: (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && !inputs.dry_run
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -201,7 +277,11 @@ jobs:
         id: flags
         run: bash scripts/release-tags.sh --repo "${IMAGE}" Cargo.toml
 
+      - uses: ./.github/actions/docker-deps
+        id: deps-cache
       - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: false
 
       - name: 登录 GHCR
         uses: docker/login-action@v3
@@ -223,8 +303,7 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.flags.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: ${{ steps.deps-cache.outputs.source }}
           # 关掉 attestation：buildx 会额外挂一个 application/vnd.oci.empty.v1+json 引用清单，
           # 阿里云 ACR 会拒收，导致同步失败。
           provenance: false
@@ -308,6 +387,8 @@ jobs:
           fi
 
       - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: false
 
       - name: 登录 GHCR 与 ACR
         env:
