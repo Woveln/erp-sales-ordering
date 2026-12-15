@@ -1,0 +1,4 @@
+**
+!target/sales-go
+!web/dist/**
+!web/private/**

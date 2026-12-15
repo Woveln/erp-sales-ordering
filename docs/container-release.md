@@ -4,6 +4,25 @@
 
 镜像实现见 Issue #2（`Dockerfile`、`.dockerignore`、`.github/workflows/ci.yml`、`scripts/container-smoke.sh`）。本文的运行契约已按 Issue #2 当前 Dockerfile 对齐（alpine 运行镜像、uid 10001、数据目录 `/data`、curl 探活 `/api/health`）；本地容器烟测由 Issue #2 执行并以其结果为准，本文不把尚未发生的结果写成已实测，真实服务器部署仍由原点运维另行验证。
 
+## Go 候选镜像验证
+
+下文的发布流程仍适用于根目录 `Dockerfile` 构建的 Rust 镜像。迁移期间，PR 和 `main` 的 `check` 还会在 GitHub 托管的 `ubuntu-24.04` x64 Runner 上本地加载、烟测并删除 Go 候选镜像。这个步骤只使用原有只读权限，不推送镜像。版本 Tag 继续使用原发布流程。
+
+本地复现需要 Linux amd64、Ubuntu 24.04、Go 1.26.x、GCC、Docker BuildKit、Node.js 22 和原 Rust 工具链。从工作流 `BRIDGE_IMAGE` 指定的镜像按 digest 提取 `/usr/local/bin/zhibang-bridge`，将 `MOCK_TEST_BRIDGE_BIN` 导出为其可执行文件的绝对路径。在仓库根目录依次运行以下命令。
+
+```bash
+npm --prefix web ci --no-audit --no-fund
+bash scripts/ci.sh
+bash scripts/ci-go.sh
+bash scripts/go-image.sh
+```
+
+- `ci-go.sh` 复用 Rust 基准、前端资源及 Bridge。开启 CGO，执行格式检查、模块校验、vet 和带竞态检测的测试。单独启动 Rust 参考栈核对目录及合同，用两个二进制验证新库和 v16 库双向升级与回退。随后通过 `MOCK_TEST_SALES_BIN` 指定本次构建的 `target/sales-go`，强制跑托管三层测试。`--sales-bin` 优先于该变量，两者均未指定时沿用 Rust 默认路径。
+- `go-image.sh` 复查 Chromium 86 产物及手册隔离。`docker/go.Dockerfile` 的专用忽略文件只放行该二进制、`web/dist` 与 `web/private`。Ubuntu 24.04 运行层提供 glibc、curl 和 CA，沿用 uid/gid 10001、`/data` 和健康检查。脚本核对平台、动态库及镜像内外 SHA-256，再跑完整 `container-smoke.sh`。
+- Go 只按 `go.mod` 与 `go.sum` 的组合哈希恢复模块下载目录，关闭 `setup-go` 自动缓存。仅在 `main` 推送且检查成功、未精确命中时保存一次。源码变化会重新构建程序，编译缓存和候选镜像层均不上传。
+
+后续获准切换时，将 Go 验证扩展到版本 Tag，把同次通过烟测的单平台镜像连同校验值交给发布任务，核验后按 `release-tags.sh` 生成的标签推送。保留版本校验、GHCR 按 digest 拉回烟测、ACR `--prefer-index=false` 复制及逐标签 digest 比对。切换前完成旧库备份和回退演练，保留上一版 Rust 镜像 digest。
+
 ## 本次发布（v1.0.0）
 
 - 本次目标版本为 `v1.0.0`，与 `Cargo.toml` 的本包版本 `1.0.0` 一致；用户已明确要求本次发布并构建 `v1.0.0`，因此本次 Tag、GHCR/ACR 双仓发布及发布所需 PR 合入不再逐项索要授权。

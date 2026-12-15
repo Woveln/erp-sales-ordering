@@ -235,7 +235,7 @@ async function start(options) {
     throw new Error('找不到 zhibang-bridge 二进制：' + bridgeBin +
       '。请先构建（cargo build）或用 MOCK_TEST_BRIDGE_BIN 指定路径。')
   }
-  const salesBin = options.salesBin ??
+  const salesBin = options.salesBin ?? process.env.MOCK_TEST_SALES_BIN ??
     join(root, options.targetDir ?? 'target', 'debug', 'sales-ordering' + exe)
   if (!existsSync(salesBin)) {
     throw new Error('找不到开单服务二进制：' + salesBin + '。请先构建（cargo build），或用 --sales-bin 指定。')
