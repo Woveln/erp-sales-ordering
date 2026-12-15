@@ -20,6 +20,12 @@ func (input *orderInput) prepare() error {
 	if input.Items == nil || !slices.Contains([]string{"", "delivery", "pickup"}, input.Delivery) || !slices.Contains([]string{"rate", "amount"}, input.Header.DiscountMode) || !slices.Contains([]string{"immediate", "deferred"}, input.Header.InvoicePlan) {
 		return Fail(422, "订单格式无效")
 	}
+	if input.Delivery == "pickup" {
+		input.ShippingSelection = shippingSelectionField{}
+		input.Address = ""
+		input.Header.Recipient = ""
+		input.Header.RecipientPhone = ""
+	}
 	if input.Draft != nil {
 		if !uuidPattern.MatchString(input.Draft.ID) || !uuidPattern.MatchString(input.Draft.Revision) {
 			return Fail(422, "草稿编号无效")
@@ -186,6 +192,13 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 	snapshot, err := app.confirmed(ctx, user, input, nil, direct)
 	if err != nil {
 		return nil, err
+	}
+	if direct {
+		if service, ok := app.Contract.(*contractService); ok {
+			if err = service.revalidateShippingBeforeAdd(ctx, snapshot); err != nil {
+				return nil, err
+			}
+		}
 	}
 	tx, err := app.DB.BeginTx(ctx, nil)
 	if err != nil {

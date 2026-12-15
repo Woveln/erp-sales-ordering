@@ -11,17 +11,18 @@ import (
 )
 
 type draftBody struct {
-	Number       string       `json:"order_number"`
-	Header       orderHeader  `json:"header"`
-	CustomerID   *int64       `json:"customer_id"`
-	CustomerName string       `json:"customer_name"`
-	Address      string       `json:"address"`
-	Delivery     *string      `json:"delivery_method"`
-	FreightMode  *string      `json:"freight_mode,omitempty"`
-	Company      *string      `json:"logistics_company,omitempty"`
-	Remark       string       `json:"remark"`
-	Items        []orderItem  `json:"items"`
-	Terms        *manualTerms `json:"manual_terms,omitempty"`
+	Number            string                 `json:"order_number"`
+	Header            orderHeader            `json:"header"`
+	CustomerID        *int64                 `json:"customer_id"`
+	CustomerName      string                 `json:"customer_name"`
+	Address           string                 `json:"address"`
+	ShippingSelection shippingSelectionField `json:"shipping_selection,omitzero"`
+	Delivery          *string                `json:"delivery_method"`
+	FreightMode       *string                `json:"freight_mode,omitempty"`
+	Company           *string                `json:"logistics_company,omitempty"`
+	Remark            string                 `json:"remark"`
+	Items             []orderItem            `json:"items"`
+	Terms             *manualTerms           `json:"manual_terms,omitempty"`
 }
 
 func (draft *draftBody) UnmarshalJSON(data []byte) error {
@@ -37,7 +38,7 @@ func (draft *draftBody) UnmarshalJSON(data []byte) error {
 	}
 	for key := range raw {
 		switch key {
-		case "order_number", "header", "customer_id", "customer_name", "address", "delivery_method", "freight_mode", "logistics_company", "remark", "items", "manual_terms":
+		case "order_number", "header", "customer_id", "customer_name", "address", "shipping_selection", "delivery_method", "freight_mode", "logistics_company", "remark", "items", "manual_terms":
 		default:
 			return fmt.Errorf("draft: unknown field `%s`", key)
 		}
@@ -57,6 +58,11 @@ func (draft draftBody) validate() error {
 	}
 	if !validFreight(draft.FreightMode) {
 		return Bad("运费承担方式无效，请重新选择")
+	}
+	if textOf(draft.Delivery) != "pickup" {
+		if err := draft.ShippingSelection.selection().validate(); err != nil {
+			return err
+		}
 	}
 	if !validText(textOf(draft.Company), 50) {
 		return Bad("物流公司无效，请重新选择")
@@ -147,6 +153,12 @@ func (app *App) saveDraft(writer http.ResponseWriter, req *http.Request, user Id
 		draft.Company = nil
 	} else {
 		draft.Company = &company
+	}
+	if textOf(draft.Delivery) == "pickup" {
+		draft.ShippingSelection = shippingSelectionField{Present: true}
+		draft.Address = ""
+		draft.Header.Recipient = ""
+		draft.Header.RecipientPhone = ""
 	}
 	if err := draft.validate(); err != nil {
 		return err

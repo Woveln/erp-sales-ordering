@@ -26,7 +26,7 @@ func TestUpgradeAndReopen(test *testing.T) {
 			test.Fatal(err)
 		}
 		var count int
-		if err = db.QueryRow(`SELECT count(*) FROM _sqlx_migrations WHERE success=1 AND length(checksum)=48`).Scan(&count); err != nil || count != 25 {
+		if err = db.QueryRow(`SELECT count(*) FROM _sqlx_migrations WHERE success=1 AND length(checksum)=48`).Scan(&count); err != nil || count != 26 {
 			test.Fatal(count, err)
 		}
 		if err = db.QueryRow(`SELECT count(*) FROM accounts WHERE username='reviewer' AND role='admin'`).Scan(&count); err != nil || count != 1 {
@@ -34,7 +34,7 @@ func TestUpgradeAndReopen(test *testing.T) {
 		}
 		db.Close()
 	}
-	for _, statement := range []string{`UPDATE _sqlx_migrations SET success=0 WHERE version=2`, `UPDATE _sqlx_migrations SET success=1,checksum=x'00' WHERE version=2`, `UPDATE _sqlx_migrations SET version=26 WHERE version=2`} {
+	for _, statement := range []string{`UPDATE _sqlx_migrations SET success=0 WHERE version=2`, `UPDATE _sqlx_migrations SET success=1,checksum=x'00' WHERE version=2`, `UPDATE _sqlx_migrations SET version=27 WHERE version=2`} {
 		db, err := sql.Open("sqlite3", path)
 		if err != nil {
 			test.Fatal(err)

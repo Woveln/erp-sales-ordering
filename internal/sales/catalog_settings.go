@@ -92,6 +92,8 @@ func RegisterCatalog(app *App, routes Routes) error {
 	}
 	service.switchSource(service.origin)
 	app.Catalog = service
+	app.Shipping = &shippingClient{app: app, catalog: service}
+	routes["GET /api/customers/{customer_id}/shipping-addresses"] = service.shippingAddresses
 	routes["GET /api/customers"] = service.handleCustomers
 	routes["GET /api/products"] = service.handleProducts
 	routes["GET /api/products/units"] = service.handleUnits

@@ -24,7 +24,7 @@ Orca 的 linked worktree 使用 `.git` 文件，而 Go 的 VCS 戳只识别 `.gi
 |`TestBinaryOrderRejections` 手工调价|四条路径分别提交 `prices` 中的 `[1,100]`、`[1,100,null]` 和带有效行键的 `[1,100,"sale"]`。核对 10 件商品单价 100 分、合计 1000 分，重复提交不重复取号、记账或新增合同。缺必填项返回 422，多余元素返回 400。|
 |`TestBinaryConnectionProbe`|用实际 Bridge 的会话计数区分已登录与未登录。匿名、客户、管理员分别验证地址缺失、错误类型、空串和可达性，确认缺失时不外发。|
 |`TestBinaryReceiptReplay`|检查 Go 的回执字节、同请求重试、异内容冲突，确保不重复新增订单、取号或记账。|
-|`TestBinaryUpgradeRestart`|用 Go 二进制在隔离副本验证新库、v16、v24 升级到 0025、重启和历史数据保留；0025 保留旧运费表但不推断旧规则单位，正常服务可继续使用 0025。冻结 Rust 回退只由离线审计覆盖，不能把旧 Rust 用于 0025 库。|
+|`TestBinaryUpgradeRestart`|用 Go 二进制在隔离副本验证新库、v16、v24 升级到 0026、重启和历史数据保留；0025 保留旧运费表但不推断旧规则单位，0026 新增独立收货地址进度表，正常服务可继续升级使用。冻结 Rust 回退只由离线审计覆盖，不能把旧 Rust 用于 0025 库。|
 
 `extract_schema.go` 按 Rust DTO 区分必填、默认和可空字段。`extract.go` 依原始顺序验证已知字段和数组元素，过滤允许忽略的字段后再交给业务解码。`extract_query.go` 按路由和原查询顺序处理参数。历史快照、导入、Bridge 响应仍用原有解码流程。提取失败返回纯文本，业务校验保留中文 JSON 与行级错误。管理员旧接口 `GET /api/admin/rules` 的基线 SQL 引用了缺失的 `rebate_bps` 列，原版与候选均返回数据库错误 500，现有 React 使用新的规则接口。
 
@@ -45,6 +45,16 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 
 对应回归位于 `internal/sales/freight_sales_test.go`，并在 `policy_test.go`、`import_batch_test.go`、`integration_test.go` 中覆盖单条版本/同价回执、采纳、列表筛选、组合保存整批回滚、并发保存、直接 CSV 预检改动与旧库升级。日常先跑 `go vet ./...`、`go test -race ./...`；完整三层与镜像使用 `scripts/ci.sh`、`scripts/go-image.sh`。旧 Rust 冻结套件仅作离线对照；它不能覆盖 0025，也不能作为回退到 Rust 的依据。
 
+## 客户收货地址选择（0026）
+
+Go 直接执行 `migrations/0026_contract_shipping_progress.sql`，新增独立收货地址进度表，不回填旧订单。`GET /api/customers/{customer_id}/shipping-addresses` 返回 `customer_id`、`addresses` 与 `shipping_write_enabled`，每个地址固定含 `address_id`、`address_version`、三态 `is_default`、`recipient`、`mobile`、`phone`、`address`、`postal_code`；路径客户 ID 严格规范十进制，原串 ID 不转数字。草稿、试算、下单和退回重提接受 `shipping_selection {address_id, address_version}`，未选时不回填客户档案、不调用收货地址接口，自提清空地址字段。
+
+Bridge 契约参考 `eceb3ae8225fdf70b9ef5d029bad56bf9896e7e9` 的 `docs/API.md` 和 `docs/SHIPPING-ADDRESSES.md`：列表成功为 `ok:true,customer_id,addresses`；合同 GET/PUT 成功为 `ok:true,ord,customer_id,shipping_address`（五字段对象或整体 `null`，不回传地址 ID/版本）；错误信封固定 `{ok:false,error:{code,message,hint}}`。销售端按 `error.code` 区分提交前拒绝与已尝试提交，`upstream_rejected`、`upstream_duplicate`、`upstream_uncertain`、`readback_mismatch`、`upstream_timeout` 均保留已建合同、只做只读核对，不自动重试或再次新增；缺少 ID 的内容匹配仅提示待核，不推断或重写。
+
+收货地址核对独立于合同、审核与返利。`POST /api/orders/{id}/shipping-address/reconcile` 只接受整数 `expected_revision`，只 GET 已有合同，冲突或超时保留进度并使普通冲突动作暂停；进程重启和并发重试只恢复未完成阶段，合同新增最多一次。能力探测严格 fail-closed：真实 Bridge 当前读写能力恒为 `false` 且列表/合同 GET/PUT 返回 `500 config_error`，销售端映射为 `503` 而非空列表；未选或只读时仍可留空建单，已选不得误标成功。销售端收货地址客户端当前仅允许回环地址，真实上游审批窗口、锁与原子写入未验证前不得启用。
+
+对应回归位于 `internal/sales/shipping_test.go`、`shipping_flow_test.go`、`shipping_regression_test.go` 和 `shipping_bridge_live_test.go`，覆盖直开、财审、草稿恢复与退回重提、默认后清空、无地址零调用、人工改址、同 ID 内容变化、超时只读核对、重启恢复、并发防重复新增、归属与脱敏、旧 Bridge 能力缺失/错误类型/探测超时及真实本地 Bridge 默认关闭能力。全部使用回环合成数据，不连接生产或真实智邦。
+
 ## 对接约定
 
 所有实现位于 `internal/sales` 包。主干负责 `go.mod`、`go.sum`、`shared.go`、`modules.go`、启动与最终注册。每组提供形如 `func RegisterCatalog(app *App, routes Routes) error` 的注册函数，填充 `routes["GET /api/..."] = handler`，各 handler 由主干统一包鉴权、错误处理和 no-store。`Handler` 返回 error 或返回 `JSON(w,200,data)` / `NoContent(w)`。业务权限由各 handler 检查。`Object` 统一原 Rust JSON 字段名，金额用 int64，Decode 保留 json.Number，读用 Int、Str、Obj、Objects。模块私有符号和文件名用对应前缀。主干提供 `OpenDB(path string) (*sql.DB,error)`，测试使用 `t.TempDir()`。
@@ -64,7 +74,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 
 ## 路由清单
 
-按 `src/main.rs` 的 `app_with_manuals` 与 `src/fulfillment.rs` 的 `routes` 清点，共 93 个方法与路径组合。Go 的 `/manual/{filename...}` 同时覆盖 Rust 的 `/manual/` 和 `/manual/{*filename}`。下表用于核对注册范围，单列的别名也须通过相同权限检查。GET 隐含 HEAD。静态目录在路由之外处理。
+按 `src/main.rs` 的 `app_with_manuals` 与 `src/fulfillment.rs` 的 `routes` 清点，Rust 基线共 93 个方法与路径组合；新增 2 个收货地址路由后 Go 共 95 个方法与路径组合。Go 的 `/manual/{filename...}` 同时覆盖 Rust 的 `/manual/` 和 `/manual/{*filename}`。下表用于核对注册范围，单列的别名也须通过相同权限检查。GET 隐含 HEAD。静态目录在路由之外处理。
 
 |模块|方法|路径|
 |---|---|---|
@@ -86,6 +96,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 |主干|POST|`/api/orders/{id}/actions`|
 |主干|POST|`/api/orders/{id}/resubmit`|
 |A|GET|`/api/customers`|
+|A|GET|`/api/customers/{customer_id}/shipping-addresses`|
 |A|GET|`/api/products`|
 |A|GET|`/api/products/units`|
 |A|GET|`/api/catalog`|
@@ -103,6 +114,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 |B|GET|`/api/orders/{id}/contract-lookup`|
 |B|POST|`/api/orders/{id}/contract-submit`|
 |B|POST|`/api/orders/{id}/contract-link`|
+|B|POST|`/api/orders/{id}/shipping-address/reconcile`|
 |C|GET|`/api/rebate-types`|
 |C|GET|`/api/admin/rules`|
 |C|POST,DELETE|`/api/admin/rules/{customer_id}/{product_id}`|

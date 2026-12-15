@@ -347,15 +347,21 @@ func (app *App) calculate(ctx context.Context, user Identity, input orderInput, 
 	if customer == nil {
 		return nil, Bad("智邦没有该客户或当前账号不可查看")
 	}
-	address := strings.TrimSpace(input.Address)
-	if address == "" {
-		address = strings.TrimSpace(Str(customer["address"]))
-	}
+	address := ""
+	var frozenShipping Object
 	if input.Delivery == "pickup" {
-		address = ""
-	}
-	if input.Delivery == "delivery" && (address == "" || chars(address) > 200) {
-		return nil, Bad("送货订单须填写 1 至 200 字的收货地址")
+		input.ShippingSelection = shippingSelectionField{}
+		input.Address = ""
+		input.Header.Recipient = ""
+		input.Header.RecipientPhone = ""
+	} else if selection := input.ShippingSelection.selection(); selection != nil {
+		var err error
+		frozenShipping, err = app.resolveShippingSelection(ctx, input.CustomerID, *selection)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		address = strings.TrimSpace(input.Address)
 	}
 	var company any
 	if input.Delivery != "pickup" && input.Company != nil {
@@ -392,6 +398,11 @@ func (app *App) calculate(ctx context.Context, user Identity, input orderInput, 
 		header.BusinessType = "正常"
 	}
 	snapshot := Object{"customer_name": customer["name"], "zhibang_name": customer["name"], "customer_category": customer["category"], "address": address, "header": toObject(header), "rebate_bps": int64(0), "discount_cents": int64(0), "total_cents": int64(0), "freight_cents": int64(0), "lines": []Object{}}
+	if frozenShipping != nil {
+		if err = applyFrozenShipping(snapshot, frozenShipping); err != nil {
+			return nil, err
+		}
+	}
 	if customer["category"] == nil {
 		delete(snapshot, "customer_category")
 	}

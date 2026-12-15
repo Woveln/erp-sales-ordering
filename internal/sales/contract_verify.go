@@ -155,7 +155,14 @@ func contractIsArray(value any) bool {
 	return false
 }
 func (service *contractService) verify(saved, sent Object, total int64) error {
+	return service.verifyShipping(saved, sent, total, false)
+}
+
+func (service *contractService) verifyShipping(saved, sent Object, total int64, deferAddress bool) error {
 	for _, key := range []string{"DeliveryAddress", "DeliveryWay", "Remark", "InvoiceMode"} {
+		if deferAddress && key == "DeliveryAddress" {
+			continue
+		}
 		expected, ok := sent[key]
 		if !ok || expected == "" || key != "Remark" && contractBlank(expected) {
 			continue
@@ -231,6 +238,9 @@ func (service *contractService) verify(saved, sent Object, total int64) error {
 		}
 	}
 	for _, field := range contractHeaders {
+		if deferAddress && (field.key == "recipient" || field.key == "recipient_phone") {
+			continue
+		}
 		key := Str(service.headers[field.key])
 		if value, exists := sent[key]; exists && !contractEquivalent(contractActual(saved, key), value) {
 			return Conflict("智邦合同业务字段与开单内容不一致，暂不关联")

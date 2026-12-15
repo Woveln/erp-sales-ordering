@@ -67,7 +67,7 @@ SALES_CATALOG_REFRESH_BACKOFF_SECS=30
 ZHIBANG_CATALOG_FIELDS='{"customer_id":"<客户ID列>","customer_name":"<客户名称列>","address":"<地址列>","product_id":"<商品ID列>","product_code":"<商品编号列>","product_name":"<商品名称列>","unit":"<销售单位列>","price":"<客户含税单价列>","unit_id":"<商品单位ID列>"}'
 ```
 
-`address` 缺失时由开单员填写。要按客户编码检索，配置 `customer_code`，要在下拉选择客户类别，配置 `customer_category`，值都取实际客户列表列 ID。类别选项由返回的客户类别去重得到。`price` 需以元返回。订单头的票据类型由开单员按本单实际情况填写，并用于合同明细的 `InvoiceTypeName`；本系统不读取或计算商品税率。生产数据库保存交易快照、规则和返利明细。选品和试算使用共享的短期查询缓存，正式提交和重新提交实时核对客户资料和价格。
+`address` 不再作为新订单的默认收货地址，也不会在未选择客户收货地址时回填到订单或合同；要按客户编码检索，配置 `customer_code`，要在下拉选择客户类别，配置 `customer_category`，值都取实际客户列表列 ID。类别选项由返回的客户类别去重得到。`price` 需以元返回。订单头的票据类型由开单员按本单实际情况填写，并用于合同明细的 `InvoiceTypeName`；本系统不读取或计算商品税率。生产数据库保存交易快照、规则和返利明细。选品和试算使用共享的短期查询缓存，正式提交和重新提交实时核对客户资料和价格。
 
 表单档案快照由所有账号共享一份，经 Bridge 网关身份分页拉取，缓存固定 300 秒；开单查询缓存同样 300 秒，商品查询再按客户区分。缓存到期后接口立即返回上一次快照，并在后台单飞刷新；刷新失败保留旧快照并记日志，默认 30 秒内不重复整拉（`SALES_CATALOG_REFRESH_BACKOFF_SECS` 可调），不影响正在进行的查询。进程刚启动、尚无快照时在后台启动重建，请求只等待有限时间：总时限默认 60 秒（`SALES_CATALOG_REBUILD_TIMEOUT_SECS`，须为正整数秒，仅启动时读取），超时返回 503 和可读错误；前端档案下拉 30 秒超时后提示重试，但客户端断开不会取消后台重建，重试不会从第一页重新整拉。并发冷启动只允许一个任务重建，其余请求立即返回「智邦档案正在加载」而不是排队。商品档案中缺少商品编码的单行会跳过并记汇总 warning，不影响其它客户和商品；商品编码列整体缺失仍按字段映射错误返回 502。鉴权失效时清除快照。客户价与档案可见范围须在启用客户入口前核实。当前以登录名记录操作员，重命名账号时需核对存量订单归属。商品列表返回顺序与智邦商品档案行序一致，不按请求输入顺序重排。
 
@@ -191,6 +191,21 @@ sudo sqlite3 /var/lib/sales-ordering/sales.sqlite \
 隔离演练使用独立副本、回环端口和虚构数据。先用 `0021` 二进制创建历史订单并备份，在另一份副本上启动新版验证迁移、历史预览和新备注行为。保留升级副本，单独启动 `0021` 二进制确认其拒绝该迁移版本。无写入场景从升级前备份的另一份副本启动旧版。已有写入场景保留新版数据库与 Mock 合同，重启修复版，检查新备注、冻结快照、已存报文和按原单号回查仍可用。
 
 获授权员工在开单确认时可直接创建智邦合同；其他已审核订单仍可由授权人员在订单详情提交。合同读回核对通过后，系统记录合同编号及内部 ID。手工登记入口用于未发起系统写入的订单。正式启用前，用真实测试实例确认必填项、源单号查重、字段映射、赠品写入、合同打印及下游出库发货。
+
+### 0026 客户收货地址选择与独立核对进度
+
+`0026_contract_shipping_progress.sql` 新增独立表 `contract_shipping_progress`，按订单和合同内部 ID 记录设址尝试、租约、核对版本、脱敏原因与明细补写进度；不回填历史订单、不修改既有快照或合同报文。历史已关联合同、未选择地址的订单、旧草稿、自提和旧 Bridge 部署保持原行为，不会因新增表自动初始化收货地址核对或补写合同地址。
+
+销售端读写契约与 Bridge `eceb3ae8225fdf70b9ef5d029bad56bf9896e7e9` 的离线契约对齐，仅用于本地回环合成验证：
+
+- `GET /api/customers/{customer_id}/shipping-addresses` 返回 `customer_id`、`addresses` 和布尔 `shipping_write_enabled`；每个地址含 `address_id`、`address_version`、三态 `is_default`（`true`/`false`/`null`）、`recipient`、`mobile`、`phone`、`address`、`postal_code`。`address_id` 和 `address_version` 为原样不透明串，不做数字或浮点转换；空数组是正常结果，读开关关闭、配置错误、能力缺失或响应异常都不能当作空列表成功。
+- 草稿、试算、下单和退回重提接受可选 `shipping_selection {address_id, address_version}`。选中时先按原新增流程创建合同，再由 Bridge 修改同一合同并回读；冻结快照派生现有地址、收件人和收件电话字段。未选或明确留空时完全不调用收货地址接口、不回填客户档案、不自动清除智邦合同地址，仍可正常建单；自提始终清空地址字段并跳过。
+- Bridge `GET /v1/contracts/{ord}/shipping-address` 和 `PUT /v1/contracts/{ord}/shipping-address` 只返回五字段快照或整体 `null`，成功响应不回传地址 ID 或版本；销售端不要求或推断 ID。`PUT` 仅发送 `{customer_id, address_id, expected_address_version}`，`customer_id` 与 `ord` 严格保留规范十进制数字串并核对响应身份。错误按 `error.code` 分类：提交前冲突不自动重试，`upstream_rejected`、`upstream_duplicate`、`upstream_uncertain`、`readback_mismatch`、`upstream_timeout` 均保留已建合同并先只读核对。
+- 收货地址使用独立进度状态，不回滚已成功的合同、审核或返利。`POST /api/orders/{id}/shipping-address/reconcile` 仅接受整数 `expected_revision`，只核对已有合同，先 GET，绝不新增合同或再次发送设址；缺有效 ID 时只有完整五字段逐项一致才保留待核说明，缺键、脱敏、部分匹配、同 ID 内容变化和人工改址均不冒认，冲突转人工。进程重启、并发重试和超时后都只恢复未完成阶段，合同新增始终最多一次。
+
+Bridge `healthz` 的 `features.shipping_addresses.read_enabled` 与 `write_enabled` 必须同时存在且为布尔值才视为可用；只读时允许明确留空建单，已选地址在提交/审核前被拒绝且零设址写入。真实 Bridge 进程当前两项恒为 `false`，客户列表、合同 GET 和合同 PUT 均返回 `500 config_error`；销售端映射为 `503` 脱敏提示而非空列表。销售端收货地址客户端当前仅允许回环 HTTP(S) 本地模拟地址，生产配置的非回环 Bridge 地址会按不可用 fail-closed，不会连接真实智邦或启用未经证实的补写。真实上游锁、审批窗口、并发原子性和回读时序尚未在目标环境验证，解除限制前不得打开真实设址。
+
+升级前排空所有写入、生成一致备份并记录在途合同。旧二进制不能连接已应用 `0026` 的库；如需回退，停止新版并保留进度表与备份，先按合同号只读核对在途合同，再恢复迁移前一致备份与配套旧版，不得删除 `_sqlx_migrations`、进度表或手工重试设址。
 
 ### 0025 运费分销售单位升级与回退
 

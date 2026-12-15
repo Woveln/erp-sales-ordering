@@ -61,8 +61,9 @@ var (
 		defaultNullable("business_type", wireString), defaultNullable("unit_id", wireInt), defaultNullable("freight_unit_cents", wireInt),
 		defaulted("note", wireString), defaulted("points", wireInt), defaulted("warehouse", wireString), defaulted("storage_location", wireString),
 		defaulted("outbound_method", wireString), defaulted("auxiliary_quantity", wireString), defaultNullable("policy", wireString))
-	wireTerms = structure("Terms", true, required("reason", wireString), required("prices", sequence(wirePrice)), required("gifts", sequence(wireGift)))
-	wireLine  = structure("Line", false,
+	wireTerms             = structure("Terms", true, required("reason", wireString), required("prices", sequence(wirePrice)), required("gifts", sequence(wireGift)))
+	wireShippingSelection = structure("ShippingSelection", true, required("address_id", wireString), required("address_version", wireString))
+	wireLine              = structure("Line", false,
 		defaultNullable("base_quantity", wireString), defaultNullable("base_unit_name", wireString), defaulted("purchase_main_quantity", wireBool),
 		required("product_id", wireInt), required("code", wireString), required("name", wireString), required("unit", wireString),
 		defaulted("unit_id", wireInt), required("quantity", wireInt), required("price_cents", wireInt), defaulted("discount_cents", wireInt),
@@ -85,9 +86,10 @@ var (
 	wireReference = structure("Reference", false, required("id", wireUUID), required("revision", wireUUID))
 	wireDraft     = structure("Draft", true, defaulted("order_number", wireString), defaulted("header", wireHeader), nullableField("customer_id", wireInt),
 		required("customer_name", wireString), required("address", wireString), nullableField("delivery_method", wireDelivery), defaultNullable("freight_mode", wireString),
-		defaultNullable("logistics_company", wireString), required("remark", wireString), required("items", sequence(wireItem)), defaultNullable("manual_terms", wireTerms))
+		defaultNullable("logistics_company", wireString), defaultNullable("shipping_selection", wireShippingSelection), required("remark", wireString), required("items", sequence(wireItem)), defaultNullable("manual_terms", wireTerms))
 	wireOrder = structure("OrderInput", false, required("request_id", wireUUID), required("customer_id", wireInt), defaultNullable("order_number", wireString),
 		defaulted("header", wireHeader), required("items", sequence(wireItem)), defaulted("remark", wireString), defaulted("address", wireString),
+		defaultNullable("shipping_selection", wireShippingSelection),
 		defaultNullable("delivery_method", wireDelivery), defaultNullable("freight_mode", wireString), defaultNullable("logistics_company", wireString),
 		defaultNullable("draft", wireReference), defaultNullable("manual_terms", wireTerms), nullableField("expected", wireSnapshot))
 	wireMember = structure("AdminMemberInput", false, required("username", wireString))
@@ -95,12 +97,13 @@ var (
 )
 
 var bodySchemas = map[string]*wireType{
-	"POST /api/quote":                wireOrder,
-	"POST /api/orders":               wireOrder,
-	"POST /api/sales-contracts":      wireOrder,
-	"POST /api/orders/{id}/resubmit": structure("Resubmission", false, required("return_revision", wireInt), required("input", wireOrder)),
-	"POST /api/orders/{id}/actions":  variants("approve", "return", "cancel"),
-	"PUT /api/order-drafts/{id}":     structure("Save", false, nullableField("revision", wireUUID), required("draft", wireDraft)),
+	"POST /api/quote":                                  wireOrder,
+	"POST /api/orders":                                 wireOrder,
+	"POST /api/sales-contracts":                        wireOrder,
+	"POST /api/orders/{id}/resubmit":                   structure("Resubmission", false, required("return_revision", wireInt), required("input", wireOrder)),
+	"POST /api/orders/{id}/actions":                    variants("approve", "return", "cancel"),
+	"POST /api/orders/{id}/shipping-address/reconcile": structure("ShippingReconcile", true, required("expected_revision", wireInt)),
+	"PUT /api/order-drafts/{id}":                       structure("Save", false, nullableField("revision", wireUUID), required("draft", wireDraft)),
 	"POST /api/personnel/accounts": structure("CreateAccount", false, required("role", variants("admin", "review_finance", "customer")),
 		required("username", wireString), nullableField("customer_id", wireInt), nullableField("customer_name", wireString), nullableField("password", wireString)),
 	"POST /api/personnel/accounts/{username}/password": structure("PasswordInput", false, required("password", wireString)),

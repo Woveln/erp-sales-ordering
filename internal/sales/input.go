@@ -107,19 +107,20 @@ type draftRef struct {
 	Revision string `json:"revision"`
 }
 type orderInput struct {
-	RequestID   string       `json:"request_id"`
-	CustomerID  int64        `json:"customer_id"`
-	Number      *string      `json:"order_number"`
-	Header      orderHeader  `json:"header"`
-	Items       []orderItem  `json:"items"`
-	Remark      string       `json:"remark"`
-	Address     string       `json:"address"`
-	Delivery    string       `json:"delivery_method,omitempty"`
-	FreightMode *string      `json:"freight_mode,omitempty"`
-	Company     *string      `json:"logistics_company,omitempty"`
-	Draft       *draftRef    `json:"draft,omitempty"`
-	Terms       *manualTerms `json:"manual_terms,omitempty"`
-	Expected    Object       `json:"expected"`
+	RequestID         string                 `json:"request_id"`
+	CustomerID        int64                  `json:"customer_id"`
+	Number            *string                `json:"order_number"`
+	Header            orderHeader            `json:"header"`
+	Items             []orderItem            `json:"items"`
+	Remark            string                 `json:"remark"`
+	Address           string                 `json:"address"`
+	ShippingSelection shippingSelectionField `json:"shipping_selection,omitzero"`
+	Delivery          string                 `json:"delivery_method,omitempty"`
+	FreightMode       *string                `json:"freight_mode,omitempty"`
+	Company           *string                `json:"logistics_company,omitempty"`
+	Draft             *draftRef              `json:"draft,omitempty"`
+	Terms             *manualTerms           `json:"manual_terms,omitempty"`
+	Expected          Object                 `json:"expected"`
 }
 
 func textOf(value *string) string {
@@ -230,6 +231,11 @@ func checkTexts(fields ...textLimit) string {
 func (input orderInput) validate(user Identity) error {
 	if len(input.Items) < 1 || len(input.Items) > 100 {
 		return Bad("商品明细须为 1 至 100 行")
+	}
+	if input.Delivery != "pickup" {
+		if err := input.ShippingSelection.selection().validate(); err != nil {
+			return err
+		}
 	}
 	if chars(input.Address) > 200 {
 		return Bad("收货地址不可超过 200 字")

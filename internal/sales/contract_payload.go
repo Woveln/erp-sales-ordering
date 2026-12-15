@@ -229,7 +229,11 @@ func (service *contractService) Validate(ctx context.Context, snapshot Object, r
 	if contractInvoice(service.write, name, rate) == "" {
 		return Bad("本单票据类型和税率不在智邦配置中，请重新选择")
 	}
+	selectedShipping := snapshotShippingSelected(snapshot)
 	for _, field := range contractHeaders {
+		if selectedShipping && (field.key == "recipient" || field.key == "recipient_phone") {
+			continue
+		}
 		if contractTrim(header[field.key]) != "" && service.headers[field.key] == nil {
 			return Bad("智邦合同尚未映射" + field.label + "字段")
 		}
@@ -332,7 +336,11 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 	if snapshot["contract_remark"] != nil {
 		remark = Str(snapshot["contract_remark"])
 	}
-	payload := Object{"HTId": number, "Title": title, "CompanyName": snapshot["zhibang_name"], "DeliveryAddress": Str(snapshot["address"]), "Remark": remark}
+	selectedShipping := snapshotShippingSelected(snapshot)
+	payload := Object{"HTId": number, "Title": title, "CompanyName": snapshot["zhibang_name"], "Remark": remark}
+	if !selectedShipping {
+		payload["DeliveryAddress"] = Str(snapshot["address"])
+	}
 	if method := snapshot["delivery_method"]; method != nil {
 		payload["DeliveryWay"] = map[string]string{"delivery": "送货", "pickup": "自提"}[Str(method)]
 	}
@@ -362,6 +370,9 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 			date = approved.Format(time.DateOnly)
 		}
 		for _, field := range contractHeaders {
+			if selectedShipping && (field.key == "recipient" || field.key == "recipient_phone") {
+				continue
+			}
 			if value := contractTrim(header[field.key]); value != "" {
 				payload[Str(service.headers[field.key])] = value
 			}

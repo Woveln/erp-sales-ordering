@@ -222,8 +222,9 @@ func catalogCustomerRows(table catalogTable, fields map[string]string, wanted st
 		if _, ok := row["customer_id"]; !ok {
 			return nil, catalogMissing("customer_id")
 		}
-		id, _ := catalogInteger(row["customer_id"])
-		if !ValidID(id) {
+		rawID := catalogText(row["customer_id"])
+		id, parseErr := strconv.ParseInt(rawID, 10, 64)
+		if parseErr != nil || !shippingCanonicalUint(rawID) || !ValidID(id) || strconv.FormatInt(id, 10) != rawID {
 			return nil, catalogUpstream("智邦客户 ID 格式无效")
 		}
 		if wanted != "" && wanted != strconv.FormatInt(id, 10) {

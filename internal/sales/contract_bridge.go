@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 )
@@ -144,11 +143,11 @@ func (service *contractService) lookup(ctx context.Context, token, number, custo
 	if client != strings.TrimSpace(customer) {
 		return Object{"status": "customer_mismatch"}, nil
 	}
-	id, _ := contractInteger(table.cell(exact, Str(service.columns["id"])))
-	if id <= 0 {
+	id, ok := shippingScalar(table.cell(exact, Str(service.columns["id"])))
+	if !ok || strings.TrimSpace(id) == "" {
 		return nil, Fail(502, "智邦合同内部 ID 格式无效")
 	}
-	return Object{"status": "found", "number": number, "id": strconv.FormatInt(id, 10)}, nil
+	return Object{"status": "found", "number": number, "id": id}, nil
 }
 
 func (service *contractService) document(ctx context.Context, token, path string, body Object) (Object, error) {
