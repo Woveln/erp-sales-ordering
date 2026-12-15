@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  canPreviewImport, createFreightImportOperation, importLineNumber, importResultErrors, importResultText, importRowCustomer,
+  canConfirmFreight, canPreviewImport, createFreightImportOperation, importLineNumber, importResultErrors, importResultText, importRowCustomer,
   importRowPrice, importRowProduct, importRowSkipNote, importRowSkipped, importSkipNote,
   importStatusClass, importStatusLabel, importSummaryText,
 } from './freight-import.js'
@@ -123,18 +123,19 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
 
   async function runConfirm() {
     if (busy) return
-    if (!preview) { setError('请先预览，确认无误后再导入'); return }
+    if (!canConfirmFreight(preview)) { setError('请先预览，确认无误后再导入'); return }
     await operation.run('importing', async () => {
       const ticket = ++requestRef.current
       setError('')
       try {
-        const done = await api(confirmPath, { content, overwrite }, 'POST', POLICY_ACCESS)
+        const done = await api(confirmPath, { content, overwrite, preview_token: preview.preview_token }, 'POST', POLICY_ACCESS)
         if (ticket !== requestRef.current || !alive.current) return
         setResult(done)
         setPreview(null)
         await current.current.onImported?.()
       } catch (err) {
         if (ticket !== requestRef.current || !alive.current) return
+        setPreview(null)
         setError(err.status ? err.message : err.message + '；结果不明，请先核对规则，勿重复导入。')
       }
     })
@@ -160,7 +161,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     <div className="order-dialog-head">
       <div className="order-dialog-heading">
         <h1 id="freight-import-title">批量导入运费规则</h1>
-        <span className="muted">CSV 表头 customer_code,customer_name,product_code,product_name,unit_price；编号与名称二选一</span>
+        <span className="muted">每个销售单位单独一行，编号与名称二选一</span>
       </div>
       <button type="button" className="icon-button order-dialog-close" aria-label="关闭批量导入"
         disabled={busy} onClick={requestClose}>
@@ -171,9 +172,9 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     <div className="order-dialog-body freight-import-body" ref={bodyRef}>
       <section className="freight-import-step">
         <h2>1. 下载模板</h2>
-        <p className="muted">模板固定表头 <code>customer_code,customer_name,product_code,product_name,unit_price</code>，
+        <p className="muted">模板固定表头 <code>customer_code,customer_name,product_code,product_name,unit_name,unit_price</code>，
           客户与商品「编号」和「名称」二选一：只填编号、只填名称都可以，两列都填时必须指向同一条智邦档案；
-          单价按元填写（最多两位小数）。</p>
+          unit_name 必填销售单位名称，单价按元填写（最多两位小数）。有错误行时整批不写入。</p>
         <div className="rule-actions">
           <button className="button secondary" type="button" disabled={busy || disabled}
             onClick={downloadTemplate}>下载 CSV 模板</button>
@@ -187,7 +188,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
           <label>CSV 文件<input ref={fileRef} type="file" accept=".csv,text/csv" disabled={busy || disabled}
             onChange={pickFile} /></label>
           <label>或直接粘贴 CSV 内容<textarea rows={6} value={content} disabled={busy || disabled}
-            placeholder={'customer_code,customer_name,product_code,product_name,unit_price\nKH001,,DEMO-001,,1.20'}
+            placeholder={'customer_code,customer_name,product_code,product_name,unit_name,unit_price\nKH001,,DEMO-001,,包,0.09'}
             onChange={event => { setContent(event.target.value); setPreview(null); setResult(null) }} /></label>
         </div>
         {fileName && <p className="muted" role="status">已读取文件：{fileName}</p>}
@@ -200,7 +201,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
       </section>
 
       {preview && <div ref={previewRef}>
-        <FreightImportPreview rows={rows} summary={summary} overwrite={overwrite}
+        <FreightImportPreview rows={rows} summary={summary} overwrite={overwrite} confirmable={canConfirmFreight(preview)}
           busy={busy} disabled={disabled} onToggleOverwrite={runPreview} onConfirm={runConfirm} />
       </div>}
 
@@ -229,7 +230,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
  * 预览段落单独导出，SSR 冒烟可以直接渲染固定数据，不必驱动弹窗内部状态。
  * 只做展示：勾选覆盖与确认导入通过回调交给 FreightImportDialog。
  */
-export function FreightImportPreview({ rows = [], summary = null, overwrite = false, busy = false,
+export function FreightImportPreview({ rows = [], summary = null, overwrite = false, busy = false, confirmable = false,
   disabled = false, onToggleOverwrite = () => {}, onConfirm = () => {} }) {
   return <section className="freight-import-step">
     <h2>3. 预览与确认</h2>
@@ -242,16 +243,17 @@ export function FreightImportPreview({ rows = [], summary = null, overwrite = fa
     <p className="muted">{importSkipNote(overwrite, summary)}</p>
     <div className="table-scroll freight-import-table" role="region" aria-label="导入预览" tabIndex={0}>
       <table><thead><tr>
-        <th scope="col">行号</th><th scope="col">客户</th><th scope="col">商品</th>
+        <th scope="col">行号</th><th scope="col">客户</th><th scope="col">商品</th><th scope="col">销售单位</th>
         <th scope="col" className="numeric">单价（元）</th><th scope="col">状态</th><th scope="col">说明</th>
       </tr></thead>
-      <tbody>{!rows.length && <tr><td colSpan={6} className="report-empty">这份 CSV 没有可预览的数据行。</td></tr>}
+      <tbody>{!rows.length && <tr><td colSpan={7} className="report-empty">这份 CSV 没有可预览的数据行。</td></tr>}
         {rows.map((row, index) => {
           const skipped = importRowSkipped(row, overwrite)
           return <tr key={(row.line ?? 'row') + '-' + index} className={skipped ? 'is-skipped' : undefined}>
             <td>{importLineNumber(row)}</td>
             <td>{importRowCustomer(row)}</td>
             <td>{importRowProduct(row)}</td>
+            <td>{row.unit_name || '—'}{row.unit_id ? `（${row.unit_id}）` : ''}</td>
             <td className="numeric">{importRowPrice(row.unit_price_cents)}</td>
             <td><span className={importStatusClass(row.status)}>{importStatusLabel(row.status)}</span></td>
             <td>{row.message || (skipped ? importRowSkipNote() : '—')}</td>
@@ -259,7 +261,7 @@ export function FreightImportPreview({ rows = [], summary = null, overwrite = fa
         })}</tbody></table>
     </div>
     <div className="rule-actions">
-      <button className="button primary" type="button" disabled={busy || disabled || !rows.length}
+      <button className="button primary" type="button" disabled={busy || disabled || !confirmable}
         onClick={() => onConfirm()}>确认导入</button>
     </div>
   </section>

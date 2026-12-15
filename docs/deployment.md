@@ -1,10 +1,10 @@
 # 销售开单生产部署指南
 
-本文以一台能访问智邦的 Linux 内网服务器为例，使用 systemd 托管 Rust 服务，React 和 API 由同一个服务提供。应用默认监听本机回环地址，可用 `SALES_BIND` 或 `--bind` 调整。员工通过智邦登录，后续档案请求使用员工自己的会话。合同写入、客户入口账号和发货同步分别通过部署配置启用。
+本文以一台能访问智邦的 Linux 内网服务器为例，使用 systemd 托管原生 Go 服务，React 和 API 由同一个服务提供。应用默认监听本机回环地址，可用 `SALES_BIND` 或 `--bind` 调整。员工通过智邦登录，后续档案请求使用员工自己的会话。合同写入、客户入口账号和发货同步分别通过部署配置启用。
 
 ## 1. 部署前准备
 
-- 使用 GitHub 私有仓库指定的交付提交，准备可用的 Rust、Node.js 22、npm、curl、C 编译器及 SQLite 命令行。服务机器需要 curl，Node.js 和编译工具可装在构建机。
+- 使用 GitHub 私有仓库指定的交付提交，准备 Go 1.26 或更新版本、GCC 等 C 编译器（`go-sqlite3` 需要 CGO）、Node.js 22、npm、curl 及 SQLite 命令行。生产容器使用 Ubuntu 24.04 和 glibc；Node.js 和编译工具可装在构建机。
 - 确认部署主机能访问真实智邦实例。使用获授权的智邦账号验证每个岗位的客户和商品可见范围。智邦链路优先使用 HTTPS。智邦只提供 HTTP 时，将该链路留在受控内网。开单入口使用 HTTPS。
 - 向智邦管理员取得真实客户和产品列表响应中的 `source.table.cols[].id` 样本。需要核实商品实际成交价和单位，并确认合同明细如何接收单据票据类型。商品税率不从商品档案读取。模拟服务字段 ID 仅适用于模拟联调。
 - 定义业务使用者、入口认证、数据库备份和恢复责任。普通员工可录入和撤回本人未审核订单。审核员与财务通过岗位配置授权，历史订单也按可见客户范围查询。
@@ -14,17 +14,20 @@
 在项目根目录执行：
 
 ```bash
-cargo xtask build
+(cd web && npm ci --no-audit --no-fund && node build.mjs)
+CGO_ENABLED=1 go build -mod=readonly -trimpath \
+  -ldflags "-X main.version=$(cat VERSION)" -o target/sales-go ./cmd/sales
+target/sales-go --version
 ```
 
-如需在检出目录直接构建并运行发布版本，用 `cargo xtask run --release --mode zhibang --port 3000 --db-path ... --bind 0.0.0.0 --insecure-http`；xtask 会先构建前端，再编译并启动发布版二进制。正式托管仍建议按本节安装发布包后交给 systemd。
+生成的前端位于 `web/dist`，受控手册与手册原图位于 `web/private`，两者都须与同版本二进制一同交付。版本号以根目录 `VERSION` 为唯一来源，`target/sales-go --version` 应与交付版本一致。如需在检出目录直接运行，用 `target/sales-go --mode zhibang --port 3000 --data-root /var/lib/sales-ordering --bind 0.0.0.0 --insecure-http`。正式托管仍建议按本节安装发布包后交给 systemd。
 
 在目标机创建用户并安装本次发行文件：
 
 ```bash
 sudo useradd --system --home-dir /var/lib/sales-ordering --shell /usr/sbin/nologin sales-ordering
 sudo install -d -m 0755 /opt/sales-ordering /opt/sales-ordering/web
-sudo install -m 0755 target/release/sales-ordering /opt/sales-ordering/sales-ordering
+sudo install -m 0755 target/sales-go /opt/sales-ordering/sales-ordering
 sudo rm -rf /opt/sales-ordering/web/dist
 sudo cp -a web/dist /opt/sales-ordering/web/
 sudo rm -rf /opt/sales-ordering/web/private
@@ -189,6 +192,14 @@ sudo sqlite3 /var/lib/sales-ordering/sales.sqlite \
 
 获授权员工在开单确认时可直接创建智邦合同；其他已审核订单仍可由授权人员在订单详情提交。合同读回核对通过后，系统记录合同编号及内部 ID。手工登记入口用于未发起系统写入的订单。正式启用前，用真实测试实例确认必填项、源单号查重、字段映射、赠品写入、合同打印及下游出库发货。
 
+### 0025 运费分销售单位升级与回退
+
+升级前按下节的停写与备份流程保留一致副本。在隔离副本启动新版服务执行 `0025_freight_sales_units.sql`，核对 `_sqlx_migrations` 成功版本 25、`PRAGMA integrity_check` 结果为 `ok`。核对原规则与 `legacy_customer_product_freight` 行数和金额一致，新表 `customer_product_freight` 初始为空，历史订单快照、审计与手填记录不变，旧审计和旧手填的 `unit_id` 为空。不要清表，也不要按默认单位补填旧数据。
+
+前后端同步升级。先核对智邦销售单位字典，再按实际销售单位维护新规则，没有规则的单位运费按 0 计算。用同品不同单位复核订单运费和商品应收。详见[运费接口及导入约定](freight-sales-unit-api.md)。若需回退，停写并核对升级后的新增业务及合同状态，恢复迁移前一致备份与配套旧版前后端。
+
+容器以 `--data-root /data` 启动时实际库为 `/data/data/sales.sqlite`，命令行目录优先于镜像的 `SALES_DB_PATH` 环境变量；显式 `--db-path` 又优先于两者，并与 `--data-root` 互斥。生产升级保持既有启动参数，不额外添加 `--db-path`。升级到 25 后，旧版 Rust 不可继续使用（它会对分单位运费执行跨单位删除），不得仅凭二进制回退连接已迁移库；应停写、核对新增业务和合同影响，再按备份恢复或使用兼容 0025 的 Go 版本前向修复。
+
 ### 0024 运费审计与 1.0.19 升级回退
 
 `0024_customer_product_freight_audit.sql` 在 `0023` 的导入批次回执表之后，新增 `customer_product_freight_audit` 运费审计表及 `customer_product_freight_audit_coordinate` 坐标索引。三个触发器 `customer_product_freight_audit_insert`、`customer_product_freight_audit_update`、`customer_product_freight_audit_delete` 分别记录新增、单价变化和删除时的客户、商品与新旧单价；不回填历史审计，不改变既有运费、规则、订单或合同。统一导入将三类规则、审计和批次回执放在同一事务中，失败整批回滚。
@@ -222,7 +233,7 @@ WHERE name IN (
 
 返利和搭赠的批次导入随前后端同包升级。所有后端实例支持账号核对后再开放新版页面。旧页面的预检、确认、查询和结束请求缺少 `X-Policy-Expected-Account` 时会收到 `409 import_account_required`，请刷新并重新打开导入。已有未决批次需在原标签页用原管理员账号打开同类导入，再查询原批次。账号不符时服务返回 `409 import_account_mismatch`，该请求不会读写批次或修改规则和审计。换号前已被原账号受理的请求仍可能完成，以原账号查到的终态为准。
 
-账号核对无需新增数据库迁移，已存回执由新版服务在返回时附加账号归属。查询得到 `404 batch_pending` 只表示当前未查到终态。旧单步 CSV 导入和运费保持原接口契约。
+账号核对无需新增数据库迁移，已存回执由新版服务在返回时附加账号归属。查询得到 `404 batch_pending` 只表示当前未查到终态。运费分单位升级后的接口以 0025 说明为准。
 
 - 规则维护仅管理员可用。管理员需要搜索智邦档案时，客户和商品查询同样经 Bridge 网关身份发出，无需智邦会话。需要在返利规则中按客户类别维护时，在 `ZHIBANG_CATALOG_FIELDS` 中配置 `customer_category`，值取现场客户列表列 ID。旧版本升级后，原客户类别返利、商品默认搭赠、客户商品规则和分种类返利数据由数据库迁移自动迁入统一规则表，并留档在 `legacy_rule_records`；迁移可重复执行，旧表只读保留。
 - 原点生物生产实例于 2026-12-01 新增了三个非必填合同头字段（返利金额、搭赠说明、运费参考），又于 2026-12-03 新增「运费承担方式」下拉字段。既有「返利金额」继续沿用原配置。新增字段在一张未保存的新合同表单中可分别录入 `12.34` 元、搭赠说明和运费参考 `19.52` 元，录入后合同总额及优惠后总额仍为 `0.00`。
@@ -297,7 +308,7 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 - **回读门槛**：拆分行补写后按同一行 ID 回读，4102 与 4089 必须与计划一致才自动关联；任一不符或目标行丢失返回 409 并保留 submitted 状态，订单停在「待核对」，请按原订单号在智邦核查后重试（重试不会再 add，只走回查+补写）。
 - **旧入口限制**：旧「客户商品规则」与「商品默认搭赠」两个入口（含 CSV）只维护未拆分规则；收到 `split` 返回 400，写入/删除命中已有拆分坐标返回 409 并提示转到「优惠与规则」对应范围（按客户配置 → 选商品 → 搭赠，或通用规则 → 通用商品搭赠）操作，CSV 命中同一拆分坐标时整批拒绝、无部分写入；未拆分坐标的普通行不受影响。
 
-运费 CSV 与返利/搭赠不同：先预览再确认，确认后写入合法行并逐行报告坏行，不会因个别坏行撤销整批；需要覆盖既有客户×商品价格时先勾选覆盖。
+独立运费 CSV 必须填写销售单位名称，按客户、商品、单位逐行预检。需要覆盖已有价格时先勾选覆盖。确认时提交原文件内容、相同覆盖选项和预检凭证，任何错误或规则变化都会阻止整批写入。
 
 合同状态、收款计划、开票和预生产参数必须按目标实例策略单独核对。在获授权的测试账套验证合同新增副作用，包括自动收款计划、赠品识别、打印、出库和发货；不得将计划记录表述为已完成收款。现场试写参数及单据记录未随仓库迁移。模拟列名和参数见[模拟联调指南](zhibang-mock.md)。
 
@@ -381,7 +392,7 @@ ZB_SAVE_PASSWORD=<密码>
 - 合同明细自定义列（4102、4090–4093、4088）写入走 Bridge 2.0.2 的 `POST /v1/contracts/{ord}/detail-fields`（每行带 `fields`，按 dbname patch）：Bridge GET 智邦合同修改页取最新时间戳与页面模型，重建整表表单后保存，再回读合同详情核对。其中 4090–4093/4088 五个桥接专用列**不随 contract/add 提交**（生产实测会触发智邦 NRE），只在 Bridge 补写时写入；4102 仍随 add 提交但会被静默忽略；IsGift（赠送标记）不再上传。该保存会重写整张明细表，因此只在合同刚新增、尚未人工改动时调用；重复提交由 Bridge 自动换时间戳重试。
 - **每行业务类型与下拉选项**：业务类型是这一行「是什么」的唯一入口——选「赠送」即按赠品处理（0 元、不计返利、按赠品商品规则计运费），选其它类型按正常销售行；添加商品弹窗和明细表都提供该下拉，选项由 `GET /api/business-type-options`（员工/管理员；客户视图 403）实时从 Bridge 的 `GET /v1/fields/sysIcusIInheritIdIidI4102/options` 读取。该接口需要 Bridge 包含 `/v1/fields`（`zhibang-bridge` 的 `feat/field-options` 及以后）；更旧的 Bridge 返回 404，开单侧自动降级。Bridge 只解析智邦**合同添加页** `contract.ashx?view=Add` 的 `window.PageInitParams[0].source.options`（`v`→value、`n`→label），TTL 300 秒、单飞，失败保留上次好值并标 `stale`；**不要用合同修改页**代替，修改页没有完整选项定义。开单侧进程内缓存成功值 60 秒，失败另做 15 秒负缓存（避免冷启动时并发请求串行重复抓上游；切换 Bridge 地址会清空该缓存），`?refresh=1` 透传 Bridge 供管理员手工刷新。每次真正抓到成功列表（含 Bridge 返回的 stale 旧值）都会把选项写入 `system_settings`（键 `zhibang_business_type_options`），进程重启或切换 Bridge 丢失内存缓存后用它做 stale 校验；Bridge 不可用或页面结构变化时选项接口仍返回 HTTP 200：有成功值/持久化值就返回旧选项 + `fetched_at` + `stale:true`，从没成功过则返回 `{options:[正常,赠送],degraded:true}`，不挡开单。**写入前校验**：试算/提交生成快照前，销售行与 items 赠品行的显式 `business_type` 必须属于最近一次成功的选项列表；旧 `manual_terms.gifts` 在归一化时迁移，保留其原业务类型，不按当前选项重新校验（stale/持久化旧值也按该列表）；从未成功（degraded）时只允许配置的正常/赠送默认值，其它值返回 400 并指明非法值。审核与「补建合同」在首次外部写入前也会对**实际快照**做同一成员校验，旧版本留下的脏快照不会因为绕过试算就写进智邦。客户身份传入的 `business_type` 一律忽略，客户快照与派生合同预览会裁掉该字段。快照行记录 `business_type_verified`（服务端当时校验通过的原值）：审核/补建/退回重提时与该标记一致的历史值原样放行，客户端新改的值仍必须对照当前/持久化选项，历史非法值不会被放行。写入时 `contract/add` 与 Bridge 补写的 4102 都取**行值**（`Line.business_type`，旧快照/未传时正常行「正常」、搭赠行「赠送」）；0 元不等于赠送：只有业务类型「赠送」是赠品并强制价格 0；业务类型「样品」允许 0 元且 `gift=false`；正常/促销 0 元返回可读 400。赠品行始终留在 items/快照行里（`gift=true`、`business_type=赠送`），复制/退回重提随行恢复，不再写 `manual_terms.gifts`（该字段只兼容旧数据：读取时逐条单向展开成 items 赠品行并标 `legacy_gift`，保存后清空，不再按商品/数量吞并 items 行）；默认单位价格缺失/非法仍按原口径拒绝并提示改选单位。合同头业务类型已移除：`header.business_type` 仅保留反序列化兼容，不再校验、不写合同。同一商品允许任意多行，业务类型各行独立（例如正常 + 促销、正常 + 赠送都能同时存在）；不再按商品去重。回读仍按合同详情行 `Id` 逐行核对，不一致落 `detail_field` 告警。`gift_business_type_value` / `normal_business_type_value` 只作为未显式传行值时的默认值；新手工赠品行用 `items[].business_type` 显式带值，旧 `manual_terms.gifts[].business_type` 只在迁移旧数据时读取。
 - 商品价格优先取 Bridge 取价镜像 `GET /v1/price-schemes/lookup`，需要在 `ZHIBANG_CATALOG_FIELDS` 中映射整数 `unit_id`（原点实例为 `unitjb`），可选映射 `unit_names`、`unit_prices` 供展示；未命中、方案不在有效期或返回单位与请求不一致时回退智邦档案价；取价接口失败按上游错误中止提交链路，不静默回退。镜像默认 30 分钟刷新，不是实时价。
-- 按单位开单：`ZHIBANG_CATALOG_FIELDS` 映射 `unit_id` 后，商品会带出销售单位字典（`unit_names`，原点实例 `units`）与单位价格字典（`unit_prices`，原点实例 `unitPrices`）。开单页每个多单位商品出现单位下拉，改选单位后试算按该单位的价格重算，快照行留档 `unit_id` 与所选单位名；所选单位不在销售单位字典、或该单位无价格时，该行在 `/api/quote` 里降级为 `line_errors`（`unit_unknown` / `unit_price_missing`），其余行照常返回价格与合同明细；前端按行显示「待修复」，提交接口仍整体拒绝并不产生订单。起订量与购买倍数仍按商品默认单位口径校验；客户商品运费为商品级单价，无单位维度，改选单位不改变运费口径。默认单位的客户专属价仅在该单位成交时生效；改选其它单位时先按该单位查客户专属价方案，命中且生效中按方案价成交并标注来源，未命中或方案过期才按该单位档案价成交并标注来源，该单位无价格时试算直接报错。
+- 按单位开单：`ZHIBANG_CATALOG_FIELDS` 映射 `unit_id` 后，商品会带出销售单位字典（`unit_names`，原点实例 `units`）与单位价格字典（`unit_prices`，原点实例 `unitPrices`）。开单页每个多单位商品出现单位下拉，改选单位后试算按该单位的价格重算，快照行留档 `unit_id` 与所选单位名；所选单位不在销售单位字典、或该单位无价格时，该行在 `/api/quote` 里降级为 `line_errors`（`unit_unknown` / `unit_price_missing`），其余行照常返回价格与合同明细；前端按行显示「待修复」，提交接口仍整体拒绝并不产生订单。起订量与购买倍数仍按商品默认单位口径校验；客户商品运费按客户、商品和实际销售单位 ID 精确匹配，不跨单位、不自动折算；无匹配按 0，手填含 0 优先。旧版商品级规则保留在 `legacy_customer_product_freight` 供审计，不参与计价或导入。升级前手填记录没有单位，仍保留原单据但不可采纳。独立 CSV 增加 `unit_name`，确认必须带预检返回的 `preview_token`，任一错误整批拒绝。默认单位的客户专属价仅在该单位成交时生效；改选其它单位时先按该单位查客户专属价方案，命中且生效中按方案价成交并标注来源，未命中或方案过期才按该单位档案价成交并标注来源，该单位无价格时试算直接报错。
 - 客户价格方案页读取 Bridge 镜像列表与方案明细（`GET /v1/price-schemes` 与 `GET /v1/price-schemes/{id}`），单次最多展示 300 个方案，超出时返回中文错误；明细按 4 路并发抓取，展平结果在服务端缓存 60 秒，页面数据最多滞后 60 秒；管理员可在页面手动触发 Bridge 同步，成功后缓存立即失效。镜像默认 30 分钟刷新，不是实时价；同步失败保留旧镜像，页面仍可查询。手动同步会记录操作人、结果与耗时的审计日志。
 - Bridge 自身的鉴权失败会提示核对 `ZHIBANG_BRIDGE_TOKEN`，不会清除本地登录会话；上游转发错误沿用现有提示，且开单侧不会自动重试写操作。
 - 回滚：本版本已移除直连智邦模式，无法通过修改环境变量退回直连。确需直连时回退到上一版本并恢复其配置；字段映射与合同写入配置在回退后仍然适用。
@@ -389,12 +400,12 @@ ZB_SAVE_PASSWORD=<密码>
 
 参考 [systemd 参数说明](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) 和 [Nginx 代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
 
-## 本地强制检查（当前无 CI runner）
+## 本地强制检查
 
-当前 Forgejo 实例已启用 Actions 功能但没有任何 runner（`has_actions=true`、`runners=[]`），推送不会自动触发检查。提交或合并前请在仓库根目录运行：
+提交或合并前请在仓库根目录运行以下检查；GitHub 官方 Runner 执行同一入口。当前检查不调用 Rust、cargo 或冻结对照套件。
 
 ```bash
 scripts/ci.sh
 ```
 
-脚本依次执行 `cargo fmt --check`、`cargo clippy --all-targets`（warning 数超过 4 条既有基线即失败）、`cargo test`、前端构建（`cd web && node build.mjs`）、前端查询串与 SSR 冒烟、`mock/zhibang.test.mjs`、`cargo build` 和 `MOCK_TEST_REQUIRE_BRIDGE=1` 的三层 e2e；每步打印步骤名与结果，任一步失败立即非零退出并打印失败步骤。三层 e2e 需要 `../zhibang-bridge/target/debug/zhibang-bridge` 已构建（或用 `MOCK_TEST_BRIDGE_BIN` 指定），缺失时强制模式会失败并给出构建路径与排查提示。将来接入 CI runner 时直接调用该脚本即可，不需要再维护第二套检查步骤。
+脚本依次构建前端，检查 Chromium 86 产物、手册包、前端查询串与页面 SSR 冒烟、发布标签、mock 单测，再运行 `scripts/ci-go.sh`：以真实 VCS 修订和干净标记构建原生 Go 二进制，核对版本和入口包，执行 gofmt、模块校验、vet、竞态测试、旧库升级和强制三层回归。需要本地 Bridge 二进制时设置 `MOCK_TEST_BRIDGE_BIN`；官方 Runner 从固定 digest 镜像提取。随后运行 `scripts/go-image.sh` 可构建隔离的 `linux/amd64` 镜像、核对内外二进制 SHA-256、执行容器烟测与 24→25 升级。Rust 冻结对照只作为离线审计工具，不在此门禁中。

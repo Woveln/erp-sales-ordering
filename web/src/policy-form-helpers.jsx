@@ -36,13 +36,13 @@ export function validatePolicyGift(diff, draft, productId, splitTypes) {
 export function buildPolicyPayload({ productId = null, drafts = [], deleted = [], gift = null, giftBaseline = null,
   freight = null, freightBaseline = undefined, giftDeleted = false }) {
   const B = policySnapshot({ rebates: [...drafts.map(row => row.rule).filter(Boolean), ...deleted], gift: giftBaseline,
-    freight: freightBaseline?.unit_cents ?? (freightBaseline === undefined ? undefined : null) })
+    freight: freightBaseline })
   const D = policyDraft(B)
   D.rebates = drafts
   D.gift = { state: giftDeleted ? 'deleted' : gift ? 'present' : giftBaseline ? 'present' : 'absent', form: gift ?? giftForm(giftBaseline) }
   // An untouched blank gift section is not an explicit add intent.
   if (!giftBaseline && gift && giftSignature(gift) === giftSignature(giftForm(null))) D.gift.state = 'absent'
-  if (freight) D.freight.value = freight.value
+  if (freight) D.freight = freight
   const diff = diffPolicy(B, D)
   const errors = { ...diff.errors, ...validatePolicyGift(diff, D, productId, gift?.splitTypes) }
   if (freight?.error) errors.freight = '运费基线尚未读取成功，请重试后再保存。'
@@ -60,7 +60,7 @@ export function applyRebateResponse(drafts, results = [], deleted = []) {
 }
 export function policyPathError(error) {
   const path = error?.path ?? ''
-  return { key: /^rebates\.\d+$/.test(path) || path === 'gift' || path === 'freight' ? path : '', message: error?.message ?? '保存失败，请重试。' }
+  return { key: /^(rebates|freights)\.\d+$/.test(path) || path === 'gift' || path === 'freight' ? path : '', message: error?.message ?? '保存失败，请重试。' }
 }
 export const rebateLabel = rule => typeNameFor(rule, []) + (rule?.unit_id ? ' · 单位 ' + rule.unit_id : ' · 全部单位')
 export function conflictDiffText(drafts = [], deleted = [], giftBaseline = null, serverRules = {}) {
@@ -78,16 +78,16 @@ export function conflictDiffText(drafts = [], deleted = [], giftBaseline = null,
 export function policyConflictItems({ drafts = [], deleted = [], gift = null, giftBaseline = null, giftDeleted = false,
   freight = null, freightBaseline = undefined, serverRebates = [], serverGift = null, serverFreight = undefined }) {
   const B = policySnapshot({ rebates: [...drafts.map(row => row.rule).filter(Boolean), ...deleted], gift: giftBaseline,
-    freight: freightBaseline?.unit_cents ?? (freightBaseline === undefined ? undefined : null) })
+    freight: freightBaseline })
   const D = policyDraft(B)
   D.rebates = drafts
   if (gift) D.gift = { state: giftDeleted ? 'deleted' : !giftBaseline && giftSignature(gift) === giftSignature(giftForm(null)) ? 'absent' : 'present', form: gift }
-  if (freight) D.freight.value = freight.value
+  if (freight) D.freight = freight
   return reconcilePolicy(B, D, policySnapshot({ rebates: serverRebates, gift: serverGift, freight: serverFreight })).items.map(item => {
     const row = drafts.find(row => coordinate(row) === item.key), deletion = deleted.find(rule => coordinate(rule) === item.key)
     return { ...item, key: row ? 'draft:' + row.uid : deletion ? 'deleted:' + deletion.id : item.key,
       label: row ? rebateLabel(row) : deletion ? rebateLabel(deletion) : item.key === 'gift' ? '客户商品搭赠' : '每单位运费',
-      state: item.kind === 'deleteChanged' || item.key === 'freight' && item.kind === 'pending' ? 'conflict' : item.kind,
+      state: item.kind === 'deleteChanged' || item.key.startsWith('freight:') && item.kind === 'pending' ? 'conflict' : item.kind,
       detail: item.detail + (serverRebates.find(rule => coordinate(rule) === item.key)?.version ? ' 服务端最新 v' + serverRebates.find(rule => coordinate(rule) === item.key).version : '') }
   })
 }

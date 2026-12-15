@@ -4,14 +4,9 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { MANUAL_STATIC_CASES, assertManualAliasVectors, checkManualPackage, unsafeStaticPath } from './check-manual-package.mjs'
 
-test('Docker 构建上下文仅放行手册包校验所需的两个 scripts 文件', async () => {
+test('Docker 构建上下文仅放行 Go 二进制、前端和私有手册', async () => {
   const ignore = await readFile(new URL('../.dockerignore', import.meta.url), 'utf8')
-  const scriptRules = ignore.split(/\r?\n/).map(line => line.trim()).filter(line => /^!?scripts\//.test(line))
-  assert.deepEqual(scriptRules, [
-    'scripts/*',
-    '!scripts/check-manual-package.mjs',
-    '!scripts/manual-static-vectors.json',
-  ])
+  assert.deepEqual(ignore.trim().split(/\r?\n/), ['**', '!target/sales-go', '!web/dist/**', '!web/private/**'])
 })
 
 test('静态向量覆盖深层编码、字面百分号、非法编码及 Windows 别名', () => {

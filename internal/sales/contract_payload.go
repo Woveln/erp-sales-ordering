@@ -1,0 +1,475 @@
+package sales
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf16"
+)
+
+func contractTrim(value any) string { return strings.TrimSpace(Str(value)) }
+func contractCents(value int64) string {
+	sign := ""
+	digits := strconv.FormatInt(value, 10)
+	if value < 0 {
+		sign = "-"
+		digits = digits[1:]
+	}
+	if len(digits) < 3 {
+		digits = strings.Repeat("0", 3-len(digits)) + digits
+	}
+	return sign + digits[:len(digits)-2] + "." + digits[len(digits)-2:]
+}
+func contractYuan(value int64) json.Number {
+	return json.Number(strings.TrimSuffix(contractCents(value), "0"))
+}
+func contractUnitCents(amount, quantity int64) int64 {
+	if quantity <= 0 {
+		return 0
+	}
+	if amount < 0 {
+		return (amount - quantity/2) / quantity
+	}
+	return (amount + quantity/2) / quantity
+}
+func contractRebate(snapshot Object) int64 {
+	if snapshot["rebate_cents"] != nil {
+		return Int(snapshot["rebate_cents"])
+	}
+	return (Int(snapshot["total_cents"])*Int(snapshot["rebate_bps"]) + 5000) / 10000
+}
+func contractLineRebate(snapshot, line Object) any {
+	if line["gift"] == true {
+		return nil
+	}
+	if line["rebate_cents"] != nil {
+		return Int(line["rebate_cents"])
+	}
+	id := strconv.FormatInt(Int(line["product_id"]), 10)
+	quantity := Int(line["quantity"])
+	if perUnit := Obj(snapshot["product_rebate_per_unit_cents"])[id]; perUnit != nil {
+		return Int(perUnit) * quantity
+	}
+	if bps := Obj(snapshot["product_rebate_bps"])[id]; bps != nil {
+		return (Int(line["price_cents"])*quantity - Int(line["discount_cents"])) * Int(bps) / 10000
+	}
+	return nil
+}
+func contractSplit(line Object) bool {
+	return line["gift"] == true && line["line_origin"] == "rule_gift" && contractTrim(line["business_type"]) != ""
+}
+func (service *contractService) BusinessTypes() (normal, gift string) {
+	if !service.Enabled() {
+		return "正常", "赠送"
+	}
+	return cmp.Or(contractTrim(service.write["normal_business_type_value"]), "正常"), cmp.Or(contractTrim(service.write["gift_business_type_value"]), "赠送")
+}
+func (service *contractService) business(line Object) string {
+	normal, gift := service.BusinessTypes()
+	if value := contractTrim(line["business_type"]); value != "" && service.Enabled() {
+		return value
+	}
+	if line["gift"] == true {
+		return gift
+	}
+	return normal
+}
+
+func contractGiftIntro(prefix, policy, note string) string {
+	note, policy = strings.TrimSpace(note), strings.TrimSpace(policy)
+	switch {
+	case note == prefix:
+		note = ""
+	case strings.HasPrefix(note, prefix+"；"):
+		note = strings.TrimSpace(strings.TrimPrefix(note, prefix+"；"))
+	case strings.HasPrefix(note, prefix+"｜"):
+		rest := strings.TrimPrefix(note, prefix+"｜")
+		if policy != "" && (rest == policy || strings.HasPrefix(rest, policy+"；")) {
+			note = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(rest, policy), "；"))
+		} else {
+			first, tail, _ := strings.Cut(rest, "；")
+			first, note = strings.TrimSpace(first), strings.TrimSpace(tail)
+			if policy == "" {
+				policy = first
+			} else if first != policy {
+				if note != "" {
+					first += "；"
+				}
+				note = first + note
+			}
+		}
+	}
+	if policy != "" {
+		prefix += "｜" + policy
+	}
+	if note != "" {
+		prefix += "；" + note
+	}
+	return prefix
+}
+
+func (service *contractService) detailValues(snapshot, line Object) Object {
+	detail := Object{"configured": false, "mapped": []string{}, "rebate_unit_cents": nil, "rebate_total_cents": nil, "freight_unit_cents": nil, "freight_total_cents": nil, "freight_pay_mode": nil, "logistics_company": nil}
+	if !service.Enabled() {
+		return detail
+	}
+	mapped := []string{}
+	rebate, freight, quantity := Int(contractLineRebate(snapshot, line)), Int(line["freight_cents"]), Int(line["quantity"])
+	for _, key := range []string{"business_type", "rebate_unit", "rebate_total", "freight_unit", "freight_total", "freight_pay_mode", "logistics_company", "base_quantity"} {
+		if service.fields[key] == nil {
+			continue
+		}
+		output := key
+		switch key {
+		case "business_type":
+			detail[key] = service.business(line)
+		case "base_quantity":
+			if line[key] != nil {
+				detail[key] = line[key]
+			}
+		case "freight_pay_mode", "logistics_company":
+			source := key
+			if key == "freight_pay_mode" {
+				source = "freight_mode"
+			}
+			if text := contractTrim(snapshot[source]); text != "" {
+				detail[key] = text
+			}
+		default:
+			output += "_cents"
+			switch key {
+			case "rebate_unit":
+				detail[output] = contractUnitCents(rebate, quantity)
+			case "rebate_total":
+				detail[output] = rebate
+			case "freight_unit":
+				if freight > 0 && quantity > 0 {
+					detail[output] = contractUnitCents(freight, quantity)
+				}
+			case "freight_total":
+				if freight > 0 {
+					detail[output] = freight
+				}
+			}
+		}
+		mapped = append(mapped, output)
+	}
+	detail["mapped"] = mapped
+	detail["configured"] = len(mapped) > 0 || service.fields["discount_policy"] != nil || slices.ContainsFunc(contractStrict, func(field contractField) bool { return service.fields[field.key] != nil })
+	return detail
+}
+func (service *contractService) AttachDetail(snapshot Object) {
+	for _, line := range Objects(snapshot["lines"]) {
+		line["contract_detail"] = service.detailValues(snapshot, line)
+	}
+}
+func (service *contractService) bridgeValues(snapshot, line Object) map[string]string {
+	values := service.detailValues(snapshot, line)
+	fields := map[string]string{}
+	for _, field := range contractAdvisory[1:] {
+		name := Str(service.fields[field.key])
+		if name == "" {
+			continue
+		}
+		value := Str(values[field.key])
+		if cents := values[field.key+"_cents"]; cents != nil {
+			value = contractCents(Int(cents))
+		}
+		if field.key == "discount_policy" {
+			value = cmp.Or(contractTrim(line[field.key]), contractTrim(line["policy"]))
+		}
+		if value != "" {
+			fields[name] = value
+		}
+	}
+	return fields
+}
+
+func (service *contractService) Validate(ctx context.Context, snapshot Object, remark string) error {
+	if snapshot["contract_remark"] != nil {
+		remark = Str(snapshot["contract_remark"])
+	}
+	if len(utf16.Encode([]rune(remark))) > 200 {
+		return Bad("智邦合同备注合计不可超过 200 字，请缩短开单备注或联系管理员")
+	}
+	if !service.Enabled() {
+		return nil
+	}
+	lines := Objects(snapshot["lines"])
+	if slices.ContainsFunc(lines, contractSplit) {
+		if service.fields["business_type"] != contractBusiness {
+			return Bad("拆分搭赠订单需要在智邦合同明细中写入各自的业务类型，但明细业务类型未映射到 " + contractBusiness + "（4102）；请配置 detail_fields.business_type 后重试")
+		}
+		if service.fields["discount_policy"] != contractDiscount {
+			return Bad("拆分搭赠订单需要在智邦合同明细中写入优惠政策，但明细优惠政策未映射到 " + contractDiscount + "（4089）；请配置 detail_fields.discount_policy 后重试")
+		}
+	}
+	header := Obj(snapshot["header"])
+	name, rate := Str(header["invoice_type"]), header["invoice_tax_rate"]
+	if !contractValidName(name, 100) {
+		return Bad("请选择本单票据类型")
+	}
+	if !contractRate(rate) {
+		return Bad("请选择本单适用的增值税税率或征收率")
+	}
+	if Int(rate) == 1 {
+		date := cmp.Or(Str(header["date"]), LocalTime().Format(time.DateOnly))
+		if _, err := time.Parse(time.DateOnly, date); err != nil {
+			return Bad("开单日期无效")
+		}
+		if date < "2026-01-01" || date > "2027-12-31" {
+			return Bad("1% 征收率选项仅适用于 2026 至 2027 年符合政策条件的交易")
+		}
+	}
+	if contractInvoice(service.write, name, rate) == "" {
+		return Bad("本单票据类型和税率不在智邦配置中，请重新选择")
+	}
+	for _, field := range contractHeaders {
+		if contractTrim(header[field.key]) != "" && service.headers[field.key] == nil {
+			return Bad("智邦合同尚未映射" + field.label + "字段")
+		}
+	}
+	if Int(snapshot["discount_cents"]) > 0 && service.write["detail_discount"] == nil {
+		return Bad("智邦合同尚未映射明细优惠字段")
+	}
+	if contractTrim(snapshot["logistics_company"]) != "" && service.fields["logistics_company"] == nil {
+		return Bad("智邦合同尚未映射物流公司明细字段")
+	}
+	if header["invoice_plan"] == "deferred" && service.write["deferred_invoice_mode"] == nil && service.write["deferred_invoice_status"] == nil {
+		return Bad("智邦合同尚未配置延后开票对应值")
+	}
+	for _, line := range lines {
+		for _, field := range contractStrict[2:5] {
+			if contractTrim(line[field.key]) != "" && service.fields[field.key] == nil {
+				return Bad("智邦合同尚未映射明细" + field.label + "字段")
+			}
+		}
+		if Str(line["auxiliary_quantity"]) != "" && (service.fields["auxiliary_quantity"] == nil || service.fields["auxiliary_unit"] == nil) {
+			return Bad("智邦合同尚未映射辅助单位和辅助数量字段")
+		}
+		if Int(line["points"]) > 0 && service.fields["points"] == nil {
+			return Bad("智邦合同尚未映射积分字段")
+		}
+	}
+	return nil
+}
+
+func (service *contractService) validateBusiness(ctx context.Context, snapshot Object) error {
+	var requested []string
+	for _, line := range Objects(snapshot["lines"]) {
+		if value := contractTrim(line["business_type"]); value != "" && value != line["business_type_verified"] {
+			if !contractValidName(value, 50) {
+				return Bad("业务类型「" + value + "」不合法，请重新选择")
+			}
+			requested = append(requested, value)
+		}
+	}
+	if len(requested) == 0 {
+		return nil
+	}
+	options := service.app.Catalog.BusinessTypes(ctx, false)
+	normal, gift := service.BusinessTypes()
+	for _, value := range requested {
+		if options["degraded"] == true {
+			if value != normal && value != gift {
+				return Bad(fmt.Sprintf("当前无法校验业务类型选项，业务类型「%s」暂不可用，请稍后重试或选择%s/%s", value, normal, gift))
+			}
+		} else if !slices.ContainsFunc(Objects(options["options"]), func(option Object) bool { return option["value"] == value }) {
+			return Bad("业务类型「" + value + "」不在智邦当前可选项内，请重新选择")
+		}
+	}
+	return nil
+}
+
+func contractSummary(snapshot Object) Object {
+	manual, rule := 0, 0
+	for _, line := range Objects(snapshot["lines"]) {
+		if line["gift"] == true {
+			if line["rule_source"] == "manual" {
+				manual++
+			} else {
+				rule++
+			}
+		}
+	}
+	parts := []string{}
+	if manual > 0 {
+		parts = append(parts, fmt.Sprintf("手工赠送 %d 行", manual))
+	}
+	if rule > 0 {
+		parts = append(parts, fmt.Sprintf("搭赠 %d 行", rule))
+	}
+	summary := "无搭赠"
+	if len(parts) > 0 {
+		summary = strings.Join(parts, "，") + "，数量及政策见赠品明细"
+	}
+	return Object{"order_rebate_cents": contractRebate(snapshot), "gift_line_count": manual + rule, "gift_summary": summary}
+}
+
+func (service *contractService) payload(ctx context.Context, order Object) (Object, error) {
+	snapshot := Obj(order["snapshot"])
+	if Int(snapshot["freight_cents"]) != 0 && service.policy["freight_amount"] == nil {
+		return nil, Bad("智邦合同尚未映射运费自定义字段")
+	}
+	if snapshot["freight_mode"] != nil && service.policy != nil && service.policy["freight_mode"] == nil {
+		return nil, Bad("智邦合同尚未映射运费承担方式自定义字段")
+	}
+	if err := service.Validate(ctx, snapshot, ""); err != nil {
+		return nil, err
+	}
+	header := Obj(snapshot["header"])
+	number := Str(order["number"])
+	title := number + " 销售合同"
+	if strings.HasPrefix(number, "SO-") {
+		title = "销售合同 " + number
+	}
+	remark := Str(order["remark"])
+	if snapshot["contract_remark"] != nil {
+		remark = Str(snapshot["contract_remark"])
+	}
+	payload := Object{"HTId": number, "Title": title, "CompanyName": snapshot["zhibang_name"], "DeliveryAddress": Str(snapshot["address"]), "Remark": remark}
+	if method := snapshot["delivery_method"]; method != nil {
+		payload["DeliveryWay"] = map[string]string{"delivery": "送货", "pickup": "自提"}[Str(method)]
+	}
+	if policy := service.policy; policy != nil {
+		payload[Str(policy["rebate_amount"])] = contractYuan(contractRebate(snapshot))
+		payload[Str(policy["gift_summary"])] = contractSummary(snapshot)["gift_summary"]
+		if amount := Int(snapshot["freight_cents"]); amount > 0 {
+			payload[Str(policy["freight_amount"])] = contractYuan(amount)
+		}
+		if snapshot["freight_mode"] != nil {
+			payload[Str(policy["freight_mode"])] = snapshot["freight_mode"]
+		}
+	}
+	invoice := Str(header["invoice_type"])
+	prefix := "搭赠"
+	enabled := service.Enabled()
+	if enabled {
+		write := service.write
+		invoice = contractInvoice(write, invoice, header["invoice_tax_rate"])
+		prefix = cmp.Or(contractTrim(write["gift_intro_prefix"]), prefix)
+		date := Str(header["date"])
+		if _, err := time.Parse(time.DateOnly, date); err != nil {
+			approved, err := time.Parse(time.RFC3339, Str(order["approved_at"]))
+			if err != nil {
+				return nil, Conflict("开单日期无效")
+			}
+			date = approved.Format(time.DateOnly)
+		}
+		for _, field := range contractHeaders {
+			if value := contractTrim(header[field.key]); value != "" {
+				payload[Str(service.headers[field.key])] = value
+			}
+		}
+		payload["SignDate"], payload["BeginDate"], payload["AutoCreateType"] = date, date, 0
+		for key, name := range map[string]string{"sort_name": "SortName", "status_name": "StatusName", "currency": "Currency", "payment_status": "PaymentStatus", "payback_mode": "PaybackMode", "reconciliation_mode": "CKAccModel", "invoice_mode": "InvoiceMode", "invoice_status": "InvoiceStatus"} {
+			if write[key] != nil {
+				payload[name] = write[key]
+			}
+			if header["invoice_plan"] == "deferred" && write["deferred_"+key] != nil {
+				payload[name] = write["deferred_"+key]
+			}
+		}
+		if invoice == "不开票" {
+			payload["InvoiceMode"] = 0
+		}
+	}
+	items := []Object{}
+	for _, line := range Objects(snapshot["lines"]) {
+		intro := contractTrim(line["note"])
+		if line["gift"] == true {
+			source := prefix
+			if line["rule_source"] == "manual" {
+				source = "手工赠送"
+			}
+			intro = contractGiftIntro(source, Str(line["policy"]), intro)
+		}
+		item := Object{"ProductName": line["name"], "ProductCode": line["code"], "productUnitName": line["unit"], "InvoiceTypeName": invoice, "Num": line["quantity"], "Price": contractYuan(Int(line["price_cents"])), "Discount": 1, "Concessions": contractYuan(Int(line["discount_cents"])), "Intro": intro}
+		if line["model"] != nil {
+			item["ProductType"] = line["model"]
+		}
+		if rate := header["invoice_tax_rate"]; rate != nil {
+			item["TaxRate"], item["IsTax"] = rate, 1
+		}
+		if enabled {
+			for _, field := range contractStrict {
+				name := Str(service.fields[field.key])
+				if name == "" {
+					continue
+				}
+				value := contractTrim(line[field.key])
+				switch field.key {
+				case "points":
+					item[name] = Int(line[field.key])
+				case "auxiliary_quantity":
+					if value != "" {
+						item[name], _ = strconv.ParseFloat(value, 64)
+					}
+				default:
+					if value != "" {
+						item[name] = value
+					}
+				}
+			}
+			if field := Str(service.fields["business_type"]); field != "" {
+				item[field] = service.business(line)
+			}
+			for _, field := range contractAdvisory[1:] {
+				delete(item, Str(service.fields[field.key]))
+			}
+		}
+		items = append(items, item)
+	}
+	payload["contractList"] = items
+	return payload, nil
+}
+
+func (service *contractService) detailStatus(snapshot, payload Object) []Object {
+	result := []Object{}
+	sent := Objects(payload["contractList"])
+	for index, line := range Objects(snapshot["lines"]) {
+		if index >= len(sent) {
+			break
+		}
+		fields := []Object{}
+		if service.Enabled() {
+			bridged := service.bridgeValues(snapshot, line)
+			for _, field := range contractAdvisory {
+				name := Str(service.fields[field.key])
+				if name == "" {
+					continue
+				}
+				status := "未写入"
+				_, exists := sent[index][name]
+				if bridged[name] != "" || exists {
+					status = "已写入"
+					if name == contractBusiness || field.key != "business_type" {
+						status = "已提交·待补写"
+						if service.warning != "" {
+							status = "未补写"
+						}
+					}
+				}
+				entry := Object{"label": field.label, "field": name, "status": status}
+				if name == contractBase && bridged[name] != "" {
+					entry["value"] = bridged[name]
+				}
+				fields = append(fields, entry)
+			}
+		}
+		origin := ""
+		if line["gift"] == true {
+			origin = "rule"
+			if line["rule_source"] == "manual" {
+				origin = "manual"
+			}
+		}
+		result = append(result, Object{"product": line["name"], "code": line["code"], "business_type": service.business(line), "quantity": line["quantity"], "price_cents": line["price_cents"], "amount_cents": Int(line["price_cents"]) * Int(line["quantity"]), "freight_cents": Int(line["freight_cents"]), "rebate_cents": contractLineRebate(snapshot, line), "gift": line["gift"] == true, "gift_origin": origin, "fields": fields})
+	}
+	return result
+}

@@ -19,13 +19,12 @@ const privateTarget = privateIndex > -1 ? path.resolve(process.argv[privateIndex
 if (inside(dist, privateTarget) || [root, path.join(root, 'src'), path.join(root, 'assets')].includes(privateTarget))
   throw new Error('手册私有产物不得位于公开静态目录或源码目录')
 
-// 页脚版本与 Cargo.toml 同源。
-const cargoUrl = new URL('../Cargo.toml', import.meta.url)
-let cargo
-try { cargo = await readFile(cargoUrl, 'utf8') }
-catch (error) { throw new Error(`读不到 ${cargoUrl.pathname} 里的版本号（${error.code ?? error.message}）。构建上下文必须包含 Cargo.toml。`, { cause: error }) }
-const version = /^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1]
-if (!version) throw new Error('Cargo.toml 里没有版本号，无法写入页脚。')
+// 页脚版本以发布版本文件为唯一来源。
+const versionUrl = new URL('../VERSION', import.meta.url)
+let version
+try { version = (await readFile(versionUrl, 'utf8')).trim() }
+catch (error) { throw new Error(`读不到 ${versionUrl.pathname} 里的版本号（${error.code ?? error.message}）。`, { cause: error }) }
+if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error('VERSION 不是有效版本号，无法写入页脚。')
 
 await mkdir(dist, { recursive: true })
 await mkdir(privateTarget, { recursive: true })

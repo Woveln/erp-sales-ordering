@@ -7,7 +7,7 @@ import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
 import { collectLineErrors, contractDetailFields, contractDetailOf, contractFieldStatusClass,
-  giftContextKey, giftLineCounts, giftOriginLabel,
+  editSalesLine, giftContextKey, giftLineCounts, giftOriginLabel, parseFreightInput, salesUnitName,
   lineContractTotals, linePriceState, priceSourceClass, priceSourceHint,
   quoteErrorText, rememberedGiftCount, submitBlockReason,
   manualPriceForGiftSwitch, manualPriceKey, manualPriceTarget, productManualPriceKey } from './order-lines.js'
@@ -415,7 +415,9 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     items: orderItemsInput(items), remark,
     manual_terms: manualInput(),
   })
-  const canQuote = !!currentCustomer && items.length > 0 && !discount.error
+  const freightError = items.some(item => parseFreightInput(item.freightText).invalid)
+    ? '请先修正明细中的运费' : ''
+  const canQuote = !!currentCustomer && items.length > 0 && !discount.error && !freightError
   const quoteInput = canQuote ? input() : null
   const quoteKey = quoteInput ? JSON.stringify(quoteInput) : ''
   const quoteTriggerKey = quoteInput ? quoteKey : JSON.stringify({
@@ -423,7 +425,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     product_ids: items.map(item => item.product_id),
     invoice_type: header.invoice_type,
   })
-  const quoteReady = !discount.error && !!quote && quoteStatus === 'ready' && quoteResultKey === quoteKey
+  const quoteReady = canQuote && !!quote && quoteStatus === 'ready' && quoteResultKey === quoteKey
   // 逐行降级（Issue #16 方案 B）：试算 200 时以响应里的 line_errors 为准，
   // 请求失败时的行级错误仍走 state；两种来源都落到同一套行级显示。
   const quoteLineErrors = quoteReady && Array.isArray(quote?.line_errors) ? quote.line_errors : []
@@ -440,7 +442,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   // 保留上次成功试算的赠品记忆（#16 复审二）。
   const currentGiftContext = giftContextKey({ customerId: currentCustomer?.id ?? customerId, items })
   const rememberedGifts = rememberedGiftCount({ lastGiftCount, lastGiftContext, currentGiftContext })
-  const submitReason = submitBlockReason({
+  const submitReason = freightError || submitBlockReason({
     quoteReady, quoteStatus, unpricedCount, unplacedCount: unplacedLineErrors.length,
     invoiceReady, busy, needsAddress: delivery && !address.trim(), loadingProfile,
     needsLogistics: !!logisticsBlockReason, logisticsReason: logisticsState.hint,
@@ -533,13 +535,14 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     })
     // row_key 是行的稳定身份：同一商品可同时有正常行和多条赠品行，不能按 product_id 猜。
     const preview = result.lines.find(line => line.row_key === previewKey)
-      ?? result.lines.find(line => Number(line.product_id) === id && !!line.gift === !!gift)
+      ?? result.lines.find(line => !line.row_key && Number(line.product_id) === id && !!line.gift === !!gift
+        && !items.some(item => item.product_id === id))
       ?? null
     // 试算逐行降级后，这一行不合法时不会再整单 400：把它的行级原因交给弹窗显示，
     // 避免把「未计价」误读成「后端没有返回合同明细字段」。
     if (!preview) {
       const problem = (Array.isArray(result.line_errors) ? result.line_errors : [])
-        .find(entry => Number(entry.product_id) === id)
+        .find(entry => Number(entry.product_id) === id && (entry.index == null || entry.index === items.length))
       if (problem?.message) throw new Error(problem.message)
     }
     return preview
@@ -591,7 +594,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     })
   }
   async function submitOrder() {
-    if (discount.error) { setError(discount.error); return }
+    if (discount.error || freightError) { setError(discount.error || freightError); return }
     setBusy(true)
     setError('')
     try {
@@ -633,7 +636,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     finally { setBusy(false) }
   }
   async function saveDraft() {
-    if (discount.error) { setError(discount.error); return }
+    if (discount.error || freightError) { setError(discount.error || freightError); return }
     setBusy(true)
     setError('')
     setDraftSaved('')
@@ -646,7 +649,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         logistics_company: delivery ? logisticsCompany.trim() || null : null, remark,
           items: items.map(item => ({ ...salesItemInput(item),
             freight_unit_cents: item.freight_unit_cents ?? null,
-            name: item.product.name, code: item.product.code, unit: item.product.unit })),
+            name: item.product.name, code: item.product.code, unit: salesUnitName(item.product, item.unit_id) })),
         manual_terms: manualInput(),
       } }, 'PUT')
       setDraftRef({ id: saved.id, revision: saved.revision })
@@ -663,10 +666,10 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   function updateLine(rowKey, patch) {
     // 业务类型改成「赠送」行内就地更新：该行仍留在 items[]，后端按赠送处理，
     // 同一商品可以同时有正常行和赠品行；按 row_key 定位，不能按 product_id 一次改多行。
-    const target = items.find(item => (item.row_key ?? item.product_id) === rowKey)
+    const target = items.find(item => item.row_key === rowKey)
     change(() => {
       setItems(previous =>
-        previous.map(item => (item.row_key ?? item.product_id) === rowKey ? { ...item, ...patch } : item))
+        previous.map(item => item.row_key === rowKey ? editSalesLine(item, patch) : item))
       // 同商品还有正常行时保留调价；只有全切成赠送后才清掉这条已无正常行承载的覆盖。
       if (target && patch.business_type === '赠送') {
         setManual(previous => manualPriceForGiftSwitch(previous, items, target))
@@ -736,7 +739,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           <span className="item-count">{items.length} 种商品</span></div>
         {unplacedLineErrors.length > 0 && <p className="inline-alert error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
-          <OrderLinesTable canReadStaffOptions={canReadStaffOptions} items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
+          <OrderLinesTable canReadStaffOptions={canReadStaffOptions} canManual={canManual} items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
             lineErrorsByRow={lineErrorsByRow} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
             businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
             onRetryBusinessTypes={() => {
@@ -746,7 +749,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
             onToggleDetail={toggleLineDetail} onChangeLine={updateLine}
             onRemove={removeLine} />}
         <div className="picker line-picker">
-          <button type="button" className="button add-line-button" disabled={!currentCustomer || busy}
+          <button type="button" className="button add-line-button" disabled={!currentCustomer || busy || !!freightError}
             onClick={() => setPickerOpen(true)}><Icon name="plus" />添加商品</button>
         </div>
       </section>
@@ -857,7 +860,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         {quoteStatus === 'error' && canQuote && <button type="button" className="button secondary" disabled={busy}
           onClick={() => change(() => setQuoteRetry(value => value + 1))}>重新试算</button>}
         {draftSaved && <p className="muted" role="status">{draftSaved}</p>}
-        {canDraft && <button className="button secondary" disabled={busy || !!discount.error || (!canManual && !!previousTerms) || (!customer && !remark.trim())}
+        {freightError && <p className="error" role="status">{freightError}</p>}
+        {canDraft && <button className="button secondary" disabled={busy || !!discount.error || !!freightError || (!canManual && !!previousTerms) || (!customer && !remark.trim())}
           onClick={saveDraft}>保存草稿</button>}
         <button className="button primary" disabled={!!submitReason} title={submitReason || undefined}
           onClick={submitOrder}>

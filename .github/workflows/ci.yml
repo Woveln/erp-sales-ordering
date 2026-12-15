@@ -20,17 +20,20 @@ permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
   IMAGE: ghcr.io/woveln/erp-sales-ordering
 
   # 三层 e2e 用的固定版本 Bridge 二进制。按 digest 固定，升级 Bridge 时改这一行。
   # 该包已公开，可匿名拉取；镜像本身是 scratch，没有 shell/curl，只能 docker cp 出来跑。
-  BRIDGE_IMAGE: ghcr.io/woveln/zhibang-bridge@sha256:4efa45a8ec415f3cadb0eb6d6348dcd57dc2cc14dc6d8c44ae5d888f32036f00
+  BRIDGE_IMAGE: ghcr.io/woveln/zhibang-bridge@sha256:b74a2fda9fc072fc6f83dd1db4b1b8c929610107cc3cd810d8347e23b8e202f4
 
 jobs:
   check:
-    name: fmt / clippy / test / e2e
-    runs-on: ubuntu-latest
+    name: Go / web / e2e / docker smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      archive: ${{ steps.archive.outputs.sha }}
+      binary: ${{ steps.archive.outputs.binary }}
     permissions:
       contents: read
       packages: read
@@ -47,12 +50,6 @@ jobs:
           path: ~/.npm
           key: node-cache-Linux-x64-npm-${{ hashFiles('web/package-lock.json') }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: check
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-
-      # scripts/ci.sh 只调 `node build.mjs`，不会自己装依赖；干净 runner 上先补 npm ci。
       - name: 安装前端依赖
         run: npm --prefix web ci --no-audit --no-fund
 
@@ -77,84 +74,57 @@ jobs:
           file "${RUNNER_TEMP}/zhibang-bridge"
           echo "MOCK_TEST_BRIDGE_BIN=${RUNNER_TEMP}/zhibang-bridge" >> "${GITHUB_ENV}"
 
-      # 全量门禁：格式、clippy（4 条既有基线）、Rust 测试、前端构建与 SSR 冒烟、
-      # mock 单测、强制三层 e2e、发布标签规则场景验证。
-      - name: scripts/ci.sh
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+
+      - uses: actions/cache/restore@v4
+        id: go-mod
+        with:
+          path: ~/go/pkg/mod/cache/download
+          key: go-mod-linux-amd64-v1-${{ hashFiles('go.mod', 'go.sum') }}
+
+      - name: 前端、Go vet 和竞态、旧库升级与三层回归
         run: bash scripts/ci.sh
 
+      - name: 同一 Go 二进制的镜像校验和烟测
+        run: bash scripts/go-image.sh
+
+      - name: 保存已验证的发布镜像
+        id: archive
+        if: github.ref_type == 'tag' && !inputs.dry_run
+        run: |
+          set -euo pipefail
+          docker save sales-ordering:verified -o target/verified.tar
+          echo "sha=$(sha256sum target/verified.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "binary=$(cut -d' ' -f1 target/sales-go.sha256)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag' && !inputs.dry_run
+        with:
+          name: verified-image
+          path: target/verified.tar
+          retention-days: 1
+          if-no-files-found: error
+
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-mod.outputs.cache-hit != 'true'
+        with:
+          path: ~/go/pkg/mod/cache/download
+          key: ${{ steps.go-mod.outputs.cache-primary-key }}
+
+      - uses: actions/cache/save@v4
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm.outputs.cache-hit != 'true'
         with:
           path: ~/.npm
           key: ${{ steps.npm.outputs.cache-primary-key }}
 
-  docker-deps:
-    name: docker dependencies cache
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run && github.ref_type == 'branch')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 检查 Docker 依赖缓存是否存在
-        id: deps-cache
-        uses: ./.github/actions/docker-deps
-        with:
-          lookup-only: true
-
-      - name: 准备 BuildKit（仅缓存未命中）
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        uses: docker/setup-buildx-action@v3
-        with:
-          cache-binary: false
-
-      - name: 编译 Docker 依赖层（仅缓存未命中）
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --target rust-deps \
-            --cache-to type=local,dest=target/docker-deps-cache,mode=max \
-            --output type=cacheonly .
-
-      - name: 保存 Docker 依赖缓存（仅缓存未命中）
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: target/docker-deps-cache
-          key: ${{ steps.deps-cache.outputs.key }}
-
-  smoke:
-    name: docker smoke (no push)
-    needs: [check, docker-deps]
-    if: github.event_name == 'workflow_dispatch' && inputs.dry_run && github.ref_type == 'branch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/docker-deps
-        id: deps-cache
-      - uses: docker/setup-buildx-action@v3
-        with:
-          cache-binary: false
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          tags: sales-ordering:smoke
-          cache-from: ${{ steps.deps-cache.outputs.source }}
-          provenance: false
-          sbom: false
-      - run: bash scripts/container-smoke.sh sales-ordering:smoke
-
   image:
     name: docker image
     needs: check
-    # 只有版本 Tag 或手动触发才进入镜像 job；main 的普通提交只跑检查。
-    # 手动触发若落在分支或非法标签上，会由 release-tags.sh 在构建前明确失败。
-    if: (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && !inputs.dry_run
-    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag' && !inputs.dry_run
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
@@ -166,15 +136,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 唯一的发布规则：标签格式、与 Cargo.toml 版本一致、stable 判定都在这里。
-      # 输出的是完整引用（ghcr.io/<owner>/erp-sales-ordering:1.0.0），build-push-action
-      # 与 imagetools 不会补仓库名，短名会被当成 Docker Hub library/ 下的镜像。
       - name: 计算发布标签（GHCR 完整引用）
         id: flags
-        run: bash scripts/release-tags.sh --repo "${IMAGE}" Cargo.toml
+        run: bash scripts/release-tags.sh --repo "${IMAGE}" VERSION
 
-      - uses: ./.github/actions/docker-deps
-        id: deps-cache
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-image
+          path: target
+      - name: 校验归档、修订和 Go 二进制
+        env:
+          ARCHIVE: ${{ needs.check.outputs.archive }}
+          BINARY: ${{ needs.check.outputs.binary }}
+        run: |
+          set -euo pipefail
+          echo "$ARCHIVE  target/verified.tar" | sha256sum -c -
+          docker load -i target/verified.tar
+          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' sales-ordering:verified)" = "$GITHUB_SHA"
+          echo "$BINARY  /usr/local/bin/sales-ordering" | docker run -i --rm --entrypoint sha256sum sales-ordering:verified -c -
       - uses: docker/setup-buildx-action@v3
         with:
           cache-binary: false
@@ -186,24 +165,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 构建并推送（linux/amd64）
+      - name: 推送已验证镜像并逐标签核对 GHCR 摘要
         id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          # 部署机只有 x86_64；Dockerfile 里也固定编 x86_64-unknown-linux-musl。
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.flags.outputs.tags }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.flags.outputs.version }}
-          cache-from: ${{ steps.deps-cache.outputs.source }}
-          # 关掉 attestation：buildx 会额外挂一个 application/vnd.oci.empty.v1+json 引用清单，
-          # 阿里云 ACR 会拒收，导致同步失败。
-          provenance: false
-          sbom: false
+        env:
+          TARGETS: ${{ steps.flags.outputs.tags }}
+        run: |
+          set -euo pipefail
+          digest=''
+          while IFS= read -r target; do
+            test -n "$target"
+            docker tag sales-ordering:verified "$target"
+            docker push "$target" | tee "$RUNNER_TEMP/push.log"
+            pushed=$(sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' "$RUNNER_TEMP/push.log" | tail -1)
+            [[ "$pushed" =~ ^sha256:[0-9a-f]{64}$ ]]
+            test "$(docker buildx imagetools inspect "$target" --format '{{.Manifest.Digest}}')" = "$pushed"
+            digest=${digest:-$pushed}
+            test "$digest" = "$pushed"
+          done <<< "$TARGETS"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: 拉取已推送镜像并跑容器烟测
         env:
@@ -212,6 +191,7 @@ jobs:
           set -eu
           image_ref="${IMAGE}@${DIGEST}"
           docker pull "${image_ref}"
+          test "$(docker image inspect -f '{{.Id}}' "$image_ref")" = "$(docker image inspect -f '{{.Id}}' sales-ordering:verified)"
           bash scripts/container-smoke.sh "${image_ref}"
 
       - name: 记录制品信息
@@ -238,7 +218,7 @@ jobs:
       contents: read
       packages: read
     steps:
-      # 计算 ACR 标签要跑仓库里的 scripts/release-tags.sh、读 Cargo.toml：每个 job 都是全新
+      # 计算 ACR 标签要跑仓库里的 scripts/release-tags.sh、读 VERSION：每个 job 都是全新
       # runner，工作区为空，所以必须先拉取代码（PR 事件下本 job 被跳过，容易漏掉）。
       # 默认检出触发事件的 ref，与 image job 相同，配合同样的 GITHUB_* 环境变量得到同样的标签。
       - uses: actions/checkout@v4
@@ -275,7 +255,7 @@ jobs:
           EXPECTED_SUFFIXES: ${{ needs.image.outputs.suffixes }}
         run: |
           set -eu
-          bash scripts/release-tags.sh --repo "${MIRROR_IMAGE}" Cargo.toml
+          bash scripts/release-tags.sh --repo "${MIRROR_IMAGE}" VERSION
           got=$(sed -n 's/^suffixes=//p' "${GITHUB_OUTPUT}" | tail -1)
           if [ "${got}" != "${EXPECTED_SUFFIXES}" ]; then
             echo "GHCR 与 ACR 计算出的标签列表不一致：${EXPECTED_SUFFIXES} vs ${got}" >&2

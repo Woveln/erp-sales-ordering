@@ -1,16 +1,12 @@
 import { Fragment } from 'react'
 import { moneyText, contractDetailFields, contractDetailOf, freightLineText, freightSourceLabel,
   giftPlaceholderText, lineContractTotals, lineFreightOf, linePriceState, linePriceText, lineRowKey,
-  priceSourceClass, priceSourceHint } from './order-lines.js'
+  parseFreightInput, priceSourceClass, priceSourceHint, salesUnitName } from './order-lines.js'
 import { businessTypeChoices, businessTypeNotice, businessTypeSelection, effectiveBusinessType,
   giftBusinessTypeOf, DEFAULT_GIFT_BUSINESS_TYPE, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
 
-/**
- * 主表「返利 / 运费」窄列：合计返利来自合同明细，运费非零才显示。
- * 运费后跟「规则/手动 + 每单位金额」，来源用文字标出，不只靠颜色（Issue #25）。
- */
-export function LineContractTotals({ totals, freight = null, gift = false }) {
-  const freightTotal = freight?.totalCents != null && freight.totalCents > 0 ? freight.totalCents : null
+export function LineContractTotals({ totals, freight = null, gift = false, unit = '单位' }) {
+  const freightTotal = freight?.totalCents
   const freightUnit = freight?.unitCents
   const freightLabel = freightSourceLabel(freight?.source)
   const rebate = gift ? '不计返利'
@@ -24,9 +20,24 @@ export function LineContractTotals({ totals, freight = null, gift = false }) {
         + ' · 写入合同运费参考，不计入合同金额'}>
       运费 {moneyText(freightTotal)}
       {!!freightLabel && <small className={'line-freight-source is-' + (freight?.source ?? 'rule')}>
-        {freightLabel}{freightUnit != null ? ' ' + moneyText(freightUnit) + '/单位' : ''}</small>}
+        {freightLabel}{freightUnit != null && freight.source !== 'none' ? ' ' + moneyText(freightUnit) + '/' + unit : ''}</small>}
     </span>}
   </div>
+}
+
+function LineFreightInput({ item, unit, index, busy, onChange }) {
+  const value = item.freightText ?? (item.freight_unit_cents == null ? '' : (item.freight_unit_cents / 100).toFixed(2))
+  const { invalid, empty } = parseFreightInput(value)
+  return <label className="line-freight-input">
+    <span>运费（元/{unit}）</span>
+    <input inputMode="decimal" maxLength={12} value={value} disabled={busy}
+      aria-label={`第${index + 1}行 ${item.product.name}运费（元/${unit}）`}
+      aria-invalid={invalid || undefined} className={invalid ? 'is-invalid' : undefined}
+      placeholder="可手填" title="填 0 免运费，清空或换单位恢复规则"
+      onChange={event => onChange({ freightText: event.target.value })} />
+    {invalid ? <small className="error" role="alert">0 至 10000 元，最多两位小数</small>
+      : !empty && <small>清空恢复规则</small>}
+  </label>
 }
 
 /** 合同明细展开区：业务类型、单件/合计返利、单件/合计运费、运费支付方式、物流公司。 */
@@ -63,7 +74,7 @@ export function OrderLinesTable({
   lineErrorsByRow = new Map(), lastGiftCount = null, expandedLines = {}, onToggleDetail,
   onChangeLine, onRemove,
   businessTypeOptions = FALLBACK_BUSINESS_TYPES, businessTypeStatus = null,
-  onRetryBusinessTypes = null, canReadStaffOptions = true,
+  onRetryBusinessTypes = null, canReadStaffOptions = true, canManual = false,
 }) {
   const businessNotice = businessTypeNotice(businessTypeStatus ?? {})
   // 选项为空时仍按兜底两项渲染，避免下拉变成只有一条不可选中的旧值。
@@ -108,15 +119,16 @@ export function OrderLinesTable({
           const rowKey = lineRowKey(item, index)
           const declaredGift = effectiveBusinessType({ value: item.business_type, gift: false })
             === DEFAULT_GIFT_BUSINESS_TYPE
-          const quoteLine = quoteReady && quote
+          const lineError = lineErrorsByRow.get(rowKey) ?? null
+          const quoteLine = quoteReady && quote && !lineError
             ? (quote.lines.find(line => line.row_key === rowKey)
-              ?? quote.lines.find(line => line.product_id === item.product_id
+              ?? quote.lines.find(line => !line.row_key && line.product_id === item.product_id
+                && !items.some(other => other !== item && other.product_id === item.product_id)
                 && !!line.gift === declaredGift))
             : null
           const giftItem = declaredGift || !!quoteLine?.gift
           const priceState = linePriceState({ quoteReady, quoteStatus, quoteLine })
           // 逐行降级：合法行照常给价，失败行给「待修复」而不是裸「—」。
-          const lineError = lineErrorsByRow.get(rowKey) ?? null
           const priceText = linePriceText({ quoteReady, quoteStatus, quoteLine, lineError })
           // 价格来源只靠颜色区分，原因收进悬浮提示，不再占行位。
           const sourceHint = quoteReady && !lineError ? priceSourceHint(quoteLine) : ''
@@ -126,6 +138,7 @@ export function OrderLinesTable({
           const detail = contractDetailOf(quoteLine)
           const totals = lineContractTotals(detail)
           const freight = lineFreightOf(quoteLine, item.quantity)
+          const unit = salesUnitName(item.product, item.unit_id)
           const open = !!expandedLines[rowKey]
           const detailId = 'line-detail-' + rowKey
           return <Fragment key={rowKey}>
@@ -137,7 +150,7 @@ export function OrderLinesTable({
                   onChange={event => onChangeLine(rowKey, { unit_id: event.target.value ? Number(event.target.value) : null })}>
                   {item.product.units.map(unit => <option key={unit.unit_id} value={String(unit.unit_id)}>{unit.name}</option>)}
                 </select>
-                : item.product.unit}</td>
+                : unit}</td>
               <td className="line-business-type">{canReadStaffOptions ? <LineBusinessTypeSelect
                 label={item.product.name + '业务类型'} busy={busy} options={typeOptions}
                 value={effectiveBusinessType({ value: item.business_type, gift: false })}
@@ -157,7 +170,11 @@ export function OrderLinesTable({
                     : <span className={'line-price ' + sourceClass} title={sourceHint || undefined}>{priceText}</span>}</td>
               <td className="numeric">{giftItem ? '—' : lineError || priceState.cents == null
                 ? '—' : moneyText(priceState.cents * Number(item.quantity || 0))}</td>
-              <td className="line-totals"><LineContractTotals totals={totals} freight={freight} gift={giftItem} /></td>
+              <td className="line-totals">
+                {canManual && !giftItem && <LineFreightInput item={item} unit={unit} index={index} busy={busy}
+                  onChange={patch => onChangeLine(rowKey, patch)} />}
+                <LineContractTotals totals={totals} freight={freight} gift={giftItem} unit={unit} />
+              </td>
               <td className="line-actions">
                 <button type="button" className="text-button line-detail-toggle" aria-expanded={open}
                   aria-controls={detailId} disabled={busy} onClick={() => onToggleDetail(rowKey)}>
@@ -182,7 +199,7 @@ export function OrderLinesTable({
                     onChange={event => onChangeLine(rowKey, { points: event.target.value })} /></label>
                 </div>
                 {quoted && <p className="muted line-freight-detail">运费口径：{
-                  freightLineText(freight, item.quantity) || '这一行没有运费'}</p>}
+                  freightLineText(freight, item.quantity, unit) || '这一行没有运费'}</p>}
                 {quoted && !detail && <p className="muted">合同明细字段未配置：这一行只写商品、数量与单价；配置映射后这里会显示将写入智邦合同的值。</p>}
               </div></td>
             </tr>}
@@ -211,7 +228,7 @@ export function OrderLinesTable({
               <td className="numeric">{line.quantity}</td>
               <td className="numeric"><span className="gift-tag">搭赠</span></td>
               <td className="numeric muted">—</td>
-              <td className="line-totals"><LineContractTotals totals={totals} freight={freight} gift /></td>
+              <td className="line-totals"><LineContractTotals totals={totals} freight={freight} gift unit={line.unit} /></td>
               <td className="line-actions"><button type="button" className="text-button line-detail-toggle"
                 aria-expanded={open} aria-controls={detailId} onClick={() => onToggleDetail(key)}>
                 明细<span className="line-detail-caret" aria-hidden="true">{open ? '▴' : '▾'}</span></button></td>
@@ -220,7 +237,7 @@ export function OrderLinesTable({
               <td colSpan={8}><div className="line-detail" id={detailId}>
                 {quoteReady && <ContractDetailChips detail={detail} gift />}
                 {quoteReady && <p className="muted line-freight-detail">运费口径：{
-                  freightLineText(freight, line.quantity) || '这一行没有运费'}</p>}
+                  freightLineText(freight, line.quantity, line.unit) || '这一行没有运费'}</p>}
                 <p className="muted">{line.policy
                   ? '搭赠来源：' + line.policy + '（规则自动搭赠，随商品数量自动增减）'
                   : '规则自动搭赠，随商品数量自动增减。'}</p>

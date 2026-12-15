@@ -138,7 +138,7 @@ export function renderOrderLinesItemGift() {
   const giftQuote = { lines: [{ product_id: 1, row_key: 'gift-row', gift: true, name: '餐盒 A',
     code: 'P001', unit: '箱', quantity: 10, price_cents: 0, policy: null,
     contract_detail: { ...lineDetail, business_type: '赠送', freight_total_cents: 1200 } }] }
-  return renderToString(<OrderLinesTable items={[giftItem]} quote={giftQuote} quoteReady quoteStatus="ready"
+  return renderToString(<OrderLinesTable canManual items={[giftItem]} quote={giftQuote} quoteReady quoteStatus="ready"
     expandedLines={{ 'gift-row': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
@@ -480,9 +480,9 @@ export function renderManualTermsSummaryEmpty() {
 }
 
 // ---------- Issue #25：手动行运费 + 运费清单名称化 ----------
-export function renderOrderLinesManualFreight() {
+export function renderOrderLinesManualFreight({ canManual = true, busy = false, text, loading = false } = {}) {
   const items = [{ product_id: 2, product: { id: 2, name: '红糖馒头', code: 'DEMO-002', unit: '箱' },
-    quantity: 2, unit_id: 8, freight_unit_cents: 60, note: '', points: 0 }]
+    quantity: 2, unit_id: 8, freight_unit_cents: 60, freightText: text, note: '', points: 0 }]
   const quote = { lines: [
     { product_id: 2, gift: false, name: '红糖馒头', code: 'DEMO-002', unit: '箱', quantity: 2,
       price_cents: 8600, price_source: 'catalog', policy: null,
@@ -490,7 +490,8 @@ export function renderOrderLinesManualFreight() {
       contract_detail: { ...lineDetail, business_type: '正常', gift_flag: '否', rebate_unit_cents: 172,
         rebate_total_cents: 344, freight_unit_cents: 60, freight_total_cents: 120 } },
   ] }
-  return renderToString(<OrderLinesTable items={items} quote={quote} quoteReady quoteStatus="ready"
+  return renderToString(<OrderLinesTable items={items} quote={quote} quoteReady={!loading} quoteStatus={loading ? 'loading' : 'ready'}
+    canManual={canManual} busy={busy}
     expandedLines={{ 'row-0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
@@ -506,9 +507,9 @@ export function renderOrderLinesRuleFreight() {
 
 const freightRatePage = {
   rates: [
-    { customer_id: 1, product_id: 1, unit_cents: 120, customer_name: '禾川商贸（模拟）',
+    { customer_id: 1, product_id: 1, unit_id: 368, unit_name: '包', revision: 1, unit_cents: 120, customer_name: '禾川商贸（模拟）',
       product_name: '荞麦窝窝头', product_code: 'DEMO-001' },
-    { customer_id: 123, product_id: 456, unit_cents: 0, customer_name: null,
+    { customer_id: 123, product_id: 456, unit_id: 369, revision: 1, unit_cents: 0, customer_name: null,
       product_name: null, product_code: null },
   ],
   previous_offset: null, next_offset: 50,
@@ -518,7 +519,7 @@ const freightManualPage = {
   entries: [
     { id: 9, created_at: '2026-12-07T06:30:45+08:00', order_number: 'SO-20261207-0001',
       customer_id: 1, customer_name: '禾川商贸（模拟）', product_id: 2, product_name: '红糖馒头',
-      product_code: 'DEMO-002', freight_unit_cents: 60, quantity: 2 },
+      product_code: 'DEMO-002', unit_id: 369, unit_name: '件', current_revision: null, freight_unit_cents: 60, quantity: 2 },
   ],
   previous_offset: null, next_offset: 50,
 }
@@ -813,7 +814,7 @@ const policyGift = {
 }
 
 const policyProduct = { id: '2', label: '红糖馒头', detail: 'P002 · 箱' }
-export function renderProductPolicyEditor(guard = null, baseline = { rebates: policyRebates, gift: policyGift, freight: 0 }, types = policyTypes) {
+export function renderProductPolicyEditor(guard = null, baseline = { rebates: policyRebates, gift: policyGift, freight: { 368: { unit_cents: 0, revision: 1, unit_name: '包' } } }, types = policyTypes) {
   const state = createPolicyState('1/product/2', 0, baseline)
   const editor = { state, diff: diffPolicy(state.baseline, state.draft), edit() {} }
   return renderToString(<ProductPolicyDetails customer={{ id: '1', label: '禾川商贸' }} product={policyProduct}
@@ -826,7 +827,7 @@ export function renderProductPolicyEditor(guard = null, baseline = { rebates: po
 }
 
 export function renderPolicyGridRow({ busy = false, complex = false, unconfigured = false, unitSpecific = false,
-  product = policyProduct, remark = null, freight = 0, expanded = false, directory,
+  product = policyProduct, remark = null, freight = unconfigured ? {} : { 368: { unit_cents: 0, revision: 1 } }, expanded = false, directory,
   preferred = [], crossUnit = false } = {}) {
   const rebates = unconfigured ? [] : complex ? policyRebates : policyRebates.slice(0, 1)
   const baseline = { rebates: unitSpecific ? rebates.map(rule => ({ ...rule, unit_id: 368 })) : rebates,
@@ -838,10 +839,10 @@ export function renderPolicyGridRow({ busy = false, complex = false, unconfigure
 }
 
 export function renderFreightPolicyUnknown() {
-  return renderToString(<FreightPolicySection value={{ value: '' }} readStatus="unknown" busy={false} />)
+  return renderToString(<FreightPolicySection value={{ 368: '' }} readStatus="unknown" busy={false} />)
 }
 export function renderFreightPolicyError() {
-  return renderToString(<FreightPolicySection value={{ value: '2' }} readStatus="error" error="精确运费读取失败" busy={false} onRetry={() => {}} />)
+  return renderToString(<FreightPolicySection value={{ 368: '2' }} readStatus="error" error="精确运费读取失败" busy={false} onRetry={() => {}} />)
 }
 export function renderCustomerLineDialog() {
   return renderToString(<AddLineDialog canReadStaffOptions={false} open={false} api={api} useResource={() => ({ value: [], error: '', refresh() {} })} />)
@@ -851,13 +852,13 @@ export function renderWorkspaceDenial(identity) {
     session={{ resources: { policies: { blocked: true, status: 'checking' } } }} />)
 }
 export function renderFreightPolicyZero() {
-  return renderToString(<FreightPolicySection baseline={0} readStatus="success" busy={false}
-    value={{ value: '0.00', changed: false }} onChange={() => {}} onOpenFreightTab={() => {}} />)
+  return renderToString(<FreightPolicySection units={[{ unit_id: 368, name: '包' }]} baseline={{ 368: { unit_cents: 0, revision: 1 } }} readStatus="success" busy={false}
+    value={{ 368: '0.00' }} changed={false} onChange={() => {}} onOpenFreightTab={() => {}} />)
 }
 
 export function renderFreightPolicyChangedCollapsed() {
-  return renderToString(<FreightPolicySection baseline={120} readStatus="success" busy={false}
-    value={{ value: '2.00', changed: true }} onChange={() => {}} onOpenFreightTab={() => {}} />)
+  return renderToString(<FreightPolicySection units={[{ unit_id: 368, name: '包' }]} baseline={{ 368: { unit_cents: 120, revision: 1 } }} readStatus="success" busy={false}
+    value={{ 368: '2.00' }} changed={true} onChange={() => {}} onOpenFreightTab={() => {}} />)
 }
 
 export function renderRebateLinesWithNewRow() {
@@ -887,7 +888,7 @@ function ui_blank_new() {
 }
 
 export function renderProductPolicyEditorUnconfigured() {
-  return renderProductPolicyEditor(null, { rebates: [], gift: null, freight: null })
+  return renderProductPolicyEditor(null, { rebates: [], gift: null, freight: {} })
 }
 
 export function renderPolicySourceWithBlock() {

@@ -1,7 +1,8 @@
-// 运费规则批量导入（Issue #30）：CSV 表头 customer_code,customer_name,product_code,product_name,unit_price，
-// 客户与商品各可用编号或名称定位（二选一）。
-// 前后端都按「客户编号 × 商品编号」匹配档案，这里只做状态映射、文案拼装与兜底名称，
-// 金额一律用后端给的整数分展示，前端不自己乘除。
+export function canConfirmFreight(preview) {
+  return typeof preview?.preview_token === 'string' && !!preview.preview_token.trim() && preview.summary?.error === 0 &&
+    Array.isArray(preview.rows) && preview.rows.length > 0 && preview.rows.length === preview.summary.total &&
+    preview.rows.every(row => ['new', 'update', 'unchanged', 'conflict'].includes(row?.status) && Number.isSafeInteger(row.unit_id) && row.unit_id > 0)
+}
 
 /** The dialog and the page share this operation runner for both preview routes and final confirmation. */
 export function createFreightImportOperation({ canRun, beforeCommit, acquire, onBusyChange }) {
