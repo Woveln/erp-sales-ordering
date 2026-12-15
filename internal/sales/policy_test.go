@@ -3,6 +3,7 @@ package sales
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"path/filepath"
@@ -47,6 +48,69 @@ func policyMigrations(t *testing.T, through string) *sql.DB {
 }
 
 func policyAdmin() Identity { return Identity{Username: "admin", Admin: true} }
+
+func TestPolicyLateFailureRollsBackAndConcurrentSave(t *testing.T) {
+	db := policyMigrations(t, "")
+	db.SetMaxOpenConns(4)
+	save := policyRoutes(t, db, nil)["PUT /api/admin/customer-policies/{customer_id}"]
+	const path = "/api/admin/customer-policies/100"
+	params := map[string]string{"customer_id": "100"}
+	code, result := policyCall(t, save, "PUT", path, params, `{"product_id":10,"rebates":[{"type_id":1,"op":"save","expected":null,"value":{"rate_bps":300,"enabled":true}}]}`)
+	if code != 200 {
+		t.Fatalf("initial save %d %v", code, result)
+	}
+	rule := Obj(Objects(result["rebates"])[0]["rule"])
+	stamp, err := json.Marshal(Object{"id": rule["id"], "version": rule["version"], "updated_at": rule["updated_at"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"product_id":10,"rebates":[{"type_id":1,"op":"save","expected":` + string(stamp) + `,"value":{"rate_bps":900,"enabled":true}}],"gift":{"op":"save","expected":null,"value":{"no_auto_gift":true,"enabled":true,"tiers":[]}},"freight":{"expected_unit_cents":null,"unit_cents":125}}`
+	if _, err = db.Exec(`CREATE TRIGGER fail_freight BEFORE INSERT ON customer_product_freight BEGIN SELECT RAISE(ABORT,'injected failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	code, result = policyCall(t, save, "PUT", path, params, body)
+	if code != 500 || result["path"] != "freight" || result["error"] != "数据库操作失败" {
+		t.Fatalf("late failure %d %v", code, result)
+	}
+	check := func(expected [6]int) {
+		t.Helper()
+		var actual [6]int
+		err := db.QueryRow(`SELECT version,rate_bps,(SELECT count(*) FROM gift_rules_v2),(SELECT count(*) FROM customer_product_freight),
+		 (SELECT count(*) FROM rule_audit),(SELECT count(*) FROM customer_product_freight_audit) FROM rebate_rules`).Scan(&actual[0], &actual[1], &actual[2], &actual[3], &actual[4], &actual[5])
+		if err != nil || actual != expected {
+			t.Fatalf("state %v want %v err=%v", actual, expected, err)
+		}
+	}
+	check([6]int{1, 300, 0, 0, 1, 0})
+	if _, err = db.Exec("DROP TRIGGER fail_freight"); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			req := httptest.NewRequest("PUT", path, strings.NewReader(body))
+			req.SetPathValue("customer_id", "100")
+			<-start
+			results <- save(httptest.NewRecorder(), req, policyAdmin())
+		}()
+	}
+	close(start)
+	var conflicts int
+	for range 2 {
+		if err := <-results; err != nil {
+			var api *APIError
+			if !errors.As(err, &api) || api.Status != 409 || api.Path != "rebates.0" {
+				t.Fatal(err)
+			}
+			conflicts++
+		}
+	}
+	if conflicts != 1 {
+		t.Fatalf("conflicts=%d", conflicts)
+	}
+	check([6]int{2, 900, 1, 1, 3, 1})
+}
 
 func policyCall(t *testing.T, handler Handler, method, path string, pathValues map[string]string, body string) (int, Object) {
 	t.Helper()

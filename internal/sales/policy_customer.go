@@ -262,7 +262,7 @@ func (input *policyCustomer) apply(ctx context.Context, db policyDB, customerID 
 		}
 		stored, err := policyCurrentFreight(ctx, db, customerID, *input.ProductID)
 		if err != nil {
-			return nil, err
+			return nil, policyAt(err, "freight")
 		}
 		if stored == nil {
 			return nil, Fail(500, "运费规则写入后读回失败")
@@ -276,16 +276,16 @@ func (input *policyCustomer) apply(ctx context.Context, db policyDB, customerID 
 		result["remark"] = nil
 		if remark.Text == nil {
 			if _, err := db.ExecContext(ctx, "DELETE FROM customer_product_remarks WHERE customer_id=? AND product_id=?", customerID, input.ProductID); err != nil {
-				return nil, err
+				return nil, policyAt(err, "remark")
 			}
 		} else {
 			rows, err := policyRows(ctx, db, `INSERT INTO customer_product_remarks(customer_id,product_id,remark,version) VALUES(?,?,?,?)
    ON CONFLICT(customer_id,product_id) DO UPDATE SET remark=excluded.remark,version=excluded.version RETURNING customer_id,product_id,remark,version`, customerID, input.ProductID, remark.Text, UUID())
 			if err != nil {
-				return nil, err
+				return nil, policyAt(err, "remark")
 			}
 			if len(rows) != 1 {
-				return nil, Fail(500, "客户商品备注写入后读回失败")
+				return nil, policyAt(Fail(500, "客户商品备注写入后读回失败"), "remark")
 			}
 			result["remark"] = rows[0]
 		}

@@ -84,12 +84,12 @@ func (service *policyService) write(ctx context.Context, apply func(policyDB) er
 
 func policyAt(err error, path string) error {
 	var api *APIError
-	if errors.As(err, &api) {
-		copyError := *api
-		copyError.Path = path
-		return &copyError
+	if !errors.As(err, &api) {
+		api = Fail(500, "数据库操作失败")
 	}
-	return err
+	copyError := *api
+	copyError.Path = path
+	return &copyError
 }
 
 func policyIDs(req *http.Request) (int64, int64, error) {
