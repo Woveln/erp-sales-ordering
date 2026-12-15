@@ -41,7 +41,7 @@ func TestDocumentedRoutes(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	modules := map[string]Register{"主干": RegisterCore, "A": RegisterCatalog, "C": RegisterPolicy, "E": RegisterReport}
+	modules := map[string]Register{"主干": RegisterCore, "A": RegisterCatalog, "C": RegisterPolicy, "D": RegisterImport, "E": RegisterReport}
 	routes := map[string]Routes{}
 	for name, register := range modules {
 		routes[name] = Routes{}
@@ -72,6 +72,52 @@ func TestDocumentedRoutes(test *testing.T) {
 		for path := range extra {
 			test.Errorf("%s 未记录 %s", name, path)
 		}
+	}
+}
+
+func TestFreightImportHTTP(test *testing.T) {
+	app := coreApp(test)
+	call := demoHTTP(test, app, RegisterCore, RegisterCatalog, RegisterPolicy, RegisterReport, RegisterImport)
+	const base = "/api/admin/freight/import/"
+	template := call("GET", base+"template", "", 200)
+	if template.Body.String() != importFreightTemplate {
+		test.Fatal(template.Body.String())
+	}
+	body := jsonText(Object{"content": "customer_code,customer_name,product_code,product_name,unit_price\nC001,,DEMO-001,,0.01\nC001,,DEMO-002,,123.45\n"})
+	preview := call("POST", base+"preview", body, 200)
+	if !strings.Contains(preview.Body.String(), `"new":2`) {
+		test.Fatal(preview.Body.String())
+	}
+	if _, err := app.DB.Exec(`CREATE TRIGGER fail_second BEFORE INSERT ON customer_product_freight WHEN NEW.product_id=2 BEGIN SELECT RAISE(ABORT,'second row'); END`); err != nil {
+		test.Fatal(err)
+	}
+	call("POST", base+"confirm", body, 500)
+	var count int
+	if err := app.DB.QueryRow("SELECT count(*) FROM customer_product_freight").Scan(&count); err != nil || count != 0 {
+		test.Fatal(count, err)
+	}
+	if _, err := app.DB.Exec(`DROP TRIGGER fail_second`); err != nil {
+		test.Fatal(err)
+	}
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		go func() { responses <- call("POST", base+"confirm", body, 0) }()
+	}
+	var created, skipped int64
+	for range 2 {
+		response := <-responses
+		var result Object
+		if err := Decode(response.Body.Bytes(), &result); err != nil || response.Code != 200 {
+			test.Fatal(response.Body.String(), err)
+		}
+		created += Int(result["created"])
+		skipped += Int(result["skipped"])
+	}
+	if created != 2 || skipped != 2 {
+		test.Fatal(created, skipped)
+	}
+	if err := app.DB.QueryRow(`SELECT sum(unit_cents) FROM customer_product_freight`).Scan(&count); err != nil || count != 12346 {
+		test.Fatal(count, err)
 	}
 }
 
