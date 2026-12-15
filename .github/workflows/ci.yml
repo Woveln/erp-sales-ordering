@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 只构建、烟测镜像，不登录仓库、不推送（分支验证用）
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -72,12 +77,58 @@ jobs:
       - name: scripts/ci.sh
         run: bash scripts/ci.sh
 
+  docker-deps:
+    name: docker dependencies cache
+    # 依赖缓存只在 main（以及显式分支试跑）写入；Tag 不写缓存。actions/cache 的
+    # 跨引用回退只读默认分支，因此各 Tag 都能只读 main 上同一份缓存。
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 计算 Docker 依赖缓存键
+        id: deps-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=$(awk 'BEGIN { p = 0 } /^\[package\]$/ { p = 1 } p && /^version = / { p = 0; next } { print }' Cargo.toml | sha256sum | cut -d' ' -f1)
+          echo "key=docker-deps-v1-linux-amd64-${manifest}-${{ hashFiles('Cargo.lock', 'Dockerfile', 'xtask/Cargo.toml', 'xtask/src/**') }}" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复 Docker 依赖缓存
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .docker-deps-cache
+          key: ${{ steps.deps-key.outputs.key }}
+
+      - name: 准备 BuildKit（仅缓存未命中）
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: 编译 Docker 依赖层（仅缓存未命中）
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --target rust-deps \
+            --cache-to type=local,dest=.docker-deps-cache,mode=max \
+            --output type=cacheonly .
+
+      - name: 保存 Docker 依赖缓存（仅缓存未命中）
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .docker-deps-cache
+          key: ${{ steps.deps-key.outputs.key }}
+
   image:
     name: docker image
-    needs: check
+    needs: [check, docker-deps]
     # 只有版本 Tag 或手动触发才进入镜像 job；main 的普通提交只跑检查。
     # 手动触发若落在分支或非法标签上，会由 release-tags.sh 在构建前明确失败。
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    if: ${{ !cancelled() && needs.check.result == 'success' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -90,16 +141,45 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 只读恢复 main 维护的 Docker 依赖编译层。键不含 Cargo.toml 的版本号；
+      # 缓存缺失时 Dockerfile 自包含编译，冷启动不依赖预先有缓存。
+      - name: 计算 Docker 依赖缓存键
+        id: deps-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=$(awk 'BEGIN { p = 0 } /^\[package\]$/ { p = 1 } p && /^version = / { p = 0; next } { print }' Cargo.toml | sha256sum | cut -d' ' -f1)
+          echo "key=docker-deps-v1-linux-amd64-${manifest}-${{ hashFiles('Cargo.lock', 'Dockerfile', 'xtask/Cargo.toml', 'xtask/src/**') }}" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复 Docker 依赖缓存
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .docker-deps-cache
+          key: ${{ steps.deps-key.outputs.key }}
+
       # 唯一的发布规则：标签格式、与 Cargo.toml 版本一致、stable 判定都在这里。
       # 输出的是完整引用（ghcr.io/<owner>/erp-sales-ordering:1.0.0），build-push-action
       # 与 imagetools 不会补仓库名，短名会被当成 Docker Hub library/ 下的镜像。
       - name: 计算发布标签（GHCR 完整引用）
-        id: flags
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
         run: bash scripts/release-tags.sh --repo "${IMAGE}" Cargo.toml
+
+      - name: 准备隔离烟测标签（不发布）
+        id: flags
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: |
+          {
+            echo "stable=false"
+            echo "version=dry-run"
+            echo "suffixes="
+            echo "tags=erp-sales-ordering:dry-run-${GITHUB_RUN_ID}"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v3
 
       - name: 登录 GHCR
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -113,14 +193,16 @@ jobs:
           context: .
           # 部署机只有 x86_64；Dockerfile 里也固定编 x86_64-unknown-linux-musl。
           platforms: linux/amd64
-          push: true
+          push: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+          load: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           tags: ${{ steps.flags.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.flags.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # 只读恢复跨 Tag 的依赖层；不把每次新版本产生的应用层整包写回 Actions 缓存。
+          # 冷启动或缓存未命中时，Dockerfile 的 builder 仍会正常编译全部依赖。
+          cache-from: type=local,src=${{ github.workspace }}/.docker-deps-cache
           # 关掉 attestation：buildx 会额外挂一个 application/vnd.oci.empty.v1+json 引用清单，
           # 阿里云 ACR 会拒收，导致同步失败。
           provenance: false
@@ -129,10 +211,15 @@ jobs:
       - name: 拉取已推送镜像并跑容器烟测
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.flags.outputs.tags }}
         run: |
           set -eu
-          image_ref="${IMAGE}@${DIGEST}"
-          docker pull "${image_ref}"
+          if [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.dry_run }}" = true ]; then
+            image_ref="${TAGS}"
+          else
+            image_ref="${IMAGE}@${DIGEST}"
+            docker pull "${image_ref}"
+          fi
           bash scripts/container-smoke.sh "${image_ref}"
 
       - name: 记录制品信息
@@ -153,7 +240,7 @@ jobs:
   mirror:
     name: 同步到 ACR（必需目标）
     needs: image
-    if: needs.image.result == 'success'
+    if: needs.image.result == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ubuntu-latest
     permissions:
       contents: read
