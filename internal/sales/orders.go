@@ -174,7 +174,7 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 	if direct && app.Public(user)["can_submit_contract"] != true {
 		return nil, Fail(503, "请使用已启用合同写入的智邦账号开单")
 	}
-	id, body := input.RequestID, jsonText(input)
+	id, body := input.RequestID, string(input.receipt())
 	finish := func(order Object) (Object, error) {
 		if !direct {
 			return VisibleOrder(order, user)

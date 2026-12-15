@@ -21,7 +21,7 @@ func (app *App) resubmit(ctx context.Context, user Identity, id string, edit res
 	if err := input.Header.invoice(); err != nil {
 		return nil, err
 	}
-	body := jsonText(edit)
+	body := edit.receipt()
 	check := func(db orderReader) (Object, bool, error) {
 		order, err := ReadOrder(ctx, db, id, user)
 		if err != nil {
