@@ -9,7 +9,7 @@ import { BRIDGED_DETAIL_STATUS, collectLineErrors,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText,
   manualPriceForGiftSwitch, manualPriceKey, manualPriceTarget,
   shouldRequestQuote, submitBlockReason, topLevelErrorText, unitPriceOf, parseFreightInput,
-  freightInputState, freightRequestValue,
+  editSalesLine, freightInputState, freightRequestValue, salesUnitName,
   confirmLineGuard,
   lineFreightOf, freightSourceLabel, freightLineText } from './src/order-lines.js'
 import { FALLBACK_BUSINESS_TYPES, businessTypeChoices, businessTypeNotice,
@@ -534,6 +534,27 @@ test('#25 运费输入：两位小数校验，非负，超精度直接判无效'
   assert.equal(parseFreightInput('1.234').invalid, true)
   assert.equal(parseFreightInput('-1').invalid, true)
   assert.equal(parseFreightInput('abc').invalid, true)
+  assert.equal(parseFreightInput('10000.00').cents, 1000000)
+  assert.equal(parseFreightInput('10000.01').invalid, true)
+})
+
+test('普通行按销售单位手填运费，显式零、清空、换单位和转赠送分别构造请求', () => {
+  const product = { unit: '件', units: [{ unit_id: 368, name: '件' }, { unit_id: 369, name: '包' }] }
+  const item = { product_id: 3, product, unit_id: 369, row_key: 'package', quantity: 2 }
+  const duplicate = { ...item, row_key: 'other', freight_unit_cents: 180 }
+  assert.equal(salesUnitName(product, '369'), '包')
+  const edited = editSalesLine(item, { freightText: '0.09' })
+  assert.deepEqual(orderItemsInput([edited, duplicate]).map(line => line.freight_unit_cents), [9, 180])
+  const zero = editSalesLine(edited, { freightText: '0' })
+  assert.equal(salesItemInput(zero).freight_unit_cents, 0)
+  assert.equal(editSalesLine(zero, { quantity: 4 }).freight_unit_cents, 0)
+  for (const patch of [{ freightText: '' }, { unit_id: 368 }, { business_type: '赠送' }]) {
+    const cleared = editSalesLine(edited, patch)
+    assert.equal(cleared.freightText, '')
+    assert.equal('freight_unit_cents' in salesItemInput(cleared), false)
+    assert.equal('freightText' in salesItemInput(cleared), false)
+  }
+  assert.match(freightInputState({ ruleKnown: true, ruleSource: 'rule', ruleUnitCents: 180, unit: '包' }).hint, /¥1\.80\/包/)
 })
 
 test('#25 命中规则时手填爆红态，且仍可提交', () => {

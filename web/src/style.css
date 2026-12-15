@@ -394,13 +394,16 @@ tbody tr:focus-within { background: #edf6f3; }
 .order-lines .line-detail-toggle { display: inline-flex; align-items: center; gap: 0.125rem; font-size: 0.75rem; white-space: nowrap; }
 .order-lines .line-detail-caret { font-size: 0.625rem; }
 .order-lines .line-totals { font-size: 0.8125rem; line-height: 1.3; text-align: end; }
+.order-lines .line-freight-input { display: grid; gap: 0.125rem; margin-block-end: 0.25rem; font-size: 0.75rem; overflow-wrap: anywhere; }
+.order-lines .line-freight-input input { min-inline-size: 0; inline-size: 100%; padding: 0.25rem 0.375rem; min-block-size: 2rem; text-align: end; }
+.order-lines .line-freight-input small { font-size: 0.6875rem; line-height: 1.3; }
 .order-lines .line-totals-value { display: grid; justify-items: end; gap: 0.0625rem; }
 .order-lines .line-rebate, .order-lines .line-totals-value > span { white-space: nowrap; }
 .order-lines .line-rebate { color: var(--accent); font-weight: 650; font-variant-numeric: tabular-nums; }
 .order-lines .line-rebate.is-muted { color: var(--muted); font-weight: 500; }
 .order-lines .line-freight { color: var(--error); font-size: 0.6875rem; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* Issue #25：运费来源用文字标出（规则/手动），手动额外加下划线，不只靠颜色区分。 */
-.order-lines .line-freight-source { margin-inline-start: 0.3rem; font-size: 0.625rem; font-weight: 650; }
+.order-lines .line-freight-source { display: block; white-space: normal; overflow-wrap: anywhere; font-size: 0.6875rem; font-weight: 650; }
 .order-lines .line-freight-source.is-manual { text-decoration: underline; text-underline-offset: 0.15em; }
 .order-lines .line-freight-source.is-rule, .order-lines .line-freight-source.is-none { color: var(--muted); font-weight: 600; }
 .order-lines .line-freight-detail { margin-block-start: 0.35rem; margin-block-end: 0; font-size: 0.75rem; }

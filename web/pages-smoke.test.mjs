@@ -799,7 +799,7 @@ test('开单请求路径：恢复映射带 business_type，试算/提交/草稿�
   // items 赠品行随行恢复；旧 manual_terms.gifts 单向展开成独立行。
   assert.match(lineTypes, /if \(line\.line_origin === 'items'\) return true/)
   assert.match(lineTypes, /return \[\.\.\.items, \.\.\.legacyItems\]/)
-  assert.match(source, /\(item\.row_key \?\? item\.product_id\) === rowKey/)
+  assert.match(source, /item\.row_key === rowKey \? editSalesLine\(item, patch\) : item/)
   assert.match(source, /manualPriceForGiftSwitch\(previous, items, target\)/)
   // 同一商品允许任意多行，添加路径不再按商品过滤或拦截。
   assert.doesNotMatch(source, /duplicateSaleLineMessage/)
@@ -1076,12 +1076,25 @@ test('页脚展示产品名与构建版本号', () => {
 test('#25 明细行显示实际采用的每单位运费与来源，展开区同步口径', () => {
   const html = ui.renderOrderLinesManualFreight()
   // JSX 在「运费」与金额之间会插 <!-- -->，断言按来源标记与展开区口径判。
-  assert.match(html, /手动<!-- --> ¥0\.60\/单位/)
-  assert.match(html, /运费口径：<!-- -->手动运费 ¥0\.60\/单位 × 2 = ¥1\.20（覆盖规则运费）/)
+  assert.match(html, /手动<!-- --> ¥0\.60\/箱/)
+  assert.match(html, /运费口径：<!-- -->手动运费 ¥0\.60\/箱 × 2 = ¥1\.20（覆盖规则运费）/)
   assert.match(html, /合计运费<\/dt><dd>¥1\.20/)
   const rule = ui.renderOrderLinesRuleFreight()
-  assert.match(rule, /规则<!-- --> ¥1\.20\/单位/)
+  assert.match(rule, /规则<!-- --> ¥1\.20\/箱/)
   assert.match(rule, /运费 <!-- -->¥12\.00/)
+})
+
+test('运费输入保留原始文本，等待试算可编辑，保存时锁定，无权限隐藏', () => {
+  const field = html => html.match(/<input[^>]*aria-label="第1行 红糖馒头运费（元\/箱）"[^>]*>/)?.[0]
+  assert.match(field(ui.renderOrderLinesManualFreight()), /value="0.60"/)
+  const pending = field(ui.renderOrderLinesManualFreight({ loading: true, text: '0' }))
+  assert.match(pending, /value="0"/)
+  assert.doesNotMatch(pending, /disabled/)
+  assert.match(field(ui.renderOrderLinesManualFreight({ busy: true })), /disabled/)
+  assert.equal(field(ui.renderOrderLinesManualFreight({ canManual: false })), undefined)
+  assert.doesNotMatch(ui.renderOrderLinesItemGift(), /line-freight-input/)
+  const invalid = field(ui.renderOrderLinesManualFreight({ loading: true, text: '1.' }))
+  assert.match(invalid, /aria-invalid="true".*value="1\."/)
 })
 
 test('#25 运费清单用名称显示，含未知回退与手动录入记录区块', () => {
@@ -1126,7 +1139,7 @@ test('#25 添加商品弹窗有运费输入与手填说明', () => {
   const html = ui.renderAddLineDialog()
   assert.match(html, /运费（元\/单位）/)
   assert.match(html, /留空按规则/)
-  assert.match(html, /按客户商品运费规则自动计算/)
+  assert.match(html, /可手填，留空按规则/)
   // 质检 B3/N3：运费非法时按钮呈禁用态，且确认逻辑统一走 confirmLineGuard；
   // 不用原生 disabled（禁用元素收不到点击，焦点会掉到 body），改 aria-disabled + 守卫拦截。
   const dialogSource = readFileSync(new URL('./src/order-line-dialog.jsx', import.meta.url), 'utf8')

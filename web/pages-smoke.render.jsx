@@ -138,7 +138,7 @@ export function renderOrderLinesItemGift() {
   const giftQuote = { lines: [{ product_id: 1, row_key: 'gift-row', gift: true, name: '餐盒 A',
     code: 'P001', unit: '箱', quantity: 10, price_cents: 0, policy: null,
     contract_detail: { ...lineDetail, business_type: '赠送', freight_total_cents: 1200 } }] }
-  return renderToString(<OrderLinesTable items={[giftItem]} quote={giftQuote} quoteReady quoteStatus="ready"
+  return renderToString(<OrderLinesTable canManual items={[giftItem]} quote={giftQuote} quoteReady quoteStatus="ready"
     expandedLines={{ 'gift-row': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
@@ -480,9 +480,9 @@ export function renderManualTermsSummaryEmpty() {
 }
 
 // ---------- Issue #25：手动行运费 + 运费清单名称化 ----------
-export function renderOrderLinesManualFreight() {
+export function renderOrderLinesManualFreight({ canManual = true, busy = false, text, loading = false } = {}) {
   const items = [{ product_id: 2, product: { id: 2, name: '红糖馒头', code: 'DEMO-002', unit: '箱' },
-    quantity: 2, unit_id: 8, freight_unit_cents: 60, note: '', points: 0 }]
+    quantity: 2, unit_id: 8, freight_unit_cents: 60, freightText: text, note: '', points: 0 }]
   const quote = { lines: [
     { product_id: 2, gift: false, name: '红糖馒头', code: 'DEMO-002', unit: '箱', quantity: 2,
       price_cents: 8600, price_source: 'catalog', policy: null,
@@ -490,7 +490,8 @@ export function renderOrderLinesManualFreight() {
       contract_detail: { ...lineDetail, business_type: '正常', gift_flag: '否', rebate_unit_cents: 172,
         rebate_total_cents: 344, freight_unit_cents: 60, freight_total_cents: 120 } },
   ] }
-  return renderToString(<OrderLinesTable items={items} quote={quote} quoteReady quoteStatus="ready"
+  return renderToString(<OrderLinesTable items={items} quote={quote} quoteReady={!loading} quoteStatus={loading ? 'loading' : 'ready'}
+    canManual={canManual} busy={busy}
     expandedLines={{ 'row-0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
