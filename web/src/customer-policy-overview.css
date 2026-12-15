@@ -23,8 +23,23 @@
   max-inline-size: 42rem;
 }
 
-.policy-overview-table {
+.policy-overview .policy-overview-table {
+  inline-size: 100%;
   min-inline-size: 58rem;
+  table-layout: fixed;
+}
+
+.policy-overview-table thead th:nth-child(1) {
+  inline-size: 18%;
+}
+
+.policy-overview-table thead th:nth-child(2),
+.policy-overview-table thead th:nth-child(3) {
+  inline-size: 36%;
+}
+
+.policy-overview-table thead th:nth-child(4) {
+  inline-size: 10%;
 }
 
 .policy-overview-row {
