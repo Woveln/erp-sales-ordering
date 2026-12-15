@@ -164,7 +164,7 @@ export function rebateValueLabel(rule) {
 }
 
 export function giftTierBuyUnit(tier) {
-  return unitLabel(tier?.buy_unit_id, tier?.buy_unit_name, '默认单位', tier?.buy_unit_name_missing === true)
+  return unitLabel(tier?.buy_unit_id, tier?.buy_unit_name, '任意销售单位', tier?.buy_unit_name_missing === true)
 }
 
 export function giftTierGiftUnit(tier) {
@@ -247,10 +247,9 @@ export function summarizeRebates(rules, today = shanghaiToday()) {
 
 function giftRuleBrief(rule) {
   const product = giftProductLabel(rule)
-  const invalid = rule?.tiers_invalid === true
-  if (rule?.no_auto_gift) return product + ' 不自动搭赠' + (invalid ? ' · 搭赠档位异常' : '')
+  if (rule?.tiers_invalid === true) return product + ' 搭赠档位异常'
+  if (rule?.no_auto_gift) return product + ' 不自动搭赠'
   const tiers = sortGiftTiers(rule?.tiers)
-  if (invalid) return product + ' 搭赠档位异常' + (tiers.length ? '（保留 ' + tiers.length + ' 个可读档位）' : '')
   if (!tiers.length) return product + ' 未设置档位'
   const first = tiers[0]
   return product + ' ' + tiers.length + ' 档（' + giftTierBuyText(first) + ' 送 ' +
@@ -259,9 +258,11 @@ function giftRuleBrief(rule) {
 
 export function summarizeGifts(rules, today = shanghaiToday()) {
   const rows = list(rules)
+  const invalidCount = rows.reduce((count, rule) => count + (rule?.tiers_invalid === true ? 1 : 0), 0)
   const previews = rows.slice(0, 2).map(giftRuleBrief)
   return {
     count: rows.length,
+    invalidCount,
     states: policyStateCounts(rows, today),
     preview: rows.length
       ? previews.join('；') + (rows.length > 2 ? ' 等 ' + rows.length + ' 条' : '')
@@ -283,6 +284,7 @@ function searchableText(customer, today = shanghaiToday()) {
       giftProductLabel(rule), productCode(rule), ruleDateRange(rule),
       POLICY_STATE_LABELS[policyState(rule, today)] ?? '',
       rule.no_auto_gift ? '不自动搭赠' : '自动搭赠', rule.tiers_invalid ? '搭赠档位异常' : '')
+    if (rule.tiers_invalid === true || rule.no_auto_gift === true) continue
     for (const tier of list(rule.tiers)) {
       if (!tier || typeof tier !== 'object') continue
       values.push(tier.label, tier.buy_unit_id, tier.buy_unit_name, tier.gift_product_id,

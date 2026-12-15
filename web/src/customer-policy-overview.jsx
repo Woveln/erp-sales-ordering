@@ -24,12 +24,15 @@ function LifecycleBadge({ rule, today }) {
   </span>
 }
 
-function StateSummary({ states }) {
-  if (!states.length) return null
-  return <div className="policy-overview-summary-states">
+function PolicySummaryBadges({ states, invalidCount = 0 }) {
+  if (!states.length && !invalidCount) return null
+  return <div className="policy-overview-summary-badges">
     {states.map(item => <span key={item.state} className={'badge ' + (STATE_CLASS[item.state] ?? 'cancelled')}>
       {item.label} {item.count}
     </span>)}
+    {invalidCount > 0 && <span className="badge returned policy-overview-invalid-badge">
+      {'搭赠档位异常 ' + invalidCount + ' 条'}
+    </span>}
   </div>
 }
 
@@ -37,7 +40,8 @@ function SummaryCell({ kind, rules, today }) {
   const summary = kind === 'gift' ? summarizeGifts(rules, today) : summarizeRebates(rules, today)
   if (!summary.count) return <span className="policy-overview-unset">未设置</span>
   return <div className="policy-overview-summary">
-    <StateSummary states={summary.states} />
+    <PolicySummaryBadges states={summary.states}
+      invalidCount={kind === 'gift' ? summary.invalidCount : 0} />
     <span className="policy-overview-summary-text">{summary.preview}</span>
   </div>
 }
@@ -119,12 +123,10 @@ function GiftTierTable({ rule, tiers }) {
 }
 
 function GiftRuleDetail({ rule, today }) {
-  const tiers = sortGiftTiers(rule.tiers)
-  const code = productCode(rule)
   const invalid = rule.tiers_invalid === true
-  const arrangement = invalid
-    ? (rule.no_auto_gift ? '不自动搭赠（另含档位数据异常）' : '搭赠档位异常')
-    : (rule.no_auto_gift ? '不自动搭赠' : tiers.length ? '按 ' + tiers.length + ' 个档位赠送' : '未设置档位')
+  const blocked = rule.no_auto_gift === true
+  const tiers = invalid || blocked ? [] : sortGiftTiers(rule.tiers)
+  const code = productCode(rule)
   return <article className="policy-overview-gift-rule">
     <header className="policy-overview-gift-head">
       <div>
@@ -138,20 +140,25 @@ function GiftRuleDetail({ rule, today }) {
     </header>
     <div className="policy-overview-gift-meta">
       <span>有效期：{ruleDateRange(rule)}</span>
-      <span>安排：{arrangement}</span>
+      {invalid
+        ? <span>原阻断设置：{blocked ? '不自动搭赠' : '未开启'}</span>
+        : <span>{blocked ? '设置：不自动搭赠' : tiers.length ? '赠送安排：按 ' + tiers.length + ' 个档位赠送' : '设置：未设置档位'}</span>}
     </div>
     {invalid && <p className="inline-alert error policy-overview-gift-warning" role="status">
-      搭赠档位异常：该规则存在无法解析的档位，已保留规则与可读内容；请联系管理员重新保存或修复。
+      搭赠档位异常：该规则的档位内容无法解析或不符合保存条件，已隐藏档位；请联系管理员在「按客户配置」重新保存或修复该规则。
     </p>}
-    {rule.no_auto_gift
-      ? <p className="rg-note">该客户购买此商品时不自动搭赠；停用或过期后恢复通用搭赠。</p>
-      : tiers.length ? <GiftTierTable rule={rule} tiers={tiers} /> : null}
+    {!invalid && (blocked
+      ? <p className="rg-note">有效期间内，该客户购买此商品不自动搭赠；停用、未生效或过期后恢复通用搭赠。</p>
+      : tiers.length ? <GiftTierTable rule={rule} tiers={tiers} />
+        : <p className="rg-note">规则未包含搭赠档位。</p>)}
   </article>
 }
 
 export function PolicyOverviewDetailDialog({ customer, today = shanghaiToday(), onClose = () => {} }) {
   const code = customerCode(customer)
   const id = customerIdText(customer)
+  const rebateSummary = summarizeRebates(customer.rebate_rules, today)
+  const giftSummary = summarizeGifts(customer.gift_rules, today)
   const description = [
     customer.label,
     code ? '编码 ' + code : '',
@@ -163,13 +170,13 @@ export function PolicyOverviewDetailDialog({ customer, today = shanghaiToday(), 
     <div className="policy-overview-detail-summary">
       <div>
         <span className="policy-overview-detail-label">返利规则</span>
-        <strong>{customer.rebate_rules.length} 条</strong>
-        <StateSummary states={summarizeRebates(customer.rebate_rules, today).states} />
+        <strong>{rebateSummary.count} 条</strong>
+        <PolicySummaryBadges states={rebateSummary.states} />
       </div>
       <div>
         <span className="policy-overview-detail-label">搭赠规则</span>
-        <strong>{customer.gift_rules.length} 条</strong>
-        <StateSummary states={summarizeGifts(customer.gift_rules, today).states} />
+        <strong>{giftSummary.count} 条</strong>
+        <PolicySummaryBadges states={giftSummary.states} invalidCount={giftSummary.invalidCount} />
       </div>
     </div>
     <section className="policy-overview-detail-section" aria-label="返利规则">
@@ -231,7 +238,7 @@ export function CustomerPolicyOverview({ useResource, refreshKey = 0, initialQue
         <div className="policy-overview-search-row">
           <SearchField id="policy-overview-search" label="搜索客户与政策" value={query} onChange={setQuery}
             placeholder="客户名称、编码、商品或返利种类"
-            tip="可输入客户名称、编码、商品名称或编码、返利种类、赠品和业务类型；多个关键字用空格分隔。" />
+            tip="可输入客户名称、编码、ID、商品名称或编码、返利种类、赠品、业务类型或异常标记；多个关键字用空格分隔。" />
           {searching && <button type="button" className="text-button" onClick={() => setQuery('')}>清除搜索</button>}
         </div>
         <div className="rg-result">

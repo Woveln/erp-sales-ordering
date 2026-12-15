@@ -62,7 +62,7 @@ const samplePayload = () => ({
         rebate({ id: 11 }),
         rebate({ id: 12, unit_id: null, unit_name: null, rate_bps: 250, per_unit_cents: null }),
       ],
-      gift_rules: [],
+      gift_rules: [gift()],
     },
     {
       id: 5000, name: '仅有运费客户', code: 'DEMO-C500',
@@ -153,11 +153,15 @@ test('返利和搭赠详情保留商品、单位、数量、拆分业务类型�
   const defaults = tier({ buy_quantity: 5, buy_unit_id: null, buy_unit_name: null,
     gift_product_id: 2001, gift_product_name: null, gift_product_code: null,
     gift_quantity: 1, gift_unit_id: null, gift_unit_name: null, repeat: false, max_uses: null, split: [] })
-  assert.equal(giftTierBuyText(defaults), '买 5 默认单位')
+  assert.equal(giftTierBuyText(defaults), '买 5 任意销售单位')
   assert.equal(giftTierGiftProductLabel(defaults, gift()), '示例商品A（合成）')
   assert.equal(giftTierGiftUnit(defaults), '默认单位')
   assert.equal(giftTierBusinessTypes(defaults), '未拆分')
   assert.equal(giftTierModeText(defaults), '达标只赠一次')
+  const unknownUnits = tier({ buy_unit_id: 8, buy_unit_name: null, buy_unit_name_missing: true,
+    gift_unit_id: 9, gift_unit_name: null, gift_unit_name_missing: true })
+  assert.equal(giftTierBuyText(unknownUnits), '买 10 未知单位（8）')
+  assert.equal(giftTierGiftUnit(unknownUnits), '未知单位（9）')
   assert.equal(giftTierGiftProductLabel(tier({ gift_product_id: 9999, gift_product_name: null }), gift()),
     '未知商品（9999）')
   assert.deepEqual(sortGiftTiers([first, defaults]).map(item => item.buy_quantity), [5, 10])
@@ -174,11 +178,13 @@ test('客户摘要只呈现简洁政策预览，搜索覆盖客户、商品、�
   assert.match(rebates.preview, /示例商品A（合成） 促销返利 2\.5%/)
   assert.match(rebates.preview, /等 3 条/)
   assert.equal(gifts.count, 1)
-  assert.match(gifts.preview, /示例商品A（合成） 2 档（买 5 默认单位 送 1 默认单位）/)
+  assert.equal(gifts.invalidCount, 0)
+  assert.match(gifts.preview, /示例商品A（合成） 2 档（买 5 任意销售单位 送 1 默认单位）/)
 
   for (const query of [
     'DEMO-C001', '1001', '示例客户甲', '促销返利', 'DEMO-SKU-B', '示例赠品B', '箱', '促销赠送',
     '全部商品', '生效中', '按成交额', '长期有效', '买十箱送两袋', '每单最多 2 次',
+    '任意销售单位', '默认单位',
   ]) {
     assert.equal(filterPolicyCustomers(customers, query).some(item => String(item.id) === '1001'), true, query)
   }
@@ -187,15 +193,21 @@ test('客户摘要只呈现简洁政策预览，搜索覆盖客户、商品、�
   assert.equal(filterPolicyCustomers(customers, '完全不匹配').length, 0)
 })
 
-test('搭赠档位异常时保留客户与正常政策，摘要和详情明确标注且不误示未设置', () => {
-  const healthyRule = gift({ id: 70, customer_id: 6002, product_id: 1, product_name: '安全商品',
+test('搭赠档位异常全量计数独立于两条预览，详情异常优先且保留正常政策', () => {
+  const healthyRule = gift({ id: 70, customer_id: 6002, product_id: 1, product_name: 'AAA 安全商品',
     product_code: 'DEMO-000', tiers: [tier({ gift_product_id: 1, gift_product_name: '安全商品',
       gift_product_code: 'DEMO-000', buy_unit_id: null, buy_unit_name: null, buy_unit_name_missing: false,
       gift_unit_id: null, gift_unit_name: null, gift_unit_name_missing: false, label: '常买常送' })] })
-  const invalidRule = gift({ id: 71, product_id: 2, product_name: '红糖馒头', product_code: 'DEMO-002',
-    tiers: [], tiers_invalid: true })
-  const partialRule = gift({ id: 72, product_id: 3, product_name: '杂粮发糕', product_code: 'DEMO-003',
-    tiers: [tier(), null, '损坏档位'], tiers_invalid: true })
+  const healthyRule2 = gift({ id: 73, customer_id: 6002, product_id: 2, product_name: 'BBB 正常商品',
+    product_code: 'DEMO-001', tiers: [tier({ label: '正常档位' })] })
+  const emptyObjectRule = gift({ id: 74, customer_id: 6002, product_id: 4, product_name: 'CCC 空对象商品',
+    product_code: 'DEMO-003', enabled: false, tiers: [{}], tiers_invalid: true })
+  const partialRule = gift({ id: 72, customer_id: 6002, product_id: 5, product_name: 'DDD 杂粮发糕',
+    product_code: 'DEMO-004', starts_on: '2026-12-17',
+    tiers: [tier({ label: '不应展示的档位', gift_product_name: '不应展示的赠品' }), null, '损坏档位'],
+    tiers_invalid: true })
+  const blockedInvalidRule = gift({ id: 75, customer_id: 6002, product_id: 6, product_name: 'EEE 阻断异常商品',
+    product_code: 'DEMO-005', no_auto_gift: true, ends_on: '2026-12-15', tiers: [], tiers_invalid: true })
   const payload = {
     customers: [
       {
@@ -206,7 +218,7 @@ test('搭赠档位异常时保留客户与正常政策，摘要和详情明确�
       {
         id: 6002, name: '档位异常客户', code: 'K6002', name_missing: false,
         rebate_rules: [rebate({ id: 63, customer_id: 6002, product_id: 2001 })],
-        gift_rules: [healthyRule, invalidRule, partialRule],
+        gift_rules: [healthyRule, healthyRule2, emptyObjectRule, partialRule, blockedInvalidRule, emptyObjectRule],
       },
     ],
   }
@@ -216,38 +228,74 @@ test('搭赠档位异常时保留客户与正常政策，摘要和详情明确�
   const broken = customers.find(customer => String(customer.id) === '6002')
   const healthy = customers.find(customer => String(customer.id) === '6001')
   assert.equal(broken.rebate_rules.length, 1)
-  assert.equal(broken.gift_rules.length, 3)
+  assert.equal(broken.gift_rules.length, 5)
   assert.equal(healthy.gift_rules.length, 1)
   assert.equal(filterPolicyCustomers(customers, '搭赠档位异常').length, 1)
+  assert.equal(filterPolicyCustomers(customers, '空对象商品').length, 1)
+  const hit = filterPolicyCustomers(customers, '搭赠档位异常')[0]
+  assert.equal(hit.gift_rules.length, 5)
+  assert.doesNotThrow(() => normalizePolicyOverview({
+    customers: [{ id: 6999, name: '空规则客户', gift_rules: [{}] }],
+  }))
 
-  const brokenSummary = summarizeGifts([invalidRule, partialRule], '2026-12-16')
-  assert.match(brokenSummary.preview, /红糖馒头 搭赠档位异常/)
-  assert.match(brokenSummary.preview, /杂粮发糕 搭赠档位异常（保留 1 个可读档位）/)
-  assert.doesNotMatch(brokenSummary.preview, /未设置|0 档/)
   const mixedSummary = summarizeGifts(broken.gift_rules, '2026-12-16')
-  assert.match(mixedSummary.preview, /安全商品 1 档/)
-  assert.match(mixedSummary.preview, /等 3 条/)
-  assert.equal(mixedSummary.count, 3)
-  assert.equal(sortGiftTiers(partialRule.tiers).length, 1)
+  assert.match(mixedSummary.preview, /AAA 安全商品 1 档/)
+  assert.doesNotMatch(mixedSummary.preview, /空对象商品|杂粮发糕|阻断异常商品|保留.*可读档位/)
+  assert.match(mixedSummary.preview, /等 5 条/)
+  assert.equal(mixedSummary.count, 5)
+  assert.equal(mixedSummary.invalidCount, 3)
+  assert.deepEqual(mixedSummary.states.map(item => [item.state, item.count]), [
+    ['active', 2], ['upcoming', 1], ['expired', 1], ['disabled', 1],
+  ])
+  assert.equal(mixedSummary.states.reduce((sum, item) => sum + item.count, 0), mixedSummary.count)
+  const previewOnlyTwo = summarizeGifts([healthyRule, healthyRule2, emptyObjectRule], '2026-12-16')
+  assert.equal(previewOnlyTwo.invalidCount, 1)
+  assert.doesNotMatch(previewOnlyTwo.preview, /空对象商品/)
+  assert.match(previewOnlyTwo.preview, /安全商品 1 档.*BBB 正常商品.*等 3 条/)
 
   const list = ui.renderCustomerPolicyOverview({ payload }).replaceAll('<!-- -->', '')
   assert.equal((list.match(/<tr class="policy-overview-row">/g) ?? []).length, 2)
   assert.match(list, /正常客户/)
   assert.match(list, /示例商品A/)
   assert.match(list, /档位异常客户/)
-  assert.match(list, /安全商品 1 档/)
-  assert.match(list, /搭赠档位异常/)
+  assert.match(list, /AAA 安全商品 1 档.*等 5 条/)
+  assert.match(list, /policy-overview-summary-badges[^]*?搭赠档位异常 3 条/)
+  assert.doesNotMatch(list, /CCC 空对象商品|DDD 杂粮发糕|EEE 阻断异常商品|保留.*可读档位|买 0|未知商品（0）/)
   assert.doesNotMatch(list, /未设置/)
 
   const detail = ui.renderPolicyOverviewDetail(broken, '2026-12-16').replaceAll('<!-- -->', '')
-  assert.equal((detail.match(/搭赠档位异常：该规则存在无法解析的档位/g) ?? []).length, 2)
-  assert.match(detail, /商品编码 DEMO-002/)
-  assert.match(detail, /安全商品/)
+  assert.equal((detail.match(/搭赠档位异常 3 条/g) ?? []).length, 1)
+  assert.equal((detail.match(/<span class="badge returned">搭赠档位异常<\/span>/g) ?? []).length, 3)
+  assert.equal((detail.match(/搭赠档位异常：该规则的档位内容无法解析/g) ?? []).length, 3)
+  assert.match(detail, /原阻断设置：未开启/)
+  assert.match(detail, /原阻断设置：不自动搭赠/)
+  assert.equal((detail.match(/原阻断设置：不自动搭赠/g) ?? []).length, 1)
+  assert.doesNotMatch(detail, /不应展示的档位|不应展示的赠品|保留.*可读档位|买 0|送 0|未知商品（0）/)
+  assert.doesNotMatch(detail, /有效期间内，该客户购买此商品不自动搭赠/)
+  assert.match(detail, /商品编码 DEMO-000/)
+  assert.match(detail, /商品编码 DEMO-005/)
+  assert.match(detail, /AAA 安全商品/)
+  assert.match(detail, /CCC 空对象商品/)
+  assert.match(detail, /DDD 杂粮发糕/)
+  assert.match(detail, /EEE 阻断异常商品/)
   assert.match(detail, /常买常送/)
-  assert.match(detail, /买 10 箱/)
+  assert.match(detail, /买 10 任意销售单位/)
+  assert.equal((detail.match(/赠送安排：按 1 个档位赠送/g) ?? []).length, 2)
   assert.match(detail, /示例赠品B（合成）/)
-  assert.doesNotMatch(detail, /规则未包含搭赠档位/)
   assert.doesNotMatch(detail, /未设置档位/)
+
+  const blockedValid = gift({ id: 80, customer_id: 6003, product_id: 610, product_name: '合法阻断商品',
+    product_code: 'BLOCK-01', no_auto_gift: true, tiers: [], tiers_invalid: false })
+  const blockedInvalid = gift({ id: 81, customer_id: 6003, product_id: 611, product_name: '阻断异常商品',
+    product_code: 'BLOCK-02', no_auto_gift: true, tiers: [], tiers_invalid: true })
+  const blockedHtml = ui.renderPolicyOverviewDetail({
+    id: 6003, label: '阻断客户', code: 'K6003', rebate_rules: [], gift_rules: [blockedValid, blockedInvalid],
+  }, '2026-12-16').replaceAll('<!-- -->', '')
+  assert.equal((blockedHtml.match(/有效期间内，该客户购买此商品不自动搭赠/g) ?? []).length, 1)
+  assert.match(blockedHtml, /停用、未生效或过期后恢复通用搭赠/)
+  assert.match(blockedHtml, /原阻断设置：不自动搭赠/)
+  assert.equal((blockedHtml.match(/原阻断设置：不自动搭赠/g) ?? []).length, 1)
+  assert.match(blockedHtml, /设置：不自动搭赠/)
 })
 
 test('总览组件渲染加载、出错重试、空态、无匹配、列表和可关闭详情弹窗', () => {
@@ -279,7 +327,7 @@ test('总览组件渲染加载、出错重试、空态、无匹配、列表和�
   assert.match(list, /ID 1001/)
   assert.match(list, /生效中 3/)
   assert.match(list, /全部商品 正常返利 3%/)
-  assert.match(list, /示例商品A（合成） 2 档（买 5 默认单位 送 1 默认单位）/)
+  assert.match(list, /示例商品A（合成） 2 档（买 5 任意销售单位 送 1 默认单位）/)
   assert.match(list, /未知客户（9001）/)
   assert.match(list, /未知商品（9999）/)
   assert.match(list, /未知返利种类（1）/)
@@ -318,5 +366,24 @@ test('总览组件渲染加载、出错重试、空态、无匹配、列表和�
   const blocked = { ...customer, gift_rules: [gift({ no_auto_gift: true, tiers: [] })] }
   const blockedHtml = ui.renderPolicyOverviewDetail(blocked, '2026-12-16')
   assert.match(blockedHtml, /不自动搭赠/)
-  assert.match(blockedHtml, /停用或过期后恢复通用搭赠/)
+  assert.match(blockedHtml, /有效期间内，该客户购买此商品不自动搭赠/)
+  assert.match(blockedHtml, /停用、未生效或过期后恢复通用搭赠/)
+})
+
+test('超长客户名在列表和详情中完整呈现', () => {
+  const longName = '演示市虚构区超长名称冷链体验门店示例客户甲第二经营分部（合成数据）'
+  const payload = {
+    customers: [{
+      id: 7101, name: longName, code: 'DEMO-LONG-001', name_missing: false,
+      rebate_rules: [rebate({ id: 710, customer_id: 7101, product_name: '超长客户商品' })],
+      gift_rules: [],
+    }],
+  }
+  const { customers, error } = normalizePolicyOverview(payload)
+  assert.equal(error, '')
+  assert.equal(customers[0].label, longName)
+  const list = ui.renderCustomerPolicyOverview({ payload }).replaceAll('<!-- -->', '')
+  assert.ok(list.includes(longName))
+  const detail = ui.renderPolicyOverviewDetail(customers[0], '2026-12-16')
+  assert.ok(detail.includes(longName))
 })

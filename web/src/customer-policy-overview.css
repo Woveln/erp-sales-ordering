@@ -87,15 +87,22 @@
   max-inline-size: min(94vw, 64rem);
 }
 
-.policy-overview-summary-states {
+.policy-overview-summary-badges {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 0.25rem;
+  min-inline-size: 0;
 }
 
-.policy-overview-summary-states .badge {
+.policy-overview-summary-badges .badge {
   margin: 0;
   white-space: nowrap;
+}
+
+.policy-overview-summary-badges .policy-overview-invalid-badge {
+  max-inline-size: 100%;
+  white-space: normal;
 }
 
 .policy-overview-summary-text {
