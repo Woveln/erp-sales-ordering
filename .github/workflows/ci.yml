@@ -88,7 +88,7 @@ jobs:
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         run: bash scripts/ci-go.sh
 
-      - name: 判断是否需要 #81 冻结差分
+      - name: "判断是否需要 #81 冻结差分"
         id: parity-needed
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         env:
@@ -103,6 +103,7 @@ jobs:
             assets.go
             Cargo.toml
             Cargo.lock
+            catalog-fields.json
             cmd
             demo
             docker/go.Dockerfile
@@ -113,10 +114,14 @@ jobs:
             migrations
             mock
             scripts/ci-go.sh
+            scripts/ci.sh
+            scripts/check-manual-package.mjs
+            scripts/container-smoke.sh
             scripts/go-image.sh
             scripts/go-parity.sh
             src
             web
+            zhibang-contract-defaults.json
           )
           run=true
           base=

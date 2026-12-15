@@ -14,6 +14,11 @@ esac
 baseline=60670bafbef3ebb617911c816660537a56fd2b09
 frozen=ebe41598b5a7a537bf97815d7c6229c38e84de70
 main_package=github.com/Woveln/erp-sales-ordering/cmd/sales
+repo_root=$PWD
+
+sha256_file() {
+  shasum -a 256 "$1" | awk '{print $1}'
+}
 
 for tool in git go node python3 lsof; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -22,20 +27,15 @@ for tool in git go node python3 lsof; do
   }
 done
 
-candidate=${SALES_TEST_GO_BIN:-$PWD/target/sales-go}
 bridge=${MOCK_TEST_BRIDGE_BIN:-}
-[[ -x "$candidate" ]] || {
-  printf '找不到可执行的 Go 候选：%s\n' "$candidate" >&2
-  exit 1
-}
 [[ -n "$bridge" && -x "$bridge" ]] || {
   printf '请用 MOCK_TEST_BRIDGE_BIN 指定可执行的 Bridge。\n' >&2
   exit 1
 }
-candidate=$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")
 bridge=$(cd "$(dirname "$bridge")" && pwd -P)/$(basename "$bridge")
 
 run_url=
+checksum_file=
 if [[ "$mode" == compare ]]; then
   [[ "${GITHUB_ACTIONS:-}" == true ]] || {
     printf 'compare 只能在 GitHub Actions 中运行。\n' >&2
@@ -54,12 +54,32 @@ if [[ "$mode" == compare ]]; then
     exit 1
   }
   run_url="https://github.com/Woveln/erp-sales-ordering/actions/runs/${GITHUB_RUN_ID}"
+  candidate="$repo_root/target/sales-go"
+  checksum_file="$repo_root/target/sales-go.sha256"
+  test -s "$checksum_file"
+  shasum -a 256 -c "$checksum_file"
+  candidate_checksum=$(awk 'NR == 1 {print $1}' "$checksum_file")
+  [[ "$candidate_checksum" =~ ^[a-f0-9]{64}$ ]] || {
+    printf 'Go 候选摘要文件无效：%s\n' "$checksum_file" >&2
+    exit 1
+  }
+else
+  candidate=${SALES_TEST_GO_BIN:-$repo_root/target/sales-go}
 fi
+[[ -x "$candidate" ]] || {
+  printf '找不到可执行的 Go 候选：%s\n' "$candidate" >&2
+  exit 1
+}
+candidate=$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")
 
 go version -m "$candidate" > target/parity-candidate.buildinfo
 revision=$(sed -n 's/^[[:space:]]*build[[:space:]]\{1,\}vcs\.revision=//p' target/parity-candidate.buildinfo | head -1)
 candidate_path=$(sed -n 's/^[[:space:]]*path[[:space:]]\{1,\}//p' target/parity-candidate.buildinfo | head -1)
 head=$(git rev-parse HEAD)
+if [[ "$mode" == compare && "${GITHUB_SHA:-}" != "$head" ]]; then
+  printf 'GITHUB_SHA %s 与检出提交 %s 不一致。\n' "${GITHUB_SHA:-}" "$head" >&2
+  exit 1
+fi
 [[ "$revision" =~ ^[a-f0-9]{40}$ ]] || {
   printf 'Go 候选缺少真实 vcs.revision。\n' >&2
   exit 1
@@ -93,30 +113,41 @@ ensure_commit() {
   if git cat-file -e "${commit}^{commit}" 2>/dev/null; then
     return
   fi
-  if git fetch --no-tags --depth=1 origin "$commit" 2>/dev/null &&
+  if git fetch --no-tags --depth=1 origin "$commit" &&
     git cat-file -e "${commit}^{commit}" 2>/dev/null; then
     return
   fi
-  git fetch --no-tags --depth=64 origin refs/pull/81/head:refs/remotes/parity/frozen81
-  git cat-file -e "${commit}^{commit}"
+  if [[ "$commit" == "$frozen" ]] &&
+    git fetch --no-tags --depth=1 origin refs/pull/81/head &&
+    git cat-file -e "${commit}^{commit}" 2>/dev/null; then
+    return
+  fi
+  printf '无法取得冻结对照所需提交：%s\n' "$commit" >&2
+  return 1
 }
 ensure_commit "$baseline"
 ensure_commit "$frozen"
 
 worktree=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sales-parity81.XXXXXX")
-rmdir "$worktree"
 cleanup() {
-  git worktree remove --force "$worktree" >/dev/null 2>&1 || true
-  git worktree prune >/dev/null 2>&1 || true
+  rm -rf "$worktree"
 }
 trap cleanup EXIT
 
-git worktree add --detach "$worktree" "$frozen"
+git init --quiet "$worktree"
+git -C "$worktree" fetch --no-tags --depth=1 "$repo_root" "$baseline"
+git -C "$worktree" fetch --no-tags --depth=1 "$repo_root" "$frozen"
+git -C "$worktree" checkout --quiet --detach "$frozen"
 suite_commit=$(git -C "$worktree" rev-parse HEAD)
 [[ "$suite_commit" == "$frozen" ]] || {
   printf '冻结套件提交不符：%s\n' "$suite_commit" >&2
   exit 1
 }
+unexpected=$(git -C "$worktree" diff --name-only "$baseline" "$frozen" | awk '!/^tests\/parity\//')
+if [[ -n "$unexpected" ]]; then
+  printf '冻结提交相对 Rust 基线存在 tests/parity 以外的差异：\n%s\n' "$unexpected" >&2
+  exit 1
+fi
 git -C "$worktree" diff --exit-code --quiet "$baseline" -- Cargo.toml Cargo.lock src demo migrations mock web
 if [[ -n "$(git -C "$worktree" status --porcelain=v1 --untracked-files=normal)" ]]; then
   printf '冻结套件检出不是干净工作树。\n' >&2
@@ -146,10 +177,11 @@ rust_bin="$worktree/target/release/sales-ordering"
 test -x "$rust_bin"
 test -s "$worktree/web/dist/index.html"
 
-sha256_file() {
-  shasum -a 256 "$1" | awk '{print $1}'
-}
 candidate_sha=$(sha256_file "$candidate")
+if [[ "$mode" == compare && "$candidate_sha" != "$candidate_checksum" ]]; then
+  printf 'Go 候选摘要 %s 与构建产物摘要 %s 不一致。\n' "$candidate_sha" "$candidate_checksum" >&2
+  exit 1
+fi
 rust_sha=$(sha256_file "$rust_bin")
 bridge_sha=$(sha256_file "$bridge")
 
@@ -202,6 +234,8 @@ fi
   printf 'ci_run=%s\n' "$run_url"
   printf 'manifest=%s\n' "$manifest"
 } | tee "$provenance"
+printf -- '--- 清单 ---\n'
+cat "$manifest"
 
 start=$(date +%s)
 (
@@ -214,6 +248,13 @@ start=$(date +%s)
     --out "$report"
 )
 elapsed=$(( $(date +%s) - start ))
+if [[ "$mode" == compare ]]; then
+  shasum -a 256 -c "$checksum_file"
+  [[ "$(sha256_file "$candidate")" == "$candidate_checksum" ]] || {
+    printf '冻结差分期间 Go 候选摘要发生变化。\n' >&2
+    exit 1
+  }
+fi
 
 node - "$report" "$mode" "$candidate_sha" "$rust_sha" "$bridge_sha" "$revision" "$run_url" "$baseline" <<'NODE'
 const fs = require('node:fs')
@@ -256,11 +297,11 @@ printf 'elapsed_seconds=%s\n' "$elapsed"
 if [[ "$mode" == compare && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   {
     printf '### Go #81 冻结差分\n'
-    printf '- 候选提交（清单/`vcs.revision`）：`%s`\n' "$revision"
-    printf '- PR head/base：`%s` / `%s`\n' "${PR_HEAD_SHA:-—}" "${PR_BASE_SHA:-—}"
-    printf '- 冻结套件：`%s`；Rust 基线：`%s`\n' "$frozen" "$baseline"
+    printf -- '- 候选提交（清单/`vcs.revision`）：`%s`\n' "$revision"
+    printf -- '- PR head/base：`%s` / `%s`\n' "${PR_HEAD_SHA:-—}" "${PR_BASE_SHA:-—}"
+    printf -- '- 冻结套件：`%s`；Rust 基线：`%s`\n' "$frozen" "$baseline"
     printf -- '- 结果：`22` 项全部通过，`fullComparison=true`\n'
-    printf '- SHA-256：候选 `%s`，Rust `%s`，Bridge `%s`\n' "$candidate_sha" "$rust_sha" "$bridge_sha"
-    printf '- 运行：%s\n' "$run_url"
+    printf -- '- SHA-256：候选 `%s`，Rust `%s`，Bridge `%s`\n' "$candidate_sha" "$rust_sha" "$bridge_sha"
+    printf -- '- 运行：%s\n' "$run_url"
   } >>"$GITHUB_STEP_SUMMARY"
 fi

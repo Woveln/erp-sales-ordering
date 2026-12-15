@@ -19,7 +19,7 @@ bash scripts/go-image.sh
 ```
 
 - `ci-go.sh` 复用 Rust 基准、前端资源及 Bridge。开启 CGO，以 `-buildvcs=true` 构建 `target/sales-go` 并核对真实 `vcs.revision`、`vcs.modified=false` 和入口包，执行格式检查、模块校验、vet 和带竞态检测的测试。单独启动 Rust 参考栈核对目录及合同，用两个二进制验证新库和 v16 库双向升级与回退。随后通过 `MOCK_TEST_SALES_BIN` 指定本次构建的 `target/sales-go`，强制跑托管三层测试。`--sales-bin` 优先于该变量，两者均未指定时沿用 Rust 默认路径。
-- `go-parity.sh` 用同一 `target/sales-go` 运行冻结 #81 套件。它在隔离 worktree 核对 Rust 基线 `60670ba` 和套件提交 `ebe4159`，用冻结源码构建 Rust release；前端源码一致时复用主工作树产物，否则在冻结树重建，并生成候选/Rust/Bridge 摘要清单，要求 22 项全通过。官方 job 运行 `compare`，清单带 `origin=ci` 和当前 run URL；PR 事件下的候选提交是 GitHub 合并提交，脚本从 `vcs.revision` 读取并与检出 HEAD 核对，同时验证其父提交包含 PR head/base，不伪造戳记。本地只能运行 `diagnose`，其清单来源为 `local`。
+- `go-parity.sh` 用同一 `target/sales-go` 运行冻结 #81 套件。它在 `RUNNER_TEMP` 创建仅含两个固定提交对象的独立临时仓库，核对 Rust 基线 `60670ba` 与套件提交 `ebe4159` 除 `tests/parity/` 外无差异，并检出冻结提交；不注册共享 worktree，退出只清理自建目录。脚本用冻结源码构建 Rust release；前端源码一致时复用主工作树产物，否则在冻结树重建，并生成候选/Rust/Bridge 摘要清单及日志，要求 22 项全通过。官方 job 运行 `compare`，额外复核 `target/sales-go.sha256`、清单摘要及结束时产物未变，清单带 `origin=ci` 和当前 run URL；PR 事件下的候选提交是 GitHub 合并提交，脚本从 `vcs.revision` 读取并与 `GITHUB_SHA`、检出 HEAD 核对，同时验证其父提交包含 PR head/base，不伪造戳记。本地只能运行 `diagnose`，其清单来源为 `local`。
 - `go-image.sh` 复查 Chromium 86 产物及手册隔离。`docker/go.Dockerfile` 的专用忽略文件只放行该二进制、`web/dist` 与 `web/private`。Ubuntu 24.04 运行层提供 glibc、curl 和 CA，沿用 uid/gid 10001、`/data` 和健康检查。脚本核对平台、动态库及镜像内外 SHA-256，记录镜像 ID 与 RepoDigests（本地加载未推送时通常为空），再跑完整 `container-smoke.sh`。
 - Go 只按 `go.mod` 与 `go.sum` 的组合哈希恢复模块下载目录，关闭 `setup-go` 自动缓存。仅在 `main` 推送且检查成功、未精确命中时保存一次。源码变化会重新构建程序，编译缓存和候选镜像层均不上传。
 

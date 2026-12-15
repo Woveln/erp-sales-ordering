@@ -30,7 +30,8 @@ printf '%s\n' "$libraries"
 [[ "$libraries" == *libc.so.6* && "$libraries" != *'not found'* ]]
 sed "s|target/sales-go|$binary|" target/sales-go.sha256 |
   docker run --rm -i --entrypoint sha256sum "$image" -c - | tee target/go-image.sha256
-inside_sha=$(awk 'NR == 1 {print $1}' target/go-image.sha256)
+grep -Fqx "$binary: OK" target/go-image.sha256
+inside_sha=$(docker run --rm --entrypoint sha256sum "$image" "$binary" | awk 'NR == 1 {print $1}')
 [ "$inside_sha" = "$binary_sha" ]
 bash scripts/container-smoke.sh "$image"
 
