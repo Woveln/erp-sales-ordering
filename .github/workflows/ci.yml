@@ -88,6 +88,77 @@ jobs:
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         run: bash scripts/ci-go.sh
 
+      - name: 判断是否需要 #81 冻结差分
+        id: parity-needed
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          paths=(
+            .github/actions
+            .github/workflows/ci.yml
+            assets.go
+            Cargo.toml
+            Cargo.lock
+            cmd
+            demo
+            docker/go.Dockerfile
+            docker/go.Dockerfile.dockerignore
+            go.mod
+            go.sum
+            internal
+            migrations
+            mock
+            scripts/ci-go.sh
+            scripts/go-image.sh
+            scripts/go-parity.sh
+            src
+            web
+          )
+          run=true
+          base=
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            base="$PR_BASE_SHA"
+          elif [[ "$EVENT_NAME" == push ]]; then
+            base="$PUSH_BEFORE_SHA"
+          fi
+          if [[ -n "$base" && ! "$base" =~ ^0+$ ]]; then
+            if git cat-file -e "$base^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$base"; then
+              if changed=$(git diff --name-only "$base" HEAD -- "${paths[@]}"); then
+                if [[ -z "$changed" ]]; then
+                  run=false
+                else
+                  printf '%s\n' "$changed"
+                fi
+              else
+                printf '无法比较 %s，将运行冻结差分。\n' "$base" >&2
+              fi
+            else
+              printf '无法取得基线 %s，将运行冻结差分。\n' "$base" >&2
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: 准备冻结差分运行时
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && steps.parity-needed.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          command -v python3 >/dev/null
+          if ! command -v lsof >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends lsof
+          fi
+
+      - name: "#81 冻结差分（Rust 60670ba，套件 ebe4159）"
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && steps.parity-needed.outputs.run == 'true'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/go-parity.sh compare
+
       - name: Go 镜像校验与完整烟测（不推送）
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         run: bash scripts/go-image.sh

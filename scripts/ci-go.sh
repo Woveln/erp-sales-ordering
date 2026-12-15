@@ -19,7 +19,21 @@ go mod download
 go mod verify
 git diff --exit-code HEAD -- go.mod go.sum
 go vet -mod=readonly ./...
-go build -mod=readonly -trimpath -buildvcs=false -o "$SALES_TEST_GO_BIN" ./cmd/sales
+go build -mod=readonly -trimpath -buildvcs=true -o "$SALES_TEST_GO_BIN" ./cmd/sales
+go version -m "$SALES_TEST_GO_BIN" | tee target/sales-go.buildinfo
+candidate_commit=$(git rev-parse HEAD)
+candidate_revision=$(sed -n 's/^[[:space:]]*build[[:space:]]\{1,\}vcs\.revision=//p' target/sales-go.buildinfo | head -1)
+candidate_path=$(sed -n 's/^[[:space:]]*path[[:space:]]\{1,\}//p' target/sales-go.buildinfo | head -1)
+if [[ "$candidate_revision" != "$candidate_commit" ]]; then
+  printf 'Go 产物 VCS 修订 %s 与当前提交 %s 不一致。\n' "$candidate_revision" "$candidate_commit" >&2
+  exit 1
+fi
+if [[ "$candidate_path" != "github.com/Woveln/erp-sales-ordering/cmd/sales" ]]; then
+  printf 'Go 产物入口包不符：%s\n' "$candidate_path" >&2
+  exit 1
+fi
+grep -Eq '^[[:space:]]*build[[:space:]]+CGO_ENABLED=1$' target/sales-go.buildinfo
+grep -Eq '^[[:space:]]*build[[:space:]]+vcs.modified=false$' target/sales-go.buildinfo
 shasum -a 256 target/sales-go > target/sales-go.sha256
 cat target/sales-go.sha256
 

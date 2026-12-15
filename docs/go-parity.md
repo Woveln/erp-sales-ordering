@@ -27,7 +27,11 @@ target/sales-go --mode demo --port 0 --insecure-http --db-path "$(mktemp -d "$PW
 
 Rust 结构体按数组提交时，尾部只有声明了 `serde(default)` 的字段才能省略，包括结构体整体声明的默认值。`Option` 允许显式 `null` 和对象键缺失。手工价 `Price.row_key` 有默认值，手工赠品 `Gift.source_product_id` 在数组中须给出第三项，允许为 `null`。订单输入和 `expected` 快照都遵循这套规则。
 
-官方 Linux/amd64 Runner 在 `scripts/ci-go.sh` 记录 `target/sales-go` 的 SHA-256，三层结束后复核。`scripts/go-image.sh` 在构建前和容器内再次校验同一摘要，运行原容器烟测，PR 不推镜像。当前构建使用 `-buildvcs=false` 且不上传可执行文件。独立差分套件需在干净提交上以 `-buildvcs=true` 另行构建，本地 `diagnose` 结果不能用于证明官方产物通过 `compare`。
+官方 Linux/amd64 Runner 只在 `scripts/ci-go.sh` 构建一次 `target/sales-go`，使用 `-buildvcs=true`，并要求 `go version -m` 的 `vcs.revision` 等于检出提交、`vcs.modified=false`、`CGO_ENABLED=1` 且入口包为 `cmd/sales`。同一个二进制依次用于 Go 三层回归、冻结 #81 套件和候选镜像；`scripts/ci-go.sh`、`scripts/go-parity.sh` 与 `scripts/go-image.sh` 各自复核 SHA-256，镜像内再次核对同一摘要，PR 不推镜像。
+
+`scripts/go-parity.sh compare` 只在 GitHub Actions 中接受正式模式。它在 `RUNNER_TEMP` 建立冻结提交 `ebe41598b5a7a537bf97815d7c6229c38e84de70` 的隔离 worktree，先核对 Rust 基线 `60670bafbef3ebb617911c816660537a56fd2b09` 与冻结树在 `Cargo.toml`、`Cargo.lock`、`src`、`demo`、`migrations`、`mock`、`web` 上无差异，再用冻结源码构建 Rust release；前端源码与该冻结树一致时复用主工作树刚构建的静态产物，否则在冻结树重新构建。随后读取实际 Bridge 摘要，写出 `origin=ci`、当前 run URL、候选提交与三份摘要的清单。清单提交取 `git rev-parse HEAD` 并和 Go 的 `vcs.revision` 交叉核对；PR 事件下它是 GitHub 生成的合并提交，日志同时记录 PR head/base 并核对父提交。最后运行完整的 22 项 `compare`，要求 `fullComparison=true`、全部 22 项通过、93 条路由矩阵存在，报告和清单只在 runner 的 `target/` 留存，不上传。
+
+冻结差分只在此前路径涉及 Go、Rust、迁移、模拟、前端或相关 CI 脚本时运行；纯文档等无关改动不增加这一步的等待。本地只能运行 `diagnose`，其清单来源为 `local`，不能替代官方 `compare`。
 
 ## 对接约定
 
