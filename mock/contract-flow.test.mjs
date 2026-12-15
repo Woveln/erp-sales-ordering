@@ -738,7 +738,16 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.equal((await writeRate(3, 180, 368)).status, 200)
     const unconfigured = await api('/quote', mixed)
     assert.deepEqual(unconfigured.lines.map(line => line.freight_cents), [360, 0])
-    assert.equal((await writeRate(3, 11, 369)).status, 200)
+    const batch = { overwrite: false, content: 'customer_code,customer_name,product_code,product_name,unit_name,unit_price\n' +
+      'C001,,DEMO-003,,件,1.80\nC001,,DEMO-003,,包,0.11\n' }
+    const checked = await api('/admin/freight/import/preview', batch)
+    assert.deepEqual(checked.rows.map(row => [row.unit_id, row.status]), [[368, 'unchanged'], [369, 'new']])
+    assert.ok(checked.preview_token)
+    const imported = await api('/admin/freight/import/confirm', { ...batch, preview_token: checked.preview_token })
+    assert.deepEqual(imported, { created: 1, updated: 0, skipped: 1, errors: [] })
+    const importedRates = await api('/admin/freight?customer_id=1&product_id=3&unit_id=369')
+    assert.equal(importedRates.rates.length, 1)
+    revisions.set('/api/admin/freight/1/3/369', importedRates.rates[0].revision)
     const overridden = await api('/quote', { ...mixed, items: [pieces, { ...packs, freight_unit_cents: 0 }] })
     assert.deepEqual(overridden.lines.map(line => line.freight_cents), [360, 0])
     const expected = await api('/quote', mixed)
