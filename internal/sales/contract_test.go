@@ -220,12 +220,13 @@ func contractSentItems(sent Object) []Object {
 }
 
 type contractFakeCatalog struct {
-	added    []Object
-	contract Object
-	remote   int64
-	reject   bool
-	skip     string
-	afterAdd func(Object)
+	bridgeErr error
+	added     []Object
+	contract  Object
+	remote    int64
+	reject    bool
+	skip      string
+	afterAdd  func(Object)
 }
 
 func (fake *contractFakeCatalog) Login(context.Context, string, string) (string, error) {
@@ -245,6 +246,9 @@ func (fake *contractFakeCatalog) BusinessTypes(context.Context, bool) Object {
 }
 func (fake *contractFakeCatalog) Logistics(context.Context, bool) Object { return Object{} }
 func (fake *contractFakeCatalog) Bridge(_ context.Context, method, path, token string, body Object) (Object, error) {
+	if fake.bridgeErr != nil {
+		return nil, fake.bridgeErr
+	}
 	data, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -304,6 +308,35 @@ func (fake *contractFakeCatalog) Bridge(_ context.Context, method, path, token s
 		return Object{"ok": true, "report": Object{"saved": true, "notes": []any{}}}, nil
 	}
 	return nil, fmt.Errorf("unexpected bridge %s %s", method, path)
+}
+
+func TestContractBusinessTypeAndBridgePermissionErrors(t *testing.T) {
+	service := contractTestService(t)
+	fake := &contractFakeCatalog{}
+	service.app = &App{Catalog: fake}
+	line := Object{"business_type": "历史分类", "business_type_verified": "历史分类"}
+	snapshot := Object{"lines": []Object{line}}
+	if err := service.validateBusiness(t.Context(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"赠\n送", strings.Repeat("字", 51)} {
+		line["business_type"] = value
+		if err := service.validateBusiness(t.Context(), snapshot); contractStatus(err) != 400 || !strings.Contains(err.Error(), "不合法") {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		status      int
+		list, write string
+	}{{401, "智邦会话失效，请重新登录", "智邦会话失效，请重新登录"}, {403, "当前智邦账号无权查询该档案", "智邦拒绝该合同操作"}} {
+		fake.bridgeErr = Fail(tc.status, "智邦拒绝请求")
+		if _, err := service.lookup(t.Context(), "token", "SO-1", "客户"); contractStatus(err) != tc.status || err.Error() != tc.list {
+			t.Fatal(err)
+		}
+		if _, err := service.document(t.Context(), "token", contractAddPath, Object{}); contractStatus(err) != tc.status || err.Error() != tc.write {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {

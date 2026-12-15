@@ -45,6 +45,12 @@ func (service *contractService) list(ctx context.Context, path, token string, fi
 	datas := append(filters, Object{"id": "pagesize", "val": 50}, Object{"id": "pageindex", "val": page})
 	doc, err := service.app.Catalog.Bridge(ctx, "POST", path, "", Object{"session": token, "cmdkey": "refresh", "datas": datas})
 	if err != nil {
+		switch contractStatus(err) {
+		case 401:
+			return result, Fail(401, "智邦会话失效，请重新登录")
+		case 403:
+			return result, Fail(403, "当前智邦账号无权查询该档案")
+		}
 		return result, err
 	}
 	code, _ := contractInteger(doc["Code"])
@@ -151,6 +157,12 @@ func (service *contractService) document(ctx context.Context, token, path string
 	}
 	doc, err := service.app.Catalog.Bridge(ctx, "POST", path, token, body)
 	if err != nil {
+		switch contractStatus(err) {
+		case 401:
+			return nil, Fail(401, "智邦会话失效，请重新登录")
+		case 403:
+			return nil, Fail(403, "智邦拒绝该合同操作")
+		}
 		return nil, err
 	}
 	code, _ := contractInteger(doc["Code"])
