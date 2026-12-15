@@ -184,7 +184,7 @@ echo "[candidate] 候选镜像在 clone3=EPERM 下 --help 与 --version 正常"
   --security-opt no-new-privileges:true \
   --security-opt "seccomp=$work/oldkernel.json" \
   -e SALES_CATALOG=demo -e SALES_PORT=3000 -e TZ=Asia/Shanghai \
-  -v "$volume:/data" "$candidate" --insecure-http >/dev/null
+  -v "$volume:/data" "$candidate" >/dev/null
 
 for attempt in $(seq 1 120); do
   if "$engine" exec "$name" curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
@@ -222,25 +222,34 @@ echo "[candidate] getrandom=ENOSYS 下 hash-admin-password 随机盐正常"
 
 cat >"$work/concurrent.sh" <<'SH'
 #!/bin/sh
-set -u
+set -eu
+umask 077
 work=$(mktemp -d /tmp/sales-concurrent.XXXXXX) || exit 1
+trap 'rm -rf "$work"' 0
 pids=""
 i=1
 while [ "$i" -le 12 ]; do
   (
     id=$(printf '00000000-0000-4000-8000-%012d' "$i")
-    jar="$work/c$i"
-    code=$(curl -sS --max-time 20 -o "$work/login$i" -w '%{http_code}' -c "$jar" \
+    headers="$work/headers$i"
+    code=$(curl -sS --max-time 20 -o "$work/login$i" -D "$headers" -w '%{http_code}' \
       -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:3000' \
       --data '{"username":"admin","password":"demo-sales-admin"}' \
       http://127.0.0.1:3000/api/auth/login) || exit 1
     [ "$code" = 200 ] || { echo "login $i HTTP $code" >&2; exit 1; }
-    code=$(curl -sS --max-time 20 -o "$work/save$i" -w '%{http_code}' -b "$jar" -c "$jar" \
+    token=$(tr -d '\r' < "$headers" |
+      sed -n 's/^[Ss]et-[Cc]ookie: sales_session=\([^;]*\).*/\1/p' | tail -n 1)
+    printf '%s\n' "$token" |
+      grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' ||
+      { echo "login $i missing valid sales_session cookie" >&2; exit 1; }
+    printf '%s\n' "$token" >"$work/token$i"
+    printf 'Set-Cookie: sales_session=%s\n' "$token" >"$work/cookie$i"
+    code=$(curl -sS --max-time 20 -o "$work/save$i" -w '%{http_code}' -b "$work/cookie$i" \
       -X PUT -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:3000' \
       --data "{\"revision\":null,\"draft\":{\"customer_name\":\"runtime-$i\",\"address\":\"\",\"remark\":\"runtime-concurrency-$i\",\"items\":[]}}" \
       "http://127.0.0.1:3000/api/order-drafts/$id") || exit 1
     [ "$code" = 200 ] || { echo "save $i HTTP $code" >&2; exit 1; }
-    code=$(curl -sS --max-time 20 -o "$work/get$i" -w '%{http_code}' -b "$jar" \
+    code=$(curl -sS --max-time 20 -o "$work/get$i" -w '%{http_code}' -b "$work/cookie$i" \
       "http://127.0.0.1:3000/api/order-drafts/$id") || exit 1
     [ "$code" = 200 ] || { echo "get $i HTTP $code" >&2; exit 1; }
     grep -q "runtime-concurrency-$i" "$work/get$i" || { echo "draft $i content missing" >&2; exit 1; }
@@ -251,14 +260,24 @@ done
 rc=0
 for pid in $pids; do wait "$pid" || rc=1; done
 [ "$rc" = 0 ] || exit "$rc"
-curl -sS --max-time 20 -b "$work/c1" http://127.0.0.1:3000/api/order-drafts >"$work/list"
+total=$(cat "$work"/token* | wc -l | tr -d ' ')
+unique=$(cat "$work"/token* | sort -u | wc -l | tr -d ' ')
+[ "$total" = 12 ] && [ "$unique" = 12 ] ||
+  { echo "concurrent session tokens invalid or duplicated: total=$total unique=$unique" >&2; exit 1; }
+curl -sS --max-time 20 -b "$work/cookie1" http://127.0.0.1:3000/api/order-drafts >"$work/list"
 count=$(grep -o '"item_count"' "$work/list" | wc -l | tr -d ' ')
 [ "$count" = 12 ] || { echo "draft list count=$count" >&2; exit 1; }
+n=1
+while [ "$n" -le 12 ]; do
+  hits=$(grep -Fo "\"customer_name\":\"runtime-$n\"" "$work/list" | wc -l | tr -d ' ')
+  [ "$hits" = 1 ] || { echo "draft list runtime-$n hits=$hits" >&2; exit 1; }
+  n=$((n + 1))
+done
 SH
 "$engine" exec -i "$name" sh -s <"$work/concurrent.sh" || fail "受限容器并发登录/SQLite 草稿读写失败"
 "$engine" exec "$name" test -s /data/sales.sqlite || fail "受限容器未写入 SQLite 数据库"
 [ "$("$engine" inspect -f '{{.State.Running}}' "$name")" = "true" ] || fail "并发后容器已退出"
-echo "[candidate] 12 路并发登录、SQLite 草稿写入与读取通过"
+echo "[candidate] 12 路并发互异登录会话、SQLite 草稿精确集合写入与读取通过"
 
 "$engine" restart "$name" >/dev/null
 for attempt in $(seq 1 120); do
@@ -275,15 +294,29 @@ done
 cat >"$work/persisted.sh" <<'SH'
 #!/bin/sh
 set -eu
+umask 077
 work=$(mktemp -d /tmp/sales-persisted.XXXXXX)
-code=$(curl -sS --max-time 20 -o "$work/login" -w '%{http_code}' -c "$work/cookie" \
+trap 'rm -rf "$work"' 0
+code=$(curl -sS --max-time 20 -o "$work/login" -D "$work/headers" -w '%{http_code}' \
   -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:3000' \
   --data '{"username":"admin","password":"demo-sales-admin"}' \
   http://127.0.0.1:3000/api/auth/login)
 [ "$code" = 200 ] || { echo "restart login HTTP $code" >&2; exit 1; }
+token=$(tr -d '\r' < "$work/headers" |
+  sed -n 's/^[Ss]et-[Cc]ookie: sales_session=\([^;]*\).*/\1/p' | tail -n 1)
+printf '%s\n' "$token" |
+  grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' ||
+  { echo "restart login missing valid sales_session cookie" >&2; exit 1; }
+printf 'Set-Cookie: sales_session=%s\n' "$token" >"$work/cookie"
 curl -sS --max-time 20 -b "$work/cookie" http://127.0.0.1:3000/api/order-drafts >"$work/list"
 count=$(grep -o '"item_count"' "$work/list" | wc -l | tr -d ' ')
 [ "$count" = 12 ] || { echo "restart draft list count=$count" >&2; exit 1; }
+n=1
+while [ "$n" -le 12 ]; do
+  hits=$(grep -Fo "\"customer_name\":\"runtime-$n\"" "$work/list" | wc -l | tr -d ' ')
+  [ "$hits" = 1 ] || { echo "restart draft list runtime-$n hits=$hits" >&2; exit 1; }
+  n=$((n + 1))
+done
 SH
 "$engine" exec -i "$name" sh -s <"$work/persisted.sh" ||
   fail "受限候选重启后登录或 12 份 SQLite 草稿读取失败"
