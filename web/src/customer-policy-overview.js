@@ -247,7 +247,7 @@ export function summarizeRebates(rules, today = shanghaiToday()) {
 
 function giftRuleBrief(rule) {
   const product = giftProductLabel(rule)
-  if (rule?.tiers_invalid === true) return product + ' 搭赠档位异常'
+  if (rule?.tiers_invalid === true) return product + ' 搭赠档位异常，需核对'
   if (rule?.no_auto_gift) return product + ' 不自动搭赠'
   const tiers = sortGiftTiers(rule?.tiers)
   if (!tiers.length) return product + ' 未设置档位'

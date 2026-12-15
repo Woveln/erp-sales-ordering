@@ -145,7 +145,7 @@ function GiftRuleDetail({ rule, today }) {
         : <span>{blocked ? '设置：不自动搭赠' : tiers.length ? '赠送安排：按 ' + tiers.length + ' 个档位赠送' : '设置：未设置档位'}</span>}
     </div>
     {invalid && <p className="inline-alert error policy-overview-gift-warning" role="status">
-      搭赠档位异常：该规则的档位内容无法解析或不符合保存条件，已隐藏档位；请联系管理员在「按客户配置」重新保存或修复该规则。
+      搭赠档位异常，需核对：该规则的档位内容异常，已隐藏档位及赠送承诺；原阻断设置照常保留显示，请联系管理员在「按客户配置」核对、重新保存或修复该规则。
     </p>}
     {!invalid && (blocked
       ? <p className="rg-note">有效期间内，该客户购买此商品不自动搭赠；停用、未生效或过期后恢复通用搭赠。</p>

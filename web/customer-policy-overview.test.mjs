@@ -252,6 +252,10 @@ test('搭赠档位异常全量计数独立于两条预览，详情异常优先�
   assert.equal(previewOnlyTwo.invalidCount, 1)
   assert.doesNotMatch(previewOnlyTwo.preview, /空对象商品/)
   assert.match(previewOnlyTwo.preview, /安全商品 1 档.*BBB 正常商品.*等 3 条/)
+  const invalidFirst = summarizeGifts([emptyObjectRule, healthyRule], '2026-12-16')
+  assert.equal(invalidFirst.invalidCount, 1)
+  assert.match(invalidFirst.preview, /CCC 空对象商品 搭赠档位异常，需核对/)
+  assert.doesNotMatch(invalidFirst.preview, /已停用|必不赠送|不赠送/)
 
   const list = ui.renderCustomerPolicyOverview({ payload }).replaceAll('<!-- -->', '')
   assert.equal((list.match(/<tr class="policy-overview-row">/g) ?? []).length, 2)
@@ -266,7 +270,10 @@ test('搭赠档位异常全量计数独立于两条预览，详情异常优先�
   const detail = ui.renderPolicyOverviewDetail(broken, '2026-12-16').replaceAll('<!-- -->', '')
   assert.equal((detail.match(/搭赠档位异常 3 条/g) ?? []).length, 1)
   assert.equal((detail.match(/<span class="badge returned">搭赠档位异常<\/span>/g) ?? []).length, 3)
-  assert.equal((detail.match(/搭赠档位异常：该规则的档位内容无法解析/g) ?? []).length, 3)
+  const warnings = detail.match(/搭赠档位异常，需核对[^<]*/g) ?? []
+  assert.equal(warnings.length, 3)
+  assert.ok(warnings.every(warning => !/已停用|必不赠送|不赠送/.test(warning)))
+  assert.ok(warnings.every(warning => /原阻断设置照常保留/.test(warning)))
   assert.match(detail, /原阻断设置：未开启/)
   assert.match(detail, /原阻断设置：不自动搭赠/)
   assert.equal((detail.match(/原阻断设置：不自动搭赠/g) ?? []).length, 1)
