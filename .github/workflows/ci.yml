@@ -21,6 +21,7 @@ permissions:
 
 env:
   IMAGE: ghcr.io/woveln/erp-sales-ordering
+  OLD_IMAGE: ghcr.io/woveln/erp-sales-ordering@sha256:8409ae1761586611df343b6660ad49096de75712394f83df694d0d49d0f310d7
 
   # 三层 e2e 用的固定版本 Bridge 二进制。按 digest 固定，升级 Bridge 时改这一行。
   # 该包已公开，可匿名拉取；镜像本身是 scratch，没有 shell/curl，只能 docker cp 出来跑。
@@ -28,12 +29,14 @@ env:
 
 jobs:
   check:
-    name: Go / web / e2e / docker smoke
+    name: Go static musl / web / e2e / runtime gates / image
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     outputs:
       archive: ${{ steps.archive.outputs.sha }}
       binary: ${{ steps.archive.outputs.binary }}
+      image_id: ${{ steps.archive.outputs.image_id }}
+      version: ${{ steps.archive.outputs.version }}
     permissions:
       contents: read
       packages: read
@@ -42,13 +45,13 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version-file: .node-version
 
       - uses: actions/cache/restore@v4
         id: npm
         with:
           path: ~/.npm
-          key: node-cache-Linux-x64-npm-${{ hashFiles('web/package-lock.json') }}
+          key: node-cache-Linux-x64-npm-${{ hashFiles('.node-version', 'web/package-lock.json') }}
 
       - name: 安装前端依赖
         run: npm --prefix web ci --no-audit --no-fund
@@ -76,36 +79,78 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.26.x'
+          go-version-file: .go-version
           cache: false
 
       - uses: actions/cache/restore@v4
         id: go-mod
         with:
           path: ~/go/pkg/mod/cache/download
-          key: go-mod-linux-amd64-v1-${{ hashFiles('go.mod', 'go.sum') }}
+          key: go-mod-linux-amd64-v1-${{ hashFiles('.go-version', 'scripts/toolchain.env', 'go.mod', 'go.sum') }}
+
+      - name: 安装固定 musl 工具链并校验摘要
+        run: |
+          set -euo pipefail
+          source scripts/toolchain.env
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils \
+            "musl=$MUSL_VERSION" "musl-dev=$MUSL_VERSION" "musl-tools=$MUSL_VERSION"
+          bash scripts/check-toolchain.sh
 
       - name: 前端、Go vet 和竞态、旧库升级与三层回归
         run: bash scripts/ci.sh
 
-      - name: 同一 Go 二进制的镜像校验和烟测
+      - name: 同一静态 Go 二进制的镜像、升级与归档烟测
         run: bash scripts/go-image.sh
 
-      - name: 保存已验证的发布镜像
+      - name: 默认隔离 DNS/TLS/时区/随机数与网桥短名核验
+        run: bash scripts/runtime-network-check.sh sales-ordering:verified | tee target/runtime-network.txt
+
+      - name: 原生 amd64 旧正式负控、ENOSYS 对照与受限并发门禁
+        run: bash scripts/runtime-compat.sh sales-ordering:verified | tee target/runtime-compat.txt
+
+      - name: 登记同一候选归档与可复核制品
         id: archive
-        if: github.ref_type == 'tag' && !inputs.dry_run
         run: |
           set -euo pipefail
-          docker save sales-ordering:verified -o target/verified.tar
-          echo "sha=$(sha256sum target/verified.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "binary=$(cut -d' ' -f1 target/sales-go.sha256)" >> "$GITHUB_OUTPUT"
+          sha256sum -c target/verified.tar.sha256
+          sha=$(awk 'NR == 1 {print $1}' target/verified.tar.sha256)
+          binary=$(awk 'NR == 1 {print $1}' target/sales-go.sha256)
+          image_id=$(sed -n 's/^image_id=//p' target/verified-provenance.txt)
+          version=$(tr -d '[:space:]' < VERSION)
+          grep -Fqx "archive_sha256=$sha" target/verified-provenance.txt
+          grep -Fqx "binary_sha256=$binary" target/verified-provenance.txt
+          grep -Fqx "image_id=$image_id" target/verified-provenance.txt
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "binary=$binary" >> "$GITHUB_OUTPUT"
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 候选镜像与现场复核入口"
+            echo ""
+            echo "- 提交：\`${GITHUB_SHA}\`"
+            echo "- 版本：\`${version}\`"
+            echo "- 静态程序 SHA-256：\`${binary}\`"
+            echo "- 镜像配置 ID：\`${image_id}\`"
+            echo "- 候选归档：\`target/verified.tar\`，SHA-256：\`${sha}\`"
+            echo "- 镜像内提取程序、静态 ELF、Go buildinfo、默认限制、DNS/TLS/时区、旧负控和受限并发均已校验"
+            echo "- 下载本次 workflow 的 \`verified-image\` artifact 后，按 [容器镜像发布与运维交接](../blob/${GITHUB_SHA}/docs/container-release.md) 复核"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
-        if: github.ref_type == 'tag' && !inputs.dry_run
         with:
           name: verified-image
-          path: target/verified.tar
-          retention-days: 1
+          path: |
+            target/verified.tar
+            target/verified.tar.sha256
+            target/verified-provenance.txt
+            target/sales-go.sha256
+            target/sales-go.buildinfo
+            target/sales-go.link.txt
+            target/toolchain.txt
+            target/runtime-network.txt
+            target/runtime-compat.txt
+          retention-days: 14
           if-no-files-found: error
 
       - uses: actions/cache/save@v4
@@ -130,11 +175,17 @@ jobs:
       packages: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      media_type: ${{ steps.build.outputs.media_type }}
       stable: ${{ steps.flags.outputs.stable }}
       version: ${{ steps.flags.outputs.version }}
       suffixes: ${{ steps.flags.outputs.suffixes }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: .go-version
+          cache: false
 
       - name: 计算发布标签（GHCR 完整引用）
         id: flags
@@ -144,16 +195,25 @@ jobs:
         with:
           name: verified-image
           path: target
-      - name: 校验归档、修订和 Go 二进制
+      - name: 确认归档复核工具
+        run: |
+          set -eu
+          if ! command -v readelf >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends binutils
+          fi
+      - name: 校验归档摘要、镜像 ID、标签、静态 ELF 与 buildinfo
         env:
           ARCHIVE: ${{ needs.check.outputs.archive }}
           BINARY: ${{ needs.check.outputs.binary }}
+          IMAGE_ID: ${{ needs.check.outputs.image_id }}
+          VERSION: ${{ needs.check.outputs.version }}
+          REQUIRE_BUILDINFO: "1"
         run: |
           set -euo pipefail
-          echo "$ARCHIVE  target/verified.tar" | sha256sum -c -
-          docker load -i target/verified.tar
-          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' sales-ordering:verified)" = "$GITHUB_SHA"
-          echo "$BINARY  /usr/local/bin/sales-ordering" | docker run -i --rm --entrypoint sha256sum sales-ordering:verified -c -
+          bash scripts/verify-image-archive.sh \
+            target/verified.tar "$ARCHIVE" "$IMAGE_ID" "$BINARY" "$GITHUB_SHA" "$VERSION" sales-ordering:verified
+
       - uses: docker/setup-buildx-action@v3
         with:
           cache-binary: false
@@ -172,48 +232,75 @@ jobs:
         run: |
           set -euo pipefail
           digest=''
+          media_type=''
           while IFS= read -r target; do
             test -n "$target"
             docker tag sales-ordering:verified "$target"
             docker push "$target" | tee "$RUNNER_TEMP/push.log"
             pushed=$(sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' "$RUNNER_TEMP/push.log" | tail -1)
             [[ "$pushed" =~ ^sha256:[0-9a-f]{64}$ ]]
-            test "$(docker buildx imagetools inspect "$target" --format '{{.Manifest.Digest}}')" = "$pushed"
+            inspected_digest=$(docker buildx imagetools inspect "$target" --format '{{.Manifest.Digest}}')
+            inspected_media=$(docker buildx imagetools inspect "$target" --format '{{.Manifest.MediaType}}')
+            test "$inspected_digest" = "$pushed"
+            case "$inspected_media" in
+              application/vnd.oci.image.manifest.v1+json|application/vnd.docker.distribution.manifest.v2+json) ;;
+              *)
+                echo "发布清单不是单平台镜像 manifest：$inspected_media" >&2
+                exit 1
+                ;;
+            esac
             digest=${digest:-$pushed}
             test "$digest" = "$pushed"
+            media_type=${media_type:-$inspected_media}
+            test "$media_type" = "$inspected_media"
           done <<< "$TARGETS"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "media_type=$media_type" >> "$GITHUB_OUTPUT"
 
-      - name: 拉取已推送镜像并跑容器烟测
+      - name: 按 digest 拉回已推送镜像并核对内外程序与容器烟测
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_ID: ${{ needs.check.outputs.image_id }}
+          BINARY: ${{ needs.check.outputs.binary }}
         run: |
-          set -eu
+          set -euo pipefail
           image_ref="${IMAGE}@${DIGEST}"
-          docker pull "${image_ref}"
-          test "$(docker image inspect -f '{{.Id}}' "$image_ref")" = "$(docker image inspect -f '{{.Id}}' sales-ordering:verified)"
+          docker pull --platform linux/amd64 "${image_ref}"
+          test "$(docker image inspect -f '{{.Id}}' "$image_ref")" = "$IMAGE_ID"
+          test "$(docker image inspect -f '{{.Id}}' sales-ordering:verified)" = "$IMAGE_ID"
+          echo "$BINARY  /usr/local/bin/sales-ordering" |
+            docker run --rm --network none --user 0:0 -i --entrypoint sha256sum "$image_ref" -c -
           bash scripts/container-smoke.sh "${image_ref}"
 
       - name: 记录制品信息
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          MEDIA_TYPE: ${{ steps.build.outputs.media_type }}
           TAGS: ${{ steps.flags.outputs.tags }}
+          ARCHIVE: ${{ needs.check.outputs.archive }}
+          BINARY: ${{ needs.check.outputs.binary }}
+          IMAGE_ID: ${{ needs.check.outputs.image_id }}
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
           {
             echo "### 镜像发布"
             echo ""
             echo "- commit：\`${GITHUB_SHA}\`"
-            echo "- 平台：\`linux/amd64\`"
+            echo "- 版本：\`${VERSION}\`；平台：\`linux/amd64\`"
+            echo "- 候选归档 SHA-256：\`${ARCHIVE}\`；镜像配置 ID：\`${IMAGE_ID}\`"
+            echo "- 静态程序 SHA-256：\`${BINARY}\`"
             echo "- GHCR：\`${IMAGE}@${DIGEST}\`"
+            echo "- Manifest media type：\`${MEDIA_TYPE}\`"
             echo "- 标签：\`${TAGS}\`"
             echo "- 正式版（含 latest）：\`${{ steps.flags.outputs.stable }}\`"
+            echo "- 归档、镜像内外摘要、buildinfo、静态 ELF 与按 digest 拉回烟测通过"
           } >> "${GITHUB_STEP_SUMMARY}"
 
   mirror:
     name: 同步到 ACR（必需目标）
     needs: image
     if: needs.image.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: read
@@ -286,20 +373,28 @@ jobs:
       - name: 复制到 ACR 并核对 digest
         env:
           SOURCE_DIGEST: ${{ needs.image.outputs.digest }}
+          SOURCE_MEDIA_TYPE: ${{ needs.image.outputs.media_type }}
           TARGETS: ${{ steps.mirror.outputs.tags }}
         run: |
-          set -eu
+          set -euo pipefail
           source_ref="${IMAGE}@${SOURCE_DIGEST}"
           [ -n "${TARGETS}" ] || { echo "没有计算出 ACR 标签" >&2; exit 1; }
+          got_source=$(docker buildx imagetools inspect "${source_ref}" --format '{{.Manifest.Digest}}')
+          got_source_media=$(docker buildx imagetools inspect "${source_ref}" --format '{{.Manifest.MediaType}}')
+          if [ "${got_source}" != "${SOURCE_DIGEST}" ] || [ "${got_source_media}" != "${SOURCE_MEDIA_TYPE}" ]; then
+            echo "GHCR 源摘要或媒体类型漂移：${got_source} ${got_source_media}" >&2
+            exit 1
+          fi
           : > "${RUNNER_TEMP}/acr-targets.txt"
           while IFS= read -r target; do
             [ -n "${target}" ] || continue
             echo "同步 ${source_ref} -> ${target}"
             docker buildx imagetools create --prefer-index=false -t "${target}" "${source_ref}"
             got=$(docker buildx imagetools inspect "${target}" --format '{{.Manifest.Digest}}')
-            echo "  ACR digest：${got}"
-            if [ "${got}" != "${SOURCE_DIGEST}" ]; then
-              echo "ACR 与 GHCR 的 digest 不一致，交接信息不可用" >&2
+            got_media=$(docker buildx imagetools inspect "${target}" --format '{{.Manifest.MediaType}}')
+            echo "  ACR digest：${got}；media type：${got_media}"
+            if [ "${got}" != "${SOURCE_DIGEST}" ] || [ "${got_media}" != "${SOURCE_MEDIA_TYPE}" ]; then
+              echo "ACR 与 GHCR 的 digest 或媒体类型不一致，交接信息不可用" >&2
               exit 1
             fi
             echo "${target}" >> "${RUNNER_TEMP}/acr-targets.txt"
@@ -308,6 +403,7 @@ jobs:
       - name: 记录交接信息
         env:
           DIGEST: ${{ needs.image.outputs.digest }}
+          MEDIA_TYPE: ${{ needs.image.outputs.media_type }}
         run: |
           {
             echo "### 双仓发布完成"
@@ -315,6 +411,7 @@ jobs:
             echo "- commit：\`${GITHUB_SHA}\`"
             echo "- 平台：\`linux/amd64\`"
             echo "- digest（两仓一致）：\`${DIGEST}\`"
+            echo "- media type（两仓一致）：\`${MEDIA_TYPE}\`"
             echo "- GHCR：\`${IMAGE}@${DIGEST}\`"
             echo "- ACR 标签："
             sed 's/^/  - `/; s/$/`/' "${RUNNER_TEMP}/acr-targets.txt"

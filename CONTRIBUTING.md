@@ -4,7 +4,7 @@
 
 ## 开始前
 
-- 需要 Go 1.26 或更新版本、GCC 等 C 编译器（原生 SQLite 需要 CGO）、Node.js 22、npm 和 `curl`；提交前运行 [scripts/ci.sh](scripts/ci.sh)。
+- 需要按 `.go-version` 固定的 Go（1.26.11）、GCC 等 C 编译器（原生 SQLite 需要 CGO）、Node.js（按 `.node-version` 固定为 22.24.0）、npm 和 `curl`；正式候选另需原生 Linux x86_64 与 `scripts/toolchain.env` 固定的 musl 1.2.4-2 工具链，先运行 `scripts/check-toolchain.sh`。提交前运行 [scripts/ci.sh](scripts/ci.sh)，发布与运行时门禁见 [docs/container-release.md](docs/container-release.md)。
 - 先读 [AGENTS.md](AGENTS.md) 与相关文档，再动代码。
 - 不要直接在主工作区开发，也不要在别人的 worktree 或分支上写入。
 
@@ -40,7 +40,7 @@
 
 ## 测试门禁
 
-提交前在仓库根目录运行 `scripts/ci.sh`，它构建前端，覆盖 Chromium 86 受控产物、手册隔离、前端查询串与页面 SSR 冒烟、发布标签规则、mock 单测、Go 格式与模块校验、vet、竞态测试、旧库升级和强制三层 e2e。需要本地 Bridge 二进制时设置 `MOCK_TEST_BRIDGE_BIN`，CI 使用固定的公开 Bridge 镜像。
+提交前在仓库根目录运行 `scripts/ci.sh`，它构建前端，覆盖 Chromium 86 受控产物、手册隔离、前端查询串与页面 SSR 冒烟、发布标签规则、mock 单测、Go 格式与模块校验、vet、GCC 竞态测试、静态 musl 非竞态测试、旧库升级和强制三层 e2e；正式候选只由 `scripts/ci-go.sh` 构建一次并固定 `GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=1 CC=musl-gcc -tags netgo` 与 `-linkmode external -extldflags -static`。需要本地 Bridge 二进制时设置 `MOCK_TEST_BRIDGE_BIN`，CI 使用固定的公开 Bridge 镜像。镜像与发布候选还需运行 `scripts/go-image.sh`（静态 ELF、镜像内外 SHA/buildinfo、容器与升级烟测），并在原生 amd64 上运行 `scripts/runtime-network-check.sh` 与 `scripts/runtime-compat.sh`；PR/main 上传 14 天保留的 `verified-image` 制品供复核，`runtime-compat.sh` 在 macOS、arm64 或模拟架构上会直接拒绝而非跳过。
 
 - 只改前端时至少运行：`cd web && npm ci && node build.mjs` 与 `cd web && node --test query.test.mjs pages-smoke.test.mjs`。
 - 三层 e2e 需要 `../zhibang-bridge` 的二进制，或用 `MOCK_TEST_BRIDGE_BIN` 指定；缺环境时 CI 直接失败，不用跳过代替通过。
