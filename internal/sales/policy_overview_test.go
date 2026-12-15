@@ -170,6 +170,53 @@ func overviewExec(t *testing.T, db *sql.DB, queries ...string) {
 	}
 }
 
+func overviewPricingGiftHits(t *testing.T, db *sql.DB, customerID int64, ref PolicyRef, day string) []GiftHit {
+	t.Helper()
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	result := Policies{Gifts: make([][]GiftHit, 1)}
+	if err := policyResolveGifts(t.Context(), tx, customerID, []PolicyRef{ref}, day, &result); err != nil {
+		t.Fatal(err)
+	}
+	return result.Gifts[0]
+}
+
+func overviewGiftHitBySource(hits []GiftHit, source string) *GiftHit {
+	for index := range hits {
+		if hits[index].Source == source {
+			return &hits[index]
+		}
+	}
+	return nil
+}
+
+func overviewInt64PointerEqual(left, right *int64) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return *left == *right
+}
+
+func overviewGiftHitEqual(actual, want GiftHit) bool {
+	if actual.RuleID != want.RuleID || actual.BuyQuantity != want.BuyQuantity ||
+		actual.GiftProductID != want.GiftProductID || actual.GiftQuantity != want.GiftQuantity ||
+		actual.Label != want.Label || actual.Source != want.Source || actual.Repeat != want.Repeat ||
+		!overviewInt64PointerEqual(actual.MaxUses, want.MaxUses) ||
+		!overviewInt64PointerEqual(actual.GiftUnitID, want.GiftUnitID) ||
+		len(actual.Split) != len(want.Split) {
+		return false
+	}
+	for index := range want.Split {
+		if actual.Split[index] != want.Split[index] {
+			return false
+		}
+	}
+	return true
+}
+
 type overviewQueryCountingDB struct {
 	db      *sql.DB
 	queries atomic.Int32
@@ -1324,6 +1371,16 @@ func TestPolicyOverviewTierValidationEdges(t *testing.T) {
 		{"diffunit", "[" + base + "}," + base + `,"buy_unit_id":1}]`, false, false, 2},
 		{"nullmember", "[" + base + "},null]", false, true, 0},
 		{"trailing", one("") + "{}", false, true, 0},
+		{"json_whitespace", " \t\r\n" + one("") + "\r\n\t ", false, false, 1},
+		{"linebreaks", "[\r\n\t" + base + "}\r\n]", false, false, 1},
+		{"vertical_tab_prefix", "\v" + one(""), false, true, 0},
+		{"vertical_tab_suffix", one("") + "\v", false, true, 0},
+		{"vertical_tab_inside", "[\v" + base + "}]", false, true, 0},
+		{"nbsp_prefix", "\u00a0" + one(""), false, true, 0},
+		{"ideographic_suffix", one("") + "\u3000", false, true, 0},
+		{"bom_prefix", "\ufeff" + one(""), false, true, 0},
+		{"truncated", "[" + base + "}", false, true, 0},
+		{"null_auto", "null", false, true, 0},
 		{"splitSum", `[{"buy_quantity":2,"gift_product_id":888,"gift_quantity":1,"label":"拆档","split":[{"quantity":1,"business_type":"甲"},{"quantity":1,"business_type":"乙"}]}]`, false, true, 0},
 	}
 	for _, test := range cases {
@@ -1458,16 +1515,16 @@ func TestPolicyOverviewTierValidationBoundaries(t *testing.T) {
 }
 
 func TestPolicyOverviewTiersKeepStoredOrder(t *testing.T) {
-	raw := `[{"buy_quantity":10,"gift_product_id":2,"gift_quantity":2,"label":"先档","repeat":true,"max_uses":2,"buy_unit_id":7,"gift_unit_id":1,"split":[{"quantity":1,"business_type":"赠送"},{"quantity":1,"business_type":"促销"}]},{"buy_quantity":5,"gift_product_id":1,"gift_quantity":1,"label":"后档"}]`
+	raw := `[{"buy_quantity":10,"gift_product_id":2,"gift_quantity":2,"label":" \u3000先\u00a0档\u3000 ","repeat":true,"max_uses":2,"buy_unit_id":7,"gift_unit_id":1,"split":[{"quantity":1,"business_type":" 赠送 "},{"quantity":1,"business_type":"\u3000促销 "}]},{"buy_quantity":5,"gift_product_id":1,"gift_quantity":1,"label":" 后档 "}]`
 	row := Object{"tiers_json": raw, "no_auto_gift": false}
 	tiers, invalid := policyOverviewTiers(row)
-	if invalid || len(tiers) != 2 || Int(tiers[0]["buy_quantity"]) != 10 || tiers[0]["label"] != "先档" ||
-		Int(tiers[1]["buy_quantity"]) != 5 || tiers[1]["label"] != "后档" {
+	if invalid || len(tiers) != 2 || Int(tiers[0]["buy_quantity"]) != 10 || tiers[0]["label"] != " \u3000先\u00a0档\u3000 " ||
+		Int(tiers[1]["buy_quantity"]) != 5 || tiers[1]["label"] != " 后档 " {
 		t.Fatalf("stored tier order changed: invalid=%v tiers=%#v", invalid, tiers)
 	}
 	segments, ok := tiers[0]["split"].([]policyGiftSplit)
-	if !ok || len(segments) != 2 || segments[0].Quantity != 1 || segments[0].BusinessType != "赠送" ||
-		segments[1].BusinessType != "促销" {
+	if !ok || len(segments) != 2 || segments[0].Quantity != 1 || segments[0].BusinessType != " 赠送 " ||
+		segments[1].BusinessType != "\u3000促销 " {
 		t.Fatalf("stored split changed: %#v", tiers[0]["split"])
 	}
 }
@@ -1504,5 +1561,474 @@ func TestPolicyCheckGiftSharedValidationPreservesSaveSemantics(t *testing.T) {
 	}
 	if err := policyCheckGift(&duplicate); err == nil {
 		t.Fatal("duplicate thresholds accepted on save")
+	}
+}
+
+func TestCustomerPolicyOverviewMatchesPricingOnStoredTierJSON(t *testing.T) {
+	db := policyMigrations(t, "")
+	const day = "2026-12-16"
+	const tierBody = `{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"档"`
+	const tierJSON = tierBody + "}"
+	const valid = "[" + tierJSON + "]"
+	const markedBody = `{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"RAW-LEAK"}`
+	const marked = "[" + markedBody + "]"
+	const globalRaw = `[{"buy_quantity":1,"gift_product_id":3,"gift_quantity":1,"label":"通用","repeat":false}]`
+	int64Pointer := func(value int64) *int64 { return &value }
+	baseCustomer := &GiftHit{RuleID: 1, BuyQuantity: 1, GiftProductID: 2, GiftQuantity: 1, Label: "档", Source: "customer_product"}
+	globalHit := &GiftHit{RuleID: 2, BuyQuantity: 1, GiftProductID: 3, GiftQuantity: 1, Label: "通用", Source: "product_default"}
+	unicodeCustomer := &GiftHit{
+		RuleID: 1, BuyQuantity: 10, GiftProductID: 2, GiftQuantity: 2,
+		Label: " \u3000买十\u00a0送二\u00a0 ", Source: "customer_product",
+		Repeat: true, MaxUses: int64Pointer(2), GiftUnitID: int64Pointer(1),
+		Split: []GiftSplit{{Quantity: 1, BusinessType: " 赠送 "}, {Quantity: 1, BusinessType: "\u3000促销 "}},
+	}
+	splitCustomer := &GiftHit{
+		RuleID: 1, BuyQuantity: 1, GiftProductID: 2, GiftQuantity: 2,
+		Label: "拆档", Source: "customer_product",
+		Split: []GiftSplit{{Quantity: 1, BusinessType: " 赠送 "}, {Quantity: 1, BusinessType: "\u3000促销赠送 "}},
+	}
+	controlSplitCustomer := &GiftHit{
+		RuleID: 1, BuyQuantity: 1, GiftProductID: 2, GiftQuantity: 2,
+		Label: "拆档", Source: "customer_product",
+		Split: []GiftSplit{{Quantity: 1, BusinessType: "赠送\n"}, {Quantity: 1, BusinessType: "促销"}},
+	}
+	missingLabelCustomer := &GiftHit{RuleID: 1, BuyQuantity: 1, GiftProductID: 2, GiftQuantity: 1, Label: "", Source: "customer_product"}
+	rawLeakCustomer := &GiftHit{RuleID: 1, BuyQuantity: 1, GiftProductID: 2, GiftQuantity: 1, Label: "RAW-LEAK", Source: "customer_product"}
+	duplicateCustomer := &GiftHit{RuleID: 1, BuyQuantity: 1, GiftProductID: 2, GiftQuantity: 8, Label: "档", Source: "customer_product"}
+	aliasCustomer := &GiftHit{RuleID: 1, BuyQuantity: 1, GiftProductID: 2, GiftQuantity: 7, Label: "档", Source: "customer_product"}
+	tieCustomer := &GiftHit{RuleID: 1, BuyQuantity: 1, GiftProductID: 2, GiftQuantity: 9, Label: "专档", Source: "customer_product"}
+	type matrixCheck func(t *testing.T, gift Object, tiers []Object, hits []GiftHit)
+	type matrixCase struct {
+		name         string
+		raw          string
+		noAutoGift   bool
+		quantity     int64
+		leak         string
+		invalid      bool
+		tierCount    int
+		wantCustomer *GiftHit
+		wantDefault  bool
+		check        matrixCheck
+	}
+	cases := []matrixCase{
+		{name: "valid_json_whitespace", raw: " \t\r\n" + valid + "\r\n\t ", tierCount: 1, wantCustomer: baseCustomer, wantDefault: true},
+		{name: "valid_internal_newlines", raw: "[\r\n\t" + tierJSON + "\r\n]", tierCount: 1, wantCustomer: baseCustomer, wantDefault: true},
+		{
+			name: "valid_unknown_fields", raw: `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"档","opaque":1e999,"legacy":{"nested":[true,null]}}]`,
+			leak: "opaque", tierCount: 1, wantCustomer: baseCustomer, wantDefault: true,
+			check: func(t *testing.T, gift Object, tiers []Object, hits []GiftHit) {
+				if _, exists := tiers[0]["opaque"]; exists {
+					t.Fatalf("unknown field leaked: %#v", tiers[0])
+				}
+				if _, exists := tiers[0]["legacy"]; exists {
+					t.Fatalf("unknown nested field leaked: %#v", tiers[0])
+				}
+			},
+		},
+		{
+			name: "valid_unicode_order_split", quantity: 10, tierCount: 2, wantCustomer: unicodeCustomer, wantDefault: true,
+			raw: `[{"buy_quantity":10,"gift_product_id":2,"gift_quantity":2,"label":" \u3000买十\u00a0送二\u00a0 ","repeat":true,"max_uses":2,"buy_unit_id":2,"gift_unit_id":1,"split":[{"quantity":1,"business_type":" 赠送 "},{"quantity":1,"business_type":"\u3000促销 "}]},{"buy_quantity":5,"gift_product_id":3,"gift_quantity":1,"label":"后档","buy_unit_id":2}]`,
+			check: func(t *testing.T, gift Object, tiers []Object, hits []GiftHit) {
+				if Int(tiers[0]["buy_quantity"]) != 10 || tiers[0]["label"] != " \u3000买十\u00a0送二\u00a0 " ||
+					tiers[0]["repeat"] != true || Int(tiers[0]["max_uses"]) != 2 || Int(tiers[0]["buy_unit_id"]) != 2 ||
+					Int(tiers[0]["gift_unit_id"]) != 1 || Int(tiers[0]["gift_quantity"]) != 2 {
+					t.Fatalf("stored unicode tier changed: %#v", tiers[0])
+				}
+				segments := Objects(tiers[0]["split"])
+				if len(segments) != 2 || segments[0]["business_type"] != " 赠送 " || segments[1]["business_type"] != "\u3000促销 " {
+					t.Fatalf("stored unicode split changed: %#v", tiers[0]["split"])
+				}
+				if Int(tiers[1]["buy_quantity"]) != 5 || tiers[1]["label"] != "后档" {
+					t.Fatalf("stored tier order changed: %#v", tiers)
+				}
+			},
+		},
+		{name: "invalid_vertical_tab_prefix", raw: "\v" + marked, leak: "RAW-LEAK", invalid: true, wantDefault: true},
+		{name: "invalid_nbsp_suffix", raw: marked + "\u00a0", leak: "RAW-LEAK", invalid: true, wantDefault: true},
+		{name: "invalid_ideographic_internal", raw: "[\u3000" + markedBody + "]", leak: "RAW-LEAK", invalid: true, wantDefault: true},
+		{name: "invalid_bom_prefix", raw: "\ufeff" + marked, leak: "RAW-LEAK", invalid: true, wantDefault: true},
+		{name: "invalid_trailing_object", raw: marked + "{}", leak: "RAW-LEAK", invalid: true, wantDefault: true},
+		{name: "invalid_truncated", raw: marked[:len(marked)-1], leak: "RAW-LEAK", invalid: true, wantDefault: true},
+		{name: "block_empty", raw: "[]", noAutoGift: true},
+		{name: "block_null", raw: "null", noAutoGift: true, invalid: true},
+		{name: "block_with_tiers", raw: marked, noAutoGift: true, leak: "RAW-LEAK", invalid: true},
+		{name: "block_bad_json", raw: `{"buy_quantity":1,"label":"RAW-LEAK"`, noAutoGift: true, leak: "RAW-LEAK", invalid: true},
+		{name: "auto_empty", raw: "[]", invalid: true, wantDefault: true},
+		{name: "auto_null", raw: "null", invalid: true, wantDefault: true},
+		{name: "auto_non_array", raw: "{}", invalid: true, wantDefault: true},
+		{name: "null_member", raw: "[null]", invalid: true, wantDefault: true},
+		{name: "good_plus_empty_object", raw: "[" + tierJSON + ",{}]", invalid: true, wantCustomer: baseCustomer, wantDefault: true},
+		{name: "missing_label", raw: `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1}]`, invalid: true, wantCustomer: missingLabelCustomer, wantDefault: true},
+		{name: "null_quantity", raw: `[{"buy_quantity":null,"gift_product_id":2,"gift_quantity":1,"label":"RAW-LEAK"}]`, leak: "RAW-LEAK", invalid: true, wantDefault: true},
+		{name: "repeat_null", raw: `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"RAW-LEAK","repeat":null}]`, leak: "RAW-LEAK", invalid: true, wantCustomer: rawLeakCustomer, wantDefault: true},
+		{name: "duplicate_known_key", raw: `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"档","gift_quantity":8}]`, invalid: true, wantCustomer: duplicateCustomer, wantDefault: true},
+		{
+			name:      "case_alias_gift_quantity",
+			raw:       `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"档","GIFT_QUANTITY":7}]`,
+			tierCount: 1, wantCustomer: aliasCustomer, wantDefault: true,
+			check: func(t *testing.T, gift Object, tiers []Object, hits []GiftHit) {
+				if Int(tiers[0]["gift_quantity"]) != 7 {
+					t.Fatalf("case alias overview gift_quantity=%#v", tiers[0]["gift_quantity"])
+				}
+			},
+		},
+		{
+			name:      "case_alias_repeat_null",
+			raw:       `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"档","REPEAT":null}]`,
+			tierCount: 1, wantCustomer: baseCustomer, wantDefault: true,
+			check: func(t *testing.T, gift Object, tiers []Object, hits []GiftHit) {
+				if tiers[0]["repeat"] != false {
+					t.Fatalf("case alias overview repeat=%#v", tiers[0]["repeat"])
+				}
+			},
+		},
+		{
+			name: "split_null", raw: `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"档","split":null}]`,
+			tierCount: 1, wantCustomer: baseCustomer, wantDefault: true,
+			check: func(t *testing.T, gift Object, tiers []Object, hits []GiftHit) {
+				if len(Objects(tiers[0]["split"])) != 0 {
+					t.Fatalf("null split=%#v", tiers[0]["split"])
+				}
+			},
+		},
+		{
+			name: "optional_fields_null", raw: `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"档","repeat":false,"max_uses":null,"buy_unit_id":null,"gift_unit_id":null,"split":null}]`,
+			tierCount: 1, wantCustomer: baseCustomer, wantDefault: true,
+			check: func(t *testing.T, gift Object, tiers []Object, hits []GiftHit) {
+				if !overviewNullableNil(tiers[0]["max_uses"]) || !overviewNullableNil(tiers[0]["buy_unit_id"]) ||
+					!overviewNullableNil(tiers[0]["gift_unit_id"]) || len(Objects(tiers[0]["split"])) != 0 {
+					t.Fatalf("optional null fields=%#v", tiers[0])
+				}
+			},
+		},
+		{
+			name: "split_two_legacy_names", raw: `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":2,"label":"拆档","split":[{"quantity":1,"business_type":" 赠送 "},{"quantity":1,"business_type":"\u3000促销赠送 "}]}]`,
+			tierCount: 1, wantCustomer: splitCustomer, wantDefault: true,
+			check: func(t *testing.T, gift Object, tiers []Object, hits []GiftHit) {
+				segments := Objects(tiers[0]["split"])
+				if len(segments) != 2 || segments[0]["business_type"] != " 赠送 " || segments[1]["business_type"] != "\u3000促销赠送 " {
+					t.Fatalf("legacy split changed: %#v", tiers[0]["split"])
+				}
+			},
+		},
+		{name: "split_control_name", raw: `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":2,"label":"拆档","split":[{"quantity":1,"business_type":"赠送\n"},{"quantity":1,"business_type":"促销"}]}]`, invalid: true, wantCustomer: controlSplitCustomer, wantDefault: true},
+		{
+			name: "unit_specific_tie", tierCount: 2, wantCustomer: tieCustomer, wantDefault: true,
+			raw: `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"档"},{"buy_quantity":1,"gift_product_id":2,"gift_quantity":9,"label":"专档","buy_unit_id":2}]`,
+			check: func(t *testing.T, gift Object, tiers []Object, hits []GiftHit) {
+				if Int(tiers[0]["gift_quantity"]) != 1 || Int(tiers[1]["gift_quantity"]) != 9 || Int(tiers[1]["buy_unit_id"]) != 2 {
+					t.Fatalf("tie tiers=%#v", tiers)
+				}
+			},
+		},
+		{
+			name: "unit_only_other", raw: `[{"buy_quantity":1,"gift_product_id":2,"gift_quantity":1,"label":"箱档","buy_unit_id":3}]`,
+			tierCount: 1, wantDefault: true,
+			check: func(t *testing.T, gift Object, tiers []Object, hits []GiftHit) {
+				if Int(tiers[0]["buy_unit_id"]) != 3 || tiers[0]["buy_unit_name"] != "箱" {
+					t.Fatalf("other-unit tier=%#v", tiers[0])
+				}
+			},
+		},
+	}
+	catalog := &overviewCatalogStub{
+		customers: []Object{{"id": int64(1), "name": "客户一", "code": "C1"}},
+		products: []Object{
+			{"id": int64(1), "name": "商品一", "code": "P1", "units": map[int64]string{2: "件", 3: "箱"}},
+			{"id": int64(2), "name": "赠品二", "code": "P2", "units": map[int64]string{1: "个", 2: "盒"}},
+			{"id": int64(3), "name": "赠品三", "code": "P3", "units": map[int64]string{1: "个"}},
+		},
+	}
+	routes := policyRoutes(t, db, catalog)
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := db.Exec("DELETE FROM gift_rules_v2"); err != nil {
+				t.Fatal(err)
+			}
+			blocked := 0
+			if test.noAutoGift {
+				blocked = 1
+			}
+			if _, err := db.Exec(`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at) VALUES
+			 (1,'customer',1,1,?,?,1,1,'manual','admin','2026-12-16T09:00:00+08:00'),
+			 (2,'all',NULL,1,0,?,1,1,'manual','admin','2026-12-16T09:00:00+08:00')`, blocked, test.raw, globalRaw); err != nil {
+				t.Fatalf("seed raw=%q: %v", test.raw, err)
+			}
+			status, writer, body := policyOverviewCall(t, routes, policyAdmin())
+			if status != 200 || writer.Code != 200 {
+				t.Fatalf("status=%d body=%s", status, writer.Body.String())
+			}
+			responseText := writer.Body.String()
+			if strings.Contains(responseText, "tiers_json") || test.leak != "" && strings.Contains(responseText, test.leak) {
+				t.Fatalf("response leaked raw tiers: %s", responseText)
+			}
+			gift := Objects(overviewCustomerByID(t, body, 1)["gift_rules"])[0]
+			if _, exists := gift["tiers_json"]; exists {
+				t.Fatalf("gift kept tiers_json: %#v", gift)
+			}
+			if gift["tiers_invalid"] != test.invalid || gift["no_auto_gift"] != test.noAutoGift {
+				t.Fatalf("gift flags=%#v want invalid=%v no_auto_gift=%v", gift, test.invalid, test.noAutoGift)
+			}
+			tiers := Objects(gift["tiers"])
+			if len(tiers) != test.tierCount {
+				t.Fatalf("tiers=%#v want count %d", tiers, test.tierCount)
+			}
+			if test.tierCount == 0 && !strings.Contains(responseText, `"tiers":[]`) {
+				t.Fatalf("empty tiers not encoded as []: %s", responseText)
+			}
+			quantity := test.quantity
+			if quantity == 0 {
+				quantity = 1
+			}
+			hits := overviewPricingGiftHits(t, db, 1, PolicyRef{ProductID: 1, UnitID: 2, Quantity: quantity, Eligible: true}, day)
+			wantCount := 0
+			if test.wantCustomer != nil {
+				wantCount++
+			}
+			if test.wantDefault {
+				wantCount++
+			}
+			if len(hits) != wantCount {
+				t.Fatalf("pricing hits=%#v want %d", hits, wantCount)
+			}
+			customerHit := overviewGiftHitBySource(hits, "customer_product")
+			if test.wantCustomer == nil {
+				if customerHit != nil {
+					t.Fatalf("unexpected customer hit=%#v", *customerHit)
+				}
+			} else if customerHit == nil || !overviewGiftHitEqual(*customerHit, *test.wantCustomer) {
+				t.Fatalf("customer hit=%#v want=%#v", customerHit, *test.wantCustomer)
+			}
+			defaultHit := overviewGiftHitBySource(hits, "product_default")
+			if test.wantDefault {
+				if defaultHit == nil || !overviewGiftHitEqual(*defaultHit, *globalHit) {
+					t.Fatalf("default hit=%#v want=%#v", defaultHit, *globalHit)
+				}
+			} else if defaultHit != nil {
+				t.Fatalf("unexpected default hit=%#v", *defaultHit)
+			}
+			if test.check != nil {
+				test.check(t, gift, tiers, hits)
+			}
+		})
+	}
+	if catalog.calls["Customer"] != 0 || catalog.calls["Products"] != 0 || catalog.calls["Bridge"] != 0 ||
+		catalog.calls["UnitScheme"] != 0 || catalog.calls["BusinessTypes"] != 0 {
+		t.Fatalf("overview made per-item catalog calls: %#v", catalog.calls)
+	}
+}
+
+func TestCustomerPolicyOverviewRetainsLifecycleForInactiveAndBadRules(t *testing.T) {
+	db := policyMigrations(t, "")
+	overviewExec(t, db,
+		`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,version,source,updated_by,updated_at) VALUES
+		 (1,'customer',1,1,0,'{"secret":"LIFECYCLE-BAD',0,'2026-01-01','2026-01-31',1,'manual','admin','2026-12-16T09:00:00+08:00'),
+		 (2,'customer',1,2,0,'[]',1,'2099-01-01',NULL,2,'manual','admin','2026-12-16T09:00:00+08:00'),
+		 (3,'customer',2,1,1,'[]',1,'2020-01-01','2020-12-31',3,'manual','admin','2026-12-16T09:00:00+08:00'),
+		 (4,'all',NULL,1,0,'[{"buy_quantity":1,"gift_product_id":20,"gift_quantity":1,"label":"通用一","repeat":false}]',1,NULL,NULL,1,'manual','admin','2026-12-16T09:00:00+08:00'),
+		 (5,'all',NULL,2,0,'[{"buy_quantity":1,"gift_product_id":20,"gift_quantity":1,"label":"通用二","repeat":false}]',1,NULL,NULL,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
+	)
+	catalog := &overviewCatalogStub{
+		customers: []Object{{"id": int64(1), "name": "客户一", "code": "C1"}, {"id": int64(2), "name": "客户二", "code": "C2"}},
+		products: []Object{
+			{"id": int64(1), "name": "商品一", "code": "P1", "units": map[int64]string{2: "件"}},
+			{"id": int64(2), "name": "商品二", "code": "P2", "units": map[int64]string{2: "件"}},
+			{"id": int64(20), "name": "赠品二十", "code": "P20", "units": map[int64]string{1: "个"}},
+		},
+	}
+	status, writer, body := policyOverviewCall(t, policyRoutes(t, db, catalog), policyAdmin())
+	if status != 200 || writer.Code != 200 {
+		t.Fatalf("status=%d body=%s", status, writer.Body.String())
+	}
+	if strings.Contains(writer.Body.String(), "LIFECYCLE-BAD") || strings.Contains(writer.Body.String(), "tiers_json") {
+		t.Fatalf("lifecycle response leaked raw tiers: %s", writer.Body.String())
+	}
+	customer1 := overviewCustomerByID(t, body, 1)
+	rules1 := Objects(customer1["gift_rules"])
+	if len(rules1) != 2 {
+		t.Fatalf("customer1 gift rules=%#v", rules1)
+	}
+	disabled := overviewFindByID(t, rules1, 1)
+	if disabled["enabled"] != false || disabled["starts_on"] != "2026-01-01" || disabled["ends_on"] != "2026-01-31" ||
+		disabled["no_auto_gift"] != false || disabled["tiers_invalid"] != true || len(Objects(disabled["tiers"])) != 0 {
+		t.Fatalf("disabled bad rule=%#v", disabled)
+	}
+	future := overviewFindByID(t, rules1, 2)
+	if future["enabled"] != true || future["starts_on"] != "2099-01-01" || future["ends_on"] != nil ||
+		future["no_auto_gift"] != false || future["tiers_invalid"] != true || len(Objects(future["tiers"])) != 0 {
+		t.Fatalf("future bad rule=%#v", future)
+	}
+	customer2 := overviewCustomerByID(t, body, 2)
+	rules2 := Objects(customer2["gift_rules"])
+	if len(rules2) != 1 {
+		t.Fatalf("customer2 gift rules=%#v", rules2)
+	}
+	expired := overviewFindByID(t, rules2, 3)
+	if expired["enabled"] != true || expired["starts_on"] != "2020-01-01" || expired["ends_on"] != "2020-12-31" ||
+		expired["no_auto_gift"] != true || expired["tiers_invalid"] != false || len(Objects(expired["tiers"])) != 0 {
+		t.Fatalf("expired blocked rule=%#v", expired)
+	}
+	customer1Product1 := overviewPricingGiftHits(t, db, 1, PolicyRef{ProductID: 1, UnitID: 2, Quantity: 1, Eligible: true}, "2026-12-16")
+	if len(customer1Product1) != 1 || customer1Product1[0].Source != "product_default" || customer1Product1[0].Label != "通用一" {
+		t.Fatalf("customer1 product1 pricing=%#v", customer1Product1)
+	}
+	customer1Product2 := overviewPricingGiftHits(t, db, 1, PolicyRef{ProductID: 2, UnitID: 2, Quantity: 1, Eligible: true}, "2026-12-16")
+	if len(customer1Product2) != 1 || customer1Product2[0].Source != "product_default" || customer1Product2[0].Label != "通用二" {
+		t.Fatalf("customer1 product2 pricing=%#v", customer1Product2)
+	}
+	customer2Product1 := overviewPricingGiftHits(t, db, 2, PolicyRef{ProductID: 1, UnitID: 2, Quantity: 1, Eligible: true}, "2026-12-16")
+	if len(customer2Product1) != 1 || customer2Product1[0].Source != "product_default" || customer2Product1[0].Label != "通用一" {
+		t.Fatalf("customer2 product1 pricing=%#v", customer2Product1)
+	}
+}
+
+func TestCustomerPolicyOverviewAndPricingPreserveBadGoodRowsTogether(t *testing.T) {
+	db := policyMigrations(t, "")
+	overviewExec(t, db,
+		`INSERT INTO gift_rules_v2(id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_by,updated_at) VALUES
+		 (1,'customer',1,1,0,'{"secret":"COEXIST-SECRET"',1,1,'manual','admin','2026-12-16T09:00:00+08:00'),
+		 (2,'customer',1,2,0,'[{"buy_quantity":2,"gift_product_id":20,"gift_quantity":1,"label":"好档","repeat":false,"buy_unit_id":2}]',1,2,'manual','admin','2026-12-16T09:00:00+08:00'),
+		 (3,'customer',2,1,1,'[]',1,3,'manual','admin','2026-12-16T09:00:00+08:00'),
+		 (4,'all',NULL,1,0,'[{"buy_quantity":1,"gift_product_id":10,"gift_quantity":1,"label":"通用一","repeat":false}]',1,1,'manual','admin','2026-12-16T09:00:00+08:00'),
+		 (5,'all',NULL,2,0,'[{"buy_quantity":1,"gift_product_id":30,"gift_quantity":1,"label":"通用二","repeat":false}]',1,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
+	)
+	catalog := &overviewCatalogStub{
+		customers: []Object{{"id": int64(1), "name": "客户一", "code": "C1"}, {"id": int64(2), "name": "客户二", "code": "C2"}},
+		products: []Object{
+			{"id": int64(1), "name": "商品一", "code": "P1", "units": map[int64]string{2: "件"}},
+			{"id": int64(2), "name": "商品二", "code": "P2", "units": map[int64]string{2: "件"}},
+			{"id": int64(10), "name": "赠品十", "code": "P10", "units": map[int64]string{1: "个"}},
+			{"id": int64(20), "name": "赠品二十", "code": "P20", "units": map[int64]string{1: "个"}},
+			{"id": int64(30), "name": "赠品三十", "code": "P30", "units": map[int64]string{1: "个"}},
+		},
+	}
+	status, writer, body := policyOverviewCall(t, policyRoutes(t, db, catalog), policyAdmin())
+	if status != 200 || writer.Code != 200 {
+		t.Fatalf("status=%d body=%s", status, writer.Body.String())
+	}
+	if strings.Contains(writer.Body.String(), "COEXIST-SECRET") || strings.Contains(writer.Body.String(), "tiers_json") {
+		t.Fatalf("coexistence response leaked raw tiers: %s", writer.Body.String())
+	}
+	customer1 := overviewCustomerByID(t, body, 1)
+	rules1 := Objects(customer1["gift_rules"])
+	if len(rules1) != 2 {
+		t.Fatalf("customer1 gift rules=%#v", rules1)
+	}
+	bad := overviewFindByID(t, rules1, 1)
+	if bad["tiers_invalid"] != true || len(Objects(bad["tiers"])) != 0 {
+		t.Fatalf("bad coexist rule=%#v", bad)
+	}
+	good := overviewFindByID(t, rules1, 2)
+	if good["tiers_invalid"] != false || len(Objects(good["tiers"])) != 1 {
+		t.Fatalf("good coexist rule=%#v", good)
+	}
+	goodTier := Objects(good["tiers"])[0]
+	if Int(goodTier["buy_quantity"]) != 2 || Int(goodTier["gift_product_id"]) != 20 || goodTier["gift_product_name"] != "赠品二十" {
+		t.Fatalf("good coexist tier=%#v", goodTier)
+	}
+	customer2 := overviewCustomerByID(t, body, 2)
+	rules2 := Objects(customer2["gift_rules"])
+	if len(rules2) != 1 {
+		t.Fatalf("customer2 gift rules=%#v", rules2)
+	}
+	blocked := overviewFindByID(t, rules2, 3)
+	if blocked["tiers_invalid"] != false || blocked["no_auto_gift"] != true || len(Objects(blocked["tiers"])) != 0 {
+		t.Fatalf("blocked coexist rule=%#v", blocked)
+	}
+	customer1Product1 := overviewPricingGiftHits(t, db, 1, PolicyRef{ProductID: 1, UnitID: 2, Quantity: 1, Eligible: true}, "2026-12-16")
+	if len(customer1Product1) != 1 || customer1Product1[0].Source != "product_default" || customer1Product1[0].RuleID != 4 {
+		t.Fatalf("customer1 product1 pricing=%#v", customer1Product1)
+	}
+	customer1Product2 := overviewPricingGiftHits(t, db, 1, PolicyRef{ProductID: 2, UnitID: 2, Quantity: 2, Eligible: true}, "2026-12-16")
+	if len(customer1Product2) != 2 || customer1Product2[0].Source != "customer_product" || customer1Product2[0].RuleID != 2 ||
+		customer1Product2[0].GiftProductID != 20 || customer1Product2[0].Label != "好档" ||
+		customer1Product2[1].Source != "product_default" || customer1Product2[1].RuleID != 5 {
+		t.Fatalf("customer1 product2 pricing=%#v", customer1Product2)
+	}
+	customer2Product1 := overviewPricingGiftHits(t, db, 2, PolicyRef{ProductID: 1, UnitID: 2, Quantity: 1, Eligible: true}, "2026-12-16")
+	if len(customer2Product1) != 0 {
+		t.Fatalf("customer2 blocked pricing=%#v", customer2Product1)
+	}
+	customer2Product2 := overviewPricingGiftHits(t, db, 2, PolicyRef{ProductID: 2, UnitID: 2, Quantity: 2, Eligible: true}, "2026-12-16")
+	if len(customer2Product2) != 1 || customer2Product2[0].Source != "product_default" || customer2Product2[0].RuleID != 5 {
+		t.Fatalf("customer2 product2 pricing=%#v", customer2Product2)
+	}
+}
+
+func TestCustomerPolicyOverviewDirectoryCancellationAndDegrade(t *testing.T) {
+	db := policyMigrations(t, "")
+	overviewExec(t, db,
+		`INSERT INTO rebate_rules(id,scope,customer_id,product_id,unit_id,type_id,rate_bps,enabled,version,source,updated_by,updated_at)
+		 VALUES(1,'customer_product',1,10,6,1,250,1,1,'manual','admin','2026-12-16T09:00:00+08:00')`,
+	)
+	const path = "/api/admin/customer-policy-overview"
+	for _, test := range []struct {
+		name         string
+		directoryErr error
+	}{
+		{name: "cancel_after_data"},
+		{name: "cancel_after_error", directoryErr: errors.New("目录取消失败")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			catalog := &overviewCatalogStub{
+				customers:    []Object{{"id": int64(1), "name": "客户一", "code": "C1"}},
+				products:     []Object{{"id": int64(10), "name": "商品十", "code": "P10", "units": map[int64]string{6: "件"}}},
+				directoryErr: test.directoryErr,
+			}
+			catalog.onDirectory = func() { cancel() }
+			handler := policyRoutes(t, db, catalog)["GET /api/admin/customer-policy-overview"]
+			if handler == nil {
+				t.Fatal("缺少总览路由")
+			}
+			recorder := httptest.NewRecorder()
+			err := handler(recorder, httptest.NewRequest("GET", path, nil).WithContext(ctx), policyAdmin())
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancel error=%v body=%q", err, recorder.Body.String())
+			}
+			if recorder.Body.Len() != 0 {
+				t.Fatalf("cancel wrote response body: %q", recorder.Body.String())
+			}
+			if catalog.calls["ImportDirectory"] != 1 || catalog.calls["Customer"] != 0 || catalog.calls["Products"] != 0 ||
+				catalog.calls["Bridge"] != 0 || catalog.calls["UnitScheme"] != 0 || catalog.calls["BusinessTypes"] != 0 {
+				t.Fatalf("cancel catalog calls=%#v", catalog.calls)
+			}
+			if db.Stats().InUse != 0 {
+				t.Fatalf("cancel leaked database connection: inUse=%d", db.Stats().InUse)
+			}
+		})
+	}
+	failing := &overviewCatalogStub{directoryErr: errors.New("目录暂不可用")}
+	status, writer, body := policyOverviewCall(t, policyRoutes(t, db, failing), policyAdmin())
+	if status != 200 || writer.Code != 200 {
+		t.Fatalf("directory error status=%d body=%s", status, writer.Body.String())
+	}
+	customer := overviewCustomerByID(t, body, 1)
+	if customer["name"] != nil || customer["code"] != nil || customer["name_missing"] != true {
+		t.Fatalf("directory error customer=%#v", customer)
+	}
+	rules := Objects(customer["rebate_rules"])
+	if len(rules) != 1 || Int(rules[0]["customer_id"]) != 1 || Int(rules[0]["product_id"]) != 10 ||
+		rules[0]["product_name"] != nil || rules[0]["product_missing"] != true ||
+		Int(rules[0]["unit_id"]) != 6 || rules[0]["unit_name"] != nil || rules[0]["unit_name_missing"] != true {
+		t.Fatalf("directory error rule=%#v", rules)
+	}
+	if failing.calls["ImportDirectory"] != 1 || failing.calls["Customer"] != 0 || failing.calls["Products"] != 0 || failing.calls["Bridge"] != 0 {
+		t.Fatalf("directory error catalog calls=%#v", failing.calls)
+	}
+	valid := &overviewCatalogStub{
+		customers: []Object{{"id": int64(1), "name": "客户一", "code": "C1"}},
+		products:  []Object{{"id": int64(10), "name": "商品十", "code": "P10", "units": map[int64]string{6: "件"}}},
+	}
+	status, writer, body = policyOverviewCall(t, policyRoutes(t, db, valid), policyAdmin())
+	if status != 200 || writer.Code != 200 {
+		t.Fatalf("recovery status=%d body=%s", status, writer.Body.String())
+	}
+	customer = overviewCustomerByID(t, body, 1)
+	rule := Objects(customer["rebate_rules"])[0]
+	if customer["name"] != "客户一" || customer["name_missing"] != false || rule["product_name"] != "商品十" ||
+		rule["unit_name"] != "件" || db.Stats().InUse != 0 {
+		t.Fatalf("pool recovery customer=%#v rule=%#v inUse=%d", customer, rule, db.Stats().InUse)
 	}
 }

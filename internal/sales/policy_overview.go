@@ -46,10 +46,13 @@ type policyOverviewCustomerResult struct {
 }
 
 func policyOverviewLoadDirectory(ctx context.Context, catalog CatalogService) policyOverviewDirectory {
-	directory := policyOverviewDirectory{
-		customers: map[int64]policyOverviewCustomer{},
-		products:  map[int64]policyOverviewProduct{},
+	empty := func() policyOverviewDirectory {
+		return policyOverviewDirectory{
+			customers: map[int64]policyOverviewCustomer{},
+			products:  map[int64]policyOverviewProduct{},
+		}
 	}
+	directory := empty()
 	if catalog == nil {
 		return directory
 	}
@@ -57,11 +60,17 @@ func policyOverviewLoadDirectory(ctx context.Context, catalog CatalogService) po
 	if !ok {
 		return directory
 	}
-	customers, products, _, err := source.ImportDirectory(ctx, false)
-	if err != nil {
+	if ctx.Err() != nil {
 		return directory
 	}
+	customers, products, _, err := source.ImportDirectory(ctx, false)
+	if ctx.Err() != nil || err != nil {
+		return empty()
+	}
 	for _, customer := range customers {
+		if ctx.Err() != nil {
+			return empty()
+		}
 		id := Int(customer["id"])
 		if !ValidID(id) {
 			continue
@@ -80,6 +89,9 @@ func policyOverviewLoadDirectory(ctx context.Context, catalog CatalogService) po
 		directory.customers[id] = policyOverviewCustomer{name: name, code: code}
 	}
 	for _, product := range products {
+		if ctx.Err() != nil {
+			return empty()
+		}
 		id := Int(product["id"])
 		if !ValidID(id) {
 			continue
@@ -184,17 +196,13 @@ func policyOverviewTiers(row Object) ([]Object, bool) {
 	if !ok || !utf8.ValidString(text) {
 		return []Object{}, true
 	}
-	trimmed := strings.TrimSpace(text)
-	if !strings.HasPrefix(trimmed, "[") {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	if !policyShape(decoder, reflect.TypeOf([]policyTier{}), false, false) {
 		return []Object{}, true
 	}
 	var tiers []policyTier
-	decoder := json.NewDecoder(strings.NewReader(trimmed))
-	decoder.UseNumber()
-	if !policyShape(decoder, reflect.TypeOf(tiers), false, false) {
-		return []Object{}, true
-	}
-	if err := Decode([]byte(trimmed), &tiers); err != nil {
+	if err := json.Unmarshal([]byte(text), &tiers); err != nil || tiers == nil {
 		return []Object{}, true
 	}
 	checked := slices.Clone(tiers)
@@ -250,13 +258,16 @@ func (service *policyService) customerPolicyOverview(writer http.ResponseWriter,
 	if err != nil {
 		return err
 	}
-	if len(rebates) == 0 && len(gifts) == 0 {
-		return JSON(writer, 200, Object{"customers": []Object{}})
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if len(rebates) == 0 && len(gifts) == 0 {
+		return JSON(writer, 200, Object{"customers": []Object{}})
+	}
 	directory := policyOverviewLoadDirectory(ctx, service.app.Catalog)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	customers := map[int64]*policyOverviewCustomerResult{}
 	ensure := func(id int64) *policyOverviewCustomerResult {
 		if customer := customers[id]; customer != nil {
@@ -277,6 +288,9 @@ func (service *policyService) customerPolicyOverview(writer http.ResponseWriter,
 		return customer
 	}
 	for _, row := range rebates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		customer := ensure(Int(row["customer_id"]))
 		row["customer_name"] = customer.name
 		productName, productCode, product, productMissing := policyOverviewProductFields(directory, row["product_id"])
@@ -287,6 +301,9 @@ func (service *policyService) customerPolicyOverview(writer http.ResponseWriter,
 		customer.rebateRules = append(customer.rebateRules, row)
 	}
 	for _, row := range gifts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		customer := ensure(Int(row["customer_id"]))
 		row["customer_name"] = customer.name
 		productName, productCode, product, productMissing := policyOverviewProductFields(directory, row["product_id"])
@@ -328,6 +345,9 @@ func (service *policyService) customerPolicyOverview(writer http.ResponseWriter,
 			"name_missing": customer.nameMissing,
 			"rebate_rules": customer.rebateRules, "gift_rules": customer.giftRules,
 		})
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return JSON(writer, 200, Object{"customers": result})
 }
