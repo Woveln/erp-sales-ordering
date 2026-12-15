@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"database/sql"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -139,7 +140,7 @@ func TestBinaryConnectionProbe(test *testing.T) {
 	}
 }
 
-func demoProcess(test *testing.T, binary, path string) (func(string, Object, int) Object, func()) {
+func demoProcess(test *testing.T, binary, path string) (func(string, any, int) Object, func()) {
 	test.Helper()
 	process := exec.CommandContext(test.Context(), binary, "--mode", "demo", "--port", "0", "--db-path", path, "--insecure-http")
 	process.Env = []string{"PATH=" + os.Getenv("PATH")}
@@ -165,7 +166,7 @@ func demoProcess(test *testing.T, binary, path string) (func(string, Object, int
 	}
 	client := http.Client{Timeout: 10 * time.Second}
 	var cookie *http.Cookie
-	call := func(route string, body Object, status int) Object {
+	call := func(route string, body any, status int) Object {
 		test.Helper()
 		method := "GET"
 		var data io.Reader
@@ -198,6 +199,69 @@ func demoProcess(test *testing.T, binary, path string) (func(string, Object, int
 	}
 	call("/api/auth/login", Object{"username": "admin", "password": "demo-sales-admin"}, 200)
 	return call, stop
+}
+
+func TestBinaryReceiptReplay(test *testing.T) {
+	goBin, rustBin := os.Getenv("SALES_TEST_GO_BIN"), os.Getenv("SALES_TEST_RUST_BIN")
+	if goBin == "" || rustBin == "" {
+		test.Skip("需指定 SALES_TEST_GO_BIN 和 SALES_TEST_RUST_BIN")
+	}
+	for _, pair := range [][2]string{{goBin, rustBin}, {rustBin, goBin}} {
+		test.Run(filepath.Base(pair[0]), func(test *testing.T) {
+			path := filepath.Join(test.TempDir(), "replay.sqlite")
+			remarks := []string{"甲\u2028乙", "甲\u2029乙", `甲\u2028乙\u2029`, "\\\u2028\\\\\u2029\\u2028"}
+			var orders, edits []Object
+			for pass, binary := range pair {
+				call, stop := demoProcess(test, binary, path)
+				for index, remark := range remarks {
+					if pass == 0 {
+						input := Object{"request_id": UUID(), "customer_id": 1, "header": Object{"invoice_type": "不开票", "invoice_tax_rate": 0}, "items": []Object{{"product_id": 1, "quantity": 10, "freight_unit_cents": 75}}, "remark": remark}
+						input["expected"] = call("/api/quote", input, 200)
+						orders = append(orders, input)
+					}
+					input := orders[index]
+					id := Str(input["request_id"])
+					if pass == 1 {
+						input["request_id"] = []string{strings.ToUpper(id), strings.ReplaceAll(id, "-", ""), "{" + id + "}", "urn:uuid:" + id}[index]
+						call("/api/quote", input, 200)
+					}
+					order := Obj(call("/api/orders", input, 200)["order"])
+					if order["id"] != id {
+						test.Fatal(order["id"], id)
+					}
+					input["remark"] = remark + "更改"
+					call("/api/orders", input, 409)
+					input["remark"] = remark
+					if pass == 0 {
+						returned := Obj(call("/api/orders/"+id+"/actions", "return", 200)["order"])
+						edited := maps.Clone(input)
+						edited["request_id"] = UUID()
+						edits = append(edits, Object{"return_revision": returned["return_revision"], "input": edited})
+					}
+					edit := edits[index]
+					if pass == 1 {
+						Obj(edit["input"])["request_id"] = strings.ReplaceAll(Str(Obj(edit["input"])["request_id"]), "-", "")
+					}
+					call("/api/orders/"+id+"/resubmit", edit, 200)
+					Obj(edit["input"])["remark"] = remark + "更改"
+					call("/api/orders/"+id+"/resubmit", edit, 409)
+					Obj(edit["input"])["remark"] = remark
+				}
+				stop()
+			}
+			db, err := OpenDB(path)
+			if err != nil {
+				test.Fatal(err)
+			}
+			defer db.Close()
+			for _, query := range []string{"SELECT count(*) FROM orders", "SELECT sum(last_seq) FROM order_number_counters", "SELECT count(*) FROM order_resubmissions", "SELECT count(*) FROM freight_manual_entries"} {
+				var count int
+				if err := db.QueryRow(query).Scan(&count); err != nil || count != len(remarks) {
+					test.Fatal(query, count, err)
+				}
+			}
+		})
+	}
 }
 
 func TestBinaryRollback(test *testing.T) {

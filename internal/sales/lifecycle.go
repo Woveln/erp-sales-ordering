@@ -33,7 +33,7 @@ func (app *App) resubmit(ctx context.Context, user Identity, id string, edit res
 		var priorID, saved string
 		err = db.QueryRowContext(ctx, "SELECT order_id,request_body FROM order_resubmissions WHERE request_id=?", input.RequestID).Scan(&priorID, &saved)
 		if err == nil {
-			if priorID == id && sameRequest(saved, body) {
+			if priorID == id && saved == body {
 				return order, true, nil
 			}
 			return nil, false, Conflict("该请求编号已用于其他修改")

@@ -64,17 +64,19 @@ func receiptSnapshot(snapshot Object) json.RawMessage {
 	return orderedJSON(ordered, snapshotFields)
 }
 
+var receiptEscapes = strings.NewReplacer(`\\`, `\\`, `\u2028`, "\u2028", `\u2029`, "\u2029")
+
 func (input orderInput) receipt() json.RawMessage {
 	type fields orderInput
-	return json.RawMessage(jsonText(struct {
+	return json.RawMessage(receiptEscapes.Replace(jsonText(struct {
 		fields
 		Expected json.RawMessage `json:"expected"`
-	}{fields(input), receiptSnapshot(input.Expected)}))
+	}{fields(input), receiptSnapshot(input.Expected)})))
 }
 
 func (edit resubmission) receipt() string {
-	return jsonText(struct {
+	return receiptEscapes.Replace(jsonText(struct {
 		Revision int64           `json:"return_revision"`
 		Input    json.RawMessage `json:"input"`
-	}{edit.Revision, edit.Input.receipt()})
+	}{edit.Revision, edit.Input.receipt()}))
 }

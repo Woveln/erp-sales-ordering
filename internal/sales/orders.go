@@ -137,14 +137,6 @@ func nextNumber(ctx context.Context, tx *sql.Tx, prefix string, now time.Time) (
 	return "", Conflict("今日订单编号已全部占用，请次日再试")
 }
 
-func sameRequest(saved, body string) bool {
-	if saved == body {
-		return true
-	}
-	var prior, current Object
-	return Decode([]byte(saved), &prior) == nil && Decode([]byte(body), &current) == nil && jsonText(prior) == jsonText(current)
-}
-
 func existingOrder(ctx context.Context, db orderReader, id, body string, user Identity) (Object, error) {
 	var saved string
 	var owner sql.NullString
@@ -158,7 +150,7 @@ func existingOrder(ctx context.Context, db orderReader, id, body string, user Id
 	if !user.Admin && (!owner.Valid || user.Username != owner.String) {
 		return nil, Missing("订单不存在")
 	}
-	if !sameRequest(saved, body) {
+	if saved != body {
 		return nil, Conflict("该请求编号已用于不同的订单")
 	}
 	return ReadOrder(ctx, db, id, user)

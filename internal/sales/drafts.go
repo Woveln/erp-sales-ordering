@@ -137,8 +137,12 @@ func (app *App) saveDraft(writer http.ResponseWriter, req *http.Request, user Id
 	if err := Body(req, &input); err != nil {
 		return err
 	}
-	if input.Revision != nil && !uuidPattern.MatchString(*input.Revision) {
-		return Fail(422, "草稿版本无效")
+	if input.Revision != nil {
+		revision, reason := canonicalUUID(*input.Revision)
+		if reason != "" {
+			return Fail(422, "草稿版本无效")
+		}
+		input.Revision = &revision
 	}
 	draft := input.Draft
 	draft.Header.defaults()
