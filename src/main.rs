@@ -3930,7 +3930,6 @@ fn app_with_manuals(state: AppState, web: PathBuf, manuals: manual::Manuals) -> 
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    eprintln!("source-probe-{}", env!("CARGO_PKG_VERSION"));
     if std::env::args().nth(1).as_deref() == Some("hash-admin-password") {
         use std::io::BufRead;
         let password = std::io::stdin()
