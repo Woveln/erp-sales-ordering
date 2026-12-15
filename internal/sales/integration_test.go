@@ -179,3 +179,48 @@ func TestPolicyHTTP(test *testing.T) {
 		test.Fatal(count, err)
 	}
 }
+
+func TestAdvancedSettingsHTTP(test *testing.T) {
+	app := coreApp(test)
+	app.Mode = "zhibang"
+	options := launch{"--zhibang-url": "http://127.0.0.1:1"}
+	var err error
+	app.Settings, err = options.settings(app.DB)
+	if err != nil {
+		test.Fatal(err)
+	}
+	call := demoHTTP(test, app)
+	const base = "/api/admin/zhibang-settings"
+	const advanced = base + "/advanced"
+	checkWrite := func(enabled bool) {
+		test.Helper()
+		response := call("GET", "/api/auth/session", "", 200)
+		if !strings.Contains(response.Body.String(), `"contract_write_configured":`+jsonText(enabled)) {
+			test.Fatal(response.Body.String())
+		}
+	}
+	checkWrite(true)
+	bad := call("PUT", advanced, `{"ZHIBANG_CONTRACT_LIST_FIELDS":"{\"number\":\"a\",\"customer\":\"a\",\"id\":\"c\"}"}`, 400)
+	if bad.Body.String() != `{"error":"智邦合同列表列 ID 须非空且互不相同"}` {
+		test.Fatal(bad.Body.String())
+	}
+	if response := call("GET", advanced, "", 200); !strings.Contains(response.Body.String(), `"overrides":{}`) {
+		test.Fatal("invalid settings persisted")
+	}
+	call("PUT", advanced, `{"ZHIBANG_CONTRACT_WRITE":null}`, 200)
+	if response := call("GET", advanced, "", 200); !strings.Contains(response.Body.String(), `"overrides":{"ZHIBANG_CONTRACT_WRITE":null}`) {
+		test.Fatal("null override missing")
+	}
+	checkWrite(true)
+	call("PUT", base, `{"url":"http://127.0.0.1:2"}`, 200)
+	checkWrite(false)
+	app.Settings, err = options.settings(app.DB)
+	if err != nil || app.Settings["ZHIBANG_URL"] != "http://127.0.0.1:2" {
+		test.Fatal("stored URL missing", err)
+	}
+	if _, ok := app.Settings["ZHIBANG_CONTRACT_WRITE"]; ok {
+		test.Fatal("null override did not disable writes")
+	}
+	call = demoHTTP(test, app)
+	checkWrite(false)
+}

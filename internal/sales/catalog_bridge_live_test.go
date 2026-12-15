@@ -2,6 +2,8 @@ package sales
 
 import (
 	"os"
+	"reflect"
+	"regexp"
 	"testing"
 )
 
@@ -10,6 +12,9 @@ func TestCatalogSimulatedBridge(t *testing.T) {
 	base := os.Getenv("CATALOG_TEST_BRIDGE_URL")
 	if base == "" {
 		t.Skip("未提供本地模拟 Bridge")
+	}
+	if !regexp.MustCompile(`^http://127\.0\.0\.1:[0-9]+$`).MatchString(base) {
+		t.Fatal("仅允许本地模拟 Bridge")
 	}
 	db, err := OpenDB(t.TempDir() + "/live.sqlite")
 	if err != nil {
@@ -55,12 +60,13 @@ func TestCatalogSimulatedBridge(t *testing.T) {
 		t.Fatal(logistics)
 	}
 	page := Obj(catalogHTTP(t, routes, Identity{}, "GET", "/api/price-schemes", "", 200))
-	if Int(page["total"]) != 1 || Int(Objects(page["rows"])[0]["price_cents"]) != 1234567 {
+	prices := Objects(page["rows"])
+	if Int(page["total"]) != 2 || len(prices) != 2 || Int(prices[0]["unit_id"]) != 7 || Int(prices[0]["price_cents"]) != 1234567 || Int(prices[1]["unit_id"]) != 6 || Int(prices[1]["price_cents"]) != 15000 {
 		t.Fatal(page)
 	}
 	catalogHTTP(t, routes, Identity{Admin: true}, "POST", "/api/price-schemes/refresh", "", 502)
 	after := Obj(catalogHTTP(t, routes, Identity{}, "GET", "/api/price-schemes", "", 200))
-	if Int(after["total"]) != 1 {
+	if !reflect.DeepEqual(after, page) {
 		t.Fatal("failed refresh discarded old mirror", after)
 	}
 }
