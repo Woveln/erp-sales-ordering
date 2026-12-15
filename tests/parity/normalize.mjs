@@ -38,6 +38,8 @@ export class Normalizer {
     if (typeof v === 'string') {
       if (TIME_RE.test(v) || SQLITE_TIME_RE.test(v)) return '<TIME>'
       if (HASH_RE.test(v)) return '<HASH>'
+      // 导入批次 request_digest 由每进程随机密钥+预检令牌派生，同二进制跨进程不可复现
+      if (/_digest$/i.test(keyHint) && /^[0-9a-f]{32,}$/i.test(v)) return '<DIGEST>'
       if (/(password|token|session|secret|cookie)/i.test(keyHint)) return '<SECRET>'
       if (UUID_RE.test(v)) return this.dyn(v)
       if (idKey && v !== '' && !/^\d{4}-\d{2}-\d{2}/.test(v)) return this.dyn(v)
@@ -77,37 +79,70 @@ export function normalizeHttp(normalizer, result) {
   }
 }
 
-// XLSX(ZIP) 归一摘要：按条目名排序，条目内容先做文本归一再哈希。
-// 覆盖 docProps/core.xml 的创建时间为 <TIME>，避免同一业务导出仅因生成时刻不同而误报。
+// XLSX 语义摘要：只比 工作表名 + 冻结窗格 + 自动筛选 + 单元格(坐标,类型,值)。
+// 不比主题/XML 元数据/样式排布/sharedStrings 去重计数——Go 侧用标准库手写 OOXML
+// 与 rust_xlsxwriter 的包结构必然不同，契约是单元格语义而非字节。
 export function xlsxDigest(buffer) {
-  const entries = unzipEntries(buffer)
-  // sharedStrings 去重计数会随「秒级时间戳是否碰撞」漂移，摘要层须与去重顺序无关：
-  // sharedStrings 本身按归一化后字符串集合哈希；工作表里 t="s" 的索引先解析回字符串再哈希。
-  let shared = null
-  for (const [name, data] of entries) {
-    if (name.endsWith('sharedStrings.xml')) {
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(data)
-      shared = [...text.matchAll(/<si>(.*?)<\/si>/g)].map(m => normalizeText(m[1].replace(/<[^>]+>/g, '')))
-    }
-  }
-  const rows = entries.map(([name, data]) => {
-    let text = null
-    try { text = new TextDecoder('utf-8', { fatal: true }).decode(data) } catch { /* 二进制条目 */ }
-    let payload
-    if (text === null) payload = data
-    else if (name.endsWith('sharedStrings.xml') && shared) {
-      payload = Buffer.from([...new Set(shared)].sort().join('\n'))
-    } else {
-      let t = normalizeText(text)
-      if (shared && name.includes('worksheets/')) {
-        t = t.replace(/(<c[^>]*\bt="s"[^>]*><v>)(\d+)(<\/v><\/c>)/g, (m, pre, idx, suf) => pre + 'S:' + (shared[Number(idx)] ?? '?') + suf)
+  const entries = new Map(unzipEntries(buffer).map(([n, d]) => [n.replace(/^\//, ''), d]))
+  const dec = name => entries.has(name) ? new TextDecoder('utf-8', { fatal: true }).decode(entries.get(name)) : null
+  const xmlUnescape = s => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'").replace(/&#x([0-9a-f]+);/gi, (m, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (m, d) => String.fromCodePoint(Number(d))).replace(/&amp;/g, '&')
+  const sharedText = dec('xl/sharedStrings.xml')
+  const shared = sharedText
+    ? [...sharedText.matchAll(/<si>(.*?)<\/si>/gs)].map(m => xmlUnescape([...m[1].matchAll(/<t[^>]*>(.*?)<\/t>/gs)].map(t => t[1]).join('')))
+    : []
+  const workbook = dec('xl/workbook.xml') ?? ''
+  const relsText = dec('xl/_rels/workbook.xml.rels') ?? ''
+  const rels = new Map([...relsText.matchAll(/<Relationship\b[^>]*>/g)].map(m => {
+    const id = /Id="([^"]*)"/.exec(m[0])?.[1]; const target = /Target="([^"]*)"/.exec(m[0])?.[1]
+    return [id, target]
+  }))
+  const sheets = []
+  for (const m of workbook.matchAll(/<sheet\b[^>]*>/g)) {
+    const name = xmlUnescape(/name="([^"]*)"/.exec(m[0])?.[1] ?? '')
+    const rid = /r:id="([^"]*)"/.exec(m[0])?.[1]
+    let target = rels.get(rid) ?? 'worksheets/sheet1.xml'
+    target = target.startsWith('/') ? target.slice(1) : ('xl/' + target.replace(/^\.\//, ''))
+    if (!entries.has(target) && entries.has(target.replace('xl/xl/', 'xl/'))) target = target.replace('xl/xl/', 'xl/')
+    const text = dec(target) ?? ''
+    const pane = /<pane\b([^>]*)\/>/.exec(text)?.[1] ?? ''
+    const frozen = /state="frozen"/.test(pane)
+      ? [(/xSplit="([^"]*)"/.exec(pane)?.[1] ?? ''), (/ySplit="([^"]*)"/.exec(pane)?.[1] ?? ''), (/topLeftCell="([^"]*)"/.exec(pane)?.[1] ?? '')].join('|')
+      : null
+    const filter = /<autoFilter\b[^>]*ref="([^"]*)"/.exec(text)?.[1] ?? null
+    const cells = []
+    let rowIdx = 0
+    for (const rm of text.matchAll(/<row\b([^>]*)>(.*?)<\/row>/gs)) {
+      rowIdx++
+      const rowNum = /r="(\d+)"/.exec(rm[1])?.[1] ?? String(rowIdx)
+      let col = 0
+      for (const cm of rm[2].matchAll(/<c\b([^>]*?)(?:\/>|>(.*?)<\/c>)/gs)) {
+        col++
+        const attrs = cm[1], inner = cm[2] ?? ''
+        const coord = /r="([A-Z]+)(\d+)"/.exec(attrs)
+        const coordStr = coord ? coord[0].slice(2) : (colLetter(col) + rowNum)
+        const t = /t="([^"]*)"/.exec(attrs)?.[1] ?? 'n'
+        const f = /<f[^>]*>(.*?)<\/f>/.exec(inner)?.[1]
+        const vText = /<v>(.*?)<\/v>/.exec(inner)?.[1]
+        const isText = [...inner.matchAll(/<t[^>]*>(.*?)<\/t>/gs)].map(x => x[1]).join('')
+        let type, value
+        if (t === 's') { type = 's'; value = normalizeText(shared[Number(vText)] ?? '') }
+        else if (t === 'inlineStr') { type = 's'; value = normalizeText(xmlUnescape(isText)) }
+        else if (t === 'str') { type = 's'; value = normalizeText(xmlUnescape(vText ?? '')) }
+        else if (t === 'b') { type = 'b'; value = vText === '1' ? 'true' : 'false' }
+        else if (t === 'e') { type = 'e'; value = vText ?? '' }
+        else { type = 'n'; value = /^-?\d+$/.test(vText ?? '') ? String(Number(vText)) : String(Number(vText)) }
+        cells.push([coordStr, type, value, ...(f !== undefined ? ['f=' + normalizeText(xmlUnescape(f))] : [])])
       }
-      payload = Buffer.from(t)
     }
-    return [name, payload.length, createHash('sha256').update(payload).digest('hex')]
-  }).sort((a, b) => a[0] < b[0] ? -1 : 1)
-  return rows
+    cells.sort((a, b2) => coordKey(a[0]) - coordKey(b2[0]))
+    sheets.push({ name, frozen, filter, cells })
+  }
+  return sheets
 }
+function colLetter(n) { let s = ''; while (n > 0) { n--; s = String.fromCharCode(65 + (n % 26)) + s; n = Math.floor(n / 26) } return s }
+function coordKey(c) { const m = /^([A-Z]+)(\d+)$/.exec(c); if (!m) return 0; let col = 0; for (const ch of m[1]) col = col * 26 + (ch.charCodeAt(0) - 64); return Number(m[2]) * 10000 + col }
 
 export function normalizeText(s) {
   return s

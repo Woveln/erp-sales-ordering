@@ -13,7 +13,7 @@
 | `scenarios.mjs` | 场景函数（两侧各跑一遍）：登录会话、未登录探针、档案、试算、单位/镜像、草稿、订单生命周期、金额/返利/搭赠/运费、政策导入、人员设置、合同写入(4089/4023)、Bridge 掉响应重试、报表导出、价格方案 |
 | `stack.mjs` | 每侧独立栈：mock 智邦 + 独立 zhibang-bridge + 主实例 + 镜像实例（`unitjb` 整数单位键 + 4637 映射）；旧库场景可把主库预置到第 17 号迁移再启动 |
 | `routes.mjs` | 全路由枚举（抄自基线 `src/main.rs::app_with_manuals` + `fulfillment::routes`），含 guard 与覆盖场景标注 |
-| `normalize.mjs` | 归一化：RFC3339/SQLite 时间戳、UUID、单号、智邦 ID、哈希、迁移耗时；XLSX 按 ZIP 条目内容哈希比对 |
+| `normalize.mjs` | 归一化：RFC3339/SQLite 时间戳、UUID、单号、智邦 ID、哈希、迁移耗时；XLSX 按语义摘要比对（工作表名、冻结、筛选、单元格类型+值），不比主题/元数据/样式排布——Go 标准库手写 OOXML 与 rust_xlsxwriter 必然不同构，契约是单元格语义 |
 | `COVERAGE.md` | `run.mjs --write-matrix` 生成的覆盖矩阵（勿手改） |
 
 ## 运行
@@ -89,7 +89,10 @@ node tests/parity/run.mjs --candidate-bin target/sales-go --ref-bin target/debug
 - 金额/返利/搭赠/运费：演示种子规则试算（10 箱档位、返利 bps）、手工价/手工赠品、
   运费规则 PUT/DELETE 后试算含运费、整单折扣的合同金额与返利、导出工作簿内容哈希。
 - 导入导出：运费导入模板/预览坏表、政策导入模板 CSV→preview→direct import、XLSX 模板与 parse-xlsx 垃圾输入、
-  订单/赠品/返利/月末导出（状态+类型+ZIP 条目内容哈希）。
+  订单/赠品/返利/月末导出（状态+类型+单元格语义摘要）。
+- 分阶段导入账号头：`X-Policy-Expected-Account`（base64url-nopad 用户名）覆盖缺失 409
+  `import_account_required`、错配 409 `import_account_mismatch`（且不写批次）、正确头走通
+  preview→confirm→回放幂等→批次查询/关闭全链路（镜像实例，含预检令牌篡改反例）。
 - 单位：镜像实例单位 7（盒，专属价）/单位 6（件价）/无单位/坏单位试算；主实例同请求对照。
 - 4637：镜像合同写入配置 `base_quantity→sysIcusIInheritIdIidI4637`，外发 `last-contract-add`/`last-detail-save` 与单号/行 ID 归一后逐字比对；主实例无 4637 映射的跳过行为由探针+详情比对覆盖。
 - 4089：优惠政策文本经 Bridge 补写（赠品行规则名/手工赠送、正常行返利类型名），`last-detail-save` 快照比对。
@@ -105,5 +108,5 @@ node tests/parity/run.mjs --candidate-bin target/sales-go --ref-bin target/debug
 - `ZHIBANG_CONTRACT_WRITE` 其它字段映射组合（如缺 `freight_mode` 映射拒绝提交、缺 4023 映射拒绝）：
   当前固定全量映射，仅自提清空一例。
 - 发货导入（fulfillment POST 导入文件）、价格方案 refresh 的真实上游同步内容：仅状态/形状比对。
-- xlsx 导出内容在「条目内容哈希」层比对；单元格级语义差异（如纯格式属性）若内容哈希相同则视为等价。
+- xlsx 只在单元格语义层比对：样式、主题、列宽、数据校验等纯呈现属性允许 Go 侧自由实现，不在等价面内。
 - Windows 平台：路径/进程清理在 win32 有分支但未实测。

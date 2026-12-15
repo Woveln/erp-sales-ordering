@@ -8,15 +8,15 @@ import { MOCK_PASSWORD, ADMIN_PASSWORD, CUSTOMER_PASSWORD } from './stack.mjs'
 export class Client {
   constructor(stack, base = 'sales') { this.stack = stack; this.base = base; this.cookies = new Map(); this.logins = {} }
   url() { return this.stack[this.base] }
-  async login(role) {
+  async login(role, base = null) {
     const creds = {
       admin: ['admin', ADMIN_PASSWORD], staff: ['mock', MOCK_PASSWORD],
       customer: ['customer', CUSTOMER_PASSWORD], othercustomer: ['othercustomer', CUSTOMER_PASSWORD],
     }[role]
     if (!creds) throw new Error('未知角色 ' + role)
-    const r = await this.raw('POST', '/api/auth/login', { username: creds[0], password: creds[1] })
+    const r = await this.raw('POST', '/api/auth/login', { username: creds[0], password: creds[1] }, { base })
     const set = r.headers['set-cookie']
-    if (set?.length) this.cookies.set(role, set[0].split(';')[0])
+    if (set?.length) this.cookies.set(role + '|' + (base ?? this.stack[this.base]), set[0].split(';')[0])
     else if (r.status === 200) throw new Error('登录成功但无 Set-Cookie: ' + JSON.stringify(r.body).slice(0, 200))
     this.logins[role] = r
     return r
@@ -28,7 +28,7 @@ export class Client {
     const res = await fetch(url, {
       method, redirect: 'manual', signal: AbortSignal.timeout(45000),
       headers: {
-        ...(role && this.cookies.get(role) ? { Cookie: this.cookies.get(role) } : {}),
+        ...(role && this.cookies.get(role + '|' + (base ?? this.stack[this.base])) ? { Cookie: this.cookies.get(role + '|' + (base ?? this.stack[this.base])) } : {}),
         ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(payload.length) } : {}),
         ...headers,
       },
@@ -44,7 +44,8 @@ export class Client {
     return { status: res.status, headers: hdrs, body: parsed }
   }
   async req(role, method, path, body, opts) {
-    if (role && !this.cookies.get(role)) await this.login(role)
+    const baseKey = opts?.base ?? this.stack[this.base]
+    if (role && !this.cookies.get(role + '|' + baseKey)) await this.login(role, opts?.base ?? null)
     return this.raw(method, path, body, { role, ...opts })
   }
 }
@@ -309,13 +310,49 @@ export const SCENARIOS = [
     fn: async c => {
       const out = {}
       const adm = 'admin'
+      const mirror = { base: c.stack.mirror }
+      const acct = u => Buffer.from(u).toString('base64url')
+      const hdrOk = { headers: { 'X-Policy-Expected-Account': acct('admin') } }
+      const hdrBad = { headers: { 'X-Policy-Expected-Account': acct('someone-else') } }
+      const pickReceipt = r => ({
+        status: r.status, code: r.body?.code ?? null,
+        receipt: r.body?.status ? { status: r.body.status, code: r.body.code, count: r.body.count, created: r.body.created, overwritten: r.body.overwritten, unchanged: r.body.unchanged, issues: r.body.issues } : null,
+        error: r.body?.error ?? null,
+      })
       const tmpl = await c.req(adm, 'GET', '/api/admin/policy-import/customer-policies/template')
       out.template = { status: tmpl.status, body: typeof tmpl.body === 'string' ? tmpl.body : brief(tmpl).body }
-      const csv = typeof tmpl.body === 'string' && tmpl.body.includes('\n')
-        ? tmpl.body.split('\n')[0] + '\n1,1,正常返利,300,,,,,,\n'
-        : 'x\n1\n'
-      out.preview = brief(await c.req(adm, 'POST', '/api/admin/policy-import/customer-policies/preview', { csv }))
-      out.previewBadKind = brief(await c.req(adm, 'POST', '/api/admin/policy-import/nope/preview', { csv }))
+      const cols = String(tmpl.body).replace(/^\ufeff/, '').split(/\r?\n/)[0].split(',')
+      const row = ['禾川商贸（模拟）', '荞麦窝窝头', '箱', '', '3', '10', '2', '箱', '0.5']
+      while (row.length < cols.length) row.push('')
+      const csv = '\ufeff' + cols.join(',') + '\r\n' + row.join(',') + '\r\n'
+      // 分阶段导入账号头（X-Policy-Expected-Account = base64url-nopad(用户名)）：
+      // 缺失 409 required、错配 409 mismatch 且不写批次；单位字典在镜像实例，故走镜像基线
+      out.previewNoHeader = pickReceipt(await c.req(adm, 'POST', '/api/admin/policy-import/customer-policies/preview', { csv }, { ...mirror }))
+      out.previewBadHeader = pickReceipt(await c.req(adm, 'POST', '/api/admin/policy-import/customer-policies/preview', { csv }, { ...mirror, ...hdrBad }))
+      const pv = await c.req(adm, 'POST', '/api/admin/policy-import/customer-policies/preview', { csv }, { ...mirror, ...hdrOk })
+      out.previewOk = {
+        status: pv.status, actor: pv.body?.actor, kind: pv.body?.kind,
+        row_count: pv.body?.row_count, count: pv.body?.count, created: pv.body?.created,
+        overwritten: pv.body?.overwritten, unchanged: pv.body?.unchanged,
+        issues: (pv.body?.issues ?? []).map(i => ({ line: i.line, field: i.field, code: i.code })),
+        hasToken: typeof pv.body?.preview_token === 'string', tokenLen: pv.body?.preview_token?.length ?? 0,
+      }
+      out.previewBadKind = pickReceipt(await c.req(adm, 'POST', '/api/admin/policy-import/nope/preview', { csv }, { ...mirror, ...hdrOk }))
+      const token = pv.body?.preview_token
+      const batchId = randomUUID()
+      const confirmBody = { csv, preview_token: token, batch_id: batchId }
+      out.confirmBadHeader = pickReceipt(await c.req(adm, 'POST', '/api/admin/policy-import/customer-policies/confirm', confirmBody, { ...mirror, ...hdrBad }))
+      out.statusAfterBadHeader = pickReceipt(await c.req(adm, 'GET', `/api/admin/policy-import/customer-policies/batches/${batchId}`, undefined, { ...mirror, ...hdrOk }))
+      out.confirmOk = pickReceipt(await c.req(adm, 'POST', '/api/admin/policy-import/customer-policies/confirm', confirmBody, { ...mirror, ...hdrOk }))
+      out.confirmReplay = pickReceipt(await c.req(adm, 'POST', '/api/admin/policy-import/customer-policies/confirm', confirmBody, { ...mirror, ...hdrOk }))
+      const tampered = typeof token === 'string' ? token.replace(/^./, token[0] === 'a' ? 'b' : 'a') : '0'.repeat(64)
+      out.confirmTamperedToken = pickReceipt(await c.req(adm, 'POST', '/api/admin/policy-import/customer-policies/confirm', { csv, preview_token: tampered, batch_id: randomUUID() }, { ...mirror, ...hdrOk }))
+      out.batchStatus = pickReceipt(await c.req(adm, 'GET', `/api/admin/policy-import/customer-policies/batches/${batchId}`, undefined, { ...mirror, ...hdrOk }))
+      out.batchStatusWrongAccount = pickReceipt(await c.req(adm, 'GET', `/api/admin/policy-import/customer-policies/batches/${batchId}`, undefined, { ...mirror, ...hdrBad }))
+      const closeId = randomUUID()
+      out.batchCloseFresh = pickReceipt(await c.req(adm, 'POST', `/api/admin/policy-import/customer-policies/batches/${closeId}/close`, {}, { ...mirror, ...hdrOk }))
+      out.batchCloseAgain = pickReceipt(await c.req(adm, 'POST', `/api/admin/policy-import/customer-policies/batches/${closeId}/close`, {}, { ...mirror, ...hdrOk }))
+      out.rulesAfterImport = brief(await c.req(adm, 'GET', '/api/admin/rebate-rules', undefined, mirror))
       out.importDirect = brief(await c.req(adm, 'POST', '/api/admin/policy-import/customer-policies', { csv }))
       const xlsx = await c.req(adm, 'GET', '/api/admin/policy-import/customer-policies/template.xlsx')
       out.templateXlsx = xlsx.body instanceof Uint8Array || Buffer.isBuffer(xlsx.body)
