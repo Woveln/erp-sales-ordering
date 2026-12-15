@@ -1,21 +1,15 @@
-// 双实例栈启动器：每侧独立 mock 智邦 + 独立 zhibang-bridge + 主/镜像两个开单实例。
-// 环境契约（Go 候选二进制必须满足，见 README「Go 接入」）：
-//   SALES_PORT / SALES_DB_PATH / SALES_WEB_DIST / SALES_CATALOG=zhibang / SALES_COOKIE_SECURE=0
-//   SALES_ADMIN_PASSWORD_HASH / ZHIBANG_URL / ZHIBANG_BRIDGE_TOKEN
-//   ZHIBANG_CATALOG_FIELDS / ZHIBANG_CONTRACT_LIST_FIELDS / ZHIBANG_CONTRACT_POLICY_FIELDS
-//   ZHIBANG_CONTRACT_WRITE / ZHIBANG_SHIPMENT_FIELDS / ZHIBANG_SHIPMENT_SYNC_SECONDS
-// 就绪判定只用 GET /api/health（候选端给任意已占用端口号即可，不解析启动日志）。
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
-import { spawn, spawnSync } from 'node:child_process'
+import { mkdirSync, readFileSync, writeFileSync, readdirSync, copyFileSync, realpathSync } from 'node:fs'
+import { spawn, execFileSync } from 'node:child_process'
 import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID, createHash } from 'node:crypto'
-import { Normalizer } from './normalize.mjs'
+import { createHash } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import assert from 'node:assert/strict'
+import { recorder } from './wire.mjs'
 
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
-const exe = process.platform === 'win32' ? '.exe' : ''
 export const MOCK_USER = 'mock', MOCK_PASSWORD = 'mock-password'
 export const ADMIN_PASSWORD = 'mock-sales-admin', CUSTOMER_PASSWORD = 'mock-sales-customer'
 const BRIDGE_TOKEN = 'mock-bridge-token'
@@ -83,47 +77,7 @@ const SHIPMENT_FIELDS = {
   product_name: 'product_name', unit: 'unit', quantity: 'quantity',
 }
 
-export function freePort() {
-  return new Promise((res, rej) => {
-    const s = createServer(); s.on('error', rej)
-    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)) })
-  })
-}
-async function waitFor(label, probe, timeoutMs = 90000) {
-  const deadline = Date.now() + timeoutMs; let last
-  while (Date.now() < deadline) {
-    try { const v = await probe(); if (v) return v } catch (e) { last = e }
-    await new Promise(r => setTimeout(r, 200))
-  }
-  throw new Error(label + ' 未就绪：' + (last?.message ?? ''))
-}
-async function healthy(base, path) {
-  const r = await fetch(base + path, { signal: AbortSignal.timeout(3000) })
-  if (!r.ok) throw new Error(base + path + ' HTTP ' + r.status)
-  return await r.json()
-}
-function hashWith(bin, password) {
-  const r = spawnSync(bin, ['hash-admin-password'], { input: password + '\n', encoding: 'utf8' })
-  if (r.status !== 0) throw new Error('hash-admin-password 失败（候选二进制须兼容该子命令或由 --ref-bin 提供）: ' + (r.stderr || r.stdout))
-  return r.stdout.trim()
-}
-import { openSync } from 'node:fs'
-function startProc(bin, args, env, dir, name) {
-  const out = openSync(join(dir, name + '.log'), 'a'), err = openSync(join(dir, name + '-error.log'), 'a')
-  const child = spawn(bin, args, { cwd: root, env, detached: true, stdio: ['ignore', out, err], windowsHide: true })
-  child.unref()
-  return child.pid
-}
-function kill(pid) {
-  if (!pid) return
-  try {
-    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(pid), '/t', '/f'])
-    else process.kill(pid, 'SIGTERM')
-  } catch { /* 已退出 */ }
-}
-
-// legacyUntil=N：先把主库建到第 N 个迁移并灌旧表行，服务启动时再跑完剩余迁移。
-function makeLegacyDb(dbPath, until) {
+export function makeLegacyDb(dbPath, customerHash, until = 17) {
   const files = readdirSync(join(root, 'migrations')).filter(f => f.endsWith('.sql')).sort()
   const db = new DatabaseSync(dbPath)
   try {
@@ -142,138 +96,176 @@ function makeLegacyDb(dbPath, until) {
       VALUES(1,1,300,2,5,1,'旧规则买5赠1','2026-01-01T00:00:00+08:00',1,1)`)
     db.exec(`INSERT INTO customer_category_rebates(category,rate_bps,enabled,updated_at) VALUES('经销商',250,1,'2026-01-01T00:00:00+08:00')`)
     db.exec(`INSERT INTO product_gift_defaults(product_id,enabled,tiers_json,updated_at)
-      VALUES(1,1,'[{"buy_quantity":10,"gift_product_id":1,"gift_quantity":2,"label":"买 10 箱赠 2 箱","repeat":true,"max_uses":null}]','2026-01-01T00:00:00+08:00')`)
+      VALUES(1,1,'[{"buy_quantity":7,"gift_product_id":1,"gift_quantity":3,"label":"旧七赠三","repeat":true,"max_uses":null}]','2026-01-01T00:00:00+08:00')`)
+    historicalOrder(db, customerHash)
   } finally { db.close() }
 }
 
-function seed(dbPath, adminHash, customerHash) {
+function seed(dbPath, role, customerHash) {
   const db = new DatabaseSync(dbPath)
   try {
     const ins = db.prepare('INSERT OR IGNORE INTO accounts(username,role,customer_id,customer_name,password_hash,created_at,created_by) VALUES(?,?,?,?,?,?,?)')
-    const now = new Date().toISOString()
-    ins.run('mock', 'admin', null, null, null, now, 'system')
+    const now = '2026-01-01T01:01:01+08:00'
+    if (role !== 'staff') ins.run('mock', role, null, null, null, now, 'system')
     ins.run('customer', 'customer', 1, '禾川商贸（模拟）', customerHash, now, 'system')
     ins.run('othercustomer', 'customer', 2, '南浦食品（模拟）', customerHash, now, 'system')
     db.exec(readFileSync(join(root, 'demo/seed.sql'), 'utf8'))
   } finally { db.close() }
 }
 
-export async function startStack({ label, salesBin, refBin, bridgeBin, dir, legacyUntil = 0 }) {
-  dir = dir ?? join(root, 'data', 'parity-' + label + '-' + randomUUID().slice(0, 8))
-  mkdirSync(dir, { recursive: true })
-  const adminHash = hashWith(refBin, ADMIN_PASSWORD)
-  const customerHash = hashWith(refBin, CUSTOMER_PASSWORD)
-  const mockPort = await freePort(), bridgePort = await freePort()
-  const mockBase = 'http://127.0.0.1:' + mockPort, bridgeBase = 'http://127.0.0.1:' + bridgePort
-  const pids = {}
-  const baseEnv = { ...process.env }
-  try {
-    pids.mock = startProc(process.execPath, [join(root, 'mock/zhibang.mjs')], {
-      ...baseEnv, MOCK_ZHIBANG_PORT: String(mockPort), MOCK_ZHIBANG_USER: MOCK_USER,
-      MOCK_ZHIBANG_PASSWORD: MOCK_PASSWORD, MOCK_ZHIBANG_CONTRACT_JSON_TEXT: '1',
-      MOCK_ZHIBANG_UPGRADE_DETAIL_SHAPE: '0', MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE: '0',
-    }, dir, 'mock')
-    await waitFor('mock', async () => (await healthy(mockBase, '/health')).status === 'ok')
-    const stateDir = join(dir, 'bridge-state'); mkdirSync(stateDir, { recursive: true })
-    writeFileSync(join(stateDir, 'price-schemes.json'), JSON.stringify(PRICE_SCHEMES, null, 2))
-    pids.bridge = startProc(bridgeBin, [], {
-      ...baseEnv, ZB_BIND: '127.0.0.1:' + bridgePort, ZB_BASE_URL: mockBase, ZB_STATE_DIR: stateDir,
-      ZB_WEB_USER: MOCK_USER, ZB_WEB_PASSWORD: MOCK_PASSWORD,
-      ZB_API_USER: MOCK_USER, ZB_API_PASSWORD: MOCK_PASSWORD,
-      ZB_SAVE_USER: MOCK_USER, ZB_SAVE_PASSWORD: MOCK_PASSWORD,
-      ZB_ACCESS_TOKEN: BRIDGE_TOKEN, ZB_SCHEME_SYNC_SECONDS: '3600',
-    }, dir, 'bridge')
-    await waitFor('bridge', async () => await healthy(bridgeBase, '/healthz'))
-    const startSales = async (name, db, catalogFields, contractWrite, extraEnv = {}) => {
-      const port = await freePort()
-      const env = {
-        ...baseEnv, SALES_PORT: String(port), SALES_DB_PATH: db, SALES_WEB_DIST: join(root, 'web/dist'),
-        SALES_CATALOG: 'zhibang', SALES_COOKIE_SECURE: '0', SALES_ADMIN_PASSWORD_HASH: adminHash,
-        // E 组约定变量：显式指向与 Rust 默认一致的 web/private，避免 Go 侧默认路径漂移
-        SALES_MANUAL_ROOT: join(root, 'web/private'),
-        ZHIBANG_URL: bridgeBase, ZHIBANG_BRIDGE_TOKEN: BRIDGE_TOKEN,
-        ZHIBANG_CATALOG_FIELDS: JSON.stringify(catalogFields),
-        ZHIBANG_CONTRACT_LIST_FIELDS: JSON.stringify(CONTRACT_LIST_FIELDS),
-        ZHIBANG_CONTRACT_POLICY_FIELDS: JSON.stringify(CONTRACT_POLICY_FIELDS),
-        ZHIBANG_CONTRACT_WRITE: JSON.stringify(contractWrite),
-        ZHIBANG_SHIPMENT_FIELDS: JSON.stringify(SHIPMENT_FIELDS),
-        ZHIBANG_SHIPMENT_SYNC_SECONDS: '3600', ...extraEnv,
-      }
-      pids[name] = startProc(salesBin, [], env, dir, name)
-      const url = 'http://127.0.0.1:' + port
-      await waitFor(name, async () => await healthy(url, '/api/health'))
-      return url
-    }
-    const mainDb = join(dir, 'sales.sqlite'), mirrorDb = join(dir, 'mirror.sqlite')
-    if (legacyUntil > 0) makeLegacyDb(mainDb, legacyUntil)
-    const sales = await startSales('sales', mainDb, CATALOG_FIELDS, CONTRACT_WRITE)
-    seed(mainDb, adminHash, customerHash)
-    const mirrorWrite = { ...CONTRACT_WRITE, detail_fields: { ...CONTRACT_WRITE.detail_fields, base_quantity: 'sysIcusIInheritIdIidI4637' } }
-    const mirror = await startSales('mirror', mirrorDb, MIRROR_CATALOG_FIELDS, mirrorWrite, { SALES_ORDER_NUMBER_PREFIX: 'MIRROR-' })
-    seed(mirrorDb, adminHash, customerHash)
-    const mockGet = async p => (await (await fetch(mockBase + p)).json())
-    return {
-      label, sales, mirror, mock: mockBase, bridge: bridgeBase, dir, mainDb, mirrorDb, pids,
-      mockState: {
-        counters: () => mockGet('/__test/counters'),
-        lastContractAdd: () => mockGet('/__test/last-contract-add'),
-        lastDetailSave: () => mockGet('/__test/last-detail-save'),
-        setDropNextAdd: on => mockGet('/__test/drop-next-add?on=' + (on ? '1' : '0')),
-        setAddPageBroken: on => mockGet('/__test/add-page-broken?on=' + (on ? '1' : '0')),
-        setUpgradeDetailShape: on => mockGet('/__test/upgrade-detail-shape?on=' + (on ? '1' : '0')),
-      },
-      stop() { for (const pid of Object.values(pids)) kill(pid) },
-    }
-  } catch (e) {
-    for (const pid of Object.values(pids)) kill(pid)
-    throw e
+export const historyId = 'e84290bf-6514-4898-b4f0-475488a3aa00'
+function historicalOrder(db, hash) {
+  const date = '2025-04-07T12:00:00+08:00'
+  const number = 'OLD-20250407-0031'
+  const manual_terms = { reason: '历史手工赠送', prices: [], gifts: [{ product_id: 1, quantity: 2, source_product_id: 1 }] }
+  const items = [{ product_id: 1, quantity: 3 }, { product_id: 1, quantity: 4 }]
+  const request = { request_id: historyId, customer_id: 1, manual_terms, items }
+  const lines = [...items, ...manual_terms.gifts].map((item, index) => ({
+    ...item, code: 'DEMO-001', name: '历史商品', unit: '箱', price_cents: index === 2 ? 0 : 1234,
+    gift: index === 2, ...(index === 2 ? { rule_source: 'manual' } : {}),
+  }))
+  const snapshot = { customer_name: '历史客户', zhibang_name: '历史客户', address: '旧址', rebate_bps: 0, total_cents: 8638, manual_terms, lines }
+  db.prepare(`INSERT INTO orders(id,number,customer_id,state,created_at,approved_at,snapshot,total_cents,request_body,created_by)
+    VALUES(?,?,1,'approved',?,?,?,8638,?,'mock')`).run(historyId, number, date, date, JSON.stringify(snapshot), JSON.stringify(request))
+  db.prepare(`INSERT INTO contract_exports(order_id,external_number,zhibang_number,zhibang_id,linked_at) VALUES(?,?,?,'198',?)`).run(historyId, number, number, date)
+  db.prepare(`INSERT INTO accounts VALUES('customer','customer',1,'历史客户',?,?,'historical')`).run(hash, date)
+  db.prepare(`INSERT INTO order_events(order_id,actor,action,created_at) VALUES(?,'mock','approved',?)`).run(historyId, date)
+}
+
+const host = '127.0.0.1'
+const local = port => `http://${host}:${port}`
+const environment = dir => ({ PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: dir, TMPDIR: dir, TZ: 'Asia/Shanghai', LANG: 'en_US.UTF-8' })
+
+export function hashes(bin, dir) {
+  const hash = password => execFileSync(bin, ['hash-admin-password'], {
+    input: password + '\n', encoding: 'utf8', env: environment(dir), cwd: dir, timeout: 15000,
+  }).trim()
+  return { admin: hash(ADMIN_PASSWORD), customer: hash(CUSTOMER_PASSWORD) }
+}
+
+async function bind(port = 0) {
+  const server = createServer()
+  await new Promise((accept, reject) => server.once('error', reject).listen(port, host, accept))
+  const result = server.address().port
+  await new Promise(accept => server.close(accept))
+  return result
+}
+
+function verifyProcess(pid, port, bin) {
+  const info = (...args) => execFileSync('lsof', ['-nP', '-a', '-p', String(pid), ...args], { encoding: 'utf8', timeout: 5000 })
+  assert.match(info(`-iTCP:${port}`, '-sTCP:LISTEN', '-Fn'), new RegExp(`\nn127\\.0\\.0\\.1:${port}\\s*$`))
+  assert.ok(info('-d', 'txt', '-Fn').split('\n').includes('n' + realpathSync(bin)), `进程与产物不符 ${pid}`)
+}
+
+function terminate(pid, signal) {
+  try { process.kill(-pid, signal) } catch (error) { if (error.code !== 'ESRCH') throw error }
+}
+
+export class Stack {
+  resources = []
+  events = []
+  processes = []
+  constructor(options) {
+    Object.assign(this, options)
+    mkdirSync(this.dir)
+    this.db = join(this.dir, 'sales.sqlite')
   }
-}
 
-// SQLite 副作用快照：全部用户表（含 _sqlx_migrations），行按归一化 JSON 排序。
-export function dumpDb(normalizer, dbPath) {
-  const db = new DatabaseSync(dbPath, { readOnly: true })
-  try {
-    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r => r.name)
-    const out = {}
-    for (const t of tables) {
-      let rows
-      try { rows = db.prepare(`SELECT * FROM "${t}"`).all() } catch { rows = [{ '<unreadable>': t }] }
-      // 先按预归一排序键排序再归一：保证 <DYN:n> 映射顺序跨侧确定
-      // （排序键须抹掉随机盐哈希/时间戳等每侧不同的原值，否则行序与编号漂移）
-      const sortKey = row => JSON.stringify(row, (k, v) => {
-        if (/(password|hash|token|secret)/i.test(k)) return '<X>'
-        if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) && /(at$|time|_on$)/i.test(k)) return '<T>'
-        if (typeof v === 'string') return v
-          .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<U>')
-          .replace(/\b(?:SO|MIRROR|HEAD)(?:-[A-Z]+)?-\d{6,}-\d{3,}\b/g, '<N>')
-        return v
-      })
-      rows.sort((a, b) => sortKey(a) < sortKey(b) ? -1 : 1)
-      const norm = rows.map(row => {
-        const o = {}
-        for (const k of Object.keys(row).sort()) {
-          let v = row[k]
-          if (typeof v === 'bigint') v = Number(v)
-          if (k === 'execution_time') v = '<DUR>' // _sqlx_migrations 迁移耗时非业务值
-          if (Buffer.isBuffer(v)) v = '<BLOB:' + v.length + '>'
-          o[k] = normalizer.value(v, k)
-          if (typeof o[k] === 'string') o[k] = normalizer.text(o[k])
-        }
-        return o
-      })
-      norm.sort((a, b) => JSON.stringify(a) < JSON.stringify(b) ? -1 : 1)
-      out[t] = norm
+  async start(name, bin, args, vars, health) {
+    const dir = join(this.dir, name + '-' + this.processes.length)
+    mkdirSync(dir)
+    const port = await bind()
+    this.signal.throwIfAborted()
+    const child = spawn(bin, args, { cwd: dir, env: { ...environment(dir), ...vars(port) }, stdio: 'ignore', detached: true })
+    let exited = false, failure
+    const closed = new Promise(accept => {
+      child.once('error', error => { failure = error })
+      child.once('close', () => { exited = true; accept() })
+    })
+    const stop = async () => {
+      if (!child.pid) return
+      terminate(child.pid, 'SIGTERM')
+      const timer = setTimeout(() => terminate(child.pid, 'SIGKILL'), 2500)
+      try { await closed } finally { clearTimeout(timer) }
+      terminate(child.pid, 'SIGKILL')
+      await bind(port)
     }
-    return out
-  } finally { db.close() }
-}
+    this.resources.push(stop)
+    const url = local(port)
+    for (let attempt = 0; attempt < 200; attempt++) {
+      this.signal.throwIfAborted()
+      if (failure || exited) throw failure ?? new Error(`${name} 提前退出 ${child.exitCode}`)
+      const response = await fetch(url + health, { redirect: 'error', signal: AbortSignal.any([this.signal, AbortSignal.timeout(1500)]) }).catch(() => null)
+      if (response?.ok && await response.json()) {
+        verifyProcess(child.pid, port, bin)
+        this.processes.push({ name, pid: child.pid, port, bin })
+        return url
+      }
+      await delay(50, null, { signal: this.signal })
+    }
+    throw new Error(`${name} 启动超时`)
+  }
 
-export function preflight({ salesBin, refBin, bridgeBin }) {
-  const missing = []
-  if (!existsSync(salesBin)) missing.push(`开单二进制不存在：${salesBin}（先在仓库根目录 cargo build，或用 --sales-bin/--candidate-bin 指定）`)
-  if (!existsSync(refBin)) missing.push(`参照二进制不存在：${refBin}（先 cargo build，或用 --ref-bin 指定）`)
-  if (!existsSync(bridgeBin)) missing.push(`Bridge 不存在：${bridgeBin}（先在 ../zhibang-bridge cargo build，或用 MOCK_TEST_BRIDGE_BIN 指定）`)
-  if (!existsSync(join(root, 'web/dist/index.html'))) missing.push('缺少 web/dist/index.html（先 cd web && npm ci && node build.mjs）')
-  if (missing.length) throw new Error('parity 前置检查失败：\n' + missing.map(m => ' - ' + m).join('\n'))
+  async bridgeServer(name, cold) {
+    const state = join(this.dir, name + '-state')
+    mkdirSync(state)
+    if (!cold) writeFileSync(join(state, 'price-schemes.json'), JSON.stringify(PRICE_SCHEMES))
+    else assert.deepEqual(readdirSync(state), [])
+    return this.start(name, this.bridgeBin, [], port => ({
+      ZB_BIND: `${host}:${port}`, ZB_BASE_URL: this.upstream, ZB_STATE_DIR: state,
+      ZB_WEB_USER: MOCK_USER, ZB_WEB_PASSWORD: MOCK_PASSWORD, ZB_API_USER: MOCK_USER, ZB_API_PASSWORD: MOCK_PASSWORD,
+      ZB_SAVE_USER: MOCK_USER, ZB_SAVE_PASSWORD: MOCK_PASSWORD, ZB_ACCESS_TOKEN: BRIDGE_TOKEN, ZB_SCHEME_SYNC_SECONDS: '3600',
+    }), '/healthz')
+  }
+
+  async boot() {
+    this.mock = await this.start('mock', process.execPath, [join(root, 'mock/zhibang.mjs')], port => ({
+      MOCK_ZHIBANG_PORT: String(port), MOCK_ZHIBANG_USER: MOCK_USER, MOCK_ZHIBANG_PASSWORD: MOCK_PASSWORD, MOCK_ZHIBANG_CONTRACT_JSON_TEXT: '1',
+    }), '/health')
+    this.upstream = await recorder(this, 'mock', this.mock)
+    this.bridge = await this.bridgeServer('bridge', false)
+    const endpoint = this.coldSales ? await this.bridgeServer('cold-sales', true) : this.bridge
+    this.gateway = await recorder(this, 'sales', endpoint)
+    if (this.legacy) copyFileSync(this.legacy, this.db)
+    await this.salesServer()
+    if (!this.legacy) seed(this.db, this.role, this.hash.customer)
+  }
+
+  async salesServer(mapped = this.mirror, bin = this.bin, db = this.db) {
+    this.mapping = structuredClone(CONTRACT_WRITE)
+    if (mapped) this.mapping.detail_fields.base_quantity = 'sysIcusIInheritIdIidI4637'
+    if (this.header) this.mapping.header_fields.business_type = '!B__SysCusmf_0_11001_506_0'
+    this.sales = await this.start('sales', bin, [], port => ({
+      SALES_BIND: host, SALES_PORT: String(port), SALES_DB_PATH: db, SALES_WEB_DIST: join(root, 'web/dist'),
+      SALES_CATALOG: 'zhibang', SALES_COOKIE_SECURE: '0', SALES_ADMIN_PASSWORD_HASH: this.hash.admin,
+      SALES_MANUAL_ROOT: join(root, 'web/private'), ZHIBANG_URL: this.gateway, ZHIBANG_BRIDGE_TOKEN: BRIDGE_TOKEN,
+      ZHIBANG_CATALOG_FIELDS: JSON.stringify(this.mirror ? MIRROR_CATALOG_FIELDS : CATALOG_FIELDS),
+      ZHIBANG_CONTRACT_LIST_FIELDS: JSON.stringify(CONTRACT_LIST_FIELDS), ZHIBANG_CONTRACT_POLICY_FIELDS: JSON.stringify(CONTRACT_POLICY_FIELDS),
+      ZHIBANG_CONTRACT_WRITE: JSON.stringify(this.mapping),
+      ...(!this.legacy && { ZHIBANG_SHIPMENT_FIELDS: JSON.stringify(SHIPMENT_FIELDS), ZHIBANG_SHIPMENT_SYNC_SECONDS: '3600' }),
+    }), '/api/health')
+    this.db = db
+  }
+
+  async restart(mapped, bin, rollback = false) {
+    await this.resources.pop()()
+    let db = this.db
+    if (rollback) {
+      db = join(this.dir, 'rollback.sqlite')
+      copyFileSync(this.db, db)
+    }
+    await this.salesServer(mapped, bin, db)
+  }
+
+  async hook(path, enabled) {
+    const response = await fetch(`${this.mock}/__test/${path}` + (enabled === undefined ? '' : `?on=${Number(enabled)}`), { signal: this.signal, redirect: 'error' })
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+
+  async stop() {
+    const errors = []
+    while (this.resources.length) await this.resources.pop()().catch(error => errors.push(error))
+    if (errors.length) throw new AggregateError(errors, errors.map(error => error.message).join(', '))
+  }
 }

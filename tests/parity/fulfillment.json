@@ -1,0 +1,9 @@
+[
+  {"section":"production","plans":[{"id":"45","number":"PLAN-001","title":"模拟生产计划","approval_status":"已审批","contract_ids":["$ord","9002"],"preplan_numbers":["PRE-1"],"lines":[
+    {"id":"1","contract_id":"$ord","product_code":"DEMO-001","product_name":"荞麦窝窝头","unit":"箱","quantity_millis":2500,"delivery_date":"2026-12-05"},
+    {"id":"2","contract_id":"9002","product_code":"OTHER","product_name":"其他合同","unit":"箱","quantity_millis":1200}
+  ]}]},
+  {"section":"shipment","shipments":[{"id":"46","number":"SHIP-001","shipped_date":"2026-12-06","lines":[
+    {"id":"3","contract_id":"$ord","product_code":"DEMO-001","product_name":"荞麦窝窝头","unit":"箱","quantity_millis":1750}
+  ]}]}
+]

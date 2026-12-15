@@ -1,190 +1,135 @@
-// 差分归一化：严格限定动态值，业务值一律原样比较。
-// - 时间：RFC3339/ISO 时间戳、SQLite CURRENT_TIMESTAMP 形状 -> <TIME>
-// - 日期型业务字段（2026-12-02、effect_from 等）不归一，逐字比较
-// - 动态 ID：订单号、UUID、智邦合同号、会话/令牌、密码哈希 -> 按首次出现顺序映射 <DYN:n>
-//   （同一侧同一值始终映射到同一占位符，跨侧顺序一致即等价）
-// - 数字：整数 ID 类字段不直接抹平，而是走上面的映射；金额/数量原样
-// - 对象键排序后比较；数组顺序保留（顺序本身是契约）
+import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { inflateRawSync } from 'node:zlib'
+import { DatabaseSync } from 'node:sqlite'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 
-const TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/
-const SQLITE_TIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const ORDER_NO_RE = /^(SO|MIRROR-|HEAD-)?\d{8,}(-.+)?$/
-const HASH_RE = /^\$argon2/
-const TOKENISH_RE = /^[A-Za-z0-9_-]{32,}$/
+export const digest = data => createHash('sha256').update(data).digest('hex')
+export const businessDay = instant => new Date(instant + 28800000).toISOString().slice(0, 10)
+export function workbook(bytes, values) {
+  const args = ['-I', fileURLToPath(new URL('workbook.py', import.meta.url))]
+  if (values) args.push(JSON.stringify(values))
+  const result = execFileSync('python3', args, { input: bytes, timeout: 10000, maxBuffer: 33554432 })
+  return values ? result : JSON.parse(result)
+}
 
-export class Normalizer {
-  constructor() { this.map = new Map(); this.seq = 0 }
-  dyn(value) {
-    const key = String(value)
-    if (!this.map.has(key)) this.map.set(key, `<DYN:${++this.seq}>`)
-    return this.map.get(key)
-  }
-  // 自由文本内嵌单号（Title「销售合同 SO-…」、payload JSON 字符串）按值映射
-  dynInText(s) {
-    return s.replace(/\b(?:SO|MIRROR|HEAD)(?:-[A-Z]+)?-\d{6,}-\d{3,}\b/g, m => this.dyn(m))
-      .replace(/\b(?:SO|MIRROR|HEAD)-\d{8,}\b/g, m => this.dyn(m))
-  }
-  // keyHint 让敏感字段即使偶然短小也强制归一（password_hash、session、token…）
-  value(v, keyHint = '') {
-    if (v === null || v === undefined) return v === undefined ? null : null
-    const idKey = /^(id|ord|htid)$/i.test(keyHint) || /(_id|_no|number)$/i.test(keyHint)
-    if (typeof v === 'number') {
-      if (idKey && Number.isInteger(v) && v > 0) return this.dyn('num:' + v)
-      return v
+export function* differences(left, right, path = '') {
+  if (Object.is(left, right)) return
+  if (left && right && typeof left === 'object' && typeof right === 'object' && Array.isArray(left) === Array.isArray(right)) {
+    for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+      const child = path ? path + '.' + key : key
+      if (!Object.hasOwn(left, key) || !Object.hasOwn(right, key)) yield { path: child, missing: Object.hasOwn(left, key) ? 'B' : 'A' }
+      else yield* differences(left[key], right[key], child)
     }
-    if (typeof v === 'string') {
-      if (TIME_RE.test(v) || SQLITE_TIME_RE.test(v)) return '<TIME>'
-      if (HASH_RE.test(v)) return '<HASH>'
-      // 导入批次 request_digest 由每进程随机密钥+预检令牌派生，同二进制跨进程不可复现
-      if (/_digest$/i.test(keyHint) && /^[0-9a-f]{32,}$/i.test(v)) return '<DIGEST>'
-      if (/(password|token|session|secret|cookie)/i.test(keyHint)) return '<SECRET>'
-      if (UUID_RE.test(v)) return this.dyn(v)
-      if (idKey && v !== '' && !/^\d{4}-\d{2}-\d{2}/.test(v)) return this.dyn(v)
-      if (/(_no$|number$|order_no)/i.test(keyHint) && ORDER_NO_RE.test(v)) return this.dyn(v)
-      if (/zhibang_(id|number)/.test(keyHint)) return this.dyn(v)
-      if (/^request_id$/.test(keyHint)) return this.dyn(v)
-      if (/url/i.test(keyHint)) return this.dynInText(v.replace(/(127\.0\.0\.1|localhost):\d+/g, '<ADDR>'))
-      return this.dynInText(v)
-    }
-    if (typeof v === 'boolean') return v
-    if (Array.isArray(v)) return v.map(x => this.value(x, keyHint))
-    if (typeof v === 'object') {
-      const out = {}
-      for (const k of Object.keys(v).sort()) out[k] = this.value(v[k], k)
-      return out
-    }
-    return String(v)
+    return
   }
-  // 长令牌型字符串（出现在 Intro/Remark 等自由文本里时逐个替换）
-  text(s) {
-    if (typeof s !== 'string') return s
-    return this.dynInText(s.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, m => this.dyn(m)))
-      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?/g, '<TIME>')
+  yield { path, left, right }
+}
+
+export const difference = (left, right) => differences(left, right).next().value ?? null
+
+const jsonColumns = new Set(['orders.snapshot', 'orders.request_body', 'order_resubmissions.previous_snapshot',
+  'order_resubmissions.request_body', 'order_drafts.body', 'contract_exports.submitted_payload', 'fulfillment_snapshots.entries',
+  'product_gift_defaults.tiers_json', 'gift_rules_v2.tiers_json', 'legacy_rule_records.payload', 'rule_audit.payload', 'policy_import_batches.receipt'])
+
+export function dumpDb(file) {
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    db.exec('BEGIN')
+    assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+    const schema = db.prepare(`SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name`).all()
+    const tables = {}
+    for (const { type, name } of schema) {
+      if (type !== 'table') continue
+      assert.match(name, /^\w+$/)
+      const columns = db.prepare(`PRAGMA table_xinfo("${name}")`).all()
+      const primary = columns.filter(column => column.pk).sort((left, right) => left.pk - right.pk)
+      const keys = (primary.length ? primary : columns).map(column => `"${column.name.replaceAll('"', '""')}"`)
+      const query = db.prepare(`SELECT * FROM "${name}" ORDER BY ${keys.join(',')}`)
+      query.setReadBigInts(true)
+      tables[name] = query.all().map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => {
+        if (value instanceof Uint8Array) value = { blob: digest(value) }
+        if (typeof value === 'bigint') value = Number.isSafeInteger(Number(value)) ? Number(value) : { integer: String(value) }
+        if (value !== null && (jsonColumns.has(`${name}.${key}`) || (name === 'system_settings' && key === 'value' && value.startsWith('{')))) value = JSON.parse(value)
+        return [key, value]
+      })))
+    }
+    return { schema, ...tables }
+  } finally { db.close() }
+}
+
+export class Bindings {
+  values = new Map()
+  labels = new Set()
+  create(type, key, value) {
+    const label = `<${type}:${key}>`
+    assert.ok(value && !this.labels.has(label) && !this.values.has(`${type}:${value}`), `重复 ${label}`)
+    this.labels.add(label)
+    this.values.set(`${type}:${value}`, label)
+  }
+  lookup(type, value) {
+    const label = this.values.get(`${type}:${value}`)
+    assert.ok(label, `未知引用 ${type} ${value}`)
+    return label
   }
 }
 
-// HTTP 结果归一：只比 状态码 / content-type 类别 / 业务体。
-// Cookie、Set-Cookie、Date、ETag 等易变头不进比较面（登录成功由 body 字段证明）。
-export function normalizeHttp(normalizer, result) {
-  const headers = result.headers ?? {}
-  return {
-    status: result.status,
-    contentType: String(headers['content-type'] ?? '').split(';')[0].trim(),
-    body: result.body instanceof Uint8Array || Buffer.isBuffer(result.body)
-      ? { bytes: result.body.length, sha256: createHash('sha256').update(result.body).digest('hex') }
-      : normalizer.value(result.body),
+export function normalize(value, context, path = '') {
+  if (value === null) return value
+  if (Array.isArray(value)) return value.map((item, index) => normalize(item, context, `${path}.${index}`))
+  if (typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, normalize(item, context, `${path}.${key}`)]))
   }
-}
-
-// XLSX 语义摘要：只比 工作表名 + 冻结窗格 + 自动筛选 + 单元格(坐标,类型,值)。
-// 不比主题/XML 元数据/样式排布/sharedStrings 去重计数——Go 侧用标准库手写 OOXML
-// 与 rust_xlsxwriter 的包结构必然不同，契约是单元格语义而非字节。
-export function xlsxDigest(buffer) {
-  const entries = new Map(unzipEntries(buffer).map(([n, d]) => [n.replace(/^\//, ''), d]))
-  const dec = name => entries.has(name) ? new TextDecoder('utf-8', { fatal: true }).decode(entries.get(name)) : null
-  const xmlUnescape = s => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'").replace(/&#x([0-9a-f]+);/gi, (m, h) => String.fromCodePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (m, d) => String.fromCodePoint(Number(d))).replace(/&amp;/g, '&')
-  const sharedText = dec('xl/sharedStrings.xml')
-  const shared = sharedText
-    ? [...sharedText.matchAll(/<si>(.*?)<\/si>/gs)].map(m => xmlUnescape([...m[1].matchAll(/<t[^>]*>(.*?)<\/t>/gs)].map(t => t[1]).join('')))
-    : []
-  const workbook = dec('xl/workbook.xml') ?? ''
-  const relsText = dec('xl/_rels/workbook.xml.rels') ?? ''
-  const rels = new Map([...relsText.matchAll(/<Relationship\b[^>]*>/g)].map(m => {
-    const id = /Id="([^"]*)"/.exec(m[0])?.[1]; const target = /Target="([^"]*)"/.exec(m[0])?.[1]
-    return [id, target]
-  }))
-  const sheets = []
-  for (const m of workbook.matchAll(/<sheet\b[^>]*>/g)) {
-    const name = xmlUnescape(/name="([^"]*)"/.exec(m[0])?.[1] ?? '')
-    const rid = /r:id="([^"]*)"/.exec(m[0])?.[1]
-    let target = rels.get(rid) ?? 'worksheets/sheet1.xml'
-    target = target.startsWith('/') ? target.slice(1) : ('xl/' + target.replace(/^\.\//, ''))
-    if (!entries.has(target) && entries.has(target.replace('xl/xl/', 'xl/'))) target = target.replace('xl/xl/', 'xl/')
-    const text = dec(target) ?? ''
-    const pane = /<pane\b([^>]*)\/>/.exec(text)?.[1] ?? ''
-    const frozen = /state="frozen"/.test(pane)
-      ? [(/xSplit="([^"]*)"/.exec(pane)?.[1] ?? ''), (/ySplit="([^"]*)"/.exec(pane)?.[1] ?? ''), (/topLeftCell="([^"]*)"/.exec(pane)?.[1] ?? '')].join('|')
-      : null
-    const filter = /<autoFilter\b[^>]*ref="([^"]*)"/.exec(text)?.[1] ?? null
-    const cells = []
-    let rowIdx = 0
-    for (const rm of text.matchAll(/<row\b([^>]*)>(.*?)<\/row>/gs)) {
-      rowIdx++
-      const rowNum = /r="(\d+)"/.exec(rm[1])?.[1] ?? String(rowIdx)
-      let col = 0
-      for (const cm of rm[2].matchAll(/<c\b([^>]*?)(?:\/>|>(.*?)<\/c>)/gs)) {
-        col++
-        const attrs = cm[1], inner = cm[2] ?? ''
-        const coord = /r="([A-Z]+)(\d+)"/.exec(attrs)
-        const coordStr = coord ? coord[0].slice(2) : (colLetter(col) + rowNum)
-        const t = /t="([^"]*)"/.exec(attrs)?.[1] ?? 'n'
-        const f = /<f[^>]*>(.*?)<\/f>/.exec(inner)?.[1]
-        const vText = /<v>(.*?)<\/v>/.exec(inner)?.[1]
-        const isText = [...inner.matchAll(/<t[^>]*>(.*?)<\/t>/gs)].map(x => x[1]).join('')
-        let type, value
-        if (t === 's') { type = 's'; value = normalizeText(shared[Number(vText)] ?? '') }
-        else if (t === 'inlineStr') { type = 's'; value = normalizeText(xmlUnescape(isText)) }
-        else if (t === 'str') { type = 's'; value = normalizeText(xmlUnescape(vText ?? '')) }
-        else if (t === 'b') { type = 'b'; value = vText === '1' ? 'true' : 'false' }
-        else if (t === 'e') { type = 'e'; value = vText ?? '' }
-        else { type = 'n'; value = /^-?\d+$/.test(vText ?? '') ? String(Number(vText)) : String(Number(vText)) }
-        cells.push([coordStr, type, value, ...(f !== undefined ? ['f=' + normalizeText(xmlUnescape(f))] : [])])
-      }
+  if (/\._sqlx_migrations\.\d+\.execution_time$/.test(path)) {
+    assert.ok(Number.isSafeInteger(value) && value >= 0)
+    return '<duration>'
+  }
+  const ref = (type, id) => `${typeof id}:${context.keys.lookup(type, id)}`
+  if (/^\.wire\.\d+\./.test(path)) {
+    if (/\.(ord|Ord)$|\.source\.table\.rows\.\d+\.0$|\.contractlist\.rows\.\d+\.1$/.test(path)) return ref('ord', value)
+    if (/\.(row_id|Id)$|\.b_f_sv_contractlist\.\d+\.id$|\.contractlist\.rows\.\d+\.0$/.test(path)) return ref('detail', value)
+    if (path.endsWith('.path')) return value.replace(/(\/v1\/contracts\/|[?&]ord=)(\d+)/g, (_, prefix, id) => prefix + ref('ord', id))
+    if (path.endsWith('.response') && typeof value === 'string' && value.includes('"uistate":"modify"')) {
+      const [, prefix, page, suffix] = value.match(/^([\s\S]*?PageInitParams\[0\]=)(\{.*\})(;[\s\S]*)$/)
+      const parsed = JSON.parse(page)
+      assert.deepEqual(parsed.contractlist.headers.slice(0, 2).map(item => item.dbname), ['id', 'ord'])
+      return { prefix, page: normalize(parsed, context, path + '.page'), suffix }
     }
-    cells.sort((a, b2) => coordKey(a[0]) - coordKey(b2[0]))
-    sheets.push({ name, frozen, filter, cells })
   }
-  return sheets
-}
-function colLetter(n) { let s = ''; while (n > 0) { n--; s = String.fromCharCode(65 + (n % 26)) + s; n = Math.floor(n / 26) } return s }
-function coordKey(c) { const m = /^([A-Z]+)(\d+)$/.exec(c); if (!m) return 0; let col = 0; for (const ch of m[1]) col = col * 26 + (ch.charCodeAt(0) - 64); return Number(m[2]) * 10000 + col }
-
-export function normalizeText(s) {
-  return s
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<UUID>')
-    .replace(/\b(?:SO|MIRROR|HEAD)(?:-[A-Z]+)?-\d{6,}-\d{3,}\b/g, '<ORDNO>')
-    .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?/g, '<TIME>')
-    .replace(/\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?\b/g, '<TIME>')
-    .replace(/<dcterms:created[^>]*>[^<]*<\/[^>]+>/g, '<dcterms:created><TIME></dcterms:created>')
-    .replace(/<dcterms:modified[^>]*>[^<]*<\/[^>]+>/g, '<dcterms:modified><TIME></dcterms:modified>')
-}
-
-// 极简 ZIP 读取（service 侧导出的 xlsx 为当前环境常规 ZIP；不依赖系统 unzip/python）。
-function unzipEntries(buffer) {
-  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer)
-  let eocd = -1
-  for (let i = buf.length - 22; i >= 0; i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
+  if (/\.(zhibang_id|contract_id)$|\.contract_ids\.\d+$|^\.http\.lookup\.body\.id$/.test(path)) {
+    if ((context.stack.legacy && value === '198') || value === '9002') return value
+    return ref('ord', value)
   }
-  if (eocd < 0) throw new Error('不是 ZIP 文件')
-  const count = buf.readUInt16LE(eocd + 10)
-  let off = buf.readUInt32LE(eocd + 16)
-  const out = []
-  for (let n = 0; n < count; n++) {
-    if (buf.readUInt32LE(off) !== 0x02014b50) break
-    const method = buf.readUInt16LE(off + 10)
-    const csize = buf.readUInt32LE(off + 20)
-    const nameLen = buf.readUInt16LE(off + 28)
-    const extraLen = buf.readUInt16LE(off + 30)
-    const commentLen = buf.readUInt16LE(off + 32)
-    const localOff = buf.readUInt32LE(off + 42)
-    const name = buf.subarray(off + 46, off + 46 + nameLen).toString('utf8')
-    const lNameLen = buf.readUInt16LE(localOff + 26)
-    const lExtraLen = buf.readUInt16LE(localOff + 28)
-    const start = localOff + 30 + lNameLen + lExtraLen
-    const raw = buf.subarray(start, start + csize)
-    let data = raw
-    if (method === 8) {
-      // 同步解压在调用处通过 node:zlib 注入，避免本文件顶层依赖差异
-      data = inflateRawSync(raw)
-    } else if (method !== 0) throw new Error('未知 ZIP 方法 ' + method)
-    out.push([name, Buffer.from(data)])
-    off += 46 + nameLen + extraLen + commentLen
+  if (typeof value !== 'string') return value
+  if (/^\.requests\..+\.path$/.test(path) && /^\/api\/order-drafts\/[^/]+\/[0-9a-f-]{36}$/.test(value)) {
+    return value.slice(0, value.lastIndexOf('/') + 1) + context.keys.lookup('draft', value.split('/').at(-1))
   }
-  return out
+  if (/\.(events\.\d+\.time|created_at|approved_at|updated_at|installed_on|submitted_at|linked_at|archived_at|deleted_at|fetched_at)$/.test(path)) {
+    const date = value.includes(' ') ? value.replace(' ', 'T') + 'Z' : value
+    assert.match(date, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+08:00)$/)
+    const instant = Date.parse(date)
+    assert.ok(Number.isFinite(instant), path)
+    if (instant < context.start - 1500) return value
+    assert.ok(instant <= Date.now() + 1000 && businessDay(instant) === businessDay(context.start), path)
+    return `<${businessDay(instant)}>`
+  }
+  if (/\.accounts\.\d+\.password_hash$/.test(path)) {
+    assert.match(value, /^\$argon2id\$/)
+    return value === context.stack.hash.customer ? '<seed>' : '<changed>'
+  }
+  if (/\.policy_import_batches\.\d+\.request_digest$/.test(path) && value) {
+    assert.match(value, /^[a-f0-9]{64}$/)
+    return '<request-digest>'
+  }
+  if (path.endsWith('.preview_token')) return context.keys.lookup('preview', value)
+  if (path.endsWith('.revision')) return context.keys.lookup('draft', value)
+  if (path.endsWith('.session') && path.startsWith('.wire.') && value) return '<mock-session>'
+  if (path.endsWith('.url') && value === context.stack.gateway) return '<gateway>'
+  if (/^\.wire\.\d+\.response\.error\.message$/.test(path)) return value.replaceAll(context.stack.upstream, '<upstream>')
+  if (path.endsWith('.contractList')) return { jsonText: JSON.parse(value) }
+  if (/(\.(number|order_number|external_number|zhibang_number|HTId|Htid|Title|b_f_sv_htid|b_f_sv_title|contract_number)$)|^\.wire\.\d+\..*(\.datas\.\d+\.val|\.source\.table\.rows\.\d+\.[13]|\.groups\.0\.fields\.[01]\.value)$|\.cells\.[A-Z]+\d+\.1$/.test(path)) {
+    return value.replace(/SO-\d{8}-\d{4,}/g, number => context.keys.lookup('number', number))
+  }
+  return value
 }

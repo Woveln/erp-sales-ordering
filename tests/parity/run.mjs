@@ -1,141 +1,193 @@
-// 黑盒差分运行器：同一场景在参照栈(A)与候选栈(B)顺序执行，归一化后逐项比对。
-// 退出码：0=全部一致；1=存在差异或运行错误；2=--inject-diff 负例模式下成功检出故意差异。
-//
-// 用法（仓库根目录）：
-//   node tests/parity/run.mjs                     # Rust 自对照（双侧同为参照二进制）
-//   node tests/parity/run.mjs --inject-diff       # 故意改一侧一个字段，验证检出能力（期望检出）
-//   node tests/parity/run.mjs --candidate-bin /path/to/go-binary --ref-bin target/debug/sales-ordering
-//   node tests/parity/run.mjs --only quote-basic,contract-write
-//   node tests/parity/run.mjs --no-legacy
-// 前置：cargo build（开单）+ cd web && npm ci && node build.mjs + Bridge 二进制（见 README）。
-import { join, resolve, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { writeFileSync } from 'node:fs'
-import { SCENARIOS, LEGACY_SCENARIOS, Client } from './scenarios.mjs'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { Stack, hashes, makeLegacyDb, root } from './stack.mjs'
+import { Client } from './client.mjs'
+import { digest, differences, dumpDb, normalize } from './normalize.mjs'
+import { targets, verifyMutations } from './mutations.mjs'
 import { ROUTES } from './routes.mjs'
-import { Normalizer, normalizeHttp } from './normalize.mjs'
-import { startStack, dumpDb, preflight, root } from './stack.mjs'
+import { scenarios } from './scenarios.mjs'
 
-function args(argv) {
-  const o = { _: [] }
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]
-    if (!a.startsWith('--')) { o._.push(a); continue }
-    const k = a.slice(2)
-    if (k === 'inject-diff' || k === 'no-legacy' || k === 'write-matrix' || k === 'keep-stack') o[k] = true
-    else o[k] = argv[++i]
-  }
-  return o
-}
-const opts = args(process.argv.slice(2))
-const refBin = resolve(opts['ref-bin'] ?? join(root, 'target/debug', process.platform === 'win32' ? 'sales-ordering.exe' : 'sales-ordering'))
-const candidateBin = resolve(opts['candidate-bin'] ?? refBin)
-const bridgeBin = resolve(opts['bridge-bin'] ?? process.env.MOCK_TEST_BRIDGE_BIN
-  ?? join(root, '..', 'zhibang-bridge', 'target/debug', process.platform === 'win32' ? 'zhibang-bridge.exe' : 'zhibang-bridge'))
-const only = opts.only ? new Set(opts.only.split(',')) : null
-const outPath = resolve(opts.out ?? '/tmp/opencode/parity-results.json')
+const baseline = '60670bafbef3ebb617911c816660537a56fd2b09'
+const runId = randomUUID()
+const abort = new AbortController()
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => abort.abort(new Error(signal)))
 
-function firstDiff(a, b, path = '') {
-  if (JSON.stringify(a) === JSON.stringify(b)) return null
-  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return `${path}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`
-  const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()
-  for (const k of keys) {
-    const d = firstDiff(a[k], b[k], path ? path + '.' + k : k)
-    if (d) return d
-  }
-  return path + ': (shape)'
-}
-
-async function runScenarioOnSide(scenario, stack, { inject = false } = {}) {
-  const normalizer = new Normalizer()
-  const client = new Client(stack)
-  if (inject) {
-    const orig = client.raw.bind(client)
-    client.raw = async (...a) => {
-      const r = await orig(...a)
-      if (r.body && typeof r.body === 'object' && typeof r.body.total_cents === 'number') r.body.total_cents += 1
-      return r
+function parse([mode, ...args]) {
+  assert.ok(['self', 'compare', 'diagnose'].includes(mode), '必须明确指定 self、diagnose 或 compare')
+  const options = { mode }
+  while (args.length) {
+    const flag = args.shift()
+    assert.match(flag, /^--(out|bridge-bin|only|no-legacy|write-matrix|candidate-bin|manifest|candidate-sha|mutations)$/)
+    const key = flag.slice(2)
+    assert.ok(!Object.hasOwn(options, key), `重复 ${flag}`)
+    if (['no-legacy', 'write-matrix', 'mutations'].includes(key)) options[key] = true
+    else {
+      const value = args.shift()
+      assert.ok(value?.trim() && !value.startsWith('-'), `缺值 ${flag}`)
+      options[key] = value
     }
   }
-  const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('场景超时 240s')), 240_000))
-  const result = await Promise.race([scenario.fn(client), timeout])
-  const [counters, lastAdd, lastDetail] = await Promise.all([
-    stack.mockState.counters(), stack.mockState.lastContractAdd(), stack.mockState.lastDetailSave(),
-  ])
-  return {
-    result: normalizer.value(result),
-    dbMain: dumpDb(normalizer, stack.mainDb),
-    dbMirror: dumpDb(normalizer, stack.mirrorDb),
-    mock: {
-      counters: normalizer.value(counters),
-      lastContractAdd: normalizer.value(lastAdd),
-      lastDetailSave: normalizer.value(lastDetail),
-    },
-  }
+  for (const key of ['candidate-bin', 'manifest', 'candidate-sha']) assert.equal(Boolean(options[key]), mode !== 'self', key)
+  if (options.mutations) assert.ok(mode !== 'compare' && !options.only && !options['no-legacy'] && !options['write-matrix'])
+  const names = options.mutations ? targets : options.only?.split(',') ?? Object.keys(scenarios)
+  assert.equal(new Set(names).size, names.length)
+  for (const name of names) assert.ok(Object.hasOwn(scenarios, name), `未知场景 ${name}`)
+  options.names = names.filter(name => !(options['no-legacy'] && scenarios[name].legacy))
+  assert.ok(options.names.length, '空场景集')
+  if (options['write-matrix']) assert.ok(!options.only && !options['no-legacy'] && mode === 'self')
+  return options
 }
 
-async function runGroup(label, scenarios, makeOpts) {
-  const results = []
-  console.log(`\n== ${label} ==`)
-  const A = await startStack({ label: label + '-ref', salesBin: refBin, refBin, bridgeBin, ...makeOpts })
-  const B = await startStack({ label: label + '-cand', salesBin: candidateBin, refBin, bridgeBin, ...makeOpts })
-  console.log(`A(参照) sales=${A.sales} dir=${A.dir}`)
-  console.log(`B(候选) sales=${B.sales} dir=${B.dir}`)
+function binary(path) {
+  const file = realpathSync(path)
+  assert.ok(statSync(file).isFile())
+  accessSync(file, constants.X_OK)
+  return { file, sha256: digest(readFileSync(file)) }
+}
+
+function preflight(options) {
+  execFileSync('git', ['diff', '--exit-code', '--quiet', baseline, '--', 'Cargo.toml', 'Cargo.lock', 'src', 'demo', 'migrations', 'mock', 'web'], { cwd: root })
+  const main = readFileSync(join(root, 'src/main.rs'), 'utf8').split('fn app_with_manuals(')[1].split('.route_layer(')[0]
+  const fulfillment = readFileSync(join(root, 'src/fulfillment.rs'), 'utf8').split('fn routes()')[1].split('\n}')[0]
+  const routes = main.split('.route(').slice(1).flatMap(section => {
+    const [, path, methods] = section.match(/^\s*"(.+?)",([\s\S]*)/)
+    return Array.from(methods.replace('fulfillment::routes()', fulfillment).matchAll(/\b(get|put|post|delete)\(/g), match => match[1].toUpperCase() + ' ' + path)
+  })
+  assert.deepEqual(routes.sort(), ROUTES.map(route => route.method + ' ' + route.path).sort())
+  const rust = binary(join(root, 'target/release/sales-ordering'))
+  const bridge = binary(options['bridge-bin'] ?? process.env.MOCK_TEST_BRIDGE_BIN ?? join(root, '../zhibang-bridge/target/debug/zhibang-bridge'))
+  accessSync(join(root, 'web/dist/index.html'))
+  let candidate = rust
+  if (options.mode !== 'self') {
+    candidate = binary(options['candidate-bin'])
+    assert.notEqual(candidate.sha256, rust.sha256)
+    const manifest = JSON.parse(readFileSync(options.manifest))
+    assert.match(options['candidate-sha'], /^[a-f0-9]{40}$/)
+    assert.equal(manifest.commit, options['candidate-sha'])
+    assert.equal(manifest.sha256, candidate.sha256)
+    assert.equal(manifest.baseline, baseline)
+    assert.equal(manifest.rustSha256, rust.sha256)
+    assert.equal(manifest.bridgeSha256, bridge.sha256)
+    if (options.mode === 'compare') {
+      assert.equal(manifest.origin, 'ci')
+      assert.match(manifest.ciRun, /^https:\/\/github\.com\/Woveln\/erp-sales-ordering\/actions\/runs\/\d+$/)
+    } else assert.equal(manifest.origin, 'local')
+    const build = execFileSync('go', ['version', '-m', candidate.file], { encoding: 'utf8', timeout: 10000 })
+    assert.match(build, /: go1\.(?:2[6-9]|[3-9]\d)\b/)
+    assert.match(build, /^\s*build\s+CGO_ENABLED=1$/m)
+    assert.match(build, /^\s*build\s+vcs.modified=false$/m)
+    assert.equal(build.match(/build\s+vcs.revision=(\w+)/)?.[1], manifest.commit)
+    assert.equal(build.match(/^\s*path\s+(\S+)$/m)?.[1], manifest.mainPackage)
+    assert.equal(manifest.mainPackage, 'github.com/Woveln/erp-sales-ordering/cmd/sales')
+    Object.assign(candidate, { build, manifest })
+  }
+  return { rust, bridge, candidate, baseline }
+}
+
+async function run(name, artifacts, hash, dir, mutations) {
+  const scenario = scenarios[name]
+  const plan = Array.from({ length: 20 }, () => randomUUID())
+  const start = Date.now()
+  const legacy = scenario.legacy ? join(dir, 'v17.sqlite') : null
+  if (legacy) makeLegacyDb(legacy, hash.customer)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error('场景超时')), 120000)
+  const signal = AbortSignal.any([controller.signal, abort.signal])
+  const stacks = []
+  const result = { name, ok: false, sides: {} }
+  let client, side, raw
   try {
-    for (const scenario of scenarios) {
-      if (only && !only.has(scenario.name)) continue
-      const t0 = Date.now()
-      let ra, rb, err = null
-      try { ra = await runScenarioOnSide(scenario, A) } catch (e) { err = 'A: ' + e.stack.split('\n').slice(0, 3).join(' | ') }
-      if (!err) {
-        try { rb = await runScenarioOnSide(scenario, B, { inject: !!opts['inject-diff'] }) } catch (e) { err = 'B: ' + e.message }
-      }
-      const ms = Date.now() - t0
-      if (err) { results.push({ name: scenario.name, ok: false, error: err, ms }); console.log(`FAIL ${scenario.name} (${ms}ms) ${err}`); continue }
-      const diffs = []
-      for (const part of ['result', 'dbMain', 'dbMirror', 'mock']) {
-        const d = firstDiff(ra[part], rb[part], part)
-        if (d) diffs.push(d)
-      }
-      const ok = diffs.length === 0
-      results.push({ name: scenario.name, ok, ms, diffs: diffs.slice(0, 5) })
-      console.log(`${ok ? 'PASS' : 'FAIL'} ${scenario.name} (${ms}ms)${ok ? '' : '\n  ' + diffs.slice(0, 3).join('\n  ')}`)
+    const observations = []
+    for (side of ['A', 'B']) {
+      const bin = side === 'A' ? artifacts.rust.file : artifacts.candidate.file
+      const stack = new Stack({ role: 'admin', ...scenario, dir: join(dir, name + side), signal, legacy, bin,
+        ref: artifacts.rust.file, bridgeBin: artifacts.bridge.file, hash })
+      stacks.push(stack)
+      client = new Client(stack, plan, start)
+      result.sides[side] = { processes: stack.processes, coverage: client.coverage, evidence: client.evidence }
+      if (legacy) client.before = dumpDb(legacy)
+      await stack.boot()
+      await scenario.fn(client)
+      signal.throwIfAborted()
+      client.step = 'final'
+      raw = client.finish()
+      observations.push(normalize(raw, client))
     }
+    const counts = { http: 0, requests: 0, wire: 0, db: 0, coverage: 0 }
+    result.comparison = { counts, paths: [] }
+    for (const diff of differences(...observations)) {
+      counts[diff.path.split('.')[0]]++
+      if (result.comparison.paths.length < 200) {
+        const entry = { path: diff.path }
+        if (diff.missing) entry.missing = diff.missing
+        else if (!/password|session|cookie|token/i.test(diff.path) && (diff.path.match(/^http\.(staff|customer|local)(kind|invalid)\.body$/) || (typeof diff.left !== 'object' && typeof diff.right !== 'object'))) {
+          entry.left = JSON.stringify(diff.left).slice(0, 200)
+          entry.right = JSON.stringify(diff.right).slice(0, 200)
+        }
+        result.comparison.paths.push(entry)
+      }
+    }
+    if (result.comparison.paths.length) throw new Error('首差 ' + JSON.stringify(result.comparison.paths[0]))
+    if (mutations) result.detections = verifyMutations(name, observations[0], raw, client)
+    result.ok = true
+  } catch (error) {
+    result.error = `${side ?? 'compare'} ${client?.step ?? 'boot'} ${error.stack.slice(0, 800)}`
   } finally {
-    if (!opts['keep-stack']) { A.stop(); B.stop() }
+    clearTimeout(timer)
+    for (const stack of stacks.reverse()) await stack.stop().catch(error => { result.ok = false; result.cleanup = error.message })
+    controller.abort()
   }
-  return results
+  console.log(result.ok ? 'PASS' : 'FAIL', name, result.error ?? '', result.cleanup ?? '')
+  return result
 }
 
-preflight({ salesBin: candidateBin, refBin, bridgeBin })
-const all = []
-all.push(...await runGroup('main', SCENARIOS, {}))
-if (!opts['no-legacy']) all.push(...await runGroup('legacy', LEGACY_SCENARIOS, { legacyUntil: 17 }))
+function matrix(results) {
+  return ROUTES.map(route => {
+    const hits = results.filter(result => result.ok).flatMap(result => result.sides.A.coverage.filter(hit => hit.method === route.method && hit.path === route.path)
+      .map(hit => ({ ...hit, scenario: result.name })))
+    const states = filter => [...new Set(hits.filter(filter).map(hit => `${hit.actor}/${hit.status}`))]
+    return { ...route, probes: states(hit => hit.scenario === 'unauth-probe'),
+      success: states(hit => hit.scenario !== 'unauth-probe' && hit.status < 300),
+      denied: states(hit => hit.scenario !== 'unauth-probe' && hit.status >= 400 && hit.status < 500),
+      errors: states(hit => hit.status >= 500) }
+  })
+}
 
-const failed = all.filter(r => !r.ok)
-const matrix = ROUTES.map(r => ({
-  ...r, level: r.coveredBy && all.some(s => s.name === r.coveredBy) ? '场景' : '探针',
-}))
-const summary = {
-  refBin, candidateBin, bridgeBin, selfCompare: candidateBin === refBin, injectDiff: !!opts['inject-diff'],
-  total: all.length, passed: all.filter(r => r.ok).length, failed: failed.map(f => f.name),
-  results: all, routesTotal: ROUTES.length,
-  routesByScenario: matrix.filter(m => m.level === '场景').length,
+function writeMatrix(report) {
+  const lines = ['# 本地 Rust 自对照', '', `运行 ${report.runId}，${report.matrix.length} 条方法及路径。— 表示该列未验证。`, '',
+    '|方法和路径|匿名探针|成功|拒绝或无效输入|基线异常|', '|---|---|---|---|---|']
+  for (const row of report.matrix) lines.push(`|${row.method} \`${row.path}\`|` + [row.probes, row.success, row.denied, row.errors].map(values => values.join(' ') || '—').join('|') + '|')
+  writeFileSync(join(root, 'tests/parity/COVERAGE.md'), lines.join('\n') + '\n')
 }
-writeFileSync(outPath, JSON.stringify(summary, null, 2))
-if (opts['write-matrix']) {
-  const lines = ['# 覆盖矩阵（由 run.mjs --write-matrix 生成，勿手改）', '',
-    `基线路由 ${matrix.length} 条；场景级 ${summary.routesByScenario} 条；其余由未登录探针逐条比对（状态码+归一化体）。`, '',
-    '| 方法 | 路径 | guard | 覆盖场景 | 级别 |', '|---|---|---|---|---|']
-  for (const m of matrix) lines.push(`| ${m.method} | \`${m.path}\` | ${m.guard} | ${m.coveredBy ?? '-'} | ${m.level} |`)
-  lines.push('', '## 场景清单', '', ...all.map(s => `- ${s.ok ? 'PASS' : 'FAIL'} \`${s.name}\``))
-  writeFileSync(join(dirname(fileURLToPath(import.meta.url)), 'COVERAGE.md'), lines.join('\n') + '\n')
-  console.log('已写 COVERAGE.md')
+
+async function main() {
+  const options = parse(process.argv.slice(2))
+  const output = resolve(options.out ?? join(root, `target/parity-${runId}.json`))
+  const report = { runId, mode: options.mode, ok: false, fullComparison: false, results: [] }
+  const save = flag => writeFileSync(output, JSON.stringify(report, null, 2), { flag, mode: 0o600 })
+  save('wx')
+  report.artifacts = preflight(options)
+  const dir = mkdtempSync(join(root, 'target/parity-'))
+  try {
+    const hash = hashes(report.artifacts.rust.file, dir)
+    for (const name of options.names) {
+      abort.signal.throwIfAborted()
+      report.results.push(await run(name, report.artifacts, hash, dir, options.mutations))
+      save('w')
+    }
+    for (const artifact of [report.artifacts.rust, report.artifacts.bridge, report.artifacts.candidate]) assert.equal(binary(artifact.file).sha256, artifact.sha256)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+  abort.signal.throwIfAborted()
+  report.matrix = matrix(report.results)
+  report.ok = report.results.every(result => result.ok)
+  report.fullComparison = report.ok && options.mode === 'compare' && !options.only && !options['no-legacy']
+  if (report.ok && options['write-matrix']) writeMatrix(report)
+  save('w')
+  console.log(options.mode, report.results.filter(result => result.ok).length + '/' + report.results.length, output)
+  if (!report.ok) process.exitCode = 1
 }
-console.log(`\n合计 ${summary.passed}/${summary.total} 通过；结果：${outPath}`)
-if (opts['inject-diff']) {
-  const detected = failed.length > 0
-  console.log(detected ? '故意差异已检出（检出能力 OK）' : '!! 故意差异未被检出，检出器失效')
-  process.exit(detected ? 2 : 1)
-}
-process.exit(failed.length ? 1 : 0)
+
+main().catch(error => { console.error(error); process.exitCode = 1 })
