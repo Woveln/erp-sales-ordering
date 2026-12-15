@@ -2434,3 +2434,125 @@ test('合并页 Tab 渲染匹配的 aria-controls 面板；运费跳转带坐标
   assert.match(seeded, /档案不可用（2）/)
   assert.doesNotMatch(seeded, /批量导入/)
 })
+
+test('收货地址选择器展示真实联系信息、三态默认和可留空入口', () => {
+  const html = ui.renderShippingAddressPicker({ status: { state: 'optional' } })
+  assert.match(html, /不使用客户地址（留空）/)
+  assert.match(html, /<input type="radio" name="[^"]+" checked="" value=""/)
+  assert.match(html, /合成收件人甲/)
+  assert.match(html, /手机.*13800000000/)
+  assert.match(html, /合成省合成市合成路 1 号/)
+  assert.match(html, /邮编.*000000/)
+  assert.match(html, /class="badge approved">默认/)
+  assert.match(html, /合成收件人乙/)
+  assert.match(html, /电话.*0512-00000000/)
+  assert.match(html, /本次不填写收货地址，不调用智邦地址写入或清除/)
+
+  const unknown = ui.renderShippingAddressPicker({
+    addresses: [{
+      address_id: 'sa_003', address_version: 'v1_003', is_default: null, recipient: '合成收件人丙',
+      mobile: null, phone: null, address: '合成省合成市合成路 3 号', postal_code: null,
+    }],
+    status: { state: 'optional' },
+  })
+  assert.match(unknown, /默认状态未知/)
+  assert.match(unknown, /未登记电话/)
+  assert.doesNotMatch(unknown, /class="badge approved">默认/)
+})
+
+test('收货地址只读能力与历史信息提示不暗示自动写入', () => {
+  const readOnly = ui.renderShippingAddressPicker({
+    writeEnabled: false, status: { state: 'optional', notice: '' },
+  })
+  assert.match(readOnly, /当前仅可读取客户地址，暂不能自动写入智邦合同/)
+  assert.match(readOnly, /可留空开单/)
+  assert.match(readOnly, /稍后在智邦合同修改中补录/)
+
+  const selected = ui.renderShippingAddressPicker({
+    writeEnabled: false,
+    selection: { address_id: 'sa_001', address_version: 'v1_001' },
+    status: { state: 'read_only', selected: true, notice: '当前仅可读取客户地址，暂不能自动写入智邦合同。' },
+  })
+  assert.match(selected, /本单已选/)
+  assert.match(selected, /暂不可自动写入/)
+  assert.match(selected, /改用留空/)
+
+  const history = ui.renderShippingAddressPicker({
+    status: { state: 'optional', notice: '' },
+    historical: { recipient: '旧收件人', mobile: '', phone: '0512-1', address: '旧通讯地址', postal_code: '000000' },
+  })
+  assert.match(history, /历史收货信息（仅供核对，不会自动套用）/)
+  assert.match(history, /旧收件人/)
+  assert.match(history, /旧通讯地址/)
+  assert.match(history, /0512-1/)
+})
+
+test('收货地址状态面板保留单号与只读核对，客户视角不暴露原因与内部提示', () => {
+  const view = {
+    shipping_status: 'pending_verification', shipping_reason: 'content_mismatch',
+    shipping_actions: ['reconcile'], shipping_revision: 3,
+  }
+  const staff = ui.renderShippingStatusPanel({ view, staff: true })
+  assert.match(staff, /合同已创建，收货地址待核对/)
+  assert.match(staff, /订单号 (?:<!-- -->)?SO-SHIP-0001/)
+  assert.match(staff, /只读核对收货地址/)
+  assert.match(staff, /不会自动覆盖/)
+  assert.doesNotMatch(staff, /审批锁定|重新提交/)
+
+  const customer = ui.renderShippingStatusPanel({ view, staff: false })
+  assert.match(customer, /合同已创建，收货地址待核对/)
+  assert.match(customer, /无需重复下单/)
+  assert.doesNotMatch(customer, /只读核对收货地址|content_mismatch|智邦|覆盖/)
+
+  const conflict = ui.renderShippingStatusPanel({
+    view: { shipping_status: 'conflict', shipping_reason: 'content_mismatch',
+      shipping_actions: ['reconcile'], shipping_revision: 4 },
+    staff: true,
+  })
+  assert.match(conflict, /收货地址冲突，请人工核对/)
+  assert.match(conflict, /部分人工填写/)
+  assert.match(conflict, /不会覆盖/)
+  assert.match(conflict, /订单号 (?:<!-- -->)?SO-SHIP-0001/)
+
+  const noRevision = ui.renderShippingStatusPanel({
+    view: { shipping_status: 'conflict', shipping_reason: 'content_mismatch',
+      shipping_actions: ['reconcile'], shipping_revision: null },
+    staff: true,
+  })
+  assert.doesNotMatch(noRevision, /只读核对收货地址/)
+
+  const verified = ui.renderShippingStatusText({
+    view: { shipping_status: 'verified', shipping_reason: 'verified' }, staff: true,
+  })
+  assert.match(verified, /收货地址已核对/)
+  const customerVerified = ui.renderShippingStatusText({
+    view: { shipping_status: 'verified', shipping_reason: 'verified' }, staff: false,
+  })
+  assert.match(customerVerified, /收货地址已核对/)
+  assert.doesNotMatch(customerVerified, /verified/)
+
+  const nested = ui.renderShippingStatusPanel({
+    view: { order: { shipping_status: 'pending_verification', shipping_reason: 'set_unknown',
+      shipping_actions: [], shipping_revision: null } },
+    staff: true,
+  })
+  assert.match(nested, /合同已创建，收货地址待核对/)
+  assert.match(nested, /订单号 (?:<!-- -->)?SO-SHIP-0001/)
+  assert.doesNotMatch(nested, /只读核对收货地址/)
+})
+
+test('订单列表和详情接入收货状态、只读核对及防重复新增入口', () => {
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  assert.match(source, /shippingStatusMeta\(row, \{ staff \}\)/)
+  assert.match(source, /shippingReconcilePath\(order\.id\)/)
+  assert.match(source, /colSpan=\{staff \? 11 : 9\}/)
+  assert.match(source, /<ShippingStatusPanel meta=\{shippingMeta\}/)
+  assert.match(source, /shippingContractCreated && !order\.contract_submitted/)
+  assert.match(source, /\(shippingContractCreated && !order\.contract_submitted\)/)
+  assert.match(source, /\['pending_verification', 'conflict'\]\.includes\(shippingMeta\.status\)/)
+  assert.match(source, /can_delete && !shippingContractCreated/)
+  assert.match(source, /const canDeleteOrder = can_delete && !shippingContractCreated/)
+  assert.match(source, /cache: 'no-store'/)
+  assert.match(source, /shipping_selection: shippingBody\.shipping_selection \?\? null/)
+  assert.match(source, /shipping_selection: delivery \? normalizeShippingSelection\(shipping\.selection\) : null/)
+})

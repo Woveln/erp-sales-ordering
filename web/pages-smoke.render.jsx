@@ -23,6 +23,8 @@ import { createPolicyActionGuard, createPolicyState, diffPolicy, persistedRebate
 import { ManualTermsSummary } from './src/manual-summary.jsx'
 import { OrderEntryHelp } from './src/order-entry-help.jsx'
 import { HelpManual, ManualContent, ManualImagePreview } from './src/help-manual.jsx'
+import { ShippingAddressPicker, ShippingStatusPanel, ShippingStatusText } from './src/shipping-address.jsx'
+import { shippingStatusMeta } from './src/shipping-selection.js'
 
 export const renderHelpManual = (identity, initialTopicId, catalog) => renderToString(<ManualContent
   identity={identity} initialTopicId={initialTopicId} catalog={catalog} />)
@@ -37,6 +39,28 @@ export const renderOrderSnapshotLines = (snapshot, staff = true) => renderToStri
 export const renderOrderEntryHelp = () => renderToString(<OrderEntryHelp onClose={() => {}} />)
 export const renderCompactManualSummary = () => renderToString(<ManualTermsSummary compact
   value={{ prices: [{ product_id: 1, price_cents: 100 }], gifts: [], reason: '演示调整' }} onChange={() => {}} />)
+
+const shippingSampleAddresses = [
+  { address_id: 'sa_001', address_version: 'v1_001', is_default: true, recipient: '合成收件人甲',
+    mobile: '13800000000', phone: null, address: '合成省合成市合成路 1 号', postal_code: '000000' },
+  { address_id: 'sa_002', address_version: 'v1_002', is_default: false, recipient: '合成收件人乙',
+    mobile: null, phone: '0512-00000000', address: '合成省合成市合成路 2 号', postal_code: '000001' },
+]
+
+export function renderShippingAddressPicker({ addresses = shippingSampleAddresses, selection = null,
+  writeEnabled = true, status = {}, historical = null } = {}) {
+  return renderToString(<ShippingAddressPicker addresses={addresses} selection={selection}
+    status={status} writeEnabled={writeEnabled} historical={historical} />)
+}
+
+export function renderShippingStatusPanel({ view, staff = true, orderNumber = 'SO-SHIP-0001', busy = false } = {}) {
+  return renderToString(<ShippingStatusPanel meta={shippingStatusMeta(view, { staff })}
+    orderNumber={orderNumber} busy={busy} onReconcile={() => {}} />)
+}
+
+export function renderShippingStatusText({ view, staff = true } = {}) {
+  return renderToString(<ShippingStatusText meta={shippingStatusMeta(view, { staff })} />)
+}
 import { FreightManagement } from './src/freight-management.jsx'
 import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog, GiftAllDialog, LoadError } from './src/rebate-gift-rules.jsx'
 // 拆分纯函数供单测直接断言；显式 re-export 防止 esbuild tree-shake 掉未在页面里使用的导入。
