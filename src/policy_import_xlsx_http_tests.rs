@@ -160,7 +160,7 @@ async fn xlsx_formats_preview_actual_impacts_and_reject_time_without_writes() {
         }
         sheet.write_string(6, 0, "禾川商贸（演示）").unwrap();
         sheet.write_string(6, 1, "荞麦窝窝头").unwrap();
-        sheet.write_string(6, 2, "全部单位").unwrap();
+        sheet.write_string(6, 2, "箱").unwrap();
         if let Some(format) = rebate {
             sheet
                 .write_number_with_format(6, 4, 0.25, &Format::new().set_num_format(format))
@@ -177,7 +177,7 @@ async fn xlsx_formats_preview_actual_impacts_and_reject_time_without_writes() {
         if error_column.is_some() {
             sheet.write_string(1, 0, "禾川商贸（演示）").unwrap();
             sheet.write_string(1, 1, "荞麦窝窝头").unwrap();
-            sheet.write_string(1, 2, "全部单位").unwrap();
+            sheet.write_string(1, 2, "箱").unwrap();
             sheet.write_number(1, 8, 0).unwrap();
         }
         let bytes = workbook.save_to_buffer().unwrap();

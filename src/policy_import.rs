@@ -19,7 +19,9 @@ use std::{
 
 #[path = "policy_import_batch.rs"]
 mod batch;
-pub(super) use batch::{batch_status, close_batch, confirm, preview, template};
+pub(super) use batch::{
+    batch_status, close_batch, confirm, preview, sign_preview, template, verify_preview,
+};
 #[path = "policy_import_xlsx.rs"]
 mod xlsx;
 pub(super) use xlsx::{parse_xlsx, template_xlsx};

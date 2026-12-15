@@ -315,6 +315,15 @@ fn hex_digest(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
 }
 
+pub(crate) fn sign_preview(payload: &[u8]) -> String {
+    hex(hmac::sign(&PREVIEW_KEY, payload).as_ref())
+}
+
+pub(crate) fn verify_preview(payload: &[u8], token: &str) -> Result<()> {
+    hmac::verify(&PREVIEW_KEY, payload, &parse_token(token)?)
+        .map_err(|_| Error::conflict("预检后数据已发生变化，请重新预检"))
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut output = String::with_capacity(bytes.len() * 2);
@@ -422,7 +431,7 @@ pub(crate) async fn preview(
     };
     let mut body = serde_json::to_value(&plan)?;
     let token = preview_payload(&plan, &context, snapshot.as_deref())?
-        .map(|payload| hex(hmac::sign(&PREVIEW_KEY, &payload).as_ref()));
+        .map(|payload| sign_preview(&payload));
     body["preview_token"] = json!(token);
     body["actor"] = json!(identity.username);
     body["kind"] = json!(kind);
@@ -987,9 +996,10 @@ async fn describe_change<'a>(
             impact.customer_id = Some(rule.customer_id);
             impact.product_id = Some(rule.product_id);
             impact.version = current.revision;
-            impact.new_state = json!({"unit_cents": rule.unit_cents});
+            impact.unit_id = Some(rule.unit_id);
+            impact.new_state = json!({"unit_id":rule.unit_id,"unit_cents": rule.unit_cents});
             if let Some(unit_cents) = current.unit_cents {
-                impact.old_state = Some(json!({"unit_cents": unit_cents}));
+                impact.old_state = Some(json!({"unit_id":rule.unit_id,"unit_cents": unit_cents}));
                 impact.action = if unit_cents == rule.unit_cents {
                     Action::Unchanged
                 } else {

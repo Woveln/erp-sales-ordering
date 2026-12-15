@@ -227,7 +227,7 @@ async fn confirmed_default_and_dictionary_gift_units_quote_with_the_selected_uni
         assert_eq!(quote["lines"][1]["unit_id"], gift_id);
         assert_eq!(quote["lines"][1]["quantity"], 2);
         assert_eq!(quote["lines"][1]["gift"], true);
-        assert_eq!(quote["freight_cents"], 600);
+        assert_eq!(quote["freight_cents"], if dictionary { 500 } else { 600 });
     }
 }
 
@@ -258,7 +258,7 @@ async fn lost_gift_dictionary_rejects_confirmation_and_retained_fixed_unit() {
 }
 
 #[tokio::test]
-async fn template_merges_matching_freight_and_creates_independent_units_once() {
+async fn template_creates_independent_freight_units_once() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
     let (router, cookie, auth) = router_for(&db, catalog()).await;
@@ -276,7 +276,7 @@ async fn template_merges_matching_freight_and_creates_independent_units_once() {
     let template = std::str::from_utf8(&body).unwrap();
     assert!(template.starts_with(&format!("\u{feff}{HEADER}\r\n")));
     let checked = inspect(&router, &cookie, template, false).await;
-    assert_eq!(checked["count"], 5);
+    assert_eq!(checked["count"], 6);
     assert_eq!(checked["row_count"], 3);
     assert_eq!(checked["issues"], json!([]));
     assert_eq!(
@@ -294,16 +294,26 @@ async fn template_merges_matching_freight_and_creates_independent_units_once() {
     assert_eq!(impacts[2]["new_tiers"][0]["buy_unit_name"], "包");
     assert_eq!(impacts[2]["new_tiers"][1]["gift_unit_name"], "件");
     assert_eq!(impacts[3]["kind"], "freight");
-    assert_eq!(impacts[3]["lines"], json!([2, 3]));
-    assert_eq!(impacts[3]["new_state"], json!({"unit_cents":50}));
-    assert_eq!(impacts[4]["new_state"], json!({"unit_cents":0}));
+    assert_eq!(impacts[3]["lines"], json!([2]));
+    assert_eq!(
+        impacts[3]["new_state"],
+        json!({"unit_id":11,"unit_cents":50})
+    );
+    assert_eq!(
+        impacts[4]["new_state"],
+        json!({"unit_id":12,"unit_cents":150})
+    );
+    assert_eq!(
+        impacts[5]["new_state"],
+        json!({"unit_id":11,"unit_cents":0})
+    );
     assert_eq!(counts(&db).await, (0, 0, 0, 0));
     assert_eq!(freight_versions(&db).await, 0);
 
     let submit = confirm_body(template, &checked, false);
     let (status, receipt) = apply(&router, &cookie, &submit).await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
-    assert_eq!(receipt["created"], 5);
+    assert_eq!(receipt["created"], 6);
     let id = submit["batch_id"].as_str().unwrap();
     assert_eq!(
         get_receipt(&router, &cookie, COMBINED_PATH, id).await.1,
@@ -316,11 +326,12 @@ async fn template_merges_matching_freight_and_creates_independent_units_once() {
         audit,
         [
             (1, None, 50, TEST_ADMIN.to_owned(), id.to_owned()),
+            (1, None, 150, TEST_ADMIN.to_owned(), id.to_owned()),
             (2, None, 0, TEST_ADMIN.to_owned(), id.to_owned()),
         ]
     );
     let unchanged = inspect(&router, &cookie, template, false).await;
-    assert_eq!(unchanged["unchanged"], 5);
+    assert_eq!(unchanged["unchanged"], 6);
     assert_eq!(
         apply(&router, &cookie, &confirm_body(template, &unchanged, false))
             .await
@@ -328,7 +339,7 @@ async fn template_merges_matching_freight_and_creates_independent_units_once() {
         StatusCode::OK
     );
     assert_eq!(counts(&db).await, (2, 1, 3, 2));
-    assert_eq!(freight_versions(&db).await, 2);
+    assert_eq!(freight_versions(&db).await, 3);
 }
 
 #[tokio::test]
@@ -339,7 +350,7 @@ async fn conflicts_report_physical_rows_and_independent_fields() {
     let csv = csv(&[
         PACK,
         &[],
-        &[(0, "模拟甲"), (1, "模拟点心"), (2, "件"), (8, "0.60")],
+        &[(0, "模拟甲"), (1, "模拟点心"), (2, "包"), (8, "0.60")],
         PACK,
         &[
             (0, "同名"),
@@ -665,7 +676,7 @@ async fn failed_receipt_insert_rolls_back_all_three_changes_and_retry_is_recover
     assert_eq!(counts(&db).await, (0, 0, 0, 0));
     assert_eq!(freight_versions(&db).await, 0);
     assert_eq!(
-        freight::current_unit_cents(&mut db.acquire().await.unwrap(), 1, 1)
+        freight::latest_revision(&mut db.acquire().await.unwrap(), 1, 1, 11)
             .await
             .unwrap(),
         None
@@ -681,7 +692,7 @@ async fn failed_receipt_insert_rolls_back_all_three_changes_and_retry_is_recover
     let committed = apply(&router, &cookie, &submit).await;
     assert_eq!(committed.0, StatusCode::OK, "{}", committed.1);
     assert_eq!(counts(&db).await, (2, 1, 3, 1));
-    assert_eq!(freight_versions(&db).await, 1);
+    assert_eq!(freight_versions(&db).await, 2);
     db.close().await;
 
     let reopened = file.connect().await;
@@ -704,7 +715,7 @@ async fn freight_revision_and_overwrite_option_fence_concurrent_confirms() {
     let db = file.connect().await;
     sqlx::migrate!().run(&db).await.unwrap();
     let (router, cookie, _) = router_for(&db, catalog()).await;
-    sqlx::query("INSERT INTO customer_product_freight VALUES(1,1,25)")
+    sqlx::query("INSERT INTO customer_product_freight VALUES(1,1,11,25)")
         .execute(&db)
         .await
         .unwrap();
@@ -742,7 +753,7 @@ async fn freight_revision_and_overwrite_option_fence_concurrent_confirms() {
         concurrent.0 == StatusCode::CONFLICT
     );
     assert_eq!(counts(&db).await, (2, 1, 3, 4));
-    assert_eq!(freight_versions(&db).await, 4);
+    assert_eq!(freight_versions(&db).await, 5);
     for (submit, response) in [(&first, committed), (&second, concurrent)] {
         assert_eq!(response.1["batch_id"], submit["batch_id"]);
         assert_eq!(

@@ -364,7 +364,7 @@ async fn xlsx_import_enforces_accounts_permissions_limits_and_existing_preview()
     }
     sheet.write_string(2, 0, "禾川商贸（演示）").unwrap();
     sheet.write_string(2, 1, "荞麦窝窝头").unwrap();
-    sheet.write_string(2, 2, "全部单位").unwrap();
+    sheet.write_string(2, 2, "箱").unwrap();
     sheet.write_number(2, 8, 0).unwrap();
     let valid = workbook.save_to_buffer().unwrap();
     for (bytes, expected, message) in [

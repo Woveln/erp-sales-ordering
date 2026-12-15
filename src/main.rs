@@ -2012,7 +2012,7 @@ async fn calculate_with_history(
         };
         let (unit_cents, freight_source) = if let Some(unit) = manual_unit {
             (unit, "manual")
-        } else if let Some(unit) = freight_rates.get(&item.product_id).copied() {
+        } else if let Some(unit) = freight_rates.get(&(item.product_id, sale.unit_id)).copied() {
             (unit, "rule")
         } else {
             (0, "none")
@@ -2112,16 +2112,10 @@ async fn calculate_with_history(
                     line.storage_location.clone_from(&item.storage_location);
                     line.outbound_method.clone_from(&item.outbound_method);
                     line.note = format!("搭赠｜{}", rule.label);
-                    line.freight_source = if freight_rates.contains_key(&rule.gift_product_id) {
-                        "rule".into()
-                    } else {
-                        "none".into()
-                    };
-                    line.freight_cents = freight_rates
-                        .get(&rule.gift_product_id)
-                        .copied()
-                        .unwrap_or(0)
-                        * segment_quantity;
+                    if let Some(rate) = freight_rates.get(&(line.product_id, line.unit_id)) {
+                        line.freight_source = "rule".into();
+                        line.freight_cents = rate * segment_quantity;
+                    }
                     gift_lines.push(line);
                 }
             }
@@ -2559,19 +2553,11 @@ async fn create(
     .await
 }
 
-/// 需要留痕的手填运费行：(product_id, unit_cents, quantity)，在订单事务内写库。
-fn manual_freight_entries(snapshot: &Snapshot) -> Vec<(i64, i64, i64)> {
+fn manual_freight_entries(snapshot: &Snapshot) -> Vec<&Line> {
     snapshot
         .lines
         .iter()
         .filter(|line| line.freight_source == "manual")
-        .map(|line| {
-            (
-                line.product_id,
-                line.freight_unit_cents.unwrap_or(0),
-                line.quantity,
-            )
-        })
         .collect()
 }
 
@@ -3796,7 +3782,7 @@ fn app_with_manuals(state: AppState, web: PathBuf, manuals: manual::Manuals) -> 
             post(freight::import_confirm),
         )
         .route(
-            "/api/admin/freight/{customer_id}/{product_id}",
+            "/api/admin/freight/{customer_id}/{product_id}/{unit_id}",
             axum::routing::put(freight::save).delete(freight::remove),
         )
         .route(

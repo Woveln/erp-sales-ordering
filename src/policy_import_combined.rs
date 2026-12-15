@@ -109,7 +109,7 @@ pub(super) fn template_csv() -> String {
             "10",
             "2",
             "件",
-            "0.50",
+            "1.50",
         ],
         ["模拟乙", "模拟点心", "包", "", "", "", "", "", "0"],
     ] {
@@ -592,6 +592,7 @@ struct GiftDraft {
 pub(super) struct FreightSave {
     pub(super) customer_id: i64,
     pub(super) product_id: i64,
+    pub(super) unit_id: i64,
     pub(super) unit_cents: i64,
     previous_revision: Option<i64>,
 }
@@ -609,17 +610,24 @@ impl FreightSave {
         actor: &str,
         batch_id: &str,
     ) -> Result<i64> {
-        freight::upsert_unit_cents(conn, self.customer_id, self.product_id, self.unit_cents)
-            .await?;
+        freight::upsert_unit_cents(
+            conn,
+            self.customer_id,
+            self.product_id,
+            self.unit_id,
+            self.unit_cents,
+        )
+        .await?;
         Ok(sqlx::query_scalar(
             "UPDATE customer_product_freight_audit SET actor=?, batch_id=?
-             WHERE id=(SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=?)
+             WHERE id=(SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=? AND unit_id=?)
                    AND id > ? RETURNING id",
         )
         .bind(actor)
         .bind(batch_id)
         .bind(self.customer_id)
         .bind(self.product_id)
+        .bind(self.unit_id)
         .bind(self.previous_revision.unwrap_or_default())
         .fetch_one(conn)
         .await?)
@@ -649,7 +657,7 @@ type RebateCoordinate = (
 struct Drafts {
     rebates: BTreeMap<RebateCoordinate, (u64, RebateDraft)>,
     gifts: BTreeMap<ProductCoordinate, Vec<GiftDraft>>,
-    freights: BTreeMap<(i64, i64), (Vec<u64>, i64)>,
+    freights: BTreeMap<(i64, i64, i64), (Vec<u64>, i64)>,
 }
 
 impl Drafts {
@@ -792,7 +800,22 @@ impl Drafts {
         };
         let freight = if has_freight {
             let cents = validation.check(FREIGHT, row.amount(FREIGHT, COLUMNS[FREIGHT], 1_000_000));
-            customer_id.zip(product_id).zip(cents)
+            let unit_id = units
+                .sale_unit
+                .and_then(|unit| unit.id)
+                .filter(|id| *id > 0);
+            if units.sale_unit.is_some() && unit_id.is_none() {
+                validation.issue(
+                    Some(SALE_UNIT),
+                    "unit_required",
+                    "运费须指定具体销售单位，不能使用全部单位",
+                );
+            }
+            customer_id
+                .zip(product_id)
+                .zip(unit_id)
+                .map(|((customer, product), unit)| (customer, product, unit))
+                .zip(cents)
         } else {
             None
         };
@@ -841,10 +864,7 @@ impl Drafts {
                     line,
                     FREIGHT,
                     "freight_conflict",
-                    &format!(
-                        "运费由同一客户商品的所有单位共用，金额与第 {} 行不一致",
-                        lines[0]
-                    ),
+                    &format!("同一客户、商品和销售单位的运费与第 {} 行不一致", lines[0]),
                 ));
             }
         }
@@ -1208,15 +1228,16 @@ pub(super) async fn build_plan<'a>(
             plan.record_unified_change(impact, rule, revision, overwrite, column);
         }
     }
-    for ((customer_id, product_id), (lines, unit_cents)) in drafts.freights {
+    for ((customer_id, product_id, unit_id), (lines, unit_cents)) in drafts.freights {
         let current = CurrentFreight {
-            unit_cents: freight::current_unit_cents(conn, customer_id, product_id).await?,
-            revision: sqlx::query_scalar("SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=?")
-                .bind(customer_id).bind(product_id).fetch_one(&mut *conn).await?,
+            unit_cents: sqlx::query_scalar("SELECT unit_cents FROM customer_product_freight WHERE customer_id=? AND product_id=? AND unit_id=?")
+                .bind(customer_id).bind(product_id).bind(unit_id).fetch_optional(&mut *conn).await?,
+            revision: freight::latest_revision(conn,customer_id,product_id,unit_id).await?,
         };
         let rule = Rule::Freight(FreightSave {
             customer_id,
             product_id,
+            unit_id,
             unit_cents,
             previous_revision: current.revision,
         });

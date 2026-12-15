@@ -663,16 +663,20 @@ test('customer-product freight is frozen at order creation and written to the co
   skip: skipCatalogRun,
 }, async () => {
   const session = async (username, password) => {
-    const login = await ok(sales, '/api/auth/login', { username, password })
+    const login = await ok(mirrorSales, '/api/auth/login', { username, password })
     return { Cookie: login.headers['set-cookie'][0].split(';')[0] }
   }
   const [staff, customer] = await Promise.all([
     session('mock', 'mock-password'), session('customer', 'mock-sales-customer'),
   ])
-  const api = (path, data) => ok(sales, '/api' + path, data, staff).then(result => result.body)
-  const writeRate = (product, unit_cents) =>
-    http(sales, `/api/admin/freight/1/${product}`, { unit_cents }, staff, 'PUT')
-  const removeRate = product => http(sales, `/api/admin/freight/1/${product}`, undefined, staff, 'DELETE')
+  const api = (path, data) => ok(mirrorSales, '/api' + path, data, staff).then(result => result.body)
+  const revisions = new Map()
+  const writeRate = async (product, unit_cents, unit = product + 6) => {
+    const path = `/api/admin/freight/1/${product}/${unit}`
+    const result = await http(mirrorSales, path, { unit_cents, expected_revision: revisions.get(path) ?? null }, staff, 'PUT')
+    if (result.status === 200) revisions.set(path, result.body.revision)
+    return result
+  }
   const input = {
     request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
@@ -680,7 +684,7 @@ test('customer-product freight is frozen at order creation and written to the co
     items: [{ product_id: 1, quantity: 10 }, { product_id: 3, quantity: 2 }],
   }
   const giftRule = '/admin/rules/1/1'
-  assert.equal((await http(sales, '/api/admin/freight', undefined, customer)).status, 403)
+  assert.equal((await http(mirrorSales, '/api/admin/freight', undefined, customer)).status, 403)
   assert.equal((await writeRate(1, -1)).status, 400)
   await api(giftRule, { rebate_bps: 200,
     gift: { product_id: 2, buy_quantity: 10, quantity: 1, label: '运费联调赠品' } })
@@ -728,8 +732,10 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.equal(detail[mockContractFields.freightMode], '公司承担客户代付')
     assert.equal(Math.round(detail.Money1 * 100), quote.total_cents)
   } finally {
-    for (const product of [1, 2, 3]) assert.equal((await removeRate(product)).status, 204)
-    assert.equal((await http(sales, '/api' + giftRule, undefined, staff, 'DELETE')).status, 204)
+    for (const [path, revision] of revisions) {
+      assert.equal((await http(mirrorSales, `${path}?expected_revision=${revision}`, undefined, staff, 'DELETE')).status, 204)
+    }
+    assert.equal((await http(mirrorSales, '/api' + giftRule, undefined, staff, 'DELETE')).status, 204)
   }
   assert.equal((await api('/quote', input)).freight_cents, 0)
 })
@@ -738,16 +744,16 @@ test('customer-product freight is frozen at order creation and written to the co
 test('manual line freight is recorded on submission and can be adopted as a rule', {
   skip: skipCatalogRun,
 }, async () => {
-  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const login = await ok(mirrorSales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
   const staff = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
-  const api = (path, data) => ok(sales, '/api' + path, data, staff).then(result => result.body)
+  const api = (path, data) => ok(mirrorSales, '/api' + path, data, staff).then(result => result.body)
   const input = {
     request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
     items: [{ product_id: 1, quantity: 2, freight_unit_cents: 300 }],
   }
   // 手填运费非法只影响这一行：试算降级为 200 + line_errors。
-  const invalid = await http(sales, '/api/quote', {
+  const invalid = await http(mirrorSales, '/api/quote', {
     ...input, items: [{ product_id: 1, quantity: 1, freight_unit_cents: 3.5 }],
   }, staff)
   assert.equal(invalid.status, 200)
@@ -767,11 +773,12 @@ test('manual line freight is recorded on submission and can be adopted as a rule
   assert.equal(entry.customer_name, '禾川商贸（模拟）')
   assert.equal(entry.product_name, '荞麦窝窝头')
   assert.equal(entry.product_code, 'DEMO-001')
-  assert.equal((await http(sales, '/api/admin/freight/manual/999999/adopt', {}, staff)).status, 404)
-  const adopted = await api(`/admin/freight/manual/${entry.id}/adopt`, {})
+  assert.equal((await http(mirrorSales, '/api/admin/freight/manual/999999/adopt', {}, staff)).status, 404)
+  assert.equal(entry.unit_id, 7)
+  const adopted = await api(`/admin/freight/manual/${entry.id}/adopt`, { expected_revision: entry.current_revision })
   assert.equal(adopted.unit_cents, 300)
   assert.equal((await api('/admin/freight?customer_id=1&product_id=1')).rates[0].unit_cents, 300)
-  assert.equal((await http(sales, '/api/admin/freight/1/1', undefined, staff, 'DELETE')).status, 204)
+  assert.equal((await http(mirrorSales, `/api/admin/freight/1/1/7?expected_revision=${adopted.revision}`, undefined, staff, 'DELETE')).status, 204)
 })
 
 // 三层链路：开单服务 → 临时 zhibang-bridge → mock/zhibang.mjs。
@@ -2442,7 +2449,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
   // 登录接口限制每分钟 30 次，全量套件跑得快时最后几个用例可能撞上 429，这里短暂退避重试。
   let login = null
   for (let attempt = 0; attempt < 6; attempt += 1) {
-    login = await http(sales, '/api/auth/login',
+    login = await http(mirrorSales, '/api/auth/login',
       { username: 'mock', password: 'mock-password' })
     if (login.status !== 429) break
     await new Promise(resolve => setTimeout(resolve, 2000))
@@ -2450,9 +2457,9 @@ test('unified customer policy writes rebate, split gift and freight in one trans
   assert.equal(login.status, 200, JSON.stringify(login.body))
   const admin = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
   const staff = admin
-  const adminApi = (path, data) => ok(sales, '/api' + path, data, admin).then(result => result.body)
-  const api = (path, data) => ok(sales, '/api' + path, data, staff).then(result => result.body)
-  const putPolicy = body => http(sales, '/api/admin/customer-policies/1', body, admin, 'PUT')
+  const adminApi = (path, data) => ok(mirrorSales, '/api' + path, data, admin).then(result => result.body)
+  const api = (path, data) => ok(mirrorSales, '/api' + path, data, staff).then(result => result.body)
+  const putPolicy = body => http(mirrorSales, '/api/admin/customer-policies/1', body, admin, 'PUT')
   const stamp = rule => ({ id: rule.id, version: rule.version, updated_at: rule.updated_at })
   const giftValue = ({ buyQuantity = 10, enabled = true, noAutoGift = false } = {}) => ({
     no_auto_gift: noAutoGift, enabled, starts_on: null, ends_on: null,
@@ -2477,15 +2484,21 @@ test('unified customer policy writes rebate, split gift and freight in one trans
   // 清理可能的遗留坐标并恢复「所有客户买 10 箱赠 2 箱」种子规则，保证堆叠基线可复现。
   for (const row of await adminApi('/admin/rebate-rules?scope=customer_product')) {
     if (row.customer_id === 1 && row.product_id === 1) {
-      assert.equal((await http(sales, '/api/admin/rebate-rules/' + row.id, undefined, admin, 'DELETE')).status, 204)
+      assert.equal((await http(mirrorSales, '/api/admin/rebate-rules/' + row.id, undefined, admin, 'DELETE')).status, 204)
     }
   }
   for (const row of await adminApi('/admin/gift-rules?scope=customer')) {
     if (row.customer_id === 1 && row.product_id === 1) {
-      assert.equal((await http(sales, '/api/admin/gift-rules/' + row.id, undefined, admin, 'DELETE')).status, 204)
+      assert.equal((await http(mirrorSales, '/api/admin/gift-rules/' + row.id, undefined, admin, 'DELETE')).status, 204)
     }
   }
-  await http(sales, '/api/admin/freight/1/1', undefined, admin, 'DELETE')
+  const clearRates = async () => {
+    const page = await adminApi('/admin/freight?customer_id=1&product_id=1')
+    for (const rate of page.rates) {
+      assert.equal((await http(mirrorSales, `/api/admin/freight/1/1/${rate.unit_id}?expected_revision=${rate.revision}`, undefined, admin, 'DELETE')).status, 204)
+    }
+  }
+  await clearRates()
   await adminApi('/admin/gift-rules', {
     scope: 'all', product_id: 1, enabled: true,
     tiers: [{ buy_quantity: 10, gift_product_id: 1, gift_quantity: 2,
@@ -2500,7 +2513,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
       product_id: 1,
       rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: null, value: rebateValue(200) }],
       gift: { op: 'save', expected: null, value: giftValue() },
-      freight: { expected_unit_cents: null, unit_cents: 125 },
+      freights: [{ unit_id: 7, expected_revision: null, expected_unit_cents: null, unit_cents: 125 }],
     })
     assert.equal(created.status, 200, JSON.stringify(created.body))
     assert.equal(created.body.customer_id, 1)
@@ -2510,39 +2523,39 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     assert.equal(created.body.rebates[0].rule.rate_bps, 200)
     assert.equal(created.body.gift.version, 1)
     assert.equal(created.body.gift.tiers[0].split.length, 2)
-    assert.equal(created.body.freight.unit_cents, 125)
+    assert.equal(created.body.freights[0].unit_cents, 125)
     rebateStamp = stamp(created.body.rebates[0].rule)
     giftStamp = stamp(created.body.gift)
 
     // 试算：客户拆分档（同品 10 送 2，1 赠送 + 1 促销）与通用档（10 送 2）叠加成 3 行赠品。
     const quote = await api('/quote', orderInput(10))
     const gifts = quote.lines.filter(line => line.gift)
-    assert.equal(quote.total_cents, 92000, JSON.stringify(quote.lines))
-    assert.equal(quote.rebate_cents, 1840)
+    assert.equal(quote.total_cents, 12345670, JSON.stringify(quote.lines))
+    assert.equal(quote.rebate_cents, 246913)
     assert.deepEqual(gifts.map(line => line.quantity), [1, 1, 2], JSON.stringify(gifts))
     assert.deepEqual(gifts.map(line => line.business_type), ['赠送', '促销', undefined])
     assert.deepEqual(gifts.map(line => line.policy), ['聚合买10送2', '聚合买10送2', '买 10 箱赠 2 箱'])
     assert(gifts.every(line => line.price_cents === 0))
     // 运费按每个商品行（含赠品）各自取客户商品运费：125 分 × (10 + 1 + 1 + 2)。
     assert.equal(quote.freight_cents, 1750, JSON.stringify(quote.lines.map(line => [line.quantity, line.freight_cents])))
-    assert.equal(quote.total_cents, 92000)
+    assert.equal(quote.total_cents, 12345670)
     assert.equal(quote.freight_mode, '公司承担客户代付')
 
     const { order } = await api('/orders', { ...orderInput(10), expected: quote })
-    const first = await http(sales, '/api/orders/' + order.id + '/actions', 'approve', staff)
+    const first = await http(mirrorSales, '/api/orders/' + order.id + '/actions', 'approve', staff)
     const linked = first.status === 409
       ? (await api('/orders/' + order.id + '/actions', 'approve')).order
       : first.body.order
     assert.equal(linked?.state, 'approved', JSON.stringify({ status: first.status, body: first.body }))
     const saved = await api('/orders/' + order.id)
-    assert.equal(saved.snapshot.rebate_cents, 1840)
+    assert.equal(saved.snapshot.rebate_cents, 246913)
     assert.equal(saved.snapshot.freight_cents, 1750)
     assert.deepEqual(saved.snapshot.lines.filter(line => line.gift).map(line => line.business_type),
       ['赠送', '促销', undefined])
 
     const preview = await api('/orders/' + order.id + '/contract-preview')
     assert.equal(preview.contract.Extras, undefined)
-    assert.equal(preview.contract[mockContractFields.rebateAmount], 18.4)
+    assert.equal(preview.contract[mockContractFields.rebateAmount], 2469.13)
     assert.equal(preview.contract[mockContractFields.freightAmount], 17.5)
     assert.equal(preview.contract[mockContractFields.freightMode], '公司承担客户代付')
     assert.match(preview.contract[mockContractFields.giftSummary], /搭赠 3 行/)
@@ -2553,8 +2566,8 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     ] })).body.header.session
     const detail = (await ok(mock, paths.contractDetail,
       { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
-    assert.equal(detail.Money1, 920)
-    assert.equal(detail[mockContractFields.rebateAmount], 18.4)
+    assert.equal(detail.Money1, 123456.7)
+    assert.equal(detail[mockContractFields.rebateAmount], 2469.13)
     assert.equal(detail[mockContractFields.freightAmount], 17.5)
     assert.equal(detail[mockContractFields.freightMode], '公司承担客户代付')
     const rows = detail.contractlist
@@ -2563,8 +2576,8 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     const giftRows = rows.filter(row => row !== normal)
     assert.ok(normal, JSON.stringify(rows))
     assert.equal(normal.sysIcusIInheritIdIidI4089, '正常返利')
-    assert.equal(normal.sysIcusIInheritIdIidI4092, '1.84')
-    assert.equal(normal.sysIcusIInheritIdIidI4093, '18.40')
+    assert.equal(normal.sysIcusIInheritIdIidI4092, '246.91')
+    assert.equal(normal.sysIcusIInheritIdIidI4093, '2469.13')
     assert.equal(normal.sysIcusIInheritIdIidI4090, '1.25')
     assert.equal(normal.sysIcusIInheritIdIidI4091, '12.50')
     assert.deepEqual(giftRows.map(row => row.sysIcusIInheritIdIidI4102).sort(),
@@ -2586,15 +2599,15 @@ test('unified customer policy writes rebate, split gift and freight in one trans
 
     // 明确输入 0：有效零价规则，整单（含赠品）运费归零。
     const zero = await putPolicy({
-      product_id: 1, freight: { expected_unit_cents: 125, unit_cents: 0 },
+      product_id: 1, freights: [{ unit_id: 7, expected_revision: created.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 0 }],
     })
     assert.equal(zero.status, 200, JSON.stringify(zero.body))
-    assert.equal(zero.body.freight.unit_cents, 0)
+    assert.equal(zero.body.freights[0].unit_cents, 0)
     assert.equal((await api('/quote', orderInput(10))).freight_cents, 0)
     const restored = await putPolicy({
-      product_id: 1, freight: { expected_unit_cents: 0, unit_cents: 125 },
+      product_id: 1, freights: [{ unit_id: 7, expected_revision: zero.body.freights[0].revision, expected_unit_cents: 0, unit_cents: 125 }],
     })
-    assert.equal(restored.body.freight.unit_cents, 125)
+    assert.equal(restored.body.freights[0].unit_cents, 125)
 
     // 行手填运费覆盖规则：正品行 300 分/件，赠品行仍按客户商品运费 125。
     const manual = await api('/quote', orderInput(10,
@@ -2665,7 +2678,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
           split: [{ quantity: 1, business_type: '赠送' },
             { quantity: 1, business_type: '已失效类型' }] }],
       } },
-      freight: { expected_unit_cents: 125, unit_cents: 0 },
+      freights: [{ unit_id: 7, expected_revision: restored.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 0 }],
     })
     assert.equal(rejected.status, 400, JSON.stringify(rejected.body))
     assert.equal(rejected.body.path, 'gift')
@@ -2679,7 +2692,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     assert.equal(freightRows.rates.length, 1)
     assert.equal(freightRows.rates[0].unit_cents, 125)
     current = await api('/quote', orderInput(10))
-    assert.equal(current.rebate_cents, 1840)
+    assert.equal(current.rebate_cents, 246913)
     assert.deepEqual(current.lines.filter(line => line.gift).map(line => line.policy), ['买 10 箱赠 2 箱'])
 
     const [catalogProduct] = await api('/products?customer_id=1&product_id=1')
@@ -2704,7 +2717,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     assert.equal(fixedRules[0].per_unit_cents, 200)
 
     const sale = { product_id: 1, quantity: 10, business_type: '正常' }
-    const invalidUnit = await api('/quote', orderInput(10, [{ ...sale, unit_id: 6 }]))
+    const invalidUnit = await api('/quote', orderInput(10, [{ ...sale, unit_id: 99 }]))
     assert.deepEqual(invalidUnit.line_errors, [{ index: 0, product_id: 1,
       code: 'unit_unknown', message: '所选单位不在该商品的销售单位中' }])
     assert.deepEqual(invalidUnit.lines, [])
@@ -2712,9 +2725,9 @@ test('unified customer policy writes rebate, split gift and freight in one trans
 
     const validUnit = await api('/quote', orderInput(10, [{ ...sale, unit_id: catalogProduct.unit_id || undefined }]))
     assert.deepEqual(validUnit.line_errors ?? [], [])
-    const salesLines = validUnit.lines.filter(line => !line.gift)
+    const mirrorSalesLines = validUnit.lines.filter(line => !line.gift)
     const giftLines = validUnit.lines.filter(line => line.gift)
-    assert.deepEqual(salesLines.map(line => [line.product_id, line.unit, line.unit_id, line.quantity, line.rebate_cents]),
+    assert.deepEqual(mirrorSalesLines.map(line => [line.product_id, line.unit, line.unit_id, line.quantity, line.rebate_cents]),
       [[1, '箱', catalogProduct.unit_id || undefined, 10, 2000]])
     assert.deepEqual(giftLines.map(line => [line.unit, line.quantity, line.price_cents, line.rebate_cents ?? 0]),
       [['箱', 2, 0, 0]])
@@ -2732,10 +2745,10 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     const gifts = await adminApi('/admin/gift-rules?scope=customer')
     for (const row of gifts) {
       if (row.customer_id === 1 && row.product_id === 1) {
-        await http(sales, '/api/admin/gift-rules/' + row.id, undefined, admin, 'DELETE')
+        await http(mirrorSales, '/api/admin/gift-rules/' + row.id, undefined, admin, 'DELETE')
       }
     }
-    assert.equal((await http(sales, '/api/admin/freight/1/1', undefined, admin, 'DELETE')).status, 204)
+    await clearRates()
     // 恢复演示种子规则（同坐标被本用例覆盖过），后续用例依赖「买 10 箱赠 2 箱」。
     await adminApi('/admin/gift-rules', {
       scope: 'all', product_id: 1, enabled: true,
@@ -2749,13 +2762,13 @@ test('customer product policy remarks stay private and write once from the order
   skip: skipFullRun,
 }, async t => {
   const login = async (username, password) => {
-    const result = await ok(headerTypeSales, '/api/auth/login', { username, password })
+    const result = await ok(mirrorSales, '/api/auth/login', { username, password })
     return { Cookie: result.headers['set-cookie'][0].split(';')[0] }
   }
   const admin = await login('mock', 'mock-password')
   const customer = await login('customer', 'mock-sales-customer')
-  const call = (path, body, headers = admin, method) => http(headerTypeSales, '/api' + path, body, headers, method)
-  const api = (path, body, headers = admin) => ok(headerTypeSales, '/api' + path, body, headers).then(result => result.body)
+  const call = (path, body, headers = admin, method) => http(mirrorSales, '/api' + path, body, headers, method)
+  const api = (path, body, headers = admin) => ok(mirrorSales, '/api' + path, body, headers).then(result => result.body)
   const policyPath = '/admin/customer-policies/1'
   const put = async body => {
     const result = await call(policyPath, body, admin, 'PUT')
@@ -2804,7 +2817,7 @@ test('customer product policy remarks stay private and write once from the order
   const gift = await put({
     product_id: 1,
     remark: { expected_version: null, text: firstNote },
-    freight: { expected_unit_cents: null, unit_cents: 25 },
+    freights: [{ unit_id: 7, expected_revision: null, expected_unit_cents: null, unit_cents: 25 }],
     gift: { op: 'save', expected: null, value: {
       no_auto_gift: false, enabled: true, tiers: [
         { buy_quantity: 20, gift_product_id: 2, gift_quantity: 2, label: '模拟客户满20赠2' },
@@ -2823,7 +2836,7 @@ test('customer product policy remarks stay private and write once from the order
     }
     assert.equal((await call('/admin/gift-rules/' + gift.gift.id, undefined, admin, 'DELETE')).status, 204)
     assert.equal((await call('/admin/rebate-rules/' + rebate.rebates[0].rule.id, undefined, admin, 'DELETE')).status, 204)
-    assert.equal((await call('/admin/freight/1/1', undefined, admin, 'DELETE')).status, 204)
+    assert.equal((await call(`/admin/freight/1/1/7?expected_revision=${gift.freights[0].revision}`, undefined, admin, 'DELETE')).status, 204)
   })
   assert.deepEqual(await api(policyPath + '?product_id=2'), [rebate.remark])
   const beforeLegacy = (await counters()).addCount

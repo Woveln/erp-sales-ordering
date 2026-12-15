@@ -1474,7 +1474,7 @@ pub(super) enum RequiredOption<T> {
 }
 
 impl<T> RequiredOption<T> {
-    fn into_option(self) -> Option<T> {
+    pub(super) fn into_option(self) -> Option<T> {
         match self {
             RequiredOption::Present(value) => value,
         }
@@ -1566,12 +1566,16 @@ pub(super) struct PolicyGiftOp {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PolicyFreightInput {
+    unit_id: i64,
+    expected_revision: RequiredOption<i64>,
     expected_unit_cents: RequiredOption<i64>,
     unit_cents: i64,
 }
 
 /// 已校验的运费段：`expected_unit_cents` 已解包为普通可空值。
 pub(super) struct PolicyFreight {
+    unit_id: i64,
+    expected_revision: Option<i64>,
     expected_unit_cents: Option<i64>,
     unit_cents: i64,
 }
@@ -1607,7 +1611,7 @@ pub(super) struct CustomerPolicyInput {
     #[serde(default)]
     gift: Option<PolicyGiftOp>,
     #[serde(default)]
-    freight: Option<PolicyFreightInput>,
+    freights: Vec<PolicyFreightInput>,
     #[serde(default)]
     remark: Option<PolicyRemarkInput>,
 }
@@ -1627,8 +1631,8 @@ pub(super) struct CustomerPolicyResponse {
     /// 外层 None = 本次未操作搭赠（字段省略）；Some(None) = 删除后为 null。
     #[serde(skip_serializing_if = "Option::is_none")]
     gift: Option<Option<GiftRuleRow>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    freight: Option<super::freight::RateView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    freights: Vec<super::freight::RateView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remark: Option<Option<policy_remarks::Remark>>,
 }
@@ -1650,7 +1654,7 @@ struct PreparedPolicies {
     product_id: Option<i64>,
     rebates: Vec<PreparedRebate>,
     gift: Option<PreparedGift>,
-    freight: Option<PolicyFreight>,
+    freights: Vec<PolicyFreight>,
     remark: Option<PreparedRemark>,
 }
 
@@ -1771,7 +1775,7 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
     }
     if input.rebates.is_empty()
         && input.gift.is_none()
-        && input.freight.is_none()
+        && input.freights.is_empty()
         && input.remark.is_none()
     {
         return Err(Error::bad("请至少提交一项规则修改"));
@@ -1783,8 +1787,8 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
             if input.gift.is_some() {
                 return Err(Error::bad("客户全部商品范围不支持搭赠，请先选择商品").at("gift"));
             }
-            if input.freight.is_some() {
-                return Err(Error::bad("客户全部商品范围不支持运费，请先选择商品").at("freight"));
+            if !input.freights.is_empty() {
+                return Err(Error::bad("客户全部商品范围不支持运费，请先选择商品").at("freights.0"));
             }
             if input.remark.is_some() {
                 return Err(Error::bad("客户商品备注须指定商品").at("remark"));
@@ -1914,23 +1918,34 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
             Ok(PreparedGift { action })
         })
         .transpose()?;
-    let freight = match input.freight {
-        Some(freight) => {
-            let expected_unit_cents = freight.expected_unit_cents.clone().into_option();
-            // 基线金额与新金额同口径校验：非法期望值（如 -1）是 400，不是 409。
-            if expected_unit_cents.is_some_and(|cents| !(0..=1_000_000).contains(&cents)) {
-                return Err(Error::bad("每单位运费基线须为 0 至 10000 元").at("freight"));
-            }
-            if !(0..=1_000_000).contains(&freight.unit_cents) {
-                return Err(Error::bad("每单位运费须为 0 至 10000 元").at("freight"));
-            }
-            Some(PolicyFreight {
-                expected_unit_cents,
-                unit_cents: freight.unit_cents,
-            })
+    let mut freight_units = std::collections::HashSet::new();
+    let mut freights = Vec::new();
+    for (index, freight) in input.freights.into_iter().enumerate() {
+        let path = format!("freights.{index}");
+        if freight.unit_id <= 0 || !freight_units.insert(freight.unit_id) {
+            return Err(Error::bad("销售单位无效或重复").at(&path));
         }
-        None => None,
-    };
+        let expected_unit_cents = freight.expected_unit_cents.into_option();
+        let expected_revision = freight.expected_revision.into_option();
+        if expected_revision.is_some_and(|revision| revision <= 0)
+            || expected_revision.is_some() != expected_unit_cents.is_some()
+        {
+            return Err(Error::bad("运费基线版本无效").at(&path));
+        }
+        // 基线金额与新金额同口径校验：非法期望值（如 -1）是 400，不是 409。
+        if expected_unit_cents.is_some_and(|cents| !(0..=1_000_000).contains(&cents)) {
+            return Err(Error::bad("每单位运费基线须为 0 至 10000 元").at(&path));
+        }
+        if !(0..=1_000_000).contains(&freight.unit_cents) {
+            return Err(Error::bad("每单位运费须为 0 至 10000 元").at(&path));
+        }
+        freights.push(PolicyFreight {
+            unit_id: freight.unit_id,
+            expected_revision,
+            expected_unit_cents,
+            unit_cents: freight.unit_cents,
+        });
+    }
     let remark = input
         .remark
         .map(|remark| {
@@ -1971,7 +1986,7 @@ fn prepare_policies(customer_id: i64, input: CustomerPolicyInput) -> Result<Prep
         product_id,
         rebates,
         gift,
-        freight,
+        freights,
         remark,
     })
 }
@@ -2024,6 +2039,15 @@ pub(super) async fn save_customer_policies(
     rules::require_admin(user.clone())?;
     let customer_id = policy_customer_id(&raw_customer_id)?;
     let mut prepared = prepare_policies(customer_id, input)?;
+    if let Some(product_id) = prepared.product_id
+        && !prepared.freights.is_empty()
+    {
+        let directory = state.catalog.directory_for_import().await?;
+        for (index, freight) in prepared.freights.iter().enumerate() {
+            super::freight::validate_unit(&directory, customer_id, product_id, freight.unit_id)
+                .map_err(|error| error.at(&format!("freights.{index}")))?;
+        }
+    }
     // 结构归一后再做拆分业务类型的启用校验：该 helper 会经连接池读写 system_settings，
     // 必须在借写连接之前完成，否则单连接池会死锁。只校验本次写入的搭赠。
     if let Some(gift) = prepared.gift.as_ref()
@@ -2078,11 +2102,20 @@ pub(super) async fn save_customer_policies(
             ));
         }
     }
-    if let (Some(freight), Some(product_id)) = (prepared.freight.as_ref(), prepared.product_id) {
-        let current = super::freight::current_unit_cents(&mut tx, customer_id, product_id).await?;
+    for (index, freight) in prepared.freights.iter().enumerate() {
+        let path = format!("freights.{index}");
+        let current = super::freight::check_revision(
+            &mut tx,
+            customer_id,
+            prepared.product_id.expect("已校验"),
+            freight.unit_id,
+            freight.expected_revision,
+        )
+        .await
+        .map_err(|error| error.at(&path))?;
         if current != freight.expected_unit_cents {
             return Err(conflict_at(
-                "freight",
+                &path,
                 "运费规则已被其他操作修改，请重新读取后再保存",
             ));
         }
@@ -2147,30 +2180,20 @@ pub(super) async fn save_customer_policies(
         }),
         None => None,
     };
-    let freight_result = match (prepared.freight.as_ref(), prepared.product_id) {
-        (Some(freight), Some(product_id)) => {
-            super::freight::upsert_unit_cents(&mut tx, customer_id, product_id, freight.unit_cents)
-                .await
-                .map_err(|error| error.at("freight"))?;
-            let stored = super::freight::current_unit_cents(&mut tx, customer_id, product_id)
-                .await
-                .map_err(|error| error.at("freight"))?
-                .ok_or_else(|| {
-                    Error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "运费规则写入后读回失败".into(),
-                    )
-                })?;
-            if stored != freight.unit_cents {
-                return Err(Error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "运费规则写入后读回不一致".into(),
-                ));
-            }
-            Some(super::freight::stored_view(customer_id, product_id, stored))
-        }
-        _ => None,
-    };
+    let mut freights = Vec::new();
+    for (index, freight) in prepared.freights.iter().enumerate() {
+        freights.push(
+            super::freight::upsert_unit_cents(
+                &mut tx,
+                customer_id,
+                prepared.product_id.expect("已校验"),
+                freight.unit_id,
+                freight.unit_cents,
+            )
+            .await
+            .map_err(|error| error.at(&format!("freights.{index}")))?,
+        );
+    }
     let remark_result = match (prepared.remark, prepared.product_id) {
         (Some(remark), Some(product_id)) => Some(
             policy_remarks::save(&mut tx, customer_id, product_id, remark.text.as_deref())
@@ -2186,7 +2209,7 @@ pub(super) async fn save_customer_policies(
         product_id: prepared.product_id,
         rebates: rebate_results,
         gift: gift_result,
-        freight: freight_result,
+        freights,
         remark: remark_result,
     })
     .into_response())
