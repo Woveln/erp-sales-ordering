@@ -136,54 +136,24 @@ func Body(req *http.Request, dest any) error {
 	}
 	data, err := io.ReadAll(io.LimitReader(req.Body, 2<<20+1))
 	if err != nil || len(data) > 2<<20 {
-		return Fail(413, "Failed to buffer the request body: length limit exceeded")
+		return extraction(413, "Failed to buffer the request body: length limit exceeded")
+	}
+	if schema := bodySchemas[req.Pattern]; schema != nil {
+		return extractBody(data, schema, dest)
 	}
 	if err := Decode(data, dest); err != nil {
 		if !json.Valid(data) {
 			return malformedJSON(data, err)
 		}
-		var missing *missingJSONField
-		if errors.As(err, &missing) {
-			path := missing.parent
-			if req.Pattern == "PUT /api/order-drafts/{id}" && path != "draft" {
-				path = "draft." + path
-			} else if req.Pattern == "POST /api/orders/{id}/resubmit" {
-				path = "input." + path
-			}
-			_, end := jsonField(data, path)
-			return Fail(422, deserializePrefix+path+": missing field `"+missing.field+"`"+jsonPosition(data[:end]))
-		}
-		var mismatch *json.UnmarshalTypeError
-		if errors.As(err, &mismatch) {
-			expected := map[string]string{"int64": "i64", "uint8": "u8", "bool": "a boolean", "string": "a string"}[mismatch.Type.String()]
-			if mismatch.Field == "request_id" {
-				expected = "a formatted UUID string"
-			}
-			if expected != "" {
-				if reason := invalidType(data, mismatch.Field, expected); reason != nil {
-					return reason
-				}
-			}
-		}
-		return Fail(422, deserializePrefix+err.Error())
+		return extraction(422, deserializePrefix+err.Error())
 	}
-	switch input := dest.(type) {
-	case *orderInput:
-		if err := validateOrderJSON(data, "", input); err != nil {
-			return err
-		}
-	case *resubmission:
-		if err := validateOrderJSON(data, "input.", &input.Input); err != nil {
-			return err
-		}
-	}
-	return requiredJSON(req, data)
+	return nil
 }
 
 func jsonContent(req *http.Request) error {
 	kind, _, _ := mime.ParseMediaType(req.Header.Get("Content-Type"))
 	if kind != "application/json" && !(strings.HasPrefix(kind, "application/") && strings.HasSuffix(kind, "+json")) {
-		return Fail(415, "Expected request with `Content-Type: application/json`")
+		return extraction(415, "Expected request with `Content-Type: application/json`")
 	}
 	return nil
 }
@@ -208,68 +178,7 @@ func malformedJSON(data []byte, err error) error {
 			message = "EOF while parsing an object"
 		}
 	}
-	return Fail(400, syntaxPrefix+message+jsonPosition(data))
-}
-
-func requiredJSON(req *http.Request, data []byte) error {
-	var fields string
-	switch req.Pattern {
-	case "POST /api/orders/{id}/actions":
-		var action string
-		if json.Unmarshal(data, &action) != nil || action != "approve" && action != "return" && action != "cancel" {
-			return Fail(422, deserializePrefix+"unknown variant `"+action+"`, expected one of `approve`, `return`, `cancel`"+jsonPosition(bytes.TrimRight(data, " \t\r\n")))
-		}
-		return nil
-	case "POST /api/admin/zhibang-settings/test", "PUT /api/admin/zhibang-settings":
-		fields = "url"
-	case "POST /api/auth/login":
-		fields = "username password"
-	case "POST /api/quote", "POST /api/orders", "POST /api/sales-contracts":
-		fields = "request_id customer_id items"
-	case "POST /api/orders/{id}/resubmit":
-		fields = "return_revision input"
-	case "PUT /api/order-drafts/{id}":
-		fields = "draft"
-	case "POST /api/personnel/accounts":
-		fields = "role username"
-	case "POST /api/personnel/accounts/{username}/password":
-		fields = "password"
-	case "POST /api/admin/members", "DELETE /api/admin/members":
-		fields = "username"
-	default:
-		return nil
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(data, &obj); err != nil {
-		return Fail(422, err.Error())
-	}
-	for _, field := range strings.Fields(fields) {
-		if field == "role" && obj[field] != nil && string(obj[field]) != "null" {
-			var role string
-			if json.Unmarshal(obj[field], &role) != nil || role != "admin" && role != "review_finance" && role != "customer" {
-				_, end := jsonField(data, field)
-				return Fail(422, deserializePrefix+"role: unknown variant `"+role+"`, expected one of `admin`, `review_finance`, `customer`"+jsonPosition(data[:end]))
-			}
-		}
-		if obj[field] == nil {
-			return Fail(422, deserializePrefix+"missing field `"+field+"`"+jsonPosition(bytes.TrimRight(data, " \t\r\n")))
-		}
-		if string(obj[field]) == "null" {
-			expected := "a string"
-			switch field {
-			case "items":
-				expected = "a sequence"
-			case "customer_id", "return_revision":
-				expected = "i64"
-			case "draft":
-				expected = "struct Draft"
-			case "input":
-				expected = "struct OrderInput"
-			}
-			return invalidType(data, field, expected)
-		}
-	}
-	return nil
+	return extraction(400, syntaxPrefix+message+jsonPosition(data))
 }
 
 func JSON(writer http.ResponseWriter, status int, value any) error {

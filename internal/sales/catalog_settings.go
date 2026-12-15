@@ -124,6 +124,14 @@ func (service *catalogService) persist(ctx context.Context, key, value string) e
 }
 
 func (service *catalogService) connection(writer http.ResponseWriter, req *http.Request, user Identity) error {
+	var input struct {
+		URL string `json:"url"`
+	}
+	if req.Method == "PUT" {
+		if err := Body(req, &input); err != nil {
+			return err
+		}
+	}
 	if err := Permitted(user.Admin); err != nil {
 		return err
 	}
@@ -131,12 +139,6 @@ func (service *catalogService) connection(writer http.ResponseWriter, req *http.
 	if req.Method == "PUT" {
 		if service.app.Mode != "zhibang" {
 			return Bad("仅智邦模式支持该设置")
-		}
-		var input struct {
-			URL string `json:"url"`
-		}
-		if err := Body(req, &input); err != nil {
-			return err
 		}
 		if utf8.RuneCountInString(strings.TrimSpace(input.URL)) > 500 {
 			return Bad("智邦地址不能超过 500 个字符")

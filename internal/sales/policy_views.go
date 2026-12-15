@@ -140,7 +140,7 @@ func (service *policyService) listGifts(writer http.ResponseWriter, req *http.Re
 }
 
 func (service *policyService) listRules(writer http.ResponseWriter, req *http.Request, gift bool, order string) error {
-	query := req.URL.Query()
+	query := queryValues(req)
 	enabled := query.Get("enabled")
 	if query.Has("enabled") && enabled != "true" && enabled != "false" {
 		return Bad("启用状态无效")

@@ -149,7 +149,7 @@ func (service *catalogService) listSchemes(writer http.ResponseWriter, req *http
 	if err := Permitted(user.Staff()); err != nil {
 		return err
 	}
-	query := req.URL.Query()
+	query := queryValues(req)
 	page, size := uint64(1), uint64(50)
 	var err error
 	if raw := strings.TrimSpace(query.Get("page")); raw != "" {

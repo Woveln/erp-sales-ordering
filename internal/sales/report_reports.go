@@ -438,7 +438,7 @@ func RegisterReport(app *App, routes Routes) error {
 		if err := reportRequireStaff(user); err != nil {
 			return err
 		}
-		rows, err := reportGifts(r.Context(), app.DB, r.URL.Query(), user, "")
+		rows, err := reportGifts(r.Context(), app.DB, queryValues(r).Values, user, "")
 		if err == nil {
 			return JSON(w, 200, rows)
 		}
@@ -449,7 +449,7 @@ func RegisterReport(app *App, routes Routes) error {
 		if err := user.RequireFinance(); err != nil {
 			return err
 		}
-		report, err := reportRebates(r.Context(), app.DB, r.URL.Query())
+		report, err := reportRebates(r.Context(), app.DB, queryValues(r).Values)
 		if err == nil {
 			return JSON(w, 200, report)
 		}
@@ -459,11 +459,11 @@ func RegisterReport(app *App, routes Routes) error {
 		if err := reportRequireStaff(user); err != nil {
 			return err
 		}
-		rows, err := reportGifts(r.Context(), app.DB, r.URL.Query(), user, "")
+		rows, err := reportGifts(r.Context(), app.DB, queryValues(r).Values, user, "")
 		if err != nil {
 			return err
 		}
-		month := first(r.URL.Query(), "month")
+		month := first(queryValues(r).Values, "month")
 		caption := month
 		if caption == "" {
 			caption = "全部月份"
@@ -480,7 +480,7 @@ func RegisterReport(app *App, routes Routes) error {
 		if err := user.RequireFinance(); err != nil {
 			return err
 		}
-		report, err := reportRebates(r.Context(), app.DB, r.URL.Query())
+		report, err := reportRebates(r.Context(), app.DB, queryValues(r).Values)
 		if err != nil {
 			return err
 		}
@@ -492,7 +492,7 @@ func RegisterReport(app *App, routes Routes) error {
 		if err := user.RequireFinance(); err != nil {
 			return err
 		}
-		month, err := reportMonth(r.URL.Query())
+		month, err := reportMonth(queryValues(r).Values)
 		if err != nil {
 			return err
 		}
@@ -552,7 +552,7 @@ func RegisterReport(app *App, routes Routes) error {
 		if err := reportRequireStaff(user); err != nil {
 			return err
 		}
-		orders, err := reportOrders(r.Context(), app.DB, r.URL.Query(), user, "")
+		orders, err := reportOrders(r.Context(), app.DB, queryValues(r).Values, user, "")
 		if err != nil {
 			return err
 		}

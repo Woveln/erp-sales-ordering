@@ -203,7 +203,7 @@ func (service *catalogService) ImportDirectory(ctx context.Context, fresh bool) 
 }
 
 func catalogSearch(req *http.Request) (string, error) {
-	value := strings.TrimSpace(req.URL.Query().Get("search"))
+	value := strings.TrimSpace(queryValues(req).Get("search"))
 	if utf8.RuneCountInString(value) > 80 {
 		return "", Bad("检索长度最多 80 字")
 	}
@@ -211,14 +211,11 @@ func catalogSearch(req *http.Request) (string, error) {
 }
 
 func (service *catalogService) handleCustomers(writer http.ResponseWriter, req *http.Request, user Identity) error {
-	params := req.URL.Query()
+	params := queryValues(req)
 	wanted := ""
 	var id int64
 	if params.Has("customer_id") {
-		parsed, err := strconv.ParseInt(params.Get("customer_id"), 10, 64)
-		if err != nil {
-			return Bad("客户 ID 无效")
-		}
+		parsed := params.integer("customer_id")
 		if err := user.CheckCustomer(parsed); err != nil {
 			return err
 		}
@@ -288,16 +285,16 @@ func (service *catalogService) visibleProducts(req *http.Request, user Identity,
 }
 
 func (service *catalogService) handleProducts(writer http.ResponseWriter, req *http.Request, user Identity) error {
-	params := req.URL.Query()
+	params := queryValues(req)
 	var ids []int64
 	if params.Has("product_id") {
-		id, _ := catalogInteger(params.Get("product_id"))
+		id := params.integer("product_id")
 		if !ValidID(id) {
 			return Bad("商品 ID 无效")
 		}
 		ids = []int64{id}
 	}
-	customer, _ := catalogInteger(params.Get("customer_id"))
+	customer := params.integer("customer_id")
 	rows, err := service.visibleProducts(req, user, customer, ids)
 	if err != nil {
 		return err
@@ -306,7 +303,7 @@ func (service *catalogService) handleProducts(writer http.ResponseWriter, req *h
 }
 
 func (service *catalogService) handleUnits(writer http.ResponseWriter, req *http.Request, _ Identity) error {
-	id, _ := catalogInteger(req.URL.Query().Get("product_id"))
+	id := queryValues(req).integer("product_id")
 	if !ValidID(id) {
 		return Bad("商品 ID 无效")
 	}
@@ -330,19 +327,8 @@ func (service *catalogService) handleUnits(writer http.ResponseWriter, req *http
 }
 
 func (service *catalogService) search(writer http.ResponseWriter, req *http.Request, user Identity) error {
-	params := req.URL.Query()
+	params := queryValues(req)
 	kind := params.Get("kind")
-	if !params.Has("kind") {
-		return Bad("Failed to deserialize query string: missing field `kind`")
-	}
-	for _, field := range []string{"kind", "search", "selected"} {
-		if len(params[field]) > 1 {
-			return Bad("Failed to deserialize query string: duplicate field `" + field + "`")
-		}
-	}
-	if kind != "customers" && kind != "products" && kind != "categories" {
-		return Bad("Failed to deserialize query string: kind: unknown variant `" + kind + "`, expected one of `customers`, `products`, `categories`")
-	}
 	search, err := catalogSearch(req)
 	if err != nil {
 		return err

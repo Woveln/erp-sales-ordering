@@ -225,12 +225,19 @@ func (app *App) protect(pattern string, handler Handler) http.HandlerFunc {
 			}
 		}
 		if err == nil {
-			err = catalogQuery(req)
+			err = extractQuery(req)
 		}
 		if err == nil {
 			err = handler(writer, req, user)
 		}
 		if err == nil {
+			return
+		}
+		var rejected *extractionError
+		if errors.As(err, &rejected) {
+			writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			writer.WriteHeader(rejected.Status)
+			writer.Write([]byte(rejected.Message))
 			return
 		}
 		var failure *APIError
@@ -241,12 +248,6 @@ func (app *App) protect(pattern string, handler Handler) http.HandlerFunc {
 			app.Auth.mu.Lock()
 			delete(app.Auth.sessions, sessionID(req))
 			app.Auth.mu.Unlock()
-		}
-		if failure.Status == 422 || failure.Status == 413 || failure.Status == 415 || strings.HasPrefix(failure.Message, syntaxPrefix) || strings.HasPrefix(failure.Message, "Invalid URL: ") || strings.HasPrefix(failure.Message, "Failed to deserialize query string: ") {
-			writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			writer.WriteHeader(failure.Status)
-			writer.Write([]byte(failure.Message))
-			return
 		}
 		JSON(writer, failure.Status, failure)
 	}

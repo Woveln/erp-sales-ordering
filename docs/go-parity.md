@@ -1,6 +1,30 @@
 # Go 迁移与验收表
 
-基线为 GitHub `60670bafbef3ebb617911c816660537a56fd2b09`，保留 Rust 和 React 原版。当前为迁移中，表内各组须独立验收，禁止用草稿版切生产。Go 1.26+，开启 CGO 并安装本机 C 编译器，用 `go build -o target/sales-go ./cmd/sales`，从根目录运行。`go-sqlite3` 用于执行同一份 SQLite 脚本、触发器和 JSON 函数，`x/crypto` 复用 Argon2id PHC 格式，`x/term` 在交互启动时关闭密码回显。
+基线为 GitHub `60670bafbef3ebb617911c816660537a56fd2b09`。Go 候选已接入下表各模块，保留 Rust、React 和原发布入口。草稿版仅用于隔离验收。Go 1.26+，开启 CGO 并安装本机 C 编译器。`go-sqlite3` 用于执行同一份 SQLite 脚本、触发器和 JSON 函数，`x/crypto` 复用 Argon2id PHC 格式，`x/term` 在交互启动时关闭密码回显，`x/net/html` 解析数量组页面。
+
+## 本地启动与回归
+
+从工作树根目录执行。演示实例绑定回环随机端口，使用全新临时库。构建前端会生成公开资源及私有手册。
+
+```sh
+(cd web && npm ci --no-audit --no-fund && node build.mjs)
+mkdir -p target
+CGO_ENABLED=1 go build -mod=readonly -o target/sales-go ./cmd/sales
+target/sales-go --mode demo --port 0 --insecure-http --db-path "$(mktemp -d "$PWD/target/demo.XXXXXX")/sales.sqlite"
+```
+
+指定本地 `MOCK_TEST_BRIDGE_BIN` 后，依次执行 `bash scripts/ci.sh` 和 `bash scripts/ci-go.sh`。前者构建 Rust 基线与前端并验证模拟栈，后者运行 gofmt、模块校验、vet、竞态检查、双栈及 Go 三层回归。只跑 `go test ./...` 会跳过需要外部二进制和栈清单的用例。
+
+|验收入口|检查范围|
+|---|---|
+|`TestDocumentedRoutes`|下表与实际路由注册一致，路径覆盖不代表每种业务组合均已验证。|
+|`TestBinaryOrderRejections`|对两端发送原始 HTTP。检查试算、建单、直接开合同、退回重提的首错及下标，空配送方式和显式 `remark:null` 均应 422。对比每次拒绝前后的 12 张业务表、单号、Bridge 提交与补写、模拟新增次数。合法重提保留单号，合法直开仅新增一次。|
+|`TestBinaryConnectionProbe`|用实际 Bridge 的会话计数区分已登录与未登录。匿名、客户、管理员分别验证地址缺失、错误类型、空串和可达性，确认缺失时不外发。|
+|`TestBinaryReceiptReplay`、`TestBinaryRollback`|在隔离副本上顺序切换 Rust 和 Go，检查历史迁移、回执字节、重试、冲突、运费记录和单号。回退时先停写、备份并关闭实例，再让旧程序打开副本验证，不能同时以两套服务写同一库。|
+
+`extract_schema.go` 按 Rust DTO 区分必填、默认和可空字段。`extract.go` 依原始顺序验证已知字段和数组元素，过滤允许忽略的字段后再交给业务解码。`extract_query.go` 按路由和原查询顺序处理参数。历史快照、导入、Bridge 响应仍用原有解码流程。提取失败返回纯文本，业务校验保留中文 JSON 与行级错误。管理员旧接口 `GET /api/admin/rules` 的基线 SQL 引用了缺失的 `rebate_bps` 列，原版与候选均返回数据库错误 500，现有 React 使用新的规则接口。
+
+官方 Linux/amd64 Runner 在 `scripts/ci-go.sh` 记录 `target/sales-go` 的 SHA-256，三层结束后复核。`scripts/go-image.sh` 在构建前和容器内再次校验同一摘要，运行原容器烟测，PR 不推镜像。当前构建使用 `-buildvcs=false` 且不上传可执行文件。独立差分套件需在干净提交上以 `-buildvcs=true` 另行构建，本地 `diagnose` 结果不能用于证明官方产物通过 `compare`。
 
 ## 对接约定
 

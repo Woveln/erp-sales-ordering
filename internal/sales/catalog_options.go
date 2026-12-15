@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,11 +28,7 @@ func catalogOptionHandler(get func(context.Context, bool) Object) Handler {
 		if err := Permitted(user.Staff()); err != nil {
 			return err
 		}
-		query := req.URL.Query()
-		refresh, err := strconv.ParseUint(query.Get("refresh"), 10, 8)
-		if query.Has("refresh") && err != nil {
-			return Bad("刷新参数无效")
-		}
+		refresh := queryValues(req).integer("refresh")
 		return JSON(writer, 200, get(req.Context(), refresh == 1))
 	}
 }

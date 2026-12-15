@@ -115,7 +115,7 @@ func policyBody(req *http.Request, dest any, mode policyBodyMode) error {
 	}
 	data, err := io.ReadAll(io.LimitReader(req.Body, 2<<20+1))
 	if err != nil || len(data) > 2<<20 {
-		return Fail(413, "Failed to buffer the request body: length limit exceeded")
+		return extraction(413, "Failed to buffer the request body: length limit exceeded")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
@@ -128,7 +128,7 @@ func policyBody(req *http.Request, dest any, mode policyBodyMode) error {
 	case policyStrict:
 		return Bad("请求体格式不正确：请核对字段名称与数据类型后重试")
 	default:
-		return Fail(422, "Failed to deserialize the JSON body into the target type")
+		return extraction(422, "Failed to deserialize the JSON body into the target type")
 	}
 }
 

@@ -122,10 +122,14 @@ func (service *policyService) freight(writer http.ResponseWriter, req *http.Requ
 
 func (service *policyService) listFreight(manual bool) Handler {
 	return func(writer http.ResponseWriter, req *http.Request, user Identity) error {
-		values := req.URL.Query()
+		values := queryValues(req)
 		filter := map[string]int64{}
 		for _, name := range []string{"customer_id", "product_id", "offset"} {
 			if !values.Has(name) {
+				continue
+			}
+			if !manual && values.numbers != nil {
+				filter[name] = values.integer(name)
 				continue
 			}
 			raw := values.Get(name)

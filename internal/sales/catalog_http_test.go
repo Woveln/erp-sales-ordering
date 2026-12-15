@@ -41,7 +41,11 @@ func catalogHTTP(test *testing.T, routes Routes, user Identity, method, path, bo
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	writer := httptest.NewRecorder()
-	err := routes[method+" "+req.URL.Path](writer, req, user)
+	req.Pattern = method + " " + req.URL.Path
+	err := extractQuery(req)
+	if err == nil {
+		err = routes[req.Pattern](writer, req, user)
+	}
 	if status != 200 {
 		var api *APIError
 		if !errors.As(err, &api) || api.Status != status {

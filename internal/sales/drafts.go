@@ -78,19 +78,19 @@ func draftView(id, revision, updated string, draft draftBody, full bool) Object 
 	return result
 }
 func (app *App) drafts(writer http.ResponseWriter, req *http.Request, user Identity) error {
-	if err := Permitted(user.Staff()); err != nil {
-		return err
-	}
 	for _, key := range []string{"id", "revision"} {
 		if raw := req.PathValue(key); raw != "" {
 			value, reason := canonicalUUID(raw)
 			if reason != "" {
-				return Bad(fmt.Sprintf("Invalid URL: Cannot parse `%s` with value `%s`: UUID parsing failed: %s", key, raw, reason))
+				return extraction(400, fmt.Sprintf("Invalid URL: Cannot parse `%s` with value `%s`: UUID parsing failed: %s", key, raw, reason))
 			}
 			req.SetPathValue(key, value)
 		}
 	}
 	id := req.PathValue("id")
+	if req.Method != "PUT" && !user.Staff() {
+		return Permitted(false)
+	}
 	ctx := req.Context()
 	switch req.Method {
 	case "PUT":
@@ -137,12 +137,8 @@ func (app *App) saveDraft(writer http.ResponseWriter, req *http.Request, user Id
 	if err := Body(req, &input); err != nil {
 		return err
 	}
-	if input.Revision != nil {
-		revision, reason := canonicalUUID(*input.Revision)
-		if reason != "" {
-			return Fail(422, "草稿版本无效")
-		}
-		input.Revision = &revision
+	if err := Permitted(user.Staff()); err != nil {
+		return err
 	}
 	draft := input.Draft
 	draft.Header.defaults()

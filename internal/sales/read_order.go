@@ -6,7 +6,6 @@ import (
 	"errors"
 	"maps"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -159,7 +158,7 @@ func (app *App) orderDetail(writer http.ResponseWriter, req *http.Request, user 
 }
 
 func (app *App) orders(writer http.ResponseWriter, req *http.Request, user Identity) error {
-	query := req.URL.Query()
+	query := queryValues(req)
 	statement := orderFields
 	args := []any{user.Finance(), user.CustomerID, user.CustomerID, user.Username}
 	if month := query.Get("month"); query.Has("month") {
@@ -188,10 +187,7 @@ func (app *App) orders(writer http.ResponseWriter, req *http.Request, user Ident
 		args = append(args, to)
 	}
 	if query.Has("customer_id") {
-		id, err := strconv.ParseInt(query.Get("customer_id"), 10, 64)
-		if err != nil {
-			return Bad("客户编号无效")
-		}
+		id := query.integer("customer_id")
 		statement += " AND o.customer_id=?"
 		args = append(args, id)
 	}
@@ -212,10 +208,7 @@ func (app *App) orders(writer http.ResponseWriter, req *http.Request, user Ident
 		args = append(args, status)
 	}
 	if query.Has("has_gifts") {
-		gift, err := strconv.ParseBool(query.Get("has_gifts"))
-		if err != nil {
-			return Bad("赠品筛选值无效")
-		}
+		gift := query.Get("has_gifts") == "true"
 		statement += ` AND EXISTS(SELECT 1 FROM json_each(o.snapshot,'$.lines') AS line WHERE json_extract(line.value,'$.gift')=1)=?`
 		args = append(args, gift)
 	}

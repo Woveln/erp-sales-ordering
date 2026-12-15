@@ -279,7 +279,9 @@ async function start(options) {
       db, catalogFields, adminHash, bridgeBase, log: log(label), errorLog: errorLog(label),
       salesPort: label === 'sales' ? options.salesPort : 0,
     })
-    started.sales = startSales(salesBin, salesOptions('sales', salesDb, CATALOG_FIELDS))
+    const mainOptions = salesOptions('sales', salesDb, CATALOG_FIELDS)
+    if (options.recordPort) mainOptions.bridgeBase = 'http://127.0.0.1:' + Number(options.recordPort)
+    started.sales = startSales(salesBin, mainOptions)
     started.mirror = startSales(salesBin, {
       ...salesOptions('mirror', mirrorDb, MIRROR_CATALOG_FIELDS),
       orderNumberPrefix: 'MIRROR-',
@@ -379,6 +381,7 @@ try {
     const manifest = await start({
       dataDir: args['data-dir'], mockPort: args['mock-port'], bridgePort: args['bridge-port'],
       salesPort: args['sales-port'],
+      recordPort: args['record-port'],
       targetDir: args['target-dir'], salesBin: args['sales-bin'], bridgeBin: args['bridge-bin'],
       dropFirstResponse: args['drop-first-contract-response'] === true,
     })
