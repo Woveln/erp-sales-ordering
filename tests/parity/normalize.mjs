@@ -75,10 +75,36 @@ export class Bindings {
   }
 }
 
+function checkedBatch(row, context, path) {
+  const kind = 'customer-policies'
+  const base = `/api/admin/policy-import/${kind}`
+  const { confirm, tamper, close } = context.requests
+  const request = [confirm, tamper].find(item => item.body.batch_id === row.batch_id) ?? close
+  assert.equal(row.actor, context.evidence[request.actor].username, `${path}.actor`)
+  assert.equal(row.receipt.kind, kind, `${path}.receipt.kind`)
+  assert.equal(row.receipt.batch_id, row.batch_id, `${path}.receipt.batch_id`)
+  let expected = ''
+  if (request === close) {
+    assert.equal(request.path, `${base}/batches/${row.batch_id}/close`, `${path}.batch_id`)
+    assert.equal(row.receipt.code, 'batch_closed', `${path}.receipt.code`)
+  } else {
+    assert.equal(request.path, `${base}/confirm`, `${path}.batch_id`)
+    const { csv, preview_token, overwrite = false } = request.body
+    expected = digest(JSON.stringify([[kind, digest(csv), preview_token], overwrite]))
+  }
+  assert.equal(row.request_digest, expected, `${path}.request_digest`)
+  return { ...row, request_digest: expected ? `<verified:${row.batch_id}>` : '' }
+}
+
 export function normalize(value, context, path = '') {
   if (value === null) return value
   if (Array.isArray(value)) return value.map((item, index) => normalize(item, context, `${path}.${index}`))
   if (typeof value === 'object') {
+    if (/^\.db\.[^.]+\.policy_import_batches\.\d+$/.test(path)) value = checkedBatch(value, context, path)
+    if (/^\.db\.[^.]+\.system_settings\.\d+$/.test(path) && value.key === 'zhibang_logistics_companies') {
+      assert.equal(value.value?.bridge_url, context.stack.gateway, `${path}.value.bridge_url`)
+      value = { ...value, value: { ...value.value, bridge_url: '<gateway>' } }
+    }
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, normalize(item, context, `${path}.${key}`)]))
   }
   if (/\._sqlx_migrations\.\d+\.execution_time$/.test(path)) {
@@ -117,10 +143,6 @@ export function normalize(value, context, path = '') {
   if (/\.accounts\.\d+\.password_hash$/.test(path)) {
     assert.match(value, /^\$argon2id\$/)
     return value === context.stack.hash.customer ? '<seed>' : '<changed>'
-  }
-  if (/\.policy_import_batches\.\d+\.request_digest$/.test(path) && value) {
-    assert.match(value, /^[a-f0-9]{64}$/)
-    return '<request-digest>'
   }
   if (path.endsWith('.preview_token')) return context.keys.lookup('preview', value)
   if (path.endsWith('.revision')) return context.keys.lookup('draft', value)

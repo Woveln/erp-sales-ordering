@@ -61,6 +61,26 @@ export function verifyMutations(name, reference, candidate, client) {
     change('http.export-orders.body.sheets.0.cells.G4.0', 'n', 's')
   }
   if (name === 'policy-import') {
+    const batches = db.final.policy_import_batches
+    const invalidDigest = (code, replacement) => {
+      const position = batches.findIndex(row => row.receipt.code === code)
+      assert.ok(position >= 0)
+      const path = `db.final.policy_import_batches.${position}.request_digest`
+      const copy = structuredClone(candidate)
+      copy.db.final.policy_import_batches[position].request_digest = replacement
+      const expected = batches[position].request_digest
+      assert.deepEqual(difference(candidate, copy), { path, left: expected, right: replacement })
+      assert.throws(() => normalize(copy, client), {
+        code: 'ERR_ASSERTION', operator: 'strictEqual', actual: replacement, expected,
+        message: new RegExp(`^\\.db\\.final\\.policy_import_batches\\.${position}\\.request_digest(?:\\n|$)`),
+      })
+      results.push({ scenario: name, path, code, left: expected, right: replacement })
+    }
+    const committed = batches.find(row => row.receipt.code === 'committed').request_digest
+    invalidDigest('committed', '0'.repeat(64))
+    invalidDigest('committed', committed.replace(/^./, initial => initial === 'f' ? 'e' : 'f'))
+    invalidDigest('preview_stale', committed)
+    invalidDigest('batch_closed', committed)
     change('http.confirm.body.batch_id', client.plan[0], 'wrong')
     change('http.replay.body.message', '导入已完成', undefined)
     change('http.import_account_mismatch/confirm.status', 409, 200)

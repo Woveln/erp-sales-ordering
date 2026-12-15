@@ -113,3 +113,21 @@ test('合同与行的编号一致换名不影响比较，引用类型必须一�
   assert.deepEqual(sample(1, 2), sample(88, 99))
   assert.equal(difference(sample(1, 2), sample(1, '2')).path, 'wire.0.body.rows.0.row_id')
 })
+
+test('物流持久化仅允许本侧实际端点，其他设置与外发路径保留原值', () => {
+  const first = 'http://127.0.0.1:51101'
+  const second = 'http://127.0.0.1:51102'
+  const sample = (gateway, bridge_url = gateway, key = 'zhibang_logistics_companies') => normalize({
+    db: { final: { system_settings: [{ key, value: { bridge_url } }] } },
+  }, { stack: { gateway } })
+  assert.deepEqual(sample(first), sample(second))
+  for (const wrong of [second, first + '/wrong', first + '?', 'http://localhost:51101', '', null]) {
+    assert.throws(() => sample(first, wrong), {
+      code: 'ERR_ASSERTION', operator: 'strictEqual', message: /^\.db\.final\.system_settings\.0\.value\.bridge_url(?:\n|$)/,
+      actual: wrong, expected: first,
+    })
+  }
+  assert.equal(difference(sample(first, first, 'other'), sample(second, second, 'other')).path, 'db.final.system_settings.0.value.bridge_url')
+  const wire = path => normalize({ wire: [{ path }] }, { stack: { gateway: first } })
+  assert.equal(difference(wire('/options?'), wire('/options')).path, 'wire.0.path')
+})
