@@ -15,6 +15,8 @@ target/sales-go --mode demo --port 0 --insecure-http --db-path "$(mktemp -d "$PW
 
 指定本地 `MOCK_TEST_BRIDGE_BIN` 后，依次执行 `bash scripts/ci.sh` 和 `bash scripts/ci-go.sh`。前者构建 Rust 基线与前端并验证模拟栈，后者运行 gofmt、模块校验、vet、竞态检查、双栈及 Go 三层回归。只跑 `go test ./...` 会跳过需要外部二进制和栈清单的用例。
 
+Orca 的 linked worktree 使用 `.git` 文件，而 Go 的 VCS 戳只识别 `.git` 目录；`scripts/ci-go.sh` 会在这种本地工作树中用同提交的临时普通 clone 构建候选，官方 checkout 仍直接在干净工作树构建。工作树有未提交的已跟踪或未忽略文件时脚本会拒绝构建，避免产生名不副实的 `vcs.modified=false`。
+
 |验收入口|检查范围|
 |---|---|
 |`TestDocumentedRoutes`|下表与实际路由注册一致，路径覆盖不代表每种业务组合均已验证。|

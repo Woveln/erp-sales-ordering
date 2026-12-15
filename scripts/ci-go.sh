@@ -19,9 +19,23 @@ go mod download
 go mod verify
 git diff --exit-code HEAD -- go.mod go.sum
 go vet -mod=readonly ./...
-go build -mod=readonly -trimpath -buildvcs=true -o "$SALES_TEST_GO_BIN" ./cmd/sales
-go version -m "$SALES_TEST_GO_BIN" | tee target/sales-go.buildinfo
+if [[ -n "$(git status --porcelain=v1 --untracked-files=normal)" ]]; then
+  printf '构建带 VCS 戳的 Go 产物前工作树必须干净。\n' >&2
+  exit 1
+fi
 candidate_commit=$(git rev-parse HEAD)
+build_root=$PWD
+if [[ ! -d .git ]]; then
+  build_root=$(mktemp -d "$PWD/target/vcs-build.XXXXXX")
+  git clone --no-local --shared --quiet "$PWD" "$build_root/src"
+  git -C "$build_root/src" checkout --quiet --detach "$candidate_commit"
+  build_root=$build_root/src
+fi
+(
+  cd "$build_root"
+  go build -mod=readonly -trimpath -buildvcs=true -o "$SALES_TEST_GO_BIN" ./cmd/sales
+)
+go version -m "$SALES_TEST_GO_BIN" | tee target/sales-go.buildinfo
 candidate_revision=$(sed -n 's/^[[:space:]]*build[[:space:]]\{1,\}vcs\.revision=//p' target/sales-go.buildinfo | head -1)
 candidate_path=$(sed -n 's/^[[:space:]]*path[[:space:]]\{1,\}//p' target/sales-go.buildinfo | head -1)
 if [[ "$candidate_revision" != "$candidate_commit" ]]; then
