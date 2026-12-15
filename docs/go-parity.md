@@ -65,7 +65,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 
 ## 路由清单
 
-按 `src/main.rs` 的 `app_with_manuals` 与 `src/fulfillment.rs` 的 `routes` 清点，共 93 个方法与路径组合。Go 的 `/manual/{filename...}` 同时覆盖 Rust 的 `/manual/` 和 `/manual/{*filename}`。下表用于核对注册范围，单列的别名也须通过相同权限检查。GET 隐含 HEAD。静态目录在路由之外处理。
+按 `src/main.rs` 的 `app_with_manuals` 与 `src/fulfillment.rs` 的 `routes` 清点共 93 个方法与路径组合，另加 1 个 Go 新增的客户政策总览只读聚合端点（Rust 冻结基线无对应路由），下表共 94 个。Go 的 `/manual/{filename...}` 同时覆盖 Rust 的 `/manual/` 和 `/manual/{*filename}`。下表用于核对注册范围，单列的别名也须通过相同权限检查。GET 隐含 HEAD。静态目录在路由之外处理。
 
 |模块|方法|路径|
 |---|---|---|
@@ -119,6 +119,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 |C|DELETE|`/api/admin/rebate-rules/{id}`|
 |C|GET,POST|`/api/admin/gift-rules`|
 |C|DELETE|`/api/admin/gift-rules/{id}`|
+|C|GET|`/api/admin/customer-policy-overview`|
 |C|GET,PUT|`/api/admin/customer-policies/{customer_id}`|
 |C|GET|`/api/admin/rebate-policies`|
 |C|POST,DELETE|`/api/admin/rebate-policies/{customer_id}/{product_id}/{kind}`|

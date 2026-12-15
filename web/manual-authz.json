@@ -470,6 +470,15 @@
       },
       "tabs": [
         {
+          "key": "overview",
+          "label": "客户总览",
+          "visible": {
+            "allCapabilities": [
+              "can_manage_rules"
+            ]
+          }
+        },
+        {
           "key": "customer",
           "label": "按客户配置",
           "visible": {
@@ -587,6 +596,7 @@
         {
           "key": "policies",
           "tabs": [
+            "overview",
             "customer",
             "general",
             "freight"
@@ -672,6 +682,7 @@
         {
           "key": "policies",
           "tabs": [
+            "overview",
             "customer",
             "general",
             "freight"
@@ -964,6 +975,7 @@
         {
           "key": "policies",
           "tabs": [
+            "overview",
             "customer",
             "general",
             "freight"
@@ -1019,6 +1031,7 @@
         {
           "key": "policies",
           "tabs": [
+            "overview",
             "customer",
             "general",
             "freight"
@@ -1560,6 +1573,7 @@
         {
           "key": "policies",
           "tabs": [
+            "overview",
             "customer",
             "general",
             "freight"

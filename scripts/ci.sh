@@ -16,7 +16,7 @@ node --test web/chrome86-artifacts.test.mjs
 node scripts/check-manual-package.mjs
 node --test scripts/check-manual-package.test.mjs web/manual.test.mjs web/manual-client.test.mjs
 step '前端查询串、行级提示、运费和页面冒烟'
-node --test web/query.test.mjs web/pages-smoke.test.mjs web/order-lines.test.mjs web/order-discount.test.mjs web/orders-inline.test.mjs web/sidebar-state.test.mjs web/freight-records.test.mjs web/freight-import.test.mjs web/rule-units.test.mjs web/policy-xlsx.test.mjs web/customer-policy-details.test.mjs web/customer-policy-grid.test.mjs web/policy-editor-state.test.mjs web/session-refresh.test.mjs
+node --test web/query.test.mjs web/pages-smoke.test.mjs web/order-lines.test.mjs web/order-discount.test.mjs web/orders-inline.test.mjs web/sidebar-state.test.mjs web/freight-records.test.mjs web/freight-import.test.mjs web/rule-units.test.mjs web/policy-xlsx.test.mjs web/customer-policy-details.test.mjs web/customer-policy-grid.test.mjs web/policy-editor-state.test.mjs web/session-refresh.test.mjs web/customer-policy-overview.test.mjs
 step 'mock 服务与发布标签规则'
 node --test mock/zhibang.test.mjs
 bash scripts/test-release-tags.sh

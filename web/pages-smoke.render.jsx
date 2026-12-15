@@ -17,6 +17,7 @@ import { defaultPage, pageDeclaresTabs, pageTabs, pageTitle, resolvePage, resolv
 import { DraftBox, DraftList, draftEditorKey, draftCountText, draftBoxSummary } from './src/draft-box.jsx'
 import { CustomerPoliciesPage, ProductPolicyDetails, PolicyGridRow, GeneralPolicyPanel, RebateLinesEditor, GiftPolicySection, FreightPolicySection, PolicySourceSummary, AllProductsRebateEditor, buildPolicyPayload, applyRebateResponse, policyPathError, conflictDiffText, customerPolicyEntries, giftFormFromRule, giftSignature, parseMoneyCents, rebateCoordinate, rebateDraftFromRule, blankRebateDraft, ruleStateText, validateRebateDraft,
   duplicateRebateCoordinates, policyConflictItems, nextRebateRowKey, POLICY_TABS } from './src/customer-policies.jsx'
+import { CustomerPolicyOverview, PolicyOverviewDetailDialog } from './src/customer-policy-overview.jsx'
 import { initialSidebarCollapsed, workspaceClass } from './src/sidebar-state.js'
 import { createSingleFlight } from './src/session-refresh.js'
 import { createPolicyActionGuard, createPolicyState, diffPolicy, persistedRebateRule, rebateForm } from './src/policy-editor-state.js'
@@ -923,6 +924,7 @@ export function renderRuleReadError(importReadBlocked = false) {
 
 export function renderCustomerPoliciesTab(tab = 'customer', canManageRules = true) {
   const useResource = path => {
+    if (String(path).includes('customer-policy-overview')) return { value: { customers: [] }, error: null, refresh: () => {} }
     if (String(path).startsWith('/admin/freight/manual')) return { value: { entries: [] }, error: null, refresh: () => {} }
     if (String(path).includes('rebate-rules?scope=customer_all')) return { value: [], error: null, refresh: () => {} }
     if (String(path).includes('rebate-rules?scope=customer_product')) return { value: policyRebates, error: null, refresh: () => {} }
@@ -935,6 +937,18 @@ export function renderCustomerPoliciesTab(tab = 'customer', canManageRules = tru
   }
   return renderToString(<CustomerPoliciesPage tab={tab} onTabChange={() => {}}
     useResource={useResource} api={api} sessionFetch={api} identity={{ staff: true, username: 'mock-admin', can_manage_rules: canManageRules }} />)
+}
+
+export function renderCustomerPolicyOverview({
+  payload = { customers: [] }, error = '', refresh = () => {}, initialQuery = '', onOpenCustomerConfig = null,
+} = {}) {
+  const useResource = () => ({ value: payload, error, refresh })
+  return renderToString(<CustomerPolicyOverview useResource={useResource} initialQuery={initialQuery}
+    onOpenCustomerConfig={onOpenCustomerConfig} />)
+}
+
+export function renderPolicyOverviewDetail(customer, today = '2026-12-16') {
+  return renderToString(<PolicyOverviewDetailDialog customer={customer} today={today} onClose={() => {}} />)
 }
 
 export const renderCombinedPolicyReview = (preview, overwriteChanged, excel = false) =>

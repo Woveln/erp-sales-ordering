@@ -31,6 +31,7 @@ export const navigationPages = [
     key: 'policies', label: '优惠与规则', icon: 'rules',
     visible: hasRules,
     tabs: [
+      { key: 'overview', label: '客户总览', visible: hasRules },
       { key: 'customer', label: '按客户配置', visible: hasRules },
       { key: 'general', label: '通用规则', visible: hasRules },
       { key: 'freight', label: '客户商品运费', visible: hasRules },

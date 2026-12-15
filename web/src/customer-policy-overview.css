@@ -1,0 +1,245 @@
+.policy-overview .card-title.spread {
+  align-items: flex-start;
+}
+
+.policy-overview .card-title h2,
+.policy-overview .card-title p {
+  margin: 0;
+}
+
+.policy-overview .card-title p {
+  margin-block-start: 0.25rem;
+}
+
+.policy-overview-search-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.5rem 0.875rem;
+}
+
+.policy-overview-search-row .search-field {
+  flex: 1 1 22rem;
+  max-inline-size: 42rem;
+}
+
+.policy-overview .policy-overview-table {
+  inline-size: 100%;
+  min-inline-size: 58rem;
+  table-layout: fixed;
+}
+
+.policy-overview-table thead th:nth-child(1) {
+  inline-size: 18%;
+}
+
+.policy-overview-table thead th:nth-child(2),
+.policy-overview-table thead th:nth-child(3) {
+  inline-size: 36%;
+}
+
+.policy-overview-table thead th:nth-child(4) {
+  inline-size: 10%;
+}
+
+.policy-overview-row {
+  cursor: pointer;
+}
+
+.policy-overview-row:hover,
+.policy-overview-row:focus-within {
+  background: #eef6f3;
+}
+
+.policy-overview-customer {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-hover);
+  font: inherit;
+  font-weight: 650;
+  line-height: 1.4;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.policy-overview-customer:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+.policy-overview-open {
+  color: var(--accent);
+  font-size: 0.8125rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.policy-overview-summary {
+  display: grid;
+  gap: 0.25rem;
+  min-inline-size: 0;
+}
+
+.rg-dialog.policy-overview-detail-dialog {
+  inline-size: min(94vw, 64rem);
+  max-inline-size: min(94vw, 64rem);
+}
+
+.policy-overview-summary-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+  min-inline-size: 0;
+}
+
+.policy-overview-summary-badges .badge {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.policy-overview-summary-badges .policy-overview-invalid-badge {
+  max-inline-size: 100%;
+  white-space: normal;
+}
+
+.policy-overview-summary-text {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.policy-overview-unset {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.policy-overview-detail-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.policy-overview-detail-summary > div {
+  display: grid;
+  align-content: start;
+  gap: 0.375rem;
+  min-inline-size: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+}
+
+.policy-overview-detail-label {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.policy-overview-detail-section {
+  display: grid;
+  gap: 0.625rem;
+  min-inline-size: 0;
+}
+
+.policy-overview-section-head {
+  display: grid;
+  gap: 0.125rem;
+}
+
+.policy-overview-section-head h3 {
+  margin: 0;
+}
+
+.policy-overview-detail-table {
+  min-inline-size: 46rem;
+}
+
+.policy-overview-tier-table {
+  min-inline-size: 50rem;
+}
+
+.policy-overview-gift-rule {
+  display: grid;
+  gap: 0.5rem;
+  min-inline-size: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+}
+
+.policy-overview-gift-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.policy-overview-gift-head > div {
+  min-inline-size: 0;
+}
+
+.policy-overview-gift-badges {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.375rem;
+}
+
+.policy-overview-gift-badges .badge {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.policy-overview-gift-head h4 {
+  margin: 0;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.policy-overview-gift-head small {
+  display: block;
+  margin-block-start: 0.125rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.policy-overview-gift-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.875rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.policy-overview-gift-rule .table-scroll {
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--surface);
+}
+
+.policy-overview-gift-rule .policy-overview-gift-warning {
+  margin: 0;
+}
+
+.policy-overview .table-scroll td {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 47.99rem) {
+  .rg-dialog.policy-overview-detail-dialog {
+    inline-size: 96vw;
+    max-inline-size: 96vw;
+  }
+
+  .policy-overview-detail-summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
