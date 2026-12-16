@@ -467,7 +467,11 @@ func (service *contractService) reconcileDetailPlan(refreshed, snapshot, sent Ob
 			if present {
 				statusText = "与目标不一致"
 			}
-			notes = append(notes, contractWarning(fmt.Sprintf("智邦合同明细回读%s：行 %d「%s」；未自动覆盖，请人工核对", statusText, row.RowID, label)))
+			kind := "detail_field_missing"
+			if present {
+				kind = "detail_field"
+			}
+			notes = append(notes, contractNote{kind: kind, text: fmt.Sprintf("智邦合同明细回读%s：行 %d「%s」；未自动覆盖，请人工核对", statusText, row.RowID, label)})
 			updated.Warning = appendWarning(updated.Warning, key+"不一致")
 			if critical {
 				updated.State = "manual"

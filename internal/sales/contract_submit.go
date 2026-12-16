@@ -261,6 +261,9 @@ func (service *contractService) Submit(ctx context.Context, user Identity, id st
 		}
 	}
 	freezeAll := func(ordHint, reason, detail string) error {
+		if reason == "contract_collision" {
+			progress("collision", "frozen")
+		}
 		var shippingErr error
 		if selectedShipping {
 			shippingErr = service.recordShippingConflict(ctx, order, ordHint, Str(order["number"]), reason, user.Username)
