@@ -179,11 +179,11 @@ func (input importRequest) replay(ctx context.Context, db orderReader) (*importR
 	return importReplay(digest, receipt, input.kind, input.digest)
 }
 
-func (input importRequest) build(ctx context.Context, tx *sql.Tx, rows []importCSVRow, issues []importIssue, directory *importDirectory, source string) (*importPlan, error) {
+func (input importRequest) build(ctx context.Context, app *App, tx *sql.Tx, rows []importCSVRow, issues []importIssue, directory *importDirectory, source string) (*importPlan, error) {
 	var plan *importPlan
 	var err error
 	if input.kind == "customer-policies" {
-		plan, err = importBuildUnifiedPlan(ctx, tx, rows, directory, input.overwrite)
+		plan, err = importBuildUnifiedPlan(ctx, app, tx, rows, directory, input.overwrite)
 	} else {
 		plan, err = importBuildLegacyRulesPlan(ctx, tx, input.kind, rows, directory, false)
 	}
@@ -250,7 +250,7 @@ func (app *App) importBatch(confirm bool) Handler {
 				return importRespond(writer, input.actor, receipt, true)
 			}
 		}
-		plan, err := input.build(ctx, tx, rows, issues, directory, source)
+		plan, err := input.build(ctx, app, tx, rows, issues, directory, source)
 		if err != nil {
 			return err
 		}

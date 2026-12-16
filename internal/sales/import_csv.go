@@ -23,7 +23,7 @@ var (
 	importRebate   = []string{"customer_code", "customer_name", "product_code", "product_name", "rebate_type", "method", "value"}
 	importRebates  = []string{"适用范围", "客户类别", "客户编号", "客户名称", "销售商品编号", "销售商品名称", "返利种类", "返利方式", "返利值", "启用规则", "生效日", "截止日"}
 	importGifts    = []string{"适用范围", "客户编号", "客户名称", "销售商品编号", "销售商品名称", "自动搭赠安排", "买入门槛", "赠品商品编号", "赠品商品名称", "每档赠送数量", "规则名称", "赠送方式", "单订单最多触发次数", "启用规则", "生效日", "截止日"}
-	importCombined = []string{"客户名称", "销售商品名称", "销售单位", "定额返利（元）", "返利比例（%）", "搭赠买入量", "搭赠赠送量", "赠品单位", "每单位运费（元）", "客户编号", "销售商品编号", "赠品商品名称", "赠品商品编号", "返利种类", "返利适用范围", "客户类别", "返利启用", "返利生效日", "返利截止日", "搭赠适用范围", "自动搭赠安排", "搭赠规则名称", "赠送方式", "单订单最多触发次数", "搭赠启用", "搭赠生效日", "搭赠截止日"}
+	importCombined = []string{"客户名称", "销售商品名称", "销售单位", "定额返利（元）", "返利比例（%）", "搭赠买入量", "搭赠赠送量", "赠品单位", "每单位运费（元）", "客户编号", "销售商品编号", "赠品商品名称", "赠品商品编号", "返利种类", "返利适用范围", "客户类别", "返利启用", "返利生效日", "返利截止日", "搭赠适用范围", "自动搭赠安排", "搭赠规则名称", "赠送方式", "单订单最多触发次数", "搭赠启用", "搭赠生效日", "搭赠截止日", "拆分1数量", "拆分1业务类型", "拆分2数量", "拆分2业务类型"}
 )
 
 type importIssue struct {
@@ -104,6 +104,11 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 	for i := range header {
 		header[i] = strings.TrimSpace(header[i])
 	}
+	legacyCombined := false
+	if len(columns) == len(importCombined) && len(header) == len(importCombined)-4 && slices.Equal(header, columns[:len(header)]) {
+		legacyCombined = true
+		header = append(header, columns[len(header):]...)
+	}
 	if !slices.Equal(header, columns) {
 		add(importIssue{Code: "csv_header", Message: "CSV 列名或顺序与模板不一致，请重新下载模板"})
 		return nil, issues
@@ -125,6 +130,9 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 		}
 		for i := range fields {
 			fields[i] = strings.TrimSpace(fields[i])
+		}
+		if legacyCombined && len(fields) == len(columns)-4 {
+			fields = append(fields, make([]string, 4)...)
 		}
 		allEmpty := true
 		for _, field := range fields {

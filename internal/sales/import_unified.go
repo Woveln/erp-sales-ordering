@@ -41,11 +41,15 @@ const (
 	importColGiftEnabled
 	importColGiftStart
 	importColGiftEnd
+	importColSplit1Quantity
+	importColSplit1Business
+	importColSplit2Quantity
+	importColSplit2Business
 )
 
 var (
 	importRebateColumns = []int{importColRebateAmount, importColRebatePercent, importColRebateType, importColRebateScope, importColCategory, importColRebateEnabled, importColRebateStart, importColRebateEnd}
-	importTierColumns   = []int{importColBuyQuantity, importColGiftQuantity, importColGiftUnit, importColGiftName, importColGiftCode, importColGiftLabel, importColGiftRepeat, importColGiftMaxUses}
+	importTierColumns   = []int{importColBuyQuantity, importColGiftQuantity, importColGiftUnit, importColGiftName, importColGiftCode, importColGiftLabel, importColGiftRepeat, importColGiftMaxUses, importColSplit1Quantity, importColSplit1Business, importColSplit2Quantity, importColSplit2Business}
 	importGiftColumns   = []int{importColGiftScope, importColGiftArrangement, importColGiftEnabled, importColGiftStart, importColGiftEnd}
 )
 
@@ -344,6 +348,8 @@ type importTierDraft struct {
 	repeat        *bool
 	maxUses       *int64
 	maxUsesSet    bool
+	split         []policyGiftSplit
+	splitSet      bool
 }
 
 type importTierKey struct {
@@ -421,7 +427,48 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 	if !okBuy || !okGift || giftProductID == nil {
 		return importTierDraft{}, false
 	}
-	draft := importTierDraft{buyQuantity: buyQuantity, giftProductID: *giftProductID, giftQuantity: giftQuantity, label: label, repeat: repeatPtr, maxUses: maxUses, maxUsesSet: maxUsesSet}
+	var split []policyGiftSplit
+	splitSet := false
+	for _, column := range []int{importColSplit1Quantity, importColSplit1Business, importColSplit2Quantity, importColSplit2Business} {
+		if importRowText(row, column) != "" {
+			splitSet = true
+		}
+	}
+	if splitSet {
+		pairs := [][2]int{{importColSplit1Quantity, importColSplit1Business}, {importColSplit2Quantity, importColSplit2Business}}
+		for index, pair := range pairs {
+			quantityText, businessText := importRowText(row, pair[0]), importRowText(row, pair[1])
+			if quantityText == "" && businessText == "" {
+				if index == 0 {
+					column := pair[0]
+					v.issue(&column, "split_pair_required", "填写拆分档位时，拆分1数量和拆分1业务类型必须成对填写")
+				}
+				continue
+			}
+			if quantityText == "" || businessText == "" {
+				column := pair[0]
+				if quantityText == "" {
+					column = pair[0]
+				} else {
+					column = pair[1]
+				}
+				v.issue(&column, "split_pair_required", "拆分数量和业务类型必须成对填写")
+				continue
+			}
+			quantity, ok := v.quantity(pair[0], importColumnName(pair[0]))
+			if !ok {
+				continue
+			}
+			business := strings.TrimSpace(businessText)
+			if !importValidText(business, 50) {
+				column := pair[1]
+				v.issue(&column, "split_business_type", "拆分业务类型须为 1 至 50 字且不含控制字符")
+				continue
+			}
+			split = append(split, policyGiftSplit{Quantity: quantity, BusinessType: business})
+		}
+	}
+	draft := importTierDraft{buyQuantity: buyQuantity, giftProductID: *giftProductID, giftQuantity: giftQuantity, label: label, repeat: repeatPtr, maxUses: maxUses, maxUsesSet: maxUsesSet, split: split, splitSet: splitSet}
 	if units != nil {
 		draft.buyUnitID = units.ID
 	}
@@ -721,7 +768,7 @@ func importTierDraftApply(draft importTierDraft, current *policyTier, line uint6
 		name := importColumnName(column)
 		*issues = append(*issues, importIssue{Line: &line, Field: &name, Code: code, Message: message})
 	}
-	if current != nil && importTierHasSplit(*current) {
+	if current != nil && importTierHasSplit(*current) && !draft.splitSet {
 		addIssue(importColBuyQuantity, "split_protected", "该档位已有拆分搭赠，请到「优惠与规则」修改此档位")
 		return nil
 	}
@@ -775,7 +822,7 @@ func importTierDraftApply(draft importTierDraft, current *policyTier, line uint6
 	if draft.label != nil {
 		label = *draft.label
 	}
-	return &policyTier{BuyQuantity: draft.buyQuantity, GiftProductID: draft.giftProductID, GiftQuantity: draft.giftQuantity, Label: label, Repeat: repeat, MaxUses: maxUses, BuyUnitID: draft.buyUnitID, GiftUnitID: giftUnitID}
+	return &policyTier{BuyQuantity: draft.buyQuantity, GiftProductID: draft.giftProductID, GiftQuantity: draft.giftQuantity, Label: label, Repeat: repeat, MaxUses: maxUses, BuyUnitID: draft.buyUnitID, GiftUnitID: giftUnitID, Split: draft.split}
 }
 
 func importBuildGiftGroup(drafts []importGiftDraft, issues *[]importIssue) *importGiftGroupBuild {
@@ -928,7 +975,7 @@ func (group *importGiftGroupBuild) apply(customerID *int64, productID int64, cur
 	return group.lines, rule, nil
 }
 
-func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow, d *importDirectory, overwrite bool) (*importPlan, error) {
+func importBuildUnifiedPlan(ctx context.Context, app *App, tx *sql.Tx, rows []importCSVRow, d *importDirectory, overwrite bool) (*importPlan, error) {
 	plan := importNewPlan("customer-policies", len(rows))
 	drafts := importDraftsNew()
 	for _, row := range rows {
@@ -987,6 +1034,12 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 			return nil, err
 		}
 		if rule == nil {
+			continue
+		}
+		if err := policyCheckOptions(ctx, app, *rule); err != nil {
+			line := group.lines[0]
+			column := importColSplit1Business
+			plan.addIssue(&line, &importCombined[column], "split_business_type", err.Error())
 			continue
 		}
 		column := importColBuyQuantity

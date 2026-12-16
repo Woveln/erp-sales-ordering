@@ -303,7 +303,7 @@ func importCellValue(cell *importXMLNode, column int, formats *importExcelStyles
 }
 
 func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []string, date1904 bool) (string, error) {
-	rows := make([][27]string, importMaxRows+1)
+	rows := make([][31]string, importMaxRows+1)
 	seen := map[[2]int]bool{}
 	last, size := 1, 0
 	large := Bad("Excel 转换后的 CSV 最大 512 KiB，请分批导入")
@@ -351,7 +351,7 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 			return "", cellError(row, column, "每次最多导入1000数据行，请移至第2至1001行")
 		}
 		if column >= len(importCombined) {
-			return "", cellError(row, column, "超出模板27列，请删除多余内容")
+			return "", cellError(row, column, "超出模板31列（旧模板27列），请删除多余内容")
 		}
 		if strings.IndexFunc(value, unicode.IsControl) >= 0 {
 			return "", cellError(row, column, "不支持换行或控制字符，请在单个单元格内填写")
@@ -359,11 +359,23 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 		rows[row-1][column] = value
 		last = max(last, row)
 	}
-	for column, title := range importCombined {
+	legacyHeader := true
+	for column, title := range importCombined[:27] {
 		if rows[0][column] != title {
+			legacyHeader = false
 			return "", cellError(1, column, "列名或顺序与模板不一致，请重新下载模板")
 		}
 	}
+	for offset, title := range importCombined[27:] {
+		column := offset + 27
+		if rows[0][column] != "" {
+			legacyHeader = false
+		}
+		if rows[0][column] != title && rows[0][column] != "" {
+			return "", cellError(1, column, "列名或顺序与模板不一致，请重新下载模板")
+		}
+	}
+	_ = legacyHeader
 	var output strings.Builder
 	for _, row := range rows[:last] {
 		for index, value := range row {
