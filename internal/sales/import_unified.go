@@ -1062,14 +1062,11 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 		if rule == nil {
 			continue
 		}
-		explicitSplit := false
+		explicitSplit := map[importTierKey]importTierDraft{}
 		for _, draft := range list {
-			if draft.tier != nil && draft.tier.splitSet {
-				explicitSplit = true
-				break
-			}
+			if draft.tier != nil && draft.tier.splitSet { explicitSplit[draft.tier.key()] = *draft.tier }
 		}
-		if explicitSplit && rule.Enabled {
+		if len(explicitSplit) > 0 && rule.Enabled {
 			if err := policyCheckOptionsResponse(*rule, options, true); err != nil {
 				line := group.lines[0]
 				column := importColSplit1Business
@@ -1084,6 +1081,7 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 					if draft.tier == nil {
 						continue
 					}
+					if _, ok := explicitSplit[draft.tier.key()]; !ok { continue }
 					for index, segment := range draft.tier.split {
 						if segment.BusinessType == value && index < len(importSplitColumns) {
 							line, column = draft.line, importSplitColumns[index][1]
