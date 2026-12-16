@@ -45,13 +45,31 @@ const (
 	importColSplit1Business
 	importColSplit2Quantity
 	importColSplit2Business
+	importColSplit3Quantity
+	importColSplit3Business
+	importColSplit4Quantity
+	importColSplit4Business
+	importColSplit5Quantity
+	importColSplit5Business
+	importColSplit6Quantity
+	importColSplit6Business
+	importColSplit7Quantity
+	importColSplit7Business
+	importColSplit8Quantity
+	importColSplit8Business
+	importColSplit9Quantity
+	importColSplit9Business
+	importColSplit10Quantity
+	importColSplit10Business
 )
 
 var (
 	importRebateColumns = []int{importColRebateAmount, importColRebatePercent, importColRebateType, importColRebateScope, importColCategory, importColRebateEnabled, importColRebateStart, importColRebateEnd}
-	importTierColumns   = []int{importColBuyQuantity, importColGiftQuantity, importColGiftUnit, importColGiftName, importColGiftCode, importColGiftLabel, importColGiftRepeat, importColGiftMaxUses, importColSplit1Quantity, importColSplit1Business, importColSplit2Quantity, importColSplit2Business}
+	importTierColumns   = []int{importColBuyQuantity, importColGiftQuantity, importColGiftUnit, importColGiftName, importColGiftCode, importColGiftLabel, importColGiftRepeat, importColGiftMaxUses, importColSplit1Quantity, importColSplit1Business, importColSplit2Quantity, importColSplit2Business, importColSplit3Quantity, importColSplit3Business, importColSplit4Quantity, importColSplit4Business, importColSplit5Quantity, importColSplit5Business, importColSplit6Quantity, importColSplit6Business, importColSplit7Quantity, importColSplit7Business, importColSplit8Quantity, importColSplit8Business, importColSplit9Quantity, importColSplit9Business, importColSplit10Quantity, importColSplit10Business}
 	importGiftColumns   = []int{importColGiftScope, importColGiftArrangement, importColGiftEnabled, importColGiftStart, importColGiftEnd}
 )
+
+var importSplitColumns = [][2]int{{importColSplit1Quantity, importColSplit1Business}, {importColSplit2Quantity, importColSplit2Business}, {importColSplit3Quantity, importColSplit3Business}, {importColSplit4Quantity, importColSplit4Business}, {importColSplit5Quantity, importColSplit5Business}, {importColSplit6Quantity, importColSplit6Business}, {importColSplit7Quantity, importColSplit7Business}, {importColSplit8Quantity, importColSplit8Business}, {importColSplit9Quantity, importColSplit9Business}, {importColSplit10Quantity, importColSplit10Business}}
 
 func importCombinedTemplateCSV() string {
 	var builder strings.Builder
@@ -429,19 +447,23 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 	}
 	var split []policyGiftSplit
 	splitSet := false
-	for _, column := range []int{importColSplit1Quantity, importColSplit1Business, importColSplit2Quantity, importColSplit2Business} {
-		if importRowText(row, column) != "" {
-			splitSet = true
+	for _, pair := range importSplitColumns {
+		for _, column := range pair {
+			if importRowText(row, column) != "" {
+				splitSet = true
+			}
 		}
 	}
 	if splitSet {
-		pairs := [][2]int{{importColSplit1Quantity, importColSplit1Business}, {importColSplit2Quantity, importColSplit2Business}}
-		for index, pair := range pairs {
+		for index, pair := range importSplitColumns {
 			quantityText, businessText := importRowText(row, pair[0]), importRowText(row, pair[1])
 			if quantityText == "" && businessText == "" {
 				if index == 0 {
 					column := pair[0]
 					v.issue(&column, "split_pair_required", "填写拆分档位时，拆分1数量和拆分1业务类型必须成对填写")
+				}
+				if index > 1 {
+					break
 				}
 				continue
 			}

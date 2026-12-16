@@ -303,7 +303,7 @@ func importCellValue(cell *importXMLNode, column int, formats *importExcelStyles
 }
 
 func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []string, date1904 bool) (string, error) {
-	rows := make([][31]string, importMaxRows+1)
+	rows := make([][47]string, importMaxRows+1)
 	seen := map[[2]int]bool{}
 	last, size := 1, 0
 	large := Bad("Excel 转换后的 CSV 最大 512 KiB，请分批导入")

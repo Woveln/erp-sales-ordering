@@ -283,6 +283,15 @@ func importNumeric(raw string, column int, formats []importNumberFormat, date190
 		}
 	case 3, 4, 8:
 	default:
+		if column >= 27 && column%2 == 1 {
+			if strings.Contains(number, ".") {
+				return "", "数量或次数须为整数，请按整数填写"
+			}
+			return number, ""
+		}
+		if column >= 28 {
+			return "", "名称、单位和选项须按文本填写，请将单元格改为文本"
+		}
 		return "", "名称、单位和选项须按文本填写，请将单元格改为文本"
 	}
 	return number, ""

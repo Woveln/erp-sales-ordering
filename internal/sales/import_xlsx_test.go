@@ -120,7 +120,7 @@ func TestImportExcelInvalid(t *testing.T) {
 		`<row r="2"><c r="B2"/><c r="B2"/></row>`:                   "重复的单元格",
 		`<row r="2"><c r="A3"/></row>`:                              "行号与所在行不一致",
 		`<row r="1002"><c r="D1002"><v>0</v></c></row>`:             "1000数据行",
-		`<row r="2"><c r="AB2" t="str"><v>1</v></c></row>`:          "超出模板27列",
+		`<row r="2"><c r="AV2" t="str"><v>1</v></c></row>`:          "超出模板47列",
 		`<row r="2"><c r="A2" t="str"><v>abc&#10;def</v></c></row>`: "控制字符",
 		`<row r="2"><c r="E2" s="999"><v>1</v></c></row>`:           "样式引用不存在",
 		`<mergeCell ref="A2:B2"/>`:                                  "合并单元格",
