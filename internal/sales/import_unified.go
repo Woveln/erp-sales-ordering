@@ -1070,7 +1070,7 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 			}
 		}
 		if explicitSplit && rule.Enabled {
-			if err := policyCheckOptionsResponse(*rule, options); err != nil {
+			if err := policyCheckOptionsResponse(*rule, options, true); err != nil {
 				line := group.lines[0]
 				column := importColSplit1Business
 				message := err.Error()

@@ -216,10 +216,10 @@ func policyCheckOptions(ctx context.Context, app *App, rule policyGiftSave) erro
 	if app.Catalog != nil {
 		response = app.Catalog.BusinessTypes(ctx, false)
 	}
-	return policyCheckOptionsResponse(rule, response)
+	return policyCheckOptionsResponse(rule, response, false)
 }
 
-func policyCheckOptionsResponse(rule policyGiftSave, response Object) error {
+func policyCheckOptionsResponse(rule policyGiftSave, response Object, strict bool) error {
 	if !rule.Enabled {
 		return nil
 	}
@@ -231,7 +231,7 @@ func policyCheckOptionsResponse(rule policyGiftSave, response Object) error {
 				for _, option := range Objects(response["options"]) {
 					available[Str(option["value"])] = true
 				}
-				if response["degraded"] == true || response["stale"] == true || len(available) == 0 {
+				if response["degraded"] == true || strict && response["stale"] == true || len(available) == 0 {
 					return Bad("当前无法校验拆分业务类型选项，选项服务暂不可用，请稍后重试后再启用拆分档位")
 				}
 			}

@@ -16,14 +16,18 @@ import (
 
 type importTestCatalog struct {
 	CatalogService
-	units map[int64]string
+	units   map[int64]string
+	options func(context.Context, bool) Object
 }
 
 func (catalog *importTestCatalog) ImportDirectory(ctx context.Context, fresh bool) ([]Object, []Object, string, error) {
 	return []Object{{"id": 1, "name": "模拟甲", "code": "A"}, {"id": 2, "name": "模拟乙", "code": "B"}}, []Object{{"id": 9, "code": "P", "name": "模拟点心", "unit": "件", "default_unit_id": 1, "units": catalog.units, "gift_units": catalog.units}}, "demo", nil
 }
 func (catalog *importTestCatalog) LockSource(source string) (func(), error) { return func() {}, nil }
-func (catalog *importTestCatalog) BusinessTypes(context.Context, bool) Object {
+func (catalog *importTestCatalog) BusinessTypes(ctx context.Context, refresh bool) Object {
+	if catalog.options != nil {
+		return catalog.options(ctx, refresh)
+	}
 	return Object{"degraded": false, "options": []any{Object{"value": "赠送"}, Object{"value": "促销"}}}
 }
 
@@ -137,6 +141,29 @@ func TestImportSplitValidationAndProtection(t *testing.T) {
 	}
 	if status, result := fixture.post(importTestRoot+"preview", Object{"csv": valid}); status != 200 || Int(result["unchanged"]) != 1 {
 		t.Fatal(status, result)
+	}
+}
+
+func TestImportExplicitOptionsRejectStaleAndOrdinaryOffline(t *testing.T) {
+	fixture := importNewFixture(t)
+	catalog := fixture.app.Catalog.(*importTestCatalog)
+	available := true
+	catalog.options = func(_ context.Context, _ bool) Object {
+		if !available {
+			return Object{"stale": true, "options": []any{Object{"value": "赠送"}}}
+		}
+		return Object{"options": []any{Object{"value": "赠送"}, Object{"value": "促销"}}}
+	}
+	valid := splitImportCSV("1", "赠送", "1", "促销")
+	preview := fixture.preview(t, valid)
+	available = false
+	status, result := fixture.post(importTestRoot+"confirm", preview)
+	if status != 409 || result["code"] != "preview_stale" || fixture.count(t, "gift_rules_v2") != 0 {
+		t.Fatalf("stale options committed: %d %#v", status, result)
+	}
+	ordinary := splitImportCSV()
+	if status, result := fixture.post(importTestRoot+"preview", Object{"csv": ordinary}); status != 200 || len(Objects(result["issues"])) != 0 {
+		t.Fatalf("ordinary import blocked offline: %d %#v", status, result)
 	}
 }
 
