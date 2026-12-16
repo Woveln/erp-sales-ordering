@@ -179,6 +179,17 @@ func (input importRequest) replay(ctx context.Context, db orderReader) (*importR
 	return importReplay(digest, receipt, input.kind, input.digest)
 }
 
+func (input importRequest) replayAfterFailure(ctx context.Context, failure error, db orderReader) (*importReceipt, error) {
+	receipt, err := input.replay(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if receipt != nil {
+		return receipt, nil
+	}
+	return nil, failure
+}
+
 func (input importRequest) build(ctx context.Context, tx *sql.Tx, rows []importCSVRow, issues []importIssue, directory *importDirectory, source string, options Object) (*importPlan, error) {
 	var plan *importPlan
 	var err error
@@ -261,6 +272,13 @@ func (app *App) importBatch(confirm bool) Handler {
 		}
 		directory, source, unlock, err := importLoadDirectory(ctx, app, importLegacyNeedsDirectory(input.kind, rows), true)
 		if err != nil {
+			if confirm {
+				if receipt, replayErr := input.replayAfterFailure(ctx, err, app.DB); replayErr == nil && receipt != nil {
+					return importRespond(writer, input.actor, receipt, true)
+				} else if replayErr != nil {
+					return replayErr
+				}
+			}
 			return err
 		}
 		defer unlock()
