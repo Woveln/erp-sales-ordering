@@ -98,6 +98,8 @@ jobs:
           bash scripts/check-toolchain.sh
 
       - name: 前端、Go vet 和竞态、旧库升级与三层回归
+        env:
+          CATALOG_TEST_BRIDGE_MODE: legacy
         run: bash scripts/ci.sh
 
       - name: 同一静态 Go 二进制的镜像、升级与归档烟测

@@ -66,25 +66,50 @@ func TestShippingSimulatedBridgeReadWriteUnavailable(t *testing.T) {
 	if status != 200 || health["ok"] != true {
 		t.Fatalf("healthz：%d %#v", status, health)
 	}
-	caps := Obj(Obj(health["features"])["shipping_addresses"])
-	read, readOK := caps["read_enabled"].(bool)
-	write, writeOK := caps["write_enabled"].(bool)
-	if !readOK || !writeOK || read || write {
-		t.Fatalf("真实 Bridge 进程默认应关闭收货地址读写：%#v", caps)
+	caps, hasCapabilities := Obj(Obj(health["features"])["shipping_addresses"]), false
+	if rawFeatures, ok := health["features"].(Object); ok {
+		_, hasCapabilities = rawFeatures["shipping_addresses"]
 	}
-
-	for _, path := range []string{"/v1/customers/1/shipping-addresses", "/v1/contracts/48/shipping-address"} {
-		status, doc := request(http.MethodGet, path, nil)
-		if status != 500 || Str(Obj(doc["error"])["code"]) != "config_error" {
-			t.Fatalf("关闭读时 %s：%d %#v", path, status, doc)
+	mode := os.Getenv("CATALOG_TEST_BRIDGE_MODE")
+	if mode == "legacy" && !hasCapabilities {
+		// The pinned three-layer binary predates the shipping-address protocol:
+		// its health response has no capability key and the new endpoints are
+		// 404. Keep this assertion separate from the explicit 142-disabled mode.
+		for _, path := range []string{"/v1/customers/1/shipping-addresses", "/v1/contracts/48/shipping-address"} {
+			status, doc := request(http.MethodGet, path, nil)
+			if status != http.StatusNotFound || doc != nil {
+				t.Fatalf("旧 Bridge 新路由应为 404：%s %d %#v", path, status, doc)
+			}
 		}
-	}
-	entry := shippingAddressFixture()
-	putStatus, putDoc := request(http.MethodPut, "/v1/contracts/48/shipping-address", Object{
-		"customer_id": json.Number("1"), "address_id": entry.AddressID, "expected_address_version": entry.AddressVersion,
-	})
-	if putStatus != 500 || Str(Obj(putDoc["error"])["code"]) != "config_error" {
-		t.Fatalf("关闭写时 PUT：%d %#v", putStatus, putDoc)
+		entry := shippingAddressFixture()
+		putStatus, putDoc := request(http.MethodPut, "/v1/contracts/48/shipping-address", Object{
+			"customer_id": json.Number("1"), "address_id": entry.AddressID, "expected_address_version": entry.AddressVersion,
+		})
+		if putStatus != http.StatusNotFound || putDoc != nil {
+			t.Fatalf("旧 Bridge 新 PUT 应为 404：%d %#v", putStatus, putDoc)
+		}
+	} else if !hasCapabilities {
+		t.Fatalf("新版 Bridge 必须显式返回收货地址能力：%#v", health)
+	} else {
+		read, readOK := caps["read_enabled"].(bool)
+		write, writeOK := caps["write_enabled"].(bool)
+		if !readOK || !writeOK || read || write {
+			t.Fatalf("真实 Bridge 进程默认应关闭收货地址读写：%#v", caps)
+		}
+
+		for _, path := range []string{"/v1/customers/1/shipping-addresses", "/v1/contracts/48/shipping-address"} {
+			status, doc := request(http.MethodGet, path, nil)
+			if status != 500 || Str(Obj(doc["error"])["code"]) != "config_error" {
+				t.Fatalf("关闭读时 %s：%d %#v", path, status, doc)
+			}
+		}
+		entry := shippingAddressFixture()
+		putStatus, putDoc := request(http.MethodPut, "/v1/contracts/48/shipping-address", Object{
+			"customer_id": json.Number("1"), "address_id": entry.AddressID, "expected_address_version": entry.AddressVersion,
+		})
+		if putStatus != 500 || Str(Obj(putDoc["error"])["code"]) != "config_error" {
+			t.Fatalf("关闭写时 PUT：%d %#v", putStatus, putDoc)
+		}
 	}
 
 	db, err := OpenDB(t.TempDir() + "/live-shipping.sqlite")
