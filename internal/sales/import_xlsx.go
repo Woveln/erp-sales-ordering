@@ -351,7 +351,7 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 			return "", cellError(row, column, "每次最多导入1000数据行，请移至第2至1001行")
 		}
 		if column >= len(importCombined) {
-			return "", cellError(row, column, "超出模板31列（旧模板27列），请删除多余内容")
+			return "", cellError(row, column, "超出模板47列（旧模板27/31列），请删除多余内容")
 		}
 		if strings.IndexFunc(value, unicode.IsControl) >= 0 {
 			return "", cellError(row, column, "不支持换行或控制字符，请在单个单元格内填写")
@@ -359,26 +359,23 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 		rows[row-1][column] = value
 		last = max(last, row)
 	}
-	legacyHeader := true
-	for column, title := range importCombined[:27] {
+	width := 0
+	for index, value := range rows[0] {
+		if value != "" {
+			width = index + 1
+		}
+	}
+	if width != 27 && width != 31 && width != 47 {
+		return "", cellError(1, max(width, 27)-1, "表头必须是27、31或47列")
+	}
+	for column, title := range importCombined[:width] {
 		if rows[0][column] != title {
-			legacyHeader = false
 			return "", cellError(1, column, "列名或顺序与模板不一致，请重新下载模板")
 		}
 	}
-	for offset, title := range importCombined[27:] {
-		column := offset + 27
-		if rows[0][column] != "" {
-			legacyHeader = false
-		}
-		if rows[0][column] != title && rows[0][column] != "" {
-			return "", cellError(1, column, "列名或顺序与模板不一致，请重新下载模板")
-		}
-	}
-	_ = legacyHeader
 	var output strings.Builder
 	for _, row := range rows[:last] {
-		for index, value := range row {
+		for index, value := range row[:width] {
 			if index != 0 {
 				output.WriteByte(',')
 			}

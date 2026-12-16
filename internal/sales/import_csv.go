@@ -104,12 +104,12 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 	for i := range header {
 		header[i] = strings.TrimSpace(header[i])
 	}
+	width := len(columns)
 	legacyCombined := false
-	if len(columns) == len(importCombined) && len(header) < len(columns) && (len(header) == 27 || len(header) == 31) && slices.Equal(header, columns[:len(header)]) {
-		legacyCombined = true
-		header = append(header, columns[len(header):]...)
+	if len(columns) == len(importCombined) && (len(header) == 27 || len(header) == 31 || len(header) == 47) && slices.Equal(header, columns[:len(header)]) {
+		width, legacyCombined = len(header), true
 	}
-	if !slices.Equal(header, columns) {
+	if !legacyCombined && !slices.Equal(header, columns) {
 		add(importIssue{Code: "csv_header", Message: "CSV 列名或顺序与模板不一致，请重新下载模板"})
 		return nil, issues
 	}
@@ -130,9 +130,6 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 		}
 		for i := range fields {
 			fields[i] = strings.TrimSpace(fields[i])
-		}
-		if legacyCombined && len(fields) < len(columns) {
-			fields = append(fields, make([]string, len(columns)-len(fields))...)
 		}
 		allEmpty := true
 		for _, field := range fields {
@@ -155,9 +152,12 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 				line = uint64(posLine)
 			}
 		}
-		if len(fields) != len(columns) {
+		if len(fields) != width {
 			lineIssue(line, "csv_format", "请检查是否使用英文逗号分列、引号成对且每行列数一致")
 			continue
+		}
+		if legacyCombined && width < len(columns) {
+			fields = append(fields, make([]string, len(columns)-width)...)
 		}
 		rows = append(rows, importCSVRow{Line: line, Fields: fields})
 	}

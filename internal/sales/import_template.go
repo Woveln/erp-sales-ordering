@@ -54,7 +54,13 @@ func importTemplateBook(types []string) *reportBook {
 		{"U", "按本页档位赠送,不自动搭赠", false, "可留空，默认按本页档位赠送；不自动搭赠时清空档位各列。"},
 		{"W", "达标只赠一次,每满门槛赠一次", false, "可留空；修改现有档位请核对预检结果。"},
 		{"Y", "是,否", false, "可留空；空白沿用现有规则状态，新规则默认启用。"},
-		{"AC", "赠送,促销", true, "拆分业务类型：须填写智邦当前有效业务类型，并与同段数量成对填写。"},
+	}
+	for _, column := range []string{"AC", "AE", "AG", "AI", "AK", "AM", "AO", "AQ", "AS", "AU"} {
+		validations = append(validations, struct {
+			column, list string
+			custom       bool
+			message      string
+		}{column, "赠送,促销", true, "拆分业务类型：须填写智邦当前有效业务类型，并与同段数量成对填写。"})
 	}
 	var sheet strings.Builder
 	sheet.WriteString(importSheetStart + `<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane xSplit="3" ySplit="1" topLeftCell="D2" activePane="bottomRight" state="frozen"/><selection pane="topRight" activeCell="D1" sqref="D1"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/><selection pane="topRight"/><selection pane="bottomRight"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="2" width="24.7109375" customWidth="1" style="2"/><col min="3" max="47" width="19.7109375" customWidth="1" style="2"/></cols><sheetData>` + importTemplateRow(1, importCombined, true) + `</sheetData>`)

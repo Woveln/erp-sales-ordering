@@ -455,16 +455,20 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 		}
 	}
 	if splitSet {
+		gap := false
 		for index, pair := range importSplitColumns {
 			quantityText, businessText := importRowText(row, pair[0]), importRowText(row, pair[1])
 			if quantityText == "" && businessText == "" {
+				gap = true
 				if index == 0 {
 					column := pair[0]
 					v.issue(&column, "split_pair_required", "填写拆分档位时，拆分1数量和拆分1业务类型必须成对填写")
 				}
-				if index > 1 {
-					break
-				}
+				continue
+			}
+			if gap {
+				column := pair[0]
+				v.issue(&column, "split_non_contiguous", "拆分段必须从第1段连续填写，不能跳过前面的空段")
 				continue
 			}
 			if quantityText == "" || businessText == "" {
@@ -1061,6 +1065,19 @@ func importBuildUnifiedPlan(ctx context.Context, app *App, tx *sql.Tx, rows []im
 		if err := policyCheckOptions(ctx, app, *rule); err != nil {
 			line := group.lines[0]
 			column := importColSplit1Business
+			for _, pair := range importSplitColumns {
+				for _, tier := range rule.Tiers {
+					for _, segment := range tier.Split {
+						if segment.BusinessType != "" {
+							column = pair[1]
+							break
+						}
+					}
+					if column != importColSplit1Business {
+						break
+					}
+				}
+			}
 			plan.addIssue(&line, &importCombined[column], "split_business_type", err.Error())
 			continue
 		}
