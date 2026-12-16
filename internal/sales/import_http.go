@@ -264,6 +264,11 @@ func (app *App) importBatch(confirm bool) Handler {
 			return err
 		}
 		defer unlock()
+		if input.kind == "customer-policies" {
+			if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
+				return Fail(409, "智邦连接已变更，请重新预检")
+			}
+		}
 		tx, err := app.DB.BeginTx(ctx, nil)
 		if err != nil {
 			return err
