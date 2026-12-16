@@ -26,6 +26,7 @@ type catalogService struct {
 	ttl, timeout, backoff time.Duration
 	settings              sync.RWMutex
 	current               atomic.Pointer[catalogSource]
+	generation            atomic.Uint64
 }
 
 type catalogSource struct {
@@ -42,7 +43,10 @@ func (service *catalogService) switchSource(base string) {
 	source.directory.flight = make(chan struct{}, 1)
 	source.prices.Store(&catalogPrices{})
 	service.current.Store(source)
+	service.generation.Add(1)
 }
+
+func (service *catalogService) SourceGeneration() uint64 { return service.generation.Load() }
 
 func (service *catalogService) URL() string { return service.current.Load().base }
 func (service *catalogService) ContractOriginOK() bool {

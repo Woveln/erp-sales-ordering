@@ -229,6 +229,10 @@ func (app *App) importBatch(confirm bool) Handler {
 		columns, _ := importColumns(input.kind)
 		rows, issues := importParse(input.csv, columns, true)
 		var options Object
+		generation := uint64(0)
+		if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok {
+			generation = catalog.SourceGeneration()
+		}
 		if input.kind == "customer-policies" {
 			needsOptions := false
 			for _, row := range rows {
@@ -247,6 +251,11 @@ func (app *App) importBatch(confirm bool) Handler {
 					BusinessTypes(context.Context, bool) Object
 				}); ok {
 					options = catalog.BusinessTypes(ctx, true)
+				}
+			}
+			if needsOptions {
+				if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
+					return Fail(409, "智邦连接已变更，请重新预检")
 				}
 			}
 		}
