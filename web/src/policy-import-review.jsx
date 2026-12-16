@@ -225,7 +225,10 @@ function giftTierText(tier, product, units) {
   const buyUnits = tier.buy_unit_name ? unitEntry({ id: tier.buy_unit_id, name: tier.buy_unit_name }) : units.get(product?.id)
   const giftUnits = tier.gift_unit_name ? unitEntry({ id: tier.gift_unit_id, name: tier.gift_unit_name }) : units.get(tier.gift_product_id)
   const target = ' · ' + giftArchiveText(tier, product)
-  return giftTierLine(tier, buyUnits, giftUnits) + target
+  const split = Array.isArray(tier.split) && tier.split.length
+    ? ' · 拆分 ' + tier.split.map(segment => `${segment.quantity}×${segment.business_type}`).join('、')
+    : ''
+  return giftTierLine(tier, buyUnits, giftUnits) + target + split
 }
 
 function giftArchiveText(tier, product) {
@@ -247,6 +250,17 @@ function giftStateText(state, tiers, product, units) {
     return `${tier.label} · ${giftTierText(tier, product, units)} · ${repeat}${split}` +
       (tier.buy_unit_id == null ? ' · 全部买入单位' : '') + (tier.gift_unit_id == null ? ' · 默认赠品单位' : '')
   })]
+}
+
+function splitFieldsText(fields) {
+  const firstQuantity = fields['拆分1数量']
+  const firstType = fields['拆分1业务类型']
+  const secondQuantity = fields['拆分2数量']
+  const secondType = fields['拆分2业务类型']
+  if (!firstQuantity && !firstType && !secondQuantity && !secondType) return ''
+  const first = [firstQuantity, firstType].filter(Boolean).join('×') || '—'
+  const second = [secondQuantity, secondType].filter(Boolean).join('×')
+  return ` · 拆分 ${[first, second].filter(Boolean).join('、')}`
 }
 
 export function combinedReviewRows(preview, excel = false) {
@@ -313,6 +327,7 @@ export function combinedReviewRows(preview, excel = false) {
             cells.gift += ' · 默认单位'
           }
         }
+        if (!after?.no_auto_gift && !tier?.split?.length) cells.gift += splitFieldsText(fields)
         detail.push({ label: '搭赠', before: giftStateText(before, change.old_tiers, row.product, units),
           after: giftStateText(after, change.new_tiers, row.product, units),
           note: `${scope} · ${change.replaces_entire_group ? '作用于整个搭赠组。' : '按单位与买入量合并，保留未涉及档位。'}${lines}` })
