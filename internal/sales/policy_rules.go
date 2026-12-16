@@ -220,7 +220,11 @@ func policyCheckOptions(ctx context.Context, app *App, rule policyGiftSave) erro
 }
 
 func policyGiftHasSplit(rule policyGiftSave) bool {
-	for _, tier := range rule.Tiers { if len(tier.Split) > 0 { return true } }
+	for _, tier := range rule.Tiers {
+		if len(tier.Split) > 0 {
+			return true
+		}
+	}
 	return false
 }
 
