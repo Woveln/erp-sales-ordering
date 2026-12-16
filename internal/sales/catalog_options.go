@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -18,6 +19,8 @@ const catalogLogisticsPath = "/v1/logistics-companies?enabled_only=1"
 type catalogOptions struct {
 	mu                     sync.Mutex
 	fetch                  sync.Mutex
+	sourceID               string
+	seq                    atomic.Int64
 	stored, failed, forced time.Time
 	failures               int
 	cached                 Object
@@ -96,7 +99,11 @@ func (state *catalogOptions) copy(stale bool) Object {
 	return result
 }
 
-func (state *catalogOptions) read(ctx context.Context, source *catalogSource, logistics, refresh bool) (Object, bool) {
+func (state *catalogOptions) warmStale() bool {
+	return !state.failed.IsZero() && !state.failed.Before(state.stored)
+}
+
+func (state *catalogOptions) read(ctx context.Context, source *catalogSource, logistics, refresh bool) (Object, int64, string) {
 	ttl := time.Minute
 	path := catalogBusinessPath + "?"
 	if logistics {
@@ -112,7 +119,7 @@ func (state *catalogOptions) read(ctx context.Context, source *catalogSource, lo
 	}
 	if !refresh && state.cached != nil && time.Since(state.stored) < ttl {
 		defer state.mu.Unlock()
-		return state.copy(false), false
+		return state.copy(state.warmStale()), 0, ""
 	}
 	backoff := 15 * time.Second
 	if logistics {
@@ -120,7 +127,7 @@ func (state *catalogOptions) read(ctx context.Context, source *catalogSource, lo
 	}
 	if !refresh && time.Since(state.failed) < backoff || logistics && !state.fetch.TryLock() {
 		defer state.mu.Unlock()
-		return state.copy(true), false
+		return state.copy(true), 0, ""
 	}
 	if logistics {
 		defer state.fetch.Unlock()
@@ -139,14 +146,34 @@ func (state *catalogOptions) read(ctx context.Context, source *catalogSource, lo
 	defer state.mu.Unlock()
 	if result := catalogParseOptions(doc, logistics); err == nil && result != nil {
 		if result["degraded"] == true {
-			return result, false
+			state.failed = time.Now()
+			state.failures++
+			return result, 0, ""
 		}
-		state.cached, state.stored, state.failed, state.failures = result, time.Now(), time.Time{}, 0
-		return state.copy(false), true
+		if result["stale"] != true {
+			if state.sourceID == "" {
+				state.sourceID = UUID()
+			}
+			sequence := state.seq.Add(1)
+			state.cached, state.stored, state.failed, state.failures = result, time.Now(), time.Time{}, 0
+			return state.copy(false), sequence, state.sourceID
+		}
 	}
 	state.failed = time.Now()
 	state.failures++
-	return state.copy(true), false
+	return state.copy(true), 0, ""
+}
+
+func (service *catalogService) persistOption(ctx context.Context, key, sourceID string, sequence int64, value string) error {
+	_, err := service.app.DB.ExecContext(ctx, `INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,?)
+	ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+	WHERE CASE
+		WHEN NOT json_valid(system_settings.value) THEN 1
+		WHEN json_extract(system_settings.value,'$.source_id') IS NOT ? THEN 1
+		WHEN COALESCE(CAST(json_extract(system_settings.value,'$.seq') AS INTEGER),0) < ? THEN 1
+		ELSE 0
+	END = 1`, key, value, Timestamp(), sourceID, sequence)
+	return err
 }
 
 func (service *catalogService) options(ctx context.Context, logistics, refresh bool) Object {
@@ -156,30 +183,38 @@ func (service *catalogService) options(ctx context.Context, logistics, refresh b
 		state, key = &source.logistics, "zhibang_logistics_companies"
 	}
 	var result Object
-	var fetched bool
+	var sequence int64
+	var sourceID string
 	if source.base != "" {
-		result, fetched = state.read(ctx, source, logistics, refresh)
+		result, sequence, sourceID = state.read(ctx, source, logistics, refresh)
 	}
 	if service.current.Load() != source {
 		return catalogDegraded(logistics)
 	}
-	if service.app.DB != nil && fetched {
-		stored := Object{"options": result["options"], "fetched_at": result["fetched_at"]}
-		stored["bridge_url"] = source.base
+	if service.app.DB != nil && sequence > 0 {
+		stored := Object{
+			"options":    result["options"],
+			"fetched_at": result["fetched_at"],
+			"bridge_url": source.base,
+			"source_id":  sourceID,
+			"seq":        sequence,
+		}
 		service.settings.RLock()
 		if service.current.Load() != source {
 			service.settings.RUnlock()
 			return catalogDegraded(logistics)
 		}
-		if data, err := json.Marshal(stored); err == nil {
-			_ = service.persist(ctx, key, string(data))
+		if state.seq.Load() == sequence {
+			if data, err := json.Marshal(stored); err == nil {
+				_ = service.persistOption(ctx, key, sourceID, sequence, string(data))
+			}
 		}
 		service.settings.RUnlock()
 	}
 	if result != nil {
 		return result
 	}
-	if service.app.DB != nil {
+	if service.app.DB != nil && source.base != "" {
 		service.settings.RLock()
 		defer service.settings.RUnlock()
 		if source != service.current.Load() {
@@ -188,11 +223,11 @@ func (service *catalogService) options(ctx context.Context, logistics, refresh b
 		raw, err := service.stored(ctx, key)
 		var stored Object
 		if err == nil && Decode([]byte(raw), &stored) == nil && Str(stored["bridge_url"]) == source.base {
-			recovered := catalogParseOptions(stored, logistics)
+			recovered := catalogParseOptions(stored, false)
 			if recovered == nil && logistics {
-				recovered = catalogParseOptions(stored, false)
+				recovered = catalogParseOptions(stored, true)
 			}
-			if recovered != nil {
+			if recovered != nil && recovered["degraded"] != true {
 				recovered["stale"] = true
 				return recovered
 			}
