@@ -1062,24 +1062,28 @@ func importBuildUnifiedPlan(ctx context.Context, app *App, tx *sql.Tx, rows []im
 		if rule == nil {
 			continue
 		}
-		if err := policyCheckOptions(ctx, app, *rule); err != nil {
-			line := group.lines[0]
-			column := importColSplit1Business
-			for _, pair := range importSplitColumns {
+		explicitSplit := false
+		for _, draft := range list {
+			if draft.tier != nil && draft.tier.splitSet {
+				explicitSplit = true
+				break
+			}
+		}
+		if explicitSplit && rule.Enabled {
+			if err := policyCheckOptions(ctx, app, *rule); err != nil {
+				line := group.lines[0]
+				column := importColSplit1Business
 				for _, tier := range rule.Tiers {
-					for _, segment := range tier.Split {
-						if segment.BusinessType != "" {
-							column = pair[1]
+					for index, segment := range tier.Split {
+						if segment.BusinessType != "" && index < len(importSplitColumns) {
+							column = importSplitColumns[index][1]
 							break
 						}
 					}
-					if column != importColSplit1Business {
-						break
-					}
 				}
+				plan.addIssue(&line, &importCombined[column], "split_business_type", err.Error())
+				continue
 			}
-			plan.addIssue(&line, &importCombined[column], "split_business_type", err.Error())
-			continue
 		}
 		column := importColBuyQuantity
 		if rule.NoAutoGift {

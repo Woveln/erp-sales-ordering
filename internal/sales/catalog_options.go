@@ -165,8 +165,6 @@ func (service *catalogService) options(ctx context.Context, logistics, refresh b
 		if logistics {
 			stored["bridge_url"] = source.base
 		}
-		service.settings.RLock()
-		defer service.settings.RUnlock()
 		if service.current.Load() != source {
 			return catalogDegraded(logistics)
 		}
