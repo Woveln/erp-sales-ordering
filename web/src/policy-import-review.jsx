@@ -253,14 +253,14 @@ function giftStateText(state, tiers, product, units) {
 }
 
 function splitFieldsText(fields) {
-  const firstQuantity = fields['拆分1数量']
-  const firstType = fields['拆分1业务类型']
-  const secondQuantity = fields['拆分2数量']
-  const secondType = fields['拆分2业务类型']
-  if (!firstQuantity && !firstType && !secondQuantity && !secondType) return ''
-  const first = [firstQuantity, firstType].filter(Boolean).join('×') || '—'
-  const second = [secondQuantity, secondType].filter(Boolean).join('×')
-  return ` · 拆分 ${[first, second].filter(Boolean).join('、')}`
+  const segments = []
+  for (let index = 1; index <= 10; index++) {
+    const quantity = fields[`拆分${index}数量`]
+    const type = fields[`拆分${index}业务类型`]
+    if (!quantity && !type) continue
+    segments.push([quantity, type].filter(Boolean).join('×') || '—')
+  }
+  return segments.length ? ` · 拆分 ${segments.join('、')}` : ''
 }
 
 export function combinedReviewRows(preview, excel = false) {
