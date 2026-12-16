@@ -486,6 +486,19 @@ func TestShippingRestartRecoveryAndPartialStageResume(t *testing.T) {
 			t.Fatal(err)
 		}
 		restarted := env.restart()
+		oldWait := shippingLeaseWait
+		shippingLeaseWait = 30 * time.Millisecond
+		defer func() { shippingLeaseWait = oldWait }()
+		if _, err = restarted.app.Contract.Submit(t.Context(), shippingOwner(), id, nil); contractStatus(err) != 409 {
+			t.Fatalf("unexpired foreign lease must remain blocked, got %v", err)
+		}
+		if _, _, getBusy, putBusy, submitsBusy := env.bridge.counts(); getBusy != get || putBusy != put || submitsBusy != submits {
+			t.Fatalf("busy reconciliation touched bridge: get=%d put=%d submits=%d", getBusy, putBusy, submitsBusy)
+		}
+		if _, err = env.app.DB.Exec(`UPDATE contract_shipping_progress SET lease_until=? WHERE order_id=?`,
+			time.Now().Add(-time.Hour).Format(time.RFC3339Nano), id); err != nil {
+			t.Fatal(err)
+		}
 		recovered, err := restarted.app.Contract.Submit(t.Context(), shippingOwner(), id, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -530,7 +543,7 @@ func TestShippingRestartRecoveryAndPartialStageResume(t *testing.T) {
 		if get != 1 || put != 1 || submits != 1 {
 			t.Fatalf("detail failure calls: get=%d put=%d submits=%d", get, put, submits)
 		}
-		progress := shippingRequireProgress(t, env, id, "verified", "verified", 1, false)
+		progress := shippingRequireProgress(t, env, id, "pending_verification", "set_in_progress", 1, false)
 		if progress.DetailStatus != "pending" {
 			t.Fatalf("detail status after failure: %q", progress.DetailStatus)
 		}
@@ -539,6 +552,54 @@ func TestShippingRestartRecoveryAndPartialStageResume(t *testing.T) {
 		env.catalog.failPatch = false
 		env.catalog.mu.Unlock()
 		restarted := env.restart()
+		_, retryErr := restarted.app.Contract.Submit(t.Context(), shippingOwner(), id, nil)
+		if contractStatus(retryErr) != 409 {
+			t.Fatalf("unknown detail attempt must only read, got %v", retryErr)
+		}
+		_, _, getAfterRead, putAfterRead, submitsAfterRead := env.bridge.counts()
+		if getAfterRead != get+1 || putAfterRead != put || submitsAfterRead != submits {
+			t.Fatalf("read-only detail recovery calls: get=%d put=%d submits=%d err=%v", getAfterRead, putAfterRead, submitsAfterRead, retryErr)
+		}
+		if len(shippingCatalogAdds(restarted)) != 1 {
+			t.Fatal("detail recovery added second contract")
+		}
+		data, err := json.Marshal(restarted.catalog.contract)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var contractObject Object
+		if err = Decode(data, &contractObject); err != nil {
+			t.Fatal(err)
+		}
+		planRows, err := restarted.app.DB.Query(`SELECT row_id,target_json FROM contract_detail_progress WHERE order_id=? ORDER BY row_id`, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for planRows.Next() {
+			var rowID int64
+			var targetJSON string
+			if err = planRows.Scan(&rowID, &targetJSON); err != nil {
+				t.Fatal(err)
+			}
+			var target Object
+			if err = Decode([]byte(targetJSON), &target); err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range Objects(contractObject["contractlist"]) {
+				if Int(row["Id"]) != rowID {
+					continue
+				}
+				row[contractBusiness] = target["business_type"]
+				for key, value := range Obj(target["fields"]) {
+					row[key] = value
+				}
+			}
+		}
+		if err = planRows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		_ = planRows.Close()
+		restarted.catalog.contract = contractObject
 		resumed, err := restarted.app.Contract.Submit(t.Context(), shippingOwner(), id, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -551,7 +612,7 @@ func TestShippingRestartRecoveryAndPartialStageResume(t *testing.T) {
 			t.Fatal("resume added second contract")
 		}
 		_, _, get2, put2, submits2 := env.bridge.counts()
-		if get2 != get+1 || put2 != put || submits2 != submits {
+		if get2 != getAfterRead+2 || put2 != put || submits2 != submits {
 			t.Fatalf("resume calls: get=%d put=%d submits=%d", get2, put2, submits2)
 		}
 		progress = shippingRequireProgress(t, restarted, id, "verified", "verified", 1, false)
@@ -1407,7 +1468,9 @@ func TestShippingIdentityConflictSanitizesInvalidOrdinal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		env.contract.recordShippingIdentityConflict(t.Context(), owner, order, Obj(order["snapshot"]), rawOrd, "SO-INVALID-"+string(rune('a'+index)))
+		if err = env.contract.recordShippingConflict(t.Context(), order, rawOrd, "SO-INVALID-"+string(rune('a'+index)), "contract_identity_mismatch", owner.Username); err != nil {
+			t.Fatal(err)
+		}
 		progress := shippingProgressRow(t, env.app.DB, id)
 		if progress == nil || progress.Status != "conflict" || progress.Reason != "contract_identity_mismatch" || !progress.Sticky {
 			t.Fatalf("invalid ordinal progress %d: %#v", index, progress)

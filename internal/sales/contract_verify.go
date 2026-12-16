@@ -332,7 +332,7 @@ func (service *contractService) native(row Object, saved bool) map[string]string
 
 type contractWriteRow struct {
 	ID       int64             `json:"row_id"`
-	Business string            `json:"business_type"`
+	Business string            `json:"business_type,omitempty"`
 	Fields   map[string]string `json:"fields,omitempty"`
 	index    int
 	before   Object
@@ -429,7 +429,9 @@ func (service *contractService) pairClones(result []contractWriteRow, positions 
 	}
 	var baseline map[string]string
 	native := map[int]map[string]string{}
+	baseNative := map[int]map[string]string{}
 	keys := map[string]bool{}
+	baseKeys := map[string]bool{}
 	for _, position := range positions {
 		row := expected[position]
 		other := map[string]string{}
@@ -442,61 +444,73 @@ func (service *contractService) pairClones(result []contractWriteRow, positions 
 			return contractPairError("智邦合同明细同组行存在无法核对的原生字段差异")
 		}
 		baseline = other
-		native[position] = service.native(row, false)
+		baseNative[position] = service.native(row, false)
+		for key := range baseNative[position] {
+			baseKeys[key] = true
+		}
+		native[position] = service.pairingNative(row, false)
 		for key := range native[position] {
 			keys[key] = true
 		}
 	}
-	differs := []string{}
-	missing := map[string]bool{}
-	for key := range keys {
-		first, exists := native[positions[0]][key]
-		different := false
-		for _, position := range positions {
-			value, present := native[position][key]
-			different = different || value != first || exists != present
-			missing[key] = missing[key] || !present
-		}
-		if different {
-			differs = append(differs, key)
-		}
-	}
-	slices.Sort(differs)
-	project := func(values map[string]string) string {
-		var text strings.Builder
-		for _, key := range differs {
-			value, ok := values[key]
-			if !ok && !missing[key] {
-				return ""
+	buildProjection := func(set map[string]bool, values map[int]map[string]string) (func(map[string]string) string, bool) {
+		differs := []string{}
+		missing := map[string]bool{}
+		for key := range set {
+			first, exists := values[positions[0]][key]
+			different := false
+			for _, position := range positions {
+				value, present := values[position][key]
+				different = different || value != first || exists != present
+				missing[key] = missing[key] || !present
 			}
-			fmt.Fprintf(&text, "%d:%s", len(value), value)
+			if different {
+				differs = append(differs, key)
+			}
 		}
-		return text.String()
+		slices.Sort(differs)
+		return func(values map[string]string) string {
+			var text strings.Builder
+			for _, key := range differs {
+				value, ok := values[key]
+				if !ok && !missing[key] {
+					return ""
+				}
+				fmt.Fprintf(&text, "%d:%s", len(value), value)
+			}
+			return text.String()
+		}, len(differs) > 0
 	}
+	project, projectDiffers := buildProjection(keys, native)
+	baseProject, _ := buildProjection(baseKeys, baseNative)
 	groups := map[string][]int64{}
 	for _, id := range ids {
-		key := project(service.native(index[id], true))
-		if key == "" && len(differs) > 0 {
+		key := project(service.pairingNative(index[id], true))
+		if key == "" && projectDiffers {
 			return contractPairError("智邦合同明细同组行的区分字段无法回读，无法唯一配对")
 		}
 		groups[key] = append(groups[key], id)
 	}
 	lines := Objects(snapshot["lines"])
 	planned := map[string][]contractWriteRow{}
+	keyCounts := map[string]int{}
+	for _, position := range positions {
+		keyCounts[project(native[position])]++
+	}
 	for _, position := range positions {
 		key := project(native[position])
 		matches, ok := groups[key]
 		if !ok {
 			return contractPairError("智邦合同明细同组行原生字段不一致，无法唯一配对")
 		}
-		if len(matches) == 0 {
-			return contractPairError("智邦合同明细同组行基数不一致")
+		if len(matches) == 0 || len(matches) != 1 || keyCounts[key] != 1 {
+			return contractPairError("智邦合同明细同组行重复签名无法唯一配对")
 		}
 		id := matches[0]
-		groups[key] = matches[1:]
+		delete(groups, key)
 		row := service.planRow(snapshot, lines[position], position, id, index[id])
 		result[position] = row
-		planned[key] = append(planned[key], row)
+		planned[baseProject(baseNative[position])] = append(planned[baseProject(baseNative[position])], row)
 	}
 	for _, rows := range planned {
 		fields := map[string]bool{}

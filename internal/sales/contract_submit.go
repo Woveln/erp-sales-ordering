@@ -124,6 +124,9 @@ func (service *contractService) link(writer http.ResponseWriter, req *http.Reque
 	if err != nil {
 		return err
 	}
+	if err = ensureNoOpenContractClaim(ctx, tx, id, order["zhibang_id"] != nil); err != nil {
+		return err
+	}
 	if order["state"] != "approved" {
 		return Conflict("只有已审核订单可关联合同")
 	}
@@ -202,7 +205,9 @@ func (service *contractService) Submit(ctx context.Context, user Identity, id st
 	}
 	progress("submit", "started")
 	if order["zhibang_id"] != nil {
-		service.recoverAttachedShipping(ctx, user, id)
+		if recoverErr := service.recoverAttachedShippingStrict(ctx, user, id); recoverErr != nil {
+			return nil, recoverErr
+		}
 		current, readErr := ReadOrder(ctx, service.app.DB, id, user)
 		if readErr != nil {
 			return nil, readErr
@@ -232,150 +237,307 @@ func (service *contractService) Submit(ctx context.Context, user Identity, id st
 	if err != nil {
 		return nil, err
 	}
-	result, err := service.lookup(ctx, user.Token, Str(order["number"]), Str(snapshot["zhibang_name"]))
+	state, err := service.beginContractClaim(ctx, user, id, payload, saved, revision)
 	if err != nil {
 		return nil, err
 	}
+	if state.Claim == nil {
+		return nil, Conflict("合同归属凭证不存在，请人工核对")
+	}
+	defer func() { service.releaseContractClaim(ctx, state) }()
+	if state.Claim.Stage == "conflict" || state.Claim.Sticky {
+		return nil, claimConflictError(state.Claim)
+	}
+	if selectedShipping {
+		if existing, readErr := readShippingProgress(ctx, service.app.DB, id); readErr == nil && existing != nil &&
+			existing.Status == "conflict" && existing.Reason == "contract_identity_mismatch" && existing.Sticky {
+			if freezeErr := service.freezeContractClaim(ctx, state, "contract_identity_mismatch", "复读已有收货地址身份冲突", user.Username); freezeErr != nil {
+				var api *APIError
+				if !errors.As(freezeErr, &api) || api.Status >= 500 {
+					return nil, freezeErr
+				}
+			}
+			return nil, Conflict("智邦合同或客户身份与订单不一致，已冻结后续写入与关联，请人工核对")
+		}
+	}
+	freezeAll := func(ordHint, reason, detail string) error {
+		var shippingErr error
+		if selectedShipping {
+			shippingErr = service.recordShippingConflict(ctx, order, ordHint, Str(order["number"]), reason, user.Username)
+		}
+		claimErr := service.freezeContractClaim(ctx, state, reason, detail, user.Username)
+		var claimAPI *APIError
+		claimOK := errors.As(claimErr, &claimAPI) && claimAPI.Status == 409
+		if claimErr != nil && !claimOK {
+			return claimErr
+		}
+		if shippingErr != nil {
+			return Fail(503, "合同冲突状态未能保存，已停止后续写入与关联，请稍后只读核对")
+		}
+		if claimOK {
+			return claimErr
+		}
+		return Conflict(detail)
+	}
+	number := Str(order["number"])
+	customerName := Str(snapshot["zhibang_name"])
+	result, err := service.lookup(ctx, user.Token, number, customerName)
+	if err != nil {
+		return nil, err
+	}
+	if state.Recovered {
+		if result["status"] == "found" {
+			return nil, freezeAll(Str(result["id"]), "contract_collision", "合同核查曾中断或结果未落库，且智邦已存在同编号合同，禁止凭单次列表认领")
+		}
+		if result["status"] == "customer_mismatch" || result["status"] == "ambiguous" {
+			return nil, freezeAll("", "contract_identity_mismatch", "智邦同编号合同客户不一致或存在多个合同，无法确认唯一归属")
+		}
+		return nil, Conflict("合同核查状态曾中断或结果未落库，恢复只读回查，不会自动新增合同；请人工核对")
+	}
 	var validation error
-	claimed := false
-	if result["status"] == "not_found" && !saved {
+	claimedNow := false
+	var addReceipt Object
+	if result["status"] == "not_found" {
+		if !state.Fresh {
+			return nil, Conflict("智邦尚未返回这张合同，状态待确认。再次操作只会回查")
+		}
 		if selectedShipping {
 			if err = service.revalidateShippingBeforeAdd(ctx, snapshot); err != nil {
+				if cancelErr := service.cancelFreshClaim(ctx, state, user.Username); cancelErr != nil {
+					return nil, cancelErr
+				}
 				return nil, err
 			}
 		}
 		if err = service.validateBusiness(ctx, snapshot); err != nil {
+			if cancelErr := service.cancelFreshClaim(ctx, state, user.Username); cancelErr != nil {
+				return nil, cancelErr
+			}
 			return nil, err
 		}
 		write := maps.Clone(payload)
 		if item, ok := write["contractList"].([]Object); ok {
 			if service.write["contract_list_json_text"] == true {
-				text, err := json.Marshal(item)
-				if err != nil {
-					return nil, err
+				text, marshalErr := json.Marshal(item)
+				if marshalErr != nil {
+					return nil, marshalErr
 				}
 				write["contractList"] = string(text)
 			}
 		}
-		if err = service.claim(ctx, user, id, payload, revision); err != nil {
+		state, err = service.claimAdd(ctx, user, state, payload, snapshot)
+		if err != nil {
 			return nil, err
 		}
-		claimed = true
+		state, err = service.renewContractClaim(ctx, state)
+		if err != nil {
+			return nil, Conflict("合同归属凭证已失效，本次未发送新增，请回查原合同")
+		}
+		claimedNow = true
 		progress("add", "claimed")
-		if _, err = service.document(ctx, user.Token, contractAddPath, write); err != nil {
-			code := contractStatus(err)
+		addData, addErr := service.document(ctx, user.Token, contractAddPath, write)
+		if addErr != nil {
+			code := contractStatus(addErr)
 			if code == 401 || code == 403 {
-				return nil, err
+				return nil, addErr
 			}
 			if code == 422 {
-				validation = err
+				validation = addErr
 			}
 		}
-		result, err = service.lookup(ctx, user.Token, Str(order["number"]), Str(snapshot["zhibang_name"]))
+		if len(addData) > 0 {
+			addReceipt = contractReceiptIdentity(addData)
+		}
+		result, err = service.lookup(ctx, user.Token, number, customerName)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if result["status"] != "found" {
 		progress("lookup", Str(result["status"]))
-		if result["status"] == "not_found" && validation != nil {
-			if err := service.release(ctx, id, payload); err != nil {
+		if result["status"] == "not_found" && validation != nil && claimedNow {
+			if err := service.rejectClaimAfterAdd(ctx, state, "add_validation_rejected", user.Username); err != nil {
 				return nil, err
 			}
 			return nil, validation
 		}
-		messages := map[string]string{"not_found": "智邦尚未返回这张合同，状态待确认。再次操作只会回查", "ambiguous": "智邦存在多个同编号合同，请人工核对", "customer_mismatch": "智邦同编号合同的客户与订单不一致"}
-		message := messages[Str(result["status"])]
-		if message == "" {
-			message = "智邦合同查询结果不完整，无法确认唯一合同"
+		switch result["status"] {
+		case "ambiguous":
+			return nil, freezeAll("", "duplicate_contract", "智邦存在多个同编号合同，已冻结并需人工核对")
+		case "customer_mismatch":
+			return nil, freezeAll("", "contract_identity_mismatch", "智邦同编号合同的客户与订单不一致，已冻结并需人工核对")
+		case "incomplete":
+			return nil, freezeAll("", "contract_identity_mismatch", "智邦合同查询结果不完整，无法确认唯一合同")
+		default:
+			return nil, Conflict("智邦尚未返回这张合同，状态待确认。再次操作只会回查")
 		}
-		return nil, Conflict(message)
 	}
 	rawOrdinal := Str(result["id"])
-	if !saved && !claimed && selectedShipping {
-		service.recordShippingIdentityConflict(ctx, user, order, snapshot, rawOrdinal, Str(result["number"]))
-		return nil, Conflict("智邦已存在同编号合同，但本订单没有对应的写入记录，请人工核对归属")
+	if state.Claim.SendAttempt <= 0 {
+		return nil, freezeAll(rawOrdinal, "contract_collision", "智邦已存在同编号合同，但本订单没有对应的写入记录，请人工核对归属")
 	}
-	allowShippingWrite := saved || claimed
 	remote, valid := contractInteger(rawOrdinal)
 	if !valid || remote <= 0 || strconv.FormatInt(remote, 10) != rawOrdinal {
-		if selectedShipping {
-			service.recordShippingIdentityConflict(ctx, user, order, snapshot, rawOrdinal, Str(result["number"]))
-			return nil, Conflict("智邦合同标识无法无损映射，暂不能安全设址或关联，请人工核对")
-		}
-		return nil, Fail(502, "智邦合同内部 ID 无效")
+		return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "智邦合同标识无法无损映射，暂不能安全设址或关联，请人工核对")
 	}
-	var shippingState *shippingProgress
-	if selectedShipping {
-		instance := service.app.shippingProgressInstance()
-		progressRow, progressErr := service.app.ensureShippingProgress(ctx, order, instance, rawOrdinal, Str(result["number"]), user.Username)
-		if progressErr != nil {
-			return nil, progressErr
-		}
-		if progressRow != nil {
-			leased, release, leaseErr := service.acquireShippingLeaseWait(ctx, id, true)
-			if leaseErr != nil {
-				return nil, leaseErr
-			}
-			if leased == nil {
-				release()
-				current, readErr := ReadOrder(ctx, service.app.DB, id, user)
-				if readErr != nil {
-					return nil, readErr
-				}
-				return VisibleOrder(current, user)
-			}
-			shippingState = leased
-			defer release()
-			current, readErr := ReadOrder(ctx, service.app.DB, id, user)
-			if readErr != nil {
-				return nil, readErr
-			}
-			if current["zhibang_id"] != nil {
-				return VisibleOrder(current, user)
-			}
-			order, snapshot = current, Obj(current["snapshot"])
-		}
+	if len(addReceipt) > 0 && !verifyAddReceiptIdentity(addReceipt, rawOrdinal, Str(result["number"]), customerName) {
+		return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "智邦新增回执的合同编号、客户或合同标识与订单不一致，已冻结，请人工核对")
 	}
 	detail, err := service.document(ctx, user.Token, contractDetailPath, Object{"ord": remote})
 	if err != nil {
 		return nil, err
+	}
+	if identityErr := verifyContractDetailIdentity(detail, payload); identityErr != nil {
+		return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "智邦合同编号或客户与订单不一致，已冻结并需人工核对")
 	}
 	if err = service.verifyShipping(detail, payload, Int(snapshot["total_cents"]), selectedShipping); err != nil {
 		progress("verify", "mismatch")
 		return nil, err
 	}
 	progress("verify", "matched")
-	if selectedShipping && shippingState != nil {
-		shippingState = service.syncShippingAddress(ctx, user, snapshot, rawOrdinal, shippingState, allowShippingWrite)
+	state, err = service.confirmClaimOwnership(ctx, state, rawOrdinal, Str(result["number"]), addReceipt, user.Username)
+	if err != nil {
+		if errors.Is(err, errContractCollision) {
+			return nil, freezeAll(rawOrdinal, "contract_collision", "该智邦合同已被其他订单占用或疑似重复，已冻结，请人工核对")
+		}
+		if errors.Is(err, errContractClaimLost) || errors.Is(err, errContractClaimChanged) {
+			return nil, Conflict("合同归属凭证已被其他操作更新，请刷新后只读核对")
+		}
+		return nil, err
 	}
-	var notes []contractNote
-	if selectedShipping && shippingState != nil && shippingState.DetailStatus == "completed" {
-		notes = shippingContractNotes(shippingState.Notes)
-	} else {
-		notes, err = service.patch(ctx, user.Token, remote, snapshot, payload, detail, quantityWarning, progress)
+	var shippingProgress *shippingProgress
+	if selectedShipping {
+		instance := service.app.shippingProgressInstance()
+		progressRow, progressErr := service.app.ensureShippingProgress(ctx, order, instance, rawOrdinal, Str(result["number"]), user.Username)
+		if progressErr != nil {
+			return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "订单合同或收货地址进度不一致，已冻结，请人工核对")
+		}
+		if progressRow == nil {
+			return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "订单缺少可核对的收货地址冻结快照")
+		}
+		leased, release, leaseErr := service.acquireShippingLeaseWait(ctx, id, true)
+		if leaseErr != nil {
+			return nil, leaseErr
+		}
+		if leased == nil {
+			release()
+			current, readErr := ReadOrder(ctx, service.app.DB, id, user)
+			if readErr != nil {
+				return nil, readErr
+			}
+			return VisibleOrder(current, user)
+		}
+		shippingProgress = leased
+		defer func() { release() }()
+		current, readErr := ReadOrder(ctx, service.app.DB, id, user)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if current["zhibang_id"] != nil {
+			return VisibleOrder(current, user)
+		}
+		order, snapshot = current, Obj(current["snapshot"])
+		if shippingProgress.Status == "conflict" && shippingProgress.Reason == "contract_identity_mismatch" && shippingProgress.Sticky {
+			if freezeErr := service.freezeClaimFromShipping(ctx, id, "contract_identity_mismatch", "已有收货地址身份冲突", user.Username); freezeErr != nil {
+				return nil, freezeErr
+			}
+			return nil, Conflict("智邦合同或客户身份与订单不一致，已冻结后续写入与关联，请人工核对")
+		}
+	}
+	if selectedShipping {
+		renewal := func() error {
+			var renewErr error
+			state, renewErr = service.renewContractClaim(ctx, state)
+			return renewErr
+		}
+		shippingProgress, err = service.syncShippingAddressStrict(ctx, user, snapshot, rawOrdinal, shippingProgress, claimedNow, renewal)
 		if err != nil {
 			return nil, err
 		}
-		if selectedShipping && shippingState != nil {
-			shippingState = service.persistShippingDetail(shippingState, notes)
+		if shippingProgress != nil && shippingProgress.Status == "conflict" && shippingProgress.Reason == "contract_identity_mismatch" && shippingProgress.Sticky {
+			if freezeErr := service.freezeClaimFromShipping(ctx, id, "contract_identity_mismatch", "收货地址回读合同身份不一致", user.Username); freezeErr != nil {
+				return nil, freezeErr
+			}
+			return nil, Conflict("智邦合同或客户身份与订单不一致，已冻结后续写入与关联，请人工核对")
 		}
 	}
-	if selectedShipping && shippingState != nil {
-		shippingState = service.recheckShippingAfterPatch(ctx, snapshot, rawOrdinal, shippingState)
+	var notes []contractNote
+	state, notes, err = service.reconcileDetailFields(ctx, user, state, snapshot, payload, detail, quantityWarning, claimedNow, progress)
+	if err != nil {
+		if errors.Is(err, errContractIdentityMismatch) {
+			return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "智邦合同明细回读身份与订单不一致，已冻结，请人工核对")
+		}
+		return nil, err
 	}
-	return service.attach(ctx, user, id, Str(result["number"]), rawOrdinal, snapshot, notes, revision)
+	if selectedShipping && shippingProgress != nil {
+		detailStatus := "pending"
+		if state.Claim.DetailStatus == "completed" || state.Claim.DetailStatus == "manual" {
+			detailStatus = "completed"
+		}
+		shippingProgress, err = service.persistShippingDetailStrict(shippingProgress, notes, detailStatus)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if selectedShipping && shippingProgress != nil {
+		shippingProgress, err = service.finalizeShippingAddressStrict(ctx, snapshot, rawOrdinal, shippingProgress)
+		if err != nil {
+			return nil, err
+		}
+		if shippingProgress != nil && shippingProgress.Status == "conflict" && shippingProgress.Reason == "contract_identity_mismatch" && shippingProgress.Sticky {
+			if freezeErr := service.freezeClaimFromShipping(ctx, id, "contract_identity_mismatch", "最终回读合同身份不一致", user.Username); freezeErr != nil {
+				return nil, freezeErr
+			}
+			return nil, Conflict("智邦合同或客户身份与订单不一致，已冻结后续写入与关联，请人工核对")
+		}
+	}
+	state, err = service.renewContractClaim(ctx, state)
+	if err != nil {
+		return nil, Conflict("合同归属凭证已失效，请刷新后只读核对已有合同")
+	}
+	return service.attach(ctx, user, state, Str(result["number"]), rawOrdinal, snapshot, notes, revision)
 }
 
-func (service *contractService) recordShippingIdentityConflict(ctx context.Context, user Identity, order, snapshot Object, ord, number string) {
-	storageOrd := shippingContractOrdForStorage(ord, Str(order["id"]))
-	progress, err := service.app.ensureShippingProgress(ctx, order, service.app.shippingConfiguredInstance(), storageOrd, number, user.Username)
-	if err != nil || progress == nil {
-		return
+func contractReceiptIdentity(data Object) Object {
+	if len(data) == 0 {
+		return nil
 	}
-	_ = service.persistShipping(progress, "", func(item *shippingProgress) {
-		item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-	})
+	receipt := Object{}
+	for _, key := range []string{"ord", "Id", "id", "Htid", "HTId", "CompanyName", "Money1"} {
+		if value, ok := data[key]; ok && value != nil {
+			receipt[key] = value
+		}
+	}
+	if len(receipt) == 0 {
+		return nil
+	}
+	return receipt
+}
+
+func verifyAddReceiptIdentity(receipt Object, ord, number, customer string) bool {
+	if len(receipt) == 0 {
+		return false
+	}
+	for _, key := range []string{"ord", "Id", "id"} {
+		if value, present := receipt[key]; present && value != nil {
+			if contractTrim(value) != ord {
+				return false
+			}
+		}
+	}
+	for _, key := range []string{"Htid", "HTId"} {
+		if value, present := receipt[key]; present && value != nil {
+			if contractTrim(value) != number {
+				return false
+			}
+		}
+	}
+	if value, present := receipt["CompanyName"]; present && value != nil {
+		if contractTrim(value) != contractTrim(customer) {
+			return false
+		}
+	}
+	return true
 }
 
 func contractRevision(order Object, revision *int64) error {
@@ -426,7 +588,8 @@ func (service *contractService) release(ctx context.Context, id string, payload 
 	return err
 }
 
-func (service *contractService) attach(ctx context.Context, user Identity, id, number, ord string, snapshot Object, notes []contractNote, revision *int64) (Object, error) {
+func (service *contractService) attach(ctx context.Context, user Identity, state claimState, number, ord string, snapshot Object, notes []contractNote, revision *int64) (Object, error) {
+	id := state.Claim.OrderID
 	tx, err := service.app.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -439,25 +602,66 @@ func (service *contractService) attach(ctx context.Context, user Identity, id, n
 	if err = contractRevision(order, revision); err != nil {
 		return nil, err
 	}
+	claim, err := readContractClaimTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if claim != nil && (claim.Stage == "conflict" || claim.Sticky) {
+		return nil, claimConflictError(claim)
+	}
 	if current := order["zhibang_number"]; current != nil {
-		if current == number && order["zhibang_id"] == ord {
+		if current == number && order["zhibang_id"] == ord && claim != nil && claim.Stage == "confirmed" {
 			return VisibleOrder(order, user)
 		}
 		return nil, Conflict("订单已关联其他智邦合同")
 	}
-	var duplicate bool
-	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM contract_exports WHERE zhibang_number=? OR zhibang_id=?)", number, ord).Scan(&duplicate); err != nil {
+	if claim == nil || claim.Stage != "confirmed" || claim.ConfirmedOrd != ord || claim.ContractNumber != number {
+		return nil, Conflict("合同归属尚未确认，禁止关联和审批")
+	}
+	if claim.Sticky || claim.Stage == "conflict" {
+		return nil, claimConflictError(claim)
+	}
+	if state.Claim == nil || state.LeaseToken == "" || !claim.LeaseToken.Valid || claim.LeaseToken.String != state.LeaseToken ||
+		claim.LeaseGeneration != state.Claim.LeaseGeneration || claim.Revision != state.Claim.Revision {
+		return nil, Conflict("合同归属凭证已失效，请刷新后只读核对")
+	}
+	nowMS, err := dbNowMS(ctx, tx)
+	if err != nil {
 		return nil, err
 	}
-	if duplicate {
-		return nil, Conflict("该智邦合同已关联其他订单")
+	if !claim.LeaseUntilMS.Valid || claim.LeaseUntilMS.Int64 <= nowMS {
+		return nil, Conflict("合同归属凭证租约已到期，请刷新后只读核对")
+	}
+	if claim.DetailStatus != "completed" && claim.DetailStatus != "manual" {
+		return nil, Conflict("合同明细尚未核对完成，禁止关联和审批")
+	}
+	var criticalDetail int
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM contract_detail_progress WHERE order_id=? AND claim_revision=? AND state='manual')`, id, claim.DetailPlanRev).Scan(&criticalDetail); err != nil {
+		return nil, err
+	}
+	if criticalDetail != 0 {
+		return nil, Conflict("合同明细存在关键冲突，禁止关联和审批，请人工核对")
+	}
+	occupied, err := contractOrdinalOccupiedTx(ctx, tx, id, claim.Instance, ord)
+	if err != nil {
+		return nil, err
+	}
+	if occupied {
+		return nil, Conflict("该智邦合同已被其他订单占用或存在冲突记录")
+	}
+	occupied, err = contractNumberOccupiedTx(ctx, tx, id, claim.Instance, number)
+	if err != nil {
+		return nil, err
+	}
+	if occupied {
+		return nil, Conflict("该智邦合同编号已被其他订单占用")
 	}
 	now := Timestamp()
 	if order["state"] == "pending" {
 		if _, err = tx.ExecContext(ctx, "UPDATE orders SET state='approved',approved_at=? WHERE id=?", now, id); err != nil {
 			return nil, err
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO order_events(order_id,actor,action,created_at) VALUES(?,?,'approved',?)", id, user.Username, now); err != nil {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO order_events(order_id,actor,action,created_at) SELECT ?,?,'approved',? WHERE NOT EXISTS (SELECT 1 FROM order_events WHERE order_id=? AND action='approved')", id, user.Username, now, id); err != nil {
 			return nil, err
 		}
 	}
@@ -468,6 +672,9 @@ func (service *contractService) attach(ctx context.Context, user Identity, id, n
 		return nil, err
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO rebate_entries(order_id,month,amount_cents,reason) VALUES(?,?,?,'订单确认返利')", id, now[:7], contractRebate(snapshot)); err != nil {
+		return nil, err
+	}
+	if err = insertClaimHistoryTx(ctx, tx, id, claim.Revision, "confirmed", "attached", ord, user.Username); err != nil {
 		return nil, err
 	}
 	for _, note := range notes {

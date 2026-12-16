@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const orderFields = `SELECT o.return_revision,o.id,o.number,o.customer_id,o.state,o.created_at,o.approved_at,o.snapshot,o.total_cents,o.remark,e.zhibang_number,e.zhibang_id,e.submitted_payload IS NOT NULL,o.created_by,o.source,` + orderShippingProgressColumns + ` FROM orders o LEFT JOIN contract_exports e ON e.order_id=o.id LEFT JOIN contract_shipping_progress p ON p.order_id=o.id WHERE o.deleted_at IS NULL AND (? OR CASE WHEN ?<>0 THEN o.customer_id=? ELSE o.created_by=? END)`
+const orderFields = `SELECT o.return_revision,o.id,o.number,o.customer_id,o.state,o.created_at,o.approved_at,o.snapshot,o.total_cents,o.remark,e.zhibang_number,e.zhibang_id,e.submitted_payload IS NOT NULL,o.created_by,o.source,` + orderShippingProgressColumns + `,` + orderContractClaimColumns + ` FROM orders o LEFT JOIN contract_exports e ON e.order_id=o.id LEFT JOIN contract_shipping_progress p ON p.order_id=o.id LEFT JOIN contract_claims c ON c.order_id=o.id WHERE o.deleted_at IS NULL AND (? OR CASE WHEN ?<>0 THEN o.customer_id=? ELSE o.created_by=? END)`
 
 func scanOrder(row scanner) (Object, error) {
 	fields := strings.Fields("return_revision id number customer_id state created_at approved_at snapshot total_cents remark zhibang_number zhibang_id contract_submitted created_by source")
@@ -21,6 +21,8 @@ func scanOrder(row scanner) (Object, error) {
 	}
 	var progressScan shippingProgressScan
 	refs = append(refs, progressScan.dest()...)
+	var claimScan contractClaimScan
+	refs = append(refs, claimScan.dest()...)
 	if err := row.Scan(refs...); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, Missing("订单不存在")
@@ -46,6 +48,16 @@ func scanOrder(row scanner) (Object, error) {
 	}
 	if progress != nil {
 		order["shipping_progress"] = progress
+	}
+	claim, err := claimScan.claim()
+	if err != nil {
+		return nil, err
+	}
+	if claim != nil {
+		order["contract_claim"] = claim
+		if openContractClaim(claim, order["zhibang_id"] != nil) {
+			order["contract_submitted"] = true
+		}
 	}
 	return order, nil
 }
@@ -103,6 +115,7 @@ func viewerSnapshot(snapshot Object, user Identity) Object {
 	view := maps.Clone(snapshot)
 	delete(view, "contract_remark")
 	delete(view, "shipping_address")
+	delete(view, "zhibang_customer_id")
 	if !user.Staff() {
 		for _, key := range strings.Fields("manual_terms rebate_by_type product_rebate_bps product_rebate_per_unit_cents customer_category") {
 			delete(view, key)
@@ -129,6 +142,7 @@ func VisibleOrder(order Object, user Identity) (Object, error) {
 	visible := maps.Clone(order)
 	delete(visible, "snapshot")
 	delete(visible, "shipping_progress")
+	delete(visible, "contract_claim")
 	if !user.Staff() {
 		for _, key := range strings.Fields("created_by source zhibang_number zhibang_id contract_submitted") {
 			delete(visible, key)

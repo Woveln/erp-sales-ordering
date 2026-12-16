@@ -44,6 +44,9 @@ func (app *App) resubmit(ctx context.Context, user Identity, id string, edit res
 		if order["state"] != "returned" || Int(order["return_revision"]) != edit.Revision {
 			return nil, false, Conflict("订单状态已变化，请刷新后重新打开编辑")
 		}
+		if err := ensureNoOpenContractClaim(ctx, db, id, order["zhibang_id"] != nil); err != nil {
+			return nil, false, err
+		}
 		return order, false, nil
 	}
 	order, exists, err := check(app.DB)
@@ -132,6 +135,9 @@ func (app *App) transition(ctx context.Context, user Identity, id, action string
 			return nil, err
 		}
 		return app.Contract.Submit(ctx, user, id, &revision)
+	}
+	if err = ensureNoOpenContractClaim(ctx, tx, id, order["zhibang_id"] != nil); err != nil {
+		return nil, err
 	}
 	if pending && order["contract_submitted"] == true {
 		return nil, Conflict("智邦合同已发起写入，请先核对结果")

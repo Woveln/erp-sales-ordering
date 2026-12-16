@@ -44,9 +44,13 @@ func (field shippingSelectionField) selection() *shippingSelection {
 }
 
 func shippingAddressSnapshot(customerID int64, entry shippingAddressEntry) Object {
+	return shippingAddressSnapshotRaw(customerID, strconv.FormatInt(customerID, 10), entry)
+}
+
+func shippingAddressSnapshotRaw(customerID int64, rawCustomerID string, entry shippingAddressEntry) Object {
 	return Object{
 		"customer_id":         customerID,
-		"zhibang_customer_id": strconv.FormatInt(customerID, 10),
+		"zhibang_customer_id": rawCustomerID,
 		"address_id":          entry.AddressID,
 		"address_version":     entry.AddressVersion,
 		"recipient":           shippingNullableValue(entry.Recipient),
@@ -65,11 +69,18 @@ func shippingNullableValue(value *string) any {
 }
 
 func (app *App) resolveShippingSelection(ctx context.Context, customerID int64, selection shippingSelection) (Object, error) {
+	return app.resolveShippingSelectionRaw(ctx, customerID, strconv.FormatInt(customerID, 10), selection)
+}
+
+func (app *App) resolveShippingSelectionRaw(ctx context.Context, customerID int64, rawCustomerID string, selection shippingSelection) (Object, error) {
 	if err := selection.validate(); err != nil {
 		return nil, err
 	}
+	if !shippingCanonicalUint(rawCustomerID) {
+		return nil, Fail(500, "客户智邦标识无效")
+	}
 	client := app.shippingClient()
-	addresses, err := client.addresses(ctx, strconv.FormatInt(customerID, 10))
+	addresses, err := client.addresses(ctx, rawCustomerID)
 	if err != nil {
 		return nil, app.shippingAPIError(err, "暂时无法读取客户收货地址")
 	}
@@ -95,7 +106,7 @@ func (app *App) resolveShippingSelection(ctx context.Context, customerID int64, 
 	); message != "" {
 		return nil, Bad("收货地址簿字段过长或包含控制字符，请到智邦地址簿维护后重试")
 	}
-	return shippingAddressSnapshot(customerID, entry), nil
+	return shippingAddressSnapshotRaw(customerID, rawCustomerID, entry), nil
 }
 
 func optionalShippingText(value *string) string {
@@ -146,7 +157,8 @@ func decodeFrozenShipping(snapshot Object) (shippingSelection, shippingFiveField
 		return shippingSelection{}, shippingFiveFields{}, 0, true, Fail(500, "订单收货地址数据无法读取")
 	}
 	rawCustomer, ok := object["zhibang_customer_id"].(string)
-	if !ok || !shippingCanonicalUint(rawCustomer) || rawCustomer != strconv.FormatInt(customerID, 10) {
+	parsedCustomer, parseOK := strconv.ParseUint(rawCustomer, 10, 64)
+	if !ok || !shippingCanonicalUint(rawCustomer) || parseOK != nil || parsedCustomer != uint64(customerID) {
 		return shippingSelection{}, shippingFiveFields{}, 0, true, Fail(500, "订单收货地址数据无法读取")
 	}
 	fields := shippingFiveFields{}
@@ -170,10 +182,28 @@ func shippingFrozenCustomerID(snapshot Object) (string, error) {
 	}
 	customerID := Int(object["customer_id"])
 	rawCustomer, ok := object["zhibang_customer_id"].(string)
-	if !ValidID(customerID) || !ok || !shippingCanonicalUint(rawCustomer) || rawCustomer != strconv.FormatInt(customerID, 10) {
+	parsedCustomer, parseOK := strconv.ParseUint(rawCustomer, 10, 64)
+	if !ValidID(customerID) || !ok || !shippingCanonicalUint(rawCustomer) || parseOK != nil || parsedCustomer != uint64(customerID) {
 		return "", Fail(500, "订单收货地址数据无法读取")
 	}
 	return rawCustomer, nil
+}
+
+func snapshotZCustomerID(snapshot Object, customerID int64) (string, error) {
+	if address := Obj(snapshot["shipping_address"]); address != nil {
+		return shippingFrozenCustomerID(snapshot)
+	}
+	if raw, ok := snapshot["zhibang_customer_id"].(string); ok && raw != "" {
+		parsed, parseErr := strconv.ParseUint(raw, 10, 64)
+		if !shippingCanonicalUint(raw) || parseErr != nil || parsed != uint64(customerID) {
+			return "", Fail(500, "订单客户智邦标识与订单客户不一致")
+		}
+		return raw, nil
+	}
+	if !ValidID(customerID) {
+		return "", Fail(500, "订单客户智邦标识无效")
+	}
+	return strconv.FormatInt(customerID, 10), nil
 }
 
 func applyFrozenShipping(snapshot Object, frozen Object) error {

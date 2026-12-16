@@ -59,15 +59,18 @@ if (mode === 'seed') {
   db.close()
 } else if (mode === 'pre') {
   const db = new DatabaseSync(path, { readOnly: true })
-  verifyMigrations(db, 26)
+  verifyMigrations(db, 27)
   verifyIntegrity(db)
   verifyHistorical(db)
   assert.equal(db.prepare('SELECT count(*) AS count FROM customer_product_freight').get().count, 0, '新运费表升级后应初空')
   assert.equal(db.prepare('SELECT count(*) AS count FROM customer_product_freight_audit WHERE unit_id IS NULL').get().count, 1)
   assert.equal(db.prepare('SELECT count(*) AS count FROM freight_manual_entries WHERE unit_id IS NULL').get().count, 1)
   assert.equal(db.prepare('SELECT count(*) AS count FROM contract_shipping_progress').get().count, 0, '0026 收货地址进度表不应回填历史订单')
+  for (const table of ['contract_claims', 'contract_claim_history', 'contract_detail_progress', 'contract_shipping_attempts']) {
+    assert.equal(db.prepare('SELECT count(*) AS count FROM ' + table).get().count, 0, '0027 恢复凭证表不应回填历史订单：' + table)
+  }
   db.close()
-  console.log('升级后初始状态：1–26 校验和一致，旧价 125 归档，新表空，0026 进度表未回填，旧审计与手填单位均为 NULL')
+  console.log('升级后初始状态：1–27 校验和一致，旧价 125 归档，新表空，0026 进度表与 0027 恢复凭证未回填，旧审计与手填单位均为 NULL')
 } else if (mode === 'check') {
   let cookie = ''
   async function call(method, route, body) {
@@ -106,7 +109,7 @@ if (mode === 'seed') {
   console.log('升级库重启后件价 180 保留，已删除的包价未复活')
 } else if (mode === 'verify') {
   const db = new DatabaseSync(path, { readOnly: true })
-  verifyMigrations(db, 26)
+  verifyMigrations(db, 27)
   verifyIntegrity(db)
   verifyHistorical(db)
   assert.deepEqual(
@@ -118,16 +121,19 @@ if (mode === 'seed') {
   assert.equal(db.prepare('SELECT count(*) AS count FROM customer_product_freight_audit WHERE unit_id=369').get().count, 2)
   assert.equal(db.prepare('SELECT count(*) AS count FROM freight_manual_entries WHERE unit_id IS NULL').get().count, 1)
   assert.equal(db.prepare('SELECT count(*) AS count FROM contract_shipping_progress').get().count, 0, '升级库重启后不应自动初始化收货地址进度')
+  assert.equal(db.prepare('SELECT count(*) AS count FROM contract_claims').get().count, 0, '升级库重启后不应自动补写合同归属凭证')
   db.close()
-  console.log('/data/data/sales.sqlite 24 → 26 并重启：迁移校验和、完整性、外键、历史单、序号、旧运费和审计全部通过')
+  console.log('/data/data/sales.sqlite 24 → 27 并重启：迁移校验和、完整性、外键、历史单、序号、旧运费和审计全部通过')
 } else if (mode === 'empty') {
   const db = new DatabaseSync(path, { readOnly: true })
-  verifyMigrations(db, 26)
+  verifyMigrations(db, 27)
   verifyIntegrity(db)
   assert.equal(db.prepare('SELECT count(*) AS count FROM _sqlx_migrations WHERE version=26 AND success=1').get().count, 1)
+  assert.equal(db.prepare('SELECT count(*) AS count FROM _sqlx_migrations WHERE version=27 AND success=1').get().count, 1)
   assert.equal(db.prepare('SELECT count(*) AS count FROM contract_shipping_progress').get().count, 0)
+  assert.equal(db.prepare('SELECT count(*) AS count FROM contract_claims').get().count, 0)
   db.close()
-  console.log('空库首次启动并重启：0001–0026 全部成功、校验和及完整性通过')
+  console.log('空库首次启动并重启：0001–0027 全部成功、校验和及完整性通过')
 } else {
   throw new Error('未知验证阶段：' + mode)
 }

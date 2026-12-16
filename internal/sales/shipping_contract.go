@@ -85,7 +85,7 @@ func (service *contractService) acquireShippingLeaseWait(ctx context.Context, or
 	release := func() {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		releaseShippingLease(releaseCtx, service.app.DB, orderID, token)
+		releaseShippingLease(releaseCtx, service.app.DB, orderID, token, 0)
 	}
 	attached := func() (bool, error) {
 		var value sql.NullString
@@ -107,6 +107,12 @@ func (service *contractService) acquireShippingLeaseWait(ctx context.Context, or
 		if err == nil {
 			if progress == nil {
 				return nil, func() {}, nil
+			}
+			generation := progress.LeaseGeneration
+			release = func() {
+				releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				defer cancel()
+				releaseShippingLease(releaseCtx, service.app.DB, orderID, token, generation)
 			}
 			if stopOnAttached {
 				if done, checkErr := attached(); checkErr != nil {
@@ -133,19 +139,6 @@ func (service *contractService) acquireShippingLeaseWait(ctx context.Context, or
 		case <-timer.C:
 		}
 	}
-}
-
-func (service *contractService) persistShipping(progress *shippingProgress, leaseToken string, mutate func(*shippingProgress)) *shippingProgress {
-	if progress == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	updated, err := updateShippingProgress(ctx, service.app.DB, progress.OrderID, leaseToken, mutate)
-	if err != nil {
-		return progress
-	}
-	return updated
 }
 
 func shippingWriteFailureState(err error) (status, reason string, sticky bool) {
@@ -194,7 +187,7 @@ func shippingWriteFailureState(err error) (status, reason string, sticky bool) {
 
 func shippingReadFailureState(progress *shippingProgress, err error) (status, reason string, sticky bool) {
 	var failure *shippingBridgeError
-	if errors.As(err, &failure) && failure.Shape {
+	if errors.As(err, &failure) {
 		if failure.Code == "contract_identity_mismatch" || failure.Code == "customer_mismatch" {
 			return "conflict", "contract_identity_mismatch", true
 		}
@@ -210,6 +203,10 @@ func shippingReadFailureState(progress *shippingProgress, err error) (status, re
 
 func shippingReadMatches(frozen shippingFiveFields, read contractShippingRead) bool {
 	return !read.Null && shippingFiveEqual(frozen, read.Fields)
+}
+
+func shippingLastReadMatches(progress *shippingProgress, frozen shippingFiveFields) bool {
+	return progress != nil && progress.LastRead != nil && jsonText(progress.LastRead) == jsonText(frozen.object())
 }
 
 func applyShippingReadOutcome(progress *shippingProgress, frozen shippingFiveFields, read contractShippingRead) (status, reason string, lastRead Object) {
@@ -228,7 +225,7 @@ func applyShippingReadOutcome(progress *shippingProgress, frozen shippingFiveFie
 		if priorConflict {
 			return "conflict", conflictReason(), nil
 		}
-		if progress != nil && progress.Status == "verified" {
+		if progress != nil && (progress.Status == "verified" || shippingLastReadMatches(progress, frozen)) {
 			return "conflict", "contract_modified", nil
 		}
 		if progress != nil && progress.Attempt > 0 {
@@ -249,127 +246,10 @@ func applyShippingReadOutcome(progress *shippingProgress, frozen shippingFiveFie
 	if priorConflict {
 		return "conflict", conflictReason(), lastRead
 	}
-	if progress != nil && progress.Status == "verified" {
+	if progress != nil && (progress.Status == "verified" || shippingLastReadMatches(progress, frozen)) {
 		return "conflict", "contract_modified", lastRead
 	}
 	return "conflict", "content_mismatch", lastRead
-}
-
-func (service *contractService) syncShippingAddress(ctx context.Context, user Identity, snapshot Object, ord string, progress *shippingProgress, allowWrite bool) *shippingProgress {
-	if progress == nil {
-		return nil
-	}
-	if progress.Status == "verified" || progress.Status == "conflict" {
-		return progress
-	}
-	selection, frozen, _, present, err := decodeFrozenShipping(snapshot)
-	if err != nil || !present {
-		return progress
-	}
-	customerID, err := shippingFrozenCustomerID(snapshot)
-	if err != nil {
-		return progress
-	}
-	leaseToken := ""
-	if progress.LeaseToken.Valid {
-		leaseToken = progress.LeaseToken.String
-	}
-	if !shippingCanonicalUint(ord) {
-		return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-		})
-	}
-	instance, err := service.app.shippingInstanceID()
-	if err != nil {
-		return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "pending_verification", "set_failed", false
-		})
-	}
-	if progress.Instance != instance {
-		return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-		})
-	}
-	client := service.app.shippingClient()
-	read, err := client.contractShipping(ctx, ord, customerID)
-	if err != nil {
-		status, reason, sticky := shippingReadFailureState(progress, err)
-		return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = status, reason, sticky
-			if status == "pending_verification" {
-				item.Sticky = false
-			}
-		})
-	}
-	if shippingReadMatches(frozen, read) {
-		status, reason, lastRead := applyShippingReadOutcome(progress, frozen, read)
-		return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			item.Status, item.Reason, item.LastRead = status, reason, lastRead
-			item.Sticky = status == "conflict" && progress.Sticky
-		})
-	}
-	if !read.Null || progress.Attempt > 0 || !allowWrite || progress.Status != "pending_verification" || progress.Sticky {
-		status, reason, lastRead := applyShippingReadOutcome(progress, frozen, read)
-		return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			item.Status, item.Reason, item.LastRead = status, reason, lastRead
-			item.Sticky = status == "conflict" && progress.Sticky
-		})
-	}
-	var updated *shippingProgress
-	var beforeSendErr error
-	read, err = client.setContractShipping(ctx, ord, customerID, selection, func() error {
-		sent := service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			item.Attempt++
-			item.Status, item.Reason, item.LastRead = "pending_verification", "set_in_progress", nil
-			item.Operator = sql.NullString{String: user.Username, Valid: true}
-			item.Sticky = false
-		})
-		if sent == nil || sent == progress || sent.Reason != "set_in_progress" || sent.Attempt != progress.Attempt+1 {
-			beforeSendErr = errShippingProgressChanged
-			return beforeSendErr
-		}
-		updated = sent
-		return nil
-	})
-	if err != nil {
-		if beforeSendErr != nil {
-			return progress
-		}
-		base := progress
-		if updated != nil {
-			base = updated
-		}
-		status, reason, sticky := shippingWriteFailureState(err)
-		return service.persistShipping(base, leaseToken, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = status, reason, sticky
-		})
-	}
-	if updated == nil {
-		updated = progress
-	}
-	status, reason, lastRead := applyShippingReadOutcome(updated, frozen, read)
-	return service.persistShipping(updated, leaseToken, func(item *shippingProgress) {
-		item.Status, item.Reason, item.LastRead = status, reason, lastRead
-		item.Sticky = false
-	})
-}
-
-func (service *contractService) persistShippingDetail(progress *shippingProgress, notes []contractNote) *shippingProgress {
-	if progress == nil {
-		return nil
-	}
-	leaseToken := ""
-	if progress.LeaseToken.Valid {
-		leaseToken = progress.LeaseToken.String
-	}
-	serialized := make([]shippingNote, 0, len(notes))
-	for _, note := range notes {
-		serialized = append(serialized, shippingNote{Kind: note.kind, Text: note.text})
-	}
-	return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-		item.DetailStatus = "completed"
-		item.Notes = serialized
-	})
 }
 
 func shippingContractNotes(notes []shippingNote) []contractNote {
@@ -378,57 +258,6 @@ func shippingContractNotes(notes []shippingNote) []contractNote {
 		result = append(result, contractNote{kind: note.Kind, text: note.Text})
 	}
 	return result
-}
-
-func (service *contractService) recheckShippingAfterPatch(ctx context.Context, snapshot Object, ord string, progress *shippingProgress) *shippingProgress {
-	if progress == nil {
-		return nil
-	}
-	_, frozen, _, present, err := decodeFrozenShipping(snapshot)
-	if err != nil || !present {
-		return progress
-	}
-	customerID, err := shippingFrozenCustomerID(snapshot)
-	if err != nil {
-		return progress
-	}
-	leaseToken := ""
-	if progress.LeaseToken.Valid {
-		leaseToken = progress.LeaseToken.String
-	}
-	if !shippingCanonicalUint(ord) {
-		return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-		})
-	}
-	instance, err := service.app.shippingInstanceID()
-	if err != nil {
-		return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			if !item.Sticky {
-				item.Status, item.Reason, item.Sticky = "pending_verification", "read_failed", false
-			}
-		})
-	}
-	if progress.Instance != instance {
-		return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-		})
-	}
-	read, err := service.app.shippingClient().contractShipping(ctx, ord, customerID)
-	if err != nil {
-		status, reason, sticky := shippingReadFailureState(progress, err)
-		return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = status, reason, sticky
-			if status == "pending_verification" {
-				item.Sticky = false
-			}
-		})
-	}
-	status, reason, lastRead := applyShippingReadOutcome(progress, frozen, read)
-	return service.persistShipping(progress, leaseToken, func(item *shippingProgress) {
-		item.Status, item.Reason, item.LastRead = status, reason, lastRead
-		item.Sticky = status == "conflict" && progress.Sticky
-	})
 }
 
 func shippingReconcileView(ctx context.Context, service *contractService, user Identity, order Object) (Object, error) {
@@ -562,191 +391,9 @@ func (service *contractService) reconcileShipping(writer http.ResponseWriter, re
 	if !user.Finance() && order["created_by"] != user.Username {
 		return Permitted(false)
 	}
-	snapshot := Obj(order["snapshot"])
-	if Str(snapshot["delivery_method"]) == "pickup" || !snapshotHasShipping(snapshot) {
-		return FailCode(409, "no_shipping_progress", "该订单未选择收货地址，无需核对收货地址")
-	}
-	progress, err := readShippingProgress(ctx, service.app.DB, id)
+	view, err := service.reconcileShippingReadOnly(ctx, user, id, *input.ExpectedRevision)
 	if err != nil {
 		return err
 	}
-	instance, instanceErr := service.app.shippingInstanceID()
-	if progress == nil {
-		if Str(order["zhibang_id"]) == "" || order["zhibang_number"] == nil {
-			return FailCode(409, "no_contract", "该订单尚未关联智邦合同，无法核对收货地址")
-		}
-		return FailCode(409, "no_shipping_progress", "该订单没有已建立的收货地址进度，不会自动初始化补址")
-	}
-	if progress.Revision != *input.ExpectedRevision || progress.ReturnRevision != Int(order["return_revision"]) {
-		return FailCode(409, "shipping_progress_changed", "收货地址进度已变化，请刷新后重试")
-	}
-	token := shippingLeaseToken()
-	leased, err := acquireShippingLease(ctx, service.app.DB, id, token, shippingLeaseDuration, input.ExpectedRevision)
-	if errors.Is(err, errShippingProgressChanged) || errors.Is(err, errShippingProgressBusy) {
-		return FailCode(409, "shipping_progress_changed", "收货地址进度已变化，请刷新后重试")
-	}
-	if err != nil {
-		return err
-	}
-	if leased == nil {
-		return FailCode(409, "no_shipping_progress", "该订单未选择收货地址，无需核对收货地址")
-	}
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer cancel()
-	defer releaseShippingLease(releaseCtx, service.app.DB, id, token)
-	if progress, err = readShippingProgress(ctx, service.app.DB, id); err != nil || progress == nil {
-		if err == nil {
-			return FailCode(409, "no_shipping_progress", "该订单未选择收货地址，无需核对收货地址")
-		}
-		return err
-	}
-	progress.LeaseToken = sql.NullString{String: token, Valid: true}
-	if !shippingCanonicalUint(progress.ContractOrd) {
-		progress = service.persistShipping(progress, token, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-		})
-		return writeShippingReconcile(writer, ctx, service, user, order)
-	}
-	if instanceErr != nil {
-		status, reason, sticky := shippingReadFailureState(progress, instanceErr)
-		if status == "conflict" && !sticky {
-			status, reason, sticky = "pending_verification", "read_failed", false
-		}
-		progress = service.persistShipping(progress, token, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = status, reason, sticky
-		})
-		return FailCode(503, "shipping_read_failed", "暂时无法读取智邦合同收货地址")
-	}
-	if progress.Instance != instance {
-		progress = service.persistShipping(progress, token, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-		})
-		return writeShippingReconcile(writer, ctx, service, user, order)
-	}
-	_, frozen, customerID, present, err := decodeFrozenShipping(snapshot)
-	if err != nil {
-		return err
-	}
-	if !present {
-		return FailCode(409, "no_shipping_progress", "该订单未选择收货地址，无需核对收货地址")
-	}
-	customerText, err := shippingFrozenCustomerID(snapshot)
-	if err != nil {
-		return err
-	}
-	if progress.CustomerID != customerID || progress.ZCustomerID != customerText {
-		progress = service.persistShipping(progress, token, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-		})
-		return writeShippingReconcile(writer, ctx, service, user, order)
-	}
-	read, readErr := service.app.shippingClient().contractShipping(ctx, progress.ContractOrd, customerText)
-	if readErr != nil {
-		status, reason, sticky := shippingReadFailureState(progress, readErr)
-		progress = service.persistShipping(progress, token, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = status, reason, sticky
-			if status == "pending_verification" {
-				item.Sticky = false
-			}
-		})
-		if sticky {
-			return writeShippingReconcile(writer, ctx, service, user, order)
-		}
-		return shippingReconcileReadError(readErr)
-	}
-	status, reason, lastRead := applyShippingReadOutcome(progress, frozen, read)
-	progress = service.persistShipping(progress, token, func(item *shippingProgress) {
-		item.Status, item.Reason, item.LastRead = status, reason, lastRead
-		item.Sticky = status == "conflict" && progress.Sticky
-	})
-	return writeShippingReconcile(writer, ctx, service, user, order)
-}
-
-// recoverAttachedShipping only reads an existing contract after a crash or
-// interrupted address stage. It never creates a contract, never writes the
-// address, and never initializes progress for legacy orders.
-func (service *contractService) recoverAttachedShipping(ctx context.Context, user Identity, id string) {
-	order, err := ReadOrder(ctx, service.app.DB, id, user)
-	if err != nil {
-		return
-	}
-	snapshot := Obj(order["snapshot"])
-	if Str(snapshot["delivery_method"]) == "pickup" || !snapshotHasShipping(snapshot) {
-		return
-	}
-	progress, _ := order["shipping_progress"].(*shippingProgress)
-	if progress == nil || progress.Status != "pending_verification" {
-		return
-	}
-	leased, release, err := service.acquireShippingLeaseWait(ctx, id, false)
-	if err != nil || leased == nil {
-		return
-	}
-	defer release()
-	token := ""
-	if leased.LeaseToken.Valid {
-		token = leased.LeaseToken.String
-	}
-	order, err = ReadOrder(ctx, service.app.DB, id, user)
-	if err != nil {
-		return
-	}
-	progress, _ = order["shipping_progress"].(*shippingProgress)
-	if progress == nil || progress.Status != "pending_verification" || token == "" {
-		return
-	}
-	progress.LeaseToken = sql.NullString{String: token, Valid: true}
-	if !shippingCanonicalUint(progress.ContractOrd) {
-		service.persistShipping(progress, token, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-		})
-		return
-	}
-	instance, instanceErr := service.app.shippingInstanceID()
-	if instanceErr != nil {
-		status, reason, sticky := shippingReadFailureState(progress, instanceErr)
-		service.persistShipping(progress, token, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = status, reason, sticky
-			if status == "pending_verification" {
-				item.Sticky = false
-			}
-		})
-		return
-	}
-	if progress.Instance != instance {
-		service.persistShipping(progress, token, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-		})
-		return
-	}
-	_, frozen, customerID, present, err := decodeFrozenShipping(snapshot)
-	if err != nil || !present {
-		return
-	}
-	customerText, err := shippingFrozenCustomerID(snapshot)
-	if err != nil {
-		return
-	}
-	if progress.CustomerID != customerID || progress.ZCustomerID != customerText {
-		service.persistShipping(progress, token, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = "conflict", "contract_identity_mismatch", true
-		})
-		return
-	}
-	read, readErr := service.app.shippingClient().contractShipping(ctx, progress.ContractOrd, customerText)
-	if readErr != nil {
-		status, reason, sticky := shippingReadFailureState(progress, readErr)
-		service.persistShipping(progress, token, func(item *shippingProgress) {
-			item.Status, item.Reason, item.Sticky = status, reason, sticky
-			if status == "pending_verification" {
-				item.Sticky = false
-			}
-		})
-		return
-	}
-	status, reason, lastRead := applyShippingReadOutcome(progress, frozen, read)
-	service.persistShipping(progress, token, func(item *shippingProgress) {
-		item.Status, item.Reason, item.LastRead = status, reason, lastRead
-		item.Sticky = status == "conflict" && progress.Sticky
-	})
+	return JSON(writer, 200, view)
 }

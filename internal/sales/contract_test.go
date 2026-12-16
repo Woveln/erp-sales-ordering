@@ -226,6 +226,7 @@ type contractFakeCatalog struct {
 	remote    int64
 	reject    bool
 	skip      string
+	patches   int
 	afterAdd  func(Object)
 }
 
@@ -291,13 +292,16 @@ func (fake *contractFakeCatalog) Bridge(_ context.Context, method, path, token s
 		err = Decode(data, &detail)
 		return Object{"Code": 200, "Data": detail}, err
 	case fmt.Sprintf("/v1/contracts/%d/detail-fields", fake.remote):
+		fake.patches++
 		for _, patch := range Objects(body["rows"]) {
 			id := Int(patch["row_id"])
 			for _, row := range Objects(fake.contract["contractlist"]) {
 				if Int(row["Id"]) != id {
 					continue
 				}
-				row[contractBusiness] = patch["business_type"]
+				if value, ok := patch["business_type"]; ok {
+					row[contractBusiness] = value
+				}
 				for key, value := range Obj(patch["fields"]) {
 					if key != fake.skip {
 						row[key] = value
@@ -398,6 +402,7 @@ func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {
 	fake.contract = nil
 	fake.added = nil
 	fake.afterAdd = nil
+	fake.patches = 0
 	fake.remote = 2
 	if _, err = db.Exec(`INSERT INTO orders(id,number,customer_id,state,created_at,return_revision,snapshot,total_cents,remark,request_body) VALUES('o2','SO-2',1,'approved','2026-12-15T00:00:00Z',0,?,3000,'','{}')`, string(encoded)); err != nil {
 		t.Fatal(err)
@@ -415,15 +420,21 @@ func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {
 	}
 	fake.skip = contractDiscount
 	delete(Objects(fake.contract["contractlist"])[1], contractDiscount)
-	if _, err = service.Submit(t.Context(), user, "o2", nil); contractStatus(err) != 409 || !strings.Contains(err.Error(), "4089") {
-		t.Fatalf("missing 4089: %v", err)
+	for _, row := range Objects(fake.contract["contractlist"]) {
+		row[contractBase] = "2"
 	}
-	fake.skip = ""
+	if _, err = service.Submit(t.Context(), user, "o2", nil); contractStatus(err) != 409 || !strings.Contains(err.Error(), "4089") {
+		t.Fatalf("missing 4089: %v; contract=%#v", err, fake.contract)
+	}
+	if fake.patches != 0 {
+		t.Fatalf("unknown-result recovery must only read detail, got %d patch calls", fake.patches)
+	}
+	Objects(fake.contract["contractlist"])[1][contractDiscount] = "满赠"
 	if _, err = service.Submit(context.Background(), user, "o2", nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(fake.added) != 1 {
-		t.Fatal("submitted again after appearance")
+	if len(fake.added) != 1 || fake.patches != 0 {
+		t.Fatalf("submitted again after appearance: adds=%d patches=%d", len(fake.added), fake.patches)
 	}
 	fake.contract = nil
 	fake.reject = true
@@ -441,7 +452,7 @@ func contractSyntheticDetail(sent Object) Object {
 	rows := []any{}
 	for index, item := range contractSentItems(sent) {
 		row := Object{"Id": int64(index + 1), "Order1": item["ProductCode"], "UnitName": item["productUnitName"], "num1": item["Num"], "priceAfterTax": item["Price"], "Type1": item["ProductType"], "InvoiceType": item["InvoiceTypeName"], "Intro": item["Intro"]}
-		for _, key := range []string{"Warehouse", "Points", "Jf", "!B__SysCusmf_4023", "F1", "F2", "R1", "R2", "FM", contractBase, contractDiscount, "TaxRate", "IsTax"} {
+		for _, key := range []string{contractBusiness, "Warehouse", "Points", "Jf", "!B__SysCusmf_4023", "F1", "F2", "R1", "R2", "FM", contractBase, contractDiscount, "TaxRate", "IsTax"} {
 			if value, ok := item[key]; ok {
 				row[key] = value
 			}

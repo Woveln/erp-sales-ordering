@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -347,6 +348,10 @@ func (app *App) calculate(ctx context.Context, user Identity, input orderInput, 
 	if customer == nil {
 		return nil, Bad("智邦没有该客户或当前账号不可查看")
 	}
+	rawCustomerID := Str(customer["zhibang_customer_id"])
+	if rawCustomerID == "" {
+		rawCustomerID = strconv.FormatInt(input.CustomerID, 10)
+	}
 	address := ""
 	var frozenShipping Object
 	if input.Delivery == "pickup" {
@@ -356,7 +361,7 @@ func (app *App) calculate(ctx context.Context, user Identity, input orderInput, 
 		input.Header.RecipientPhone = ""
 	} else if selection := input.ShippingSelection.selection(); selection != nil {
 		var err error
-		frozenShipping, err = app.resolveShippingSelection(ctx, input.CustomerID, *selection)
+		frozenShipping, err = app.resolveShippingSelectionRaw(ctx, input.CustomerID, rawCustomerID, *selection)
 		if err != nil {
 			return nil, err
 		}
@@ -397,7 +402,7 @@ func (app *App) calculate(ctx context.Context, user Identity, input orderInput, 
 	if strings.TrimSpace(header.BusinessType) == "" {
 		header.BusinessType = "正常"
 	}
-	snapshot := Object{"customer_name": customer["name"], "zhibang_name": customer["name"], "customer_category": customer["category"], "address": address, "header": toObject(header), "rebate_bps": int64(0), "discount_cents": int64(0), "total_cents": int64(0), "freight_cents": int64(0), "lines": []Object{}}
+	snapshot := Object{"customer_name": customer["name"], "zhibang_name": customer["name"], "zhibang_customer_id": rawCustomerID, "customer_category": customer["category"], "address": address, "header": toObject(header), "rebate_bps": int64(0), "discount_cents": int64(0), "total_cents": int64(0), "freight_cents": int64(0), "lines": []Object{}}
 	if frozenShipping != nil {
 		if err = applyFrozenShipping(snapshot, frozenShipping); err != nil {
 			return nil, err

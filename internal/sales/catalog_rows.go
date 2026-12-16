@@ -234,7 +234,7 @@ func catalogCustomerRows(table catalogTable, fields map[string]string, wanted st
 		if err != nil {
 			return nil, err
 		}
-		customer := Object{"id": id, "name": name, "address": catalogText(row["address"]), "category": nil}
+		customer := Object{"id": id, "zhibang_customer_id": rawID, "name": name, "address": catalogText(row["address"]), "category": nil}
 		if category := strings.TrimSpace(catalogText(row["customer_category"])); category != "" {
 			customer["category"] = category
 		}

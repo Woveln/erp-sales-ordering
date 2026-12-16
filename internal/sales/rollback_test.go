@@ -387,7 +387,7 @@ func TestBinaryUpgradeRestart(test *testing.T) {
 				}
 				defer db.Close()
 				var orders, history, reviewers int
-				if err = db.QueryRow(`SELECT count(*),(SELECT count(*) FROM _sqlx_migrations WHERE success=1),(SELECT count(*) FROM accounts WHERE username='reviewer' AND role='admin') FROM orders`).Scan(&orders, &history, &reviewers); err != nil || orders != 1 || history != 26 || version == "v16" && reviewers != 1 {
+				if err = db.QueryRow(`SELECT count(*),(SELECT count(*) FROM _sqlx_migrations WHERE success=1),(SELECT count(*) FROM accounts WHERE username='reviewer' AND role='admin') FROM orders`).Scan(&orders, &history, &reviewers); err != nil || orders != 1 || history != 27 || version == "v16" && reviewers != 1 {
 					test.Fatal(orders, history, reviewers, err)
 				}
 			})

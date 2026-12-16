@@ -1,129 +1,12 @@
 package sales
 
 import (
-	"context"
 	"fmt"
 	"slices"
-	"strings"
 )
 
 type contractNote struct{ kind, text string }
 
-func (service *contractService) patch(ctx context.Context, token string, remote int64, snapshot, sent, detail Object, quantityWarning string, progress func(string, string)) ([]contractNote, error) {
-	advisory := service.advisory(detail, sent, false)
-	var warnings []contractNote
-	for _, message := range []string{service.warning, quantityWarning} {
-		if message != "" {
-			warnings = append(warnings, contractWarning(message))
-		}
-	}
-	warnings = append(warnings, service.unmapped(snapshot)...)
-	rows, err := service.pair(detail, sent, snapshot)
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) == 0 {
-		return append(advisory, warnings...), nil
-	}
-	if err = service.validateBusiness(ctx, snapshot); err != nil {
-		return nil, err
-	}
-	lines := Objects(snapshot["lines"])
-	split := slices.ContainsFunc(lines, contractSplit)
-	checkQuantity := service.fields["base_quantity"] != nil && quantityWarning == ""
-	if !service.originOK() {
-		return nil, Conflict("智邦连接地址已变更，请重启开单服务后再提交合同")
-	}
-	doc, err := service.app.Catalog.Bridge(ctx, "POST", fmt.Sprintf("/v1/contracts/%d/detail-fields", remote), "", Object{"rows": rows})
-	report := Obj(doc["report"])
-	if err == nil && (doc["ok"] != true || report["saved"] != true) {
-		err = Fail(502, "Bridge 未确认合同明细保存结果")
-	}
-	if err != nil {
-		progress("detail_business_type", "failed")
-		if contractStatus(err) == 401 || contractStatus(err) == 403 {
-			err = Fail(502, "Bridge 鉴权失败，请核对 ZHIBANG_BRIDGE_TOKEN")
-		}
-		if checkQuantity {
-			return nil, contractQuantityError("补写失败（" + err.Error() + "）")
-		}
-		if split {
-			return nil, Conflict("智邦合同明细自定义列写入失败：" + err.Error() + "；拆分搭赠行无法确认，暂不自动关联，请按原订单号在智邦核查合同明细后再重试")
-		}
-		warnings = append(warnings, contractWarning("智邦合同明细自定义列写入失败："+err.Error()+"；请在智邦合同详情手工补填"))
-		return append(advisory, warnings...), nil
-	}
-	var skipped []string
-	notes, _ := report["notes"].([]any)
-	for _, item := range notes {
-		if note, ok := item.(string); ok {
-			skipped = append(skipped, note)
-			prefix, _, found := strings.Cut(note, " 不在合同明细可保存列中，已跳过（行 Id=")
-			parts := strings.Fields(prefix)
-			if checkQuantity && found && len(parts) > 0 && parts[len(parts)-1] == contractBase {
-				return nil, contractQuantityError("被 Bridge 跳过")
-			}
-		}
-	}
-	if len(skipped) > 0 {
-		warnings = append(warnings, contractWarning("智邦合同明细列有跳过项（"+strings.Join(skipped, "；")+"）；请核对配置的明细列名"))
-	}
-	refreshed, err := service.document(ctx, token, contractDetailPath, Object{"ord": remote})
-	if err != nil {
-		if checkQuantity {
-			return nil, contractQuantityError("回读失败（" + err.Error() + "）")
-		}
-		if split {
-			progress("detail_split", "re_read_failed")
-			return nil, Conflict("拆分搭赠行已提交但回读合同详情失败（" + err.Error() + "）；暂不自动关联，请按原订单号在智邦核查合同明细后再重试")
-		}
-		return nil, err
-	}
-	if !contractIsArray(refreshed["contractlist"]) {
-		return nil, contractPairError("智邦合同明细无法读取，无法核对补写结果")
-	}
-	index, err := contractIndex(Objects(refreshed["contractlist"]), true)
-	if err != nil {
-		return nil, err
-	}
-	if checkQuantity {
-		if err = service.verifyQuantities(rows, index); err != nil {
-			return nil, err
-		}
-	}
-	advisory = service.advisory(refreshed, sent, true)
-	var mismatches []string
-	for _, row := range rows {
-		actual := index[row.ID]
-		if contractSplit(lines[row.index]) {
-			if err = contractCheckSplit(row, actual); err != nil {
-				progress("detail_split", "mismatch")
-				return nil, err
-			}
-		}
-		if contractTrim(actual[contractBusiness]) != row.Business {
-			mismatches = append(mismatches, fmt.Sprintf("行 %d 应为「%s」", row.ID, row.Business))
-		}
-		if actual == nil {
-			continue
-		}
-		for _, field := range contractAdvisory {
-			key := Str(service.fields[field.key])
-			if expected, ok := row.Fields[key]; ok && key != contractBase {
-				if issue := contractIssue(actual, key, field.label, expected); issue != nil {
-					advisory = append(advisory, *issue)
-				}
-			}
-		}
-	}
-	if len(mismatches) > 0 {
-		progress("detail_business_type", "mismatch")
-		warnings = append(warnings, contractWarning("智邦合同明细业务类型回读不一致（"+strings.Join(mismatches, "、")+"）；请在智邦合同详情手工核对"))
-	} else {
-		progress("detail_business_type", "saved")
-	}
-	return append(advisory, warnings...), nil
-}
 func contractQuantityError(reason string) error {
 	return Conflict("常用单位数量（4637）" + reason + "，暂不自动关联，请按原订单号在智邦核查合同明细后再重试")
 }

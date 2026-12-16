@@ -20,12 +20,17 @@ const (
 	shippingReadTimeout = 12 * time.Second
 )
 
+var errDuplicateJSONKey = errors.New("duplicate JSON key")
+
 type shippingSelection struct {
 	AddressID      string `json:"address_id"`
 	AddressVersion string `json:"address_version"`
 }
 
 func (selection *shippingSelection) UnmarshalJSON(data []byte) error {
+	if err := validateStrictJSON(data); err != nil {
+		return err
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -411,9 +416,27 @@ func (client *shippingClient) rawRequest(ctx context.Context, method, path strin
 }
 
 func shippingErrorCode(status int, doc Object) string {
-	if doc != nil && doc["ok"] == false {
-		if envelope := Obj(doc["error"]); envelope != nil {
-			if code, ok := envelope["code"].(string); ok && code != "" {
+	if doc != nil {
+		if raw, present := doc["ok"]; present {
+			ok, valid := raw.(bool)
+			if !valid {
+				return "upstream_error"
+			}
+			if !ok {
+				envelope := Obj(doc["error"])
+				if envelope == nil {
+					return "upstream_error"
+				}
+				code, codeOK := envelope["code"].(string)
+				message, messageOK := envelope["message"].(string)
+				if !codeOK || strings.TrimSpace(code) == "" || !messageOK || strings.TrimSpace(message) == "" {
+					return "upstream_error"
+				}
+				if hint, present := envelope["hint"]; present && hint != nil {
+					if _, valid := hint.(string); !valid {
+						return "upstream_error"
+					}
+				}
 				return code
 			}
 		}
@@ -436,6 +459,9 @@ func shippingErrorCode(status int, doc Object) string {
 }
 
 func shippingDecode(data []byte) (Object, error) {
+	if err := validateStrictJSON(data); err != nil {
+		return nil, err
+	}
 	var doc Object
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
@@ -446,6 +472,78 @@ func shippingDecode(data []byte) (Object, error) {
 		return nil, errors.New("trailing bridge response")
 	}
 	return doc, nil
+}
+
+// validateStrictJSON rejects duplicate object keys at every nesting level.
+// Keys are compared after JSON unescaping, so "\u0061" and "a" collide.
+func validateStrictJSON(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := readStrictJSONValue(decoder); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("trailing JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
+func readStrictJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return errors.New("object key is not a string")
+			}
+			if seen[key] {
+				return errDuplicateJSONKey
+			}
+			seen[key] = true
+			if err := readStrictJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		end, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if end != json.Delim('}') {
+			return errors.New("unterminated object")
+		}
+		return nil
+	case '[':
+		for decoder.More() {
+			if err := readStrictJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		end, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if end != json.Delim(']') {
+			return errors.New("unterminated array")
+		}
+		return nil
+	}
+	return errors.New("unexpected JSON delimiter")
 }
 
 func (client *shippingClient) capabilities(ctx context.Context) (shippingCapabilities, error) {
@@ -473,7 +571,7 @@ func (client *shippingClient) capabilities(ctx context.Context) (shippingCapabil
 	}
 	read, readOK := caps["read_enabled"].(bool)
 	write, writeOK := caps["write_enabled"].(bool)
-	if !readOK || !writeOK {
+	if !readOK || !writeOK || !read && write {
 		return shippingCapabilities{}, &shippingBridgeError{Kind: "unavailable", Code: "shipping_address_unavailable", HTTPStatus: status}
 	}
 	return shippingCapabilities{ReadEnabled: read, WriteEnabled: write}, nil
@@ -620,6 +718,9 @@ func (client *shippingClient) contractShippingRaw(ctx context.Context, ord, cust
 	}
 	doc, decodeErr := shippingDecode(data)
 	if decodeErr != nil {
+		if status >= 200 && status < 300 && errors.Is(decodeErr, errDuplicateJSONKey) {
+			return contractShippingRead{}, shippingShapeError("contract_identity_mismatch", status)
+		}
 		if status == 504 {
 			return contractShippingRead{}, &shippingBridgeError{Kind: "timeout", Code: "upstream_timeout", HTTPStatus: status}
 		}
@@ -701,6 +802,9 @@ func (client *shippingClient) setContractShipping(ctx context.Context, ord, cust
 	}
 	doc, decodeErr := shippingDecode(data)
 	if decodeErr != nil {
+		if status >= 200 && status < 300 && errors.Is(decodeErr, errDuplicateJSONKey) {
+			return contractShippingRead{}, shippingShapeError("contract_identity_mismatch", status)
+		}
 		if status == 504 {
 			return contractShippingRead{}, &shippingBridgeError{Kind: "timeout", Code: "upstream_timeout", HTTPStatus: status}
 		}
