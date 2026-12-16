@@ -146,9 +146,6 @@ func (state *catalogOptions) read(ctx context.Context, source *catalogSource, lo
 	}
 	state.failed = time.Now()
 	state.failures++
-	if !logistics && state.cached != nil {
-		state.stored = state.failed
-	}
 	return state.copy(true), false
 }
 
@@ -191,7 +188,11 @@ func (service *catalogService) options(ctx context.Context, logistics, refresh b
 		raw, err := service.stored(ctx, key)
 		var stored Object
 		if err == nil && Decode([]byte(raw), &stored) == nil && Str(stored["bridge_url"]) == source.base {
-			if recovered := catalogParseOptions(stored, logistics); recovered != nil {
+			recovered := catalogParseOptions(stored, logistics)
+			if recovered == nil && logistics {
+				recovered = catalogParseOptions(stored, false)
+			}
+			if recovered != nil {
 				recovered["stale"] = true
 				return recovered
 			}

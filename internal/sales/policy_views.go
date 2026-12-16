@@ -115,8 +115,25 @@ func (service *policyService) saveGift(writer http.ResponseWriter, req *http.Req
 	if err := policyCheckGift(&rule); err != nil {
 		return err
 	}
-	if err := policyCheckOptions(req.Context(), service.app, rule); err != nil {
-		return err
+	var source *catalogSource
+	if policyGiftHasSplit(rule) && rule.Enabled {
+		if catalog, ok := service.app.Catalog.(*catalogService); ok {
+			var err error
+			source, err = catalog.policyOptionsSnapshot(req.Context(), rule)
+			if err != nil {
+				return err
+			}
+		} else if err := policyCheckOptions(req.Context(), service.app, rule); err != nil {
+			return err
+		}
+	}
+	var unlock func()
+	if source != nil {
+		var err error
+		unlock, err = service.app.Catalog.(*catalogService).lockPolicySource(source)
+		if err != nil {
+			return err
+		}
 	}
 	var row Object
 	err := service.write(req.Context(), func(db policyDB) error {
@@ -125,7 +142,13 @@ func (service *policyService) saveGift(writer http.ResponseWriter, req *http.Req
 		return err
 	})
 	if err != nil {
+		if unlock != nil {
+			unlock()
+		}
 		return err
+	}
+	if unlock != nil {
+		unlock()
 	}
 	service.names(req.Context(), []Object{row})
 	return JSON(writer, 200, row)

@@ -328,8 +328,14 @@ func (service *policyService) saveCustomer(writer http.ResponseWriter, req *http
 	if err = input.prepare(customerID); err != nil {
 		return err
 	}
+	var source *catalogSource
 	if input.Gift != nil && input.Gift.Op == "save" && input.Gift.rule.Enabled && policyGiftHasSplit(input.Gift.rule) {
-		if err = policyCheckOptions(ctx, service.app, input.Gift.rule); err != nil {
+		if catalog, ok := service.app.Catalog.(*catalogService); ok {
+			source, err = catalog.policyOptionsSnapshot(ctx, input.Gift.rule)
+		} else {
+			err = policyCheckOptions(ctx, service.app, input.Gift.rule)
+		}
+		if err != nil {
 			return policyAt(err, "gift")
 		}
 	}
@@ -345,6 +351,14 @@ func (service *policyService) saveCustomer(writer http.ResponseWriter, req *http
 			}
 		}
 		unlock()
+	}
+	var sourceUnlock func()
+	if source != nil {
+		sourceUnlock, err = service.app.Catalog.(*catalogService).lockPolicySource(source)
+		if err != nil {
+			return policyAt(err, "gift")
+		}
+		defer sourceUnlock()
 	}
 	var result Object
 	err = service.write(ctx, func(db policyDB) error {

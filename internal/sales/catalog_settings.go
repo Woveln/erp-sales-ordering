@@ -123,6 +123,27 @@ func (service *catalogService) persist(ctx context.Context, key, value string) e
 	return err
 }
 
+func (service *catalogService) policyOptionsSnapshot(ctx context.Context, rule policyGiftSave) (*catalogSource, error) {
+	source := service.current.Load()
+	response := service.BusinessTypes(ctx, false)
+	if service.current.Load() != source {
+		return nil, catalogChanged()
+	}
+	if err := policyCheckOptionsResponse(rule, response, false); err != nil {
+		return nil, err
+	}
+	return source, nil
+}
+
+func (service *catalogService) lockPolicySource(source *catalogSource) (func(), error) {
+	service.settings.RLock()
+	if source == nil || service.current.Load() != source {
+		service.settings.RUnlock()
+		return nil, catalogChanged()
+	}
+	return service.settings.RUnlock, nil
+}
+
 func (service *catalogService) connection(writer http.ResponseWriter, req *http.Request, user Identity) error {
 	var input struct {
 		URL string `json:"url"`

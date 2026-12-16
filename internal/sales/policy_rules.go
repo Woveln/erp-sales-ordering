@@ -212,6 +212,18 @@ func policyCheckGift(rule *policyGiftSave) error {
 }
 
 func policyCheckOptions(ctx context.Context, app *App, rule policyGiftSave) error {
+	if source, ok := app.Catalog.(*catalogService); ok {
+		captured, err := source.policyOptionsSnapshot(ctx, rule)
+		if err != nil {
+			return err
+		}
+		unlock, err := source.lockPolicySource(captured)
+		if err != nil {
+			return err
+		}
+		unlock()
+		return nil
+	}
 	var response Object
 	if app.Catalog != nil {
 		response = app.Catalog.BusinessTypes(ctx, false)
