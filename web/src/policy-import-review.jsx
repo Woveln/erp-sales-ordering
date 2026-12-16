@@ -246,8 +246,7 @@ function giftStateText(state, tiers, product, units) {
   if (state.no_auto_gift) return [`不自动搭赠 · ${days(state)}`]
   return [days(state), ...tiers.map(tier => {
     const repeat = tier.repeat ? `循环赠${tier.max_uses == null ? '，不限次数' : `，每单最多 ${tier.max_uses} 次`}` : '达标赠一次'
-    const split = tier.split?.length ? ' · 拆分 ' + tier.split.map(segment => `${segment.quantity}×${segment.business_type}`).join('、') : ''
-    return `${tier.label} · ${giftTierText(tier, product, units)} · ${repeat}${split}` +
+    return `${tier.label} · ${giftTierText(tier, product, units)} · ${repeat}` +
       (tier.buy_unit_id == null ? ' · 全部买入单位' : '') + (tier.gift_unit_id == null ? ' · 默认赠品单位' : '')
   })]
 }

@@ -371,6 +371,16 @@ test('同一行显示各类规则的实际适用范围，并点明赠品从异�
   assert.match(ui.renderPolicyImport(combinedPolicyKind), /整类留空时保留原值。填写搭赠档位且未指定赠品商品时使用销售商品/)
 })
 
+test('多单位多档预检详情每个旧新档位只拼接一次拆分摘要', () => {
+  const preview = examplePreview()
+  const gift = preview.impacts.find(impact => impact.kind === 'gift')
+  const split = [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }]
+  gift.old_tiers = gift.old_tiers.map(tier => ({ ...tier, split }))
+  gift.new_tiers = gift.new_tiers.map(tier => ({ ...tier, split }))
+  const html = ui.renderCombinedPolicyReview(preview).replaceAll('<!-- -->', '')
+  assert.equal((html.match(/拆分 1×赠送、1×促销/g) ?? []).length, 2)
+})
+
 test('政策预检集中展示文件与行级错误、部分统计、匹配档案和整组替换旧档位', () => {
   const preview = {
     count: 3, created: 1, overwritten: 1, unchanged: 1, preview_token: null, row_count: 3,
