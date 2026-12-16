@@ -484,10 +484,12 @@ func (service *contractService) pairClones(result []contractWriteRow, positions 
 	project, projectDiffers := buildProjection(keys, native)
 	baseProject, _ := buildProjection(baseKeys, baseNative)
 	groups := map[string][]int64{}
+	blankGroup := []int64{}
 	for _, id := range ids {
 		key := project(service.pairingNative(index[id], true))
-		if key == "" && projectDiffers {
-			return contractPairError("智邦合同明细同组行的区分字段无法回读，无法唯一配对")
+		if key == "" && projectDiffers && contractBlank(index[id][contractBusiness]) {
+			blankGroup = append(blankGroup, id)
+			continue
 		}
 		groups[key] = append(groups[key], id)
 	}
@@ -500,6 +502,12 @@ func (service *contractService) pairClones(result []contractWriteRow, positions 
 	for _, position := range positions {
 		key := project(native[position])
 		matches, ok := groups[key]
+		if (!ok || len(matches) == 0) && len(blankGroup) > 0 && projectDiffers {
+			slices.Sort(blankGroup)
+			matches = []int64{blankGroup[0]}
+			blankGroup = blankGroup[1:]
+			ok = true
+		}
 		if !ok {
 			return contractPairError("智邦合同明细同组行原生字段不一致，无法唯一配对")
 		}
