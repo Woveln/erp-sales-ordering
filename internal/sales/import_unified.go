@@ -1001,7 +1001,7 @@ func (group *importGiftGroupBuild) apply(customerID *int64, productID int64, cur
 	return group.lines, rule, nil
 }
 
-func importBuildUnifiedPlan(ctx context.Context, app *App, tx *sql.Tx, rows []importCSVRow, d *importDirectory, overwrite bool) (*importPlan, error) {
+func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow, d *importDirectory, overwrite bool, options Object) (*importPlan, error) {
 	plan := importNewPlan("customer-policies", len(rows))
 	drafts := importDraftsNew()
 	for _, row := range rows {
@@ -1070,7 +1070,7 @@ func importBuildUnifiedPlan(ctx context.Context, app *App, tx *sql.Tx, rows []im
 			}
 		}
 		if explicitSplit && rule.Enabled {
-			if err := policyCheckOptions(ctx, app, *rule); err != nil {
+			if err := policyCheckOptionsResponse(*rule, options); err != nil {
 				line := group.lines[0]
 				column := importColSplit1Business
 				message := err.Error()

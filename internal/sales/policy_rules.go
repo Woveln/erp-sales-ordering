@@ -212,6 +212,14 @@ func policyCheckGift(rule *policyGiftSave) error {
 }
 
 func policyCheckOptions(ctx context.Context, app *App, rule policyGiftSave) error {
+	var response Object
+	if app.Catalog != nil {
+		response = app.Catalog.BusinessTypes(ctx, false)
+	}
+	return policyCheckOptionsResponse(rule, response)
+}
+
+func policyCheckOptionsResponse(rule policyGiftSave, response Object) error {
 	if !rule.Enabled {
 		return nil
 	}
@@ -219,15 +227,11 @@ func policyCheckOptions(ctx context.Context, app *App, rule policyGiftSave) erro
 	for _, tier := range rule.Tiers {
 		for _, segment := range tier.Split {
 			if available == nil {
-				var response Object
-				if app.Catalog != nil {
-					response = app.Catalog.BusinessTypes(ctx, false)
-				}
 				available = map[string]bool{}
 				for _, option := range Objects(response["options"]) {
 					available[Str(option["value"])] = true
 				}
-				if response["degraded"] == true || len(available) == 0 {
+				if response["degraded"] == true || response["stale"] == true || len(available) == 0 {
 					return Bad("当前无法校验拆分业务类型选项，选项服务暂不可用，请稍后重试后再启用拆分档位")
 				}
 			}

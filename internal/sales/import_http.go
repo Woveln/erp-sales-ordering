@@ -179,11 +179,11 @@ func (input importRequest) replay(ctx context.Context, db orderReader) (*importR
 	return importReplay(digest, receipt, input.kind, input.digest)
 }
 
-func (input importRequest) build(ctx context.Context, app *App, tx *sql.Tx, rows []importCSVRow, issues []importIssue, directory *importDirectory, source string) (*importPlan, error) {
+func (input importRequest) build(ctx context.Context, tx *sql.Tx, rows []importCSVRow, issues []importIssue, directory *importDirectory, source string, options Object) (*importPlan, error) {
 	var plan *importPlan
 	var err error
 	if input.kind == "customer-policies" {
-		plan, err = importBuildUnifiedPlan(ctx, app, tx, rows, directory, input.overwrite)
+		plan, err = importBuildUnifiedPlan(ctx, tx, rows, directory, input.overwrite, options)
 	} else {
 		plan, err = importBuildLegacyRulesPlan(ctx, tx, input.kind, rows, directory, false)
 	}
@@ -228,6 +228,28 @@ func (app *App) importBatch(confirm bool) Handler {
 		}
 		columns, _ := importColumns(input.kind)
 		rows, issues := importParse(input.csv, columns, true)
+		var options Object
+		if input.kind == "customer-policies" {
+			needsOptions := false
+			for _, row := range rows {
+				for _, column := range importSplitColumns {
+					if importRowText(row, column[0]) != "" || importRowText(row, column[1]) != "" {
+						needsOptions = true
+						break
+					}
+				}
+				if needsOptions {
+					break
+				}
+			}
+			if needsOptions && app.Catalog != nil {
+				if catalog, ok := app.Catalog.(interface {
+					BusinessTypes(context.Context, bool) Object
+				}); ok {
+					options = catalog.BusinessTypes(ctx, true)
+				}
+			}
+		}
 		directory, source, unlock, err := importLoadDirectory(ctx, app, importLegacyNeedsDirectory(input.kind, rows), true)
 		if err != nil {
 			return err
@@ -250,7 +272,7 @@ func (app *App) importBatch(confirm bool) Handler {
 				return importRespond(writer, input.actor, receipt, true)
 			}
 		}
-		plan, err := input.build(ctx, app, tx, rows, issues, directory, source)
+		plan, err := input.build(ctx, tx, rows, issues, directory, source, options)
 		if err != nil {
 			return err
 		}
