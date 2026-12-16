@@ -358,14 +358,22 @@ func (service *policyService) saveCustomer(writer http.ResponseWriter, req *http
 		if err != nil {
 			return policyAt(err, "gift")
 		}
-		defer sourceUnlock()
 	}
+	unlocked := false
+	releaseSource := func() {
+		if sourceUnlock != nil && !unlocked {
+			unlocked = true
+			sourceUnlock()
+		}
+	}
+	defer releaseSource()
 	var result Object
 	err = service.write(ctx, func(db policyDB) error {
 		var err error
 		result, err = input.apply(ctx, db, customerID, user.Username)
 		return err
 	})
+	releaseSource()
 	if err != nil {
 		return err
 	}

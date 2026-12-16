@@ -135,20 +135,23 @@ func (service *policyService) saveGift(writer http.ResponseWriter, req *http.Req
 			return err
 		}
 	}
+	unlocked := false
+	releaseSource := func() {
+		if unlock != nil && !unlocked {
+			unlocked = true
+			unlock()
+		}
+	}
+	defer releaseSource()
 	var row Object
 	err := service.write(req.Context(), func(db policyDB) error {
 		var err error
 		row, err = policyStoreGift(req.Context(), db, rule, user.Username)
 		return err
 	})
+	releaseSource()
 	if err != nil {
-		if unlock != nil {
-			unlock()
-		}
 		return err
-	}
-	if unlock != nil {
-		unlock()
 	}
 	service.names(req.Context(), []Object{row})
 	return JSON(writer, 200, row)
