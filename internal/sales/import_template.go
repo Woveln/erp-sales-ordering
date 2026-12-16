@@ -40,6 +40,10 @@ func importTemplateRow(row int, values []string, headers bool) string {
 }
 
 func importTemplateBook(types []string) *reportBook {
+	return importTemplateBookWithBusinessTypes(types, []string{"赠送", "促销"}, false)
+}
+
+func importTemplateBookWithBusinessTypes(types, businessTypes []string, businessTypesOffline bool) *reportBook {
 	validations := []struct {
 		column  string
 		list    string
@@ -60,7 +64,7 @@ func importTemplateBook(types []string) *reportBook {
 			column, list string
 			custom       bool
 			message      string
-		}{column, "赠送,促销", true, "拆分业务类型：须填写智邦当前有效业务类型，并与同段数量成对填写。"})
+		}{column, strings.Join(businessTypes, ","), true, "拆分业务类型：须填写智邦当前有效业务类型，并与同段数量成对填写。"})
 	}
 	var sheet strings.Builder
 	sheet.WriteString(importSheetStart + `<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane xSplit="3" ySplit="1" topLeftCell="D2" activePane="bottomRight" state="frozen"/><selection pane="topRight" activeCell="D1" sqref="D1"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/><selection pane="topRight"/><selection pane="bottomRight"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="2" width="24.7109375" customWidth="1" style="2"/><col min="3" max="47" width="19.7109375" customWidth="1" style="2"/></cols><sheetData>` + importTemplateRow(1, importCombined, true) + `</sheetData>`)
@@ -76,6 +80,14 @@ func importTemplateBook(types []string) *reportBook {
 		flag := ` showErrorMessage="1"`
 		if validation.custom {
 			flag = ""
+		}
+		if validation.custom && businessTypesOffline {
+			fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1" promptTitle="填写说明（允许留空）" prompt="当前无法读取业务类型选项，离线时可手填；导入时服务端会按当前有效选项校验。" sqref="%s2:%s1001"><formula1>"%s"</formula1></dataValidation>`, validation.column, validation.column, validation.list)
+			continue
+		}
+		if validation.custom && len(businessTypes) > 0 {
+			fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1" promptTitle="填写说明（允许留空）" prompt="%s" errorTitle="请选择下拉选项" error="请使用下拉选项或清空此格，详细规则见填写说明页。" sqref="%s2:%s1001"><formula1>'业务类型选项'!$A$1:$A$%d</formula1></dataValidation>`, validation.message, validation.column, validation.column, len(businessTypes))
+			continue
 		}
 		fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1"%s promptTitle="填写说明（允许留空）" prompt="%s" errorTitle="请选择下拉选项" error="请使用下拉选项或清空此格，详细规则见填写说明页。" sqref="%s2:%s1001"><formula1>"%s"</formula1></dataValidation>`, flag, validation.message, validation.column, validation.column, validation.list)
 	}
@@ -96,6 +108,9 @@ func importTemplateBook(types []string) *reportBook {
 	}
 	if len(types) > 0 {
 		add("返利选项", types, true)
+	}
+	if !businessTypesOffline && len(businessTypes) > 0 {
+		add("业务类型选项", businessTypes, true)
 	}
 	add("填写说明", []string{
 		"仅导入名为「导入表」的工作表；第1行47列名称与顺序不可改。旧27列表格也可导入，拆分列按空白处理。拆分1、2列直接填写，拆分3至10列可留空。第2至1001行为数据区，中间空行保留原行号。",
@@ -128,5 +143,28 @@ func (app *App) importTemplateXLSX(writer http.ResponseWriter, req *http.Request
 	for index, kind := range types {
 		names[index] = Str(kind["name"])
 	}
-	return reportDownload(writer, "customer-policies-import.xlsx", importTemplateBook(names))
+	businessTypes := []string{"赠送", "促销"}
+	businessTypesOffline := true
+	if app.Catalog != nil {
+		options := app.Catalog.BusinessTypes(req.Context(), false)
+		if options["degraded"] != true && options["stale"] != true {
+			businessTypes = businessTypeOptionValues(Objects(options["options"]))
+			businessTypesOffline = len(businessTypes) == 0
+		}
+	}
+	return reportDownload(writer, "customer-policies-import.xlsx", importTemplateBookWithBusinessTypes(names, businessTypes, businessTypesOffline))
+}
+
+func businessTypeOptionValues(options []Object) []string {
+	values := make([]string, 0, len(options))
+	seen := make(map[string]bool, len(options))
+	for _, option := range options {
+		value := strings.TrimSpace(Str(option["value"]))
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		values = append(values, value)
+	}
+	return values
 }

@@ -376,6 +376,13 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 			return "", cellError(1, column, "列名或顺序与模板不一致，请重新下载模板")
 		}
 	}
+	for rowIndex, row := range rows[:last] {
+		for column := width; column < len(row); column++ {
+			if row[column] != "" {
+				return "", cellError(rowIndex+1, column, fmt.Sprintf("当前表头只有%d列，不能填写第%d列，请删除该单元格内容", width, column+1))
+			}
+		}
+	}
 	var output strings.Builder
 	for _, row := range rows[:last] {
 		for index, value := range row[:width] {
