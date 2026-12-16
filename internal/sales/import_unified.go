@@ -493,6 +493,16 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 			}
 			split = append(split, policyGiftSplit{Quantity: quantity, BusinessType: business})
 		}
+		if len(split) >= 2 {
+			total := int64(0)
+			for _, segment := range split {
+				total += segment.Quantity
+			}
+			if total != giftQuantity {
+				column := importColGiftQuantity
+				v.issue(&column, "split_sum", "拆分数量合计须等于本行搭赠赠送量")
+			}
+		}
 	}
 	draft := importTierDraft{buyQuantity: buyQuantity, giftProductID: *giftProductID, giftQuantity: giftQuantity, label: label, repeat: repeatPtr, maxUses: maxUses, maxUsesSet: maxUsesSet, split: split, splitSet: splitSet}
 	if units != nil {
@@ -1064,27 +1074,29 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 		}
 		explicitSplit := map[importTierKey]importTierDraft{}
 		for _, draft := range list {
-			if draft.tier != nil && draft.tier.splitSet { explicitSplit[draft.tier.key()] = *draft.tier }
+			if draft.tier != nil && draft.tier.splitSet {
+				explicitSplit[draft.tier.key()] = *draft.tier
+			}
 		}
 		if len(explicitSplit) > 0 && rule.Enabled {
 			if err := policyCheckOptionsResponse(*rule, options, true); err != nil {
 				line := group.lines[0]
 				column := importColSplit1Business
-				message := err.Error()
-				value := ""
-				if start := strings.Index(message, "「"); start >= 0 {
-					if end := strings.Index(message[start+3:], "」"); end >= 0 {
-						value = message[start+3 : start+3+end]
-					}
+				available := map[string]bool{}
+				for _, option := range Objects(options["options"]) {
+					available[Str(option["value"])] = true
 				}
 				for _, draft := range list {
 					if draft.tier == nil {
 						continue
 					}
-					if _, ok := explicitSplit[draft.tier.key()]; !ok { continue }
+					if _, ok := explicitSplit[draft.tier.key()]; !ok {
+						continue
+					}
 					for index, segment := range draft.tier.split {
-						if segment.BusinessType == value && index < len(importSplitColumns) {
+						if !available[segment.BusinessType] && index < len(importSplitColumns) {
 							line, column = draft.line, importSplitColumns[index][1]
+							break
 						}
 					}
 				}
