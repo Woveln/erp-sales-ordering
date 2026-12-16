@@ -96,6 +96,7 @@ type shippingFakeBridge struct {
 	getCode               string
 	afterGet              func()
 	beforePut             func()
+	afterPut              func()
 }
 
 func newShippingFakeBridge(t *testing.T) *shippingFakeBridge {
@@ -398,6 +399,9 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 	bridge.upstreamSubmits++
 	bridge.state = shippingBridgeState{Present: true, Fields: desired}
 	bridge.mu.Unlock()
+	if bridge.afterPut != nil {
+		bridge.afterPut()
+	}
 	_ = bridge.wait(req.Context(), delay)
 	_ = putCalls
 	bridge.writeJSON(writer, 200, bridge.contractDocument(rawOrd, customerID, shippingBridgeState{Present: true, Fields: desired}))

@@ -347,6 +347,12 @@ func (service *contractService) Submit(ctx context.Context, user Identity, id st
 		}
 		if len(addData) > 0 {
 			addReceipt = contractReceiptIdentity(addData)
+			if len(addReceipt) > 0 {
+				state, err = service.persistAddReceipt(ctx, state, addReceipt, user.Username)
+				if err != nil {
+					return nil, Fail(503, "合同新增回执未能落库，已停止后续写入，请稍后只读核对")
+				}
+			}
 		}
 		result, err = service.lookup(ctx, user.Token, number, customerName)
 		if err != nil {
@@ -510,6 +516,21 @@ func (service *contractService) Submit(ctx context.Context, user Identity, id st
 			return nil, Conflict("智邦合同或客户身份与订单不一致，已冻结后续写入与关联，请人工核对")
 		}
 	}
+	// Address PUT/readback can race with an upstream contract edit. Re-read the
+	// complete contract after that stage as well; only this final snapshot may
+	// be attached and trigger approval/rebate side effects.
+	if selectedShipping {
+		postAddressDetail, readErr := service.document(ctx, user.Token, contractDetailPath, Object{"ord": remote})
+		if readErr != nil {
+			return nil, readErr
+		}
+		if identityErr := verifyContractDetailIdentityForOrd(postAddressDetail, payload, rawOrdinal, expectedCustomerID); identityErr != nil {
+			return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "设址后智邦合同身份发生变化，已冻结后续关联，请人工核对")
+		}
+		if verifyErr := service.verifyShipping(postAddressDetail, payload, Int(snapshot["total_cents"]), false); verifyErr != nil {
+			return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "设址后智邦合同金额或内容发生变化，已冻结后续关联，请人工核对")
+		}
+	}
 	state, err = service.renewContractClaim(ctx, state)
 	if err != nil {
 		return nil, Conflict("合同归属凭证已失效，请刷新后只读核对已有合同")
@@ -539,7 +560,8 @@ func verifyAddReceiptIdentity(receipt Object, ord, number, customer string) bool
 	}
 	for _, key := range []string{"ord", "Id", "id"} {
 		if value, present := receipt[key]; present && value != nil {
-			if contractTrim(value) != ord {
+			actual, valid := contractIdentityText(value)
+			if !valid || actual != ord {
 				return false
 			}
 		}

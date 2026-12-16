@@ -3,11 +3,41 @@ package sales
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
+
+func contractIdentityText(value any) (string, bool) {
+	var text string
+	switch typed := value.(type) {
+	case string:
+		text = strings.TrimSpace(typed)
+	case json.Number:
+		text = string(typed)
+	case int:
+		text = strconv.FormatInt(int64(typed), 10)
+	case int64:
+		text = strconv.FormatInt(typed, 10)
+	default:
+		return "", false
+	}
+	if text == "" || text == "0" || strings.HasPrefix(text, "-") {
+		return "", false
+	}
+	if len(text) > 1 && text[0] == '0' {
+		return "", false
+	}
+	for _, char := range text {
+		if char < '0' || char > '9' {
+			return "", false
+		}
+	}
+	return text, true
+}
 
 var errContractIdentityMismatch = errors.New("contract identity mismatch")
 
@@ -71,10 +101,13 @@ func verifyContractDetailIdentityForOrd(detail, sent Object, expectedOrd, expect
 		seen := ""
 		for _, key := range aliases {
 			value, ok := scope[key]
-			if !ok || value == nil || contractTrim(value) == "" {
+			if !ok || value == nil {
 				continue
 			}
-			actual := contractTrim(value)
+			actual, valid := contractIdentityText(value)
+			if !valid {
+				return fmt.Errorf("%w: %s字段格式无效", errContractIdentityMismatch, label)
+			}
 			if seen != "" && seen != actual {
 				return fmt.Errorf("%w: %s字段重复且不一致", errContractIdentityMismatch, label)
 			}

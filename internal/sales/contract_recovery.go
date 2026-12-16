@@ -673,6 +673,24 @@ func (service *contractService) claimAdd(ctx context.Context, user Identity, sta
 	return state, nil
 }
 
+// persistAddReceipt records the upstream add acknowledgement before any
+// subsequent read or detail write. A restart can then reconcile the exact
+// candidate without treating a later same-number contract as ours.
+func (service *contractService) persistAddReceipt(ctx context.Context, state claimState, receipt Object, actor string) (claimState, error) {
+	if state.Claim == nil || state.LeaseToken == "" || len(receipt) == 0 {
+		return state, errContractClaimChanged
+	}
+	return service.updateClaimCASWith(ctx, state, actor, "add_receipt_observed", true, func(tx *sql.Tx, claim *contractClaim, _ int64) error {
+		if claim.SendAttempt <= 0 || claim.Stage == "conflict" || claim.Sticky {
+			return errContractClaimChanged
+		}
+		claim.AddReceipt = receipt
+		text := jsonText(receipt)
+		_, err := tx.ExecContext(ctx, `UPDATE contract_claims SET add_receipt_json=?,updated_at=? WHERE order_id=?`, text, Timestamp(), claim.OrderID)
+		return err
+	})
+}
+
 func (service *contractService) rejectClaimAfterAdd(ctx context.Context, state claimState, reason string, actor string) error {
 	if state.Claim == nil || state.LeaseToken == "" {
 		return nil

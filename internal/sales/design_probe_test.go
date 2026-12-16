@@ -112,6 +112,43 @@ func TestDesign88PostDetailMoneyDriftMustFreeze(t *testing.T) {
 	}
 }
 
+func TestDesign88AfterShippingMoneyDriftMustFreeze(t *testing.T) {
+	env := newShippingTestEnv(t)
+	prepared, err := env.preparedInput(shippingOwner(), shippingOrderInput(shippingSelectionFixture(), "delivery"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := env.app.createOrder(t.Context(), shippingOwner(), prepared, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := Str(Obj(created["order"])["id"])
+	changed := false
+	env.bridge.afterPut = func() {
+		if !changed {
+			env.catalog.contract["Money1"] = "999.00"
+			changed = true
+		}
+	}
+	_, _ = shippingFinanceApprove(env, id)
+	if !changed {
+		t.Fatal("positive control did not issue address PUT")
+	}
+	var linked, approved, rebates int
+	if err := env.app.DB.QueryRow("SELECT COUNT(*) FROM contract_exports WHERE order_id=? AND zhibang_id IS NOT NULL", id).Scan(&linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.app.DB.QueryRow("SELECT COUNT(*) FROM order_events WHERE order_id=? AND action='approved'", id).Scan(&approved); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.app.DB.QueryRow("SELECT COUNT(*) FROM rebate_entries WHERE order_id=?", id).Scan(&rebates); err != nil {
+		t.Fatal(err)
+	}
+	if linked != 0 || approved != 0 || rebates != 0 {
+		t.Fatalf("post-shipping amount drift must block side effects, linked=%d approved=%d rebates=%d", linked, approved, rebates)
+	}
+}
+
 func TestDesign88AddressIdentityConflictMustFreeze(t *testing.T) {
 	env := newShippingTestEnv(t)
 	prepared, err := env.preparedInput(shippingOwner(), shippingOrderInput(shippingSelectionFixture(), "delivery"))

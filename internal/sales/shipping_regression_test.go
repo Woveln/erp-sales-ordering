@@ -540,10 +540,10 @@ func TestShippingRestartRecoveryAndPartialStageResume(t *testing.T) {
 			t.Fatal("detail failure contract add count")
 		}
 		_, _, get, put, submits := env.bridge.counts()
-		if get != 1 || put != 1 || submits != 1 {
+		if get != 0 || put != 0 || submits != 0 {
 			t.Fatalf("detail failure calls: get=%d put=%d submits=%d", get, put, submits)
 		}
-		progress := shippingRequireProgress(t, env, id, "pending_verification", "set_in_progress", 1, false)
+		progress := shippingRequireProgress(t, env, id, "pending_verification", "set_pending", 0, false)
 		if progress.DetailStatus != "pending" {
 			t.Fatalf("detail status after failure: %q", progress.DetailStatus)
 		}
@@ -557,7 +557,7 @@ func TestShippingRestartRecoveryAndPartialStageResume(t *testing.T) {
 			t.Fatalf("unknown detail attempt must only read, got %v", retryErr)
 		}
 		_, _, getAfterRead, putAfterRead, submitsAfterRead := env.bridge.counts()
-		if getAfterRead != get+1 || putAfterRead != put || submitsAfterRead != submits {
+		if getAfterRead != get || putAfterRead != put || submitsAfterRead != submits {
 			t.Fatalf("read-only detail recovery calls: get=%d put=%d submits=%d err=%v", getAfterRead, putAfterRead, submitsAfterRead, retryErr)
 		}
 		if len(shippingCatalogAdds(restarted)) != 1 {
@@ -600,6 +600,7 @@ func TestShippingRestartRecoveryAndPartialStageResume(t *testing.T) {
 		}
 		_ = planRows.Close()
 		restarted.catalog.contract = contractObject
+		restarted.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFieldsFromAddress(shippingAddressFixture())})
 		resumed, err := restarted.app.Contract.Submit(t.Context(), shippingOwner(), id, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -615,7 +616,7 @@ func TestShippingRestartRecoveryAndPartialStageResume(t *testing.T) {
 		if get2 != getAfterRead+2 || put2 != put || submits2 != submits {
 			t.Fatalf("resume calls: get=%d put=%d submits=%d", get2, put2, submits2)
 		}
-		progress = shippingRequireProgress(t, restarted, id, "verified", "verified", 1, false)
+		progress = shippingRequireProgress(t, restarted, id, "verified", "verified", 0, false)
 		if progress.DetailStatus != "completed" {
 			t.Fatalf("resume detail status: %q", progress.DetailStatus)
 		}
@@ -641,7 +642,7 @@ func TestShippingRestartRecoveryAndPartialStageResume(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				env := newShippingTestEnv(t)
 				prepared := shippingPreparedDirect(t, env, shippingSelectionFixture(), "delivery")
-				env.catalog.onPatch = func() { env.bridge.setState(tc.state) }
+				env.bridge.afterPut = func() { env.bridge.setState(tc.state) }
 				env.bridge.resetCounts()
 				view, err := env.app.createOrder(t.Context(), shippingOwner(), prepared, true)
 				if err != nil {
@@ -661,9 +662,9 @@ func TestShippingRestartRecoveryAndPartialStageResume(t *testing.T) {
 				if progress.DetailStatus != "completed" {
 					t.Fatalf("overwritten detail status: %q", progress.DetailStatus)
 				}
-				env.catalog.mu.Lock()
-				env.catalog.onPatch = nil
-				env.catalog.mu.Unlock()
+				env.bridge.mu.Lock()
+				env.bridge.afterPut = nil
+				env.bridge.mu.Unlock()
 				revision := progress.Revision
 				writer, err := shippingReconcileCall(env, shippingOwner(), id, revision)
 				if err != nil || writer.Code != 200 {
