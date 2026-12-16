@@ -219,6 +219,11 @@ func policyCheckOptions(ctx context.Context, app *App, rule policyGiftSave) erro
 	return policyCheckOptionsResponse(rule, response, false)
 }
 
+func policyGiftHasSplit(rule policyGiftSave) bool {
+	for _, tier := range rule.Tiers { if len(tier.Split) > 0 { return true } }
+	return false
+}
+
 func policyCheckOptionsResponse(rule policyGiftSave, response Object, strict bool) error {
 	if !rule.Enabled {
 		return nil

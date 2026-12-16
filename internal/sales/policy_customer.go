@@ -328,7 +328,7 @@ func (service *policyService) saveCustomer(writer http.ResponseWriter, req *http
 	if err = input.prepare(customerID); err != nil {
 		return err
 	}
-	if input.Gift != nil && input.Gift.Op == "save" {
+	if input.Gift != nil && input.Gift.Op == "save" && input.Gift.rule.Enabled && policyGiftHasSplit(input.Gift.rule) {
 		if err = policyCheckOptions(ctx, service.app, input.Gift.rule); err != nil {
 			return policyAt(err, "gift")
 		}
