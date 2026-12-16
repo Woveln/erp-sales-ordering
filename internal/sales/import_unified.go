@@ -1079,9 +1079,23 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 			}
 		}
 		if len(explicitSplit) > 0 && rule.Enabled {
-			if err := policyCheckOptionsResponse(*rule, options, true); err != nil {
-				line := group.lines[0]
-				column := importColSplit1Business
+			// Validate only explicitly supplied segments. Existing split tiers that
+			// were omitted from this file remain protected but must not block a new
+			// tier merely because their old option was retired upstream.
+			checkRule := *rule
+			checkRule.Tiers = make([]policyTier, 0, len(explicitSplit))
+			for _, tier := range rule.Tiers {
+				key := importTierKey{Unit: 0, Quantity: tier.BuyQuantity}
+				if tier.BuyUnitID != nil {
+					key.Unit = *tier.BuyUnitID
+				}
+				draft, ok := explicitSplit[key]
+				if !ok {
+					continue
+				}
+				checkRule.Tiers = append(checkRule.Tiers, policyTier{BuyQuantity: tier.BuyQuantity, Split: draft.split})
+			}
+			if err := policyCheckOptionsResponse(checkRule, options, true); err != nil {
 				available := map[string]bool{}
 				for _, option := range Objects(options["options"]) {
 					available[Str(option["value"])] = true
@@ -1094,13 +1108,17 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 						continue
 					}
 					for index, segment := range draft.tier.split {
-						if !available[segment.BusinessType] && index < len(importSplitColumns) {
-							line, column = draft.line, importSplitColumns[index][1]
-							break
+						if available[segment.BusinessType] || index >= len(importSplitColumns) {
+							continue
 						}
+						line, column := draft.line, importSplitColumns[index][1]
+						message := fmt.Sprintf("拆分业务类型「%s」不在智邦当前可选项内，请修正后重试或停用该规则", segment.BusinessType)
+						if options["degraded"] == true || options["stale"] == true || len(available) == 0 {
+							message = "当前无法校验拆分业务类型选项，选项服务暂不可用，请稍后重试后再启用拆分档位"
+						}
+						plan.addIssue(&line, &importCombined[column], "split_business_type", message)
 					}
 				}
-				plan.addIssue(&line, &importCombined[column], "split_business_type", err.Error())
 				continue
 			}
 		}

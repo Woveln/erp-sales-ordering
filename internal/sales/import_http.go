@@ -190,6 +190,28 @@ func (input importRequest) replayAfterFailure(ctx context.Context, failure error
 	return nil, failure
 }
 
+// importBusinessTypes is deliberately separate from BusinessTypes: imports
+// must read a fresh, source-bound snapshot and never mutate shared cache state.
+func importBusinessTypes(ctx context.Context, catalog any) (Object, error) {
+	if reader, ok := catalog.(interface {
+		ImportBusinessTypes(context.Context) (Object, error)
+	}); ok {
+		return reader.ImportBusinessTypes(ctx)
+	}
+	// Narrow test/demonstration catalog adapters may only expose the legacy
+	// method. Production catalogService implements the read-only method above.
+	if legacy, ok := catalog.(interface {
+		BusinessTypes(context.Context, bool) Object
+	}); ok {
+		result := legacy.BusinessTypes(ctx, true)
+		if result == nil || result["degraded"] == true || result["stale"] == true || len(Objects(result["options"])) == 0 {
+			return nil, catalogUpstream("智邦业务类型选项暂不可用")
+		}
+		return result, nil
+	}
+	return nil, catalogUnavailable()
+}
+
 func (input importRequest) build(ctx context.Context, tx *sql.Tx, rows []importCSVRow, issues []importIssue, directory *importDirectory, source string, options Object) (*importPlan, error) {
 	var plan *importPlan
 	var err error
@@ -258,15 +280,25 @@ func (app *App) importBatch(confirm bool) Handler {
 				}
 			}
 			if needsOptions && app.Catalog != nil {
-				if catalog, ok := app.Catalog.(interface {
-					BusinessTypes(context.Context, bool) Object
-				}); ok {
-					options = catalog.BusinessTypes(ctx, true)
+				options, err = importBusinessTypes(ctx, app.Catalog)
+				if err != nil {
+					// Keep the preview token contract: unavailable options become a
+					// stale confirmation (and never a rule write), while a preview
+					// still returns structured issues for the user to correct.
+					options = Object{"degraded": true, "options": []any{}}
 				}
 			}
 			if needsOptions {
 				if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
-					return Fail(409, "智邦连接已变更，请重新预检")
+					failure := Fail(409, "智邦连接已变更，请重新预检")
+					if confirm {
+						if receipt, replayErr := input.replayAfterFailure(ctx, failure, app.DB); replayErr == nil && receipt != nil {
+							return importRespond(writer, input.actor, receipt, true)
+						} else if replayErr != nil {
+							return replayErr
+						}
+					}
+					return failure
 				}
 			}
 		}
@@ -284,7 +316,15 @@ func (app *App) importBatch(confirm bool) Handler {
 		defer unlock()
 		if input.kind == "customer-policies" {
 			if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
-				return Fail(409, "智邦连接已变更，请重新预检")
+				failure := Fail(409, "智邦连接已变更，请重新预检")
+				if confirm {
+					if receipt, replayErr := input.replayAfterFailure(ctx, failure, app.DB); replayErr == nil && receipt != nil {
+						return importRespond(writer, input.actor, receipt, true)
+					} else if replayErr != nil {
+						return replayErr
+					}
+				}
+				return failure
 			}
 		}
 		tx, err := app.DB.BeginTx(ctx, nil)

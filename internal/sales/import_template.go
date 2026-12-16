@@ -148,8 +148,7 @@ func (app *App) importTemplateXLSX(writer http.ResponseWriter, req *http.Request
 	businessTypes := []string{"赠送", "促销"}
 	businessTypesOffline := true
 	if app.Catalog != nil {
-		options := app.Catalog.BusinessTypes(req.Context(), false)
-		if options["degraded"] != true && options["stale"] != true {
+		if options, optionsErr := importBusinessTypes(req.Context(), app.Catalog); optionsErr == nil && options["degraded"] != true && options["stale"] != true {
 			businessTypes = businessTypeOptionValues(Objects(options["options"]))
 			businessTypesOffline = len(businessTypes) == 0
 		}

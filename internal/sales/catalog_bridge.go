@@ -115,6 +115,28 @@ func catalogEnvelope(problem Object) error {
 const catalogProbe = "/v1/session"
 const catalogRefresh = "/v1/price-schemes/refresh"
 
+// ImportBusinessTypes reads the business-type directory for an import without
+// touching the shared option cache or its persistent fallback. The source is
+// captured once so a source switch during the request is rejected by call.
+func (service *catalogService) ImportBusinessTypes(ctx context.Context) (Object, error) {
+	source := service.current.Load()
+	if source == nil || source.base == "" {
+		return nil, catalogUnavailable()
+	}
+	doc, err := source.get(ctx, catalogBusinessPath+"?refresh=1")
+	if err != nil {
+		return nil, err
+	}
+	result := catalogParseOptions(doc, false)
+	if result == nil {
+		return nil, catalogUpstream("智邦返回的业务类型选项为空")
+	}
+	if result["degraded"] == true || result["stale"] == true {
+		return nil, catalogUpstream("智邦业务类型选项暂不可用")
+	}
+	return result, nil
+}
+
 func (service *catalogService) request(ctx context.Context, base, method, path, token string, body Object) (int, Object, error) {
 	if base == "" {
 		return 0, nil, catalogUnavailable()
