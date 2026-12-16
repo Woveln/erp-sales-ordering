@@ -204,7 +204,7 @@ func importConvert(data []byte) (string, error) {
 		}
 	}
 	if count != 1 {
-		return "", Bad("Excel 必须包含唯一的「导入表」工作表，第1行须为模板27列")
+		return "", Bad("Excel 必须包含唯一的「导入表」工作表，第1行须为模板27、31或47列")
 	}
 	if id == "" {
 		return "", importInvalidExcel()
@@ -352,6 +352,9 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 		}
 		if column >= len(importCombined) {
 			return "", cellError(row, column, "超出模板47列（旧模板27/31列），请删除多余内容")
+		}
+		if row == 1 && column >= 27 && value != "" && value != importCombined[column] {
+			return "", cellError(row, column, "列名或顺序与模板不一致，请重新下载模板")
 		}
 		if strings.IndexFunc(value, unicode.IsControl) >= 0 {
 			return "", cellError(row, column, "不支持换行或控制字符，请在单个单元格内填写")

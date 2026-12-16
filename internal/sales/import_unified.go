@@ -1073,11 +1073,20 @@ func importBuildUnifiedPlan(ctx context.Context, app *App, tx *sql.Tx, rows []im
 			if err := policyCheckOptions(ctx, app, *rule); err != nil {
 				line := group.lines[0]
 				column := importColSplit1Business
-				for _, tier := range rule.Tiers {
-					for index, segment := range tier.Split {
-						if segment.BusinessType != "" && index < len(importSplitColumns) {
-							column = importSplitColumns[index][1]
-							break
+				message := err.Error()
+				value := ""
+				if start := strings.Index(message, "「"); start >= 0 {
+					if end := strings.Index(message[start+3:], "」"); end >= 0 {
+						value = message[start+3 : start+3+end]
+					}
+				}
+				for _, draft := range list {
+					if draft.tier == nil {
+						continue
+					}
+					for index, segment := range draft.tier.split {
+						if segment.BusinessType == value && index < len(importSplitColumns) {
+							line, column = draft.line, importSplitColumns[index][1]
 						}
 					}
 				}
