@@ -439,16 +439,17 @@ func (bridge *shippingFakeBridge) resetCounts() {
 }
 
 type shippingCatalogStub struct {
-	mu           sync.Mutex
-	bridge       *shippingFakeBridge
-	customerID   int64
-	remote       string
-	contract     Object
-	added        []Object
-	onAdd        func(Object)
-	onPatch      func()
-	failPatch    bool
-	patchFailure error
+	mu             sync.Mutex
+	bridge         *shippingFakeBridge
+	customerID     int64
+	remote         string
+	contract       Object
+	added          []Object
+	onAdd          func(Object)
+	onPatch        func()
+	failPatch      bool
+	patchFailure   error
+	detailOverride func(Object) Object
 }
 
 func (catalog *shippingCatalogStub) Login(context.Context, string, string) (string, error) {
@@ -538,7 +539,11 @@ func (catalog *shippingCatalogStub) Bridge(_ context.Context, method, path, _ st
 		if catalog.contract == nil || contractText(body["ord"]) != catalog.remote {
 			return Object{"Code": 500, "Msg": "合同不存在"}, nil
 		}
-		return Object{"Code": 200, "Data": shippingContractClone(catalog.contract)}, nil
+		detail := shippingContractClone(catalog.contract)
+		if catalog.detailOverride != nil {
+			detail = catalog.detailOverride(detail)
+		}
+		return Object{"Code": 200, "Data": detail}, nil
 	case method == "POST" && strings.HasPrefix(path, "/v1/contracts/") && strings.HasSuffix(path, "/detail-fields"):
 		ord := strings.TrimSuffix(strings.TrimPrefix(path, "/v1/contracts/"), "/detail-fields")
 		if catalog.failPatch {

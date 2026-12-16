@@ -58,6 +58,50 @@ func verifyContractDetailIdentity(detail, sent Object) error {
 	return nil
 }
 
+// verifyContractDetailIdentityForOrd checks optional identity columns when the
+// authoritative contract ordinal and customer binding are known.  These
+// columns are not present on every Bridge version, but if returned they must
+// agree; accepting one alias while another contradicts it can attach the
+// wrong contract after a restart or a partial response.
+func verifyContractDetailIdentityForOrd(detail, sent Object, expectedOrd, expectedCustomerID string) error {
+	if err := verifyContractDetailIdentity(detail, sent); err != nil {
+		return err
+	}
+	checkAliases := func(scope Object, label string, aliases []string, expected string) error {
+		seen := ""
+		for _, key := range aliases {
+			value, ok := scope[key]
+			if !ok || value == nil || contractTrim(value) == "" {
+				continue
+			}
+			actual := contractTrim(value)
+			if seen != "" && seen != actual {
+				return fmt.Errorf("%w: %s字段重复且不一致", errContractIdentityMismatch, label)
+			}
+			seen = actual
+		}
+		if seen != "" && expected != "" && seen != expected {
+			return fmt.Errorf("%w: %s不一致", errContractIdentityMismatch, label)
+		}
+		return nil
+	}
+	if err := checkAliases(detail, "合同标识", []string{"Ord", "ord", "Id", "id"}, expectedOrd); err != nil {
+		return err
+	}
+	if err := checkAliases(detail, "客户标识", []string{"CompanyId", "CustomerId", "customer_id"}, expectedCustomerID); err != nil {
+		return err
+	}
+	for _, row := range Objects(detail["contractlist"]) {
+		if err := checkAliases(row, "明细合同标识", []string{"Ord", "ord", "Htid", "HTId"}, expectedOrd); err != nil {
+			return err
+		}
+		if err := checkAliases(row, "明细客户标识", []string{"CompanyId", "CustomerId", "customer_id"}, expectedCustomerID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type detailPlanRow struct {
 	RowID        int64
 	LineIndex    int

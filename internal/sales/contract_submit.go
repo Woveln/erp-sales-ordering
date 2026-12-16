@@ -373,6 +373,9 @@ func (service *contractService) Submit(ctx context.Context, user Identity, id st
 		}
 	}
 	rawOrdinal := Str(result["id"])
+	if state.Claim.ConfirmedOrd != "" && rawOrdinal != state.Claim.ConfirmedOrd {
+		return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "已确认的智邦合同标识发生变化，已冻结后续写入与关联，请人工核对")
+	}
 	if state.Claim.SendAttempt <= 0 {
 		return nil, freezeAll(rawOrdinal, "contract_collision", "智邦已存在同编号合同，但本订单没有对应的写入记录，请人工核对归属")
 	}
@@ -387,7 +390,11 @@ func (service *contractService) Submit(ctx context.Context, user Identity, id st
 	if err != nil {
 		return nil, err
 	}
-	if identityErr := verifyContractDetailIdentity(detail, payload); identityErr != nil {
+	expectedCustomerID := Str(snapshot["zhibang_customer_id"])
+	if expectedCustomerID == "" {
+		expectedCustomerID = strconv.FormatInt(Int(order["customer_id"]), 10)
+	}
+	if identityErr := verifyContractDetailIdentityForOrd(detail, payload, rawOrdinal, expectedCustomerID); identityErr != nil {
 		return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "智邦合同编号或客户与订单不一致，已冻结并需人工核对")
 	}
 	if err = service.verifyShipping(detail, payload, Int(snapshot["total_cents"]), selectedShipping); err != nil {
@@ -444,6 +451,26 @@ func (service *contractService) Submit(ctx context.Context, user Identity, id st
 			return nil, Conflict("智邦合同或客户身份与订单不一致，已冻结后续写入与关联，请人工核对")
 		}
 	}
+	var notes []contractNote
+	state, notes, err = service.reconcileDetailFields(ctx, user, state, snapshot, payload, detail, quantityWarning, claimedNow, progress)
+	if err != nil {
+		if errors.Is(err, errContractIdentityMismatch) {
+			return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "智邦合同明细回读身份与订单不一致，已冻结，请人工核对")
+		}
+		return nil, err
+	}
+	// Re-read after any detail write.  Amount or identity drift at this point
+	// must stop before address PUT, attach, approval, or rebate side effects.
+	finalDetail, finalReadErr := service.document(ctx, user.Token, contractDetailPath, Object{"ord": remote})
+	if finalReadErr != nil {
+		return nil, finalReadErr
+	}
+	if identityErr := verifyContractDetailIdentityForOrd(finalDetail, payload, rawOrdinal, expectedCustomerID); identityErr != nil {
+		return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "终验时智邦合同身份发生变化，已冻结后续写入与关联，请人工核对")
+	}
+	if verifyErr := service.verifyShipping(finalDetail, payload, Int(snapshot["total_cents"]), false); verifyErr != nil {
+		return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "终验时智邦合同金额或内容发生变化，已冻结后续写入与关联，请人工核对")
+	}
 	if selectedShipping {
 		renewal := func() error {
 			var renewErr error
@@ -460,14 +487,6 @@ func (service *contractService) Submit(ctx context.Context, user Identity, id st
 			}
 			return nil, Conflict("智邦合同或客户身份与订单不一致，已冻结后续写入与关联，请人工核对")
 		}
-	}
-	var notes []contractNote
-	state, notes, err = service.reconcileDetailFields(ctx, user, state, snapshot, payload, detail, quantityWarning, claimedNow, progress)
-	if err != nil {
-		if errors.Is(err, errContractIdentityMismatch) {
-			return nil, freezeAll(rawOrdinal, "contract_identity_mismatch", "智邦合同明细回读身份与订单不一致，已冻结，请人工核对")
-		}
-		return nil, err
 	}
 	if selectedShipping && shippingProgress != nil {
 		detailStatus := "pending"
