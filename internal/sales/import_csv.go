@@ -105,7 +105,7 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 		header[i] = strings.TrimSpace(header[i])
 	}
 	legacyCombined := false
-	if len(columns) == len(importCombined) && len(header) == len(importCombined)-4 && slices.Equal(header, columns[:len(header)]) {
+	if len(columns) == len(importCombined) && len(header) < len(columns) && (len(header) == 27 || len(header) == 31) && slices.Equal(header, columns[:len(header)]) {
 		legacyCombined = true
 		header = append(header, columns[len(header):]...)
 	}
@@ -131,8 +131,8 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 		for i := range fields {
 			fields[i] = strings.TrimSpace(fields[i])
 		}
-		if legacyCombined && len(fields) == len(columns)-4 {
-			fields = append(fields, make([]string, 4)...)
+		if legacyCombined && len(fields) < len(columns) {
+			fields = append(fields, make([]string, len(columns)-len(fields))...)
 		}
 		allEmpty := true
 		for _, field := range fields {

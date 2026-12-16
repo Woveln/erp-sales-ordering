@@ -81,7 +81,7 @@ const importTestRoot = "policy-import/customer-policies/"
 
 func splitImportCSV(split ...string) string {
 	row := make([]string, len(importCombined))
-	row[0], row[1], row[2], row[5], row[6], row[7], row[9], row[10] = "模拟甲", "模拟点心", "件", "10", "2", "件", "A", "P"
+	row[0], row[1], row[2], row[5], row[6], row[7], row[9], row[10] = "模拟甲", "模拟点心", "件", "10", fmt.Sprint(max(1, len(split)/2)), "件", "A", "P"
 	row[19], row[20], row[21], row[22], row[24] = "指定客户", "按本页档位赠送", "拆分测试", "达标只赠一次", "是"
 	for index := 0; index+1 < len(split) && index/2 < 10; index += 2 {
 		row[27+index] = split[index]
@@ -95,7 +95,9 @@ func TestImportSplitSegmentsAndLegacyWidths(t *testing.T) {
 	for _, segments := range [][]string{{"1", "赠送", "1", "促销"}, {"1", "赠送", "1", "促销", "1", "赠送", "1", "促销", "1", "赠送", "1", "促销", "1", "赠送", "1", "促销", "1", "赠送"}} {
 		csv := splitImportCSV(segments...)
 		status, preview := fixture.post(importTestRoot+"preview", Object{"csv": csv})
-		if status != 200 { t.Fatalf("segments %#v status=%d preview=%#v", segments, status, preview) }
+		if status != 200 {
+			t.Fatalf("segments %#v status=%d preview=%#v", segments, status, preview)
+		}
 		if len(Objects(preview["issues"])) != 0 {
 			t.Fatalf("segments %#v: %#v", segments, preview["issues"])
 		}
@@ -108,7 +110,8 @@ func TestImportSplitSegmentsAndLegacyWidths(t *testing.T) {
 			t.Fatalf("segments %#v impact %#v", segments, impact)
 		}
 	}
-	legacy := strings.Join(importCombined[:27], ",") + "\n" + strings.Join(strings.Split(splitImportCSV("1", "赠送", "1", "促销"), "\n")[1:2], "")
+	legacyFields := strings.Split(strings.Split(splitImportCSV("1", "赠送", "1", "促销"), "\n")[1], ",")[:27]
+	legacy := strings.Join(importCombined[:27], ",") + "\n" + strings.Join(legacyFields, ",") + "\n"
 	if rows, issues := importParse(legacy, importCombined, true); len(issues) != 0 || len(rows) != 1 || len(rows[0].Fields) != len(importCombined) {
 		t.Fatalf("legacy parse rows=%v issues=%v", rows, issues)
 	}
@@ -117,7 +120,7 @@ func TestImportSplitSegmentsAndLegacyWidths(t *testing.T) {
 func TestImportSplitValidationAndProtection(t *testing.T) {
 	fixture := importNewFixture(t)
 	for _, csv := range []string{splitImportCSV("1", "赠送", ""), splitImportCSV("1", "未知"), splitImportCSV("0", "赠送", "2", "促销")} {
-		preview := fixture.preview(t, csv)
+		_, preview := fixture.post(importTestRoot+"preview", Object{"csv": csv})
 		if len(Objects(preview["issues"])) == 0 {
 			t.Fatalf("invalid split accepted: %s", csv)
 		}
