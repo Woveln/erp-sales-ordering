@@ -16,8 +16,9 @@ import (
 
 type importTestCatalog struct {
 	CatalogService
-	units   map[int64]string
-	options func(context.Context, bool) Object
+	units       map[int64]string
+	options     func(context.Context, bool) Object
+	optionCalls int
 }
 
 func (catalog *importTestCatalog) ImportDirectory(ctx context.Context, fresh bool) ([]Object, []Object, string, error) {
@@ -25,11 +26,14 @@ func (catalog *importTestCatalog) ImportDirectory(ctx context.Context, fresh boo
 }
 func (catalog *importTestCatalog) LockSource(source string) (func(), error) { return func() {}, nil }
 func (catalog *importTestCatalog) BusinessTypes(ctx context.Context, refresh bool) Object {
+	catalog.optionCalls++
 	if catalog.options != nil {
 		return catalog.options(ctx, refresh)
 	}
 	return Object{"degraded": false, "options": []any{Object{"value": "赠送"}, Object{"value": "促销"}}}
 }
+
+func (catalog *importTestCatalog) optionCount() int { return catalog.optionCalls }
 
 type importFixture struct {
 	app    *App
@@ -141,6 +145,41 @@ func TestImportSplitValidationAndProtection(t *testing.T) {
 	}
 	if status, result := fixture.post(importTestRoot+"preview", Object{"csv": valid}); status != 200 || Int(result["unchanged"]) != 1 {
 		t.Fatal(status, result)
+	}
+}
+
+func TestImportSplitErrorsLocateEachTierAndSum(t *testing.T) {
+	fixture := importNewFixture(t)
+	for name, csv := range map[string]string{
+		"sum":    splitImportCSV("1", "赠送", "2", "促销"),
+		"quoted": splitImportCSV("1", "赠送", "1", "不存在’类型"),
+	} {
+		_, preview := fixture.post(importTestRoot+"preview", Object{"csv": csv})
+		issues := Objects(preview["issues"])
+		if len(issues) == 0 {
+			t.Fatalf("%s accepted", name)
+		}
+		if name == "sum" && Str(issues[0]["field"]) != "搭赠赠送量" {
+			t.Fatalf("sum field %#v", issues[0])
+		}
+		if name == "quoted" && Str(issues[0]["field"]) != "拆分2业务类型" {
+			t.Fatalf("quoted field %#v", issues[0])
+		}
+	}
+}
+
+func TestImportOrdinaryAndDisabledSkipOptions(t *testing.T) {
+	fixture := importNewFixture(t)
+	catalog := fixture.app.Catalog.(*importTestCatalog)
+	catalog.options = func(context.Context, bool) Object { return Object{"degraded": true, "options": []any{}} }
+	for _, csv := range []string{splitImportCSV(), strings.Replace(splitImportCSV(), "是", "否", 1)} {
+		status, result := fixture.post(importTestRoot+"preview", Object{"csv": csv})
+		if status != 200 || len(Objects(result["issues"])) != 0 {
+			t.Fatalf("offline ordinary: %d %#v", status, result)
+		}
+	}
+	if catalog.optionCount() != 0 {
+		t.Fatalf("ordinary requested options: %d", catalog.optionCount())
 	}
 }
 
