@@ -78,6 +78,9 @@ func catalogParseOptions(doc Object, logistics bool) Object {
 	if doc["stale"] == true {
 		result["stale"] = true
 	}
+	if doc["degraded"] == true {
+		result["degraded"] = true
+	}
 	return result
 }
 
@@ -85,11 +88,11 @@ func (state *catalogOptions) copy(stale bool) Object {
 	if state.cached == nil {
 		return nil
 	}
-	if stale {
-		state.cached["stale"] = true
-	}
 	result := maps.Clone(state.cached)
 	result["options"] = catalogCopy(Objects(result["options"]))
+	if stale {
+		result["stale"] = true
+	}
 	return result
 }
 
@@ -135,6 +138,9 @@ func (state *catalogOptions) read(ctx context.Context, source *catalogSource, lo
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if result := catalogParseOptions(doc, logistics); err == nil && result != nil {
+		if result["degraded"] == true {
+			return result, false
+		}
 		state.cached, state.stored, state.failed, state.failures = result, time.Now(), time.Time{}, 0
 		return state.copy(false), true
 	}
@@ -162,24 +168,30 @@ func (service *catalogService) options(ctx context.Context, logistics, refresh b
 	}
 	if service.app.DB != nil && fetched {
 		stored := Object{"options": result["options"], "fetched_at": result["fetched_at"]}
-		if logistics {
-			stored["bridge_url"] = source.base
-		}
+		stored["bridge_url"] = source.base
+		service.settings.RLock()
 		if service.current.Load() != source {
+			service.settings.RUnlock()
 			return catalogDegraded(logistics)
 		}
 		if data, err := json.Marshal(stored); err == nil {
 			_ = service.persist(ctx, key, string(data))
 		}
+		service.settings.RUnlock()
 	}
 	if result != nil {
 		return result
 	}
 	if service.app.DB != nil {
+		service.settings.RLock()
+		defer service.settings.RUnlock()
+		if source != service.current.Load() {
+			return catalogDegraded(logistics)
+		}
 		raw, err := service.stored(ctx, key)
 		var stored Object
-		if err == nil && Decode([]byte(raw), &stored) == nil && (!logistics || Str(stored["bridge_url"]) == source.base) && source == service.current.Load() {
-			if recovered := catalogParseOptions(stored, false); recovered != nil {
+		if err == nil && Decode([]byte(raw), &stored) == nil && Str(stored["bridge_url"]) == source.base {
+			if recovered := catalogParseOptions(stored, logistics); recovered != nil {
 				recovered["stale"] = true
 				return recovered
 			}
