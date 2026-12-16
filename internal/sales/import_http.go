@@ -212,11 +212,18 @@ func importBusinessTypes(ctx context.Context, catalog any) (Object, error) {
 	return nil, catalogUnavailable()
 }
 
-func (input importRequest) build(ctx context.Context, tx *sql.Tx, rows []importCSVRow, issues []importIssue, directory *importDirectory, source string, options Object) (*importPlan, error) {
+func importSourceChanged(err error) bool {
+	if api, ok := err.(*APIError); ok && api.Message == "智邦连接已变更，请重新预检" {
+		return true
+	}
+	return false
+}
+
+func (input importRequest) build(ctx context.Context, tx *sql.Tx, rows []importCSVRow, issues []importIssue, directory *importDirectory, source string, options Object, validateOptions bool) (*importPlan, error) {
 	var plan *importPlan
 	var err error
 	if input.kind == "customer-policies" {
-		plan, err = importBuildUnifiedPlan(ctx, tx, rows, directory, input.overwrite, options)
+		plan, err = importBuildUnifiedPlan(ctx, tx, rows, directory, input.overwrite, options, validateOptions)
 	} else {
 		plan, err = importBuildLegacyRulesPlan(ctx, tx, input.kind, rows, directory, false)
 	}
@@ -250,6 +257,22 @@ func (app *App) importBatch(confirm bool) Handler {
 		if err != nil {
 			return err
 		}
+		failOrReplay := func(failure error) error {
+			if importSourceChanged(failure) {
+				failure = Fail(409, "智邦连接已变更，请重新预检")
+			}
+			if !confirm {
+				return failure
+			}
+			receipt, replayErr := input.replayAfterFailure(ctx, failure, app.DB)
+			if replayErr != nil {
+				return replayErr
+			}
+			if receipt != nil {
+				return importRespond(writer, input.actor, receipt, true)
+			}
+			return failure
+		}
 		if confirm {
 			receipt, err := input.replay(ctx, app.DB)
 			if err != nil {
@@ -261,116 +284,157 @@ func (app *App) importBatch(confirm bool) Handler {
 		}
 		columns, _ := importColumns(input.kind)
 		rows, issues := importParse(input.csv, columns, true)
-		var options Object
+		needed := importLegacyNeedsDirectory(input.kind, rows)
+		hasGen := false
 		generation := uint64(0)
 		if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok {
-			generation = catalog.SourceGeneration()
+			hasGen, generation = true, catalog.SourceGeneration()
 		}
-		if input.kind == "customer-policies" {
-			needsOptions := false
-			for _, row := range rows {
-				for _, column := range importSplitColumns {
-					if importRowText(row, column[0]) != "" || importRowText(row, column[1]) != "" {
-						needsOptions = true
-						break
-					}
-				}
-				if needsOptions {
-					break
-				}
-			}
-			if needsOptions && app.Catalog != nil {
-				options, err = importBusinessTypes(ctx, app.Catalog)
-				if err != nil {
-					// Keep the preview token contract: unavailable options become a
-					// stale confirmation (and never a rule write), while a preview
-					// still returns structured issues for the user to correct.
-					options = Object{"degraded": true, "options": []any{}}
-				}
-			}
-			if needsOptions {
-				if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
-					failure := Fail(409, "智邦连接已变更，请重新预检")
-					if confirm {
-						if receipt, replayErr := input.replayAfterFailure(ctx, failure, app.DB); replayErr == nil && receipt != nil {
-							return importRespond(writer, input.actor, receipt, true)
-						} else if replayErr != nil {
-							return replayErr
-						}
-					}
-					return failure
-				}
-			}
-		}
-		directory, source, unlock, err := importLoadDirectory(ctx, app, importLegacyNeedsDirectory(input.kind, rows), true)
+		directory, source, err := importFetchDirectory(ctx, app, needed, true)
 		if err != nil {
-			if confirm {
-				if receipt, replayErr := input.replayAfterFailure(ctx, err, app.DB); replayErr == nil && receipt != nil {
-					return importRespond(writer, input.actor, receipt, true)
-				} else if replayErr != nil {
-					return replayErr
-				}
-			}
-			return err
+			return failOrReplay(err)
 		}
-		defer unlock()
-		if input.kind == "customer-policies" {
-			if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
-				failure := Fail(409, "智邦连接已变更，请重新预检")
-				if confirm {
-					if receipt, replayErr := input.replayAfterFailure(ctx, failure, app.DB); replayErr == nil && receipt != nil {
-						return importRespond(writer, input.actor, receipt, true)
-					} else if replayErr != nil {
-						return replayErr
-					}
-				}
-				return failure
+		lockVerified := func() (func(), error) {
+			unlock, lockErr := importLockSource(app, needed, source)
+			if lockErr != nil {
+				return nil, lockErr
 			}
+			if hasGen && needed {
+				if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
+					unlock()
+					return nil, Fail(409, "智邦连接已变更，请重新预检")
+				}
+			}
+			return unlock, nil
+		}
+		finalize := func(tx *sql.Tx, unlock func(), plan *importPlan) error {
+			if !confirm {
+				if err := tx.Commit(); err != nil {
+					unlock()
+					return err
+				}
+				unlock()
+				return JSON(writer, 200, plan.previewResponse())
+			}
+			receipt := &importReceipt{BatchID: input.id, Kind: input.kind, Status: "rejected", Code: "preview_stale", Message: "文件或相关档案、规则已变更，请重新预检整份文件", Issues: plan.Issues}
+			if plan.verifyToken(input.token) {
+				if err := plan.writeChanges(ctx, tx, input.actor, input.id); err != nil {
+					_ = tx.Rollback()
+					unlock()
+					return err
+				}
+				receipt.Status, receipt.Code, receipt.Message = "succeeded", "committed", "导入已完成"
+				receipt.Count = len(plan.Changes)
+				receipt.Created = int(Int(plan.Counts["created"]))
+				receipt.Overwritten = int(Int(plan.Counts["overwritten"]))
+				receipt.Unchanged = int(Int(plan.Counts["unchanged"]))
+			}
+			if err := importStoreReceipt(ctx, tx, input.actor, input.id, input.digest, receipt); err != nil {
+				_ = tx.Rollback()
+				unlock()
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				unlock()
+				return err
+			}
+			unlock()
+			return importRespond(writer, input.actor, receipt, true)
+		}
+
+		// Phase 1: lock source and build plan without touching the business-type
+		// endpoint. Ordinary, disabled, and unchanged-split imports commit here.
+		unlock, err := lockVerified()
+		if err != nil {
+			return failOrReplay(err)
 		}
 		tx, err := app.DB.BeginTx(ctx, nil)
 		if err != nil {
-			return err
+			unlock()
+			return failOrReplay(err)
 		}
-		defer tx.Rollback()
 		if confirm {
-			receipt, err := input.replay(ctx, tx)
-			if err != nil {
-				return err
+			receipt, replayErr := input.replay(ctx, tx)
+			if replayErr != nil {
+				_ = tx.Rollback()
+				unlock()
+				return replayErr
 			}
 			if receipt != nil {
-				if err := tx.Commit(); err != nil {
-					return err
+				if commitErr := tx.Commit(); commitErr != nil {
+					unlock()
+					return commitErr
 				}
+				unlock()
 				return importRespond(writer, input.actor, receipt, true)
 			}
 		}
-		plan, err := input.build(ctx, tx, rows, issues, directory, source, options)
+		plan, err := input.build(ctx, tx, rows, issues, directory, source, nil, false)
 		if err != nil {
+			_ = tx.Rollback()
+			unlock()
 			return err
 		}
-		if !confirm {
-			if err := tx.Commit(); err != nil {
-				return err
+		if input.kind != "customer-policies" || len(plan.ExplicitSplits) == 0 {
+			return finalize(tx, unlock, plan)
+		}
+		_ = tx.Rollback()
+		unlock()
+
+		// Phase 2: fetch fresh read-only business-type options outside locks and
+		// transactions, then re-lock and rebuild against the same directory.
+		options, optErr := importBusinessTypes(ctx, app.Catalog)
+		if hasGen {
+			if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
+				return failOrReplay(Fail(409, "智邦连接已变更，请重新预检"))
 			}
-			return JSON(writer, 200, plan.previewResponse())
 		}
-		receipt := &importReceipt{BatchID: input.id, Kind: input.kind, Status: "rejected", Code: "preview_stale", Message: "文件或相关档案、规则已变更，请重新预检整份文件", Issues: plan.Issues}
-		if plan.verifyToken(input.token) {
-			if err := plan.writeChanges(ctx, tx, input.actor, input.id); err != nil {
-				return err
+		if optErr != nil {
+			if importSourceChanged(optErr) {
+				return failOrReplay(optErr)
 			}
-			receipt.Status, receipt.Code, receipt.Message = "succeeded", "committed", "导入已完成"
-			receipt.Count = len(plan.Changes)
-			receipt.Created = int(Int(plan.Counts["created"]))
-			receipt.Overwritten = int(Int(plan.Counts["overwritten"]))
-			receipt.Unchanged = int(Int(plan.Counts["unchanged"]))
+			if confirm {
+				receipt, replayErr := input.replayAfterFailure(ctx, optErr, app.DB)
+				if replayErr != nil && replayErr != optErr {
+					return replayErr
+				}
+				if receipt != nil {
+					return importRespond(writer, input.actor, receipt, true)
+				}
+			}
+			options = Object{"degraded": true, "options": []any{}}
 		}
-		if err := importStoreReceipt(ctx, tx, input.actor, input.id, input.digest, receipt); err != nil {
+		unlock2, err := lockVerified()
+		if err != nil {
+			return failOrReplay(err)
+		}
+		tx2, err := app.DB.BeginTx(ctx, nil)
+		if err != nil {
+			unlock2()
+			return failOrReplay(err)
+		}
+		if confirm {
+			receipt, replayErr := input.replay(ctx, tx2)
+			if replayErr != nil {
+				_ = tx2.Rollback()
+				unlock2()
+				return replayErr
+			}
+			if receipt != nil {
+				if commitErr := tx2.Commit(); commitErr != nil {
+					unlock2()
+					return commitErr
+				}
+				unlock2()
+				return importRespond(writer, input.actor, receipt, true)
+			}
+		}
+		plan2, err := input.build(ctx, tx2, rows, issues, directory, source, options, true)
+		if err != nil {
+			_ = tx2.Rollback()
+			unlock2()
 			return err
 		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		return importRespond(writer, input.actor, receipt, true)
+		return finalize(tx2, unlock2, plan2)
 	}
 }

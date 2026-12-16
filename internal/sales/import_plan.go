@@ -53,18 +53,24 @@ type importPlanChange struct {
 	Rule     importRule
 	Revision any
 }
+type importExplicitSplit struct {
+	Line         uint64
+	Column       int
+	BusinessType string
+}
 type importPlan struct {
-	Issues     []importIssue
-	RowCount   int
-	Rows       []Object
-	Counts     Object
-	Changes    []importPlanChange
-	Kind       string
-	Actor      string
-	FileDigest string
-	Source     string
-	Overwrite  bool
-	Units      map[string]any
+	Issues         []importIssue
+	RowCount       int
+	Rows           []Object
+	Counts         Object
+	Changes        []importPlanChange
+	ExplicitSplits []importExplicitSplit
+	Kind           string
+	Actor          string
+	FileDigest     string
+	Source         string
+	Overwrite      bool
+	Units          map[string]any
 }
 
 func importNewPlan(kind string, rows int) *importPlan {

@@ -456,6 +456,7 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 	}
 	if splitSet {
 		gap := false
+		splitError := false
 		for index, pair := range importSplitColumns {
 			quantityText, businessText := importRowText(row, pair[0]), importRowText(row, pair[1])
 			if quantityText == "" && businessText == "" {
@@ -463,12 +464,14 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 				if index == 0 {
 					column := pair[0]
 					v.issue(&column, "split_pair_required", "填写拆分档位时，拆分1数量和拆分1业务类型必须成对填写")
+					splitError = true
 				}
 				continue
 			}
 			if gap {
 				column := pair[0]
 				v.issue(&column, "split_non_contiguous", "拆分段必须从第1段连续填写，不能跳过前面的空段")
+				splitError = true
 				continue
 			}
 			if quantityText == "" || businessText == "" {
@@ -479,21 +482,27 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 					column = pair[1]
 				}
 				v.issue(&column, "split_pair_required", "拆分数量和业务类型必须成对填写")
+				splitError = true
 				continue
 			}
 			quantity, ok := v.quantity(pair[0], importColumnName(pair[0]))
 			if !ok {
+				splitError = true
 				continue
 			}
 			business := strings.TrimSpace(businessText)
 			if !importValidText(business, 50) {
 				column := pair[1]
 				v.issue(&column, "split_business_type", "拆分业务类型须为 1 至 50 字且不含控制字符")
+				splitError = true
 				continue
 			}
 			split = append(split, policyGiftSplit{Quantity: quantity, BusinessType: business})
 		}
-		if len(split) >= 2 {
+		if !splitError && len(split) < 2 {
+			column := importSplitColumns[1][0]
+			v.issue(&column, "split_min_segments", "拆分档位至少须填写 2 段，请补充拆分2数量和拆分2业务类型")
+		} else if !splitError && len(split) >= 2 {
 			total := int64(0)
 			for _, segment := range split {
 				total += segment.Quantity
@@ -1011,7 +1020,7 @@ func (group *importGiftGroupBuild) apply(customerID *int64, productID int64, cur
 	return group.lines, rule, nil
 }
 
-func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow, d *importDirectory, overwrite bool, options Object) (*importPlan, error) {
+func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow, d *importDirectory, overwrite bool, options Object, validateOptions bool) (*importPlan, error) {
 	plan := importNewPlan("customer-policies", len(rows))
 	drafts := importDraftsNew()
 	for _, row := range rows {
@@ -1072,54 +1081,55 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 		if rule == nil {
 			continue
 		}
-		explicitSplit := map[importTierKey]importTierDraft{}
-		for _, draft := range list {
-			if draft.tier != nil && draft.tier.splitSet {
-				explicitSplit[draft.tier.key()] = *draft.tier
-			}
-		}
-		if len(explicitSplit) > 0 && rule.Enabled {
-			// Validate only explicitly supplied segments. Existing split tiers that
-			// were omitted from this file remain protected but must not block a new
-			// tier merely because their old option was retired upstream.
-			checkRule := *rule
-			checkRule.Tiers = make([]policyTier, 0, len(explicitSplit))
-			for _, tier := range rule.Tiers {
-				key := importTierKey{Unit: 0, Quantity: tier.BuyQuantity}
-				if tier.BuyUnitID != nil {
-					key.Unit = *tier.BuyUnitID
-				}
-				draft, ok := explicitSplit[key]
-				if !ok {
+		var explicit []importExplicitSplit
+		if rule.Enabled {
+			for _, draft := range list {
+				if draft.tier == nil || !draft.tier.splitSet {
 					continue
 				}
-				checkRule.Tiers = append(checkRule.Tiers, policyTier{BuyQuantity: tier.BuyQuantity, Split: draft.split})
+				key := draft.tier.key()
+				if group.changeLine[key] != draft.line {
+					continue
+				}
+				for index, segment := range draft.tier.split {
+					if index < len(importSplitColumns) {
+						explicit = append(explicit, importExplicitSplit{
+							Line:         draft.line,
+							Column:       importSplitColumns[index][1],
+							BusinessType: segment.BusinessType,
+						})
+					}
+				}
 			}
-			if err := policyCheckOptionsResponse(checkRule, options, true); err != nil {
+		}
+		if len(explicit) > 0 {
+			plan.ExplicitSplits = append(plan.ExplicitSplits, explicit...)
+			if validateOptions {
 				available := map[string]bool{}
-				for _, option := range Objects(options["options"]) {
-					available[Str(option["value"])] = true
-				}
-				for _, draft := range list {
-					if draft.tier == nil {
-						continue
-					}
-					if _, ok := explicitSplit[draft.tier.key()]; !ok {
-						continue
-					}
-					for index, segment := range draft.tier.split {
-						if available[segment.BusinessType] || index >= len(importSplitColumns) {
-							continue
+				if options != nil && options["degraded"] != true && options["stale"] != true {
+					for _, option := range Objects(options["options"]) {
+						if value := strings.TrimSpace(Str(option["value"])); value != "" {
+							available[value] = true
 						}
-						line, column := draft.line, importSplitColumns[index][1]
-						message := fmt.Sprintf("拆分业务类型「%s」不在智邦当前可选项内，请修正后重试或停用该规则", segment.BusinessType)
-						if options["degraded"] == true || options["stale"] == true || len(available) == 0 {
-							message = "当前无法校验拆分业务类型选项，选项服务暂不可用，请稍后重试后再启用拆分档位"
-						}
-						plan.addIssue(&line, &importCombined[column], "split_business_type", message)
 					}
 				}
-				continue
+				invalid := false
+				for _, segment := range explicit {
+					if len(available) == 0 {
+						line := segment.Line
+						plan.addIssue(&line, &importCombined[segment.Column], "split_business_type", "当前无法校验拆分业务类型选项，选项服务暂不可用，请稍后重试后再启用拆分档位")
+						invalid = true
+						continue
+					}
+					if !available[segment.BusinessType] {
+						line := segment.Line
+						plan.addIssue(&line, &importCombined[segment.Column], "split_business_type", fmt.Sprintf("拆分业务类型「%s」不在智邦当前可选项内，请修正后重试或停用该规则", segment.BusinessType))
+						invalid = true
+					}
+				}
+				if invalid {
+					continue
+				}
 			}
 		}
 		column := importColBuyQuantity

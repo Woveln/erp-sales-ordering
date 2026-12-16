@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -18,7 +19,7 @@ type importTestCatalog struct {
 	CatalogService
 	units       map[int64]string
 	options     func(context.Context, bool) Object
-	optionCalls int
+	optionCalls atomic.Int32
 }
 
 func (catalog *importTestCatalog) ImportDirectory(ctx context.Context, fresh bool) ([]Object, []Object, string, error) {
@@ -26,14 +27,14 @@ func (catalog *importTestCatalog) ImportDirectory(ctx context.Context, fresh boo
 }
 func (catalog *importTestCatalog) LockSource(source string) (func(), error) { return func() {}, nil }
 func (catalog *importTestCatalog) BusinessTypes(ctx context.Context, refresh bool) Object {
-	catalog.optionCalls++
+	catalog.optionCalls.Add(1)
 	if catalog.options != nil {
 		return catalog.options(ctx, refresh)
 	}
 	return Object{"degraded": false, "options": []any{Object{"value": "赠送"}, Object{"value": "促销"}}}
 }
 
-func (catalog *importTestCatalog) optionCount() int { return catalog.optionCalls }
+func (catalog *importTestCatalog) optionCount() int { return int(catalog.optionCalls.Load()) }
 
 type importFixture struct {
 	app    *App
