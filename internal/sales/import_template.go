@@ -48,23 +48,25 @@ func importTemplateBookWithBusinessTypes(types, businessTypes []string, business
 		column  string
 		list    string
 		custom  bool
+		dynamic bool
 		message string
 	}{
-		{"C", "件,包,全部单位", true, "销售单位：常用件、包，也可输入商品档案其他合法单位。全部单位表示不固定单位；请核对预检显示的适用范围。"},
-		{"H", "件,包,默认单位", true, "赠品单位：可输入赠品档案其他合法单位；默认单位随赠品档案，不能填全部单位。"},
-		{"O", "客户指定商品,客户全部商品,客户类别", false, "留空默认客户指定商品；客户全部商品和客户类别只支持正常返利比例。"},
-		{"Q", "是,否", false, "可留空；空白沿用现有规则状态，新规则默认启用。"},
-		{"T", "指定客户,所有客户", false, "可留空，默认指定客户。"},
-		{"U", "按本页档位赠送,不自动搭赠", false, "可留空，默认按本页档位赠送；不自动搭赠时清空档位各列。"},
-		{"W", "达标只赠一次,每满门槛赠一次", false, "可留空；修改现有档位请核对预检结果。"},
-		{"Y", "是,否", false, "可留空；空白沿用现有规则状态，新规则默认启用。"},
+		{"C", "件,包,全部单位", true, false, "销售单位：常用件、包，也可输入商品档案其他合法单位。全部单位表示不固定单位；请核对预检显示的适用范围。"},
+		{"H", "件,包,默认单位", true, false, "赠品单位：可输入赠品档案其他合法单位；默认单位随赠品档案，不能填全部单位。"},
+		{"O", "客户指定商品,客户全部商品,客户类别", false, false, "留空默认客户指定商品；客户全部商品和客户类别只支持正常返利比例。"},
+		{"Q", "是,否", false, false, "可留空；空白沿用现有规则状态，新规则默认启用。"},
+		{"T", "指定客户,所有客户", false, false, "可留空，默认指定客户。"},
+		{"U", "按本页档位赠送,不自动搭赠", false, false, "可留空，默认按本页档位赠送；不自动搭赠时清空档位各列。"},
+		{"W", "达标只赠一次,每满门槛赠一次", false, false, "可留空；修改现有档位请核对预检结果。"},
+		{"Y", "是,否", false, false, "可留空；空白沿用现有规则状态，新规则默认启用。"},
 	}
 	for _, column := range []string{"AC", "AE", "AG", "AI", "AK", "AM", "AO", "AQ", "AS", "AU"} {
 		validations = append(validations, struct {
 			column, list string
 			custom       bool
+			dynamic      bool
 			message      string
-		}{column, strings.Join(businessTypes, ","), true, "拆分业务类型：须填写智邦当前有效业务类型，并与同段数量成对填写。"})
+		}{column, strings.Join(businessTypes, ","), true, true, "拆分业务类型：须填写智邦当前有效业务类型，并与同段数量成对填写。"})
 	}
 	var sheet strings.Builder
 	sheet.WriteString(importSheetStart + `<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane xSplit="3" ySplit="1" topLeftCell="D2" activePane="bottomRight" state="frozen"/><selection pane="topRight" activeCell="D1" sqref="D1"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/><selection pane="topRight"/><selection pane="bottomRight"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="2" width="24.7109375" customWidth="1" style="2"/><col min="3" max="47" width="19.7109375" customWidth="1" style="2"/></cols><sheetData>` + importTemplateRow(1, importCombined, true) + `</sheetData>`)
@@ -81,11 +83,11 @@ func importTemplateBookWithBusinessTypes(types, businessTypes []string, business
 		if validation.custom {
 			flag = ""
 		}
-		if validation.custom && businessTypesOffline {
+		if validation.dynamic && businessTypesOffline {
 			fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1" promptTitle="填写说明（允许留空）" prompt="当前无法读取业务类型选项，离线时可手填；导入时服务端会按当前有效选项校验。" sqref="%s2:%s1001"><formula1>"%s"</formula1></dataValidation>`, validation.column, validation.column, validation.list)
 			continue
 		}
-		if validation.custom && len(businessTypes) > 0 {
+		if validation.dynamic && len(businessTypes) > 0 {
 			fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1" promptTitle="填写说明（允许留空）" prompt="%s" errorTitle="请选择下拉选项" error="请使用下拉选项或清空此格，详细规则见填写说明页。" sqref="%s2:%s1001"><formula1>'业务类型选项'!$A$1:$A$%d</formula1></dataValidation>`, validation.message, validation.column, validation.column, len(businessTypes))
 			continue
 		}

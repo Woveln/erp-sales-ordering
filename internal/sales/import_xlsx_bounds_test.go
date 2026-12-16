@@ -86,10 +86,30 @@ func TestImportTemplateBusinessTypeValidationUsesCurrentOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(body)
-	if !strings.Contains(text, "'业务类型选项'!$A$1:$A$3") || strings.Contains(text, `formula1="&quot;赠送,促销&quot;"`) {
+	if !strings.Contains(text, `<formula1>"件,包,全部单位"</formula1>`) || !strings.Contains(text, `<formula1>"件,包,默认单位"</formula1>`) {
+		t.Fatalf("unit validations are not literal lists: %s", text)
+	}
+	if strings.Contains(text, `sqref="C2:C1001"><formula1>'业务类型选项'`) || strings.Contains(text, `sqref="H2:H1001"><formula1>'业务类型选项'`) {
+		t.Fatalf("unit validation was bound to business options: %s", text)
+	}
+	if strings.Count(text, "'业务类型选项'!$A$1:$A$3") != 10 {
+		t.Fatalf("expected ten dynamic split validations, got %d", strings.Count(text, "'业务类型选项'!$A$1:$A$3"))
+	}
+	if strings.Contains(text, `formula1="&quot;赠送,促销&quot;"`) {
 		t.Fatalf("business type validation does not use current options: %s", text)
 	}
 	if !strings.Contains(text, "业务类型选项") {
 		t.Fatal("missing business type option sheet")
+	}
+	offline := importTemplateBookWithBusinessTypes(nil, []string{"赠送", "促销"}, true)
+	if len(offline.Sheets) != 3 {
+		t.Fatalf("offline template unexpectedly includes business option sheet: %d", len(offline.Sheets))
+	}
+	offlineXML := offline.Sheets[0].XML
+	if !strings.Contains(offlineXML, `<formula1>"件,包,全部单位"</formula1>`) || !strings.Contains(offlineXML, `<formula1>"件,包,默认单位"</formula1>`) {
+		t.Fatal("offline unit validations changed")
+	}
+	if strings.Count(offlineXML, `<formula1>"赠送,促销"</formula1>`) != 10 {
+		t.Fatalf("expected ten offline split validations, got %d", strings.Count(offlineXML, `<formula1>"赠送,促销"</formula1>`))
 	}
 }
