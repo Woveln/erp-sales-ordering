@@ -144,6 +144,8 @@ func (walk *signalWalk) control(doc Object, path string, bit uint32) {
 		default:
 			signals.reject(prefix + "SpStatus:unknown")
 		}
+	} else if path == "Data" && signals.Endpoint == ContractEndpointDetail {
+		signals.reject(prefix + "SpStatus:missing")
 	}
 	if raw, ok := doc["CurSp"]; ok && raw != nil {
 		text, valid := raw.(string)
@@ -229,10 +231,10 @@ func extractApprovalSignals(wire Wire, phase string) (Object, *approvalSignals) 
 				len(wire.Raw) > 0 && wire.RawDigest != "" && !signals.Malformed && exactKeys(root, "Code", "Msg", "Data") &&
 				exactContractNumber(root["Code"], 200) && root["Data"] == nil && (root["Msg"] == "保存成功" || root["Msg"] == "成功") {
 				walk.control(Object{"Code": root["Code"], "Data": nil}, "", 1)
-			} else if _, object := root["Data"].(Object); object && phase != string(StageReceipt) && wire.Endpoint == ContractEndpointDetail && wire.Method == "POST" && wire.HTTP == 200 && wire.TransportOutcome == TransportOutcomeOK &&
+			} else if data, object := root["Data"].(Object); object && phase != string(StageReceipt) && wire.Endpoint == ContractEndpointDetail && wire.Method == "POST" && wire.HTTP == 200 && wire.TransportOutcome == TransportOutcomeOK &&
 				len(wire.Raw) > 0 && wire.RawDigest != "" && !wire.Truncated && !signals.Malformed && exactKeys(root, "Code", "Msg", "Data") &&
-				exactContractNumber(root["Code"], 200) && root["Msg"] == "成功" {
-				walk.control(Object{"Code": root["Code"], "Data": root["Data"]}, "", 1)
+				exactContractNumber(root["Code"], 200) && (root["Msg"] == "成功" || (root["Msg"] == nil || isText(root["Msg"])) && data["SpStatus"] == "无需审批" && detailCurSpEmpty(data)) {
+				walk.control(Object{"Code": root["Code"], "Data": data}, "", 1)
 			} else {
 				walk.control(root, "", 1)
 			}
@@ -242,4 +244,18 @@ func extractApprovalSignals(wire Wire, phase string) (Object, *approvalSignals) 
 	}
 	signals.Verdict = signals.verdict()
 	return root, signals
+}
+
+func detailCurSpEmpty(data Object) bool {
+	value, exists := data["CurSp"]
+	if !exists || value == nil {
+		return true
+	}
+	text, ok := value.(string)
+	return ok && strings.TrimSpace(text) == ""
+}
+
+func isText(value any) bool {
+	_, ok := value.(string)
+	return ok
 }
