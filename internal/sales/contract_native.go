@@ -1216,11 +1216,15 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 	// Row amount columns: endpoint-isolated semantics; reject unknown or cross-endpoint semantics.
 	_, hasNet := row["money1"]
 	_, hasTaxed := row["moneyAfterTax"]
-	paired := stage != StageReceipt && intent.ordinaryDetail() && hasNet && hasTaxed && intent.Header.DiscountCents == 0 && discSt == FieldStateZero && obs.PriceCents > 0 && obs.QuantityHundredths%100*(obs.PriceCents%100)%100 == 0
+	ordinary := stage != StageReceipt && intent.ordinaryDetail()
+	if ordinary && priceSt == FieldStateZero && !hasNet && !hasTaxed {
+		addBlock("row_amount_missing", "money1", "智邦合同零价明细缺少行金额，请人工核对")
+	}
+	paired := ordinary && hasNet && hasTaxed && intent.Header.DiscountCents == 0 && discSt == FieldStateZero && (obs.PriceCents > 0 || priceSt == FieldStateZero) && obs.QuantityHundredths%100*(obs.PriceCents%100)%100 == 0
 	if paired {
 		if before, present := row["priceAfterTaxPre"]; present {
 			price, state := parseExactFixed(before, 2)
-			if state != FieldStateValid || price != obs.PriceCents {
+			if (state != FieldStateValid && state != FieldStateZero) || price != obs.PriceCents {
 				addBlock("row_price_before_mismatch", "priceAfterTaxPre", "无优惠明细折前单价与成交单价不一致")
 			}
 		}

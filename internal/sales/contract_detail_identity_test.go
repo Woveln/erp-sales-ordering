@@ -2,6 +2,7 @@ package sales
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,7 +12,8 @@ import (
 
 func TestOrdinaryDoubleReadPatch(t *testing.T) {
 	line := FrozenLineIntent{ProductID: 2139, Code: "001", UnitName: "件", ExpectedUnitID: 368, QuantityHundredths: 100, PriceCents: 5300, GrossCents: 5300, NetCents: 5300, TargetBusinessType: "正常"}
-	intent := makePureTestIntent(makePureTestTable(nil), []FrozenLineIntent{line}, 5300, 88)
+	promo := FrozenLineIntent{SnapshotIndex: 1, ProductID: 2140, Code: "002", UnitName: "件", ExpectedUnitID: 368, QuantityHundredths: 100, TargetBusinessType: "促销"}
+	intent := makePureTestIntent(makePureTestTable(nil), []FrozenLineIntent{line, promo}, 5300, 88)
 	intent.Customer.LocalCustomerID = 88
 	intent.CrossCheck, intent.DetailProductOrd = true, true
 	intent.ExpectedRemoteOrd, intent.CandidateOrd = 111, 111
@@ -29,7 +31,14 @@ func TestOrdinaryDoubleReadPatch(t *testing.T) {
 			for _, suffix := range protectedColumns {
 				row["sysIcusIInheritIdIidI"+suffix] = ""
 			}
-			doc := makeBaseDetailDoc([]Object{row}, "53.00")
+			zero := maps.Clone(row)
+			zero["Id"], zero["Ord"], zero["Order1"] = 205, 2140, "002"
+			zero["priceAfterTax"], zero["priceAfterTaxPre"] = "0.00", "0.00"
+			zero["money1"], zero["moneyAfterTax"] = "0.000000000000", "0.000000000000"
+			if row[contractBusiness] != "" {
+				zero[contractBusiness] = "促销"
+			}
+			doc := makeBaseDetailDoc([]Object{row, zero}, "53.00")
 			delete(doc, "Ord")
 			delete(doc, "CompanyName")
 			doc["SpStatus"], doc["CurSp"], doc["FkDays"] = "无需审批", nil, ""
@@ -97,7 +106,7 @@ func TestOrdinaryDoubleReadPatch(t *testing.T) {
 		journal.Chain = append(journal.Chain, obs)
 		if stage == StagePrePatch {
 			plan := BuildDetailPatchRequest(intent, obs, &history.Prior)
-			if plan.Skip || len(plan.Blockers) != 0 || plan.EffectiveSubset[204][contractBusiness] != "正常" {
+			if plan.Skip || len(plan.Blockers) != 0 || plan.EffectiveSubset[204][contractBusiness] != "正常" || plan.EffectiveSubset[205][contractBusiness] != "促销" {
 				t.Fatal(plan)
 			}
 			receipt, err := service.PatchContractDetailEnvelope(t.Context(), intent.OrderID, 111, plan.RequestBody)
@@ -117,7 +126,7 @@ func TestOrdinaryDoubleReadPatch(t *testing.T) {
 }
 
 func TestDetailProductIdentity(t *testing.T) {
-	for _, variant := range strings.Fields("verified missingProof wrongScope wrongCustomer wrongName blankName wrongProduct wrongContract legacy wrongTotal paired mobile45 wrongNet wrongTaxed subCent partial discount missingDays conflict reviewer message pending") {
+	for _, variant := range strings.Fields("verified missingProof wrongScope wrongCustomer wrongName blankName wrongProduct wrongContract legacy wrongTotal paired mobile45 wrongNet wrongTaxed subCent partial discount missingDays conflict reviewer message pending 正常 促销 样品 赠送 zeroMissing zeroPartial zeroMismatch") {
 		t.Run(variant, func(t *testing.T) {
 			line := FrozenLineIntent{ProductID: 2139, Code: "001", UnitName: "件", ExpectedUnitID: 368, QuantityHundredths: 100, PriceCents: 5300, GrossCents: 5300, NetCents: 5300, InvoiceType: "增值税专用发票"}
 			intent := makePureTestIntent(makePureTestTable(nil), []FrozenLineIntent{line}, 5300, 88)
@@ -134,6 +143,24 @@ func TestDetailProductIdentity(t *testing.T) {
 			delete(doc, "CompanyName")
 			doc["SpStatus"], doc["CurSp"], doc["FkDays"] = "无需审批", nil, 0
 			switch variant {
+			case "正常", "促销", "样品", "赠送", "zeroMissing", "zeroPartial", "zeroMismatch":
+				business := variant
+				if strings.HasPrefix(variant, "zero") {
+					business = "促销"
+				}
+				intent.Lines[0].TargetBusinessType, intent.Lines[0].LocalIsGift = business, business == "赠送"
+				intent.Lines[0].PriceCents, intent.Lines[0].GrossCents, intent.Lines[0].NetCents, intent.Header.TotalCents = 0, 0, 0, 0
+				row["priceAfterTax"], doc["Money1"] = "0", "0"
+				row["money1"], row["moneyAfterTax"] = "0.000000000000", "0.000000000000"
+				switch variant {
+				case "zeroMissing":
+					delete(row, "moneyAfterTax")
+					delete(row, "money1")
+				case "zeroPartial":
+					delete(row, "money1")
+				case "zeroMismatch":
+					row["money1"] = "0.01"
+				}
 			case "missingProof":
 				intent.detailProof = nil
 			case "wrongScope":
@@ -192,6 +219,15 @@ func TestDetailProductIdentity(t *testing.T) {
 			if variant == "pending" {
 				if message, _ := approval.decision(StageFirst); message != approvalPending || obs.CanAttach || obs.CanWriteDetail {
 					t.Fatal(approval.Signals)
+				}
+				return
+			}
+			if variant == "正常" && !hasBlockerCode(obs, "intent_normal_zero_price") {
+				t.Fatal(obs.Blockers)
+			}
+			if variant == "促销" || variant == "样品" || variant == "赠送" {
+				if len(obs.Blockers) != 0 || obs.Binding == nil || obs.Rows[0].Amounts["money1"].State != FieldStateZero || obs.Rows[0].Amounts["moneyAfterTax"].State != FieldStateZero {
+					t.Fatal(obs.Blockers)
 				}
 				return
 			}
