@@ -3445,7 +3445,7 @@ func (service *contractService) buildSingleTreeFrozenIntent(remoteOrd, trustedCu
 			} else {
 				lineIntent.TargetBusinessType = ""
 			}
-			for k, v := range service.bridgeValues(snapshot, snapLine) {
+			for k, v := range service.bridgeValues(snapshot, snapLine, lineIntent.QuantityHundredths) {
 				if k != "" && k != contractBase && v != "" {
 					lineIntent.TargetFields[k] = v
 				}

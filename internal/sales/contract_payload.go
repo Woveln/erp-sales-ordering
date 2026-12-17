@@ -115,6 +115,11 @@ func contractGiftIntro(prefix, policy, note string) string {
 }
 
 func (service *contractService) detailValues(snapshot, line Object) Object {
+	scaled, _ := contractScale(Obj(line["contract_unit"])["quantity"], 2)
+	return service.contractDetailValues(snapshot, line, scaled)
+}
+
+func (service *contractService) contractDetailValues(snapshot, line Object, scaled int64) Object {
 	detail := Object{"configured": false, "mapped": []string{}, "rebate_unit_cents": nil, "rebate_total_cents": nil, "freight_unit_cents": nil, "freight_total_cents": nil, "freight_pay_mode": nil, "logistics_company": nil}
 	if !service.Enabled() {
 		return detail
@@ -141,12 +146,15 @@ func (service *contractService) detailValues(snapshot, line Object) Object {
 			output += "_cents"
 			switch key {
 			case "rebate_unit":
-				detail[output] = contractUnitCents(rebate, quantity)
+				if price, valid := roundedContractUnitPrice(rebate, scaled); valid {
+					detail[output] = price
+				} else if line["contract_unit"] == nil && scaled == 0 {
+					detail[output] = contractUnitCents(rebate, quantity)
+				}
 			case "rebate_total":
 				detail[output] = rebate
 			case "freight_unit":
 				if freightTarget(line) {
-					scaled, _ := contractScale(Obj(line["contract_unit"])["quantity"], 2)
 					if price, valid := exactUnitPrice(freight, scaled); valid {
 						detail[output] = price
 					} else {
@@ -202,8 +210,8 @@ func (service *contractService) AttachDetail(snapshot Object) {
 		line["contract_detail"] = service.detailValues(snapshot, line)
 	}
 }
-func (service *contractService) bridgeValues(snapshot, line Object) map[string]string {
-	values := service.detailValues(snapshot, line)
+func (service *contractService) bridgeValues(snapshot, line Object, scaled int64) map[string]string {
+	values := service.contractDetailValues(snapshot, line, scaled)
 	fields := map[string]string{}
 	for _, field := range contractAdvisory[1:] {
 		name := Str(service.fields[field.key])
@@ -529,7 +537,8 @@ func (service *contractService) detailStatus(snapshot, payload Object) []Object 
 		}
 		fields := []Object{}
 		if service.Enabled() {
-			bridged := service.bridgeValues(snapshot, line)
+			scaled, _ := contractScale(sent[index]["Num"], 2)
+			bridged := service.bridgeValues(snapshot, line, scaled)
 			for _, field := range contractAdvisory {
 				name := Str(service.fields[field.key])
 				if name == "" {

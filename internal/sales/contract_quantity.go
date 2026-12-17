@@ -245,7 +245,7 @@ func contractMainUnit(line Object, unit, source, target string) (Object, error) 
 	return Object{"unit_name": unit, "source_factor": source, "target_factor": target, "quantity": rounded, "price_cents": unitPrice, "amount_cents": amount.Int64()}, nil
 }
 
-func exactUnitPrice(total, scaled int64) (int64, bool) {
+func roundedContractUnitPrice(total, scaled int64) (int64, bool) {
 	if total < 0 || scaled <= 0 {
 		return 0, false
 	}
@@ -260,12 +260,20 @@ func exactUnitPrice(total, scaled int64) (int64, bool) {
 	if !priceInt.IsInt64() {
 		return 0, false
 	}
-	actual := new(big.Int).Mul(priceInt, big.NewInt(scaled))
-	actual.Add(actual, big.NewInt(50)).Quo(actual, big.NewInt(100))
-	if actual.Cmp(amount) != 0 || amount.Sign() > 0 && priceInt.Sign() <= 0 {
+	return priceInt.Int64(), true
+}
+
+func exactUnitPrice(total, scaled int64) (int64, bool) {
+	price, valid := roundedContractUnitPrice(total, scaled)
+	if !valid {
 		return 0, false
 	}
-	return priceInt.Int64(), true
+	actual := new(big.Int).Mul(big.NewInt(price), big.NewInt(scaled))
+	actual.Add(actual, big.NewInt(50)).Quo(actual, big.NewInt(100))
+	if actual.Cmp(big.NewInt(total)) != 0 || total > 0 && price <= 0 {
+		return 0, false
+	}
+	return price, true
 }
 
 func contractFrozenUnit(line Object) (Object, error) {

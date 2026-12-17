@@ -570,7 +570,7 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 			lineIntent.TargetBusinessType = service.business(snapLine)
 			lineIntent.TargetFields[table.BusinessTypeKey] = lineIntent.TargetBusinessType
 		}
-		for k, v := range service.bridgeValues(snapshot, snapLine) {
+		for k, v := range service.bridgeValues(snapshot, snapLine, qty) {
 			if k != "" && k != contractBase && v != "" {
 				lineIntent.TargetFields[k] = v
 			}
