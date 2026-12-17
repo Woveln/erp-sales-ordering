@@ -297,6 +297,7 @@ type FrozenLineIntent struct {
 // namespace proof, typed expected lines, and endpoint field descriptors before
 // entering Evaluate or persistence operations.
 type FrozenIntent struct {
+	CrossCheck            bool                   `json:"cross_check,omitempty"`
 	Creation              *contractProof         `json:"creation,omitempty"`
 	ProtocolVersion       int64                  `json:"protocol_version"`
 	Instance              string                 `json:"instance"`
@@ -336,6 +337,7 @@ const (
 )
 
 type ObservedIdentity struct {
+	LookupProof       *contractLookupProof       `json:"lookup_proof,omitempty"`
 	CreationBinding   string                     `json:"creation_binding,omitempty"`
 	InitialFreight    *initialFreightEvidence    `json:"initial_freight,omitempty"`
 	Approval          *approvalEvidence          `json:"approval,omitempty"`
@@ -376,6 +378,8 @@ type ObservedCell struct {
 }
 
 type ObservedRow struct {
+	SystemFreight      *initialFreightEvidence    `json:"system_freight,omitempty"`
+	OriginalFields     map[string]string          `json:"original_fields,omitempty"`
 	RowID              int64                      `json:"row_id"`
 	RowIDState         FieldValueState            `json:"row_id_state"`
 	SnapshotIndex      int                        `json:"snapshot_index"`

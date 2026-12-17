@@ -203,6 +203,8 @@ func extractApprovalSignals(wire Wire, phase string) (Object, *approvalSignals) 
 				signals.BridgeShape = "timeout"
 			case wire.Endpoint == ContractEndpointDetailPatch && strings.HasSuffix(wire.Path, "/detail-submissions") && root["schema"] == detailSubmissionSchema:
 				signals.BridgeShape = detailSubmissionSchema
+			case wire.Endpoint == ContractEndpointDetailPatch && strings.HasSuffix(wire.Path, "/completion-submissions") && root["schema"] == completionSubmissionSchema:
+				signals.BridgeShape = completionSubmissionSchema
 			case wire.Endpoint == ContractEndpointDetailPatch && exactKeys(root, "ok", "report") && root["ok"] == true:
 				signals.BridgeShape = "report"
 			case wire.Endpoint != ContractEndpointDetailPatch && validShippingDocument(root, wire.Endpoint == ContractEndpointShippingWrite):

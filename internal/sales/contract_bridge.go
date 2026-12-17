@@ -355,8 +355,10 @@ func (service *contractService) lookupContractPages(ctx context.Context, token, 
 	readPage := func(page int) (Wire, error) {
 		datas := []Object{{"id": "htbh", "val": number}, {"id": "pagesize", "val": 50}, {"id": "pageindex", "val": page}}
 		path := contractListPath
-		if customerKey > 0 {
+		if customerKey != 0 {
 			path = "/v1/mobile/salesmanage/contract/billlist.asp"
+		}
+		if customerKey > 0 {
 			datas = append(datas, Object{"id": "datatype", "val": "tel"}, Object{"id": "ord", "val": customerKey})
 		}
 		return service.ReadEnvelope(ctx, ContractEndpoint{

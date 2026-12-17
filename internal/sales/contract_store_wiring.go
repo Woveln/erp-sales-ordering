@@ -47,6 +47,10 @@ func (service *contractService) compareShippingObservation(ctx context.Context, 
 		return storeInvalid()
 	}
 	version := journal.latest().Identity.Approval.ContractVersion
+	baseline := journal.Baseline
+	if result := journal.completionResult(); result != nil {
+		version, baseline = result.ContractVersion, journal.CompletionBaseline
+	}
 	params := Object{"expected_number": intent.OrderNumber}
 	if result, found := journal.Results[WriteKindShippingPut]; found {
 		if result.State != "returned" || result.HTTPStatus != 200 || result.TransportOutcome != TransportOutcomeOK {
@@ -57,8 +61,8 @@ func (service *contractService) compareShippingObservation(ctx context.Context, 
 			return storeInvalid()
 		}
 	}
-	if journal.Baseline != "" {
-		params["expected_non_address_digest"] = journal.Baseline
+	if baseline != "" {
+		params["expected_non_address_digest"] = baseline
 		params["expected_contract_version"] = version
 	}
 	if strings.TrimSpace(version) == "" || version != proof.ContractVersion {
@@ -69,14 +73,14 @@ func (service *contractService) compareShippingObservation(ctx context.Context, 
 	if err != nil || wire.HTTP != 200 || wire.TransportOutcome != TransportOutcomeOK || len(wire.Raw) == 0 || contractSHA256Hex(wire.Raw) != wire.RawDigest || !observationMatches(doc, proof) || doc["ok"] != true || doc["contract_version"] != version || doc["number"] != intent.OrderNumber || !exactContractNumber(doc["reported_ord"], proof.ContractOrd) || !exactContractNumber(doc["reported_customer_id"], intent.Customer.TrustedRemoteCustomerID) {
 		return storeInvalid()
 	}
-	baseline, _ := doc["non_address_digest"].(string)
+	observedBaseline, _ := doc["non_address_digest"].(string)
 	match, present := doc["non_address_matches"]
-	if !validBillDigest(baseline) || !present || journal.Baseline == "" && match != nil || journal.Baseline != "" && (baseline != journal.Baseline || match != true) {
+	if !validBillDigest(observedBaseline) || !present || baseline == "" && match != nil || baseline != "" && (observedBaseline != baseline || match != true) {
 		return storeInvalid()
 	}
-	proof.Baseline = baseline
+	proof.Baseline = observedBaseline
 	proof.MatchEvidence = "v1:null"
-	if journal.Baseline != "" {
+	if baseline != "" {
 		proof.MatchEvidence = "v1:true"
 	}
 	proof.ObservationDigest = wire.RawDigest
@@ -101,16 +105,22 @@ func verifyStoredObservation(intent FrozenIntent, history []Observation, current
 		if isTransientReadOnlyObservation(obs) {
 			continue
 		}
+		if intent.CrossCheck && len(obs.Blockers) == 0 && !obs.Identity.LookupProof.valid(intent) {
+			return storeInvalid()
+		}
 		_, next := transitionWithFreightEvidence(intent, prior, obs, nil, legacyAttached)
 		if next.Frozen {
 			return storeInvalid()
 		}
 		prior = &next
 		if obs.Stage == StageReceipt {
-			intent.ExpectedRemoteOrd, intent.CandidateOrd = obs.Identity.RemoteOrd, obs.Identity.RemoteOrd
+			intent.ExpectedRemoteOrd, intent.CandidateOrd = resolvedOrd(obs), resolvedOrd(obs)
 		}
 	}
 	if current.Binding != nil && VerifyBinding(current.Binding, intent) != nil {
+		return storeInvalid()
+	}
+	if intent.CrossCheck && current.TransportOutcome == TransportOutcomeOK && len(current.Blockers) == 0 && !current.Identity.LookupProof.valid(intent) {
 		return storeInvalid()
 	}
 	if !isTransientReadOnlyObservation(*current) {
@@ -157,10 +167,10 @@ func (service *contractService) consumePrepared(ctx context.Context, intent Froz
 		return ConsumeWriteReceipt{}, storeInvalid()
 	}
 	intent.CandidateOrd, intent.ExpectedRemoteOrd = 0, 0
-	if req.Kind == WriteKindDetailPost && intent.Creation != nil && intent.Creation.DetailSubmissionSchema != "" {
+	if req.Kind == WriteKindDetailPost && intent.Creation != nil && (intent.Creation.DetailSubmissionSchema != "" || completionEnabled(intent)) {
 		key := sc.DetailSubmission
 		body, err := decodeStrictEnvelopeJSONObject(raw)
-		if err != nil || key == nil || body["request_id"] != key.ID || submissionDigest(key.Ord, raw) != key.Digest {
+		if err != nil || key == nil || body["request_id"] != key.ID || submissionSchemaDigest(key.schema(), key.Ord, raw) != key.Digest {
 			return ConsumeWriteReceipt{}, storeInvalid()
 		}
 	}

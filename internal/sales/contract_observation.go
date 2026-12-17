@@ -969,9 +969,13 @@ func (service *contractService) CommitObservation(ctx context.Context, req Commi
 	}
 	if req.Observation.Stage == StageReceipt {
 		result := journal.Results[WriteKindAdd]
-		ord := req.Observation.Identity.RemoteOrd
+		ord := resolvedOrd(req.Observation)
+		ordValid := req.Observation.Identity.RemoteOrdState == FieldStateValid
+		if journal.Intent.CrossCheck {
+			ordValid = req.Observation.Identity.LookupProof.valid(journal.Intent)
+		}
 		bound := journal.Intent.Creation == nil || req.Observation.Identity.CreationBinding == creationBinding(journal.Intent, req.Observation)
-		if !bound || req.Observation.RawDigest != result.ResponseDigest || req.Observation.HTTP != result.HTTPStatus || req.Observation.TransportOutcome != result.TransportOutcome || ord <= 0 || req.Observation.Identity.RemoteOrdState != FieldStateValid || len(req.Observation.Blockers) > 0 || req.CandidateOrd != 0 && req.CandidateOrd != ord || req.RemoteOrd != 0 && req.RemoteOrd != ord {
+		if !bound || req.Observation.RawDigest != result.ResponseDigest || req.Observation.HTTP != result.HTTPStatus || req.Observation.TransportOutcome != result.TransportOutcome || ord <= 0 || !ordValid || len(req.Observation.Blockers) > 0 || req.CandidateOrd != 0 && req.CandidateOrd != ord || req.RemoteOrd != 0 && req.RemoteOrd != ord {
 			req.FreezeConflict = true
 			if req.AddEvidence != addEvidenceCode200Unbound || ord != 0 || result.HTTPStatus != 200 || req.Observation.RawDigest != result.ResponseDigest || result.TransportOutcome != TransportOutcomeOK {
 				req.AddEvidence = addEvidenceUnknown
@@ -1184,7 +1188,7 @@ func (service *contractService) CommitObservation(ctx context.Context, req Commi
 					initialAllow := map[string]bool{}
 					if !denyMerged.BlockAllWrites {
 						for key, allowed := range row.AllowMask {
-							if allowed && key != "" && !rowDeny[key] && row.CustomCells[key].State == FieldStateBlank && journal.Intent.Lines[row.SnapshotIndex].TargetFields[key] != "" {
+							if allowed && key != "" && !rowDeny[key] && fillableFreightCell(row, key) && journal.Intent.Lines[row.SnapshotIndex].TargetFields[key] != "" {
 								initialAllow[key] = true
 							}
 						}
@@ -1785,11 +1789,17 @@ func (service *contractService) AttachVerified(ctx context.Context, req AttachVe
 	if count, _ := claimRes.RowsAffected(); count != 1 {
 		return AttachVerifiedResult{}, Conflict("合同关联事务提交时租约已失效，请刷新后核对")
 	}
+	seenNotes := map[string]bool{}
 	for _, note := range req.Notes {
 		kind := note.Code
 		if kind == "" {
 			kind = "warning"
 		}
+		key := kind + "\x00" + note.Message
+		if seenNotes[key] {
+			continue
+		}
+		seenNotes[key] = true
 		if _, err = tx.ExecContext(ctx, "INSERT INTO contract_write_notes(order_id,kind,detail,created_at) VALUES(?,?,?,?)",
 			claim.OrderID, kind, note.Message, nowText); err != nil {
 			return AttachVerifiedResult{}, err

@@ -144,6 +144,9 @@ func (journal *storeJournal) checkApproval(obs Observation, claim *contractClaim
 			return protectedChange, true
 		}
 		version := journal.Results[WriteKindShippingPut].ContractVersion
+		if result := journal.completionResult(); result != nil {
+			version = result.ContractVersion
+		}
 		if version == "" && len(journal.Chain) > 1 {
 			if journal.Chain[1].Identity.Approval == nil {
 				return protectedChange, true

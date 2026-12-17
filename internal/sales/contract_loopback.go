@@ -53,7 +53,7 @@ func configureContractLoopback(service *contractService) error {
 		if catalog.SourceGeneration() != generation || !catalog.ContractOriginOK() || key.Instance != instance {
 			return false
 		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/contracts/"+formatPositiveOrd(key.Ord)+"/detail-submissions/"+key.ID, nil)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, base+key.path()+"/"+key.ID, nil)
 		if err != nil {
 			return false
 		}

@@ -49,6 +49,34 @@ func TestSystemFreightOriginal(test *testing.T) {
 	}
 }
 
+func TestSystemFreightReverseRowsAndManualZero(test *testing.T) {
+	binding := storeHash("synchronous creation")
+	lines := []Object{{"Id": "104", freightTotalKey: "0", freightUnitKey: ""}, {"Id": "103", freightTotalKey: "0", freightUnitKey: ""}}
+	doc := Object{"contract_version": "created-v1", "initial_freight": []any{Object{"Id": "103", "source": "system", "value": "0"}, Object{"Id": "104", "source": "explicit", "value": "0"}}}
+	proof := readInitialFreight(doc, 2, binding)
+	if !proof.matches(lines, "created-v1", binding) {
+		test.Fatal("reverse rows must retain ID binding")
+	}
+	targets := map[int64]map[string]string{103: {freightTotalKey: "10.00", freightUnitKey: "20.00"}}
+	rows, err := prepareCompletionRows(lines, targets, proof, "created-v1", binding)
+	if err != nil || len(rows) != 1 || rows[0]["row_id"] != int64(103) {
+		test.Fatal(rows, err)
+	}
+	for _, version := range []string{"manual-v2", "created-v1"} {
+		candidate := targets
+		if version == "created-v1" {
+			candidate = map[int64]map[string]string{104: {freightTotalKey: "10.00"}}
+		}
+		if _, err = prepareCompletionRows(lines, candidate, proof, version, binding); err == nil {
+			test.Fatal("manual or explicit zero was writable", version)
+		}
+	}
+	var restored initialFreightEvidence
+	if json.Unmarshal([]byte(jsonText(proof)), &restored) != nil || !restored.matches(lines, "created-v1", binding) || restored.matches(lines, "manual-v2", binding) {
+		test.Fatal("replay changed creation baseline")
+	}
+}
+
 func TestCompletionOriginalValues(test *testing.T) {
 	const prefix = "sysIcusIInheritIdIidI"
 	line := Object{"Id": "103", prefix + "4102": "正常", prefix + "4023": "模拟物流", prefix + "4089": "", prefix + "4090": "", prefix + "4091": "0"}
@@ -68,6 +96,47 @@ func TestCompletionOriginalValues(test *testing.T) {
 	delete(line, prefix+"4090")
 	if _, err = completionRows([]Object{line}, targets); err == nil {
 		test.Fatal("missing original")
+	}
+}
+
+func TestCompletionSubmissionFrozenBytes(test *testing.T) {
+	intent := FrozenIntent{Instance: "source", OrderID: UUID(), ReturnRevision: 2, Creation: &contractProof{Instance: UUID(), Tenant: "loopback", CompletionSchema: completionSubmissionSchema}}
+	body := Object{"customer_id": 7, "expected_number": "S1", "expected_contract_version": "v1", "expected_non_address_digest": "bill1_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "rows": []Object{{"row_id": 97, "fields": Object{freightUnitKey: "20.00", freightTotalKey: "10.00"}, "expected_fields": Object{freightUnitKey: "", freightTotalKey: "0"}}}}
+	raw, key, err := prepareCompletionSubmission(intent, 65, body)
+	if err != nil || key == nil || key.Body != string(raw) || key.path() != "/v1/contracts/65/completion-submissions" || body["request_id"] != nil {
+		test.Fatal(key, err)
+	}
+	var restored detailSubmissionIntent
+	if json.Unmarshal([]byte(jsonText(key)), &restored) != nil || !restored.valid(intent, 65, contractSHA256Hex(raw)) {
+		test.Fatal("replay")
+	}
+	doc := Object{"schema": completionSubmissionSchema, "tenant": "loopback", "ord": json.Number("65"), "request_id": key.ID, "request_digest": key.Digest, "ok": true, "state": "confirmed", "attempted": true, "upstream_report": "saved", "independently_verified": true, "readback_matches": true, "actual_save_count": nil, "retry_allowed": false, "contract_version": "v2", "approval_status": "无需审批", "approver_present": false}
+	if !restored.confirmed(200, doc) {
+		test.Fatal("confirmed")
+	}
+	for _, field := range []string{"ok", "attempted", "readback_matches", "independently_verified", "approver_present", "tenant", "contract_version", "approval_status", "request_digest"} {
+		candidate := Object{}
+		for name, value := range doc {
+			candidate[name] = value
+		}
+		switch field {
+		case "approver_present":
+			candidate[field] = true
+		case "ok", "attempted", "readback_matches", "independently_verified":
+			candidate[field] = false
+		default:
+			candidate[field] = ""
+		}
+		if restored.confirmed(200, candidate) {
+			test.Fatal(field)
+		}
+	}
+	if restored.confirmed(202, doc) || restored.confirmed(504, doc) {
+		test.Fatal("unknown result promoted")
+	}
+	restored.Body += "\n"
+	if restored.valid(intent, 65, key.BodyDigest) {
+		test.Fatal("changed actual bytes accepted")
 	}
 }
 

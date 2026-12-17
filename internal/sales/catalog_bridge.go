@@ -853,7 +853,7 @@ func (service *catalogService) ReadEnvelope(ctx context.Context, endpoint Contra
 		req.Header.Set("Authorization", "Bearer "+service.bearer)
 	}
 
-	submission := strings.HasSuffix(endpoint.Path, "/detail-submissions")
+	submission := strings.HasSuffix(endpoint.Path, "/detail-submissions") || strings.HasSuffix(endpoint.Path, "/completion-submissions")
 	if submission {
 		if service.bearer == "" {
 			return finish(TransportOutcomeUnavailable, catalogUnavailable())

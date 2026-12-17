@@ -161,12 +161,12 @@ func BuildDetailPatchRequest(frozenIntent FrozenIntent, preSend Observation, pri
 			if target == "" {
 				continue
 			}
-			firstCell, okFirst := firstRow.CustomCells[key]
-			preCell, okPre := preRow.CustomCells[key]
-			if !okFirst || firstCell.State != FieldStateBlank {
+			_, okFirst := firstRow.CustomCells[key]
+			_, okPre := preRow.CustomCells[key]
+			if !okFirst || !fillableFreightCell(firstRow, key) {
 				continue
 			}
-			if !okPre || preCell.State != FieldStateBlank {
+			if !okPre || !fillableFreightCell(preRow, key) {
 				continue
 			}
 			if !preRow.AllowMask[key] {

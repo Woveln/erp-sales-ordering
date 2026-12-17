@@ -153,6 +153,7 @@ func cloneObservedRow(row ObservedRow) ObservedRow {
 	if row.AllowMask != nil {
 		copied.AllowMask = maps.Clone(row.AllowMask)
 	}
+	copied.OriginalFields = maps.Clone(row.OriginalFields)
 	return copied
 }
 
@@ -985,6 +986,15 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 	// Row ID (Id/id aliases must agree and be positive integer on detail stages).
 	rowID, rowIDSt, rowIDErr := readAliasPositiveID(row, "Id", "id")
 	obs.RowID = rowID
+	if completionEnabled(intent) {
+		obs.OriginalFields = map[string]string{}
+		for _, suffix := range []string{"4102", "4023", "4089", "4090", "4091"} {
+			key := "sysIcusIInheritIdIidI" + suffix
+			if value, ok := row[key].(string); ok {
+				obs.OriginalFields[key] = value
+			}
+		}
+	}
 	obs.RowIDState = rowIDSt
 	obs.NativePresence["row_id"] = rowIDSt
 	if rowIDErr != "" {
@@ -1505,8 +1515,7 @@ func computeInitialAllowMask(row ObservedRow, line FrozenLineIntent, table Endpo
 		if target == "" {
 			continue
 		}
-		cell, exists := row.CustomCells[key]
-		if !exists || cell.State != FieldStateBlank {
+		if !fillableFreightCell(row, key) {
 			continue
 		}
 		if deny.isDenied(row.RowID, key) {
@@ -1790,6 +1799,7 @@ func customValuesMatch(desc EndpointFieldDescriptor, observed, target string) bo
 func evaluateRowCustomCells(
 	stage EvaluateStage,
 	selectedAddress bool,
+	completion bool,
 	row *ObservedRow,
 	line FrozenLineIntent,
 	table EndpointFieldTable,
@@ -1833,8 +1843,10 @@ func evaluateRowCustomCells(
 			cell = ObservedCell{Key: key, State: FieldStateMissing}
 		}
 		target := lineTargetForCustomField(line, desc)
+		systemZero := key == freightTotalKey && row.SystemFreight != nil && cell.State == FieldStateZero
 
-		if stage != StageReceipt && target != "" && (key == freightUnitKey || key == freightTotalKey) && (cell.State != FieldStateValid && cell.State != FieldStateZero || !customValuesMatch(desc, cell.Value, target)) {
+		canCompleteBlank := completion && (cell.State == FieldStateBlank || systemZero) && (stage == StageFirst || stage == StagePrePatch)
+		if stage != StageReceipt && target != "" && (key == freightUnitKey || key == freightTotalKey) && !canCompleteBlank && (cell.State != FieldStateValid && cell.State != FieldStateZero || !customValuesMatch(desc, cell.Value, target)) {
 			addBlock("freight_unconfirmed", key, "合同明细运费缺失或与订单不一致，请核对原合同")
 		}
 		if selectedAddress && desc.LogicalKey == "logistics_company" {
@@ -1876,14 +1888,14 @@ func evaluateRowCustomCells(
 		}
 
 		// Monotonic Deny: any non-blank observation permanently forbids writing this cell.
-		if cell.State != FieldStateBlank {
+		if cell.State != FieldStateBlank && !systemZero {
 			deny.denyCell(row.RowID, key, fmt.Sprintf("stage=%s observed %s", stage, cell.State))
 		}
 		// If first read was NOT explicit blank, cell can never become authorized later.
-		firstWasBlank := cell.State == FieldStateBlank
+		firstWasBlank := cell.State == FieldStateBlank || systemZero
 		if firstRow != nil {
 			fc, ok := firstRow.CustomCells[key]
-			firstWasBlank = ok && fc.State == FieldStateBlank
+			firstWasBlank = ok && (fc.State == FieldStateBlank || key == freightTotalKey && firstRow.SystemFreight != nil && fc.State == FieldStateZero)
 			if !firstWasBlank {
 				deny.denyCell(row.RowID, key, "first read was not explicit blank")
 			}
@@ -1904,7 +1916,10 @@ func evaluateRowCustomCells(
 
 		// Rule 2: If a previously observed non-blank value (e.g. Valid/Zero/Null) disappeared or turned blank, block!
 		if hasBefore && (beforeCell.State == FieldStateValid || beforeCell.State == FieldStateZero || beforeCell.State == FieldStateNull) {
-			if cell.State != beforeCell.State || cell.Value != beforeCell.Value && !(desc.Kind == FieldKindNumericCol && customValuesMatch(desc, cell.Value, beforeCell.Value)) {
+			if key == freightTotalKey && prevRow != nil && prevRow.SystemFreight != nil && beforeCell.State == FieldStateZero && (stage == StagePostPatch || stage == StagePreAddress || stage == StageFinal) && customValuesMatch(desc, cell.Value, target) {
+				hasBefore = false
+			}
+			if hasBefore && (cell.State != beforeCell.State || cell.Value != beforeCell.Value && !(desc.Kind == FieldKindNumericCol && customValuesMatch(desc, cell.Value, beforeCell.Value))) {
 				deny.denyCell(row.RowID, key, "observed non-blank cell drifted")
 				addBlock("observed_cell_drifted", key, fmt.Sprintf("行 %d 字段 %s（%s）已有值在后续读取中发生变更（%s/%q → %s/%q），已冻结", row.RowID, desc.Label, key, beforeCell.State, beforeCell.Value, cell.State, cell.Value))
 				row.CustomCells[key] = cell
@@ -1953,6 +1968,9 @@ func evaluateRowCustomCells(
 			case FieldStateInvalid:
 				addBlock("numeric_col_invalid", key, fmt.Sprintf("行 %d 数值列 %s（%s）格式非法（%q）", row.RowID, desc.Label, key, cell.Value))
 			case FieldStateZero:
+				if systemZero && firstWasBlank && desc.Patchable && target != "" && !deny.isDenied(row.RowID, key) && (stage == StageFirst || stage == StagePrePatch) {
+					row.AllowMask[key] = true
+				}
 				if target != "" {
 					if customValuesMatch(desc, cell.Value, target) {
 						cell.Locked = true
@@ -2034,6 +2052,10 @@ func evaluateRowCustomCells(
 // EvaluateContract is the SOLE pure evaluation entry point for contract receipt and
 // detail observations across all stages. Callers must pass only FrozenIntent + Wire + Prior.
 func EvaluateContract(stage EvaluateStage, frozenIntent FrozenIntent, wire Wire, prior *PriorObservation) Observation {
+	return evaluateContractWithInitialFreight(stage, frozenIntent, wire, prior, nil)
+}
+
+func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent FrozenIntent, wire Wire, prior *PriorObservation, initial *initialFreightEvidence) Observation {
 	obs := Observation{
 		Stage:            stage,
 		Endpoint:         wire.Endpoint,
@@ -2390,9 +2412,14 @@ func EvaluateContract(stage EvaluateStage, frozenIntent FrozenIntent, wire Wire,
 	}
 
 	parsedRows := make([]ObservedRow, 0, len(rawRows))
+	version, _ := doc["contract_version"].(string)
+	initialVerified := initial.matches(rawRows, version, initialBinding(initial))
 	seenRowIDs := map[int64]bool{}
 	for _, rawRow := range rawRows {
 		parsed, rowBlockers := parseObservedRow(stage, rawRow, frozenIntent, ident.RemoteOrd)
+		if initialVerified && completionEnabled(frozenIntent) && initial.Rows[parsed.RowID].Source == "system" && initial.Rows[parsed.RowID].Value == "0" && (stage == StageFirst || stage == StagePrePatch) {
+			parsed.SystemFreight = initial
+		}
 		obs.Blockers = append(obs.Blockers, rowBlockers...)
 		if parsed.RowIDState == FieldStateValid {
 			if seenRowIDs[parsed.RowID] {
@@ -2480,6 +2507,15 @@ func EvaluateContract(stage EvaluateStage, frozenIntent FrozenIntent, wire Wire,
 				}
 				if ok, _ := rowMatchesLineStrict(parsedRows[j], frozenIntent.Lines[i], frozenIntent.FieldTable); ok {
 					edges[i][j] = true
+					if frozenIntent.CrossCheck {
+						for other, candidate := range frozenIntent.Lines {
+							matches, _ := rowMatchesLineStrict(parsedRows[j], candidate, frozenIntent.FieldTable)
+							if other != i && matches && !linesInterchangeable(frozenIntent.Lines[i], candidate) && !rowTargetsConfirmed(parsedRows[j], frozenIntent.Lines[i], frozenIntent.FieldTable) {
+								edges[i][j] = false
+								break
+							}
+						}
+					}
 				}
 			}
 		}
@@ -2525,7 +2561,7 @@ func EvaluateContract(stage EvaluateStage, frozenIntent FrozenIntent, wire Wire,
 				curLine := frozenIntent.Lines[idx]
 				curRow := cloneObservedRow(parsedRows[matchL[idx]])
 				curRow.AllowMask = computeInitialAllowMask(curRow, curLine, frozenIntent.FieldTable, obs.Deny)
-				if !linesInterchangeable(baseLine, curLine) || !observedRowsInterchangeable(baseRow, curRow, obs.Deny, locked) {
+				if (!linesInterchangeable(baseLine, curLine) && !readOnlyRowsEquivalent(frozenIntent, baseLine, curLine, baseRow, curRow)) || !observedRowsInterchangeable(baseRow, curRow, obs.Deny, locked) {
 					interchangeable = false
 					break
 				}
@@ -2717,6 +2753,12 @@ func EvaluateContract(stage EvaluateStage, frozenIntent FrozenIntent, wire Wire,
 
 	for idx := 0; idx < n; idx++ {
 		row := &assignedByLine[idx]
+		if row.SystemFreight != nil {
+			amount, state := parseExactFixed(frozenIntent.Lines[idx].TargetFields[freightTotalKey], 2)
+			if state != FieldStateValid || amount <= 0 {
+				row.SystemFreight = nil
+			}
+		}
 		var firstRow *ObservedRow
 		var prevRow *ObservedRow
 		var lockedRow map[string]string
@@ -2745,6 +2787,7 @@ func EvaluateContract(stage EvaluateStage, frozenIntent FrozenIntent, wire Wire,
 		evaluateRowCustomCells(
 			stage,
 			frozenIntent.Shipping.Selected,
+			completionEnabled(frozenIntent),
 			row,
 			frozenIntent.Lines[idx],
 			frozenIntent.FieldTable,
@@ -2782,6 +2825,7 @@ type contractHeaderIdentityAccumulator struct {
 // contractHistoryState holds the verified per-attempt observation history
 // reconstructed from persisted observations and write ledger entries.
 type contractHistoryState struct {
+	InitialFreight  *initialFreightEvidence
 	ProtocolVersion int64
 	Instance        string
 	OrderID         string
@@ -2926,6 +2970,11 @@ func transitionWithFreightEvidence(intent FrozenIntent, history *contractHistory
 			conflictAdded = true
 		}
 		appendUniqueBlocker(&next.Blockers, b)
+	}
+	for _, row := range obs.Rows {
+		if row.SystemFreight != nil && (!completionEnabled(intent) || history == nil || history.InitialFreight == nil || storeHash(row.SystemFreight) != storeHash(history.InitialFreight) || obs.Identity.Approval == nil || !row.SystemFreight.matches(completionOriginalRows(obs.Rows), obs.Identity.Approval.ContractVersion, row.SystemFreight.Binding) || !fillableFreightCell(row, freightTotalKey)) {
+			addConflict("initial_freight_unverified", freightTotalKey, "系统初始运费证据与创建回执不一致")
+		}
 	}
 
 	if expectedEP := expectedEndpointForStage(obs.Stage); expectedEP == "" || obs.Endpoint != expectedEP {
@@ -3074,6 +3123,7 @@ func transitionWithFreightEvidence(intent FrozenIntent, history *contractHistory
 	next.LastDigest = obs.Digest
 	if obs.Stage == StageReceipt {
 		next.HasReceipt = true
+		next.InitialFreight = obs.Identity.InitialFreight
 		if len(obs.Rows) > 0 {
 			next.ReceiptRows = make([]ObservedRow, len(obs.Rows))
 			for i, row := range obs.Rows {

@@ -57,6 +57,7 @@ type storeEvent struct {
 type storeJournal struct {
 	DirectOrigin       string
 	Baseline           string
+	CompletionBaseline string
 	EmptyVersion       string
 	MissingAtomicProof bool
 	ApprovalPaused     bool
@@ -105,7 +106,7 @@ func verifyStoreOrderMode(ctx context.Context, tx *sql.Tx, intent FrozenIntent, 
 		return err
 	}
 	caps := sc.Capabilities
-	if !closing && (caps.AttributionProof != "receipt_ord" || strings.TrimSpace(caps.AttributionProofRef) == "") || !intent.Customer.RemoteCustomerIDVerified || intent.Customer.TrustedRemoteCustomerID <= 0 {
+	if !closing && (!intent.CrossCheck && caps.AttributionProof != "receipt_ord" || intent.CrossCheck && (caps.AttributionProof != "success_cross_check" || caps.AttributionProofRef != "mobile/tel/v1" || intent.Creation != nil || intent.Shipping.Selected) || strings.TrimSpace(caps.AttributionProofRef) == "") || !intent.Customer.RemoteCustomerIDVerified || intent.Customer.TrustedRemoteCustomerID <= 0 {
 		return storeInvalid()
 	}
 	snapshot := Obj(order["snapshot"])
@@ -770,7 +771,7 @@ func (journal *storeJournal) beginRead(event storeEvent, claim *contractClaim) e
 	if event.Request != shippingReadDigest(boundary, event.Purpose, ord, journal.Intent, journal.LastWrite) {
 		return storeInvalid()
 	}
-	attempted := journal.Results[WriteKindShippingPut].State != ""
+	attempted := journal.Results[WriteKindShippingPut].State != "" || journal.completionResult() != nil
 	if event.Purpose == "protect" {
 		if last.Stage != StageFirst || attempted || journal.Shipping != nil {
 			return storeInvalid()
@@ -813,14 +814,21 @@ func (journal *storeJournal) finishRead(event storeEvent, claim *contractClaim) 
 	journal.Read = nil
 	journal.Shipping = proof
 	if atomicShipping(journal.Intent) {
+		baseline := &journal.Baseline
+		if result := journal.completionResult(); result != nil {
+			if result.ContractVersion != proof.ContractVersion {
+				return "contract_identity_mismatch", nil
+			}
+			baseline = &journal.CompletionBaseline
+		}
 		if journal.ApprovalVersion >= 5 && (!storeDigestValid(proof.ObservationDigest) || proof.ObservationBinding != observationBinding(proof)) {
 			return "contract_identity_mismatch", nil
 		}
-		if !validBillDigest(proof.Baseline) || strings.TrimSpace(proof.ContractVersion) == "" || journal.Baseline != "" && proof.Baseline != journal.Baseline {
+		if !validBillDigest(proof.Baseline) || strings.TrimSpace(proof.ContractVersion) == "" || *baseline != "" && proof.Baseline != *baseline {
 			return "contract_identity_mismatch", nil
 		}
 		expected := "true"
-		if journal.Baseline == "" {
+		if *baseline == "" {
 			expected = "null"
 		}
 		if proof.MatchEvidence != "v1:"+expected {
@@ -833,7 +841,7 @@ func (journal *storeJournal) finishRead(event storeEvent, claim *contractClaim) 
 		} else if proof.NullAddress {
 			journal.EmptyVersion = proof.ContractVersion
 		}
-		journal.Baseline = proof.Baseline
+		*baseline = proof.Baseline
 	}
 	if journal.ApprovalVersion >= 3 && !proof.Signals.valid(journal.ApprovalVersion, ContractEndpointShippingRead, proof.Phase, proof.ResponseDigest) {
 		return "", storeInvalid()
@@ -904,6 +912,10 @@ func listTransportOnly(proof *ContractLookupResult) bool {
 	return proof.Status == LookupTransportFailed && (proof.TransportOutcome == TransportOutcomeTimeout || proof.TransportOutcome == TransportOutcomeNetworkError) && (proof.RawDigest == "" || proof.RawDigest == sha256HexString("")) && proof.ObservedCustomer == "" && proof.RemoteOrd == 0 && len(proof.CandidateOrds) == 0 && proof.RowCount == 0 && proof.ReportedTotal <= 0
 }
 
+func listNumberAbsent(proof *ContractLookupResult) bool {
+	return proof != nil && proof.Status == LookupNotFound && proof.TransportOutcome == TransportOutcomeOK && storeDigestValid(proof.RawDigest) && proof.RemoteOrd == 0 && proof.ObservedCustomer == "" && len(proof.CandidateOrds) == 0 && (proof.RowCount == 0 && proof.ReportedTotal <= 0 || proof.RowCount > 0 && int64(proof.RowCount) == proof.ReportedTotal)
+}
+
 func directOrigin(intent FrozenIntent, owner, body string) string {
 	return storeHash([]any{1, intent.EntryMode, intent.OrderID, intent.ReturnRevision, owner, body})
 }
@@ -925,7 +937,7 @@ func (journal storeJournal) restartable() bool {
 func (journal *storeJournal) unsent() bool {
 	proof := journal.List
 	return journal.ReadVersion == 1 && !journal.ListOpen && journal.Pending == "" && journal.Read == nil && journal.Begin == nil && len(journal.Chain) == 0 && len(journal.Writes) == 0 && len(journal.Results) == 0 && journal.Shipping == nil &&
-		(proof == nil || proof.ContractNumber == journal.Intent.OrderNumber && (listTransportOnly(proof) || proof.Status == LookupNotFound && proof.TransportOutcome == TransportOutcomeOK && storeDigestValid(proof.RawDigest) && proof.RowCount == 0 && proof.ReportedTotal <= 0 && proof.RemoteOrd == 0 && proof.ObservedCustomer == "" && len(proof.CandidateOrds) == 0))
+		(proof == nil || proof.ContractNumber == journal.Intent.OrderNumber && (listTransportOnly(proof) || listNumberAbsent(proof)))
 }
 
 func noUnsentTraces(ctx context.Context, tx *sql.Tx, claim *contractClaim) error {
@@ -1085,7 +1097,7 @@ func (service *contractService) storeTransition(ctx context.Context, boundary Le
 			return LeaseBoundary{}, storeInvalid()
 		}
 		phase = ""
-		if !listTransportOnly(proof) && (proof.TransportOutcome != TransportOutcomeOK || !storeDigestValid(proof.RawDigest) || proof.Status != LookupNotFound || proof.RemoteOrd != 0 || proof.ObservedCustomer != "" || len(proof.CandidateOrds) > 0 || proof.RowCount != 0 || proof.ReportedTotal > 0) {
+		if !listTransportOnly(proof) && !listNumberAbsent(proof) {
 			reason = "contract_preexisting"
 		}
 	case "outcome":
@@ -1207,8 +1219,15 @@ func (journal *storeJournal) authorize(ctx context.Context, claim *contractClaim
 		}
 		return nil
 	}
-	if !caps.AllowDetailWrite || caps.DetailWriteProofRef == "" || last.Stage != StagePrePatch || req.ShippingTarget != nil {
+	completion := completionEnabled(journal.Intent) && sc.DetailSubmission != nil && sc.DetailSubmission.schema() == completionSubmissionSchema
+	if !caps.AllowDetailWrite || !completion && caps.DetailWriteProofRef == "" || last.Stage != StagePrePatch || req.ShippingTarget != nil {
 		return storeInvalid()
+	}
+	if completion {
+		body, err := decodeStrictEnvelopeJSONObject([]byte(sc.DetailSubmission.Body))
+		if err != nil || !validCompletionBody(journal.Intent, last, req.EffectiveSubset, body) {
+			return storeInvalid()
+		}
 	}
 	for _, row := range last.Rows {
 		if row.SnapshotIndex < 0 || row.SnapshotIndex >= len(journal.Intent.Lines) {
@@ -1216,7 +1235,7 @@ func (journal *storeJournal) authorize(ctx context.Context, claim *contractClaim
 		}
 		for key, value := range req.EffectiveSubset[row.RowID] {
 			target, ok := journal.Intent.Lines[row.SnapshotIndex].TargetFields[key]
-			if !ok || value != target || value == "" || !row.AllowMask[key] || row.CustomCells[key].State != FieldStateBlank || strings.Contains(key, "4637") {
+			if !ok || value != target || value == "" || !row.AllowMask[key] || !fillableFreightCell(row, key) || strings.Contains(key, "4637") {
 				return storeInvalid()
 			}
 		}
@@ -1233,7 +1252,7 @@ func (journal *storeJournal) stageAllowed(stage EvaluateStage) bool {
 	case StageReceipt:
 		return len(journal.Chain) == 0 && journal.Results[WriteKindAdd].HTTPStatus == 200 && journal.Results[WriteKindAdd].TransportOutcome == TransportOutcomeOK
 	case StageFirst:
-		return last.Stage == StageReceipt && last.Identity.RemoteOrd > 0 && last.TransportOutcome == TransportOutcomeOK
+		return last.Stage == StageReceipt && resolvedOrd(last) > 0 && last.TransportOutcome == TransportOutcomeOK
 	case StagePrePatch:
 		return journal.Results[WriteKindDetailPost].State == "" && (last.Stage == StageFirst || last.Stage == StagePrePatch)
 	case StagePostPatch:
@@ -1292,8 +1311,8 @@ func outcomeReason(version int, kind WriteKind, outcome *writeOutcomeRecord) (st
 	}
 	if version >= 5 && kind == WriteKindDetailPost {
 		report := outcome.Report
-		if report != nil && report.Shape == detailSubmissionSchema {
-			if report.Submission == nil || report.Submission.Ord != report.Ord || report.Submission.BodyDigest != outcome.RequestDigest || outcome.State != "returned" || outcome.HTTPStatus != 200 || outcome.TransportOutcome != TransportOutcomeOK || !storeDigestValid(outcome.ResponseDigest) || outcome.Saved == nil || !*outcome.Saved || !report.RootOK || outcome.Signals.veto() || outcome.Signals.BridgeShape != detailSubmissionSchema {
+		if report != nil && (report.Shape == detailSubmissionSchema || report.Shape == completionSubmissionSchema) {
+			if report.Submission == nil || report.Submission.schema() != report.Shape || report.Submission.Ord != report.Ord || report.Submission.BodyDigest != outcome.RequestDigest || outcome.State != "returned" || outcome.HTTPStatus != 200 || outcome.TransportOutcome != TransportOutcomeOK || !storeDigestValid(outcome.ResponseDigest) || outcome.Saved == nil || !*outcome.Saved || !report.RootOK || outcome.Signals.veto() || outcome.Signals.BridgeShape != report.Shape {
 				return "", storeInvalid()
 			}
 			return "", nil

@@ -169,6 +169,7 @@ function startMock(port, log, errorLog, dropFirstResponse) {
     MOCK_ZHIBANG_PASSWORD: MOCK_PASSWORD, MOCK_ZHIBANG_CONTRACT_JSON_TEXT: '1',
     // 默认合同详情保持旧形状；升级态回读夹具由 e2e 用例经 /__test/upgrade-detail-shape 开启。
     MOCK_ZHIBANG_UPGRADE_DETAIL_SHAPE: '0',
+    MOCK_ZHIBANG_NATIVE_DETAIL_FIELDS: process.env.MOCK_ZHIBANG_NATIVE_DETAIL_FIELDS ?? '0',
     MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE: dropFirstResponse ? '1' : '0',
   }
   const child = spawn(process.execPath, [join(root, 'mock/zhibang.mjs')], {

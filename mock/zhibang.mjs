@@ -303,6 +303,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   function detailData(contract) {
     return {
       Htid: contract.number, Title: contract.title, CompanyName: contract.customer,
+      SpStatus: '无需审批', CurSp: '', FkDays: '0',
       Money1: contract.items.reduce((sum, line) => sum + Math.round(Math.round(line.Price * 100) * Math.round(line.Num * 100) / 100) -
         Math.round(line.Concessions * 100), 0) / 100,
       Intro4: contract.deliveryAddress, Intro5: contract.deliveryWay,
@@ -336,11 +337,12 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         // contract/add 静默忽略明细自定义列；只有老版保存页写过的值才回读得到。
         const row = { ...line,
           sysIcusIInheritIdIidI4088: '', sysIcusIInheritIdIidI4089: '',
-          sysIcusIInheritIdIidI4090: '', sysIcusIInheritIdIidI4091: '',
-          sysIcusIInheritIdIidI4092: '', sysIcusIInheritIdIidI4093: '',
-          sysIcusIInheritIdIidI4023: '', sysIcusIInheritIdIidI4103: '',
+          sysIcusIInheritIdIidI4090: '', sysIcusIInheritIdIidI4091: '0',
+          sysIcusIInheritIdIidI4092: '', sysIcusIInheritIdIidI4093: '0',
+          sysIcusIInheritIdIidI4023: '', sysIcusIInheritIdIidI4103: '0',
+          sysIcusIInheritIdIidI4955: '0', sysIcusIInheritIdIidI4962: '0',
           ...(line.detail ?? {}),
-          [BUSINESS_TYPE_COLUMN]: line.businessType ?? '',
+          [BUSINESS_TYPE_COLUMN]: line.businessType ?? line.detail?.[BUSINESS_TYPE_COLUMN] ?? '',
           IsGift: '否' }
         // 测试钩子：实例不接受该明细列时，详情里整个键都不出现。
         if ((contract.remark ?? '').includes(DROP_MARKER)) delete row[DROPPED_COLUMN]
@@ -705,7 +707,8 @@ function serve() {
   const mock = createMock({ user: process.env.MOCK_ZHIBANG_USER, password: process.env.MOCK_ZHIBANG_PASSWORD,
     contractListJsonText: process.env.MOCK_ZHIBANG_CONTRACT_JSON_TEXT === '1',
     addPageBroken: process.env.MOCK_ZHIBANG_ADD_PAGE_BROKEN === '1',
-    upgradeDetailShape: process.env.MOCK_ZHIBANG_UPGRADE_DETAIL_SHAPE === '1' })
+    upgradeDetailShape: process.env.MOCK_ZHIBANG_UPGRADE_DETAIL_SHAPE === '1',
+    nativeDetailFields: process.env.MOCK_ZHIBANG_NATIVE_DETAIL_FIELDS === '1' })
   if (process.env.MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE === '1') mock.setDropNextAdd(true)
   let delayedContractNumber = null
   let timeoutListContractNumber = null

@@ -817,7 +817,7 @@ func verifyHeaderAgainstIntent(stage EvaluateStage, intent FrozenIntent, doc Obj
 		} else if compID != intent.Customer.TrustedRemoteCustomerID {
 			addBlock("header_customer_id_mismatch", "CompanyId", fmt.Sprintf("智邦合同客户 ID(%d) 与订单客户 ID(%d) 不一致", compID, intent.Customer.TrustedRemoteCustomerID))
 		}
-	} else if stage != StageReceipt && !intent.Customer.AllowMissingRemoteID && intent.Customer.RemoteCustomerIDVerified && intent.Customer.TrustedRemoteCustomerID > 0 {
+	} else if stage != StageReceipt && !intent.CrossCheck && !intent.Customer.AllowMissingRemoteID && intent.Customer.RemoteCustomerIDVerified && intent.Customer.TrustedRemoteCustomerID > 0 {
 		addBlock("header_customer_id_missing", "CompanyId", "智邦合同缺少必需的远端客户 ID")
 	}
 

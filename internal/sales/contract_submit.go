@@ -399,6 +399,12 @@ func (service *contractService) capabilityProfileFor(ctx context.Context, intent
 		return sim
 	}
 	profile.AttributionMode = AttributionNone
+	if intent.CrossCheck {
+		profile.AttributionMode = "success_cross_check"
+		profile.AttributionProofRef = "mobile/tel/v1"
+		profile.ApprovalReadVerified = true
+		profile.ProtectedReadMapping = intent.MappingVersion
+	}
 	profile.UpstreamUniqueHTIDProof = service.allowsUpstreamUniqueHTID()
 	profile.ExclusiveDetailWriteProof = service.allowsDetailWrite()
 	profile.ExclusiveShippingWriteProof = service.allowsShippingWrite()
@@ -602,6 +608,16 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 		payload = maps.Clone(payload)
 		payload["CompanyId"] = customer.TrustedRemoteCustomerID
 	}
+	if service.canCrossCheck(customer) || creation != nil && creation.CompletionSchema == completionSubmissionSchema {
+		for index, line := range lines {
+			for key, value := range line.TargetFields {
+				if strings.HasPrefix(key, "sysIcusIInheritIdIidI") && key != contractBase {
+					sentItems[index][key] = value
+				}
+			}
+		}
+		payload["contractList"] = sentItems
+	}
 	var freightSum int64
 	for index, line := range snapLines {
 		if !freightTarget(line) {
@@ -616,7 +632,7 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 		if service.fields["freight_unit"] != freightUnitKey || service.fields["freight_total"] != freightTotalKey || service.policy["freight_amount"] == nil {
 			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("请配置运费参考、单件运费和合计运费映射")
 		}
-		if (creation == nil || creation.Tenant != "loopback") && (service.simulatedCapabilities == nil || !service.simulatedCapabilities.FreightAddVerified) {
+		if !service.canCrossCheck(customer) && (creation == nil || creation.Tenant != "loopback") && (service.simulatedCapabilities == nil || !service.simulatedCapabilities.FreightAddVerified) {
 			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("当前实例未验证新增合同行运费写入能力，已暂停新增")
 		}
 		for key, value := range map[string]string{freightUnitKey: contractCents(price), freightTotalKey: contractCents(total)} {
@@ -685,6 +701,7 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 		attempt = 1
 	}
 	intent := FrozenIntent{
+		CrossCheck:            service.canCrossCheck(customer) && !shippingIntent.Selected,
 		Creation:              creation,
 		ProtocolVersion:       2,
 		Instance:              service.claimInstance(),
@@ -974,6 +991,16 @@ func (service *contractService) runDetailStage(
 
 	wire, wireErr := service.ReadContractDetailEnvelope(ctx, user.Token, intent.OrderID, remoteOrd)
 	obs, nextHist := EvaluateContractWithVerifiedHistory(intent, stage, wire, *hist)
+	if intent.CrossCheck && wireErr == nil && wire.TransportOutcome == TransportOutcomeOK {
+		proof, problem := service.crossCheck(ctx, intent, remoteOrd)
+		if problem != nil || Obj(wire.Parsed["Data"])["Htid"] != intent.OrderNumber || !creationAliases(Obj(wire.Parsed["Data"]), intent, remoteOrd) {
+			obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "contract_identity_mismatch", FatalFreeze: true, Message: "合同查号与客户证据不一致"})
+		} else {
+			obs.Identity.LookupProof = proof
+		}
+		obs.Digest = ComputeObservationDigest(obs)
+		obs, nextHist = applyContractHistoryTransition(intent, *hist, obs, nil)
+	}
 	freeze := RequiresFreezeForObservation(obs)
 	conflictReason, conflictDetail := "", ""
 	for _, blocker := range obs.Blockers {
@@ -1375,6 +1402,15 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 		}
 		boundary = started
 		lookup, listWire, lookupErr := service.LookupContractEnvelope(ctx, user.Token, id, intent.OrderNumber, intent.Header.CompanyName)
+		if intent.CrossCheck && lookupErr == nil && lookup.Status == LookupNotFound {
+			proof, problem := service.crossCheck(ctx, intent, 0)
+			if problem != nil {
+				lookup.Status = LookupInvalidEnvelope
+				lookupErr = problem
+			} else {
+				lookup.RawDigest = storeHash(proof)
+			}
+		}
 		lookup.ContractNumber = intent.OrderNumber
 		timeoutWithoutBody := listWire.HTTP == http.StatusGatewayTimeout && listWire.TransportOutcome == TransportOutcomeTimeout
 		if lookup.Status == LookupTransportFailed && (listWire.HTTP != 0 && !timeoutWithoutBody || len(listWire.Raw) != 0 || listWire.Parsed != nil || listWire.Truncated) {
@@ -1468,7 +1504,18 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 		}
 
 		validationErr := parseZhibangAddValidationError(addWire)
-		if validationErr != nil && contractStatus(validationErr) == 422 {
+		if intent.CrossCheck && addErr == nil && validationErr == nil && !freezeReceipt && len(receiptObs.Blockers) == 0 && explicitCreateSuccess(addWire, intent) {
+			proof, problem := service.crossCheck(ctx, intent, -1)
+			if problem == nil && (receiptObs.Identity.RemoteOrd == 0 || receiptObs.Identity.RemoteOrd == proof.Ord) {
+				receiptObs.Identity.LookupProof = proof
+				receiptObs.Digest = ComputeObservationDigest(receiptObs)
+				receiptObs, nextHist = applyContractHistoryTransition(intent, hist, receiptObs, nil)
+				candidateOrd = proof.Ord
+			}
+		}
+		if intent.CrossCheck && candidateOrd > 0 && !nextHist.Frozen {
+			addEvidence = addEvidenceAcknowledged
+		} else if validationErr != nil && contractStatus(validationErr) == 422 {
 			addEvidence = addEvidenceRejected
 			freezeReceipt = false
 		} else if addErr == nil && addWire.TransportOutcome == TransportOutcomeOK && !freezeReceipt &&
@@ -1586,7 +1633,7 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 	}
 
 	if claim.DetailAttempt == 0 && !verifiedState.HasDetailLedger {
-		shouldAttemptDetailWrite := boundary.LeaseGeneration == 1 && preflight.AllowDetailWrite && service.allowsDetailWrite() && service.warning == "" &&
+		shouldAttemptDetailWrite := boundary.LeaseGeneration == 1 && preflight.AllowDetailWrite && (service.allowsDetailWrite() || completionEnabled(intent)) && service.warning == "" &&
 			(hist == nil || !hist.Prior.Deny.BlockAllWrites)
 		if shouldAttemptDetailWrite && stageRank(verifiedState.LastCleanStage) < stageRank(StagePostPatch) {
 			prePatchObs, prePatchCommit, preErr := service.runDetailStage(ctx, user, intent, StagePrePatch, remoteOrd, &boundary, &hist)
@@ -1606,7 +1653,15 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 			extraWarnings = append(extraWarnings, plan.Warnings...)
 
 			if !plan.Skip && len(plan.EffectiveSubset) > 0 {
-				patchRaw, submission, marshalErr := prepareDetailSubmission(intent, remoteOrd, plan.RequestBody)
+				prepare := prepareDetailSubmission
+				if completionEnabled(intent) {
+					body, bodyErr := service.completionBody(ctx, intent, prePatchObs, plan.EffectiveSubset)
+					if bodyErr != nil {
+						return nil, bodyErr
+					}
+					plan.RequestBody, prepare = body, prepareCompletionSubmission
+				}
+				patchRaw, submission, marshalErr := prepare(intent, remoteOrd, plan.RequestBody)
 				if marshalErr != nil {
 					return nil, marshalErr
 				}
@@ -1627,7 +1682,7 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 					}
 					store.DetailSubmission = submission
 					patchCtx = withContractStoreContext(ctx, store)
-					path = fmt.Sprintf("/v1/contracts/%d/detail-submissions", remoteOrd)
+					path = submission.path()
 				}
 				detailWriteReceipt, consumeErr := service.consumePrepared(patchCtx, intent, patchRaw, ConsumeWriteRequest{
 					Boundary:                      boundary,
@@ -1708,7 +1763,7 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 				return nil, err
 			}
 		}
-		addressBinding, err = service.executeShippingV2(ctx, intent, remoteOrd, preflight.AllowShippingWrite, verifiedState.HasShippingLedger, &boundary)
+		addressBinding, err = service.executeShippingV2(ctx, intent, remoteOrd, preflight.AllowShippingWrite, verifiedState.HasShippingLedger || completionEnabled(intent) && verifiedState.HasDetailLedger, &boundary)
 		if err != nil {
 			return nil, err
 		}

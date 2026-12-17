@@ -59,6 +59,11 @@ func (profile ContractCapabilityProfile) EffectiveAttributionMode() ContractAttr
 		return AttributionNone
 	}
 	switch profile.AttributionMode {
+	case "success_cross_check":
+		if profile.AttributionProofRef == "mobile/tel/v1" {
+			return profile.AttributionMode
+		}
+		return AttributionNone
 	case AttributionReceiptOrd:
 		if strings.TrimSpace(profile.AttributionProofRef) == "" {
 			return AttributionNone
@@ -148,7 +153,7 @@ func EvaluateContractPreflight(profile ContractCapabilityProfile, intent FrozenI
 		}
 	}
 
-	if len(intent.Lines) > 1 {
+	if len(intent.Lines) > 1 && !intent.CrossCheck {
 		for index, line := range intent.Lines {
 			row := ObservedRow{
 				Code: line.Code, Model: line.Model, UnitName: line.UnitName, QuantityHundredths: line.QuantityHundredths,
@@ -174,7 +179,7 @@ func EvaluateContractPreflight(profile ContractCapabilityProfile, intent FrozenI
 		if !profile.RequiredSplitMappingsReady {
 			addBlocker("split_mapping_missing", "拆分订单缺少必需的明细映射（4102 与 4089），已在新增前阻止")
 		}
-		if !profile.ExclusiveDetailWriteProof {
+		if !profile.ExclusiveDetailWriteProof && !intent.CrossCheck && !completionEnabled(intent) {
 			addBlocker("split_detail_write_unprotected", "拆分订单缺少明细保存端条件更新或排他保证，已在新增前阻止")
 		}
 	}
@@ -197,7 +202,9 @@ func EvaluateContractPreflight(profile ContractCapabilityProfile, intent FrozenI
 
 	decision.Allowed = true
 	decision.HoldStatus = ""
-	if intent.HasSplitLines {
+	if completionEnabled(intent) {
+		decision.AllowDetailWrite = true
+	} else if intent.HasSplitLines && profile.ExclusiveDetailWriteProof {
 		decision.AllowDetailWrite = true
 	} else if profile.ExclusiveDetailWriteProof && intent.HasMappedDetailFields {
 		decision.AllowDetailWrite = true
@@ -400,12 +407,18 @@ func EvaluateContractWithVerifiedHistory(intent FrozenIntent, stage EvaluateStag
 		priorCopy := clonePriorObservation(hist.Prior)
 		priorPtr = &priorCopy
 	}
-	evaluated := EvaluateContract(stage, intent, wire, priorPtr)
+	var initial *initialFreightEvidence
+	if hist != nil {
+		initial = hist.InitialFreight
+	}
+	evaluated := evaluateContractWithInitialFreight(stage, intent, wire, priorPtr, initial)
 	if wire.TransportOutcome == TransportOutcomeOK {
 		doc, _, _, _ := extractWireDocument(stage, wire)
 		evaluated.Identity.Approval = observeApproval(doc, stage)
-		if atomicShipping(intent) && stage != StageReceipt {
+		if (atomicShipping(intent) || completionEnabled(intent)) && stage != StageReceipt {
 			evaluated.Identity.Approval.ContractVersion, _ = doc["contract_version"].(string)
+		}
+		if atomicShipping(intent) && !completionEnabled(intent) && stage != StageReceipt {
 			for _, row := range Objects(doc["contractlist"]) {
 				if row["sysIcusIInheritIdIidI4023"] != intent.Lines[0].TargetFields["sysIcusIInheritIdIidI4023"] {
 					evaluated.Identity.Approval.ReviewerState = "invalid"
