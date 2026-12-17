@@ -1299,7 +1299,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
               change(() => {
                 lastTrustedQuoteLinesRef.current = null
                 giftContextsRef.current = new Map()
-                setCustomer(selected); setItems([]); setAddressEdit(null); setManual(blankTerms); setGiftDetails([])
+                setCustomer(selected); setItems([]); setManual(blankTerms); setGiftDetails([])
               })
               setShippingReload(value => value + 1)
             }} />}
@@ -1914,7 +1914,8 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
   const [errorAction, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [preview, setPreview] = useState(null)
-  const [lookup, setLookup] = useState(null)
+  const [lookupResult, setLookup] = useState(null)
+  const lookup = lookupResult?.orderId === id ? lookupResult.result : null
   const [contract, setContract] = useState('')
   const [notice, setNotice] = useState('')
   const [fulfillmentRefresh, setFulfillmentRefresh] = useState(0)
@@ -1932,7 +1933,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
     try {
       const result = await api('/orders/' + id + '/' + suffix, body)
       if (suffix === 'contract-preview') setPreview(result)
-      else if (suffix === 'contract-lookup') setLookup(result)
+      else if (suffix === 'contract-lookup') setLookup({ orderId: id, result })
       else {
         if (['contract-link', 'contract-submit'].includes(suffix)) {
           setLookup(null)
@@ -1974,7 +1975,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
     canManual: Boolean(identity.can_use_manual_terms),
     ...businessTypeConfig,
   })
-  const shippingMeta = shippingStatusMeta(value, { staff: identity.staff })
+  const shippingMeta = shippingStatusMeta(value, { staff: identity.staff, lookup })
   const shippingContractCreated = ['pending_verification', 'conflict'].includes(shippingMeta.status)
   const canDeleteOrder = can_delete && !shippingContractCreated
   async function reconcileShipping() {

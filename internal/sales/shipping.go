@@ -19,9 +19,36 @@ func (input orderInput) checkShippingPermission(user Identity) error {
 	return checkShippingPermission(user.Staff(), input.Delivery, input.ShippingSelection.selection() != nil)
 }
 
+func shippingProof(actor, id string, customer, revision int64, snapshot Object) Object {
+	return Object{"actor": actor, "binding": storeHash([]any{"staff-shipping/v1", actor, id, customer, revision, snapshot["zhibang_customer_id"], snapshot["shipping_address"]})}
+}
+
+func freezeShippingPermission(snapshot Object, user Identity, id string, customer, revision int64) error {
+	delete(snapshot, "shipping_proof")
+	if snapshot["shipping_address"] == nil {
+		return nil
+	}
+	if !user.Staff() || strings.TrimSpace(user.Username) == "" || snapshot["delivery_method"] == "pickup" {
+		return Permitted(false)
+	}
+	snapshot["shipping_proof"] = shippingProof(user.Username, id, customer, revision, snapshot)
+	return nil
+}
+
 func checkOrderShippingPermission(order Object) error {
 	snapshot := Obj(order["snapshot"])
-	return checkShippingPermission(order["source"] == "staff", Str(snapshot["delivery_method"]), snapshot["shipping_address"] != nil)
+	proof := Obj(snapshot["shipping_proof"])
+	if snapshot["shipping_address"] == nil && snapshot["shipping_proof"] == nil {
+		return nil
+	}
+	actor, _ := proof["actor"].(string)
+	revision := Int(order["return_revision"])
+	if snapshotHasShipping(snapshot) && snapshot["delivery_method"] != "pickup" && strings.TrimSpace(actor) != "" &&
+		(revision > 0 || order["source"] == "staff" && order["created_by"] == actor) &&
+		storeHash(proof) == storeHash(shippingProof(actor, Str(order["id"]), Int(order["customer_id"]), revision, snapshot)) {
+		return nil
+	}
+	return Fail(403, "无法核实本次员工选址。若合同未发送，请退回重新选址。若可能已发送，请只核对原合同。")
 }
 
 type shippingSelectionField struct {

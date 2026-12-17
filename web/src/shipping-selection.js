@@ -533,7 +533,7 @@ function conflictDetail(reason) {
   return '智邦合同收货地址存在差异，需人工核对，不会自动覆盖。请到智邦核对合同及收货地址；本单已创建，请勿重复建单。'
 }
 
-export function shippingStatusMeta(view, { staff = false } = {}) {
+export function shippingStatusMeta(view, { staff = false, lookup = null } = {}) {
   const status = shippingField(view, 'shipping_status')
   const rawActions = shippingField(view, 'shipping_actions')
   const actions = Array.isArray(rawActions) ? rawActions : []
@@ -545,6 +545,16 @@ export function shippingStatusMeta(view, { staff = false } = {}) {
   const rawReasonValue = shippingField(view, 'shipping_reason')
   const rawReason = typeof rawReasonValue === 'string' ? rawReasonValue : null
   const reason = staff ? rawReason : null
+  if (staff && view?.order?.state === 'pending' && ['conflict', 'pending_verification'].includes(status)
+    && lookup?.read_only === true && lookup.ownership === 'receipt_bound'
+    && ['address_matches_only', 'baseline_matches'].includes(lookup.shipping)) {
+    return {
+      recognized: true, status, label: '回查地址一致，订单待审核',
+      detail: (lookup.shipping === 'address_matches_only' ? '保存结果仍未确认。' : '')
+        + '请财务核对原合同，不要重复建单或写入地址。',
+      tone: 'warning', reason, canReconcile: false,
+    }
+  }
   const canReconcile = Boolean(staff && ['pending_verification', 'conflict'].includes(status)
     && actions.includes('reconcile') && Number.isInteger(shippingField(view, 'shipping_revision')))
   switch (status) {

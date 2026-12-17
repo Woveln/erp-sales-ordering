@@ -15,6 +15,9 @@ type resubmission struct {
 
 func (app *App) resubmit(ctx context.Context, user Identity, id string, edit resubmission) (Object, error) {
 	input := edit.Input
+	if err := input.checkShippingPermission(user); err != nil {
+		return nil, err
+	}
 	if input.Draft != nil {
 		return nil, Bad("退回重提请使用原订单")
 	}
@@ -71,6 +74,9 @@ func (app *App) resubmit(ctx context.Context, user Identity, id string, edit res
 	}
 	snapshot, err := app.confirmed(ctx, user, input, history, false)
 	if err != nil {
+		return nil, err
+	}
+	if err = freezeShippingPermission(snapshot, user, id, input.CustomerID, edit.Revision); err != nil {
 		return nil, err
 	}
 	tx, err := app.DB.BeginTx(ctx, nil)
