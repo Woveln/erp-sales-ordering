@@ -3,6 +3,7 @@ package sales
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,10 +12,12 @@ import (
 
 type invoiceIssue struct{ code, message string }
 
+var errInvoiceRouteMissing = errors.New("旧桥缺少商品票据路由")
+
 func (source *catalogSource) productInvoice(ctx context.Context, id int64, selected string) invoiceIssue {
 	path := fmt.Sprintf("/v1/products/%d/invoice-types", id)
 	status, doc, err := source.call(ctx, http.MethodGet, path, "", nil)
-	if status == http.StatusNotFound && source.current.Load() == source {
+	if err == errInvoiceRouteMissing {
 		return invoiceIssue{}
 	}
 	failed := invoiceIssue{"invoice_query_failed", "可开票据类型查询异常，请稍后重新试算"}

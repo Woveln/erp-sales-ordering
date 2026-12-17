@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -26,6 +27,25 @@ func (policy invoiceGiftPolicy) Resolve(ctx context.Context, tx *sql.Tx, custome
 	return result, err
 }
 
+func TestProductInvoiceMissingRoute(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/v1/products/2141/invoice-types" {
+			http.Redirect(writer, req, "/missing", http.StatusFound)
+			return
+		}
+		writer.Header().Set("Content-Length", "0")
+		writer.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	service := &catalogService{client: server.Client()}
+	service.switchSource(server.URL)
+	for id, want := range map[int64]string{2139: "", 2141: "invoice_query_failed"} {
+		if issue := service.invoiceSource().productInvoice(t.Context(), id, "模拟票据"); issue.code != want {
+			t.Fatalf("product %d: got %q, want %q", id, issue.code, want)
+		}
+	}
+}
+
 func TestProductInvoices(t *testing.T) {
 	env := newShippingTestEnv(t)
 	env.app.Policy = invoiceGiftPolicy{}
@@ -34,6 +54,8 @@ func TestProductInvoices(t *testing.T) {
 	env.app.Catalog = invoiceCatalogFixture{env.catalog, service.invoiceSource()}
 	const supported = `["其他","增值税专用发票（13%）"]`
 	names, status := supported, 200
+	var missingBody string
+	var missingHeaders http.Header
 	calls := map[string]int{}
 	service.client = &http.Client{Transport: lanTransport(func(req *http.Request) (*http.Response, error) {
 		path := req.URL.Path
@@ -46,6 +68,9 @@ func TestProductInvoices(t *testing.T) {
 		}
 		if req.Method != http.MethodGet {
 			t.Fatal(req.Method)
+		}
+		if code == 404 {
+			return &http.Response{Request: req, StatusCode: code, Header: missingHeaders, Body: io.NopCloser(strings.NewReader(missingBody))}, nil
 		}
 		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
@@ -91,7 +116,53 @@ func TestProductInvoices(t *testing.T) {
 	if err != nil || len(issues) != 1 || issues[0]["code"] != "invoice_types_empty" {
 		t.Fatalf("ordinary: %v %v", err, issues)
 	}
+	status, names = 200, supported
+	ordinaryPrepared, err := env.preparedInput(user, ordinary)
+	if err != nil || ordinaryPrepared.Expected["line_errors"] != nil {
+		t.Fatalf("ordinary supported: %v", err)
+	}
 	status = 404
+	for _, failure := range []struct {
+		body    string
+		headers http.Header
+	}{
+		{`{"ok":false,"error":{"code":"product_not_found"}}`, http.Header{"Content-Type": {"application/json"}}},
+		{`{"ok":true,"product_id":2141,"invoice_types":[]}`, nil},
+		{"Not Found", nil},
+		{"", nil},
+		{"", http.Header{"Content-Length": {"0"}, "Content-Type": {"application/json"}}},
+	} {
+		missingBody, missingHeaders = failure.body, failure.headers
+		for _, direct := range []bool{false, true} {
+			env.app.Policy = shippingPolicyStub{}
+			candidate, kinds := ordinaryPrepared, []string{"商品"}
+			if direct {
+				env.app.Policy = invoiceGiftPolicy{}
+				candidate, kinds = prepared, []string{"自动搭赠", "手工赠送"}
+			}
+			preview, err := env.preparedInput(user, candidate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = env.app.createOrder(t.Context(), user, candidate, direct)
+			var api *APIError
+			if !errors.As(err, &api) || api.Status != 400 {
+				t.Fatalf("404 %q: %v", failure.body, err)
+			}
+			for _, problems := range [][]Object{Objects(preview.Expected["line_errors"]), api.LineErrors} {
+				if len(problems) != len(kinds) {
+					t.Fatalf("404 %q: %v", failure.body, problems)
+				}
+				for row, kind := range kinds {
+					if problems[row]["code"] != "invoice_query_failed" || !strings.Contains(Str(problems[row]["message"]), kind) {
+						t.Fatal(problems)
+					}
+				}
+			}
+		}
+	}
+	env.app.Policy = shippingPolicyStub{}
+	missingBody, missingHeaders = "", http.Header{"Content-Length": {"0"}}
 	quote, err = env.preparedInput(user, ordinary)
 	if err != nil || quote.Expected["line_errors"] != nil {
 		t.Fatalf("legacy: %v %v", err, quote.Expected["line_errors"])
