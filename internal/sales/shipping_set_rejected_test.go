@@ -6,6 +6,90 @@ import (
 	"testing"
 )
 
+func TestShippingAdminResubmissionProof(t *testing.T) {
+	for _, mode := range []string{"approve", "change", "clear", "pickup", "missing", "version"} {
+		t.Run(mode, func(t *testing.T) {
+			env := newShippingTestEnv(t)
+			customer := Identity{Username: "customer7", CustomerID: 7}
+			admin := Identity{Username: "admin", Admin: true, Token: "token"}
+			ctx := t.Context()
+			blank, err := env.preparedInput(customer, shippingOrderInput(nil, "delivery"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = env.app.createOrder(ctx, customer, blank, false); err != nil {
+				t.Fatal(err)
+			}
+			id := blank.RequestID
+			resubmit := func(selection *shippingSelection, delivery string) {
+				t.Helper()
+				returned, err := env.app.transition(ctx, shippingFinance(), id, "return")
+				if err != nil {
+					t.Fatal(err)
+				}
+				revision := Int(Obj(returned["order"])["return_revision"])
+				input, err := env.preparedInput(admin, shippingOrderInput(selection, delivery))
+				if err != nil {
+					t.Fatal(err)
+				}
+				edit := resubmission{Revision: revision, Input: input}
+				if selection != nil {
+					if _, err = env.app.resubmit(ctx, customer, id, edit); contractStatus(err) != 403 {
+						t.Fatal("customer selection accepted", err)
+					}
+				}
+				view, err := env.app.resubmit(ctx, admin, id, edit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if Obj(view["snapshot"])["shipping_proof"] != nil {
+					t.Fatal("private shipping proof exposed")
+				}
+			}
+			resubmit(shippingSelectionFixture(), "delivery")
+			switch mode {
+			case "change":
+				env.bridge.mutateAddress("7", func(entry *shippingAddressEntry) { entry.AddressVersion = "changed" })
+				selection := shippingSelectionFixture()
+				selection.AddressVersion = "changed"
+				resubmit(selection, "delivery")
+			case "clear":
+				resubmit(nil, "delivery")
+			case "pickup":
+				resubmit(nil, "pickup")
+			case "missing":
+				_, err = env.app.DB.Exec(`UPDATE orders SET snapshot=json_remove(snapshot,'$.shipping_proof') WHERE id=?`, id)
+			case "version":
+				_, err = env.app.DB.Exec(`UPDATE orders SET snapshot=json_set(snapshot,'$.shipping_address.address_version','wrong') WHERE id=?`, id)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			env = env.restart()
+			order, err := ReadOrder(ctx, env.app.DB, id, customer)
+			if err != nil || order["created_by"] != customer.Username || order["source"] != "customer" {
+				t.Fatal("ownership changed", err)
+			}
+			_, err = shippingFinanceApprove(env, id)
+			_, _, _, puts, saves := env.bridge.counts()
+			adds := len(shippingCatalogAdds(env))
+			if mode == "missing" || mode == "version" {
+				if contractStatus(err) != 403 || adds+puts+saves != 0 {
+					t.Fatal("invalid proof", err, adds, puts, saves)
+				}
+				return
+			}
+			want := 1
+			if mode == "clear" || mode == "pickup" {
+				want = 0
+			}
+			if err != nil || adds != 1 || puts != want || saves != want {
+				t.Fatal("approval", err, adds, puts, saves)
+			}
+		})
+	}
+}
+
 func TestShippingStaffSelectionPermission(t *testing.T) {
 	env := newShippingTestEnv(t)
 	customer := Identity{Username: "customer7", CustomerID: 7}

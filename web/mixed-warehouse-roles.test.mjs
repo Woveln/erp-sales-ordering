@@ -639,7 +639,7 @@ function createContractServer() {
       if (url.searchParams.get('kind') === 'products') {
         return send(200, Object.values(PRODUCTS).map(p => ({ id: String(p.id), label: p.name, detail: p.code })))
       }
-      return send(200, [{ id: 1, name: '禾川商贸（模拟）' }])
+      return send(200, [{ id: '1', label: '合成客户甲' }, { id: '2', label: '合成客户乙' }])
     }
     if (req.method === 'GET' && url.pathname === '/api/rebate-types') {
       return send(200, [])
@@ -660,6 +660,10 @@ function createContractServer() {
     if (req.method === 'GET' && url.pathname === '/api/orders/93/contract-preview') {
       return send(200, { contract: {}, local_policy_summary: { order_rebate_cents: 344 }, detail_status: [],
         pending_verification: [], contract_write_notes: ['智邦合同明细未映射合计返利列：请配置 rebate_total'] })
+    }
+    if (req.method === 'GET' && url.pathname === '/api/orders/94/contract-lookup') {
+      return send(200, { read_only: true, ownership: 'receipt_bound', number: 'SO-94',
+        shipping: orderViews.get(94).lookupShipping })
     }
     if (req.method === 'GET' && /^\/api\/orders\/\d+$/.test(url.pathname)) {
       const id = Number(url.pathname.split('/').pop())
@@ -1343,6 +1347,61 @@ test('直开合同不提交客户默认地址或旧草稿收货信息', async ()
     assert.deepEqual([body.shipping_selection, body.address, body.header.recipient, body.header.recipient_phone], [null, '', '', ''])
   } finally {
     editor.unmount()
+  }
+})
+
+test('员工从下拉切换客户后清空选址，切回也不恢复旧选择', async () => {
+  contractServer.setRole('staff')
+  contractServer.setShippingSelection(true)
+  const editor = mountEditor({ canReadStaffOptions: true })
+  const pick = async label => {
+    editor.findAll(node => node.props?.role === 'combobox')[0].props.onFocus()
+    const option = () => editor.findAll(node => node.props?.role === 'option' && textOf(node).includes(label))[0]
+    await editor.waitFor(option)
+    option().props.onClick()
+    await editor.flush()
+  }
+  const address = () => editor.findAll(node => node.type === 'input' && node.props.value === 'one')[0]
+  try {
+    await pick('合成客户甲')
+    await editor.waitFor(address)
+    address().props.onChange()
+    await editor.waitFor(() => address().props.checked)
+    await pick('合成客户乙')
+    assert.doesNotMatch(editor.text(), /合成收件甲/)
+    await editor.waitFor(() => editor.text().includes('未维护收货地址'))
+    await pick('合成客户甲')
+    await editor.waitFor(address)
+    assert.equal(address().props.checked, false)
+  } finally {
+    contractServer.setShippingSelection(false)
+    editor.unmount()
+  }
+})
+
+test('待审核订单只读回查地址相同不报差异，再次回查未确认仍保留冲突', async () => {
+  contractServer.setRole('staff')
+  contractServer.clearLog()
+  const view = {
+    order: { id: 94, number: 'SO-94', customer_id: 1, state: 'pending', shipping_status: 'conflict' },
+    can_manage_contract: true, lookupShipping: 'address_matches_only',
+    snapshot: { lines: [], header: baseHeader(), delivery_method: 'delivery', total_cents: 0 },
+  }
+  contractServer.setOrderView(94, view)
+  const detail = mountComponent(mainModule.OrderDetail, { id: 94, identity: { staff: true, can_lookup_contract: true } })
+  try {
+    await detail.waitFor(() => detail.text().includes('核对原合同'))
+    await detail.clickButton(/核对原合同/)
+    await detail.waitFor(() => detail.text().includes('回查地址一致，订单待审核'))
+    assert.match(detail.text(), /保存结果仍未确认/)
+    assert.doesNotMatch(detail.text(), /存在差异|收货地址冲突/)
+    contractServer.setOrderView(94, { ...view, lookupShipping: 'unconfirmed' })
+    await detail.clickButton(/核对原合同/)
+    await detail.waitFor(() => detail.text().includes('创建回执已核对') && detail.text().includes('收货地址冲突'))
+    assert.doesNotMatch(detail.text(), /回查地址一致/)
+    assert.equal(contractServer.log.filter(entry => entry.method !== 'GET').length, 0)
+  } finally {
+    detail.unmount()
   }
 })
 

@@ -116,6 +116,7 @@ func viewerSnapshot(snapshot Object, user Identity) Object {
 	view := maps.Clone(snapshot)
 	delete(view, "contract_remark")
 	delete(view, "shipping_address")
+	delete(view, "shipping_proof")
 	delete(view, "zhibang_customer_id")
 	delete(view, "contract_customer_source")
 	if !user.Staff() {

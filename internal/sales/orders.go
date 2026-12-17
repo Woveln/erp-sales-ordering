@@ -275,6 +275,9 @@ func (app *App) createOrderAttempt(ctx context.Context, user Identity, input ord
 	if err != nil {
 		return nil, err
 	}
+	if err = freezeShippingPermission(snapshot, user, id, input.CustomerID, 0); err != nil {
+		return nil, err
+	}
 	var prepared *preparedDirect
 	if direct {
 		if service, ok := app.Contract.(*contractService); ok {
