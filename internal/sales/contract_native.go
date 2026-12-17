@@ -1220,7 +1220,9 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 	if ordinary && priceSt == FieldStateZero && !hasNet && !hasTaxed {
 		addBlock("row_amount_missing", "money1", "智邦合同零价明细缺少行金额，请人工核对")
 	}
-	paired := ordinary && hasNet && hasTaxed && intent.Header.DiscountCents == 0 && discSt == FieldStateZero && (obs.PriceCents > 0 || priceSt == FieldStateZero) && obs.QuantityHundredths%100*(obs.PriceCents%100)%100 == 0
+	paired := ordinary && hasNet && hasTaxed && discSt == FieldStateZero &&
+		(priceSt == FieldStateZero || intent.Header.DiscountCents == 0 && obs.PriceCents > 0) &&
+		obs.QuantityHundredths%100*(obs.PriceCents%100)%100 == 0
 	if paired {
 		if before, present := row["priceAfterTaxPre"]; present {
 			price, state := parseExactFixed(before, 2)

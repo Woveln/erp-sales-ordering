@@ -327,6 +327,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           Unit: upgradeDetailIsOn ? upgradedUnitId(line.productUnitName) : line.productUnitName,
           UnitName: line.productUnitName, num1: line.Num,
           priceAfterTax: line.Price, concessions: String(Concessions),
+          ...(line.Price === 0 && Concessions === 0 ? { money1: '0.00', moneyAfterTax: '0.00' } : {}),
           ...(Points === undefined ? {} : { Jf: String(Points) }),
           taxRate: line.TaxRate, isTax: line.IsTax,
           IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',
