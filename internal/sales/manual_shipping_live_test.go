@@ -1,3 +1,5 @@
+//go:build manualbridge
+
 package sales
 
 import (
@@ -29,11 +31,16 @@ func (policy afterAddPolicy) Resolve(ctx context.Context, tx *sql.Tx, customer i
 func TestManualShippingDefaultBridge(t *testing.T) {
 	root := os.Getenv("SALES_MANUAL_BRIDGE_FIXTURE")
 	if root == "" {
-		t.Skip("需要独立的本地 Bridge 合成环境")
+		t.Fatal("请设置 SALES_MANUAL_BRIDGE_FIXTURE 指向独立的本地 Bridge 合成环境")
 	}
-	for _, mode := range []string{"direct", "finance"} {
+	for _, mode := range []string{"direct", "finance", "direct-omit-4090", "finance-omit-4090"} {
 		t.Run(mode, func(t *testing.T) {
 			command := exec.Command("python3", "-B", "tools/shipping-loopback/manual_address.py", "./zhibang-bridge", "--serve")
+			omit := strings.HasSuffix(mode, "-omit-4090")
+			direct := strings.HasPrefix(mode, "direct")
+			if omit {
+				command.Args = append(command.Args, "--omit-4090")
+			}
 			command.Dir = root
 			output, err := command.StdoutPipe()
 			if err != nil {
@@ -97,15 +104,25 @@ func TestManualShippingDefaultBridge(t *testing.T) {
 			}
 			input.Expected = viewerSnapshot(snapshot, owner)
 			t.Logf("freight=%d rebate=%d amount=%d", Int(snapshot["freight_cents"]), Int(snapshot["rebate_cents"]), Int(snapshot["total_cents"]))
-			view, err := app.createOrder(ctx, owner, input, mode == "direct")
-			if err != nil {
-				t.Fatal("create", err)
-			}
-			if mode == "finance" {
-				view, err = app.transition(ctx, shippingFinance(), input.RequestID, "approve")
+			view, err := app.createOrder(ctx, owner, input, direct)
+			if !direct {
 				if err != nil {
-					t.Fatal("approve", err)
+					t.Fatal("create", err)
 				}
+				view, err = app.transition(ctx, shippingFinance(), input.RequestID, "approve")
+			}
+			if omit {
+				var reason string
+				if err == nil || db.QueryRow(`SELECT conflict_reason FROM contract_claims WHERE order_id=?`, input.RequestID).Scan(&reason) != nil || reason != "freight_unconfirmed" {
+					t.Fatalf("missing 4090 did not freeze: %s", reason)
+				}
+				if adds.Load() != 1 || details.Load() != 0 || reads.Load() != 0 || writes.Load() != 0 {
+					t.Fatal("unexpected side effects without 4090")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(mode, err)
 			}
 			if adds.Load() != 1 || details.Load() != 1 || reads.Load() != 2 || writes.Load() != 1 || view["shipping_after_add"] != "verified" {
 				t.Fatal("missing verified write")
