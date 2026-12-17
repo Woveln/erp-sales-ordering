@@ -244,6 +244,8 @@ function useResource(path, refreshKey = 0, timeoutMs = 0, options = {}) {
   return { value: resolvedKey === requestKey ? value : null, error, refresh: () => setVersion(v => v + 1) }
 }
 
+const shippingReadOnly = true
+
 function emptyShippingState(historical = null) {
   return {
     customerId: '', phase: 'idle', addresses: [], selection: null, invalidSelection: false,
@@ -261,11 +263,14 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const rebateTypes = useResource(customerId ? null : '/rebate-types').value ?? []
   const copyFrom = returned ?? repeated
   const draft = draftEntry?.draft
-  const initialShippingSaved = savedShippingSelectionState(
+  const initialShippingSaved = shippingReadOnly ? { selection: null, invalid: false, explicitBlank: true } : savedShippingSelectionState(
     draft ? { shipping_selection: draft.shipping_selection, shipping_address: draft.shipping_address } : null,
     copyFrom?.snapshot,
   )
   const initialShippingHistorical = historicalShippingAddress(copyFrom?.snapshot, draft)
+  const [oldDraftAddress, setOldDraftAddress] = useState(() => Boolean(shippingReadOnly && draft &&
+    (draft.shipping_selection || draft.shipping_address || initialShippingHistorical)))
+  const draftAddressWarning = '旧草稿含收货信息。重新保存会清除这些信息，提交也不会带入。请先记录并交由经办人在智邦手工核对和设置。'
   const initialShippingMode = draft || returned ? 'restore' : repeated ? 'repeated' : 'new'
   const [customer, setCustomer] = useState(() => {
     if (draft?.customer_id) return { id: String(draft.customer_id), label: draft.customer_name }
@@ -533,7 +538,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         return
       }
       const latest = shippingRef.current
-      const clickedBlank = latest.explicitBlank
+      const clickedBlank = shippingReadOnly || latest.explicitBlank
       let resolved
       if (clickedBlank) {
         resolved = { selection: null, invalid: false, conflict: false, notice: '', tone: '' }
@@ -735,11 +740,11 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     invalidSelection: shipping.invalidSelection,
     writeDisabled: shipping.writeEnabled === false,
   })
-  const shippingBlockReason = shippingSubmitBlock || shippingUiState.blockReason
+  const shippingBlockReason = shippingReadOnly ? '' : shippingSubmitBlock || shippingUiState.blockReason
   const shippingDisplayState = shippingSubmitBlock
     ? { ...shippingUiState, notice: shippingSubmitBlock, tone: 'error' }
     : shippingUiState
-  const shippingBody = shippingSelectionBody(delivery, shipping.selection, shippingRow)
+  const shippingBody = shippingSelectionBody(delivery && !shippingReadOnly, shipping.selection, shippingRow)
   // 列表可用时送货必选物流公司；列表降级/加载中不阻断，值不在档案内则要求重选。
   const logisticsState = logisticsSelection({
     value: logisticsCompany, options: logistics.options,
@@ -1094,6 +1099,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       return
     }
     if (shippingBlockReason) { setError(shippingBlockReason); return }
+    if (oldDraftAddress && !window.confirm(draftAddressWarning + '确认无地址提交？')) return
     setBusy(true)
     setError('')
     setSubmitNotice('')
@@ -1208,12 +1214,13 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     finally { setBusy(false) }
   }
   async function saveDraft() {
+    if (oldDraftAddress && !window.confirm(draftAddressWarning + '确认清除并保存？')) return
     if (discount.error || freightError || outboundError) { setError(discount.error || freightError || outboundError); return }
     setBusy(true)
     setError('')
     setDraftSaved('')
     try {
-      const staleHistory = delivery && !shippingRow && (shipping.selection || shipping.invalidSelection)
+      const staleHistory = !shippingReadOnly && delivery && !shippingRow && (shipping.selection || shipping.invalidSelection)
         ? shipping.historical : null
       const draftHeader = {
         ...headerInput(),
@@ -1226,7 +1233,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         customer_id: customer ? Number(customer.id) : null, customer_name: customer?.label ?? '',
         address: delivery ? (shippingBody.address || staleHistory?.address || '') : '',
         delivery_method: deliveryMethod || null,
-        shipping_selection: delivery ? normalizeShippingSelection(shipping.selection) : null,
+        shipping_selection: shippingBody.shipping_selection ?? null,
         freight_mode: freightMode || null,
         logistics_company: delivery ? logisticsCompany.trim() || null : null, remark,
           items: items.map(item => ({ ...salesItemInput(item, businessTypeConfig),
@@ -1235,6 +1242,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         manual_terms: manualInput(),
       } }, 'PUT')
       setDraftRef({ id: saved.id, revision: saved.revision })
+      setOldDraftAddress(false)
       setDraftSaved('草稿已保存')
       onDirtyChange?.(false)
       onDraftChanged?.()
@@ -1325,8 +1333,11 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
             <option value="">未选择</option>
             {freightModes.map(mode => <option key={mode} value={mode}>{mode}</option>)}
           </select></label>
+          {oldDraftAddress && <p className="wide-field error" role="alert">{draftAddressWarning}</p>}
           {delivery && (selectedId ? <ShippingAddressPicker
-            addresses={shipping.addresses}
+            readOnly={shippingReadOnly}
+            customerView={Boolean(customerId)}
+            addresses={shipping.customerId === shippingCustomerKey(selectedId) ? shipping.addresses : []}
             selection={shipping.selection}
             status={shippingDisplayState}
             loading={shipping.phase === 'loading'}
@@ -1338,7 +1349,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
             onSelect={chooseShippingAddress}
             onClear={clearShippingSelection}
             onRetry={retryShipping}
-          /> : <div className="wide-field muted">选择订货客户后可选择客户收货地址，也可留空下单。</div>)}
+          /> : <div className="wide-field muted">选择订货客户后可按权限查看收货地址。</div>)}
           {!customerId && profile.error && <div className="wide-field error" role="alert">
             客户详情读取失败。{profile.error} <button className="text-button" onClick={profile.refresh}>重试</button>
           </div>}

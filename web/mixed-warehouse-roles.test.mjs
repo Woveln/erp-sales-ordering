@@ -284,6 +284,7 @@ function mountComponent(Component, props) {
   render()
   return {
     get tree() { return tree },
+    updateProps(next) { Object.assign(props, next); render() },
     text: () => textOf(tree),
     findAll: (pred, rootNode = tree) => findAll(rootNode, pred),
     findButton,
@@ -612,6 +613,16 @@ function createContractServer() {
     if (req.method === 'GET' && url.pathname === '/api/invoice-options') {
       return send(200, { options: [{ name: '专票 13%', rate: 13 }] })
     }
+    if (req.method === 'POST' && url.pathname === '/api/sales-contracts') {
+      return send(200, { order: { id: 91, number: 'SO-DEMO-91' } })
+    }
+    if (req.method === 'GET' && url.pathname.endsWith('/shipping-addresses')) {
+      const customer_id = url.pathname.split('/')[3]
+      if (customer_id === '3') return send(403, { error: '无权读取' })
+      return send(200, { ok: true, customer_id, shipping_write_enabled: true,
+        addresses: customer_id === '1' ? [{ address_id: 'one', address_version: '1', is_default: true,
+          recipient: '合成收件甲', address: '合成路', mobile: '13800000000', phone: null, postal_code: '000000' }] : [] })
+    }
     if (req.method === 'GET' && (url.pathname === '/api/customers' || url.pathname.startsWith('/api/customers/'))) {
       const record = { id: 1, name: '禾川商贸（模拟）', address: '杭州模拟地址 1 号' }
       return send(200, url.pathname === '/api/customers' ? [record] : record)
@@ -936,6 +947,8 @@ test('客户混仓 5+5 A/B 试算即提示、取消保留原出库、确认仅�
     await editor.waitFor(() => savedOrder !== null)
     const orderReq = contractServer.log.find(e => e.method === 'POST' && e.path === '/api/orders')
     assert.ok(orderReq, 'POST /api/orders should be sent')
+    assert.equal(orderReq.body.shipping_selection, null)
+    assert.equal(orderReq.body.address, '')
     assert.ok(orderReq.body.expected.lines.every(line => line.contract_detail === undefined), 'customer expected has no contract_detail')
     assert.ok(orderReq.body.expected.lines.filter(l => l.gift).every(line => line.row_key.startsWith('auto-gift-') && line.note === '搭赠'))
     assert.equal(savedOrder.order.state, 'pending')
@@ -1234,6 +1247,47 @@ test('员工 A/B 指定赠品 D 后保持同行键换仓成 A/C：立即失效 D
   }
 })
 
+test('直开合同不提交客户默认地址或旧草稿收货信息', async () => {
+  contractServer.setRole('staff')
+  contractServer.clearLog()
+  let saved = null
+  const editor = mountEditor({
+    canSubmitContract: true, canReadStaffOptions: true, username: 'admin',
+    onSaved: value => { saved = value },
+    draftEntry: { id: '22222222-2222-4222-8222-222222222222', revision: 1, draft: {
+      customer_id: 1, customer_name: '合成客户', delivery_method: 'delivery', logistics_company: '顺丰物流',
+      header: { ...baseHeader(), recipient: '旧收件人', recipient_phone: '123456' }, address: '旧地址',
+      items: [{ row_key: 'r1', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10,
+        unit: '箱', quantity: 10, business_type: '正常', warehouse: 'A仓' }],
+    } },
+  })
+  try {
+    await editor.waitFor(() => editor.text().includes('合成收件甲') && !editor.findButton(/开单并生成智邦合同/)[0].props.disabled)
+    await editor.clickButton(/开单并生成智邦合同/)
+    await editor.waitFor(() => saved !== null)
+    const { body } = contractServer.log.find(entry => entry.path === '/api/sales-contracts')
+    assert.deepEqual([body.shipping_selection, body.address, body.header.recipient, body.header.recipient_phone], [null, '', '', ''])
+  } finally {
+    editor.unmount()
+  }
+})
+
+test('切换客户时只读默认地址不带入空列表或无权客户', async () => {
+  contractServer.setRole('customer')
+  const editor = mountEditor({ customerId: 1 })
+  try {
+    await editor.waitFor(() => editor.text().includes('合成收件甲'))
+    editor.updateProps({ customerId: 2 })
+    assert.doesNotMatch(editor.text(), /合成收件甲/)
+    await editor.waitFor(() => editor.text().includes('暂无收货地址'))
+    editor.updateProps({ customerId: 3 })
+    await editor.waitFor(() => editor.text().includes('无权读取'))
+    assert.doesNotMatch(editor.text(), /合成收件甲/)
+  } finally {
+    editor.unmount()
+  }
+})
+
 test('员工三字段全空归属草稿恢复后单次试算 200 立即退出计算中，可继续提交与存草稿（不发仅空条款）', async () => {
   contractServer.setRole('staff')
   contractServer.clearLog()
@@ -1244,6 +1298,7 @@ test('员工三字段全空归属草稿恢复后单次试算 200 立即退出计
       id: '11111111-1111-4111-8111-111111111111',
       revision: 1,
       draft: {
+        shipping_selection: { address_id: 'old', address_version: '1' },
         customer_id: 1,
         customer_name: '禾川商贸（模拟）',
         header: baseHeader(),
@@ -1275,6 +1330,17 @@ test('员工三字段全空归属草稿恢复后单次试算 200 立即退出计
     const quotes = contractServer.log.filter(e => e.path === '/api/quote')
     assert.equal(quotes.length, 1, 'should settle on single 200 quote without looping or getting stuck')
     assert.equal(quotes[0].body.manual_terms, undefined, 'empty-only gift_details must not be sent')
+    assert.equal(quotes[0].body.shipping_selection, null)
+    assert.match(editor.text(), /旧草稿含收货信息/)
+    const originalConfirm = window.confirm
+    try {
+      window.confirm = () => false
+      await editor.clickButton(/保存草稿/)
+      await editor.clickButton(/提交审核/)
+      assert.equal(contractServer.log.some(e => e.method === 'PUT' || e.path === '/api/orders'), false)
+    } finally {
+      window.confirm = originalConfirm
+    }
     assert.doesNotMatch(editor.text(), /正在根据当前开单内容更新价格与搭赠/)
     assert.doesNotMatch(editor.text(), /计算中/)
     assert.match(editor.text(), /¥100\.00/)
@@ -1283,6 +1349,9 @@ test('员工三字段全空归属草稿恢复后单次试算 200 立即退出计
     await editor.waitFor(() => editor.text().includes('草稿已保存'))
     const putDraft = contractServer.log.find(e => e.method === 'PUT' && e.path.startsWith('/api/order-drafts/'))
     assert.equal(putDraft.body.draft.manual_terms, undefined)
+    assert.equal(putDraft.body.draft.shipping_selection, null)
+    assert.equal(putDraft.body.draft.address, '')
+    assert.doesNotMatch(editor.text(), /旧草稿含收货信息/)
 
     await editor.clickButton(/提交审核/)
     await editor.waitFor(() => saved !== null)

@@ -84,7 +84,8 @@
   background: var(--surface);
   cursor: pointer;
 }
-.shipping-address-option:hover { border-color: var(--accent); }
+div.shipping-address-option { cursor: text; }
+label.shipping-address-option:hover { border-color: var(--accent); }
 .shipping-address-option.is-selected { border-color: var(--accent); background: var(--accent-light); }
 .shipping-address-option > input { flex: none; margin-block-start: 0.1875rem; }
 .shipping-address-body { display: grid; gap: 0.25rem; min-inline-size: 0; }

@@ -2651,6 +2651,19 @@ test('客户退回订单包含权限外手工成交条件时明确提示管理�
   assert.match(html, /<button class="button primary" disabled=""/)
 })
 
+test('只读地址即使可写也没有选择入口，重读和失败不显示上一客户地址', () => {
+  const render = props => ui.renderShippingAddressPicker({ readOnly: true, writeEnabled: true, ...props })
+  const html = render({ selection: { address_id: 'old' } })
+  assert.match(html, /经办人在智邦手工核对和设置/)
+  assert.match(html, /合成收件人甲/)
+  assert.doesNotMatch(html, /radio|改用留空|本单已选/)
+  assert.match(render({ addresses: [] }), /暂无收货地址/)
+  assert.doesNotMatch(render({ loading: true }), /合成收件人/)
+  const denied = render({ error: '无权读取' })
+  assert.match(denied, /无权读取.*重新读取地址/)
+  assert.doesNotMatch(denied, /合成收件人/)
+})
+
 test('收货地址选择器展示真实联系信息、三态默认和可留空入口', () => {
   const html = ui.renderShippingAddressPicker({ status: { state: 'optional' } })
   assert.match(html, /不使用客户地址（留空）/)
@@ -2682,7 +2695,7 @@ test('收货地址只读能力与历史信息提示不暗示自动写入', () =>
   })
   assert.match(readOnly, /当前仅可读取客户地址，暂不能自动写入智邦合同/)
   assert.match(readOnly, /可留空开单/)
-  assert.match(readOnly, /稍后在智邦合同修改中补录/)
+  assert.match(readOnly, /请经办人在智邦手工核对和设置/)
 
   const selected = ui.renderShippingAddressPicker({
     writeEnabled: false,
@@ -2770,5 +2783,6 @@ test('订单列表和详情接入收货状态、只读核对及防重复新增�
   assert.match(source, /const canDeleteOrder = can_delete && !shippingContractCreated/)
   assert.match(source, /cache: 'no-store'/)
   assert.match(source, /shipping_selection: shippingBody\.shipping_selection \?\? null/)
-  assert.match(source, /shipping_selection: delivery \? normalizeShippingSelection\(shipping\.selection\) : null/)
+  assert.equal(source.match(/shipping_selection: shippingBody\.shipping_selection \?\? null/g).length, 2)
+  assert.equal(source.match(/oldDraftAddress && !window\.confirm/g).length, 2)
 })

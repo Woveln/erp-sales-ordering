@@ -508,7 +508,7 @@ test('能力不可用与 409 state_conflict 分开识别，不误报审批锁定
   const text = shippingWriteUnavailableText()
   assert.match(text, /暂不能自动写入/)
   assert.match(text, /留空/)
-  assert.match(text, /稍后在智邦合同修改中补录/)
+  assert.match(text, /请经办人在智邦手工核对和设置/)
   assert.doesNotMatch(text, /锁定|反审|重新提交/)
   const serviceText = shippingAddressServiceUnavailableText()
   assert.match(serviceText, /留空|保留原单/)

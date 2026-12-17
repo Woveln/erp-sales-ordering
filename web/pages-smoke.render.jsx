@@ -53,9 +53,9 @@ const shippingSampleAddresses = [
 ]
 
 export function renderShippingAddressPicker({ addresses = shippingSampleAddresses, selection = null,
-  writeEnabled = true, status = {}, historical = null } = {}) {
+  writeEnabled = true, status = {}, historical = null, ...props } = {}) {
   return renderToString(<ShippingAddressPicker addresses={addresses} selection={selection}
-    status={status} writeEnabled={writeEnabled} historical={historical} />)
+    status={status} writeEnabled={writeEnabled} historical={historical} {...props} />)
 }
 
 export function renderShippingStatusPanel({ view, staff = true, orderNumber = 'SO-SHIP-0001', busy = false } = {}) {

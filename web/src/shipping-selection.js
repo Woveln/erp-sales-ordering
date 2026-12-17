@@ -1,6 +1,6 @@
 const REQUIRED_FIELDS = ['address_id', 'address_version', 'is_default', 'recipient', 'mobile', 'phone', 'address', 'postal_code']
 const TEXT_FIELDS = ['recipient', 'mobile', 'phone', 'address', 'postal_code']
-const READ_ONLY_NOTICE = '当前仅可读取客户地址，暂不能自动写入智邦合同；请留空下单，稍后在智邦合同修改中补录收货地址，或待设址能力启用后再选。'
+const READ_ONLY_NOTICE = '当前仅可读取客户地址，暂不能自动写入智邦合同；请留空下单，请经办人在智邦手工核对和设置收货地址，或待设址能力启用后再选。'
 
 function own(object, key) {
   return Object.prototype.hasOwnProperty.call(object, key)
@@ -322,7 +322,7 @@ export function shippingSelectionState({
       }
     }
     if (loaded && addresses.length === 0) {
-      const text = notice || '该客户在智邦未维护收货地址，可留空下单，后续可在智邦合同修改中补录'
+      const text = notice || '该客户在智邦未维护收货地址，可留空下单，请经办人在智邦手工核对和设置'
       return {
         state: 'empty', row: null, selected: false, required: false,
         blockReason: '', notice: text, tone: tone || 'hint',
@@ -331,7 +331,7 @@ export function shippingSelectionState({
     if (explicitBlank) {
       const text = writeDisabled && addresses.length > 0
         ? READ_ONLY_NOTICE
-        : notice || '未选择收货地址，本单收货地址将留空；不会写入或清除智邦合同地址，后续可在智邦合同修改中补录。'
+        : notice || '未选择收货地址，本单收货地址将留空；不会写入或清除智邦合同地址，请经办人在智邦手工核对和设置。'
       return {
         state: 'optional', row: null, selected: false, required: false,
         blockReason: '', notice: text, tone: tone || 'hint',
@@ -340,7 +340,7 @@ export function shippingSelectionState({
     if (loaded) {
       const text = writeDisabled && addresses.length > 0
         ? READ_ONLY_NOTICE
-        : notice || '未选择收货地址，本单收货地址将留空；不会写入或清除智邦合同地址，后续可在智邦合同修改中补录。'
+        : notice || '未选择收货地址，本单收货地址将留空；不会写入或清除智邦合同地址，请经办人在智邦手工核对和设置。'
       return {
         state: 'optional', row: null, selected: false, required: false,
         blockReason: '', notice: text, tone: tone || 'hint',
@@ -402,7 +402,7 @@ export function shippingAddressLoadError(error) {
     return { kind: 'auth', message: '登录状态已失效，请重新登录后再读取收货地址，或留空下单。' }
   }
   if (status === 403) {
-    return { kind: 'forbidden', message: '当前账号无权读取该客户的收货地址，可留空下单；如需选择请联系业务员或管理员。' }
+    return { kind: 'forbidden', message: '当前账号无权读取该客户的收货地址，可留空下单；如需核对请联系业务员或管理员。' }
   }
   if (status === 404) {
     return { kind: 'not_found', message: '未找到该客户或无权查看其收货地址，可留空下单。' }
@@ -562,7 +562,7 @@ export function shippingStatusMeta(view, { staff = false } = {}) {
         detail: staff
           ? (historical
             ? '本单为历史收货信息或未关联客户地址，不会自动补写、修改或清除智邦合同地址。'
-            : '本单未选择客户收货地址；不会自动回填客户档案地址，也不会写入或清除智邦合同地址。')
+            : '本单未选择客户收货地址，不会写入或清除智邦合同地址。送货请经办人在智邦手工核对和设置。')
           : (historical ? '本单使用历史收货信息，如需调整请联系业务员。' : '本单未选择收货地址，如需补充请联系业务员。'),
         tone: 'neutral', reason, canReconcile: false,
       }
@@ -638,7 +638,7 @@ export function shippingAddressServiceUnavailable(error) {
 }
 
 export function shippingWriteUnavailableText() {
-  return '当前暂不能自动写入智邦合同收货地址（设址能力未启用或不可用）。请改用留空开单，已保留当前地址选择；稍后在智邦合同修改中补录收货地址，或待设址能力启用后再选。'
+  return '当前暂不能自动写入智邦合同收货地址（设址能力未启用或不可用）。请改用留空开单，已保留当前地址选择；请经办人在智邦手工核对和设置收货地址，或待设址能力启用后再选。'
 }
 
 export function shippingAddressServiceUnavailableText() {
@@ -659,11 +659,11 @@ export function shippingSubmissionErrorText(error) {
     return '所选收货地址已变化，请按原单号核对；退回后重新选择或明确留空提交，不要重复建单。'
   }
   if (['shipping_write_disabled', 'shipping_address_write_disabled', 'shipping_write_unavailable'].includes(code)) {
-    return '当前未启用收货地址自动设址，请清除收货地址并留空提交，或在智邦合同修改中补录；不要重复建单。'
+    return '当前未启用收货地址自动设址，请清除收货地址并留空提交，请经办人在智邦手工核对和设置；不要重复建单。'
   }
   if (['shipping_address_unavailable', 'shipping_addresses_unavailable', 'feature_disabled',
     'not_configured', 'config_error'].includes(code)) {
-    return '暂时无法核对收货地址（功能未启用或配置不可用）。请稍后重试；如仍未恢复，请清除收货地址并留空提交，或在智邦合同修改中补录；不要重复建单。'
+    return '暂时无法核对收货地址（功能未启用或配置不可用）。请稍后重试；如仍未恢复，请清除收货地址并留空提交，请经办人在智邦手工核对和设置；不要重复建单。'
   }
   if (['upstream_duplicate', 'shipping_contract_pending_verification', 'contract_locked', 'set_unknown', 'set_failed'].includes(code)) {
     return '智邦合同提交结果暂待核对，请先到订单列表或原单详情查看，不要重复提交或重新建单。'
