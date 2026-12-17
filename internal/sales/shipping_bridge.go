@@ -132,7 +132,7 @@ func (failure *shippingBridgeError) Error() string {
 }
 
 type shippingClient struct {
-	isolatedWriteProof func(Object) bool
+	isolatedWriteProof func(context.Context, Object) bool
 	app                *App
 	catalog            *catalogService
 	base               string
@@ -470,7 +470,7 @@ func (client *shippingClient) capabilities(ctx context.Context) (shippingCapabil
 	if !readOK || !writeOK || !read && write {
 		return shippingCapabilities{}, &shippingBridgeError{Kind: "unavailable", Code: "shipping_address_unavailable", HTTPStatus: status}
 	}
-	write = write && client.isolatedWriteProof != nil && shippingLoopbackBase(client.configuredBase()) && client.isolatedWriteProof(features)
+	write = write && client.isolatedWriteProof != nil && shippingLoopbackBase(client.configuredBase()) && client.isolatedWriteProof(ctx, caps)
 	return shippingCapabilities{ReadEnabled: read, WriteEnabled: write}, nil
 }
 

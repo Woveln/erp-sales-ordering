@@ -52,7 +52,7 @@ import { isPolicySchemaConflict, isPolicyWriteRequest, policySchemaConflictMessa
 import { ShippingAddressPicker, ShippingStatusPanel, ShippingStatusText } from './shipping-address.jsx'
 import {
   historicalShippingAddress, matchShippingSelection, normalizeShippingAddresses, shippingDeadline,
-  normalizeShippingSelection, resolveInitialShippingSelection, savedShippingSelectionState,
+  normalizeShippingSelection, resolveInitialShippingSelection,
   shippingAddressChanged, shippingAddressLoadError, shippingAddressServiceUnavailable,
   shippingAddressServiceUnavailableText, shippingAddressesPath, shippingCustomerKey,
   shippingReconcileErrorText, shippingReconcileInput, shippingReconcilePath, shippingReconcileResultText,
@@ -244,8 +244,6 @@ function useResource(path, refreshKey = 0, timeoutMs = 0, options = {}) {
   return { value: resolvedKey === requestKey ? value : null, error, refresh: () => setVersion(v => v + 1) }
 }
 
-const shippingReadOnly = true
-
 function emptyShippingState(historical = null) {
   return {
     customerId: '', phase: 'idle', addresses: [], selection: null, invalidSelection: false,
@@ -263,12 +261,9 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const rebateTypes = useResource(customerId ? null : '/rebate-types').value ?? []
   const copyFrom = returned ?? repeated
   const draft = draftEntry?.draft
-  const initialShippingSaved = shippingReadOnly ? { selection: null, invalid: false, explicitBlank: true } : savedShippingSelectionState(
-    draft ? { shipping_selection: draft.shipping_selection, shipping_address: draft.shipping_address } : null,
-    copyFrom?.snapshot,
-  )
+  const initialShippingSaved = { selection: null, invalid: false, explicitBlank: true }
   const initialShippingHistorical = historicalShippingAddress(copyFrom?.snapshot, draft)
-  const [oldDraftAddress, setOldDraftAddress] = useState(() => Boolean(shippingReadOnly && draft &&
+  const [oldDraftAddress, setOldDraftAddress] = useState(() => Boolean(draft &&
     (draft.shipping_selection || draft.shipping_address || initialShippingHistorical)))
   const draftAddressWarning = '旧草稿含收货信息。重新保存会清除这些信息，提交也不会带入。请先记录并交由经办人在智邦手工核对和设置。'
   const initialShippingMode = draft || returned ? 'restore' : repeated ? 'repeated' : 'new'
@@ -538,7 +533,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         return
       }
       const latest = shippingRef.current
-      const clickedBlank = shippingReadOnly || latest.explicitBlank
+      const selectable = !customerId && normalized.writeEnabled && raw.shipping_selection_enabled === true
+      const clickedBlank = !selectable || latest.explicitBlank
       let resolved
       if (clickedBlank) {
         resolved = { selection: null, invalid: false, conflict: false, notice: '', tone: '' }
@@ -573,7 +569,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       } else {
         resolved = resolveInitialShippingSelection({
           mode, addresses: normalized.addresses, saved, invalidSelection: invalidSaved,
-          allowAutoSelect: normalized.writeEnabled,
+          allowAutoSelect: false,
         })
       }
       commitShipping({
@@ -588,7 +584,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         notice: resolved.notice ?? '',
         tone: resolved.tone ?? '',
         loaded: true,
-        writeEnabled: normalized.writeEnabled,
+        writeEnabled: selectable,
       })
       shippingContext.current = {
         mode: 'refresh', saved: null, invalidSaved: false,
@@ -725,6 +721,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     shippingAbort.current?.abort()
   }, [])
 
+  const shippingReadOnly = Boolean(customerId) || shipping.writeEnabled !== true || shipping.customerId !== shippingCustomerKey(selectedId)
   const shippingRow = delivery ? matchShippingSelection(shipping.addresses, shipping.selection) : null
   const shippingUiState = shippingSelectionState({
     delivery,

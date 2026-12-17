@@ -741,7 +741,7 @@ type shippingTestEnv struct {
 	closeOnce sync.Once
 }
 
-func simulatedShippingProof(Object) bool { return true }
+func simulatedShippingProof(context.Context, Object) bool { return true }
 
 func newShippingTestEnv(t *testing.T) *shippingTestEnv {
 	t.Helper()
@@ -916,7 +916,7 @@ func TestShippingLegacyDualFlagsReadOnly(t *testing.T) {
 		prepared := shippingPreparedDirect(t, env, shippingSelectionFixture(), "delivery")
 		env.ship.isolatedWriteProof = nil
 		if isolated {
-			env.ship.isolatedWriteProof = func(Object) bool { return false }
+			env.ship.isolatedWriteProof = func(context.Context, Object) bool { return false }
 		}
 		writer, err := shippingList(env, shippingOwner(), "7")
 		var response Object

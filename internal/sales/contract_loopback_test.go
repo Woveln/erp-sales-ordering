@@ -3,8 +3,11 @@
 package sales
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +15,178 @@ import (
 	"testing"
 	"time"
 )
+
+func TestShippingLoopbackManifest(t *testing.T) {
+	path := os.Getenv("SALES_CONTRACT_LOOPBACK_MANIFEST")
+	if path == "" || os.Getenv("SALES_TEST_SHIPPING_LOOPBACK") != "1" {
+		t.Skip("需要独立的收货地址模拟器")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := decodeStrictEnvelopeJSONObject(raw)
+	if err != nil {
+		t.Fatal("invalid manifest")
+	}
+	app := &App{Mode: "zhibang"}
+	catalog := &catalogService{app: app, client: catalogClient(), origin: Str(manifest["bridge"]), bearer: Str(manifest["token"])}
+	catalog.switchSource(catalog.origin)
+	app.Catalog = catalog
+	service := &contractService{app: app}
+	if err := configureContractLoopback(service); err != nil {
+		t.Fatal(err)
+	}
+	client := app.shippingClient()
+	ctx := t.Context()
+	caps, err := client.capabilities(ctx)
+	if err != nil || !caps.WriteEnabled {
+		t.Fatal("missing loopback proof", err)
+	}
+	entries, err := client.addresses(ctx, "7")
+	if err != nil || len(entries) != 2 {
+		t.Fatal("customer list mismatch", err)
+	}
+	before, err := client.contractShipping(ctx, "48", "7")
+	if err != nil || !before.Null || before.ContractVersion == "" {
+		t.Fatal("fresh simulator required", err)
+	}
+	put := func(version string, entry shippingAddressEntry) (contractShippingRead, error) {
+		return client.setContractShipping(ctx, "48", "7", version, shippingSelection{AddressID: entry.AddressID, AddressVersion: entry.AddressVersion}, nil)
+	}
+	saved, err := put(before.ContractVersion, entries[0])
+	if err != nil || saved.ContractVersion == "" || saved.ContractVersion == before.ContractVersion {
+		t.Fatal("save failed", err)
+	}
+	verify := func() {
+		read, err := client.contractShipping(ctx, "48", "7")
+		if err != nil || read.ContractVersion != saved.ContractVersion || !shippingFiveEqual(read.Fields, shippingFieldsFromAddress(entries[0])) {
+			t.Fatal("independent read mismatch", err)
+		}
+	}
+	verify()
+	_, err = put(saved.ContractVersion, entries[1])
+	var failure *shippingBridgeError
+	if !errors.As(err, &failure) || failure.HTTPStatus != 409 || failure.Code != "address_conflict" {
+		t.Fatal("expected address conflict", err)
+	}
+	verify()
+}
+
+func TestShippingLoopbackDirect(t *testing.T)  { testShippingLoopbackOrder(t, true, false) }
+func TestShippingLoopbackFinance(t *testing.T) { testShippingLoopbackOrder(t, false, false) }
+func TestShippingLoopbackRestart(t *testing.T) { testShippingLoopbackOrder(t, true, true) }
+
+func testShippingLoopbackOrder(t *testing.T, direct, timeout bool) {
+	path := os.Getenv("SALES_CONTRACT_LOOPBACK_MANIFEST")
+	if path == "" || os.Getenv("SALES_TEST_SHIPPING_LOOPBACK") != "1" {
+		t.Skip("需要独立的收货地址模拟器")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := decodeStrictEnvelopeJSONObject(raw)
+	if err != nil {
+		t.Fatal("invalid manifest")
+	}
+	dbPath := filepath.Join(t.TempDir(), "shipping.db")
+	db, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	service := contractTestService(t)
+	service.headers["recipient"] = "DeliveryRecipient"
+	service.headers["recipient_phone"] = "DeliveryPhone"
+	service.write["header_fields"] = service.headers
+	service.fields = Object{"business_type": contractBusiness, "discount_policy": contractDiscount, "logistics_company": "sysIcusIInheritIdIidI4023", "freight_total": freightTotalKey}
+	service.write["detail_fields"] = service.fields
+	service.columns = Object{"number": "htbh", "customer": "CompanyName", "id": "ord"}
+	app := &App{DB: db, Mode: "zhibang", Prefix: "SO-" + UUID()[:6] + "-", Contract: service, Policy: shippingPolicyStub{}, Settings: map[string]string{"ZHIBANG_URL": Str(manifest["bridge"]), "ZHIBANG_BRIDGE_TOKEN": Str(manifest["token"]), "ZHIBANG_CATALOG_FIELDS": `{"customer_id":"customer_id","customer_name":"customer_name","product_id":"product_id","product_code":"product_code","product_name":"product_name","unit":"unit","price":"price","unit_id":"archive_unit_id","unit_names":"archive_units","unit_prices":"archive_unit_prices"}`}}
+	service.app = app
+	app.Settings["ZHIBANG_CONTRACT_WRITE"] = jsonText(service.write)
+	if err = RegisterCatalog(app, Routes{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = configureContractLoopback(service); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	entries, err := app.Shipping.addresses(ctx, "7")
+	if err != nil || len(entries) != 2 {
+		t.Fatal("list", err)
+	}
+	input := shippingOrderInput(&shippingSelection{AddressID: entries[0].AddressID, AddressVersion: entries[0].AddressVersion}, "delivery")
+	input.Company = shippingText("模拟物流")
+	user := shippingOwner()
+	snapshot, err := app.calculate(ctx, user, input, false, nil)
+	if err != nil {
+		t.Fatal("quote", err)
+	}
+	input.Expected = viewerSnapshot(snapshot, user)
+	client := app.Catalog.(*catalogService).client
+	transport := client.Transport
+	var reads, writes, adds atomic.Int32
+	client.Transport = lanTransport(func(req *http.Request) (*http.Response, error) {
+		response, problem := transport.RoundTrip(req)
+		if strings.HasSuffix(req.URL.Path, "/contract/add") {
+			adds.Add(1)
+		}
+		if strings.HasSuffix(req.URL.Path, "/shipping-address") {
+			if req.Method == http.MethodGet {
+				reads.Add(1)
+			} else if writes.Add(1) == 1 && timeout && problem == nil && response.StatusCode == 200 {
+				response.Body.Close()
+				return nil, context.DeadlineExceeded
+			}
+		}
+		return response, problem
+	})
+	defer func() {
+		t.Logf("adds=%d address reads=%d writes=%d", adds.Load(), reads.Load(), writes.Load())
+		if adds.Load() != 1 || writes.Load() != 1 || reads.Load() < 2 {
+			t.Error("unexpected request counts")
+		}
+	}()
+	result, err := app.createOrder(ctx, user, input, direct)
+	if timeout {
+		if err == nil || writes.Load() != 1 {
+			t.Fatal("expected uncertain save", err)
+		}
+		if err = db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		app.DB, err = OpenDB(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer app.DB.Close()
+		before := reads.Load()
+		if _, err = app.createOrder(ctx, user, input, true); err == nil {
+			t.Fatal("unexpected approval")
+		}
+		request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/orders/"+input.RequestID+"/contract-lookup", nil)
+		request.SetPathValue("id", input.RequestID)
+		writer := httptest.NewRecorder()
+		err = service.lookupHandler(writer, request, user)
+		var status Object
+		if err != nil || Decode(writer.Body.Bytes(), &status) != nil || status["read_only"] != true || status["shipping"] != "address_matches_only" || reads.Load() != before+1 {
+			t.Fatal("missing read after restart", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal("create", err)
+	}
+	if !direct {
+		var revision int64
+		result, err = service.Submit(ctx, shippingFinance(), input.RequestID, &revision)
+	}
+	if err != nil || Obj(result["order"])["shipping_status"] != "verified" {
+		t.Fatal("verify", err)
+	}
+}
 
 func TestContractLoopback(t *testing.T) {
 	for _, mode := range strings.Fields("ordinary direct approved submission disabled unsupported null wrongID wrongNumber missing pending revoked expired foreign guard redirect old none") {
