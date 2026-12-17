@@ -32,14 +32,14 @@ func (service *policyService) product(writer http.ResponseWriter, req *http.Requ
 			if tier.Split != nil {
 				return Bad("旧接口不支持拆分档位，请到「优惠与规则」中操作")
 			}
-			rule.Enabled, rule.StartsOn, rule.EndsOn, rule.Tiers = input.Enabled, input.StartsOn, input.EndsOn, input.Tiers
-			submitted := rule
-			if err := policyCheckGift(&rule); err != nil {
-				return err
-			}
-			if err := service.checkGiftProducts(ctx, submitted, ""); err != nil {
-				return err
-			}
+		}
+		rule.Enabled, rule.StartsOn, rule.EndsOn, rule.Tiers = input.Enabled, input.StartsOn, input.EndsOn, input.Tiers
+		submitted := rule
+		if err := policyCheckGift(&rule); err != nil {
+			return err
+		}
+		if err := service.checkGiftProducts(ctx, submitted, ""); err != nil {
+			return err
 		}
 	}
 	err = service.write(ctx, func(db policyDB) error {
