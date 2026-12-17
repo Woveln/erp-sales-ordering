@@ -1,10 +1,11 @@
 import { useState } from 'react'
+import { matchShippingSelection } from './shipping-selection.js'
 
 function describe(row) {
   return `收货人：${row.recipient || '无'}，手机：${row.mobile || '无'}，电话：${row.phone || '无'}，地址：${row.address || '无'}，邮编：${row.postal_code || '无'}`
 }
 
-export function ManualShipping({ order, api, disabled }) {
+export function ManualShipping({ order, selection, api, disabled }) {
   const [view, setView] = useState(null)
   const [selected, setSelected] = useState('')
   const [busy, setBusy] = useState(false)
@@ -19,11 +20,13 @@ export function ManualShipping({ order, api, disabled }) {
     setView(null)
     try {
       const path = `/orders/${encodeURIComponent(order.id)}/shipping-address`
-      setView(write ? await api(path, {
+      const result = write ? await api(path, {
         address_id: row.address_id,
         expected_address_version: row.address_version,
         expected_contract_version: view.contract_version,
-      }, 'PUT') : await api(path))
+      }, 'PUT') : await api(path)
+      setView(result)
+      if (!write) setSelected(matchShippingSelection(result.addresses, selection)?.address_id ?? '')
     } catch (err) {
       setError(write ? `${err.message} 请重新读取现址核对，不要重复提交。` : err.message)
     } finally {
@@ -31,6 +34,7 @@ export function ManualShipping({ order, api, disabled }) {
     }
   }
   return <section className="detail-group">
+    <h3>补录或修改合同收货地址</h3>
     <button type="button" className="button secondary" disabled={disabled || busy} onClick={() => request(false)}>
       {busy ? '处理中…' : '读取合同收货地址'}
     </button>

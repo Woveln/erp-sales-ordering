@@ -49,14 +49,19 @@ func (service *contractService) manualShipping(writer http.ResponseWriter, req *
 	}
 	client := app.shippingClient()
 	caps, err := client.capabilities(ctx)
-	if err != nil || !caps.ReadEnabled {
+	if err != nil || !caps.ContractRead {
 		return Fail(503, "暂时无法读取合同收货地址")
+	}
+	wire, err := client.shippingEnvelope(ctx, ContractEndpointShippingHealth, http.MethodGet, "/v1/contracts/capabilities", ContractEnvelopeRequest{})
+	shipping := Obj(wire.Parsed["shipping"])
+	if err != nil || wire.HTTP != 200 || wire.TransportOutcome != TransportOutcomeOK || shipping["read"] != true {
+		return Fail(503, "合同收货地址读取未启用")
 	}
 	current, err := client.contractShippingRaw(ctx, ord, customer)
 	if err != nil {
 		return app.shippingAPIError(err, "无法核对合同收货地址")
 	}
-	writable := caps.WriteEnabled && current.ContractVersion != ""
+	writable := caps.ReadEnabled && shipping["list"] == true && caps.WriteEnabled && current.ContractVersion != ""
 	view := Object{"current": current.Fields.object(), "contract_version": current.ContractVersion, "writable": writable}
 	if !writable {
 		if writing {

@@ -8,6 +8,22 @@ import (
 )
 
 func TestManualShippingAfterAdd(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure *shippingPutFail
+		status  int
+	}{
+		{"success", nil, 200},
+		{"conflict", &shippingPutFail{Status: 409, Code: "state_conflict"}, 409},
+		{"timeout", &shippingPutFail{Status: 504, Code: "upstream_timeout"}, 502},
+		{"timeout-committed", &shippingPutFail{Status: 504, Code: "upstream_timeout", Commit: true}, 200},
+		{"timeout-mismatch", &shippingPutFail{Status: 504, Code: "upstream_timeout", Commit: true, ReadbackBad: true}, 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testManualShipping(t, tc.failure, tc.status) })
+	}
+}
+
+func testManualShipping(t *testing.T, failure *shippingPutFail, status int) {
 	env := newShippingTestEnv(t)
 	owner := shippingOwner()
 	prepared, err := env.preparedInput(owner, shippingOrderInput(nil, "delivery"))
@@ -45,16 +61,23 @@ func TestManualShippingAfterAdd(t *testing.T) {
 	}
 	entry := shippingAddressFixture()
 	body := Object{"address_id": entry.AddressID, "expected_address_version": entry.AddressVersion, "expected_contract_version": initial["contract_version"]}
+	env.bridge.setFail(failure)
 	result, err := call(owner, "PUT", body)
-	if err != nil || result["verified"] != true {
+	if status != 200 {
+		if api, ok := err.(*APIError); !ok || api.Status != status {
+			t.Fatalf("expected %d, got %v", status, err)
+		}
+	} else if err != nil || result["verified"] != true {
 		t.Fatalf("manual update: %v", err)
 	}
 	_, list, get, put, _ := env.bridge.counts()
 	if list != 2 || get != 3 || put != 1 {
 		t.Fatalf("list/get/put=%d/%d/%d", list, get, put)
 	}
-	if _, err := call(owner, "PUT", body); err == nil {
-		t.Fatal("stale version allowed")
+	if status == 200 {
+		if _, err := call(owner, "PUT", body); err == nil {
+			t.Fatal("stale version allowed")
+		}
 	}
 	env.ship.isolatedWriteProof = nil
 	old, err := call(owner, "GET", nil)

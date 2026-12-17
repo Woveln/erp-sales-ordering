@@ -2070,7 +2070,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
       <ShippingStatusPanel meta={shippingMeta} orderNumber={order.number}
         busy={reconciling} disabled={busy} onReconcile={reconcileShipping} />
       {canReadManualShipping(identity, value) &&
-        <ManualShipping key={order.id} order={order} api={api} disabled={busy || reconciling} />}
+        <ManualShipping key={order.id} order={order} selection={snapshot.shipping_selection} api={api} disabled={busy || reconciling} />}
       <div className="detail-groups">
         <section className="detail-group">
           <h3 className="detail-group-title">单据信息</h3>

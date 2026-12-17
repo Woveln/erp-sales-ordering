@@ -173,6 +173,10 @@ func (bridge *shippingFakeBridge) contractDocument(ord, customer string, state s
 }
 
 func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == "/v1/contracts/capabilities" {
+		bridge.writeJSON(writer, 200, Object{"shipping": Object{"read": true, "list": true}})
+		return
+	}
 	if req.URL.Path == "/healthz" {
 		bridge.mu.Lock()
 		bridge.healthCalls++
@@ -196,7 +200,7 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 		}
 		bridge.writeJSON(writer, 200, Object{
 			"ok": true, "service": "zhibang-bridge",
-			"features": Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write}},
+			"features": Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write, "contract_read_enabled": true}},
 		})
 		return
 	}
