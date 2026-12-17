@@ -174,7 +174,11 @@ func (service *contractService) inspectBoundContract(ctx context.Context, user I
 	out["shipping"] = "unconfirmed"
 	read, address, err := service.readContractShippingViaEnvelope(ctx, intent.OrderID, ord, formatPositiveOrd(intent.Customer.TrustedRemoteCustomerID))
 	version, _ := data["contract_version"].(string)
-	if err != nil || strings.TrimSpace(version) == "" || address.Parsed["contract_version"] != version || buildShippingVerificationBinding(intent, ord, read, address.RawDigest).HasConflict {
+	if err != nil || strings.TrimSpace(version) == "" || address.Parsed["contract_version"] != version {
+		return
+	}
+	if buildShippingVerificationBinding(intent, ord, read, address.RawDigest).HasConflict {
+		out["shipping"] = "readback_mismatch"
 		return
 	}
 	out["shipping"] = "address_matches_only"

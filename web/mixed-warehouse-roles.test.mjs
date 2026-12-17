@@ -1401,6 +1401,10 @@ test('待审核订单保存结果未知时地址待核实，只读回查一致�
     await detail.clickButton(/核对原合同/)
     await detail.waitFor(() => detail.text().includes('创建回执已核对') && detail.text().includes('收货地址待核实'))
     assert.doesNotMatch(detail.text(), /回查地址一致/)
+    contractServer.setOrderView(94, { ...view, lookupShipping: 'readback_mismatch' })
+    await detail.clickButton(/核对原合同/)
+    await detail.waitFor(() => detail.text().includes('收货地址冲突，请人工核对'))
+    assert.doesNotMatch(detail.text(), /回查地址一致|收货地址待核实/)
     assert.equal(contractServer.log.filter(entry => entry.method !== 'GET').length, 0)
   } finally {
     detail.unmount()

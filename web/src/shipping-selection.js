@@ -545,9 +545,15 @@ export function shippingStatusMeta(view, { staff = false, lookup = null } = {}) 
   const rawReasonValue = shippingField(view, 'shipping_reason')
   const rawReason = typeof rawReasonValue === 'string' ? rawReasonValue : null
   const reason = staff ? rawReason : null
-  if (staff && view?.order?.state === 'pending' && ['conflict', 'pending_verification'].includes(status)
-    && lookup?.read_only === true && lookup.ownership === 'receipt_bound'
-    && ['address_matches_only', 'baseline_matches'].includes(lookup.shipping)) {
+  const checkedShipping = staff && view?.order?.state === 'pending' && ['conflict', 'pending_verification'].includes(status)
+    && lookup?.read_only === true && lookup.ownership === 'receipt_bound' ? lookup.shipping : null
+  if (checkedShipping === 'readback_mismatch') {
+    return {
+      recognized: true, status, label: '收货地址冲突，请人工核对', detail: conflictDetail('content_mismatch'),
+      tone: 'error', reason: checkedShipping, canReconcile: false,
+    }
+  }
+  if (['address_matches_only', 'baseline_matches'].includes(checkedShipping)) {
     return {
       recognized: true, status, label: '回查地址一致，订单待审核',
       detail: (lookup.shipping === 'address_matches_only' ? '保存结果仍未确认。' : '')
@@ -594,7 +600,7 @@ export function shippingStatusMeta(view, { staff = false, lookup = null } = {}) 
         tone: 'warning', reason, canReconcile,
       }
     case 'conflict':
-      if (view?.order?.state === 'pending' && !['content_mismatch', 'address_id_mismatch', 'contract_modified',
+      if (view?.order?.state === 'pending' && !['readback_mismatch', 'content_mismatch', 'address_id_mismatch', 'contract_modified',
         'contract_identity_mismatch', 'shipping_conflict', 'write_conflict', 'address_changed', 'set_rejected',
         'set_failed', 'contract_locked'].includes(rawReason)) {
         return {

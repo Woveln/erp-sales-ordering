@@ -1460,7 +1460,7 @@ func freshSplitPair(intent FrozenIntent, a, b FrozenLineIntent, row ObservedRow)
 }
 
 func homogeneousSplitPair(intent FrozenIntent, a, b FrozenLineIntent) bool {
-	if !intent.CrossCheck || !a.IsSplit || !b.IsSplit || a.TargetFields == nil || b.TargetFields == nil {
+	if !a.IsSplit || !b.IsSplit || a.TargetFields == nil || b.TargetFields == nil {
 		return false
 	}
 	a.TargetBusinessType = b.TargetBusinessType
@@ -2155,7 +2155,7 @@ func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent Frozen
 		obs.Blockers = append(obs.Blockers, intentBlockers...)
 		return finalize()
 	}
-	if frozenIntent.CrossCheck && ambiguousContractLines(frozenIntent) {
+	if ambiguousContractLines(frozenIntent) {
 		obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "ambiguous_multi_solution", FatalFreeze: true, SnapshotIndex: -1, Message: "无法唯一对应智邦明细，已暂停写入和审批，请人工核对原合同"})
 		return finalize()
 	}

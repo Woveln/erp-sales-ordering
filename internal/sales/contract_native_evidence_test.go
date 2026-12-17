@@ -620,14 +620,42 @@ func TestEvaluateContractCloneInterchangeabilitySCCAndWriteAuthorization(t *test
 			{"Ord": 7, "Id": 101, "Order1": "A", "UnitName": "件", "num1": "1.00", "priceAfterTax": "15.00", "Warehouse": "01", "InvoiceType": "增值税专用发票", "Intro": "乙", contractBusiness: "促销"},
 			{"Ord": 7, "Id": 99, "Order1": "A", "UnitName": "件", "num1": "1.00", "priceAfterTax": "15.00", "Warehouse": "01", "InvoiceType": "增值税专用发票", "Intro": "甲", contractBusiness: "正常"},
 		}, "30.00")
-		obs := EvaluateContract(StageFirst, intent, makeDetailWireFromObject(t, doc), nil)
-		if obs.CanAttach || obs.CanWriteDetail || !RequiresFreezeForObservation(obs) || !hasBlockerCode(obs, "ambiguous_multi_solution") {
-			t.Fatalf("unsafe recovery: %+v", obs.Blockers)
+		for _, row := range Objects(doc["contractlist"]) {
+			row["F2"], row["R2"] = "1.00", "0.00"
+		}
+		for _, blank := range []bool{false, true} {
+			if blank {
+				for _, row := range Objects(doc["contractlist"]) {
+					row[contractBusiness] = ""
+				}
+			}
+			for _, cross := range []bool{false, true} {
+				intent.CrossCheck = cross
+				for _, stage := range []EvaluateStage{StageFirst, StagePrePatch, StageFinal} {
+					obs := EvaluateContract(stage, intent, makeDetailWireFromObject(t, doc), nil)
+					if obs.CanAttach || obs.CanWriteDetail || obs.Binding != nil || !RequiresFreezeForObservation(obs) || !hasBlockerCode(obs, "ambiguous_multi_solution") {
+						t.Fatalf("unsafe recovery cross=%t blank=%t stage=%s: %+v", cross, blank, stage, obs.Blockers)
+					}
+				}
+			}
 		}
 		second := &intent.Lines[1]
 		second.QuantityHundredths, second.GrossCents, second.NetCents = 200, 3000, 3000
 		if ambiguousContractLines(intent) {
 			t.Fatal("quantity 1+2 identifies the rows")
+		}
+	})
+
+	t.Run("homogeneous_split", func(t *testing.T) {
+		intent := makePureTestIntent(table, []FrozenLineIntent{mkLine(0, "赠送", true), mkLine(1, "促销", true)}, 3000, 0)
+		for index := range intent.Lines {
+			intent.Lines[index].TargetFields[contractBusiness] = intent.Lines[index].TargetBusinessType
+		}
+		for _, cross := range []bool{false, true} {
+			intent.CrossCheck = cross
+			if ambiguousContractLines(intent) {
+				t.Fatalf("homogeneous split blocked cross=%t", cross)
+			}
 		}
 	})
 
@@ -722,6 +750,7 @@ func TestEvaluateContractReceiptPartialRowsAndPatchReceiptCodec(t *testing.T) {
 	}
 
 	// Conflicting Ord on receipt freezes.
+	intent.Lines[1].Code = "B"
 	badOrdObs := EvaluateContract(StageReceipt, intent, Wire{
 		Endpoint: ContractEndpointAdd, HTTP: 200, TransportOutcome: TransportOutcomeOK,
 		Raw: []byte(`{"Code":200,"Data":{"Ord":99}}`),
