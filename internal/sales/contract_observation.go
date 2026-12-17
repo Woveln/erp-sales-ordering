@@ -1555,7 +1555,11 @@ func (service *contractService) ConsumeWrite(ctx context.Context, req ConsumeWri
 			return ConsumeWriteReceipt{}, err
 		}
 	}
-	if err = journal.append(ctx, tx, updated, storeEvent{Action: "consume", Kind: req.Kind, Request: req.RequestDigest, Ledger: ledgerDigest}); err != nil {
+	sc, _ := contractStoreContextFrom(ctx)
+	if sc.DetailSubmission != nil && (req.Kind != WriteKindDetailPost || !sc.DetailSubmission.valid(journal.Intent, parsePositiveOrd(claim.ConfirmedOrd), req.RequestDigest)) {
+		return ConsumeWriteReceipt{}, storeInvalid()
+	}
+	if err = journal.append(ctx, tx, updated, storeEvent{DetailSubmission: sc.DetailSubmission, Action: "consume", Kind: req.Kind, Request: req.RequestDigest, Ledger: ledgerDigest}); err != nil {
 		return ConsumeWriteReceipt{}, err
 	}
 	if err = tx.Commit(); err != nil {

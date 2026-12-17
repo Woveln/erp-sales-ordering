@@ -21,6 +21,7 @@ type contractStoreCapabilities struct {
 }
 
 type contractStoreContext struct {
+	DetailSubmission            *detailSubmissionIntent
 	User                        Identity
 	EntryMode                   ContractEntryMode
 	Capabilities                contractStoreCapabilities
@@ -32,10 +33,11 @@ type contractStoreContext struct {
 type contractStoreContextKey struct{}
 
 type storeEvent struct {
-	DirectOrigin                                                              string `json:",omitempty"`
-	ApprovalVersion                                                           int    `json:",omitempty"`
-	ReadVersion                                                               int    `json:",omitempty"`
-	Purpose                                                                   string `json:",omitempty"`
+	DetailSubmission                                                          *detailSubmissionIntent `json:",omitempty"`
+	DirectOrigin                                                              string                  `json:",omitempty"`
+	ApprovalVersion                                                           int                     `json:",omitempty"`
+	ReadVersion                                                               int                     `json:",omitempty"`
+	Purpose                                                                   string                  `json:",omitempty"`
 	ObservationID                                                             string
 	ObservationSeq                                                            int64
 	PlanDigest                                                                string
@@ -382,6 +384,9 @@ func replayChainMode(ctx context.Context, tx *sql.Tx, claim *contractClaim, retu
 				journal.FinalGeneration = generation
 			}
 		case "consume":
+			if event.DetailSubmission != nil && (event.Kind != WriteKindDetailPost || !event.DetailSubmission.valid(journal.Intent, parsePositiveOrd(claim.ConfirmedOrd), event.Request)) {
+				return nil, storeInvalid()
+			}
 			if generation != 1 || journal.Pending != "" || journal.FinalGeneration != 0 || journal.Results[event.Kind].State != "" || journal.ReadOnly {
 				return nil, storeInvalid()
 			}

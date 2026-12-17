@@ -14,7 +14,7 @@ import (
 )
 
 func TestContractLoopback(t *testing.T) {
-	for _, mode := range strings.Fields("ordinary direct approved null wrongID wrongNumber missing pending revoked expired foreign guard redirect old none") {
+	for _, mode := range strings.Fields("ordinary direct approved submission disabled unsupported null wrongID wrongNumber missing pending revoked expired foreign guard redirect old none") {
 		t.Run(mode, func(t *testing.T) {
 			instance := UUID()
 			var requests, reads atomic.Int32
@@ -36,6 +36,12 @@ func TestContractLoopback(t *testing.T) {
 					"approval": Object{"source": "Data.SpStatus", "status_map_version": "approval/v1"},
 					"create":   Object{"mode": "receipt_ord"}, "detail": Object{"read_schema": "contract-detail/v1", "write_guard": "none", "proof_ref": ""}, "shipping": Object{"version": "shipping-addresses/v1", "list": true, "read": true, "write_guard": "none", "proof_ref": ""}}
 				switch mode {
+				case "submission":
+					Obj(doc["detail"])["submission_schema"] = detailSubmissionSchema
+				case "disabled":
+					Obj(doc["detail"])["submission_schema"] = ""
+				case "unsupported":
+					Obj(doc["detail"])["submission_schema"] = "detail-submission/v2"
 				case "expired":
 					doc["expires_at"] = time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
 				case "foreign":
@@ -109,7 +115,7 @@ func TestContractLoopback(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			success := mode == "ordinary" || mode == "direct" || mode == "approved"
+			success := mode == "ordinary" || mode == "direct" || mode == "approved" || mode == "submission" || mode == "disabled"
 			for round := range 2 {
 				if round == 1 {
 					if err = env.db.Close(); err != nil {

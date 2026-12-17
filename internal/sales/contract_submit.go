@@ -128,6 +128,7 @@ func (service *contractService) inspectBoundContract(ctx context.Context, user I
 		return
 	}
 	out["ownership"] = "receipt_bound"
+	service.inspectSubmission(ctx, journal, ord, out)
 	out["approval"] = "unconfirmed"
 	if signals.Verdict == "pending" {
 		out["approval"] = "pending"

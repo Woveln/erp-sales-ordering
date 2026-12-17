@@ -49,6 +49,32 @@ func configureContractLoopback(service *contractService) error {
 	client.Timeout = 4 * time.Second
 	service.creationSource = storeHash([]string{base, instance, "loopback", "mobile.customer.ord"})
 	generation := catalog.SourceGeneration()
+	service.querySubmission = func(ctx context.Context, key detailSubmissionIntent) bool {
+		if catalog.SourceGeneration() != generation || !catalog.ContractOriginOK() || key.Instance != instance {
+			return false
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/contracts/"+formatPositiveOrd(key.Ord)+"/detail-submissions/"+key.ID, nil)
+		if err != nil {
+			return false
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("Cache-Control", "no-store")
+		response, err := client.Do(request)
+		if err != nil {
+			return false
+		}
+		defer response.Body.Close()
+		kind, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+		if err != nil || kind != "application/json" || len(response.Header.Values("Content-Type")) != 1 || len(response.Header.Values("Cache-Control")) != 1 || response.Header.Get("Cache-Control") != "no-store" {
+			return false
+		}
+		raw, err := io.ReadAll(io.LimitReader(response.Body, 65537))
+		if err != nil || len(raw) > 65536 {
+			return false
+		}
+		doc, err := decodeStrictEnvelopeJSONObject(raw)
+		return err == nil && catalog.SourceGeneration() == generation && key.confirmed(response.StatusCode, doc)
+	}
 	service.negotiate = func(ctx context.Context) (contractProof, error) {
 		reject := FailCode(409, "attribution_unverifiable", "当前实例尚未验证合同创建归属，请核对原单")
 		if catalog.URL() != base || !catalog.ContractOriginOK() || catalog.SourceGeneration() != generation {
@@ -93,6 +119,14 @@ func configureContractLoopback(service *contractService) error {
 			"shipping": Object{"version": "shipping-addresses/v1", "list": true, "read": true, "write_guard": "none", "proof_ref": ""},
 		}
 		guard := ""
+		submissionSchema := ""
+		if schema, present := Obj(doc["detail"])["submission_schema"]; present {
+			if schema != "" && schema != detailSubmissionSchema {
+				return contractProof{}, reject
+			}
+			submissionSchema, _ = schema.(string)
+			Obj(expected["detail"])["submission_schema"] = schema
+		}
 		if Obj(doc["shipping"])["write_guard"] == "atomic_version" {
 			guard = "loopback/shipping/atomic/v1"
 			Obj(expected["shipping"])["write_guard"] = "atomic_version"
@@ -101,7 +135,7 @@ func configureContractLoopback(service *contractService) error {
 		if storeHash(doc) != storeHash(expected) || catalog.SourceGeneration() != generation {
 			return contractProof{}, reject
 		}
-		return contractProof{ShippingGuard: guard, Instance: instance, Tenant: "loopback", Namespace: "mobile.customer.ord", Reference: "loopback/receipt/v1", SemanticDigest: storeHash(doc)}, nil
+		return contractProof{DetailSubmissionSchema: submissionSchema, ShippingGuard: guard, Instance: instance, Tenant: "loopback", Namespace: "mobile.customer.ord", Reference: "loopback/receipt/v1", SemanticDigest: storeHash(doc)}, nil
 	}
 	return nil
 }

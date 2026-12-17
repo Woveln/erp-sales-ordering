@@ -31,6 +31,7 @@ var contractCustomKey = regexp.MustCompile(`^!B__SysCusmf_[0-9_]{1,80}$`)
 var contractNativeKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 type contractService struct {
+	querySubmission                                   func(context.Context, detailSubmissionIntent) bool
 	app                                               *App
 	write, headers, fields, columns, policy, shipment Object
 	interval                                          time.Duration

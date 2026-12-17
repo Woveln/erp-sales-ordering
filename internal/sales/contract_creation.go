@@ -37,13 +37,14 @@ func creationAliases(doc Object, intent FrozenIntent, ord int64) bool {
 }
 
 type contractProof struct {
-	ShippingGuard   string `json:",omitempty"`
-	CreateRequestID string
-	Instance        string
-	Tenant          string
-	Namespace       string
-	Reference       string
-	SemanticDigest  string
+	DetailSubmissionSchema string `json:",omitempty"`
+	ShippingGuard          string `json:",omitempty"`
+	CreateRequestID        string
+	Instance               string
+	Tenant                 string
+	Namespace              string
+	Reference              string
+	SemanticDigest         string
 }
 
 func exactContractNumber(value any, expected int64) bool {
