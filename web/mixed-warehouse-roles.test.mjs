@@ -655,6 +655,10 @@ function createContractServer() {
       }
       return send(result.status, result.body)
     }
+    if (req.method === 'GET' && url.pathname === '/api/orders/93/contract-preview') {
+      return send(200, { contract: {}, local_policy_summary: { order_rebate_cents: 344 }, detail_status: [],
+        pending_verification: [], contract_write_notes: ['智邦合同明细未映射合计返利列：请配置 rebate_total'] })
+    }
     if (req.method === 'GET' && /^\/api\/orders\/\d+$/.test(url.pathname)) {
       const id = Number(url.pathname.split('/').pop())
       const stored = orderViews.get(id)
@@ -843,6 +847,41 @@ after(async () => {
   else globalThis.window = originalWindow
   if (contractServer) await new Promise(resolve => contractServer.server.close(resolve))
   rmSync(outdir, { recursive: true, force: true })
+})
+
+test('订单详情按权限显示未映射提示，字段预览展开和收起不重复', async () => {
+  const note = '智邦合同明细未映射合计返利列'
+  for (const [identity, manage, notes, count] of [
+    [{ staff: true, can_submit_contract: true }, true, [note, note], 1],
+    [{ staff: true, can_lookup_contract: true, role: 'review_finance' }, true, [note], 1],
+    [{ staff: true, can_lookup_contract: true }, true, [], 0],
+    [{ staff: true }, true, [note], 0],
+    [{ staff: true, can_lookup_contract: true }, false, [note], 0],
+    [{ staff: false }, false, [note], 0],
+  ]) {
+    contractServer.setRole(identity.staff ? 'staff' : 'customer')
+    contractServer.setOrderView(93, { order: { id: 93, number: 'SO-093', state: 'approved', zhibang_number: 'SO-093' },
+      snapshot: { header: baseHeader(), lines: [], total_cents: 4000, freight_cents: 0 },
+      can_manage_contract: manage, contract_write_notes: notes })
+    const detail = mountComponent(mainModule.OrderDetail, { id: 93, identity, onBack() {} })
+    try {
+      await detail.waitFor(() => detail.text().includes('SO-093'))
+      const occurrences = () => detail.text().split(note).length - 1
+      assert.equal(occurrences(), count)
+      const button = detail.findButton(/查看字段预览/)[0]
+      if (count) {
+        button.props.onClick()
+        await detail.waitFor(() => detail.text().includes('rebate_total'))
+        assert.equal(occurrences(), 1)
+        detail.findButton(/收起字段预览/)[0].props.onClick()
+        await detail.flush()
+        assert.equal(occurrences(), 1)
+        assert.doesNotMatch(detail.text(), /rebate_total/)
+      } else if (notes.length) assert.equal(button, undefined)
+    } finally {
+      detail.unmount()
+    }
+  }
 })
 
 function baseHeader() {

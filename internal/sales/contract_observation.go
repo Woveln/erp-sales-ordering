@@ -1790,6 +1790,23 @@ func (service *contractService) AttachVerified(ctx context.Context, req AttachVe
 		return AttachVerifiedResult{}, Conflict("合同关联事务提交时租约已失效，请刷新后核对")
 	}
 	seenNotes := map[string]bool{}
+	noteRows, noteErr := tx.QueryContext(ctx, "SELECT kind,detail FROM contract_write_notes WHERE order_id=?", claim.OrderID)
+	if noteErr != nil {
+		return AttachVerifiedResult{}, noteErr
+	}
+	for noteRows.Next() {
+		var kind, detail string
+		if noteErr = noteRows.Scan(&kind, &detail); noteErr != nil {
+			noteRows.Close()
+			return AttachVerifiedResult{}, noteErr
+		}
+		seenNotes[kind+"\x00"+detail] = true
+	}
+	if noteErr = noteRows.Err(); noteErr != nil {
+		noteRows.Close()
+		return AttachVerifiedResult{}, noteErr
+	}
+	noteRows.Close()
 	for _, note := range req.Notes {
 		kind := note.Code
 		if kind == "" {

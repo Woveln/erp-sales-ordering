@@ -213,25 +213,16 @@ func (service *contractService) preview(writer http.ResponseWriter, req *http.Re
 	if err != nil {
 		return err
 	}
+	if err := Permitted(service.app.canReadContractNotes(order, user)); err != nil {
+		return err
+	}
 	snapshot := Obj(order["snapshot"])
 	payload, _, err := service.storedPayload(req.Context(), order)
 	if err != nil {
 		return err
 	}
-	rows, err := service.app.DB.QueryContext(req.Context(), "SELECT detail FROM contract_write_notes WHERE order_id=? ORDER BY created_at,rowid", order["id"])
+	notes, err := service.app.contractNotes(req.Context(), req.PathValue("id"), false)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	notes := []string{}
-	for rows.Next() {
-		var note string
-		if err = rows.Scan(&note); err != nil {
-			return err
-		}
-		notes = append(notes, note)
-	}
-	if err = rows.Err(); err != nil {
 		return err
 	}
 	if service.Enabled() && service.warning != "" && !slices.Contains(notes, service.warning) {
@@ -631,20 +622,27 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("采购主单位运费单价无法还原行运费或订单总运费")
 		}
 		freightSum += total
-		if service.fields["freight_unit"] != freightUnitKey || service.fields["freight_total"] != freightTotalKey || service.policy["freight_amount"] == nil {
-			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("请配置运费参考、单件运费和合计运费映射")
+		if total != 0 && service.policy["freight_amount"] == nil {
+			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("智邦合同尚未映射运费自定义字段")
 		}
-		if !service.canCrossCheck(customer) && (creation == nil || creation.Tenant != "loopback") && (service.simulatedCapabilities == nil || !service.simulatedCapabilities.FreightAddVerified) {
+		targets := map[string]string{}
+		if service.fields["freight_unit"] == freightUnitKey {
+			targets[freightUnitKey] = contractCents(price)
+		}
+		if service.fields["freight_total"] == freightTotalKey {
+			targets[freightTotalKey] = contractCents(total)
+		}
+		if len(targets) > 0 && !service.canCrossCheck(customer) && (creation == nil || creation.Tenant != "loopback") && (service.simulatedCapabilities == nil || !service.simulatedCapabilities.FreightAddVerified) {
 			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("当前实例未验证新增合同行运费写入能力，已暂停新增")
 		}
-		for key, value := range map[string]string{freightUnitKey: contractCents(price), freightTotalKey: contractCents(total)} {
+		for key, value := range targets {
 			if !service.canCrossCheck(customer) {
 				sentItems[index][key] = value
 			}
 			lines[index].TargetFields[key] = value
 		}
 		payload["contractList"] = sentItems
-		if header.FreightCents == 0 {
+		if header.FreightCents == 0 && service.policy["freight_amount"] != nil {
 			payload[Str(service.policy["freight_amount"])] = contractYuan(0)
 			header.PolicyFields["freight_amount"] = "0.00"
 		}
@@ -1635,6 +1633,7 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 			Message:       service.warning,
 		})
 	}
+	extraWarnings = append(extraWarnings, service.unmappedWarnings(snapshot)...)
 
 	if claim.DetailAttempt == 0 && !verifiedState.HasDetailLedger {
 		shouldAttemptDetailWrite := boundary.LeaseGeneration == 1 && preflight.AllowDetailWrite && (service.allowsDetailWrite() || completionEnabled(intent) || intent.CrossCheck) && service.warning == "" &&

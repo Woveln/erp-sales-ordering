@@ -1971,6 +1971,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
     </>
   }
   const { order, snapshot, can_edit, can_review, can_manage_contract, can_delete } = value
+  const canPreview = identity.staff && can_manage_contract && (identity.can_lookup_contract || identity.can_submit_contract)
   const businessTypeConfig = resolveBusinessTypeConfig(identity)
   const returnedBlocked = order.state === 'returned' && can_edit && isReturnedPrivilegeBlocked(value, {
     canReadStaffOptions: Boolean(identity.staff),
@@ -2173,8 +2174,11 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
         <p className="inline-alert">{approvalBlock(identity)}</p>}
       {shippingContractCreated && !order.zhibang_number &&
         <p className="inline-alert">收货地址状态显示智邦合同已创建，请先回查或人工关联原合同，不要重复提交新增。</p>}
-      <div className="detail-actions"><button className="button secondary" disabled={busy}
-        onClick={() => preview ? setPreview(null) : perform('contract-preview')}>{preview ? '收起字段预览' : '查看字段预览'}</button>
+      {canPreview && !preview && value.contract_write_notes?.length > 0 && <p className="inline-alert" role="status">
+        {[...new Set(value.contract_write_notes)].join('。')}。金额已在本系统记录，可展开字段预览查看说明。
+      </p>}
+      <div className="detail-actions">{canPreview && <button className="button secondary" disabled={busy}
+        onClick={() => preview ? setPreview(null) : perform('contract-preview')}>{preview ? '收起字段预览' : '查看字段预览'}</button>}
         {identity.can_lookup_contract && <button className="button secondary" disabled={busy}
           onClick={() => perform('contract-lookup')}>回查智邦合同</button>}
         {identity.can_submit_contract && can_manage_contract && !order.zhibang_number && !(shippingContractCreated && !order.contract_submitted) && <button className="button primary" disabled={busy}
@@ -2197,7 +2201,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
         customer_mismatch: '合同客户名称与订单快照不同，请到智邦人工核对。',
         incomplete: '当前结果无法确认是否完整，请到智邦人工核对。',
       }[lookup.status]}</p>}
-      {preview && <div className="preview">
+      {canPreview && preview && <div className="preview">
         <p>订单确认返利 {yuan(preview.local_policy_summary.order_rebate_cents)} · {preview.local_policy_summary.gift_summary}</p>
         {preview.contract_write_notes?.length > 0 && <div className="inline-alert">
           {preview.contract_write_notes.map((note, index) => <p key={index}>{note}</p>)}
