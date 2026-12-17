@@ -6,6 +6,7 @@ import (
 )
 
 type detailSaveEvidence struct {
+	Submission              *detailSubmissionIntent `json:",omitempty"`
 	Ord, Attempts           int64
 	Rows                    int
 	RowDigest, Notes, Shape string

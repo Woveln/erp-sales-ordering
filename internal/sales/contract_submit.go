@@ -1573,7 +1573,7 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 			extraWarnings = append(extraWarnings, plan.Warnings...)
 
 			if !plan.Skip && len(plan.EffectiveSubset) > 0 {
-				patchRaw, marshalErr := marshalContractRequestOnce(ContractEndpointDetailPatch, ContractEnvelopeRequest{Body: plan.RequestBody})
+				patchRaw, submission, marshalErr := prepareDetailSubmission(intent, remoteOrd, plan.RequestBody)
 				if marshalErr != nil {
 					return nil, marshalErr
 				}
@@ -1585,7 +1585,18 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 				if readErr != nil || latest == nil {
 					return nil, storeInvalid()
 				}
-				detailWriteReceipt, consumeErr := service.consumePrepared(ctx, intent, patchRaw, ConsumeWriteRequest{
+				patchCtx := ctx
+				path := fmt.Sprintf("/v1/contracts/%d/detail-fields", remoteOrd)
+				if submission != nil {
+					store, found := contractStoreContextFrom(ctx)
+					if !found || !store.Capabilities.AllowDetailWrite || service.querySubmission == nil {
+						return nil, storeInvalid()
+					}
+					store.DetailSubmission = submission
+					patchCtx = withContractStoreContext(ctx, store)
+					path = fmt.Sprintf("/v1/contracts/%d/detail-submissions", remoteOrd)
+				}
+				detailWriteReceipt, consumeErr := service.consumePrepared(patchCtx, intent, patchRaw, ConsumeWriteRequest{
 					Boundary:                      boundary,
 					Kind:                          WriteKindDetailPost,
 					ObservationID:                 latest.ObservationID,
@@ -1605,11 +1616,14 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 				patchWire, patchErr := service.ReadEnvelope(ctx, ContractEndpoint{
 					Kind:    ContractEndpointDetailPatch,
 					Method:  http.MethodPost,
-					Path:    fmt.Sprintf("/v1/contracts/%d/detail-fields", remoteOrd),
+					Path:    path,
 					OrderID: intent.OrderID,
 				}, ContractEnvelopeRequest{RawBody: patchRaw})
 
 				result := detailOutcome(patchWire, remoteOrd, plan.EffectiveSubset)
+				if submission != nil {
+					result = submission.outcome(patchWire, plan.EffectiveSubset)
+				}
 				next, recordErr := service.recordWriteOutcome(ctx, boundary, WriteKindDetailPost, result)
 				if recordErr != nil {
 					return nil, recordErr

@@ -7,6 +7,31 @@ import (
 
 const detailSubmissionSchema = "detail-submission/v1"
 
+func prepareDetailSubmission(intent FrozenIntent, ord int64, body Object) ([]byte, *detailSubmissionIntent, error) {
+	proof := intent.Creation
+	if proof == nil || proof.DetailSubmissionSchema == "" {
+		raw, err := marshalContractRequestOnce(ContractEndpointDetailPatch, ContractEnvelopeRequest{Body: body})
+		return raw, nil, err
+	}
+	if _, exists := body["request_id"]; exists || body == nil {
+		return nil, nil, storeInvalid()
+	}
+	key := &detailSubmissionIntent{ID: UUID(), Ord: ord, Source: intent.Instance, Instance: proof.Instance, Tenant: proof.Tenant, OrderID: intent.OrderID, Revision: intent.ReturnRevision}
+	payload := Object{"request_id": key.ID}
+	for field, value := range body {
+		payload[field] = value
+	}
+	raw, err := marshalContractRequestOnce(ContractEndpointDetailPatch, ContractEnvelopeRequest{Body: payload})
+	if err != nil {
+		return nil, nil, err
+	}
+	key.BodyDigest, key.Digest = contractSHA256Hex(raw), submissionDigest(ord, raw)
+	if !key.valid(intent, ord, key.BodyDigest) {
+		return nil, nil, storeInvalid()
+	}
+	return raw, key, nil
+}
+
 type detailSubmissionIntent struct {
 	ID, Digest, BodyDigest, Instance, Tenant, OrderID, Source string
 	Ord, Revision                                             int64
@@ -14,6 +39,38 @@ type detailSubmissionIntent struct {
 
 func submissionDigest(ord int64, raw []byte) string {
 	return contractSHA256Hex(append([]byte(detailSubmissionSchema+"\n"+formatPositiveOrd(ord)+"\n"), raw...))
+}
+
+func (key detailSubmissionIntent) outcome(wire Wire, subset map[int64]map[string]string) writeOutcomeRecord {
+	doc, signals := extractApprovalSignals(wire, string(WriteKindDetailPost))
+	report := &detailSaveEvidence{Shape: "invalid"}
+	result := writeOutcomeRecord{State: "uncertain", RequestDigest: key.BodyDigest, ResponseDigest: wire.RawDigest, Signals: signals, HTTPStatus: wire.HTTP, TransportOutcome: wire.TransportOutcome, Report: report}
+	if wire.Method != "POST" || wire.Path != "/v1/contracts/"+formatPositiveOrd(key.Ord)+"/detail-submissions" || wire.RequestDigest != key.BodyDigest || wire.TransportOutcome != TransportOutcomeOK || len(wire.Raw) == 0 || signals.veto() || signals.BridgeShape != detailSubmissionSchema || !key.confirmed(wire.HTTP, doc) {
+		return result
+	}
+	saved := true
+	result.State, result.Saved = "returned", &saved
+	report.Shape, report.RootOK, report.Ord = detailSubmissionSchema, true, key.Ord
+	report.Rows, report.RowDigest = len(subset), storeHash(sentBusiness(subset))
+	report.Submission = &key
+	return result
+}
+
+func (journal *storeJournal) matchesSubmission(kind WriteKind, result *writeOutcomeRecord) bool {
+	if kind != WriteKindDetailPost {
+		return true
+	}
+	if len(journal.Writes) == 0 {
+		return false
+	}
+	key := journal.Writes[len(journal.Writes)-1].DetailSubmission
+	if key == nil {
+		return result.Report == nil || result.Report.Submission == nil && result.Report.Shape != detailSubmissionSchema
+	}
+	if result.State != "returned" {
+		return result.Report != nil && result.Report.Shape == "invalid"
+	}
+	return result.Report != nil && result.Report.Shape == detailSubmissionSchema && result.Report.Submission != nil && *result.Report.Submission == *key && result.RequestDigest == key.BodyDigest
 }
 
 func (key detailSubmissionIntent) valid(intent FrozenIntent, ord int64, bodyDigest string) bool {

@@ -853,6 +853,13 @@ func (service *catalogService) ReadEnvelope(ctx context.Context, endpoint Contra
 		req.Header.Set("Authorization", "Bearer "+service.bearer)
 	}
 
+	submission := strings.HasSuffix(endpoint.Path, "/detail-submissions")
+	if submission {
+		if service.bearer == "" {
+			return finish(TransportOutcomeUnavailable, catalogUnavailable())
+		}
+		req.Header.Set("Cache-Control", "no-store")
+	}
 	response, doErr := service.client.Do(req)
 	if doErr != nil {
 		if errors.Is(doErr, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
@@ -867,6 +874,9 @@ func (service *catalogService) ReadEnvelope(ctx context.Context, endpoint Contra
 	defer response.Body.Close()
 
 	wire.HTTP = response.StatusCode
+	if submission && (len(response.Header.Values("Cache-Control")) != 1 || response.Header.Get("Cache-Control") != "no-store") {
+		return finish(TransportOutcomeUnavailable, catalogUnavailable())
+	}
 	limit := service.maxResponseBytes
 	if limit <= 0 {
 		limit = contractEnvelopeMaxBytes

@@ -157,6 +157,13 @@ func (service *contractService) consumePrepared(ctx context.Context, intent Froz
 		return ConsumeWriteReceipt{}, storeInvalid()
 	}
 	intent.CandidateOrd, intent.ExpectedRemoteOrd = 0, 0
+	if req.Kind == WriteKindDetailPost && intent.Creation != nil && intent.Creation.DetailSubmissionSchema != "" {
+		key := sc.DetailSubmission
+		body, err := decodeStrictEnvelopeJSONObject(raw)
+		if err != nil || key == nil || body["request_id"] != key.ID || submissionDigest(key.Ord, raw) != key.Digest {
+			return ConsumeWriteReceipt{}, storeInvalid()
+		}
+	}
 	sc.VerifyRequestDigest = func(kind WriteKind, frozen FrozenIntent, actual ConsumeWriteRequest) error {
 		if kind != req.Kind || storeHash(intent) != storeHash(frozen) || actual.RequestDigest != contractSHA256Hex(raw) {
 			return storeInvalid()

@@ -403,7 +403,7 @@ func replayChainMode(ctx context.Context, tx *sql.Tx, claim *contractClaim, retu
 				journal.Shipping = nil
 			}
 		case "outcome":
-			if journal.Pending != event.Kind || event.Outcome == nil || event.Outcome.RequestDigest != journal.Request {
+			if journal.Pending != event.Kind || event.Outcome == nil || event.Outcome.RequestDigest != journal.Request || !journal.matchesSubmission(event.Kind, event.Outcome) {
 				return nil, storeInvalid()
 			}
 			if journal.ApprovalVersion >= 3 {
@@ -1094,7 +1094,7 @@ func (service *contractService) storeTransition(ctx context.Context, boundary Le
 			return LeaseBoundary{}, storeInvalid()
 		}
 		reason, err = outcomeReason(journal.ApprovalVersion, event.Kind, outcome)
-		if !journal.validAtomicOutcome(event.Kind, outcome) {
+		if !journal.validAtomicOutcome(event.Kind, outcome) || !journal.matchesSubmission(event.Kind, outcome) {
 			return LeaseBoundary{}, storeInvalid()
 		}
 		if err != nil {
@@ -1292,6 +1292,12 @@ func outcomeReason(version int, kind WriteKind, outcome *writeOutcomeRecord) (st
 	}
 	if version >= 5 && kind == WriteKindDetailPost {
 		report := outcome.Report
+		if report != nil && report.Shape == detailSubmissionSchema {
+			if report.Submission == nil || report.Submission.Ord != report.Ord || report.Submission.BodyDigest != outcome.RequestDigest || outcome.State != "returned" || outcome.HTTPStatus != 200 || outcome.TransportOutcome != TransportOutcomeOK || !storeDigestValid(outcome.ResponseDigest) || outcome.Saved == nil || !*outcome.Saved || !report.RootOK || outcome.Signals.veto() || outcome.Signals.BridgeShape != detailSubmissionSchema {
+				return "", storeInvalid()
+			}
+			return "", nil
+		}
 		if report == nil {
 			return "", storeInvalid()
 		}

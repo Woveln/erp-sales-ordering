@@ -6,6 +6,38 @@ import (
 	"testing"
 )
 
+func TestSubmissionWireReplay(test *testing.T) {
+	intent := FrozenIntent{Instance: "fixture", OrderID: UUID(), ReturnRevision: 3, Creation: &contractProof{Instance: UUID(), Tenant: "loopback", DetailSubmissionSchema: detailSubmissionSchema}}
+	body := Object{"rows": []Object{{"row_id": 97, "business_type": "赠送"}}}
+	raw, key, err := prepareDetailSubmission(intent, 65, body)
+	if err != nil || key == nil || key.Digest != submissionDigest(65, raw) || body["request_id"] != nil {
+		test.Fatal(err)
+	}
+	doc := Object{"schema": detailSubmissionSchema, "tenant": key.Tenant, "ord": 65, "request_id": key.ID, "request_digest": key.Digest, "state": "confirmed", "ok": true, "attempted": true, "upstream_report": "saved", "readback_matches": true, "independently_verified": true, "actual_save_count": nil, "retry_allowed": false}
+	wire := Wire{Method: "POST", Path: "/v1/contracts/65/detail-submissions", HTTP: 200, Endpoint: ContractEndpointDetailPatch, TransportOutcome: TransportOutcomeOK, RequestDigest: key.BodyDigest, Raw: []byte(jsonText(doc))}
+	wire.RawDigest = contractSHA256Hex(wire.Raw)
+	subset := map[int64]map[string]string{97: {contractBusiness: "赠送"}}
+	journal := storeJournal{Writes: []storeEvent{{Kind: WriteKindDetailPost, DetailSubmission: key}}}
+	result := key.outcome(wire, subset)
+	var restored writeOutcomeRecord
+	if json.Unmarshal([]byte(jsonText(result)), &restored) != nil || !journal.matchesSubmission(WriteKindDetailPost, &restored) {
+		test.Fatal("replay")
+	}
+	if reason, problem := outcomeReason(approvalVersion, WriteKindDetailPost, &restored); problem != nil || reason != "" || result.State != "returned" {
+		test.Fatal(reason, problem, result)
+	}
+	restored.Report.Submission.ID = UUID()
+	if journal.matchesSubmission(WriteKindDetailPost, &restored) {
+		test.Fatal("substituted key")
+	}
+	for _, status := range []int{202, 404, 409, 504} {
+		wire.HTTP = status
+		if key.outcome(wire, subset).State != "uncertain" {
+			test.Fatal(status)
+		}
+	}
+}
+
 func TestDetailSubmissionEvidence(test *testing.T) {
 	raw := []byte(`{"request_id":"123e4567-e89b-42d3-a456-426614174000","rows":[{"row_id":97,"business_type":"赠送"}]}`)
 	key := detailSubmissionIntent{ID: "123e4567-e89b-42d3-a456-426614174000", Digest: submissionDigest(65, raw), BodyDigest: contractSHA256Hex(raw), Tenant: "loopback", Instance: UUID(), Source: "fixture", OrderID: UUID(), Revision: 2, Ord: 65}
