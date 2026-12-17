@@ -213,7 +213,13 @@ func extractApprovalSignals(wire Wire, phase string) (Object, *approvalSignals) 
 				signals.Malformed = true
 			}
 		case ContractEndpointAdd, ContractEndpointDetail:
-			walk.control(root, "", 1)
+			if wire.Endpoint == ContractEndpointAdd && wire.Method == "POST" && wire.HTTP == 200 && wire.TransportOutcome == TransportOutcomeOK &&
+				len(wire.Raw) > 0 && wire.RawDigest != "" && !signals.Malformed && exactKeys(root, "Code", "Msg", "Data") &&
+				exactContractNumber(root["Code"], 200) && root["Data"] == nil && (root["Msg"] == "保存成功" || root["Msg"] == "成功") {
+				walk.control(Object{"Code": root["Code"], "Data": nil}, "", 1)
+			} else {
+				walk.control(root, "", 1)
+			}
 		default:
 			signals.Malformed = true
 		}

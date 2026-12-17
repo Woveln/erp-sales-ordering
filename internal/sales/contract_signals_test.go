@@ -45,3 +45,17 @@ func TestCanonicalBillDigest(t *testing.T) {
 		}
 	}
 }
+func TestStrictAddSuccessSignals(test *testing.T) {
+	for _, message := range []string{"保存成功", "成功"} {
+		raw := `{"Code":200,"Msg":"` + message + `","Data":null}`
+		for _, body := range []string{raw, strings.Replace(raw, "200", "201", 1), strings.Replace(raw, "null", "{}", 1), strings.Replace(raw, message, message+"，待审批", 1), strings.Replace(raw, "null}", `null,"SpStatus":"待审批"}`, 1), strings.Replace(raw, "null}", `null,"Msg":"成功"}`, 1)} {
+			for _, endpoint := range []ContractEndpointKind{ContractEndpointAdd, ContractEndpointDetail} {
+				wire := Wire{Endpoint: endpoint, Method: "POST", HTTP: 200, TransportOutcome: TransportOutcomeOK, Raw: []byte(body), RawDigest: contractSHA256Hex([]byte(body))}
+				_, signals := extractApprovalSignals(wire, "receipt")
+				if signals.Clear || signals.veto() != (body != raw || endpoint != ContractEndpointAdd) {
+					test.Fatalf("unexpected signals for %s %s", endpoint, body)
+				}
+			}
+		}
+	}
+}
