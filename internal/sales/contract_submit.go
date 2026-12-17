@@ -1833,6 +1833,13 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 		attachRes.Order["unwritten_items"] = unwrittenItemsObjects(unwritten)
 	}
 	progressAudit("attach", "verified")
+	if snapshot["after_add_shipping"] != nil {
+		if err := service.updateAttachedShipping(ctx, user, id, nil, true, Object{}); err != nil {
+			attachRes.Order["shipping_after_add"] = "check_required"
+		} else {
+			attachRes.Order["shipping_after_add"] = "verified"
+		}
+	}
 	return attachRes.Order, nil
 }
 

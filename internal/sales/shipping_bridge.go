@@ -88,6 +88,7 @@ type shippingFiveFields struct {
 }
 
 type contractShippingRead struct {
+	AddressRevision string
 	ContractVersion string
 	Ord             string
 	CustomerID      string
@@ -577,6 +578,7 @@ func parseContractShipping(doc Object, expectedOrd, expectedCustomer string, sta
 		return contractShippingRead{}, shippingShapeError("incomplete_snapshot", status)
 	}
 	read := contractShippingRead{Ord: ord, CustomerID: customer}
+	read.AddressRevision, _ = shippingOpaque(doc["address_revision"])
 	read.ContractVersion, _ = shippingOpaque(doc["contract_version"])
 	if raw == nil {
 		read.Null = true

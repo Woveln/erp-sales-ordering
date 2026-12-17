@@ -534,7 +534,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         return
       }
       const latest = shippingRef.current
-      const selectable = !customerId && normalized.writeEnabled && raw.shipping_selection_enabled === true
+      const selectable = !customerId && (normalized.writeEnabled || raw.shipping_after_add === true) && raw.shipping_selection_enabled === true
       const clickedBlank = !selectable || latest.explicitBlank
       let resolved
       if (clickedBlank) {

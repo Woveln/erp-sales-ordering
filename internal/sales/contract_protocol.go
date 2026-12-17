@@ -107,7 +107,14 @@ func detailOutcome(wire Wire, ord int64, subset map[int64]map[string]string) wri
 
 func validShippingDocument(doc Object, write bool) bool {
 	version, _ := doc["contract_version"].(string)
-	if !exactKeys(doc, "ok", "ord", "customer_id", "contract_version", "shipping_address") || doc["ok"] != true || protocolInteger(doc["ord"]) == 0 || protocolInteger(doc["customer_id"]) == 0 || strings.TrimSpace(version) == "" {
+	keys := []string{"ok", "ord", "customer_id", "contract_version", "shipping_address"}
+	if revision, present := doc["address_revision"]; present {
+		if _, valid := shippingOpaque(revision); !valid {
+			return false
+		}
+		keys = append(keys, "address_revision")
+	}
+	if !exactKeys(doc, keys...) || doc["ok"] != true || protocolInteger(doc["ord"]) == 0 || protocolInteger(doc["customer_id"]) == 0 || strings.TrimSpace(version) == "" {
 		return false
 	}
 	if doc["shipping_address"] == nil {

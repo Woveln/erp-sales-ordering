@@ -108,7 +108,7 @@ var bodySchemas = map[string]*wireType{
 	"POST /api/orders/{id}/resubmit":                   structure("Resubmission", false, required("return_revision", wireInt), required("input", wireOrder)),
 	"POST /api/orders/{id}/actions":                    variants("approve", "return", "cancel"),
 	"POST /api/orders/{id}/shipping-address/reconcile": structure("ShippingReconcile", true, required("expected_revision", wireInt)),
-	"PUT /api/orders/{id}/shipping-address":            structure("ManualShipping", true, required("address_id", wireString), required("expected_address_version", wireString), required("expected_contract_version", wireString)),
+	"PUT /api/orders/{id}/shipping-address":            structure("ManualShipping", true, required("address_id", wireString), required("expected_address_version", wireString), required("expected_contract_version", wireString), required("expected_address_revision", wireString), required("replace_existing", wireBool), required("confirmation_id", wireString)),
 	"PUT /api/order-drafts/{id}":                       structure("Save", false, nullableField("revision", wireUUID), required("draft", wireDraft)),
 	"POST /api/personnel/accounts": structure("CreateAccount", false, required("role", variants("admin", "review_finance", "customer")),
 		required("username", wireString), nullableField("customer_id", wireInt), nullableField("customer_name", wireString), nullableField("password", wireString)),

@@ -65,7 +65,7 @@ func TestDocumentedRoutes(test *testing.T) {
 			delete(routes[name], pattern)
 		}
 	}
-	if count != 96 {
+	if count != 98 {
 		test.Fatal(count)
 	}
 	for name, extra := range routes {

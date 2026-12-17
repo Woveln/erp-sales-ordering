@@ -116,6 +116,7 @@ func viewerSnapshot(snapshot Object, user Identity) Object {
 	view := maps.Clone(snapshot)
 	delete(view, "contract_remark")
 	delete(view, "shipping_address")
+	delete(view, "after_add_shipping")
 	delete(view, "shipping_proof")
 	delete(view, "zhibang_customer_id")
 	delete(view, "contract_customer_source")
@@ -211,6 +212,9 @@ func visibleOrderWithBusinessTypes(order Object, user Identity, normalBusinessTy
 	}
 	snapshotView := viewerSnapshot(snapshot, user)
 	if staff {
+		if frozen := Obj(snapshot["after_add_shipping"]); frozen != nil {
+			snapshotView["shipping_selection"] = Object{"address_id": frozen["address_id"], "address_version": frozen["address_version"]}
+		}
 		if selection, _, _, present, err := decodeFrozenShipping(snapshot); err == nil && present {
 			snapshotView["shipping_selection"] = Object{"address_id": selection.AddressID, "address_version": selection.AddressVersion}
 		}

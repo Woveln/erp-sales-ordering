@@ -130,7 +130,8 @@ func (app *App) resolveShippingSelectionRaw(ctx context.Context, customerID int6
 	if !caps.ReadEnabled {
 		return nil, FailCode(503, "shipping_address_unavailable", "收货地址服务暂不可用或尚未启用")
 	}
-	if !caps.WriteEnabled {
+	_, manual := client.manualCapabilities(ctx, caps)
+	if !caps.WriteEnabled && !manual {
 		return nil, FailCode(503, "shipping_write_unavailable", "当前仅可查看收货地址，请清除选择后留空提交")
 	}
 	addresses, err := client.addressesRaw(ctx, rawCustomerID)
@@ -159,7 +160,11 @@ func (app *App) resolveShippingSelectionRaw(ctx context.Context, customerID int6
 	); message != "" {
 		return nil, Bad("收货地址簿字段过长或包含控制字符，请到智邦地址簿维护后重试")
 	}
-	return shippingAddressSnapshotRaw(customerID, rawCustomerID, entry), nil
+	frozen := shippingAddressSnapshotRaw(customerID, rawCustomerID, entry)
+	if manual {
+		frozen["after_add"] = true
+	}
+	return frozen, nil
 }
 
 func optionalShippingText(value *string) string {

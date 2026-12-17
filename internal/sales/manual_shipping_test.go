@@ -7,6 +7,65 @@ import (
 	"testing"
 )
 
+func TestSelectedShippingAfterAttach(t *testing.T) {
+	for _, mode := range []string{"direct", "finance", "existing", "unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			env := newShippingTestEnv(t)
+			env.ship.isolatedWriteProof = nil
+			env.bridge.manualWrite = true
+			if mode == "existing" {
+				env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFiveFields{Address: shippingText("原址")}})
+			}
+			if mode == "unknown" {
+				env.bridge.setFail(&shippingPutFail{Status: 504, Code: "upstream_timeout"})
+			}
+			owner := shippingOwner()
+			input, err := env.preparedInput(owner, shippingOrderInput(shippingSelectionFixture(), "delivery"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := env.app.createOrder(t.Context(), owner, input, mode != "finance")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "finance" {
+				view, err = shippingFinanceApprove(env, input.RequestID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			env = env.restart()
+			if _, err := env.app.verifiedAttachedOrder(t.Context(), owner, input.RequestID, nil); err != nil {
+				t.Fatal(err)
+			}
+			approvals, rebates := shippingContractEvents(t, env, input.RequestID)
+			_, list, get, put, saves := env.bridge.counts()
+			t.Logf("status=%v list/get/put/save=%d/%d/%d/%d", view["shipping_after_add"], list, get, put, saves)
+			if approvals != 1 || rebates != 1 || len(shippingCatalogAdds(env)) != 1 {
+				t.Fatal("approval, rebate or add count changed")
+			}
+			if mode == "existing" {
+				if put != 0 || saves != 0 {
+					t.Fatal("replaced existing address")
+				}
+				return
+			}
+			if get != 2 || put != 1 {
+				t.Fatal("unexpected address attempts")
+			}
+			if mode == "unknown" {
+				if saves != 0 || view["shipping_after_add"] != "check_required" {
+					t.Fatal("unknown result not reported")
+				}
+				return
+			}
+			if saves != 1 || view["shipping_after_add"] != "verified" {
+				t.Fatal("missing verified write")
+			}
+		})
+	}
+}
+
 func TestManualShippingAfterAdd(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -14,6 +73,7 @@ func TestManualShippingAfterAdd(t *testing.T) {
 		status  int
 	}{
 		{"success", nil, 200},
+		{"replace", nil, 200},
 		{"conflict", &shippingPutFail{Status: 409, Code: "state_conflict"}, 409},
 		{"timeout", &shippingPutFail{Status: 504, Code: "upstream_timeout"}, 502},
 		{"timeout-committed", &shippingPutFail{Status: 504, Code: "upstream_timeout", Commit: true}, 200},
@@ -25,6 +85,8 @@ func TestManualShippingAfterAdd(t *testing.T) {
 
 func testManualShipping(t *testing.T, failure *shippingPutFail, status int) {
 	env := newShippingTestEnv(t)
+	env.ship.isolatedWriteProof = nil
+	env.bridge.manualWrite = true
 	owner := shippingOwner()
 	prepared, err := env.preparedInput(owner, shippingOrderInput(nil, "delivery"))
 	if err != nil {
@@ -55,12 +117,15 @@ func testManualShipping(t *testing.T, failure *shippingPutFail, status int) {
 	if _, err := call(Identity{Username: "other", Token: "token"}, "GET", nil); err == nil {
 		t.Fatal("other employee allowed")
 	}
+	if t.Name() == "TestManualShippingAfterAdd/replace" {
+		env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFiveFields{Address: shippingText("旧地址")}})
+	}
 	initial, err := call(owner, "GET", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	entry := shippingAddressFixture()
-	body := Object{"address_id": entry.AddressID, "expected_address_version": entry.AddressVersion, "expected_contract_version": initial["contract_version"]}
+	body := Object{"address_id": entry.AddressID, "expected_address_version": entry.AddressVersion, "expected_contract_version": initial["contract_version"], "confirmation_id": initial["confirmation_id"], "expected_address_revision": initial["address_revision"], "replace_existing": initial["has_existing"]}
 	env.bridge.setFail(failure)
 	result, err := call(owner, "PUT", body)
 	if status != 200 {
@@ -74,12 +139,20 @@ func testManualShipping(t *testing.T, failure *shippingPutFail, status int) {
 	if list != 2 || get != 3 || put != 1 {
 		t.Fatalf("list/get/put=%d/%d/%d", list, get, put)
 	}
-	if status == 200 {
-		if _, err := call(owner, "PUT", body); err == nil {
-			t.Fatal("stale version allowed")
+	env = env.restart()
+	env.bridge.setState(shippingBridgeState{})
+	if _, err := call(owner, "PUT", body); err == nil {
+		t.Fatal("replay after restart allowed")
+	}
+	if status == 502 {
+		pending, err := call(owner, "GET", nil)
+		if err != nil || pending["pending"] != true || pending["writable"] != false {
+			t.Fatal("unknown result must remain read-only")
 		}
 	}
-	env.ship.isolatedWriteProof = nil
+	env.bridge.mu.Lock()
+	env.bridge.manualWrite = false
+	env.bridge.mu.Unlock()
 	old, err := call(owner, "GET", nil)
 	if err != nil || old["writable"] != false {
 		t.Fatalf("old bridge: %v", err)
