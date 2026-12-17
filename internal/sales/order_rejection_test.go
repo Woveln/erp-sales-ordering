@@ -385,16 +385,29 @@ func TestBinaryOrderRejections(test *testing.T) {
 		test.Logf("合法重提对照 %+v -> %+v", before, after)
 		before = state("")
 		direct := input(valid)
-		unbound := func(payload string) {
+		submitDirect := func(payload string) {
 			test.Helper()
 			prior := state("")
-			response, raw := send("POST", "sales-contracts", payload, media)
-			var result Object
-			if response.StatusCode != 409 || Decode([]byte(raw), &result) != nil || result["code"] != "attribution_unverifiable" || state("") != prior {
-				test.Fatalf("旧桥未绑定 %d %s", response.StatusCode, raw)
+			var linked string
+			for range 2 {
+				response, raw := send("POST", "sales-contracts", payload, media)
+				var result Object
+				if response.StatusCode != 200 || Decode([]byte(raw), &result) != nil {
+					test.Fatalf("直开 %d %s", response.StatusCode, raw)
+				}
+				order := Obj(result["order"])
+				id := Str(order["zhibang_id"])
+				if order["state"] != "approved" || id == "" || linked != "" && linked != id {
+					test.Fatal("直开关联错误")
+				}
+				linked = id
+			}
+			current := state("")
+			if current.additions != prior.additions+1 || current.submissions != prior.submissions+1 || current.patches != prior.patches+1 {
+				test.Fatalf("直开次数异常 %+v -> %+v", prior, current)
 			}
 		}
-		unbound(direct)
+		submitDirect(direct)
 		for _, field := range []string{`,"delivery_method":""`, `,"remark":null`} {
 			post("sales-contracts", strings.TrimSuffix(direct, "}")+field+`}`, "replay/direct/"+field)
 			broken := strings.Replace(edit, `,"remark":"","delivery_method":null`, field, 1)
@@ -465,9 +478,9 @@ func TestBinaryOrderRejections(test *testing.T) {
 			if updated["number"] != placed["number"] || updated["state"] != "pending" {
 				test.Fatal("重提未沿用原单号")
 			}
-			unbound(strings.TrimSuffix(body(), "}") + `,"expected":` + jsonText(priced) + `}`)
+			submitDirect(strings.TrimSuffix(body(), "}") + `,"expected":` + jsonText(priced) + `}`)
 			after := state("")
-			if after.orders != before.orders+1 || after.sequence != before.sequence+1 || after.resubmissions != before.resubmissions+1 || after.additions != before.additions || after.submissions != before.submissions || after.patches != before.patches {
+			if after.orders != before.orders+2 || after.sequence != before.sequence+2 || after.resubmissions != before.resubmissions+1 {
 				test.Fatalf("调价提交计数异常 %+v -> %+v", before, after)
 			}
 		}

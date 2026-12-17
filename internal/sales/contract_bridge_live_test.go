@@ -98,14 +98,15 @@ func TestContractMockParity(t *testing.T) {
 		input["expected"] = call("mirror", "/api/quote", input, 200)
 		created := call("mirror", "/api/orders", input, 200)
 		path := "/api/orders/" + Str(Obj(created["order"])["id"])
+		var linked string
 		for range 2 {
-			if call("mirror", path+"/actions", "approve", 409)["code"] != "attribution_unverifiable" {
-				t.Fatal("unexpected refusal")
-			}
+			call("mirror", path+"/actions", "approve", 200)
 			order := Obj(call("mirror", path, nil, 200)["order"])
-			if order["state"] != "pending" || order["zhibang_id"] != nil || order["contract_submitted"] == true {
-				t.Fatal("unbound order advanced")
+			id := Str(order["zhibang_id"])
+			if order["state"] != "approved" || id == "" || linked != "" && linked != id || order["zhibang_number"] != Obj(created["order"])["number"] {
+				t.Fatal("合同关联错误")
 			}
+			linked = id
 		}
 	}
 }
