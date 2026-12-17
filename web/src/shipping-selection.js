@@ -594,6 +594,16 @@ export function shippingStatusMeta(view, { staff = false, lookup = null } = {}) 
         tone: 'warning', reason, canReconcile,
       }
     case 'conflict':
+      if (view?.order?.state === 'pending' && !['content_mismatch', 'address_id_mismatch', 'contract_modified',
+        'contract_identity_mismatch', 'shipping_conflict', 'write_conflict', 'address_changed', 'set_rejected',
+        'set_failed', 'contract_locked'].includes(rawReason)) {
+        return {
+          recognized: true, status, label: '收货地址待核实',
+          detail: staff ? '保存结果尚未确认，请核对原合同，不要重复建单或写入地址。'
+            : '请保留订单号并联系业务员，无需重复下单。',
+          tone: 'warning', reason, canReconcile,
+        }
+      }
       return {
         recognized: true, status, label: '收货地址冲突，请人工核对',
         detail: staff

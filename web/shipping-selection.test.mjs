@@ -418,6 +418,10 @@ test('收货状态文案区分已建待核对、冲突和已核对，客户不�
     shipping_actions: ['reconcile'], shipping_revision: 4,
   }, { staff: true })
   assert.equal(conflict.label, '收货地址冲突，请人工核对')
+  for (const shipping_reason of ['shipping_conflict', 'content_mismatch', 'write_conflict', 'write_unconfirmed']) {
+    const meta = shippingStatusMeta({ order: { state: 'pending', shipping_status: 'conflict', shipping_reason } }, { staff: true })
+    assert.equal(meta.label, shipping_reason === 'write_unconfirmed' ? '收货地址待核实' : '收货地址冲突，请人工核对')
+  }
   assert.match(conflict.detail, /部分人工填写/)
   assert.match(conflict.detail, /不会覆盖/)
   assert.doesNotMatch(conflict.detail, /合成联系人|13800000000/)

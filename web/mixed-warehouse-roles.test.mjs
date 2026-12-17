@@ -1379,7 +1379,7 @@ test('员工从下拉切换客户后清空选址，切回也不恢复旧选择',
   }
 })
 
-test('待审核订单只读回查地址相同不报差异，再次回查未确认仍保留冲突', async () => {
+test('待审核订单保存结果未知时地址待核实，只读回查一致后再回查未确认不误报差异', async () => {
   contractServer.setRole('staff')
   contractServer.clearLog()
   const view = {
@@ -1391,13 +1391,15 @@ test('待审核订单只读回查地址相同不报差异，再次回查未确�
   const detail = mountComponent(mainModule.OrderDetail, { id: 94, identity: { staff: true, can_lookup_contract: true } })
   try {
     await detail.waitFor(() => detail.text().includes('核对原合同'))
+    assert.match(detail.text(), /收货地址待核实/)
+    assert.doesNotMatch(detail.text(), /存在差异|收货地址冲突/)
     await detail.clickButton(/核对原合同/)
     await detail.waitFor(() => detail.text().includes('回查地址一致，订单待审核'))
     assert.match(detail.text(), /保存结果仍未确认/)
     assert.doesNotMatch(detail.text(), /存在差异|收货地址冲突/)
     contractServer.setOrderView(94, { ...view, lookupShipping: 'unconfirmed' })
     await detail.clickButton(/核对原合同/)
-    await detail.waitFor(() => detail.text().includes('创建回执已核对') && detail.text().includes('收货地址冲突'))
+    await detail.waitFor(() => detail.text().includes('创建回执已核对') && detail.text().includes('收货地址待核实'))
     assert.doesNotMatch(detail.text(), /回查地址一致/)
     assert.equal(contractServer.log.filter(entry => entry.method !== 'GET').length, 0)
   } finally {
