@@ -1,6 +1,7 @@
 package sales
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -19,22 +20,31 @@ const (
 	contractDiscount      = "sysIcusIInheritIdIidI4089"
 	contractBase          = "sysIcusIInheritIdIidI4637"
 	contractBridgeWarning = "智邦合同明细配置不完整：已配置返利/运费等 Bridge 补写列，但业务类型未映射到 sysIcusIInheritIdIidI4102；当前配置下将跳过 Bridge 明细补写，请到「智邦高级设置」补配 detail_fields.business_type 后重启"
-	contractBaseWarning   = "历史订单未留存常用单位数量，跳过明细 4637，请在智邦核对"
 )
 
 type contractField struct{ key, label string }
 
 var contractHeaders = []contractField{{"department", "所属部门"}, {"salesperson", "销售人员"}, {"recipient", "收货人"}, {"recipient_phone", "收货电话"}}
 var contractStrict = []contractField{{"auxiliary_unit", "辅助单位"}, {"auxiliary_quantity", "辅助数量"}, {"warehouse", "仓库"}, {"storage_location", "库位"}, {"outbound_method", "出库方式"}, {"points", "积分"}}
-var contractAdvisory = []contractField{{"business_type", "业务类型"}, {"freight_unit", "单件运费"}, {"freight_total", "合计运费"}, {"rebate_unit", "单件返利"}, {"rebate_total", "合计返利"}, {"discount_policy", "优惠政策"}, {"freight_pay_mode", "运费支付方式"}, {"logistics_company", "物流公司"}, {"base_quantity", "常用单位数量"}}
+var contractAdvisory = []contractField{{"business_type", "业务类型"}, {"freight_unit", "单件运费"}, {"freight_total", "合计运费"}, {"rebate_unit", "单件返利"}, {"rebate_total", "合计返利"}, {"discount_policy", "优惠政策"}, {"freight_pay_mode", "运费支付方式"}, {"logistics_company", "物流公司"}}
 var contractCustomKey = regexp.MustCompile(`^!B__SysCusmf_[0-9_]{1,80}$`)
 var contractNativeKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 type contractService struct {
+	querySubmission                                   func(context.Context, detailSubmissionIntent) bool
 	app                                               *App
 	write, headers, fields, columns, policy, shipment Object
 	interval                                          time.Duration
 	warning                                           string
+	legacy4637Ignored                                 bool
+	exclusiveWindow                                   bool
+	exclusiveInvalid                                  bool
+	upstreamUniqueHTID                                bool
+	upstreamUniqueInvalid                             bool
+	conditionalDetailWrite                            bool
+	simulatedCapabilities                             *ContractCapabilityProfile
+	creationSource                                    string
+	negotiate                                         func(context.Context) (contractProof, error)
 }
 
 func RegisterContract(app *App, routes Routes) error {
@@ -47,6 +57,11 @@ func RegisterContract(app *App, routes Routes) error {
 		return err
 	}
 	service.app = app
+	if configureContractNegotiation != nil && app.Mode == "zhibang" {
+		if err := configureContractNegotiation(service); err != nil {
+			return err
+		}
+	}
 	app.Contract = service
 	if service.warning != "" {
 		Audit("contract_config", Object{"warning": service.warning})
@@ -62,6 +77,7 @@ func RegisterContract(app *App, routes Routes) error {
 	routes["GET /api/orders/{id}/contract-lookup"] = service.lookupHandler
 	routes["POST /api/orders/{id}/contract-submit"] = service.submitHandler
 	routes["POST /api/orders/{id}/contract-link"] = service.link
+	routes["POST /api/orders/{id}/shipping-address/reconcile"] = service.reconcileShipping
 	service.fulfillmentRoutes(routes)
 	return nil
 }
@@ -82,8 +98,84 @@ func (service *contractService) ValidateConfig(values map[string]string) error {
 	return err
 }
 
+func parseContractSafetyFlag(raw, trueAlias, falseAlias string) (bool, bool) {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	switch normalized {
+	case "", "false", "0", falseAlias:
+		return false, true
+	case "true", "1", trueAlias:
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func (service *contractService) allowsDetailWrite() bool {
+	if service == nil || service.exclusiveInvalid {
+		return false
+	}
+	if service.simulatedCapabilities != nil && service.simulatedCapabilities.ExclusiveDetailWriteProof {
+		return true
+	}
+	if service.conditionalDetailWrite {
+		return true
+	}
+	if service.app != nil && service.app.Settings != nil {
+		if raw, exists := service.app.Settings["SALES_CONTRACT_EXCLUSIVE_WINDOW"]; exists {
+			enabled, ok := parseContractSafetyFlag(raw, "exclusive", "non_exclusive")
+			return ok && enabled
+		}
+	}
+	return service.exclusiveWindow
+}
+
+func (service *contractService) allowsShippingWrite() bool {
+	if service == nil || service.exclusiveInvalid {
+		return false
+	}
+	if service.simulatedCapabilities != nil && service.simulatedCapabilities.ExclusiveShippingWriteProof {
+		return true
+	}
+	if service.app != nil && service.app.Settings != nil {
+		if raw, exists := service.app.Settings["SALES_CONTRACT_EXCLUSIVE_WINDOW"]; exists {
+			enabled, ok := parseContractSafetyFlag(raw, "exclusive", "non_exclusive")
+			return ok && enabled
+		}
+	}
+	return service.exclusiveWindow
+}
+
+func (service *contractService) allowsUpstreamUniqueHTID() bool {
+	if service == nil || service.upstreamUniqueInvalid {
+		return false
+	}
+	if service.app != nil && service.app.Settings != nil {
+		if raw, exists := service.app.Settings["SALES_CONTRACT_UPSTREAM_UNIQUE_HTID"]; exists {
+			enabled, ok := parseContractSafetyFlag(raw, "unique", "none")
+			return ok && enabled
+		}
+	}
+	return service.upstreamUniqueHTID
+}
+
 func contractConfigure(values map[string]string, startup bool) (*contractService, error) {
 	service := &contractService{interval: 900 * time.Second}
+	if raw, exists := values["SALES_CONTRACT_EXCLUSIVE_WINDOW"]; exists {
+		enabled, ok := parseContractSafetyFlag(raw, "exclusive", "non_exclusive")
+		if !ok {
+			service.exclusiveInvalid = true
+			return nil, Bad("SALES_CONTRACT_EXCLUSIVE_WINDOW 配置无效，仅允许 exclusive/true/1 或 non_exclusive/false/0")
+		}
+		service.exclusiveWindow = enabled
+	}
+	if raw, exists := values["SALES_CONTRACT_UPSTREAM_UNIQUE_HTID"]; exists {
+		enabled, ok := parseContractSafetyFlag(raw, "unique", "none")
+		if !ok {
+			service.upstreamUniqueInvalid = true
+			return nil, Bad("SALES_CONTRACT_UPSTREAM_UNIQUE_HTID 配置无效，仅允许 unique/true/1 或 none/false/0")
+		}
+		service.upstreamUniqueHTID = enabled
+	}
 	if raw := values["ZHIBANG_SHIPMENT_SYNC_SECONDS"]; raw != "" {
 		seconds, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil || seconds < 60 || seconds > 86400 {
@@ -142,14 +234,12 @@ func contractConfigure(values map[string]string, startup bool) (*contractService
 	}
 	service.headers = Obj(service.write["header_fields"])
 	service.fields = Obj(service.write["detail_fields"])
+	if service.fields != nil && service.fields["base_quantity"] != nil {
+		service.legacy4637Ignored = true
+		delete(service.fields, "base_quantity")
+	}
 	if err := service.checkWrite(startup); err != nil {
 		return nil, err
-	}
-	if service.fields["base_quantity"] != nil {
-		var catalog Object
-		if Decode([]byte(values["ZHIBANG_CATALOG_FIELDS"]), &catalog) != nil || catalog["product_id"] != "ord" || catalog["unit_id"] != "unitjb" || catalog["unit_names"] != "units" {
-			return nil, Bad("常用单位数量需要商品映射 product_id=ord、unit_id=unitjb、unit_names=units")
-		}
 	}
 	if service.columns == nil {
 		return nil, Bad("启用智邦合同写入前须配置合同回查列")
@@ -247,11 +337,11 @@ func (service *contractService) checkWrite(startup bool) error {
 			continue
 		}
 		name := Str(service.fields[field.key])
-		if field.key != "base_quantity" && !validKey(name) {
+		if !validKey(name) {
 			return invalid
 		}
-		if name == contractBase && field.key != "base_quantity" {
-			return Bad("明细 4637 仅可配置为常用单位数量 base_quantity")
+		if name == contractBase {
+			return Bad("明细 4637 已停用，不可映射到其他字段")
 		}
 		if previous := seen[name]; previous != "" {
 			return Bad(fmt.Sprintf("智邦明细字段 %s 同时映射到 %s 与 %s，请修正 ZHIBANG_CONTRACT_WRITE 后重试", name, previous, field.label))
@@ -273,11 +363,8 @@ func (service *contractService) checkWrite(startup bool) error {
 			}
 		}
 	}
-	if value := service.fields["base_quantity"]; value != nil && value != contractBase {
-		return Bad("常用单位数量须映射到 sysIcusIInheritIdIidI4637")
-	}
 	if bridge && service.fields["business_type"] != contractBusiness {
-		if !startup || service.fields["base_quantity"] != nil {
+		if !startup {
 			return Bad("配置了返利/运费等 Bridge 补写明细列，但明细业务类型未映射到 sysIcusIInheritIdIidI4102；请同时配置 detail_fields.business_type，否则 Bridge 会拒绝整批明细补写")
 		}
 		service.warning = contractBridgeWarning

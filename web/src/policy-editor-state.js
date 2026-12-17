@@ -1,4 +1,6 @@
 /** Pure B (confirmed baseline) / D (raw local intent) / S (fresh latest) state machine. */
+import { isPolicySchemaConflict, policySchemaConflictMessage } from './policy-schema.js'
+
 const copyPolicyData = value => Array.isArray(value) ? value.map(copyPolicyData) : value !== null && typeof value === 'object'
   ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, copyPolicyData(entry)])) : value
 const copy = value => typeof structuredClone === 'function' ? structuredClone(value) : copyPolicyData(value)
@@ -7,7 +9,7 @@ const comparableNumber = (_key, value) => typeof value === 'number' && !Number.i
 const same = (a, b) => JSON.stringify(a, comparableNumber) === JSON.stringify(b, comparableNumber)
 const date = value => value ? String(value).slice(0, 10) : ''
 const enabled = rule => rule?.enabled !== false && rule?.enabled !== 0
-export const coordinate = row => String(Number(row.type_id) || 1) + ':' + (row.unit_id == null || row.unit_id === '' ? 'all' : row.unit_id)
+export const coordinate = row => String(Number(row.type_id) || 1)
 export const stamp = rule => rule?.id == null ? null : { id: rule.id, version: rule.version, updated_at: rule.updated_at }
 const numberId = value => value == null || value === '' ? null : Number(value)
 const integer = value => /^\d+$/.test(String(value ?? '').trim()) ? Number(value) : NaN
@@ -21,19 +23,18 @@ export function moneyCents(value) {
 export function rebateForm(rule, uid = null) {
   const unit = rule?.per_unit_cents != null
   return { uid: uid ?? (rule?.id == null ? 'new' : 'saved-' + rule.id), persistedId: rule?.id ?? null, type_id: String(rule?.type_id ?? 1),
-    unit_id: rule?.unit_id == null ? '' : String(rule.unit_id), method: unit ? 'unit' : 'rate',
+    method: unit ? 'unit' : 'rate',
     value: rule ? String(Number(unit ? rule.per_unit_cents : rule.rate_bps) / 100) : '',
     enabled: rule ? enabled(rule) : true, starts_on: date(rule?.starts_on), ends_on: date(rule?.ends_on) }
 }
-export const blankGiftTier = () => ({ buy_quantity: '', buy_unit_id: '', gift_product: null, gift_unit_id: '',
+export const blankGiftTier = () => ({ buy_quantity: '', gift_product: null,
   gift_quantity: '1', label: '', repeat: 'once', max_uses: '', split: null })
 export function giftForm(rule) {
   return { no_auto_gift: Boolean(rule?.no_auto_gift), enabled: rule ? enabled(rule) : true,
     starts_on: date(rule?.starts_on), ends_on: date(rule?.ends_on),
     tiers: rule?.tiers?.length ? rule.tiers.map(tier => ({ buy_quantity: String(tier.buy_quantity ?? ''),
-      buy_unit_id: tier.buy_unit_id == null ? '' : String(tier.buy_unit_id),
       gift_product: tier.gift_product_id == null ? null : { id: String(tier.gift_product_id), label: tier.gift_product_name ?? String(tier.gift_product_id) },
-      gift_unit_id: tier.gift_unit_id == null ? '' : String(tier.gift_unit_id), gift_quantity: String(tier.gift_quantity ?? ''),
+      gift_quantity: String(tier.gift_quantity ?? ''),
       label: tier.label ?? '', repeat: tier.repeat ? 'repeat' : 'once', max_uses: tier.max_uses == null ? '' : String(tier.max_uses),
       split: tier.split?.length ? tier.split.map(segment => ({ quantity: String(segment.quantity), business_type: segment.business_type })) : null,
     })) : [blankGiftTier()] }
@@ -51,19 +52,18 @@ export function rebateValue(form) {
 export function giftValue(form) {
   return { no_auto_gift: !!form.no_auto_gift, enabled: !!form.enabled, starts_on: form.starts_on || null,
     ends_on: form.ends_on || null, tiers: form.no_auto_gift ? [] : (form.tiers ?? []).map(tier => ({
-      buy_quantity: integer(tier.buy_quantity), buy_unit_id: numberId(tier.buy_unit_id), gift_product_id: numberId(tier.gift_product?.id),
-      gift_unit_id: numberId(tier.gift_unit_id), gift_quantity: integer(tier.gift_quantity), label: String(tier.label ?? '').trim(),
+      buy_quantity: integer(tier.buy_quantity), gift_product_id: numberId(tier.gift_product?.id),
+      gift_quantity: integer(tier.gift_quantity), label: String(tier.label ?? '').trim(),
       repeat: tier.repeat === 'repeat', max_uses: tier.repeat === 'repeat' && String(tier.max_uses ?? '').trim() ? integer(tier.max_uses) : null,
       ...(tier.split?.length ? { split: tier.split.map(segment => ({ quantity: integer(segment.quantity), business_type: String(segment.business_type ?? '').trim() })) } : {}),
     })) }
 }
 const ruleValue = rule => rule ? rebateValue(rebateForm(rule)) : null
-// Match checked_tiers: Option<unit_id> (None first), then buy_quantity. Never sort split segments
+// Match checked_tiers: sorted by buy_quantity. Never sort split segments
 // or the raw form; incomplete/invalid draft coordinates keep their original order as well.
 const normalizedGiftValue = value => {
-  if (!value || !value.tiers.every(tier => Number.isInteger(tier.buy_quantity) && tier.buy_quantity > 0
-    && (tier.buy_unit_id == null || (Number.isInteger(tier.buy_unit_id) && tier.buy_unit_id > 0)))) return value
-  return { ...value, tiers: [...value.tiers].sort((a, b) => (a.buy_unit_id ?? 0) - (b.buy_unit_id ?? 0) || a.buy_quantity - b.buy_quantity) }
+  if (!value || !value.tiers.every(tier => Number.isInteger(tier.buy_quantity) && tier.buy_quantity > 0)) return value
+  return { ...value, tiers: [...value.tiers].sort((left, right) => left.buy_quantity - right.buy_quantity) }
 }
 const giftRuleValue = rule => rule ? normalizedGiftValue(giftValue(giftForm(rule))) : null
 const sameVersion = (a, b) => same(stamp(a), stamp(b))
@@ -101,7 +101,7 @@ export function diffPolicy(baseline, draft) {
   const { byCoordinate: local, placeholders, duplicates, businessRows } = normalizeRebateDrafts(baseline.rebates, draft.rebates)
   let rawDirty = placeholders.length > 0
   for (const row of duplicates) {
-    const message = '同一返利种类与单位只能设置一条，请删除重复行。'
+    const message = '同一返利种类只能设置一条，请删除重复行。'
     errors['draft:' + row.uid] = message
     errors['draft:' + local.get(coordinate(row)).uid] = message
   }
@@ -111,14 +111,14 @@ export function diffPolicy(baseline, draft) {
     if (old && same(ruleValue(old), value) && raw) continue
     rawDirty = true
     if (!Number.isFinite(rebateAmount(row))) errors['draft:' + row.uid] = '请填写有效的返利数字，最多两位小数。'
-    else if (Number(raw) < 0 || Number(raw) > (row.method === 'unit' ? 10000 : 100)) errors['draft:' + row.uid] = row.method === 'unit' ? '每销售单位返利应为 0 至 10000 元。' : '返利比例需在 0 到 100 之间。'
+    else if (Number(raw) < 0 || Number(raw) > (row.method === 'unit' ? 10000 : 100)) errors['draft:' + row.uid] = row.method === 'unit' ? '每主单位返利应为 0 至 10000 元。' : '返利比例需在 0 到 100 之间。'
     else if (row.starts_on && row.ends_on && row.ends_on < row.starts_on) errors['draft:' + row.uid] = '截止日不能早于生效日。'
-    rebates.push({ type_id: Number(row.type_id), unit_id: numberId(row.unit_id), op: 'save', expected: stamp(old), value })
+    rebates.push({ type_id: Number(row.type_id), op: 'save', expected: stamp(old), value })
     targets.push({ kind: 'draft', uid: row.uid })
   }
   for (const [key, old] of base) {
     if (local.has(key)) continue
-    rebates.push({ type_id: Number(old.type_id ?? 1), unit_id: numberId(old.unit_id), op: 'delete', expected: stamp(old) })
+    rebates.push({ type_id: Number(old.type_id ?? 1), op: 'delete', expected: stamp(old) })
     targets.push({ kind: 'deleted', id: old.id })
   }
   let gift
@@ -132,10 +132,10 @@ export function diffPolicy(baseline, draft) {
     const key = 'freight:' + unit, old = baseline.freight?.[unit], cents = moneyCents(raw)
     if (cents === null) { if (old) rawDirty = true; continue }
     if (baseline.freight === undefined) errors[key] = '运费基线尚未读取成功，请重试后再保存。'
-    else if (!/^[1-9]\d*$/.test(unit) || !Number.isSafeInteger(Number(unit))) errors[key] = '请选择有效的销售单位。'
-    else if (Number.isNaN(cents)) errors[key] = '请填写最多两位小数的每单位运费。'
-    else if (cents > 1_000_000) errors[key] = '每单位运费须为 0 至 10000 元。'
-    else if (cents !== old?.unit_cents) freights.push({ unit_id: Number(unit), expected_revision: old?.revision ?? null,
+    else if (unit !== 'product') errors[key] = '运费规则坐标无效，请重新读取。'
+    else if (Number.isNaN(cents)) errors[key] = '请填写最多两位小数的每主单位运费。'
+    else if (cents > 1_000_000) errors[key] = '每主单位运费须为 0 至 10000 元。'
+    else if (cents !== old?.unit_cents) freights.push({ expected_revision: old?.revision ?? null,
       expected_unit_cents: old?.unit_cents ?? null, unit_cents: cents })
   }
   let remark
@@ -288,8 +288,8 @@ export function policyEditorReducer(state, action) {
       draft.gift = { state: baseline.gift ? 'present' : 'absent', form: giftForm(baseline.gift) }
     }
     for (const rate of action.response.freights ?? []) {
-      baseline.freight[rate.unit_id] = rate
-      draft.freight[rate.unit_id] = (rate.unit_cents / 100).toFixed(2)
+      baseline.freight.product = rate
+      draft.freight.product = (rate.unit_cents / 100).toFixed(2)
     }
     if (Object.prototype.hasOwnProperty.call(action.response, 'remark')) {
       baseline.remark = action.response.remark
@@ -337,7 +337,9 @@ export function createPolicyEditor({ contextKey, read, write, validate = () => (
       return !disposed && matches(state, id)
     } catch (error) {
       if (!matches(state, id) || disposed) return false
-      if (error.status === 409 || !error.status) {
+      if (isPolicySchemaConflict(error)) {
+        dispatch({ type: 'SAVE_ERROR', ...id, errors: { server: policySchemaConflictMessage(error) } })
+      } else if (error.status === 409 || !error.status) {
         // No PUT replay: only a complete, successful read may supply S.
         dispatch({ type: 'SAVE_ERROR', ...id, errors: { server: error.message } })
         await reload()
@@ -346,7 +348,7 @@ export function createPolicyEditor({ contextKey, read, write, validate = () => (
         const row = target ? frozen.targets[Number(target[1])] : null
         const freight = /^freights\.(\d+)$/.exec(error.path ?? '')
         const rate = freight && frozen.body.freights?.[Number(freight[1])]
-        const key = rate ? 'freight:' + rate.unit_id : row ? row.kind === 'draft' ? 'draft:' + row.uid : 'deleted:' + row.id : error.path || 'server'
+        const key = rate ? 'freight:product' : row ? row.kind === 'draft' ? 'draft:' + row.uid : 'deleted:' + row.id : error.path || 'server'
         dispatch({ type: 'SAVE_ERROR', ...id, errors: { [key]: error.message } })
       }
       return false

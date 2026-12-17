@@ -32,12 +32,12 @@ export function createFreightRuleList({ read, initialPage = null }) {
 
 const text = value => (typeof value === 'string' ? value.trim() : '')
 const positive = value => Number.isSafeInteger(value) && value > 0
-export const isFreightRule = rate => positive(rate?.customer_id) && positive(rate.product_id) && positive(rate.unit_id) &&
+export const isFreightRule = rate => positive(rate?.customer_id) && positive(rate.product_id) && !Object.prototype.hasOwnProperty.call(rate, 'unit_id') &&
   positive(rate.revision) && Number.isSafeInteger(rate.unit_cents) && rate.unit_cents >= 0
-export const canAdoptFreight = record => positive(record?.unit_id) && (record.current_revision === null || positive(record.current_revision))
+export const canAdoptFreight = record => positive(record?.id) && positive(record?.customer_id) && positive(record?.product_id) && (record.current_revision === null || positive(record.current_revision))
 export const freightUnitLabel = record => positive(record?.unit_id) ? `${text(record.unit_name) || '未知单位'}（${record.unit_id}）` : '缺少销售单位'
 const sameFreightCoordinate = (rate, row) => String(rate.customer_id) === String(row.customer_id) &&
-  String(rate.product_id) === String(row.product_id) && String(rate.unit_id) === String(row.unit_id)
+  String(rate.product_id) === String(row.product_id)
 
 export function matchesFreightReceipt(receipt, coordinate, input, unchanged) {
   if (!isFreightRule(receipt) || !sameFreightCoordinate(receipt, coordinate) || receipt.unit_cents !== input.unit_cents) return false
@@ -107,6 +107,7 @@ export function manualRecordRow(record) {
 /** 「设为规则」的二次确认文案：写清会覆盖哪条规则、按什么金额。 */
 export function adoptConfirmText(record, moneyText) {
   const row = manualRecordRow(record)
-  const amount = row.unitCents == null ? '未记录金额' : moneyText(row.unitCents)
-  return `把 ${row.customer} 的 ${row.product} 每${freightUnitLabel(record)}运费设为 ${amount}？仅覆盖该销售单位的规则。`
+  const validCents = Number.isSafeInteger(record.adoption_unit_cents) && record.adoption_unit_cents >= 0 && record.adoption_unit_cents <= 1_000_000
+  const amount = validCents ? moneyText(record.adoption_unit_cents) : '待人工确认金额'
+  return `把 ${row.customer} 的 ${row.product} 每${record.main_unit_name || '商品主单位'}运费设为 ${amount}？此金额依据订单冻结换算或本次人工输入确认，将覆盖该客户此商品的运费规则。手填原值按销售单位保留。`
 }

@@ -12,12 +12,12 @@ import (
 )
 
 const policyOverviewSQL = `SELECT 0 AS kind,r.id,r.scope,r.customer_id,r.product_id,r.enabled,r.starts_on,r.ends_on,r.version,r.source,r.updated_by,r.updated_at,
- r.category,r.unit_id,r.type_id,t.name AS type_name,r.rate_bps,r.per_unit_cents,NULL AS no_auto_gift,NULL AS tiers_json
+ r.category,r.type_id,t.name AS type_name,r.rate_bps,r.per_unit_cents,NULL AS no_auto_gift,NULL AS tiers_json
  FROM rebate_rules r LEFT JOIN rebate_types t ON t.id=r.type_id WHERE r.scope IN ('customer_all','customer_product') AND r.customer_id IS NOT NULL
  UNION ALL
  SELECT 1,id,scope,customer_id,product_id,enabled,starts_on,ends_on,version,source,updated_by,updated_at,
- NULL,NULL,NULL,NULL,NULL,NULL,no_auto_gift,tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id IS NOT NULL
- ORDER BY customer_id,kind,product_id,type_id,unit_id,id`
+ NULL,NULL,NULL,NULL,NULL,no_auto_gift,tiers_json FROM gift_rules_v2 WHERE scope='customer' AND customer_id IS NOT NULL
+ ORDER BY customer_id,kind,product_id,type_id,id`
 
 type policyOverviewQuerier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -33,8 +33,7 @@ type policyOverviewCustomer struct {
 }
 
 type policyOverviewProduct struct {
-	name, code       string
-	units, giftUnits map[int64]string
+	name, code string
 }
 
 type policyOverviewCustomerResult struct {
@@ -96,11 +95,6 @@ func policyOverviewLoadDirectory(ctx context.Context, catalog CatalogService) po
 		if !ValidID(id) {
 			continue
 		}
-		units, _ := importProductUnits(product, false)
-		giftUnits, ok := importProductUnits(product, true)
-		if !ok {
-			giftUnits = nil
-		}
 		name, code := Str(product["name"]), Str(product["code"])
 		if existing, ok := directory.products[id]; ok {
 			if strings.TrimSpace(existing.name) == "" && strings.TrimSpace(name) != "" {
@@ -109,33 +103,14 @@ func policyOverviewLoadDirectory(ctx context.Context, catalog CatalogService) po
 			if existing.code == "" && code != "" {
 				existing.code = code
 			}
-			existing.units = policyOverviewMergeUnits(existing.units, units)
-			existing.giftUnits = policyOverviewMergeUnits(existing.giftUnits, giftUnits)
 			directory.products[id] = existing
 			continue
 		}
 		directory.products[id] = policyOverviewProduct{
 			name: name, code: code,
-			units: policyOverviewMergeUnits(nil, units), giftUnits: policyOverviewMergeUnits(nil, giftUnits),
 		}
 	}
 	return directory
-}
-
-func policyOverviewMergeUnits(existing, incoming map[int64]string) map[int64]string {
-	if len(existing) == 0 && len(incoming) == 0 {
-		return nil
-	}
-	merged := make(map[int64]string, len(existing)+len(incoming))
-	for id, name := range existing {
-		merged[id] = name
-	}
-	for id, name := range incoming {
-		if strings.TrimSpace(merged[id]) == "" {
-			merged[id] = name
-		}
-	}
-	return merged
 }
 
 func policyOverviewProductFields(directory policyOverviewDirectory, rawProductID any) (any, any, policyOverviewProduct, bool) {
@@ -153,17 +128,6 @@ func policyOverviewProductFields(directory policyOverviewDirectory, rawProductID
 		name = product.name
 	}
 	return name, product.code, product, missing
-}
-
-func policyOverviewUnitFields(unitID any, units map[int64]string) (any, bool) {
-	id, present := policyOverviewID(unitID)
-	if !present {
-		return nil, false
-	}
-	if name, ok := units[id]; ok && strings.TrimSpace(name) != "" {
-		return name, false
-	}
-	return nil, true
 }
 
 func policyOverviewID(value any) (int64, bool) {
@@ -214,7 +178,7 @@ func policyOverviewTiers(row Object) ([]Object, bool) {
 	}
 	result := make([]Object, len(tiers))
 	for index, tier := range tiers {
-		value := Object{"buy_quantity": tier.BuyQuantity, "gift_product_id": tier.GiftProductID, "gift_quantity": tier.GiftQuantity, "label": tier.Label, "repeat": tier.Repeat, "max_uses": tier.MaxUses, "buy_unit_id": tier.BuyUnitID, "gift_unit_id": tier.GiftUnitID}
+		value := Object{"buy_quantity": tier.BuyQuantity, "gift_product_id": tier.GiftProductID, "gift_quantity": tier.GiftQuantity, "label": tier.Label, "repeat": tier.Repeat, "max_uses": tier.MaxUses}
 		if tier.Split != nil {
 			value["split"] = tier.Split
 		}
@@ -243,7 +207,7 @@ func policyOverviewRuleRows(ctx context.Context, db policyOverviewQuerier) ([]Ob
 			rebates = append(rebates, row)
 			continue
 		}
-		for _, key := range []string{"category", "unit_id", "type_id", "type_name", "rate_bps", "per_unit_cents"} {
+		for _, key := range []string{"category", "type_id", "type_name", "rate_bps", "per_unit_cents"} {
 			delete(row, key)
 		}
 		gifts = append(gifts, row)
@@ -293,10 +257,8 @@ func (service *policyService) customerPolicyOverview(writer http.ResponseWriter,
 		}
 		customer := ensure(Int(row["customer_id"]))
 		row["customer_name"] = customer.name
-		productName, productCode, product, productMissing := policyOverviewProductFields(directory, row["product_id"])
+		productName, productCode, _, productMissing := policyOverviewProductFields(directory, row["product_id"])
 		row["product_name"], row["product_code"], row["product_missing"] = productName, productCode, productMissing
-		unitName, unitMissing := policyOverviewUnitFields(row["unit_id"], product.units)
-		row["unit_name"], row["unit_name_missing"] = unitName, unitMissing
 		policyOverviewTypeFields(row)
 		customer.rebateRules = append(customer.rebateRules, row)
 	}
@@ -306,26 +268,13 @@ func (service *policyService) customerPolicyOverview(writer http.ResponseWriter,
 		}
 		customer := ensure(Int(row["customer_id"]))
 		row["customer_name"] = customer.name
-		productName, productCode, product, productMissing := policyOverviewProductFields(directory, row["product_id"])
+		productName, productCode, _, productMissing := policyOverviewProductFields(directory, row["product_id"])
 		row["product_name"], row["product_code"], row["product_missing"] = productName, productCode, productMissing
 		tiers, invalid := policyOverviewTiers(row)
 		row["tiers"], row["tiers_invalid"] = tiers, invalid
 		for _, tier := range tiers {
-			buyName, buyMissing := policyOverviewUnitFields(tier["buy_unit_id"], product.units)
-			tier["buy_unit_name"], tier["buy_unit_name_missing"] = buyName, buyMissing
-			giftName, giftCode, giftProduct, giftMissing := policyOverviewProductFields(directory, tier["gift_product_id"])
+			giftName, giftCode, _, giftMissing := policyOverviewProductFields(directory, tier["gift_product_id"])
 			tier["gift_product_name"], tier["gift_product_code"], tier["gift_product_missing"] = giftName, giftCode, giftMissing
-			giftUnits := giftProduct.giftUnits
-			if len(giftUnits) == 0 {
-				giftUnits = giftProduct.units
-			}
-			unitName, unitMissing := policyOverviewUnitFields(tier["gift_unit_id"], giftUnits)
-			if giftUnitID, present := policyOverviewID(tier["gift_unit_id"]); unitMissing && present {
-				if fallback, ok := giftProduct.units[giftUnitID]; ok && strings.TrimSpace(fallback) != "" {
-					unitName, unitMissing = fallback, false
-				}
-			}
-			tier["gift_unit_name"], tier["gift_unit_name_missing"] = unitName, unitMissing
 			if tier["split"] == nil {
 				tier["split"] = []policyGiftSplit{}
 			}

@@ -512,6 +512,17 @@ func (cursor *bodyCursor) object(kind *wireType, path string) error {
 }
 
 func (cursor *bodyCursor) array(kind *wireType, path string) error {
+	if kind == wireLine {
+		legacy := *kind
+		legacy.fields = slices.DeleteFunc(slices.Clone(kind.fields), func(field wireField) bool {
+			switch field.name {
+			case "contract_unit", "policy_quantity", "source_row_keys", "requires_gift_assignment":
+				return true
+			}
+			return false
+		})
+		kind = &legacy
+	}
 	structure := kind.fields != nil
 	if structure {
 		cursor.clean.WriteByte('{')

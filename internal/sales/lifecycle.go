@@ -44,6 +44,16 @@ func (app *App) resubmit(ctx context.Context, user Identity, id string, edit res
 		if order["state"] != "returned" || Int(order["return_revision"]) != edit.Revision {
 			return nil, false, Conflict("订单状态已变化，请刷新后重新打开编辑")
 		}
+		normal, gift := "正常", "赠送"
+		if app.Contract != nil {
+			normal, gift = app.Contract.BusinessTypes()
+		}
+		if ReturnedOrderRequiresStaffPrivilege(user, Obj(order["snapshot"]), normal, gift) {
+			return nil, false, Fail(403, ReturnedPrivilegeBlockedMessage)
+		}
+		if err := ensureNoOpenContractClaim(ctx, db, id, order["zhibang_id"] != nil); err != nil {
+			return nil, false, err
+		}
 		return order, false, nil
 	}
 	order, exists, err := check(app.DB)
@@ -51,7 +61,7 @@ func (app *App) resubmit(ctx context.Context, user Identity, id string, edit res
 		return nil, err
 	}
 	if exists {
-		return VisibleOrder(order, user)
+		return app.visibleOrder(order, user)
 	}
 	history := map[string]bool{}
 	for _, line := range Objects(Obj(order["snapshot"])["lines"]) {
@@ -73,7 +83,7 @@ func (app *App) resubmit(ctx context.Context, user Identity, id string, edit res
 		return nil, err
 	}
 	if exists {
-		return VisibleOrder(order, user)
+		return app.visibleOrder(order, user)
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO order_resubmissions(request_id,order_id,return_revision,request_body,previous_snapshot,previous_remark,submitted_at) SELECT ?,id,?,?,snapshot,remark,? FROM orders WHERE id=?`, input.RequestID, edit.Revision, body, Timestamp(), id)
 	if err != nil {
@@ -86,15 +96,15 @@ func (app *App) resubmit(ctx context.Context, user Identity, id string, edit res
 	if err = app.Policy.RecordFreight(ctx, tx, id, input.CustomerID, snapshot, user.Username); err != nil {
 		return nil, err
 	}
-	return commitView(ctx, tx, id, user)
+	return commitView(ctx, tx, id, user, app)
 }
 
-func commitView(ctx context.Context, tx *sql.Tx, id string, user Identity) (Object, error) {
+func commitView(ctx context.Context, tx *sql.Tx, id string, user Identity, app *App) (Object, error) {
 	order, err := ReadOrder(ctx, tx, id, user)
 	if err != nil {
 		return nil, err
 	}
-	view, err := VisibleOrder(order, user)
+	view, err := app.visibleOrder(order, user)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +127,24 @@ func (app *App) transition(ctx context.Context, user Identity, id, action string
 	now := LocalTime()
 	stamp := now.Format(time.RFC3339Nano)
 	pending := order["state"] == "pending"
+	if service, ok := app.Contract.(*contractService); ok && pending && action == "return" && user.Finance() {
+		claim, _ := order["contract_claim"].(*contractClaim)
+		if claim != nil && claim.Stage == "checking" && claim.SendAttempt == 0 && claim.ReturnRevision == Int(order["return_revision"]) {
+			intent := FrozenIntent{Instance: claim.Instance, EntryMode: ContractEntryMode(claim.EntryMode)}
+			closeCtx := contractSubmitContext(ctx, user, intent, DefaultContractCapabilityProfile(intent.Instance), ContractPreflightDecision{})
+			if err = service.closeUnsentTx(closeCtx, tx, LeaseBoundary{OrderID: id, ReturnRevision: claim.ReturnRevision}, true); err != nil {
+				return nil, err
+			}
+			order, err = ReadOrder(ctx, tx, id, user)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	if action == "delete" {
+		if err = ensureNoOpenContractClaim(ctx, tx, id, order["zhibang_id"] != nil); err != nil {
+			return nil, err
+		}
 		if !pending || order["contract_submitted"] == true || order["zhibang_number"] != nil {
 			return nil, Conflict("只有待审核且未发起智邦合同写入的订单可以删除")
 		}
@@ -132,6 +159,9 @@ func (app *App) transition(ctx context.Context, user Identity, id, action string
 			return nil, err
 		}
 		return app.Contract.Submit(ctx, user, id, &revision)
+	}
+	if err = ensureNoOpenContractClaim(ctx, tx, id, order["zhibang_id"] != nil); err != nil {
+		return nil, err
 	}
 	if pending && order["contract_submitted"] == true {
 		return nil, Conflict("智邦合同已发起写入，请先核对结果")
@@ -167,7 +197,7 @@ func (app *App) transition(ctx context.Context, user Identity, id, action string
 	if _, err = tx.ExecContext(ctx, "INSERT INTO order_events(order_id,actor,action,created_at) VALUES(?,?,?,?)", id, user.Username, event, stamp); err != nil {
 		return nil, err
 	}
-	return commitView(ctx, tx, id, user)
+	return commitView(ctx, tx, id, user, app)
 }
 
 type auditOrderKey struct{}

@@ -1,10 +1,5 @@
 export const snapshotMoney = value => Number.isSafeInteger(value) ? '¥' + (value / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—'
 
-export function snapshotConversion({ base_quantity: quantity, base_unit_name: unit }) {
-  if (typeof quantity !== 'string' || !quantity.trim() || typeof unit !== 'string' || !unit.trim()) return '—'
-  return `${quantity} ${unit}`
-}
-
 export function snapshotLineTotal(line) {
   if (![line.price_cents, line.quantity, line.discount_cents].every(Number.isSafeInteger)) return null
   const total = line.price_cents * line.quantity - line.discount_cents

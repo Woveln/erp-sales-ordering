@@ -36,16 +36,17 @@ func sequence(kind *wireType) *wireType  { return &wireType{name: "a sequence", 
 func variants(names ...string) *wireType { return &wireType{variants: names} }
 
 var (
-	wireString   = &wireType{name: "a string"}
-	wireInt      = &wireType{name: "i64"}
-	wireByte     = &wireType{name: "u8"}
-	wireSize     = &wireType{name: "usize"}
-	wireBool     = &wireType{name: "a boolean"}
-	wireUUID     = &wireType{name: "a formatted UUID string"}
-	wireCents    = &wireType{name: "ManualCents"}
-	wireAmounts  = &wireType{name: "a map"}
-	wireDelivery = variants("delivery", "pickup")
-	wireHeader   = structure("ContractHeader", false,
+	wireString         = &wireType{name: "a string"}
+	wireInt            = &wireType{name: "i64"}
+	wireByte           = &wireType{name: "u8"}
+	wireSize           = &wireType{name: "usize"}
+	wireBool           = &wireType{name: "a boolean"}
+	wireUUID           = &wireType{name: "a formatted UUID string"}
+	wireCents          = &wireType{name: "ManualCents"}
+	wireAmounts        = &wireType{name: "a map"}
+	wirePolicyQuantity = structure("PolicyQuantity", true, required("unit_id", wireInt), required("unit_name", wireString), required("source_factor", wireString), required("target_factor", wireString), required("numerator", wireString), required("denominator", wireString))
+	wireDelivery       = variants("delivery", "pickup")
+	wireHeader         = structure("ContractHeader", false,
 		defaulted("date", wireString), defaulted("department", wireString), defaulted("salesperson", wireString),
 		defaulted("business_type", wireString), defaulted("recipient", wireString), defaulted("recipient_phone", wireString),
 		defaulted("discount_mode", variants("amount", "rate")), defaulted("discount_value", wireInt),
@@ -61,9 +62,13 @@ var (
 		defaultNullable("business_type", wireString), defaultNullable("unit_id", wireInt), defaultNullable("freight_unit_cents", wireInt),
 		defaulted("note", wireString), defaulted("points", wireInt), defaulted("warehouse", wireString), defaulted("storage_location", wireString),
 		defaulted("outbound_method", wireString), defaulted("auxiliary_quantity", wireString), defaultNullable("policy", wireString))
-	wireTerms = structure("Terms", true, required("reason", wireString), required("prices", sequence(wirePrice)), required("gifts", sequence(wireGift)))
-	wireLine  = structure("Line", false,
-		defaultNullable("base_quantity", wireString), defaultNullable("base_unit_name", wireString), defaulted("purchase_main_quantity", wireBool),
+	wireTerms             = structure("Terms", true, required("reason", wireString), required("prices", sequence(wirePrice)), required("gifts", sequence(wireGift)), defaulted("gift_details", sequence(structure("GiftDetail", true, required("row_key", wireString), required("warehouse", wireString), required("storage_location", wireString), required("outbound_method", wireString)))))
+	wireShippingSelection = structure("ShippingSelection", true, required("address_id", wireString), required("address_version", wireString))
+	wireContractUnit      = structure("ContractUnit", false,
+		required("unit_name", wireString), required("source_factor", wireString), required("target_factor", wireString),
+		required("quantity", wireString), required("price_cents", wireInt), required("amount_cents", wireInt))
+	wireLine = structure("Line", false,
+		defaultNullable("base_quantity", wireString), defaultNullable("base_unit_name", wireString), defaulted("purchase_main_quantity", wireBool), defaultNullable("contract_unit", wireContractUnit),
 		required("product_id", wireInt), required("code", wireString), required("name", wireString), required("unit", wireString),
 		defaulted("unit_id", wireInt), required("quantity", wireInt), required("price_cents", wireInt), defaulted("discount_cents", wireInt),
 		required("gift", wireBool), defaulted("legacy_gift", wireBool), defaultNullable("discount_policy", wireString), nullableField("policy", wireString),
@@ -74,7 +79,8 @@ var (
 		defaulted("auxiliary_quantity", wireString), defaulted("warehouse", wireString), defaulted("storage_location", wireString),
 		defaulted("outbound_method", wireString), defaulted("note", wireString), defaulted("points", wireInt), defaultNullable("business_type", wireString),
 		defaultNullable("business_type_verified", wireString), defaulted("freight_cents", wireInt), defaultNullable("freight_unit_cents", wireInt),
-		defaulted("freight_source", wireString), defaultNullable("rebate_cents", wireInt), defaultNullable("row_key", wireString), defaultNullable("line_origin", wireString))
+		defaulted("freight_source", wireString), defaultNullable("rebate_cents", wireInt), defaultNullable("row_key", wireString), defaultNullable("line_origin", wireString),
+		defaultNullable("policy_quantity", wirePolicyQuantity), defaulted("source_row_keys", sequence(wireString)), defaulted("requires_gift_assignment", wireBool))
 	wireLineError = structure("LineError", false, required("index", wireSize), required("product_id", wireInt), required("code", wireString), required("message", wireString))
 	wireSnapshot  = structure("Snapshot", false,
 		required("customer_name", wireString), required("zhibang_name", wireString), required("address", wireString), defaultNullable("delivery_method", wireDelivery),
@@ -85,9 +91,10 @@ var (
 	wireReference = structure("Reference", false, required("id", wireUUID), required("revision", wireUUID))
 	wireDraft     = structure("Draft", true, defaulted("order_number", wireString), defaulted("header", wireHeader), nullableField("customer_id", wireInt),
 		required("customer_name", wireString), required("address", wireString), nullableField("delivery_method", wireDelivery), defaultNullable("freight_mode", wireString),
-		defaultNullable("logistics_company", wireString), required("remark", wireString), required("items", sequence(wireItem)), defaultNullable("manual_terms", wireTerms))
+		defaultNullable("logistics_company", wireString), defaultNullable("shipping_selection", wireShippingSelection), required("remark", wireString), required("items", sequence(wireItem)), defaultNullable("manual_terms", wireTerms))
 	wireOrder = structure("OrderInput", false, required("request_id", wireUUID), required("customer_id", wireInt), defaultNullable("order_number", wireString),
 		defaulted("header", wireHeader), required("items", sequence(wireItem)), defaulted("remark", wireString), defaulted("address", wireString),
+		defaultNullable("shipping_selection", wireShippingSelection),
 		defaultNullable("delivery_method", wireDelivery), defaultNullable("freight_mode", wireString), defaultNullable("logistics_company", wireString),
 		defaultNullable("draft", wireReference), defaultNullable("manual_terms", wireTerms), nullableField("expected", wireSnapshot))
 	wireMember = structure("AdminMemberInput", false, required("username", wireString))
@@ -95,12 +102,13 @@ var (
 )
 
 var bodySchemas = map[string]*wireType{
-	"POST /api/quote":                wireOrder,
-	"POST /api/orders":               wireOrder,
-	"POST /api/sales-contracts":      wireOrder,
-	"POST /api/orders/{id}/resubmit": structure("Resubmission", false, required("return_revision", wireInt), required("input", wireOrder)),
-	"POST /api/orders/{id}/actions":  variants("approve", "return", "cancel"),
-	"PUT /api/order-drafts/{id}":     structure("Save", false, nullableField("revision", wireUUID), required("draft", wireDraft)),
+	"POST /api/quote":                                  wireOrder,
+	"POST /api/orders":                                 wireOrder,
+	"POST /api/sales-contracts":                        wireOrder,
+	"POST /api/orders/{id}/resubmit":                   structure("Resubmission", false, required("return_revision", wireInt), required("input", wireOrder)),
+	"POST /api/orders/{id}/actions":                    variants("approve", "return", "cancel"),
+	"POST /api/orders/{id}/shipping-address/reconcile": structure("ShippingReconcile", true, required("expected_revision", wireInt)),
+	"PUT /api/order-drafts/{id}":                       structure("Save", false, nullableField("revision", wireUUID), required("draft", wireDraft)),
 	"POST /api/personnel/accounts": structure("CreateAccount", false, required("role", variants("admin", "review_finance", "customer")),
 		required("username", wireString), nullableField("customer_id", wireInt), nullableField("customer_name", wireString), nullableField("password", wireString)),
 	"POST /api/personnel/accounts/{username}/password": structure("PasswordInput", false, required("password", wireString)),

@@ -211,7 +211,7 @@ func importClassify(semantic, literals string) importNumberFormat {
 }
 
 func importDateColumn(column int) bool {
-	return column == 17 || column == 18 || column == 25 || column == 26
+	return column == importColRebateStart || column == importColRebateEnd || column == importColGiftStart || column == importColGiftEnd
 }
 
 func importNumeric(raw string, column int, formats []importNumberFormat, date1904 bool) (string, string) {
@@ -252,7 +252,7 @@ func importNumeric(raw string, column int, formats []importNumberFormat, date190
 		}
 		return base.AddDate(0, 0, serial).Format(time.DateOnly), ""
 	case "percent":
-		if column != 4 {
+		if column != importColRebatePercent {
 			return "", "本列不能填写百分比，请按本列单位填写数字或文本"
 		}
 		value, ok := importExcelDecimal(raw, 2)
@@ -265,7 +265,7 @@ func importNumeric(raw string, column int, formats []importNumberFormat, date190
 		return "", "日期列不能填写普通数字，请改用YYYY-MM-DD文本填写"
 	}
 	switch column {
-	case 9, 10, 12:
+	case importColCustomerCode, importColProductCode, importColGiftCode:
 		if format.kind != "text" && format.kind != "zeros" || negative || strings.Contains(number, ".") || len(number) > 15 {
 			return "", "编号须为最多15位非负整数或文本，请按文本填写以保留前导零"
 		}
@@ -273,16 +273,25 @@ func importNumeric(raw string, column int, formats []importNumberFormat, date190
 			return "", "编号补零格式最多100位，请改用文本填写"
 		}
 		number = strings.Repeat("0", max(0, format.width-len(number))) + number
-	case 5, 6, 23:
+	case importColBuyQuantity, importColGiftQuantity, importColGiftMaxUses:
 		if strings.Contains(number, ".") {
 			return "", "数量或次数须为整数，请按整数填写"
 		}
-	case 16, 24:
+	case importColRebateEnabled, importColGiftEnabled:
 		if number != "0" && number != "1" {
 			return "", "启用列只支持0或1，请改填是或否文本"
 		}
-	case 3, 4, 8:
+	case importColRebateAmount, importColRebatePercent, importColFreight:
 	default:
+		if column >= importColSplit1Quantity && (column-importColSplit1Quantity)%2 == 0 {
+			if strings.Contains(number, ".") {
+				return "", "数量或次数须为整数，请按整数填写"
+			}
+			return number, ""
+		}
+		if column >= importColSplit1Business {
+			return "", "名称、单位和选项须按文本填写，请将单元格改为文本"
+		}
 		return "", "名称、单位和选项须按文本填写，请将单元格改为文本"
 	}
 	return number, ""

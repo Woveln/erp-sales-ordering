@@ -1,7 +1,36 @@
+export const FREIGHT_IMPORT_COLUMNS = ['customer_code', 'customer_name', 'product_code', 'product_name', 'unit_price']
+const LEGACY_FREIGHT_KEYS = ['unit_id', 'unit_name', 'sale_unit', 'buy_unit_id', 'gift_unit_id', 'buy_unit_name', 'gift_unit_name']
+const FREIGHT_STATUSES = ['new', 'update', 'unchanged', 'conflict', 'error']
+const isPlainObject = value => value != null && typeof value === 'object' && !Array.isArray(value)
+const hasNoLegacyFreightKeys = value => !value || (typeof value === 'object'
+  && !LEGACY_FREIGHT_KEYS.some(key => Object.prototype.hasOwnProperty.call(value, key)))
+const isValidFreightCents = value => Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000
+
+export function isValidFreightHeader(csv) {
+  if (typeof csv !== 'string') return false
+  const firstLine = csv.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] ?? ''
+  const columns = firstLine.split(',').map(column => column.trim())
+  return columns.length === FREIGHT_IMPORT_COLUMNS.length
+    && FREIGHT_IMPORT_COLUMNS.every((name, index) => columns[index] === name)
+}
+
+export function isValidFreightPreview(preview) {
+  if (!isPlainObject(preview) || !hasNoLegacyFreightKeys(preview)) return false
+  if (!isPlainObject(preview.summary) || !Number.isSafeInteger(preview.summary.total) || preview.summary.total < 0
+    || !Number.isSafeInteger(preview.summary.error) || preview.summary.error < 0) return false
+  if (!Array.isArray(preview.rows) || preview.rows.length !== preview.summary.total) return false
+  return preview.rows.every(row => isPlainObject(row) && hasNoLegacyFreightKeys(row)
+    && FREIGHT_STATUSES.includes(row.status)
+    && (row.status === 'error'
+      ? (row.unit_price_cents === null || row.unit_price_cents === undefined || isValidFreightCents(row.unit_price_cents))
+      : isValidFreightCents(row.unit_price_cents)))
+}
+
 export function canConfirmFreight(preview) {
-  return typeof preview?.preview_token === 'string' && !!preview.preview_token.trim() && preview.summary?.error === 0 &&
-    Array.isArray(preview.rows) && preview.rows.length > 0 && preview.rows.length === preview.summary.total &&
-    preview.rows.every(row => ['new', 'update', 'unchanged', 'conflict'].includes(row?.status) && Number.isSafeInteger(row.unit_id) && row.unit_id > 0)
+  return isValidFreightPreview(preview)
+    && typeof preview.preview_token === 'string' && !!preview.preview_token.trim()
+    && preview.summary.error === 0 && preview.rows.length > 0
+    && preview.rows.every(row => row.status !== 'error')
 }
 
 /** The dialog and the page share this operation runner for both preview routes and final confirmation. */

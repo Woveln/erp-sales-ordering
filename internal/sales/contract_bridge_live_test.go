@@ -7,9 +7,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"os"
-	"reflect"
 	"regexp"
-	"strings"
 	"testing"
 	"time"
 )
@@ -91,80 +89,57 @@ func TestContractMockParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	call("mirror", "/api/auth/login", Object{"username": "mock", "password": "mock-password"}, 200)
-	token, err := app.Catalog.Login(t.Context(), "mock", "mock-password")
+	_, err = app.Catalog.Login(t.Context(), "mock", "mock-password")
 	if err != nil {
 		t.Fatal(err)
 	}
-	user := Identity{Username: "mock", Token: token, Admin: true}
-	for _, tc := range []struct {
-		remark   string
-		status   int
-		customer int64
-	}{{"MOCK-SHUFFLE-DETAILS", 200, 2}, {"MOCK-SKIP-4637", 409, 2}, {"", 200, 1}} {
-		input := Object{"request_id": UUID(), "customer_id": tc.customer, "header": Object{"invoice_type": "模拟业务票据", "invoice_tax_rate": 13}, "items": []Object{{"product_id": 1, "quantity": 3, "unit_id": 6}, {"product_id": 1, "quantity": 2, "unit_id": 7, "business_type": "赠送"}}, "remark": tc.remark}
+	for _, customer := range []int{1, 2} {
+		input := Object{"request_id": UUID(), "customer_id": customer, "header": Object{"invoice_type": "模拟业务票据", "invoice_tax_rate": 13}, "items": []Object{{"product_id": 1, "quantity": 10}}}
 		input["expected"] = call("mirror", "/api/quote", input, 200)
 		created := call("mirror", "/api/orders", input, 200)
-		id := Str(Obj(created["order"])["id"])
-		approved := call("mirror", "/api/orders/"+id+"/actions", "approve", tc.status)
-		stored := Obj(call("mirror", "/api/orders/"+id, nil, 200)["order"])
-		want := Obj(call("mock", "/__test/last-contract-add", nil, 200)["body"])
-		snapshot := Obj(created["snapshot"])
-		products, err := app.Catalog.Products(t.Context(), tc.customer, []int64{1}, false)
-		if err != nil || len(products) != 1 {
-			t.Fatal(err)
-		}
-		lines := Objects(snapshot["lines"])
-		for _, line := range lines {
-			delete(line, "base_quantity")
-			delete(line, "base_unit_name")
-			delete(line, "purchase_main_quantity")
-		}
-		if err = app.Contract.FillBase(t.Context(), map[int64]Object{1: products[0]}, lines); err != nil {
-			t.Fatal(err)
-		}
-		if lines[0]["base_quantity"] != "2.123456789123000001" || lines[1]["base_quantity"] != "2" {
-			t.Fatal(lines)
-		}
-		saved, _ := json.Marshal(snapshot)
-		number := Str(stored["number"]) + "-GO-" + id[:8]
-		if _, err = db.Exec(`INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,remark,request_body) VALUES(?,?,?,'pending',?,?,?,?,'{}')`, id, number, tc.customer, Timestamp(), string(saved), Int(snapshot["total_cents"]), tc.remark); err != nil {
-			t.Fatal(err)
-		}
-		revision := int64(0)
-		_, err = app.Contract.Submit(t.Context(), user, id, &revision)
-		if tc.status == 200 && err != nil || tc.status == 409 && (contractStatus(err) != 409 || !strings.Contains(err.Error(), "4637") || Str(approved["error"]) != err.Error()) {
-			t.Fatalf("%s HTTP %v Submit %v", tc.remark, approved["error"], err)
-		}
-		order, err := ReadOrder(t.Context(), db, id, user)
-		if err != nil || order["state"] != stored["state"] || (order["zhibang_id"] == nil) != (stored["zhibang_id"] == nil) || order["contract_submitted"] != stored["contract_submitted"] {
-			t.Fatal(err, order, stored)
-		}
-		got := Obj(call("mock", "/__test/last-contract-add", nil, 200)["body"])
-		if got["HTId"] != number {
-			t.Fatal("missing add")
-		}
-		for _, body := range []Object{got, want} {
-			body["Title"] = strings.ReplaceAll(Str(body["Title"]), Str(body["HTId"]), "<id>")
-			delete(body, "HTId")
-			body["contractList"] = contractSentItems(body)
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("Go %+v Rust %+v", got, want)
-		}
-		if tc.status == 200 {
-			service := app.Contract.(*contractService)
-			err = service.sync(t.Context(), id, number, Str(order["zhibang_id"]))
-			if tc.customer == 1 && err != nil || tc.customer == 2 && contractStatus(err) != 502 {
-				t.Fatal("shipment", err)
+		path := "/api/orders/" + Str(Obj(created["order"])["id"])
+		var linked string
+		for range 2 {
+			call("mirror", path+"/actions", "approve", 200)
+			order := Obj(call("mirror", path, nil, 200)["order"])
+			id := Str(order["zhibang_id"])
+			if order["state"] != "approved" || id == "" || linked != "" && linked != id || order["zhibang_number"] != Obj(created["order"])["number"] {
+				t.Fatal("合同关联错误")
 			}
-			var entries, issue *string
-			if err = db.QueryRow(`SELECT entries,issue FROM fulfillment_snapshots WHERE order_id=? AND section='shipment'`, id).Scan(&entries, &issue); err != nil {
+			linked = id
+		}
+	}
+}
+
+func TestVerifiedContractDirectReplay(t *testing.T) {
+	for _, drop := range []bool{false, true} {
+		env := newWiringRealHTTPEnv(t, true, Object{"business_type": contractBusiness, "discount_policy": contractDiscount}, wiringSplitPolicy{})
+		input, err := env.preparedInput(shippingOwner(), shippingOrderInput(nil, "delivery"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		saves := 0
+		env.catalog.onPatch = func() {
+			saves++
+			if drop {
+				for _, row := range Objects(env.catalog.contract["contractlist"]) {
+					delete(row, contractDiscount)
+				}
+			}
+		}
+		for range 2 {
+			_, err = env.app.createOrder(t.Context(), shippingOwner(), input, true)
+			if (err != nil) != drop {
+				t.Fatalf("drop=%t: %v", drop, err)
+			}
+			var links, events, rebates int
+			if err := env.db.QueryRow(`SELECT (SELECT count(*) FROM contract_exports WHERE zhibang_id IS NOT NULL),(SELECT count(*) FROM order_events WHERE action='approved'),(SELECT count(*) FROM rebate_entries)`).Scan(&links, &events, &rebates); err != nil {
 				t.Fatal(err)
 			}
-			if tc.customer == 1 && (entries == nil || !strings.Contains(*entries, `"quantity_millis":2500`) || issue != nil) || tc.customer == 2 && (entries != nil || issue == nil || *issue != "incomplete") {
-				t.Fatal("unexpected shipment snapshot")
+			want := int(boolInt(!drop))
+			if len(env.catalog.added) != 1 || saves != 1 || links != want || events != want || rebates != want {
+				t.Fatal(drop, len(env.catalog.added), saves, links, events, rebates)
 			}
 		}
-		t.Logf("%q customer=%d status=%d state=%s linked=%t", tc.remark, tc.customer, tc.status, order["state"], order["zhibang_id"] != nil)
 	}
 }

@@ -69,7 +69,14 @@ function table(cols, rows, filters) {
 function validLine(line) {
   return record(line) && text(line.ProductCode) && text(line.ProductName) && text(line.productUnitName) &&
     text(line.InvoiceTypeName) && line.Discount === 1 && Number.isFinite(line.Concessions) && line.Concessions >= 0 &&
-    Number.isSafeInteger(line.Num) && line.Num > 0 && Number.isFinite(line.Price) && line.Price >= 0
+    validQuantity(line.Num) && Number.isFinite(line.Price) && line.Price >= 0
+}
+
+function validQuantity(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return false
+  const scaled = value * 100
+  const rounded = Math.round(scaled)
+  return Math.abs(scaled - rounded) < 1e-6 && Number.isSafeInteger(rounded) && rounded > 0
 }
 
 // Bridge 登录表单把 19 个字段打包进单个 __zbservices_endata 字段：
@@ -141,7 +148,8 @@ const UPGRADED_UNIT_IDS = { 箱: '358', 件: '359', 公斤: '360' }
 const upgradedUnitId = name => UPGRADED_UNIT_IDS[text(name)] ?? '399'
 
 export function createMock({ user = 'mock', password = 'mock-password', log = console.log,
-  contractListJsonText = false, addPageBroken = false, upgradeDetailShape = false } = {}) {
+  contractListJsonText = false, addPageBroken = false, upgradeDetailShape = false,
+  ignoreContractCustomer = false, nativeDetailFields = false } = {}) {
   const sessions = new Set()
   const contracts = new Map()
   const webSessions = new Set()
@@ -158,10 +166,14 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // 桥接专用明细列没有进 add（mock 会静默丢弃这些键，不能只看回读）。
   let lastContractAdd = null
   let lastDetailSave = null
+  let beforeSave = null
+  let pendingDetail = null
   // 累计请求计数：最后一次报文/行数会掩盖重复调用，负例用例必须对计数做差。
   const counters = { addCount: 0, detailFieldsWriteCount: 0, detailReadCount: 0 }
   // 「丢弃下一次成功 add 响应」布防标记（e2e 测试钩子可在观测前重新布防）。
   let dropNextAdd = false
+  let delayNextList = false
+  let timeoutNextList = false
 
   // 智邦「设置物流公司」页 + ?jax=zb 列表回调的最小夹具，协议按 zhibang-bridge
   // src/logistics.rs：Bridge 先 GET 页面拿 PageInitParams 的 listview，再 POST 列表回调。
@@ -269,7 +281,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     // 明细行单元格按 dbname 取当前值，让 Bridge 只 patch 传入列、其余列原样回传。
     page.contractlist.rows = items.map(line => columns.map(dbname => {
       if (dbname === BUSINESS_TYPE_COLUMN) return line.businessType ?? ''
-      if (BRIDGED_DETAIL_COLUMNS.includes(dbname)) return (line.detail ?? {})[dbname] ?? ''
+      if (BRIDGED_DETAIL_COLUMNS.includes(dbname)) return (line.detail ?? {})[dbname] ?? (['sysIcusIInheritIdIidI4091', 'sysIcusIInheritIdIidI4093'].includes(dbname) ? '0' : '')
       return {
         id: line.Id, ord: contract.id, title: line.ProductName, Order1: line.ProductCode,
         Unit: line.productUnitName, num1: line.Num, money1: line.Price, IsGift: '否',
@@ -287,6 +299,72 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       const values = block.split(LEGACY_FIELD_SEP)
       return Object.fromEntries(names.map((name, index) => [name, values[index] ?? '']))
     })
+  }
+
+  function detailData(contract) {
+    return {
+      Htid: contract.number, Title: contract.title, CompanyName: contract.customer,
+      SpStatus: '无需审批', CurSp: '', FkDays: '0',
+      Money1: contract.items.reduce((sum, line) => sum + Math.round(Math.round(line.Price * 100) * Math.round(line.Num * 100) / 100) -
+        Math.round(line.Concessions * 100), 0) / 100,
+      Intro4: contract.deliveryAddress, Intro5: contract.deliveryWay,
+      Intro2: contract.remark,
+      InvoiceMode: String(contract.invoiceMode),
+      ...contract.policy, ...contract.headerFields,
+      // 升级态回读顺序与提交顺序相反（MOCK-SHUFFLE-DETAILS 按 ID 倒序同理），
+      // 用于验证按数量/单位配对行 ID；关闭开关恢复提交顺序。
+      contractlist: ((contract.remark ?? '').includes('MOCK-SHUFFLE-DETAILS')
+        ? [...contract.items].sort((a, b) => b.Id - a.Id)
+        : upgradeDetailIsOn ? [...contract.items].reverse() : contract.items)
+        .map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => {
+        const row = {
+          ...line,
+          Id: line.Id, Ord: contract.id,
+          InvoiceType: InvoiceTypeName, Type1: ProductType,
+          Title: line.ProductName, Order1: line.ProductCode,
+          // 智邦升级后 Unit 是单位 ID，单位名称在 UnitName。默认模式让 Unit 也保留名称，
+          // 升级模式切为真实形状：Unit 是与名称不同的单位 ID。
+          Unit: upgradeDetailIsOn ? upgradedUnitId(line.productUnitName) : line.productUnitName,
+          UnitName: line.productUnitName, num1: line.Num,
+          priceAfterTax: line.Price, concessions: String(Concessions),
+          ...(Points === undefined ? {} : { Jf: String(Points) }),
+          taxRate: line.TaxRate, isTax: line.IsTax,
+          IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',
+        }
+        // 升级后真实回读不再返回发送侧固定键 productUnitName。
+        if (upgradeDetailIsOn) delete row.productUnitName
+        return row
+      }).map(line => {
+        // contract/add 静默忽略明细自定义列；只有老版保存页写过的值才回读得到。
+        const row = { ...line,
+          sysIcusIInheritIdIidI4088: '', sysIcusIInheritIdIidI4089: '',
+          sysIcusIInheritIdIidI4090: '', sysIcusIInheritIdIidI4091: '0',
+          sysIcusIInheritIdIidI4092: '', sysIcusIInheritIdIidI4093: '0',
+          sysIcusIInheritIdIidI4023: '', sysIcusIInheritIdIidI4103: '0',
+          sysIcusIInheritIdIidI4955: '0', sysIcusIInheritIdIidI4962: '0',
+          ...(line.detail ?? {}),
+          [BUSINESS_TYPE_COLUMN]: line.businessType ?? line.detail?.[BUSINESS_TYPE_COLUMN] ?? '',
+          IsGift: '否' }
+        // 测试钩子：实例不接受该明细列时，详情里整个键都不出现。
+        if ((contract.remark ?? '').includes(DROP_MARKER)) delete row[DROPPED_COLUMN]
+        return row
+      })
+      // 测试钩子：备注含 MOCK-DUP-ID 时让两条同五元组克隆赠品行共用同一个 Id
+      //（把第二条赠品行的 Id 改成与第一条相同），模拟实例数据错乱。整单校验
+      // 仍通过（五元组集合一致），开单侧按唯一正整数 ID 索引核对必须 409 且
+      // 零补写，不能取首个同 ID 行蒙混过关。
+      .map((row, index, rows) => {
+        if (!(contract.remark ?? '').includes(DUP_ID_MARKER)) return row
+        const giftPositions = rows
+          .map((item, position) => ({ item, position }))
+          .filter(({ item }) => item.Order1 === 'DEMO-002'
+            && (item.Intro ?? '').includes('搭赠'))
+        if (giftPositions.length === 2 && index === giftPositions[1].position) {
+          return { ...row, Id: giftPositions[0].item.Id }
+        }
+        return row
+      }),
+    }
   }
 
   function handle({ method, path, headers = {}, body = {}, invalid, query = new URLSearchParams() }) {
@@ -347,7 +425,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     if (path.toLowerCase() === '/sysa/product/content.asp' && method === 'GET') {
       const units = new Map([
         ['1', [['箱', '1.000000', '是'], ['件', '<div>0.707818929707666667<font> 箱</font></div>', '']]],
-        ['2', [['箱', '1.000000', '']]],
+        ['2', [['箱', '1.000000', '是']]],
         ['3', [['箱', '1.000000', ''], ['包', '0.050000 箱', ''], ['件', '1.000000 箱', '是']]],
       ]).get(query.get('ord'))
       if (!units) return rawReply('<script>alert("商品不存在")</script>')
@@ -407,6 +485,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         return rawReply('<ajaxscript>(app||parent.app).PopMessage("无法保存，系统检测到重复提交。")</ajaxscript>')
       }
       counters.detailFieldsWriteCount += 1
+      beforeSave = structuredClone(detailData(contract))
       lastDetailSave = legacyContractList(body).map(row => ({ id: row.id, ...Object.fromEntries(Object.entries(row).filter(([k]) => k.startsWith('sysIcus'))) }))
       for (const row of legacyContractList(body)) {
         const line = contract.items.find(item => String(item.Id) === String(row.id))
@@ -476,13 +555,22 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
               Object.assign(unitNames, { 368: '件', 369: '包' })
               Object.assign(unitPriceMap, { 368: price, 369: 1 })
             }
+            const archiveUnitId = unitId + 100
+            const archiveUnitNames = Object.fromEntries(
+              Object.entries(unitNames).map(([key, value]) => [Number(key) + 100, value]),
+            )
+            const archiveUnitPrices = Object.fromEntries(
+              Object.entries(unitPriceMap).map(([key, value]) => [Number(key) + 100, value]),
+            )
             return [p.id, p.code, p.name, p.model, '箱', price,
               p.id === 2 ? 2 : 1, p.id === 2 ? 2 : 1, p.stock, p.auxiliary_unit, p.freight,
-              unitId, JSON.stringify(unitNames), JSON.stringify(unitPriceMap), p.id]
+              unitId, JSON.stringify(unitNames), JSON.stringify(unitPriceMap), p.id,
+              archiveUnitId, JSON.stringify(archiveUnitNames), JSON.stringify(archiveUnitPrices)]
           })
         return reply(200, table(['product_id', 'product_code', 'product_name', 'product_model', 'unit', 'price',
           'minimum_quantity', 'quantity_multiple', 'stock', 'auxiliary_unit', 'freight',
-          'unitjb', 'units', 'unitPrices', 'ord'], rows, filters))
+          'unitjb', 'units', 'unitPrices', 'ord',
+          'archive_unit_id', 'archive_units', 'archive_unit_prices'], rows, filters))
       }
       if (path === paths.shipmentList) {
         const id = integer(filters.get('ord'))
@@ -506,7 +594,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         return reply(200, table(['line_id', 'contract_id', 'product_code', 'product_name', 'unit', 'quantity'], rows, filters))
       }
       const number = text(filters.get('htbh'))
+      const titleFilter = text(filters.get('title'))
+      const scoped = filters.get('datatype') === 'tel' && !ignoreContractCustomer
       const rows = [...contracts.values()].filter(c =>
+        (!scoped || c.customerKey > 0 && c.customerKey === integer(filters.get('ord'))) && c.title.includes(titleFilter) &&
         c.number.includes(number) && matches(search, c.number, c.customer, c.title))
         .map(c => [c.id, c.number, c.customer, c.title])
       return reply(200, table(['ord', 'htbh', 'CompanyName', 'Title'], rows, filters))
@@ -544,6 +635,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         ...Object.fromEntries(Object.entries(line)
           .filter(([key]) => !key.startsWith('sysIcusIInheritIdIidI') && key !== 'IsGift')),
         Id: nextLineId++,
+        detail: { ...(nativeDetailFields ? Object.fromEntries(Object.entries(line).filter(([key]) => /^sysIcusIInheritIdIidI\d+$/.test(key) && !key.endsWith('4637'))) : {}), ...(pendingDetail ?? {}) },
       }))
       // 实测合同头 506_0（业务类型）写入同样被静默忽略：详情不回写，mock 直接丢弃。
       const policy = Object.fromEntries(Object.keys(body)
@@ -554,7 +646,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           'contractList', 'SignDate', 'BeginDate', 'SortName', 'StatusName', 'Currency',
           'PaymentStatus', 'PaybackMode', 'CKAccModel', 'InvoiceStatus', 'InvoiceMode', 'AutoCreateType'].includes(key)
           && !key.startsWith('!B__SysCusmf_')))
-      contracts.set(number, { id: nextId++, number, customer, title, items, policy, headerFields,
+      const owners = customers.filter(entry => entry.name === customer)
+      const customerKey = owners.length === 1 ? owners[0].id : null
+      contracts.set(number, { id: nextId++, number, customer, customerKey, title, items, policy, headerFields,
         remark,
         invoiceMode: body.InvoiceMode,
         deliveryAddress: text(body.DeliveryAddress), deliveryWay: text(body.DeliveryWay) })
@@ -563,73 +657,15 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
 
     const contract = [...contracts.values()].find(item => item.id === integer(body.ord))
     if (!contract) return reply(200, { Code: 300, Msg: 'Mock contract not found' })
-    return reply(200, {
-      Code: 200, Msg: 'OK', Data: {
-        Htid: contract.number, Title: contract.title, CompanyName: contract.customer,
-        Money1: contract.items.reduce((sum, line) => sum + Math.round(line.Price * 100) * line.Num -
-          Math.round(line.Concessions * 100), 0) / 100,
-        Intro4: contract.deliveryAddress, Intro5: contract.deliveryWay,
-        Intro2: contract.remark,
-        InvoiceMode: String(contract.invoiceMode),
-        ...contract.policy, ...contract.headerFields,
-        // 升级态回读顺序与提交顺序相反（MOCK-SHUFFLE-DETAILS 按 ID 倒序同理），
-        // 用于验证按数量/单位配对行 ID；关闭开关恢复提交顺序。
-        contractlist: ((contract.remark ?? '').includes('MOCK-SHUFFLE-DETAILS')
-          ? [...contract.items].sort((a, b) => b.Id - a.Id)
-          : upgradeDetailIsOn ? [...contract.items].reverse() : contract.items)
-          .map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => {
-          const row = {
-            ...line,
-            Id: line.Id, Ord: contract.id,
-            InvoiceType: InvoiceTypeName, Type1: ProductType,
-            Title: line.ProductName, Order1: line.ProductCode,
-            // 智邦升级后 Unit 是单位 ID，单位名称在 UnitName。默认模式让 Unit 也保留名称，
-            // 升级模式切为真实形状：Unit 是与名称不同的单位 ID。
-            Unit: upgradeDetailIsOn ? upgradedUnitId(line.productUnitName) : line.productUnitName,
-            UnitName: line.productUnitName, num1: line.Num,
-            priceAfterTax: line.Price, concessions: String(Concessions),
-            ...(Points === undefined ? {} : { Jf: String(Points) }),
-            taxRate: line.TaxRate, isTax: line.IsTax,
-            IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',
-          }
-          // 升级后真实回读不再返回发送侧固定键 productUnitName。
-          if (upgradeDetailIsOn) delete row.productUnitName
-          return row
-        }).map(line => {
-          // contract/add 静默忽略明细自定义列；只有老版保存页写过的值才回读得到。
-          const row = { ...line,
-            sysIcusIInheritIdIidI4088: '', sysIcusIInheritIdIidI4089: '',
-            sysIcusIInheritIdIidI4090: '', sysIcusIInheritIdIidI4091: '',
-            sysIcusIInheritIdIidI4092: '', sysIcusIInheritIdIidI4093: '',
-            sysIcusIInheritIdIidI4023: '', sysIcusIInheritIdIidI4103: '',
-            ...(line.detail ?? {}),
-            [BUSINESS_TYPE_COLUMN]: line.businessType ?? '',
-            IsGift: '否' }
-          // 测试钩子：实例不接受该明细列时，详情里整个键都不出现。
-          if ((contract.remark ?? '').includes(DROP_MARKER)) delete row[DROPPED_COLUMN]
-          return row
-        })
-        // 测试钩子：备注含 MOCK-DUP-ID 时让两条同五元组克隆赠品行共用同一个 Id
-        //（把第二条赠品行的 Id 改成与第一条相同），模拟实例数据错乱。整单校验
-        // 仍通过（五元组集合一致），开单侧按唯一正整数 ID 索引核对必须 409 且
-        // 零补写，不能取首个同 ID 行蒙混过关。
-        .map((row, index, rows) => {
-          if (!(contract.remark ?? '').includes(DUP_ID_MARKER)) return row
-          const giftPositions = rows
-            .map((item, position) => ({ item, position }))
-            .filter(({ item }) => item.Order1 === 'DEMO-002'
-              && (item.Intro ?? '').includes('搭赠'))
-          if (giftPositions.length === 2 && index === giftPositions[1].position) {
-            return { ...row, Id: giftPositions[0].item.Id }
-          }
-          return row
-        }),
-      },
-    })
+    return reply(200, { Code: 200, Msg: 'OK', Data: detailData(contract) })
   }
   // e2e 测试钩子：返回最后一次 contract/add 收到的原始报文。
   handle.lastContractAdd = () => lastContractAdd
+  handle.beforeSave = () => beforeSave
   handle.lastDetailSave = () => lastDetailSave
+  // e2e 测试钩子：预置后续新增合同的服务端人工明细列值（如人工 4637），
+  // 用于核对 Bridge 补写其他列时网关表单与详情是否原样保留。
+  handle.setPendingDetail = changes => { pendingDetail = changes && Object.keys(changes).length ? { ...changes } : null }
   // e2e 测试钩子：累计调用计数（add/明细补写/详情回读），负例做差断言零写入。
   handle.counters = () => ({ ...counters })
   // e2e 测试钩子：布防「丢弃下一次 contract/add 响应」（确定观测点需在补写前
@@ -641,9 +677,27 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     dropNextAdd = false
     return armed
   }
+  handle.setDelayNextList = value => { delayNextList = value === true }
+  handle.consumeDelayNextList = () => {
+    const armed = delayNextList
+    delayNextList = false
+    return armed
+  }
+  handle.setTimeoutNextList = value => { timeoutNextList = value === true }
+  handle.consumeTimeoutNextList = () => {
+    const armed = timeoutNextList
+    timeoutNextList = false
+    return armed
+  }
   // 页面结构变化模式开关：给三层 e2e 制造 Bridge 502 / 开单侧降级。
   handle.setAddPageBroken = value => { addPageIsBroken = value === true }
   handle.addPageBroken = () => addPageIsBroken
+  handle.mutateContractPrice = (number, price) => {
+    const contract = contracts.get(number)
+    if (!contract || !contract.items.length || !Number.isFinite(price) || price < 0) return false
+    contract.items[0] = { ...contract.items[0], Price: price }
+    return true
+  }
   // e2e 测试钩子：切换合同详情为升级后的真实回读形状。
   handle.setUpgradeDetailShape = value => { upgradeDetailIsOn = value === true }
   handle.upgradeDetailShape = () => upgradeDetailIsOn
@@ -656,9 +710,11 @@ function serve() {
   const mock = createMock({ user: process.env.MOCK_ZHIBANG_USER, password: process.env.MOCK_ZHIBANG_PASSWORD,
     contractListJsonText: process.env.MOCK_ZHIBANG_CONTRACT_JSON_TEXT === '1',
     addPageBroken: process.env.MOCK_ZHIBANG_ADD_PAGE_BROKEN === '1',
-    upgradeDetailShape: process.env.MOCK_ZHIBANG_UPGRADE_DETAIL_SHAPE === '1' })
+    upgradeDetailShape: process.env.MOCK_ZHIBANG_UPGRADE_DETAIL_SHAPE === '1',
+    nativeDetailFields: process.env.MOCK_ZHIBANG_NATIVE_DETAIL_FIELDS === '1' })
   if (process.env.MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE === '1') mock.setDropNextAdd(true)
   let delayedContractNumber = null
+  let timeoutListContractNumber = null
   const server = createServer(async (req, res) => {
     const chunks = []
     let bytes = 0
@@ -698,7 +754,14 @@ function serve() {
     // 与开单侧降级用例；GET 不带 on 时只读当前状态。
     if (req.method === 'GET' && url.pathname === '/__test/last-detail-save') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ rows: mock.lastDetailSave() }))
+      res.end(JSON.stringify({ rows: mock.lastDetailSave(), before: mock.beforeSave() }))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/__test/preset-detail') {
+      const column = url.searchParams.get('column') ?? ''
+      mock.setPendingDetail(column ? { [column]: url.searchParams.get('value') ?? '' } : null)
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ ok: true }))
       return
     }
     // e2e 测试钩子：累计调用计数。最后一次报文/行数只能看到最近值，
@@ -711,6 +774,20 @@ function serve() {
     if (req.method === 'GET' && url.pathname === '/__test/drop-next-add') {
       const on = url.searchParams.get('on')
       if (on !== null) mock.setDropNextAdd(on === '1' || on === 'true')
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ armed: on !== null }))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/__test/delay-next-list') {
+      const on = url.searchParams.get('on')
+      if (on !== null) mock.setDelayNextList(on === '1' || on === 'true')
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ armed: on !== null }))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/__test/timeout-next-list') {
+      const on = url.searchParams.get('on')
+      if (on !== null) mock.setTimeoutNextList(on === '1' || on === 'true')
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ armed: on !== null }))
       return
@@ -731,6 +808,14 @@ function serve() {
       res.end(JSON.stringify({ upgraded: mock.upgradeDetailShape() }))
       return
     }
+    if (req.method === 'GET' && url.pathname === '/__test/mutate-contract-price') {
+      const number = url.searchParams.get('htbh') ?? ''
+      const price = Number(url.searchParams.get('price'))
+      const mutated = mock.mutateContractPrice(number, price)
+      res.writeHead(mutated ? 200 : 404, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ mutated }))
+      return
+    }
     const result = mock({
       method: req.method, path: url.pathname,
       headers: req.headers, body, invalid, query: url.searchParams,
@@ -738,6 +823,19 @@ function serve() {
     if (req.url === paths.contractAdd && result.body.Code === 200 && mock.consumeDropNextAdd()) {
       delayedContractNumber = body.HTId
       res.destroy()
+      return
+    }
+    if (req.url === paths.contractAdd && result.body.Code === 200 && mock.consumeDelayNextList()) {
+      delayedContractNumber = body.HTId
+    }
+    if (req.url === paths.contractAdd && result.body.Code === 200 && mock.consumeTimeoutNextList()) {
+      timeoutListContractNumber = body.HTId
+    }
+    if (timeoutListContractNumber && req.url === paths.contractList &&
+        legacyFilters(body.datas).get('htbh') === timeoutListContractNumber) {
+      timeoutListContractNumber = null
+      res.writeHead(504, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ error: 'simulated list timeout' }))
       return
     }
     if (delayedContractNumber && req.url === paths.contractList &&

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math/big"
 	"strings"
 )
 
@@ -63,12 +64,12 @@ func (service *policyService) Resolve(ctx context.Context, tx *sql.Tx, customerI
 	for _, row := range types {
 		result.RebateNames[Int(row["id"])] = Str(row["name"])
 	}
-	freight, err := policyRows(ctx, tx, "SELECT product_id,unit_id,unit_cents FROM customer_product_freight WHERE customer_id=?", customerID)
+	freight, err := policyRows(ctx, tx, "SELECT product_id,unit_cents FROM customer_product_freight WHERE customer_id=?", customerID)
 	if err != nil {
 		return Policies{}, err
 	}
 	for _, row := range freight {
-		result.Freight[freightUnit{Int(row["product_id"]), Int(row["unit_id"])}] = Int(row["unit_cents"])
+		result.Freight[freightUnit{Int(row["product_id"]), 0}] = Int(row["unit_cents"])
 	}
 	remarks, err := policyRows(ctx, tx, "SELECT product_id,remark FROM customer_product_remarks WHERE customer_id=?", customerID)
 	if err != nil {
@@ -81,7 +82,7 @@ func (service *policyService) Resolve(ctx context.Context, tx *sql.Tx, customerI
 }
 
 func policyResolveRebates(ctx context.Context, tx *sql.Tx, customerID int64, category string, refs []PolicyRef, day string, result *Policies) error {
-	rows, err := tx.QueryContext(ctx, `SELECT scope,product_id,type_id,rate_bps,per_unit_cents,unit_id FROM rebate_rules
+	rows, err := tx.QueryContext(ctx, `SELECT scope,product_id,type_id,rate_bps,per_unit_cents FROM rebate_rules
  WHERE enabled=1 AND (starts_on IS NULL OR starts_on<=?1) AND (ends_on IS NULL OR ends_on>=?1)
  AND ((scope='customer_product' AND customer_id=?2) OR (scope='customer_all' AND customer_id=?2 AND type_id=1)
  OR (scope='category' AND category=?3 AND type_id=1))`, day, customerID, category)
@@ -99,7 +100,7 @@ func policyResolveRebates(ctx context.Context, tx *sql.Tx, customerID int64, cat
 		var hit RebateHit
 		var product *int64
 		var kind int64
-		if err := rows.Scan(&hit.Source, &product, &kind, &hit.RateBPS, &hit.PerUnitCents, &hit.UnitID); err != nil {
+		if err := rows.Scan(&hit.Source, &product, &kind, &hit.RateBPS, &hit.PerUnitCents); err != nil {
 			return err
 		}
 		switch hit.Source {
@@ -124,12 +125,7 @@ func policyResolveRebates(ctx context.Context, tx *sql.Tx, customerID int64, cat
 	for index, ref := range refs {
 		hits := map[int64]RebateHit{}
 		for _, row := range scoped[ref.ProductID] {
-			if row.hit.UnitID != nil && *row.hit.UnitID != ref.UnitID {
-				continue
-			}
-			if existing, ok := hits[row.kind]; !ok || existing.UnitID == nil && row.hit.UnitID != nil {
-				hits[row.kind] = row.hit
-			}
+			hits[row.kind] = row.hit
 		}
 		if _, ok := hits[1]; !ok && fallback != nil {
 			hits[1] = *fallback
@@ -141,6 +137,7 @@ func policyResolveRebates(ctx context.Context, tx *sql.Tx, customerID int64, cat
 
 func policyResolveGifts(ctx context.Context, tx *sql.Tx, customerID int64, refs []PolicyRef, day string, result *Policies) error {
 	wanted := map[int64][]int{}
+	quantities := map[int64]*big.Rat{}
 	args := []any{day, customerID}
 	for index, ref := range refs {
 		if !ref.Eligible {
@@ -150,6 +147,14 @@ func policyResolveGifts(ctx context.Context, tx *sql.Tx, customerID int64, refs 
 			args = append(args, ref.ProductID)
 		}
 		wanted[ref.ProductID] = append(wanted[ref.ProductID], index)
+		if quantities[ref.ProductID] == nil {
+			quantities[ref.ProductID] = new(big.Rat)
+		}
+		quantity := ref.MainQuantity
+		if quantity == nil {
+			quantity = new(big.Rat).SetInt64(ref.Quantity)
+		}
+		quantities[ref.ProductID].Add(quantities[ref.ProductID], quantity)
 	}
 	if len(wanted) == 0 {
 		return nil
@@ -179,18 +184,37 @@ func policyResolveGifts(ctx context.Context, tx *sql.Tx, customerID int64, refs 
 		if blocked || json.Unmarshal([]byte(raw), &tiers) != nil {
 			continue
 		}
-		for _, index := range wanted[productID] {
+		if indexes := wanted[productID]; len(indexes) > 0 {
+			index := indexes[0]
 			var best *policyTier
 			for _, tier := range tiers {
-				if tier.BuyQuantity > refs[index].Quantity || tier.BuyQuantity <= 0 || tier.BuyUnitID != nil && *tier.BuyUnitID != refs[index].UnitID {
+				if tier.BuyQuantity <= 0 || quantities[productID].Cmp(new(big.Rat).SetInt64(tier.BuyQuantity)) < 0 {
 					continue
 				}
-				if best == nil || tier.BuyQuantity > best.BuyQuantity || tier.BuyQuantity == best.BuyQuantity && (tier.BuyUnitID != nil || best.BuyUnitID == nil) {
+				if best == nil || tier.BuyQuantity > best.BuyQuantity {
 					best = &tier
 				}
 			}
 			if best != nil {
-				result.Gifts[index] = append(result.Gifts[index], GiftHit{RuleID: ruleID, Source: source, Label: best.Label, BuyQuantity: best.BuyQuantity, GiftProductID: best.GiftProductID, GiftQuantity: best.GiftQuantity, Repeat: best.Repeat, MaxUses: best.MaxUses, GiftUnitID: best.GiftUnitID, Split: best.Split})
+				uses := int64(1)
+				if best.Repeat {
+					quotient := new(big.Rat).Quo(quantities[productID], new(big.Rat).SetInt64(best.BuyQuantity))
+					whole := new(big.Int).Quo(quotient.Num(), quotient.Denom())
+					if best.MaxUses != nil {
+						limit := big.NewInt(*best.MaxUses)
+						if whole.Cmp(limit) > 0 {
+							whole = limit
+						}
+					}
+					if !whole.IsInt64() || whole.Int64() > 100000 {
+						return Bad("搭赠触发次数超出上限")
+					}
+					uses = whole.Int64()
+				}
+				if uses <= 0 || best.GiftQuantity <= 0 || best.GiftQuantity > 100000/uses {
+					return Bad("搭赠数量超出上限")
+				}
+				result.Gifts[index] = append(result.Gifts[index], GiftHit{RuleID: ruleID, Source: source, Label: best.Label, BuyQuantity: best.BuyQuantity, GiftProductID: best.GiftProductID, GiftQuantity: best.GiftQuantity, Repeat: best.Repeat, MaxUses: best.MaxUses, Split: best.Split, Uses: uses})
 			}
 		}
 	}
@@ -209,8 +233,8 @@ func (service *policyService) RecordFreight(ctx context.Context, tx *sql.Tx, ord
 		if line["freight_source"] != "manual" {
 			continue
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO freight_manual_entries(order_id,order_number,customer_id,product_id,unit_id,unit_cents,quantity,created_at,created_by)
-  VALUES(?,?,?,?,NULLIF(?,0),?,?,?,?)`, orderID, number, customerID, Int(line["product_id"]), Int(line["unit_id"]), Int(line["freight_unit_cents"]), Int(line["quantity"]), created, actor)
+		_, err := tx.ExecContext(ctx, `INSERT INTO freight_manual_entries(order_id,order_number,customer_id,product_id,unit_id,unit_cents,quantity,created_at,created_by,policy_quantity,unit_name)
+  VALUES(?,?,?,?,NULLIF(?,0),?,?,?,?,?,?)`, orderID, number, customerID, Int(line["product_id"]), Int(line["unit_id"]), Int(line["freight_unit_cents"]), Int(line["quantity"]), created, actor, jsonText(line["policy_quantity"]), Str(line["unit"]))
 		if err != nil {
 			return err
 		}

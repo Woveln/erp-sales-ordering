@@ -78,9 +78,17 @@ type manualGift struct {
 	Policy       *string `json:"policy,omitempty"`
 }
 type manualTerms struct {
-	Reason string        `json:"reason"`
-	Prices []manualPrice `json:"prices"`
-	Gifts  []manualGift  `json:"gifts"`
+	Reason      string             `json:"reason"`
+	Prices      []manualPrice      `json:"prices"`
+	Gifts       []manualGift       `json:"gifts"`
+	GiftDetails []manualGiftDetail `json:"gift_details,omitempty"`
+}
+
+type manualGiftDetail struct {
+	RowKey    string `json:"row_key"`
+	Warehouse string `json:"warehouse"`
+	Storage   string `json:"storage_location"`
+	Outbound  string `json:"outbound_method"`
 }
 
 func (terms *manualTerms) UnmarshalJSON(data []byte) error {
@@ -107,19 +115,20 @@ type draftRef struct {
 	Revision string `json:"revision"`
 }
 type orderInput struct {
-	RequestID   string       `json:"request_id"`
-	CustomerID  int64        `json:"customer_id"`
-	Number      *string      `json:"order_number"`
-	Header      orderHeader  `json:"header"`
-	Items       []orderItem  `json:"items"`
-	Remark      string       `json:"remark"`
-	Address     string       `json:"address"`
-	Delivery    string       `json:"delivery_method,omitempty"`
-	FreightMode *string      `json:"freight_mode,omitempty"`
-	Company     *string      `json:"logistics_company,omitempty"`
-	Draft       *draftRef    `json:"draft,omitempty"`
-	Terms       *manualTerms `json:"manual_terms,omitempty"`
-	Expected    Object       `json:"expected"`
+	RequestID         string                 `json:"request_id"`
+	CustomerID        int64                  `json:"customer_id"`
+	Number            *string                `json:"order_number"`
+	Header            orderHeader            `json:"header"`
+	Items             []orderItem            `json:"items"`
+	Remark            string                 `json:"remark"`
+	Address           string                 `json:"address"`
+	ShippingSelection shippingSelectionField `json:"shipping_selection,omitzero"`
+	Delivery          string                 `json:"delivery_method,omitempty"`
+	FreightMode       *string                `json:"freight_mode,omitempty"`
+	Company           *string                `json:"logistics_company,omitempty"`
+	Draft             *draftRef              `json:"draft,omitempty"`
+	Terms             *manualTerms           `json:"manual_terms,omitempty"`
+	Expected          Object                 `json:"expected"`
 }
 
 func textOf(value *string) string {
@@ -231,6 +240,11 @@ func (input orderInput) validate(user Identity) error {
 	if len(input.Items) < 1 || len(input.Items) > 100 {
 		return Bad("商品明细须为 1 至 100 行")
 	}
+	if input.Delivery != "pickup" {
+		if err := input.ShippingSelection.selection().validate(); err != nil {
+			return err
+		}
+	}
 	if chars(input.Address) > 200 {
 		return Bad("收货地址不可超过 200 字")
 	}
@@ -260,6 +274,13 @@ func (input orderInput) validate(user Identity) error {
 	if err := user.CheckCustomer(input.CustomerID); err != nil {
 		return err
 	}
+	if !user.Staff() {
+		for _, item := range input.Items {
+			if item.Freight != nil {
+				return Fail(403, "客户账号不能手填运费")
+			}
+		}
+	}
 	return input.Terms.validate(user, input.Items)
 }
 func (item orderItem) problem() (string, string) {
@@ -288,8 +309,15 @@ func (terms *manualTerms) validate(user Identity, items []orderItem) error {
 		return err
 	}
 	invalid := Bad("手工调价或搭赠明细无效，请填写原因、商品与数量")
-	if strings.TrimSpace(terms.Reason) == "" || chars(terms.Reason) > 200 || len(terms.Prices)+len(terms.Gifts) == 0 || len(terms.Prices) > 100 || len(terms.Gifts) > 200 {
+	if chars(terms.Reason) > 200 || len(terms.Prices)+len(terms.Gifts)+len(terms.GiftDetails) == 0 || len(terms.Prices) > 100 || len(terms.Gifts) > 200 || len(terms.GiftDetails) > 200 || len(terms.Prices)+len(terms.Gifts) > 0 && strings.TrimSpace(terms.Reason) == "" {
 		return invalid
+	}
+	detailKeys := map[string]bool{}
+	for _, detail := range terms.GiftDetails {
+		if detail.RowKey == "" || !validText(detail.RowKey, 100) || detailKeys[detail.RowKey] || !validText(detail.Warehouse, 100) || !validText(detail.Storage, 100) || !validText(detail.Outbound, 100) {
+			return Bad("搭赠归属行标识或仓库、货位、出库方式无效")
+		}
+		detailKeys[detail.RowKey] = true
 	}
 	products := map[int64]bool{}
 	rows := map[string]int64{}
@@ -373,10 +401,10 @@ func normalizeItems(items []orderItem, terms *manualTerms) ([]orderItem, *manual
 			}
 			items = append(items, item)
 		}
-		if len(terms.Prices) == 0 {
+		if len(terms.Prices) == 0 && len(terms.GiftDetails) == 0 {
 			terms = nil
 		} else {
-			terms = &manualTerms{Reason: terms.Reason, Prices: terms.Prices, Gifts: []manualGift{}}
+			terms = &manualTerms{Reason: terms.Reason, Prices: terms.Prices, Gifts: []manualGift{}, GiftDetails: terms.GiftDetails}
 		}
 	}
 	if len(items) > 100 {

@@ -42,6 +42,10 @@ test('mock logs requests without credentials and models catalog, contracts and d
   assert.equal(post(paths.contractAdd, contract, headers).body.Code, 200)
   assert.equal(post(paths.contractAdd, contract, headers).body.Code, 300)
   const listRow = list(paths.contractList, { htbh: 'MOCK-01' }).body.body.source.table.rows[0]
+  for (const owner of [1, 2, 1, 2]) {
+    const scoped = list(paths.contractList, { htbh: 'MOCK-0', pagesize: 50, pageindex: 1, datatype: 'tel', ord: owner })
+    assert.deepEqual(scoped.body.body.source.table.rows, owner === 1 ? [listRow] : [])
+  }
   const detail = post(paths.contractDetail, { ord: listRow[0] }, headers)
   assert.equal(detail.body.Data.Htid, 'MOCK-01')
   for (const field of Object.values(mockContractFields)) {

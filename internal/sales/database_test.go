@@ -3,7 +3,9 @@ package sales
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -28,7 +30,7 @@ func TestUpgradeAndReopen(test *testing.T) {
 			test.Fatal(err)
 		}
 		var count int
-		if err = db.QueryRow(`SELECT count(*) FROM _sqlx_migrations WHERE success=1 AND length(checksum)=48`).Scan(&count); err != nil || count != 25 {
+		if err = db.QueryRow(`SELECT count(*) FROM _sqlx_migrations WHERE success=1 AND length(checksum)=48`).Scan(&count); err != nil || count != 29 {
 			test.Fatal(count, err)
 		}
 		if err = db.QueryRow(`SELECT count(*) FROM accounts WHERE username='reviewer' AND role='admin'`).Scan(&count); err != nil || count != 1 {
@@ -36,7 +38,7 @@ func TestUpgradeAndReopen(test *testing.T) {
 		}
 		db.Close()
 	}
-	for _, statement := range []string{`UPDATE _sqlx_migrations SET success=0 WHERE version=2`, `UPDATE _sqlx_migrations SET success=1,checksum=x'00' WHERE version=2`, `UPDATE _sqlx_migrations SET version=26 WHERE version=2`} {
+	for _, statement := range []string{`UPDATE _sqlx_migrations SET success=0 WHERE version=2`, `UPDATE _sqlx_migrations SET success=1,checksum=x'00' WHERE version=2`, `UPDATE _sqlx_migrations SET version=30 WHERE version=2`} {
 		db, err := sql.Open("sqlite3", path)
 		if err != nil {
 			test.Fatal(err)
@@ -49,6 +51,36 @@ func TestUpgradeAndReopen(test *testing.T) {
 			bad.Close()
 			test.Fatal("错误历史未拒绝")
 		}
+	}
+
+	legacyPath := filepath.Join(test.TempDir(), "legacy-native-0026.sqlite")
+	legacyDB, err := sql.Open("sqlite3", legacyPath)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if err = migrate(legacyDB, 25); err != nil {
+		legacyDB.Close()
+		test.Fatal(err)
+	}
+	legacyChecksum, err := hex.DecodeString(legacyNativeDetail0026ChecksumHex)
+	if err != nil {
+		legacyDB.Close()
+		test.Fatal(err)
+	}
+	if _, err = legacyDB.Exec(`ALTER TABLE contract_exports ADD COLUMN native_detail TEXT`); err != nil {
+		legacyDB.Close()
+		test.Fatal(err)
+	}
+	if _, err = legacyDB.Exec(`INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(26,'contract native detail',1,?,1)`, legacyChecksum); err != nil {
+		legacyDB.Close()
+		test.Fatal(err)
+	}
+	legacyDB.Close()
+	if bad, err := OpenDB(legacyPath); err == nil {
+		bad.Close()
+		test.Fatal("旧分支 0026_contract_native_detail 未被来源识别拒绝")
+	} else if !strings.Contains(err.Error(), "0026_contract_native_detail") {
+		test.Fatalf("期望冲突来源报错，实际：%v", err)
 	}
 }
 

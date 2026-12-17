@@ -16,12 +16,10 @@ import (
 const (
 	importColCustomerName = iota
 	importColProductName
-	importColSaleUnit
 	importColRebateAmount
 	importColRebatePercent
 	importColBuyQuantity
 	importColGiftQuantity
-	importColGiftUnit
 	importColFreight
 	importColCustomerCode
 	importColProductCode
@@ -41,13 +39,35 @@ const (
 	importColGiftEnabled
 	importColGiftStart
 	importColGiftEnd
+	importColSplit1Quantity
+	importColSplit1Business
+	importColSplit2Quantity
+	importColSplit2Business
+	importColSplit3Quantity
+	importColSplit3Business
+	importColSplit4Quantity
+	importColSplit4Business
+	importColSplit5Quantity
+	importColSplit5Business
+	importColSplit6Quantity
+	importColSplit6Business
+	importColSplit7Quantity
+	importColSplit7Business
+	importColSplit8Quantity
+	importColSplit8Business
+	importColSplit9Quantity
+	importColSplit9Business
+	importColSplit10Quantity
+	importColSplit10Business
 )
 
 var (
 	importRebateColumns = []int{importColRebateAmount, importColRebatePercent, importColRebateType, importColRebateScope, importColCategory, importColRebateEnabled, importColRebateStart, importColRebateEnd}
-	importTierColumns   = []int{importColBuyQuantity, importColGiftQuantity, importColGiftUnit, importColGiftName, importColGiftCode, importColGiftLabel, importColGiftRepeat, importColGiftMaxUses}
+	importTierColumns   = []int{importColBuyQuantity, importColGiftQuantity, importColGiftName, importColGiftCode, importColGiftLabel, importColGiftRepeat, importColGiftMaxUses, importColSplit1Quantity, importColSplit1Business, importColSplit2Quantity, importColSplit2Business, importColSplit3Quantity, importColSplit3Business, importColSplit4Quantity, importColSplit4Business, importColSplit5Quantity, importColSplit5Business, importColSplit6Quantity, importColSplit6Business, importColSplit7Quantity, importColSplit7Business, importColSplit8Quantity, importColSplit8Business, importColSplit9Quantity, importColSplit9Business, importColSplit10Quantity, importColSplit10Business}
 	importGiftColumns   = []int{importColGiftScope, importColGiftArrangement, importColGiftEnabled, importColGiftStart, importColGiftEnd}
 )
+
+var importSplitColumns = [][2]int{{importColSplit1Quantity, importColSplit1Business}, {importColSplit2Quantity, importColSplit2Business}, {importColSplit3Quantity, importColSplit3Business}, {importColSplit4Quantity, importColSplit4Business}, {importColSplit5Quantity, importColSplit5Business}, {importColSplit6Quantity, importColSplit6Business}, {importColSplit7Quantity, importColSplit7Business}, {importColSplit8Quantity, importColSplit8Business}, {importColSplit9Quantity, importColSplit9Business}, {importColSplit10Quantity, importColSplit10Business}}
 
 func importCombinedTemplateCSV() string {
 	var builder strings.Builder
@@ -55,9 +75,8 @@ func importCombinedTemplateCSV() string {
 	builder.WriteString(strings.Join(importCombined, ","))
 	builder.WriteString("\r\n")
 	examples := [][]string{
-		{"模拟甲", "模拟点心", "包", "1.25", "", "10", "1", "包", "1.50"},
-		{"模拟甲", "模拟点心", "件", "", "2.5", "10", "2", "件", "0.50"},
-		{"模拟乙", "模拟点心", "包", "", "", "", "", "", "0"},
+		{"模拟甲", "模拟点心", "1.25", "", "10", "1", "1.50"},
+		{"模拟乙", "模拟点心", "", "2.5", "", "", "0"},
 	}
 	for _, example := range examples {
 		builder.WriteString(strings.Join(example, ","))
@@ -191,61 +210,6 @@ func (patch importWindowPatch) apply(current Object) (importWindow, *importWindo
 	return importWindow{enabled, starts, ends}, nil
 }
 
-type importMatchedUnit struct {
-	ID   *int64
-	Name string
-}
-
-func importMatchUnit(v *importRowValidation, column int, product Object, special string) (importMatchedUnit, bool) {
-	name := importRowText(v.row, column)
-	if name == "" {
-		issueColumn := column
-		v.issue(&issueColumn, "unit_required", "请填写对应商品的单位名称")
-		return importMatchedUnit{}, false
-	}
-	if product == nil {
-		return importMatchedUnit{}, false
-	}
-	gift := column == importColGiftUnit
-	units, ok := importProductUnits(product, gift)
-	if !ok {
-		issueColumn := column
-		v.issue(&issueColumn, "unit_not_found", "赠品单位档案无效，请先修正商品的单位档案")
-		return importMatchedUnit{}, false
-	}
-	if name == special {
-		return importMatchedUnit{Name: special}, true
-	}
-	var matched []struct {
-		id   int64
-		name string
-	}
-	for id, unitName := range units {
-		if strings.TrimSpace(unitName) == name {
-			matched = append(matched, struct {
-				id   int64
-				name string
-			}{id, unitName})
-		}
-	}
-	sort.Slice(matched, func(i, j int) bool { return matched[i].id < matched[j].id })
-	if len(matched) == 1 {
-		id := matched[0].id
-		return importMatchedUnit{ID: &id, Name: matched[0].name}, true
-	}
-	issueColumn := column
-	if len(matched) == 0 {
-		message := "该商品档案没有此单位，请核对单位名称与档案"
-		if gift {
-			message = "该商品档案没有可固定指定的同名赠品单位。如需随商品默认单位，请填写「默认单位」"
-		}
-		v.issue(&issueColumn, "unit_not_found", message)
-	} else {
-		v.issue(&issueColumn, "unit_ambiguous", "该商品档案有多个同名单位，请先核对商品单位档案")
-	}
-	return importMatchedUnit{}, false
-}
-
 type importRebateDraft struct {
 	ruleLine    uint64
 	rule        policyRebateSave
@@ -335,15 +299,14 @@ func importRebateDraftOf(ctx context.Context, tx *sql.Tx, v *importRowValidation
 
 type importTierDraft struct {
 	buyQuantity   int64
-	buyUnitID     *int64
 	giftProductID int64
 	giftQuantity  int64
-	giftUnit      *int64
-	giftUnitSet   bool
 	label         *string
 	repeat        *bool
 	maxUses       *int64
 	maxUsesSet    bool
+	split         []policyGiftSplit
+	splitSet      bool
 }
 
 type importTierKey struct {
@@ -352,14 +315,10 @@ type importTierKey struct {
 }
 
 func (draft importTierDraft) key() importTierKey {
-	unit := int64(0)
-	if draft.buyUnitID != nil {
-		unit = *draft.buyUnitID
-	}
-	return importTierKey{unit, draft.buyQuantity}
+	return importTierKey{0, draft.buyQuantity}
 }
 
-func importTierDraftOf(v *importRowValidation, d *importDirectory, original Object, units *importMatchedUnit, productID *int64) (importTierDraft, bool) {
+func importTierDraftOf(v *importRowValidation, d *importDirectory, original Object, productID *int64) (importTierDraft, bool) {
 	row := v.row
 	var giftProductID *int64
 	if importRowText(row, importColGiftCode) != "" || importRowText(row, importColGiftName) != "" {
@@ -372,15 +331,6 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 	}
 	if giftProductID != nil {
 		original["gift_product"] = d.productMatched(*giftProductID)
-	}
-	var giftUnit importMatchedUnit
-	giftUnitSet := false
-	if importRowText(row, importColGiftUnit) != "" {
-		var product Object
-		if giftProductID != nil {
-			product = d.productByID[*giftProductID]
-		}
-		giftUnit, giftUnitSet = importMatchUnit(v, importColGiftUnit, product, "默认单位")
 	}
 	buyQuantity, okBuy := v.quantity(importColBuyQuantity, importColumnName(importColBuyQuantity))
 	giftQuantity, okGift := v.quantity(importColGiftQuantity, importColumnName(importColGiftQuantity))
@@ -421,15 +371,75 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 	if !okBuy || !okGift || giftProductID == nil {
 		return importTierDraft{}, false
 	}
-	draft := importTierDraft{buyQuantity: buyQuantity, giftProductID: *giftProductID, giftQuantity: giftQuantity, label: label, repeat: repeatPtr, maxUses: maxUses, maxUsesSet: maxUsesSet}
-	if units != nil {
-		draft.buyUnitID = units.ID
+	var split []policyGiftSplit
+	splitSet := false
+	for _, pair := range importSplitColumns {
+		for _, column := range pair {
+			if importRowText(row, column) != "" {
+				splitSet = true
+			}
+		}
 	}
-	if giftUnitSet {
-		draft.giftUnitSet = true
-		draft.giftUnit = giftUnit.ID
-		original["gift_unit"] = Object{"id": giftUnit.ID, "name": giftUnit.Name}
+	if splitSet {
+		gap := false
+		splitError := false
+		for index, pair := range importSplitColumns {
+			quantityText, businessText := importRowText(row, pair[0]), importRowText(row, pair[1])
+			if quantityText == "" && businessText == "" {
+				gap = true
+				if index == 0 {
+					column := pair[0]
+					v.issue(&column, "split_pair_required", "填写拆分档位时，拆分1数量和拆分1业务类型必须成对填写")
+					splitError = true
+				}
+				continue
+			}
+			if gap {
+				column := pair[0]
+				v.issue(&column, "split_non_contiguous", "拆分段必须从第1段连续填写，不能跳过前面的空段")
+				splitError = true
+				continue
+			}
+			if quantityText == "" || businessText == "" {
+				column := pair[0]
+				if quantityText == "" {
+					column = pair[0]
+				} else {
+					column = pair[1]
+				}
+				v.issue(&column, "split_pair_required", "拆分数量和业务类型必须成对填写")
+				splitError = true
+				continue
+			}
+			quantity, ok := v.quantity(pair[0], importColumnName(pair[0]))
+			if !ok {
+				splitError = true
+				continue
+			}
+			business := strings.TrimSpace(businessText)
+			if !importValidText(business, 50) {
+				column := pair[1]
+				v.issue(&column, "split_business_type", "拆分业务类型须为 1 至 50 字且不含控制字符")
+				splitError = true
+				continue
+			}
+			split = append(split, policyGiftSplit{Quantity: quantity, BusinessType: business})
+		}
+		if !splitError && len(split) < 2 {
+			column := importSplitColumns[1][0]
+			v.issue(&column, "split_min_segments", "拆分档位至少须填写 2 段，请补充拆分2数量和拆分2业务类型")
+		} else if !splitError && len(split) >= 2 {
+			total := int64(0)
+			for _, segment := range split {
+				total += segment.Quantity
+			}
+			if total != giftQuantity {
+				column := importColGiftQuantity
+				v.issue(&column, "split_sum", "拆分数量合计须等于本行搭赠赠送量")
+			}
+		}
 	}
+	draft := importTierDraft{buyQuantity: buyQuantity, giftProductID: *giftProductID, giftQuantity: giftQuantity, label: label, repeat: repeatPtr, maxUses: maxUses, maxUsesSet: maxUsesSet, split: split, splitSet: splitSet}
 	return draft, true
 }
 
@@ -473,7 +483,6 @@ func importDraftsNew() *importDrafts {
 func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, row importCSVRow, plan *importPlan, drafts *importDrafts) error {
 	v := importNewValidation(row, "customer-policies")
 	original := v.original()
-	original["sale_unit"], original["gift_unit"] = nil, nil
 	hasRebate := false
 	for _, column := range importRebateColumns {
 		if importRowText(row, column) != "" {
@@ -513,7 +522,6 @@ func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, ro
 	}
 	needCustomer := hasFreight || giftForCustomer && hasGift || rebateScope == "customer_product" || rebateScope == "customer_all"
 	needProduct := hasFreight || hasGift || rebateScope == "customer_product"
-	needSaleUnit := hasFreight || hasGift && arrangementOK && !noAutoGift || rebateScope == "customer_product"
 	var customerID, productID *int64
 	if needCustomer {
 		if id, ok := v.directoryMatch(importColCustomerCode, importColCustomerName, "客户名称", "客户", d); ok {
@@ -535,27 +543,10 @@ func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, ro
 	if productID != nil {
 		original["product"] = d.productMatched(*productID)
 	}
-	var saleUnit *importMatchedUnit
-	if needSaleUnit {
-		var product Object
-		if productID != nil {
-			product = d.productByID[*productID]
-		}
-		if unit, ok := importMatchUnit(v, importColSaleUnit, product, "全部单位"); ok {
-			saleUnit = &unit
-			original["sale_unit"] = Object{"id": unit.ID, "name": unit.Name}
-		}
-	} else {
-		v.blank([]int{importColSaleUnit}, "本行政策适用于整组或不涉及商品，请将销售单位留空")
-	}
 	var rebate *importRebateDraft
 	if rebateScope != "" {
-		var unitID *int64
-		if saleUnit != nil {
-			unitID = saleUnit.ID
-		}
 		var err error
-		rebate, err = importRebateDraftOf(ctx, tx, v, rebateScope, customerID, productID, unitID)
+		rebate, err = importRebateDraftOf(ctx, tx, v, rebateScope, customerID, productID, nil)
 		if err != nil {
 			return err
 		}
@@ -566,25 +557,16 @@ func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, ro
 		draft := importGiftDraft{line: row.Line, noAutoGift: noAutoGift, window: window}
 		if noAutoGift {
 			v.blank(importTierColumns, "「不自动搭赠」作用于整组，请留空档位列")
-		} else if tier, ok := importTierDraftOf(v, d, original, saleUnit, productID); ok {
+		} else if tier, ok := importTierDraftOf(v, d, original, productID); ok {
 			draft.tier = &tier
 		}
 		gift = &draft
 	}
 	var freight *importFreightDraft
 	if hasFreight {
-		unitID := int64(0)
-		if saleUnit != nil {
-			if saleUnit.ID != nil {
-				unitID = *saleUnit.ID
-			} else {
-				column := importColSaleUnit
-				v.issue(&column, "unit_required", "运费须指定具体销售单位，不能使用全部单位")
-			}
-		}
-		if cents, ok := v.amount(importColFreight, importColumnName(importColFreight), 1_000_000); ok && customerID != nil && productID != nil && unitID > 0 {
+		if cents, ok := v.amount(importColFreight, importColumnName(importColFreight), 1_000_000); ok && customerID != nil && productID != nil {
 			freight = &importFreightDraft{lines: []uint64{row.Line}, unitCents: cents}
-			freight.key = importFreightKey{*customerID, *productID, unitID}
+			freight.key = importFreightKey{*customerID, *productID, 0}
 		}
 	}
 	plan.Rows = append(plan.Rows, original)
@@ -620,7 +602,7 @@ func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, ro
 				existing.lines = append(existing.lines, row.Line)
 			} else {
 				column := importColFreight
-				v.issue(&column, "freight_conflict", fmt.Sprintf("同一客户、商品和销售单位的运费与第 %d 行不一致", existing.lines[0]))
+				v.issue(&column, "freight_conflict", fmt.Sprintf("同一客户、商品的运费与第 %d 行不一致", existing.lines[0]))
 			}
 		} else {
 			drafts.freights[key] = freight
@@ -721,34 +703,14 @@ func importTierDraftApply(draft importTierDraft, current *policyTier, line uint6
 		name := importColumnName(column)
 		*issues = append(*issues, importIssue{Line: &line, Field: &name, Code: code, Message: message})
 	}
-	if current != nil && importTierHasSplit(*current) {
+	if current != nil && importTierHasSplit(*current) && !draft.splitSet {
 		addIssue(importColBuyQuantity, "split_protected", "该档位已有拆分搭赠，请到「优惠与规则」修改此档位")
-		return nil
-	}
-	var giftUnitID *int64
-	if draft.giftUnitSet {
-		giftUnitID = draft.giftUnit
-	} else if current != nil && current.GiftProductID == draft.giftProductID {
-		giftUnitID = current.GiftUnitID
-	} else {
-		addIssue(importColGiftUnit, "unit_required", "新增档位或更换赠品时，请填写赠品单位名称或「默认单位」")
 		return nil
 	}
 	product := d.productByID[draft.giftProductID]
 	if product == nil {
-		addIssue(importColGiftUnit, "unit_not_found", "赠品单位档案无效，请先修正商品的单位档案")
+		addIssue(importColGiftName, "product_not_found", "赠品商品档案无效，请先修正商品档案")
 		return nil
-	}
-	available, ok := importProductUnits(product, true)
-	if !ok {
-		addIssue(importColGiftUnit, "unit_not_found", "赠品单位档案无效，请先修正商品的单位档案")
-		return nil
-	}
-	if giftUnitID != nil {
-		if _, found := available[*giftUnitID]; !found {
-			addIssue(importColGiftUnit, "unit_not_found", "档案已无法使用原赠品单位，请先核对档案。如需随商品默认单位，请填写「默认单位」")
-			return nil
-		}
 	}
 	repeat := false
 	if current != nil {
@@ -775,7 +737,7 @@ func importTierDraftApply(draft importTierDraft, current *policyTier, line uint6
 	if draft.label != nil {
 		label = *draft.label
 	}
-	return &policyTier{BuyQuantity: draft.buyQuantity, GiftProductID: draft.giftProductID, GiftQuantity: draft.giftQuantity, Label: label, Repeat: repeat, MaxUses: maxUses, BuyUnitID: draft.buyUnitID, GiftUnitID: giftUnitID}
+	return &policyTier{BuyQuantity: draft.buyQuantity, GiftProductID: draft.giftProductID, GiftQuantity: draft.giftQuantity, Label: label, Repeat: repeat, MaxUses: maxUses, Split: draft.split}
 }
 
 func importBuildGiftGroup(drafts []importGiftDraft, issues *[]importIssue) *importGiftGroupBuild {
@@ -797,7 +759,7 @@ func importBuildGiftGroup(drafts []importGiftDraft, issues *[]importIssue) *impo
 			key := draft.tier.key()
 			if _, exists := group.changes[key]; exists {
 				column := importColBuyQuantity
-				*issues = append(*issues, importIssue{Line: &draft.line, Field: &importCombined[column], Code: "duplicate_tier", Message: fmt.Sprintf("同一单位和门槛已在第 %d 行填写", group.changeLine[key])})
+				*issues = append(*issues, importIssue{Line: &draft.line, Field: &importCombined[column], Code: "duplicate_tier", Message: fmt.Sprintf("同一买入门槛已在第 %d 行填写", group.changeLine[key])})
 			} else {
 				group.changes[key] = *draft.tier
 				group.changeLine[key] = draft.line
@@ -928,7 +890,7 @@ func (group *importGiftGroupBuild) apply(customerID *int64, productID int64, cur
 	return group.lines, rule, nil
 }
 
-func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow, d *importDirectory, overwrite bool) (*importPlan, error) {
+func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow, d *importDirectory, overwrite bool, options Object, validateOptions bool) (*importPlan, error) {
 	plan := importNewPlan("customer-policies", len(rows))
 	drafts := importDraftsNew()
 	for _, row := range rows {
@@ -988,6 +950,57 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 		}
 		if rule == nil {
 			continue
+		}
+		var explicit []importExplicitSplit
+		if rule.Enabled {
+			for _, draft := range list {
+				if draft.tier == nil || !draft.tier.splitSet {
+					continue
+				}
+				key := draft.tier.key()
+				if group.changeLine[key] != draft.line {
+					continue
+				}
+				for index, segment := range draft.tier.split {
+					if index < len(importSplitColumns) {
+						explicit = append(explicit, importExplicitSplit{
+							Line:         draft.line,
+							Column:       importSplitColumns[index][1],
+							BusinessType: segment.BusinessType,
+						})
+					}
+				}
+			}
+		}
+		if len(explicit) > 0 {
+			plan.ExplicitSplits = append(plan.ExplicitSplits, explicit...)
+			if validateOptions {
+				available := map[string]bool{}
+				if options != nil && options["degraded"] != true && options["stale"] != true {
+					for _, option := range Objects(options["options"]) {
+						if value := strings.TrimSpace(Str(option["value"])); value != "" {
+							available[value] = true
+						}
+					}
+				}
+				invalid := false
+				for _, segment := range explicit {
+					if len(available) == 0 {
+						line := segment.Line
+						plan.addIssue(&line, &importCombined[segment.Column], "split_business_type", "当前无法校验拆分业务类型选项，选项服务暂不可用，请稍后重试后再启用拆分档位")
+						invalid = true
+						continue
+					}
+					if !available[segment.BusinessType] {
+						line := segment.Line
+						plan.addIssue(&line, &importCombined[segment.Column], "split_business_type", fmt.Sprintf("拆分业务类型「%s」不在智邦当前可选项内，请修正后重试或停用该规则", segment.BusinessType))
+						invalid = true
+					}
+				}
+				if invalid {
+					continue
+				}
+			}
 		}
 		column := importColBuyQuantity
 		if rule.NoAutoGift {

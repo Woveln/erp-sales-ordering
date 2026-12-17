@@ -32,7 +32,7 @@ func policyRequireNoSplit(ctx context.Context, db policyDB, scope string, custom
 func (service *policyService) legacyRates(writer http.ResponseWriter, req *http.Request, user Identity) error {
 	ctx := req.Context()
 	if req.Method == "GET" || req.Method == "HEAD" {
-		rows, err := policyRows(ctx, service.app.DB, `SELECT customer_id,product_id,type_id,rate_bps,per_unit_cents,unit_id FROM rebate_rules WHERE scope='customer_product' ORDER BY customer_id,product_id,type_id,unit_id`)
+		rows, err := policyRows(ctx, service.app.DB, `SELECT customer_id,product_id,type_id,rate_bps,per_unit_cents FROM rebate_rules WHERE scope='customer_product' ORDER BY customer_id,product_id,type_id`)
 		if err != nil {
 			return err
 		}

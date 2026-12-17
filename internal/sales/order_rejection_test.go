@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -71,6 +72,17 @@ func TestBinaryOrderRejections(test *testing.T) {
 	baseline := map[string]string{}
 	if err != nil || json.Unmarshal(data, &baseline) != nil || len(baseline) != 204 {
 		test.Fatal("无效的历史错误样本", err)
+	}
+	overridesData, err := os.ReadFile("testdata/order-errors-shipping-141.json")
+	overrides := map[string]string{}
+	if err != nil || json.Unmarshal(overridesData, &overrides) != nil || len(overrides) != 12 {
+		test.Fatal("无效的 141 收货地址错误样本覆盖", err)
+	}
+	for key, value := range overrides {
+		if _, exists := baseline[key]; !exists {
+			test.Fatalf("未知的 141 收货地址错误样本覆盖键 %q", key)
+		}
+		baseline[key] = value
 	}
 	for key, value := range baseline {
 		baseline[key] = strings.ReplaceAll(value, "<today>", LocalTime().Format(time.DateOnly))
@@ -208,13 +220,28 @@ func TestBinaryOrderRejections(test *testing.T) {
 
 			after := state(orderID)
 			status, prefix := 422, deserializePrefix
+			want := baseline[sample]
+			switch {
+			case strings.HasSuffix(sample, "/manual-unknown"):
+				want = strings.Replace(want, "`prices`, `gifts` at", "`prices`, `gifts`, `gift_details` at", 1)
+			case strings.HasSuffix(sample, "/missing-items"), strings.HasPrefix(sample, "replay/orders/"), strings.HasPrefix(sample, "replay/direct/"):
+				column := len(body)
+				if strings.HasPrefix(sample, "replay/") || sample == "resubmit/missing-items" {
+					column--
+				}
+				message, _, found := strings.Cut(want, " at line 1 column ")
+				if !found {
+					test.Fatal("历史错误缺少列号", sample)
+				}
+				want = message + " at line 1 column " + strconv.Itoa(column)
+			}
 			if strings.Contains(sample, "syntax-") {
 				status, prefix = 400, syntaxPrefix
 			}
-			if response.StatusCode != status || response.Header.Get("Content-Type") != "text/plain; charset=utf-8" || !strings.HasPrefix(raw, prefix) || baseline[sample] != raw || before != after {
+			if response.StatusCode != status || response.Header.Get("Content-Type") != "text/plain; charset=utf-8" || !strings.HasPrefix(raw, prefix) || want != raw || before != after {
 				test.Errorf("%s HTTP %d %s before=%+v after=%+v", sample, response.StatusCode, response.Header.Get("Content-Type"), before, after)
 				if response.StatusCode == 422 || response.StatusCode == 400 {
-					test.Errorf("%s Rust=%q actual=%q", sample, baseline[sample], raw)
+					test.Errorf("%s expected=%q actual=%q", sample, want, raw)
 				}
 			}
 			return nil
@@ -358,12 +385,29 @@ func TestBinaryOrderRejections(test *testing.T) {
 		test.Logf("合法重提对照 %+v -> %+v", before, after)
 		before = state("")
 		direct := input(valid)
-		post("sales-contracts", direct, "")
-		after = state("")
-		if before.version == after.version || after.orders != before.orders+1 || after.sequence != before.sequence+1 || after.additions != before.additions+1 || after.submissions != before.submissions+1 || after.patches != before.patches+1 {
-			test.Fatalf("合法合同对照未触发计数 %+v -> %+v", before, after)
+		submitDirect := func(payload string) {
+			test.Helper()
+			prior := state("")
+			var linked string
+			for range 2 {
+				response, raw := send("POST", "sales-contracts", payload, media)
+				var result Object
+				if response.StatusCode != 200 || Decode([]byte(raw), &result) != nil {
+					test.Fatalf("直开 %d %s", response.StatusCode, raw)
+				}
+				order := Obj(result["order"])
+				id := Str(order["zhibang_id"])
+				if order["state"] != "approved" || id == "" || linked != "" && linked != id {
+					test.Fatal("直开关联错误")
+				}
+				linked = id
+			}
+			current := state("")
+			if current.additions != prior.additions+1 || current.submissions != prior.submissions+1 || current.patches != prior.patches+1 {
+				test.Fatalf("直开次数异常 %+v -> %+v", prior, current)
+			}
 		}
-		test.Logf("合法合同对照 %+v -> %+v", before, after)
+		submitDirect(direct)
 		for _, field := range []string{`,"delivery_method":""`, `,"remark":null`} {
 			post("sales-contracts", strings.TrimSuffix(direct, "}")+field+`}`, "replay/direct/"+field)
 			broken := strings.Replace(edit, `,"remark":"","delivery_method":null`, field, 1)
@@ -434,9 +478,9 @@ func TestBinaryOrderRejections(test *testing.T) {
 			if updated["number"] != placed["number"] || updated["state"] != "pending" {
 				test.Fatal("重提未沿用原单号")
 			}
-			direct := submit("sales-contracts")
+			submitDirect(strings.TrimSuffix(body(), "}") + `,"expected":` + jsonText(priced) + `}`)
 			after := state("")
-			if direct["state"] != "approved" || after.orders != before.orders+2 || after.sequence != before.sequence+2 || after.resubmissions != before.resubmissions+1 || after.additions != before.additions+1 || after.submissions != before.submissions+1 || after.patches != before.patches+1 {
+			if after.orders != before.orders+2 || after.sequence != before.sequence+2 || after.resubmissions != before.resubmissions+1 {
 				test.Fatalf("调价提交计数异常 %+v -> %+v", before, after)
 			}
 		}

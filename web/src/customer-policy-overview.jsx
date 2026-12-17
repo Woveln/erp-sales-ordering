@@ -61,7 +61,7 @@ function RebateDetailTable({ rules, today }) {
         <tr>
           <th scope="col">商品与范围</th>
           <th scope="col">返利种类</th>
-          <th scope="col">销售单位</th>
+          <th scope="col">计量口径</th>
           <th scope="col">返利</th>
           <th scope="col">有效期</th>
           <th scope="col">状态</th>
@@ -182,14 +182,14 @@ export function PolicyOverviewDetailDialog({ customer, today = shanghaiToday(), 
     <section className="policy-overview-detail-section" aria-label="返利规则">
       <div className="policy-overview-section-head">
         <h3>返利</h3>
-        <p className="rg-note">按客户、商品、返利种类与销售单位列示；全部单位不拆成单位换算。</p>
+        <p className="rg-note">按客户、商品与返利种类列示；定额按商品主单位精确换算，比例按分摊整单优惠后成交额计算。</p>
       </div>
       <RebateDetailTable rules={customer.rebate_rules} today={today} />
     </section>
     <section className="policy-overview-detail-section" aria-label="搭赠规则">
       <div className="policy-overview-section-head">
         <h3>搭赠</h3>
-        <p className="rg-note">档位按购买单位判断；拆分档位分别显示各段业务类型。</p>
+        <p className="rg-note">档位按商品主单位合量判断，赠品按赠品自身主单位生成；拆分档位分别显示各段业务类型。</p>
       </div>
       {customer.gift_rules.length
         ? customer.gift_rules.map((rule, index) =>

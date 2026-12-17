@@ -26,6 +26,7 @@ type App struct {
 	Contract          ContractService
 	Policy            PolicyService
 	Auth              Auth
+	Shipping          *shippingClient
 }
 
 type Identity struct {
@@ -58,16 +59,20 @@ func (user Identity) RequireFinance() error {
 type APIError struct {
 	Status     int      `json:"-"`
 	Message    string   `json:"error"`
+	Code       string   `json:"code,omitempty"`
 	Path       string   `json:"path,omitempty"`
 	LineErrors []Object `json:"line_errors,omitempty"`
 }
 
 func (err *APIError) Error() string             { return err.Message }
 func Fail(status int, message string) *APIError { return &APIError{Status: status, Message: message} }
-func Bad(message string) *APIError              { return Fail(400, message) }
-func Conflict(message string) *APIError         { return Fail(409, message) }
-func Missing(message string) *APIError          { return Fail(404, message) }
-func ValidID(id int64) bool                     { return id > 0 && id <= 9007199254740991 }
+func FailCode(status int, code, message string) *APIError {
+	return &APIError{Status: status, Code: code, Message: message}
+}
+func Bad(message string) *APIError      { return Fail(400, message) }
+func Conflict(message string) *APIError { return Fail(409, message) }
+func Missing(message string) *APIError  { return Fail(404, message) }
+func ValidID(id int64) bool             { return id > 0 && id <= 9007199254740991 }
 
 var beijing = time.FixedZone("UTC+8", 8*3600)
 

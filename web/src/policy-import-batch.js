@@ -4,6 +4,17 @@ const batchPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0
 const countFields = ['count', 'created', 'overwritten', 'unchanged']
 const rejectedCodes = ['preview_stale', 'batch_closed']
 export const combinedPolicyKind = 'customer-policies'
+export const COMBINED_POLICY_COLUMNS = [
+  '客户名称', '销售商品名称', '定额返利（元）', '返利比例（%）', '搭赠买入量', '搭赠赠送量',
+  '每单位运费（元）', '客户编号', '销售商品编号', '赠品商品名称', '赠品商品编号', '返利种类', '返利适用范围',
+  '客户类别', '返利启用', '返利生效日', '返利截止日', '搭赠适用范围', '自动搭赠安排', '搭赠规则名称', '赠送方式',
+  '单订单最多触发次数', '搭赠启用', '搭赠生效日', '搭赠截止日',
+  ...Array.from({ length: 10 }, (_, index) => [`拆分${index + 1}数量`, `拆分${index + 1}业务类型`]).flat(),
+]
+const COMBINED_POLICY_COLUMN_SET = new Set(COMBINED_POLICY_COLUMNS)
+const LEGACY_UNIT_KEYS = ['unit_id', 'unit_name', 'sale_unit', 'gift_unit',
+  'buy_unit_id', 'gift_unit_id', 'buy_unit_name', 'gift_unit_name']
+const LEGACY_FIELD_COLUMNS = ['销售单位', '赠品单位']
 const combinedTemplatePath = `/admin/policy-import/${combinedPolicyKind}/template`
 const combinedXlsxTemplatePath = combinedTemplatePath + '.xlsx'
 const combinedXlsxParsePath = `/admin/policy-import/${combinedPolicyKind}/parse-xlsx`
@@ -131,23 +142,68 @@ function belongsTo(value, account, kind) {
   return value?.actor === account && value?.kind === kind
 }
 
+const isPlainObject = value => value != null && typeof value === 'object' && !Array.isArray(value)
+const hasNoLegacyUnitKeys = value => !value || (typeof value === 'object'
+  && !LEGACY_UNIT_KEYS.some(key => Object.prototype.hasOwnProperty.call(value, key)))
+const isOptionalDate = value => value === null || value === undefined || typeof value === 'string'
+const isRuleWindowState = state => isPlainObject(state) && hasNoLegacyUnitKeys(state)
+  && typeof state.enabled === 'boolean' && isOptionalDate(state.starts_on) && isOptionalDate(state.ends_on)
+const isValidCents = value => Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000
+const isRebateState = state => isRuleWindowState(state)
+  && Number.isSafeInteger(state.rate_bps) && state.rate_bps >= 0 && state.rate_bps <= 10000
+  && (state.per_unit_cents === null || isValidCents(state.per_unit_cents))
+const isGiftState = state => isRuleWindowState(state) && typeof state.no_auto_gift === 'boolean'
+const isFreightState = state => isPlainObject(state) && hasNoLegacyUnitKeys(state) && isValidCents(state.unit_cents)
+const isValidGiftTier = tier => isPlainObject(tier) && hasNoLegacyUnitKeys(tier)
+  && Number.isSafeInteger(tier.buy_quantity) && tier.buy_quantity >= 1
+  && Number.isSafeInteger(tier.gift_quantity) && tier.gift_quantity >= 1
+  && Number.isSafeInteger(tier.gift_product_id) && tier.gift_product_id >= 1
+  && typeof tier.repeat === 'boolean'
+  && (tier.max_uses === null || tier.max_uses === undefined || (Number.isSafeInteger(tier.max_uses) && tier.max_uses >= 1))
+  && (tier.split == null || (Array.isArray(tier.split) && tier.split.every(segment => isPlainObject(segment)
+    && hasNoLegacyUnitKeys(segment) && Number.isSafeInteger(segment.quantity) && segment.quantity >= 1
+    && typeof segment.business_type === 'string')))
+
+export function isValidCombinedPolicyHeader(csv) {
+  if (typeof csv !== 'string') return false
+  const firstLine = csv.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] ?? ''
+  const columns = firstLine.split(',')
+  return columns.length === COMBINED_POLICY_COLUMNS.length
+    && COMBINED_POLICY_COLUMNS.every((name, index) => columns[index] === name)
+}
+
+function validPreviewNoLegacyUnits(preview) {
+  return hasNoLegacyUnitKeys(preview)
+    && preview.rows.every(row => isPlainObject(row) && hasNoLegacyUnitKeys(row)
+      && (!isPlainObject(row.fields) || !LEGACY_FIELD_COLUMNS.some(key => Object.prototype.hasOwnProperty.call(row.fields, key))))
+    && preview.impacts.every(impact => isPlainObject(impact) && hasNoLegacyUnitKeys(impact)
+      && hasNoLegacyUnitKeys(impact.old_state) && hasNoLegacyUnitKeys(impact.new_state)
+      && [impact.old_tiers, impact.new_tiers].every(tiers => !Array.isArray(tiers) || tiers.every(hasNoLegacyUnitKeys)))
+}
+
 function validCombinedPreview(preview, overwrite) {
   const lines = new Set(preview.rows.map(row => row?.line))
-  const units = new Map(preview.rows.map(row => [row?.line, row?.sale_unit?.id]))
-  return lines.size === preview.rows.length
-    && preview.rows.every(row => Number.isSafeInteger(row?.line) && row.line >= 2 && row.fields && typeof row.fields === 'object')
-    && preview.impacts.every(impact => ['rebate', 'gift', 'freight'].includes(impact?.kind)
+  return hasNoLegacyUnitKeys(preview)
+    && lines.size === preview.rows.length
+    && preview.rows.every(row => isPlainObject(row) && Number.isSafeInteger(row.line) && row.line >= 2
+      && hasNoLegacyUnitKeys(row)
+      && isPlainObject(row.fields)
+      && Object.keys(row.fields).every(key => COMBINED_POLICY_COLUMN_SET.has(key) && typeof row.fields[key] === 'string'))
+    && preview.impacts.every(impact => isPlainObject(impact) && hasNoLegacyUnitKeys(impact)
+      && ['rebate', 'gift', 'freight'].includes(impact.kind)
       && ['create', 'overwrite', 'unchanged'].includes(impact.action)
       && Array.isArray(impact.lines) && impact.lines.length > 0 && impact.lines.every(line => lines.has(line))
-      && (impact.kind !== 'freight' || (Number.isSafeInteger(impact.new_state?.unit_id) && impact.new_state.unit_id > 0 &&
-        impact.lines.every(line => units.get(line) === impact.new_state.unit_id)))
-      && (impact.kind !== 'gift' || [impact.old_tiers, impact.new_tiers].every(Array.isArray)))
+      && (impact.kind !== 'rebate' || (isRebateState(impact.new_state) && (impact.old_state === null || isRebateState(impact.old_state))))
+      && (impact.kind !== 'freight' || (isFreightState(impact.new_state) && (impact.old_state === null || isFreightState(impact.old_state))))
+      && (impact.kind !== 'gift' || (isGiftState(impact.new_state) && (impact.old_state === null || isGiftState(impact.old_state))
+        && [impact.old_tiers, impact.new_tiers].every(tiers => Array.isArray(tiers) && tiers.every(isValidGiftTier)))))
     && (!preview.preview_token || (preview.issues.length === 0 && (overwrite || preview.overwritten === 0)))
 }
 
 export async function readCombinedPolicyTemplate(api, account) {
   const template = await api(combinedTemplatePath, undefined, 'GET', batchOptions(account))
   if (typeof template !== 'string' || !template.trim()) throw new Error('服务未返回可用的 CSV 模板。')
+  if (!isValidCombinedPolicyHeader(template)) throw new Error('服务返回的 CSV 模板表头不是当前 45 列格式，请确认页面与服务版本一致后重试。')
   return template.startsWith('\uFEFF') ? template : '\uFEFF' + template
 }
 
@@ -200,6 +256,7 @@ export async function previewPolicyImport(api, account, kind, csv, overwrite) {
   if (!belongsTo(preview, account, kind) || !validCounts(preview) || !Number.isInteger(preview.row_count) || preview.row_count < 0
     || ![preview.issues, preview.rows, preview.impacts].every(Array.isArray)
     || (preview.preview_token !== null && typeof preview.preview_token !== 'string')
+    || !validPreviewNoLegacyUnits(preview)
     || (kind === combinedPolicyKind && !validCombinedPreview(preview, payload.overwrite))) {
     throw new Error('无法核对本账号的预检结果。请确认页面与服务版本一致后重新预检。')
   }

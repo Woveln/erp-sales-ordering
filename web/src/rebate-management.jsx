@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { PolicyImport } from './policy-import.jsx'
+import { isPolicySchemaConflict, policySchemaConflictMessage, readPolicyDeleteError } from './policy-schema.js'
 
 const empty = { customer: '', product: '', type: '1', method: 'rate', value: '' }
 
@@ -41,7 +42,7 @@ export function RebateManagement({ useResource, api, sessionFetch }) {
     try {
       await action()
       setMessage(success)
-    } catch (err) { setError(err.message) }
+    } catch (err) { setError(isPolicySchemaConflict(err) ? policySchemaConflictMessage(err) : err.message) }
     finally { setBusy(false) }
   }
 
@@ -63,7 +64,7 @@ export function RebateManagement({ useResource, api, sessionFetch }) {
     if (!window.confirm('移除该客户与商品的这项返利政策？')) return
     perform(async () => {
       const response = await sessionFetch(path, { method: 'DELETE' })
-      if (!response.ok) throw new Error((await response.json()).error ?? '无法移除返利政策')
+      if (!response.ok) throw await readPolicyDeleteError(response, '无法移除返利政策')
       policies.refresh()
       change('value', '')
     }, '返利政策已移除')

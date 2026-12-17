@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -104,7 +105,7 @@ func contractGiftIntro(prefix, policy, note string) string {
 			}
 		}
 	}
-	if policy != "" {
+	if policy != "" && policy != prefix {
 		prefix += "｜" + policy
 	}
 	if note != "" {
@@ -120,7 +121,7 @@ func (service *contractService) detailValues(snapshot, line Object) Object {
 	}
 	mapped := []string{}
 	rebate, freight, quantity := Int(contractLineRebate(snapshot, line)), Int(line["freight_cents"]), Int(line["quantity"])
-	for _, key := range []string{"business_type", "rebate_unit", "rebate_total", "freight_unit", "freight_total", "freight_pay_mode", "logistics_company", "base_quantity"} {
+	for _, key := range []string{"business_type", "rebate_unit", "rebate_total", "freight_unit", "freight_total", "freight_pay_mode", "logistics_company"} {
 		if service.fields[key] == nil {
 			continue
 		}
@@ -128,10 +129,6 @@ func (service *contractService) detailValues(snapshot, line Object) Object {
 		switch key {
 		case "business_type":
 			detail[key] = service.business(line)
-		case "base_quantity":
-			if line[key] != nil {
-				detail[key] = line[key]
-			}
 		case "freight_pay_mode", "logistics_company":
 			source := key
 			if key == "freight_pay_mode" {
@@ -148,11 +145,16 @@ func (service *contractService) detailValues(snapshot, line Object) Object {
 			case "rebate_total":
 				detail[output] = rebate
 			case "freight_unit":
-				if freight > 0 && quantity > 0 {
-					detail[output] = contractUnitCents(freight, quantity)
+				if freightTarget(line) {
+					scaled, _ := contractScale(Obj(line["contract_unit"])["quantity"], 2)
+					if price, valid := exactUnitPrice(freight, scaled); valid {
+						detail[output] = price
+					} else {
+						detail["conversion_error"] = "采购主单位运费单价无法保留两位并还原行运费"
+					}
 				}
 			case "freight_total":
-				if freight > 0 {
+				if freightTarget(line) {
 					detail[output] = freight
 				}
 			}
@@ -161,7 +163,39 @@ func (service *contractService) detailValues(snapshot, line Object) Object {
 	}
 	detail["mapped"] = mapped
 	detail["configured"] = len(mapped) > 0 || service.fields["discount_policy"] != nil || slices.ContainsFunc(contractStrict, func(field contractField) bool { return service.fields[field.key] != nil })
+	contractUnitPreview(detail, line, nil)
 	return detail
+}
+
+func contractUnitPreview(detail, line, sent Object) {
+	for _, key := range []string{"contract_unit_name", "contract_quantity", "contract_price_cents", "contract_amount_cents", "conversion_error"} {
+		detail[key] = nil
+	}
+	if sent != nil {
+		quantity, quantityOK := contractScale(sent["Num"], 2)
+		price, priceOK := contractScale(sent["Price"], 2)
+		if quantityOK && priceOK {
+			detail["contract_unit_name"] = sent["productUnitName"]
+			detail["contract_quantity"] = contractCents(quantity)
+			detail["contract_price_cents"] = price
+			if gross, ok := computeLineGrossCents(quantity, price); ok {
+				detail["contract_amount_cents"] = gross
+			} else {
+				detail["conversion_error"] = "合同明细行金额溢出"
+			}
+			return
+		}
+	}
+	unit, err := contractFrozenUnit(line)
+	if err != nil {
+		detail["conversion_error"] = err.Error()
+		return
+	}
+	detail["contract_unit_name"], detail["contract_quantity"] = unit["unit_name"], unit["quantity"]
+	detail["contract_price_cents"], detail["contract_amount_cents"] = unit["price_cents"], unit["amount_cents"]
+	if mapped, ok := detail["mapped"].([]string); ok {
+		detail["mapped"] = append(mapped, "contract_unit_name", "contract_quantity", "contract_price_cents", "contract_amount_cents")
+	}
 }
 func (service *contractService) AttachDetail(snapshot Object) {
 	for _, line := range Objects(snapshot["lines"]) {
@@ -333,6 +367,9 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 		remark = Str(snapshot["contract_remark"])
 	}
 	payload := Object{"HTId": number, "Title": title, "CompanyName": snapshot["zhibang_name"], "DeliveryAddress": Str(snapshot["address"]), "Remark": remark}
+	if snapshotShippingSelected(snapshot) {
+		delete(payload, "DeliveryAddress")
+	}
 	if method := snapshot["delivery_method"]; method != nil {
 		payload["DeliveryWay"] = map[string]string{"delivery": "送货", "pickup": "自提"}[Str(method)]
 	}
@@ -362,6 +399,9 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 			date = approved.Format(time.DateOnly)
 		}
 		for _, field := range contractHeaders {
+			if snapshotShippingSelected(snapshot) && (field.key == "recipient" || field.key == "recipient_phone") {
+				continue
+			}
 			if value := contractTrim(header[field.key]); value != "" {
 				payload[Str(service.headers[field.key])] = value
 			}
@@ -380,7 +420,30 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 		}
 	}
 	items := []Object{}
+	sumDiscount := new(big.Int)
+	sumNet := new(big.Int)
 	for _, line := range Objects(snapshot["lines"]) {
+		qty := Int(line["quantity"])
+		priceCents := Int(line["price_cents"])
+		discCents := Int(line["discount_cents"])
+		if qty <= 0 || priceCents < 0 || discCents < 0 {
+			return nil, Conflict("订单明细数量、单价或优惠金额非法")
+		}
+		isGift := line["gift"] == true
+		if isGift && (priceCents != 0 || discCents != 0) {
+			return nil, Conflict("赠品行单价与优惠金额必须为零")
+		}
+		if !isGift && priceCents == 0 && service.business(line) != "样品" {
+			return nil, Conflict("非赠品非样品明细行单价必须为正")
+		}
+		origGross := new(big.Int).Mul(big.NewInt(qty), big.NewInt(priceCents))
+		if origGross.Sign() < 0 || !origGross.IsInt64() {
+			return nil, Conflict("订单明细行毛额溢出")
+		}
+		grossVal := origGross.Int64()
+		if discCents > grossVal {
+			return nil, Conflict("订单明细行优惠金额超出毛额")
+		}
 		intro := contractTrim(line["note"])
 		if line["gift"] == true {
 			source := prefix
@@ -390,6 +453,21 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 			intro = contractGiftIntro(source, Str(line["policy"]), intro)
 		}
 		item := Object{"ProductName": line["name"], "ProductCode": line["code"], "productUnitName": line["unit"], "InvoiceTypeName": invoice, "Num": line["quantity"], "Price": contractYuan(Int(line["price_cents"])), "Discount": 1, "Concessions": contractYuan(Int(line["discount_cents"])), "Intro": intro}
+		if enabled {
+			unit, err := contractFrozenUnit(line)
+			if err != nil {
+				return nil, err
+			}
+			unitQty, okQty := parseExactFixed(unit["quantity"], 2)
+			unitPrice := Int(unit["price_cents"])
+			convGross, okGross := computeLineGrossCents(unitQty, unitPrice)
+			if okQty != FieldStateValid || !okGross || convGross != grossVal || Int(unit["amount_cents"]) != grossVal {
+				return nil, Conflict("采购主单位换算毛额与订单明细原毛额不一致")
+			}
+			item["productUnitName"], item["Num"], item["Price"] = unit["unit_name"], json.Number(Str(unit["quantity"])), contractYuan(Int(unit["price_cents"]))
+		}
+		sumDiscount.Add(sumDiscount, big.NewInt(discCents))
+		sumNet.Add(sumNet, big.NewInt(grossVal-discCents))
 		if line["model"] != nil {
 			item["ProductType"] = line["model"]
 		}
@@ -425,6 +503,15 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 		}
 		items = append(items, item)
 	}
+	if !sumDiscount.IsInt64() || !sumNet.IsInt64() {
+		return nil, Conflict("订单明细合计金额溢出")
+	}
+	if snapshot["discount_cents"] != nil && sumDiscount.Int64() != Int(snapshot["discount_cents"]) {
+		return nil, Conflict("订单明细优惠合计与订单头优惠不一致")
+	}
+	if snapshot["total_cents"] != nil && sumNet.Int64() != Int(snapshot["total_cents"]) {
+		return nil, Conflict("订单明细净额合计与订单应收总额不一致")
+	}
 	payload["contractList"] = items
 	return payload, nil
 }
@@ -456,9 +543,6 @@ func (service *contractService) detailStatus(snapshot, payload Object) []Object 
 					}
 				}
 				entry := Object{"label": field.label, "field": name, "status": status}
-				if name == contractBase && bridged[name] != "" {
-					entry["value"] = bridged[name]
-				}
 				fields = append(fields, entry)
 			}
 		}
@@ -469,7 +553,9 @@ func (service *contractService) detailStatus(snapshot, payload Object) []Object 
 				origin = "manual"
 			}
 		}
-		result = append(result, Object{"product": line["name"], "code": line["code"], "business_type": service.business(line), "quantity": line["quantity"], "price_cents": line["price_cents"], "amount_cents": Int(line["price_cents"]) * Int(line["quantity"]), "freight_cents": Int(line["freight_cents"]), "rebate_cents": contractLineRebate(snapshot, line), "gift": line["gift"] == true, "gift_origin": origin, "fields": fields})
+		entry := Object{"product": line["name"], "code": line["code"], "business_type": service.business(line), "quantity": line["quantity"], "price_cents": line["price_cents"], "amount_cents": Int(line["price_cents"]) * Int(line["quantity"]), "freight_cents": Int(line["freight_cents"]), "rebate_cents": contractLineRebate(snapshot, line), "gift": line["gift"] == true, "gift_origin": origin, "fields": fields}
+		contractUnitPreview(entry, line, sent[index])
+		result = append(result, entry)
 	}
 	return result
 }

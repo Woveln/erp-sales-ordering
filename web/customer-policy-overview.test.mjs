@@ -13,17 +13,17 @@ import {
 const rebate = (overrides = {}) => ({
   id: 11, scope: 'customer_product', category: null, customer_id: 1001, customer_name: '示例客户甲（合成）',
   product_id: 2001, product_name: '示例商品A（合成）', product_code: 'DEMO-SKU-A', product_missing: false,
-  unit_id: 7, unit_name: '箱', unit_name_missing: false, type_id: 2, type_name: '促销返利',
+  main_unit_name: '件', type_id: 2, type_name: '促销返利',
   type_missing: false, rate_bps: 0, per_unit_cents: 500, enabled: true, starts_on: null,
   ends_on: '2026-12-31', version: 3, source: 'import', updated_by: 'admin',
   updated_at: '2026-12-16T09:00:00+08:00', ...overrides,
 })
 
 const tier = (overrides = {}) => ({
-  buy_quantity: 10, buy_unit_id: 7, buy_unit_name: '箱', buy_unit_name_missing: false,
+  buy_quantity: 10, main_unit_name: '件',
   gift_product_id: 2002, gift_product_name: '示例赠品B（合成）', gift_product_code: 'DEMO-SKU-B',
-  gift_product_missing: false, gift_quantity: 2, gift_unit_id: 1, gift_unit_name: '袋',
-  gift_unit_name_missing: false, repeat: true, max_uses: 2, label: '买十箱送两袋',
+  gift_product_missing: false, gift_quantity: 2, gift_main_unit_name: '件',
+  repeat: true, max_uses: 2, label: '买十件送两件',
   split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销赠送' }], ...overrides,
 })
 
@@ -33,9 +33,9 @@ const gift = (overrides = {}) => ({
   no_auto_gift: false, enabled: true, starts_on: null, ends_on: null, version: 2, source: 'manual',
   updated_by: 'admin', updated_at: '2026-12-16T09:00:00+08:00', tiers: [
     tier(),
-    tier({ buy_quantity: 5, buy_unit_id: null, buy_unit_name: null, buy_unit_name_missing: false,
+    tier({ buy_quantity: 5, main_unit_name: null,
       gift_product_id: 2001, gift_product_name: '示例商品A（合成）', gift_product_code: 'DEMO-SKU-A',
-      gift_quantity: 1, gift_unit_id: null, gift_unit_name: null, gift_unit_name_missing: false,
+      gift_quantity: 1, gift_main_unit_name: null,
       repeat: false, max_uses: null, label: '买五送一', split: [] }),
   ], ...overrides,
 })
@@ -46,7 +46,7 @@ const samplePayload = () => ({
       id: 1001, name: '示例客户甲（合成）', code: 'DEMO-C001', name_missing: false,
       rebate_rules: [
         rebate({ id: 10, scope: 'customer_all', product_id: null, product_name: null, product_code: null,
-          product_missing: false, unit_id: null, unit_name: null, type_id: 1, type_name: '正常返利',
+          product_missing: false, main_unit_name: null, type_id: 1, type_name: '正常返利',
           per_unit_cents: null, rate_bps: 300, ends_on: null }),
         rebate(),
         rebate({ id: 90, scope: 'category', product_id: null, product_name: null }),
@@ -60,7 +60,7 @@ const samplePayload = () => ({
       id: 1001, name: '示例客户甲（合成）', code: 'DEMO-C001',
       rebate_rules: [
         rebate({ id: 11 }),
-        rebate({ id: 12, unit_id: null, unit_name: null, rate_bps: 250, per_unit_cents: null }),
+        rebate({ id: 12, main_unit_name: null, rate_bps: 250, per_unit_cents: null }),
       ],
       gift_rules: [gift()],
     },
@@ -72,7 +72,7 @@ const samplePayload = () => ({
       id: 9001, name: null, code: null, name_missing: true,
       rebate_rules: [
         rebate({ id: 31, customer_id: 9001, customer_name: null, product_id: 9999, product_name: null,
-          product_code: null, product_missing: true, unit_id: 8, unit_name: null, unit_name_missing: true,
+          product_code: null, product_missing: true, main_unit_name: null,
           type_id: 1, type_name: null, type_missing: true, rate_bps: 200, per_unit_cents: null }),
       ],
       gift_rules: [],
@@ -99,14 +99,14 @@ test('总览按客户ID去重，仅保留客户专属返利和搭赠并保留规
   const unknown = customers.find(item => String(item.id) === '9001')
   assert.equal(customerLabel(unknown), '未知客户（9001）')
   assert.equal(rebateProductLabel(unknown.rebate_rules[0]), '未知商品（9999）')
-  assert.equal(rebateUnitLabel(unknown.rebate_rules[0]), '未知单位（8）')
+  assert.equal(rebateUnitLabel(unknown.rebate_rules[0]), '商品主单位')
   assert.equal(rebateTypeLabel(unknown.rebate_rules[0]), '未知返利种类（1）')
   assert.deepEqual(normalizePolicyOverview({}), { customers: [], error: '客户政策总览返回格式不正确，请重试。' })
   assert.equal(customerLabel({ id: 1, name: '旧名称', name_missing: true }), '未知客户（1）')
   assert.equal(rebateProductLabel({ scope: 'customer_product', product_id: 2, product_name: '旧名称',
     product_missing: true }), '未知商品（2）')
   assert.equal(rebateTypeLabel({ type_id: 1, type_name: '旧名称', type_missing: true }), '未知返利种类（1）')
-  assert.equal(rebateUnitLabel({ unit_id: 7, unit_name: '旧单位', unit_name_missing: true }), '未知单位（7）')
+  assert.equal(rebateUnitLabel({ main_unit_name: '件' }), '件')
 })
 
 test('有效期按北京时间首尾包含，区分停用、未生效、已到期和生效中', () => {
@@ -131,43 +131,39 @@ test('有效期按北京时间首尾包含，区分停用、未生效、已到�
   ])
 })
 
-test('返利和搭赠详情保留商品、单位、数量、拆分业务类型和赠送方式', () => {
-  const all = rebate({ scope: 'customer_all', product_id: null, product_name: null, unit_id: null, unit_name: null,
+test('返利和搭赠详情按商品主单位保留数量、拆分业务类型和赠送方式', () => {
+  const all = rebate({ scope: 'customer_all', product_id: null, product_name: null, main_unit_name: null,
     type_id: 1, type_name: '正常返利', per_unit_cents: null, rate_bps: 300 })
   assert.equal(rebateProductLabel(all), '全部商品')
-  assert.equal(rebateUnitLabel(all), '不区分单位')
+  assert.equal(rebateUnitLabel(all), '成交额比例')
   assert.equal(rebateAmountText(all), '3%')
-  assert.equal(rebateValueLabel(all), '按成交额 3%（不区分单位）')
+  assert.equal(rebateValueLabel(all), '按成交额 3%')
   const fixed = rebate()
-  assert.equal(rebateValueLabel(fixed), '按销售单位定额 ¥5.00 / 箱')
-  assert.equal(rebateAmountText(fixed), '¥5.00/箱')
+  assert.equal(rebateValueLabel(fixed), '按主单位定额 ¥5.00 / 件')
+  assert.equal(rebateAmountText(fixed), '¥5.00/件')
   assert.equal(productCode(fixed), 'DEMO-SKU-A')
 
   const first = tier()
-  assert.equal(giftTierBuyText(first), '买 10 箱')
+  assert.equal(giftTierBuyText(first), '买 10 件')
   assert.equal(giftTierGiftProductLabel(first), '示例赠品B（合成）')
-  assert.equal(giftTierGiftText(first, gift()), '示例赠品B（合成） 2 袋')
+  assert.equal(giftTierGiftText(first, gift()), '示例赠品B（合成） 2 件')
   assert.equal(giftTierBusinessTypes(first), '1 × 赠送；1 × 促销赠送')
   assert.equal(giftTierModeText(first), '每满门槛赠一次，每单最多 2 次')
 
-  const defaults = tier({ buy_quantity: 5, buy_unit_id: null, buy_unit_name: null,
+  const defaults = tier({ buy_quantity: 5, main_unit_name: null,
     gift_product_id: 2001, gift_product_name: null, gift_product_code: null,
-    gift_quantity: 1, gift_unit_id: null, gift_unit_name: null, repeat: false, max_uses: null, split: [] })
-  assert.equal(giftTierBuyText(defaults), '买 5 任意销售单位')
+    gift_quantity: 1, gift_main_unit_name: null, repeat: false, max_uses: null, split: [] })
+  assert.equal(giftTierBuyText(defaults), '买 5 商品主单位')
   assert.equal(giftTierGiftProductLabel(defaults, gift()), '示例商品A（合成）')
-  assert.equal(giftTierGiftUnit(defaults), '默认单位')
+  assert.equal(giftTierGiftUnit(defaults), '赠品主单位')
   assert.equal(giftTierBusinessTypes(defaults), '未拆分')
   assert.equal(giftTierModeText(defaults), '达标只赠一次')
-  const unknownUnits = tier({ buy_unit_id: 8, buy_unit_name: null, buy_unit_name_missing: true,
-    gift_unit_id: 9, gift_unit_name: null, gift_unit_name_missing: true })
-  assert.equal(giftTierBuyText(unknownUnits), '买 10 未知单位（8）')
-  assert.equal(giftTierGiftUnit(unknownUnits), '未知单位（9）')
   assert.equal(giftTierGiftProductLabel(tier({ gift_product_id: 9999, gift_product_name: null }), gift()),
     '未知商品（9999）')
   assert.deepEqual(sortGiftTiers([first, defaults]).map(item => item.buy_quantity), [5, 10])
 })
 
-test('客户摘要只呈现简洁政策预览，搜索覆盖客户、商品、单位、业务类型及多关键字', () => {
+test('客户摘要只呈现简洁政策预览，搜索覆盖客户、商品、主单位、业务类型及多关键字', () => {
   const { customers } = normalizePolicyOverview(samplePayload())
   const customer = customers.find(item => String(item.id) === '1001')
   const rebates = summarizeRebates(customer.rebate_rules, '2026-12-16')
@@ -175,16 +171,16 @@ test('客户摘要只呈现简洁政策预览，搜索覆盖客户、商品、�
   assert.equal(rebates.count, 3)
   assert.equal(rebates.states.find(item => item.state === 'active').count, 3)
   assert.match(rebates.preview, /全部商品 正常返利 3%/)
-  assert.match(rebates.preview, /示例商品A（合成） 促销返利 2\.5%/)
+  assert.match(rebates.preview, /示例商品A（合成） 促销返利 ¥5\.00\/件/)
   assert.match(rebates.preview, /等 3 条/)
   assert.equal(gifts.count, 1)
   assert.equal(gifts.invalidCount, 0)
-  assert.match(gifts.preview, /示例商品A（合成） 2 档（买 5 任意销售单位 送 1 默认单位）/)
+  assert.match(gifts.preview, /示例商品A（合成） 2 档（买 5 商品主单位 送 1 赠品主单位）/)
 
   for (const query of [
-    'DEMO-C001', '1001', '示例客户甲', '促销返利', 'DEMO-SKU-B', '示例赠品B', '箱', '促销赠送',
-    '全部商品', '生效中', '按成交额', '长期有效', '买十箱送两袋', '每单最多 2 次',
-    '任意销售单位', '默认单位',
+    'DEMO-C001', '1001', '示例客户甲', '促销返利', 'DEMO-SKU-B', '示例赠品B', '件', '促销赠送',
+    '全部商品', '生效中', '按成交额', '长期有效', '买十件送两件', '每单最多 2 次',
+    '商品主单位', '赠品主单位',
   ]) {
     assert.equal(filterPolicyCustomers(customers, query).some(item => String(item.id) === '1001'), true, query)
   }
@@ -196,8 +192,8 @@ test('客户摘要只呈现简洁政策预览，搜索覆盖客户、商品、�
 test('搭赠档位异常全量计数独立于两条预览，详情异常优先且保留正常政策', () => {
   const healthyRule = gift({ id: 70, customer_id: 6002, product_id: 1, product_name: 'AAA 安全商品',
     product_code: 'DEMO-000', tiers: [tier({ gift_product_id: 1, gift_product_name: '安全商品',
-      gift_product_code: 'DEMO-000', buy_unit_id: null, buy_unit_name: null, buy_unit_name_missing: false,
-      gift_unit_id: null, gift_unit_name: null, gift_unit_name_missing: false, label: '常买常送' })] })
+      gift_product_code: 'DEMO-000', main_unit_name: null,
+      gift_main_unit_name: null, label: '常买常送' })] })
   const healthyRule2 = gift({ id: 73, customer_id: 6002, product_id: 2, product_name: 'BBB 正常商品',
     product_code: 'DEMO-001', tiers: [tier({ label: '正常档位' })] })
   const emptyObjectRule = gift({ id: 74, customer_id: 6002, product_id: 4, product_name: 'CCC 空对象商品',
@@ -286,7 +282,7 @@ test('搭赠档位异常全量计数独立于两条预览，详情异常优先�
   assert.match(detail, /DDD 杂粮发糕/)
   assert.match(detail, /EEE 阻断异常商品/)
   assert.match(detail, /常买常送/)
-  assert.match(detail, /买 10 任意销售单位/)
+  assert.match(detail, /买 10 商品主单位/)
   assert.equal((detail.match(/赠送安排：按 1 个档位赠送/g) ?? []).length, 2)
   assert.match(detail, /示例赠品B（合成）/)
   assert.doesNotMatch(detail, /未设置档位/)
@@ -334,7 +330,7 @@ test('总览组件渲染加载、出错重试、空态、无匹配、列表和�
   assert.match(list, /ID 1001/)
   assert.match(list, /生效中 3/)
   assert.match(list, /全部商品 正常返利 3%/)
-  assert.match(list, /示例商品A（合成） 2 档（买 5 任意销售单位 送 1 默认单位）/)
+  assert.match(list, /示例商品A（合成） 2 档（买 5 商品主单位 送 1 赠品主单位）/)
   assert.match(list, /未知客户（9001）/)
   assert.match(list, /未知商品（9999）/)
   assert.match(list, /未知返利种类（1）/)
@@ -349,14 +345,14 @@ test('总览组件渲染加载、出错重试、空态、无匹配、列表和�
   assert.match(detail, />关闭<\/button>/)
   assert.match(detail, /示例客户甲（合成） · 编码 DEMO-C001 · ID 1001/)
   assert.match(detail, /全部商品/)
-  assert.match(detail, /按成交额 3%（不区分单位）/)
-  assert.match(detail, /按销售单位定额 ¥5\.00 \/ 箱/)
-  assert.match(detail, /按成交额 2\.5%（全部单位）/)
+  assert.match(detail, /按成交额 3%/)
+  assert.match(detail, /按主单位定额 ¥5\.00 \/ 件/)
+  assert.match(detail, /按成交额 2\.5%/)
   assert.match(detail, /2026-12-31/)
   assert.match(detail, /示例赠品B（合成）/)
   assert.match(detail, /DEMO-SKU-B/)
-  assert.match(detail, /买 10 箱/)
-  assert.match(detail, /2 袋/)
+  assert.match(detail, /买 10 件/)
+  assert.match(detail, /2 件/)
   assert.match(detail, /1 × 赠送；1 × 促销赠送/)
   assert.match(detail, /每满门槛赠一次，每单最多 2 次/)
   assert.match(detail, /长期有效/)

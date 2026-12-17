@@ -39,7 +39,7 @@ Orca 的 linked worktree 使用 `.git` 文件，而 Go 的 VCS 戳只识别 `.gi
 
 Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust 源码。旧 `customer_product_freight` 整表保留为 `legacy_customer_product_freight`，不复制、不推断单位、不参与新列表或计价；旧审计与手填记录保留，新增的 `unit_id` 可空。旧手填记录只供历史单据回看，采纳返回 400；新订单手填记录保存实际销售单位。
 
-- 规则接口：`GET /api/admin/freight` 支持 `unit_id`；`PUT,DELETE /api/admin/freight/{customer_id}/{product_id}/{unit_id}`。写入在同一 `BEGIN IMMEDIATE` 事务中按 `expected_revision` 核对当前版本，写后读回金额和版本。删除必须带正整数 `expected_revision`。相同金额保存返回当前版本回执，不新增无意义审计行。
+- 规则接口（0028 之后按客户与商品维护，不再保留运费/返利单位维度）：`PUT,DELETE /api/admin/freight/{customer_id}/{product_id}`。写入在同一 `BEGIN IMMEDIATE` 事务中按 `expected_revision` 核对当前版本，写后读回金额和版本。删除必须带正整数 `expected_revision`。相同金额保存返回当前版本回执，不新增无意义审计行。
 - 采纳与联合保存：`POST /api/admin/freight/manual/{id}/adopt` 必须带 `expected_revision`。`PUT /api/admin/customer-policies/{customer_id}` 的 `freights` 可含同一商品多个销售单位；核对单位不重复、目录单位有效、版本与金额基线一致，整批事务失败回滚并返回 `freights.N` 路径。
 - CSV 与联合模板：独立运费 CSV 固定六列，单位必须唯一匹配具体销售单位；同客户、商品、单位重复报错。预检凭证绑定操作者、文件、覆盖选项、档案与当前规则版本，确认时重新解析并核对，任一变化整批拒绝。联合导入的运费坐标包含单位，同坐标同金额合并、不同金额报错，预检 `new_state` 含 `unit_id` 与 `unit_cents`。
 - 计价：试算按行实际 `unit_id` 精确查规则；无规则按 0，手填含显式 0 优先，不按换算率折算。正常行、自动搭赠和手工赠送使用各自实际单位；修改规则不回写旧快照，合同金额只含商品应收，快照 `freight_cents` 与合同运费参考一致。
@@ -65,7 +65,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 
 ## 路由清单
 
-按 `src/main.rs` 的 `app_with_manuals` 与 `src/fulfillment.rs` 的 `routes` 清点共 93 个方法与路径组合，另加 1 个 Go 新增的客户政策总览只读聚合端点（Rust 冻结基线无对应路由），下表共 94 个。Go 的 `/manual/{filename...}` 同时覆盖 Rust 的 `/manual/` 和 `/manual/{*filename}`。下表用于核对注册范围，单列的别名也须通过相同权限检查。GET 隐含 HEAD。静态目录在路由之外处理。
+按 `src/main.rs` 的 `app_with_manuals` 与 `src/fulfillment.rs` 的 `routes` 清点共 93 个方法与路径组合，另加客户政策总览只读聚合及本轮新增地址、协议定位路由，下表共 96 个。Go 的 `/manual/{filename...}` 同时覆盖 Rust 的 `/manual/` 和 `/manual/{*filename}`。下表用于核对注册范围，单列的别名也须通过相同权限检查。GET 隐含 HEAD。静态目录在路由之外处理。
 
 |模块|方法|路径|
 |---|---|---|
@@ -87,6 +87,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 |主干|POST|`/api/orders/{id}/actions`|
 |主干|POST|`/api/orders/{id}/resubmit`|
 |A|GET|`/api/customers`|
+|A|GET|`/api/customers/{customer_id}/shipping-addresses`|
 |A|GET|`/api/products`|
 |A|GET|`/api/products/units`|
 |A|GET|`/api/catalog`|
@@ -100,6 +101,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 |B|GET|`/api/invoice-options`|
 |B|GET,POST|`/api/orders/{id}/fulfillment`|
 |B|POST|`/api/orders/{id}/fulfillment/refresh-shipment`|
+|B|POST|`/api/orders/{id}/shipping-address/reconcile`|
 |B|GET|`/api/orders/{id}/contract-preview`|
 |B|GET|`/api/orders/{id}/contract-lookup`|
 |B|POST|`/api/orders/{id}/contract-submit`|
@@ -113,7 +115,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 |C|GET|`/api/admin/freight`|
 |C|GET|`/api/admin/freight/manual`|
 |C|POST|`/api/admin/freight/manual/{id}/adopt`|
-|C|PUT,DELETE|`/api/admin/freight/{customer_id}/{product_id}/{unit_id}`|
+|C|PUT,DELETE|`/api/admin/freight/{customer_id}/{product_id}`|
 |C|GET,POST|`/api/admin/rebate-types`|
 |C|GET,POST|`/api/admin/rebate-rules`|
 |C|DELETE|`/api/admin/rebate-rules/{id}`|

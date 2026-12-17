@@ -92,6 +92,8 @@ func RegisterCatalog(app *App, routes Routes) error {
 	}
 	service.switchSource(service.origin)
 	app.Catalog = service
+	app.Shipping = &shippingClient{app: app, catalog: service}
+	routes["GET /api/customers/{customer_id}/shipping-addresses"] = service.shippingAddresses
 	routes["GET /api/customers"] = service.handleCustomers
 	routes["GET /api/products"] = service.handleProducts
 	routes["GET /api/products/units"] = service.handleUnits
@@ -121,6 +123,58 @@ func (service *catalogService) persist(ctx context.Context, key, value string) e
 	_, err := service.app.DB.ExecContext(ctx, `INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,?)
 	ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, key, value, Timestamp())
 	return err
+}
+
+type policyOptionSnapshot struct {
+	source   *catalogSource
+	sequence int64
+}
+
+func (service *catalogService) policyOptionsSnapshot(ctx context.Context, rule policyGiftSave) (*policyOptionSnapshot, error) {
+	source := service.current.Load()
+	response := service.BusinessTypes(ctx, false)
+	if service.current.Load() != source {
+		return nil, catalogChanged()
+	}
+	if err := policyCheckOptionsResponse(rule, response, false); err != nil {
+		return nil, err
+	}
+	state := &source.business
+	state.mu.Lock()
+	sequence := state.seq.Load()
+	current := state.copy(state.warmStale())
+	state.mu.Unlock()
+	if current != nil {
+		if err := policyCheckOptionsResponse(rule, current, false); err != nil {
+			return nil, Conflict("业务类型选项已更新，请重新读取规则后重试")
+		}
+	}
+	return &policyOptionSnapshot{source, sequence}, nil
+}
+
+func (service *catalogService) lockPolicySource(snapshot *policyOptionSnapshot) (func(), error) {
+	service.settings.RLock()
+	if snapshot == nil || service.current.Load() != snapshot.source {
+		service.settings.RUnlock()
+		return nil, catalogChanged()
+	}
+	snapshot.source.business.policyWrites.RLock()
+	if err := snapshot.verify(); err != nil {
+		snapshot.source.business.policyWrites.RUnlock()
+		service.settings.RUnlock()
+		return nil, err
+	}
+	return func() {
+		snapshot.source.business.policyWrites.RUnlock()
+		service.settings.RUnlock()
+	}, nil
+}
+
+func (snapshot *policyOptionSnapshot) verify() error {
+	if snapshot != nil && snapshot.source.business.seq.Load() != snapshot.sequence {
+		return Conflict("业务类型选项已更新，请重新读取规则后重试")
+	}
+	return nil
 }
 
 func (service *catalogService) connection(writer http.ResponseWriter, req *http.Request, user Identity) error {

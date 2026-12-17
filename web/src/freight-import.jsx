@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import {
   canConfirmFreight, canPreviewImport, createFreightImportOperation, importLineNumber, importResultErrors, importResultText, importRowCustomer,
   importRowPrice, importRowProduct, importRowSkipNote, importRowSkipped, importSkipNote,
-  importStatusClass, importStatusLabel, importSummaryText,
+  importStatusClass, importStatusLabel, importSummaryText, isValidFreightHeader, isValidFreightPreview,
 } from './freight-import.js'
 import { POLICY_ACCESS } from './session-refresh.js'
+import { isPolicySchemaConflict, policySchemaConflictMessage } from './policy-schema.js'
 import { attachDialogBackdropFallback } from './dialog-backdrop.js'
 
 const previewPath = '/admin/freight/import/preview'
@@ -79,6 +80,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
       const response = await sessionFetch(templatePath, POLICY_ACCESS)
       if (!response.ok) throw new Error('模板下载失败（' + response.status + '）')
       const text = await response.text()
+      if (!isValidFreightHeader(text)) throw new Error('服务返回的运费模板表头不是当前 5 列格式，请确认页面与服务版本一致后重试。')
       const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }))
       const link = document.createElement('a')
       link.href = url
@@ -113,6 +115,11 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
       try {
         const next = await api(previewPath, { content, overwrite: nextOverwrite }, 'POST', POLICY_ACCESS)
         if (ticket !== requestRef.current || !alive.current) return
+        if (!isValidFreightPreview(next)) {
+          setPreview(null)
+          setError('无法核对运费预检结果。请确认页面与服务版本一致后重新预览。')
+          return
+        }
         setPreview(next)
       } catch (err) {
         if (ticket !== requestRef.current || !alive.current) return
@@ -136,7 +143,9 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
       } catch (err) {
         if (ticket !== requestRef.current || !alive.current) return
         setPreview(null)
-        setError(err.status ? err.message : err.message + '；结果不明，请先核对规则，勿重复导入。')
+        setError(isPolicySchemaConflict(err)
+          ? policySchemaConflictMessage(err)
+          : err.status ? err.message : err.message + '；结果不明，请先核对规则，勿重复导入。')
       }
     })
   }
@@ -161,7 +170,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     <div className="order-dialog-head">
       <div className="order-dialog-heading">
         <h1 id="freight-import-title">批量导入运费规则</h1>
-        <span className="muted">每个销售单位单独一行，编号与名称二选一</span>
+        <span className="muted">每个客户商品一行，按商品主单位计费，编号与名称二选一</span>
       </div>
       <button type="button" className="icon-button order-dialog-close" aria-label="关闭批量导入"
         disabled={busy} onClick={requestClose}>
@@ -172,9 +181,9 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
     <div className="order-dialog-body freight-import-body" ref={bodyRef}>
       <section className="freight-import-step">
         <h2>1. 下载模板</h2>
-        <p className="muted">模板固定表头 <code>customer_code,customer_name,product_code,product_name,unit_name,unit_price</code>，
+        <p className="muted">模板固定五列表头 <code>customer_code,customer_name,product_code,product_name,unit_price</code>，
           客户与商品「编号」和「名称」二选一：只填编号、只填名称都可以，两列都填时必须指向同一条智邦档案；
-          unit_name 必填销售单位名称，单价按元填写（最多两位小数）。有错误行时整批不写入。</p>
+          单价按每商品主单位的元填写（最多两位小数），旧的含单位模板不可使用。有错误行时整批不写入。</p>
         <div className="rule-actions">
           <button className="button secondary" type="button" disabled={busy || disabled}
             onClick={downloadTemplate}>下载 CSV 模板</button>
@@ -188,7 +197,7 @@ export function FreightImportDialog({ open, onClose, api, sessionFetch, onImport
           <label>CSV 文件<input ref={fileRef} type="file" accept=".csv,text/csv" disabled={busy || disabled}
             onChange={pickFile} /></label>
           <label>或直接粘贴 CSV 内容<textarea rows={6} value={content} disabled={busy || disabled}
-            placeholder={'customer_code,customer_name,product_code,product_name,unit_name,unit_price\nKH001,,DEMO-001,,包,0.09'}
+            placeholder={'customer_code,customer_name,product_code,product_name,unit_price\nKH001,,DEMO-001,,0.09'}
             onChange={event => { setContent(event.target.value); setPreview(null); setResult(null) }} /></label>
         </div>
         {fileName && <p className="muted" role="status">已读取文件：{fileName}</p>}
@@ -243,7 +252,7 @@ export function FreightImportPreview({ rows = [], summary = null, overwrite = fa
     <p className="muted">{importSkipNote(overwrite, summary)}</p>
     <div className="table-scroll freight-import-table" role="region" aria-label="导入预览" tabIndex={0}>
       <table><thead><tr>
-        <th scope="col">行号</th><th scope="col">客户</th><th scope="col">商品</th><th scope="col">销售单位</th>
+        <th scope="col">行号</th><th scope="col">客户</th><th scope="col">商品</th><th scope="col">计量口径</th>
         <th scope="col" className="numeric">单价（元）</th><th scope="col">状态</th><th scope="col">说明</th>
       </tr></thead>
       <tbody>{!rows.length && <tr><td colSpan={7} className="report-empty">这份 CSV 没有可预览的数据行。</td></tr>}
@@ -253,7 +262,7 @@ export function FreightImportPreview({ rows = [], summary = null, overwrite = fa
             <td>{importLineNumber(row)}</td>
             <td>{importRowCustomer(row)}</td>
             <td>{importRowProduct(row)}</td>
-            <td>{row.unit_name || '—'}{row.unit_id ? `（${row.unit_id}）` : ''}</td>
+            <td>{row.main_unit_name || '商品主单位'}</td>
             <td className="numeric">{importRowPrice(row.unit_price_cents)}</td>
             <td><span className={importStatusClass(row.status)}>{importStatusLabel(row.status)}</span></td>
             <td>{row.message || (skipped ? importRowSkipNote() : '—')}</td>

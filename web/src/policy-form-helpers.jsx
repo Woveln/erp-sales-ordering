@@ -1,6 +1,6 @@
 import { dateInput, enabledOf, giftSplitEnabledSubmitError, giftSubmitTiers, typeNameFor, validateGiftForm } from './rebate-gift-rules.jsx'
 import { coordinate, diffPolicy, giftForm, policyDraft, policySnapshot, rebateForm, reconcilePolicy, stamp, moneyCents, rebateValue } from './policy-editor-state.js'
-export const rebateCoordinate = (type_id, unit_id) => coordinate({ type_id, unit_id })
+export const rebateCoordinate = type_id => coordinate({ type_id })
 export const rebateStamp = stamp
 export const rebateDraftFromRule = (rule, index = 0) => ({ ...rebateForm(rule, rule?.id == null ? 'new-' + index : null), rule: rule ?? null })
 export const blankRebateDraft = (type = 1, index = 0, uid = null) => ({ ...rebateDraftFromRule(null, index), type_id: String(type), ...(uid ? { uid } : {}) })
@@ -13,10 +13,10 @@ export const giftSignature = form => JSON.stringify(giftPayloadFromForm(form ?? 
 export const parseMoneyCents = moneyCents
 export function validateRebateDraft(draft) {
   const raw = String(draft?.value ?? '').trim(), errors = {}
-  if (!raw) errors.value = draft?.method === 'unit' ? '请填写每销售单位返利。' : '请填写返利比例。'
+  if (!raw) errors.value = draft?.method === 'unit' ? '请填写每主单位返利。' : '请填写返利比例。'
   else if (!Number.isFinite(Number(raw))) errors.value = '请填写有效数字。'
   else if (Number(raw) < 0) errors.value = '返利不能小于 0。'
-  else if (Number(raw) > (draft.method === 'unit' ? 10000 : 100)) errors.value = draft.method === 'unit' ? '每销售单位返利应为 0 至 10000 元。' : '返利比例需在 0 到 100 之间。'
+  else if (Number(raw) > (draft.method === 'unit' ? 10000 : 100)) errors.value = draft.method === 'unit' ? '每主单位返利应为 0 至 10000 元。' : '返利比例需在 0 到 100 之间。'
   if (draft?.starts_on && draft?.ends_on && draft.ends_on < draft.starts_on) errors.dates = '截止日不能早于生效日。'
   return errors
 }
@@ -62,7 +62,7 @@ export function policyPathError(error) {
   const path = error?.path ?? ''
   return { key: /^(rebates|freights)\.\d+$/.test(path) || path === 'gift' || path === 'freight' ? path : '', message: error?.message ?? '保存失败，请重试。' }
 }
-export const rebateLabel = rule => typeNameFor(rule, []) + (rule?.unit_id ? ' · 单位 ' + rule.unit_id : ' · 全部单位')
+export const rebateLabel = rule => typeNameFor(rule, [])
 export function conflictDiffText(drafts = [], deleted = [], giftBaseline = null, serverRules = {}) {
   const lines = []
   const compare = (label, b, s) => {
@@ -86,7 +86,7 @@ export function policyConflictItems({ drafts = [], deleted = [], gift = null, gi
   return reconcilePolicy(B, D, policySnapshot({ rebates: serverRebates, gift: serverGift, freight: serverFreight })).items.map(item => {
     const row = drafts.find(row => coordinate(row) === item.key), deletion = deleted.find(rule => coordinate(rule) === item.key)
     return { ...item, key: row ? 'draft:' + row.uid : deletion ? 'deleted:' + deletion.id : item.key,
-      label: row ? rebateLabel(row) : deletion ? rebateLabel(deletion) : item.key === 'gift' ? '客户商品搭赠' : '每单位运费',
+      label: row ? rebateLabel(row) : deletion ? rebateLabel(deletion) : item.key === 'gift' ? '客户商品搭赠' : '每主单位运费',
       state: item.kind === 'deleteChanged' || item.key.startsWith('freight:') && item.kind === 'pending' ? 'conflict' : item.kind,
       detail: item.detail + (serverRebates.find(rule => coordinate(rule) === item.key)?.version ? ' 服务端最新 v' + serverRebates.find(rule => coordinate(rule) === item.key).version : '') }
   })

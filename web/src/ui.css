@@ -38,6 +38,113 @@
 .card-details[open] > summary { border-block-end: 1px solid var(--border); }
 .form-grid > .business-type-notice { margin: 0; }
 
+/* ---------- 客户收货地址选择 ---------- */
+.shipping-address-field {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.shipping-address-field > legend {
+  padding: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 650;
+}
+.shipping-address-help {
+  margin: 0.375rem 0 0.5rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.6;
+}
+.shipping-address-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 0.5rem;
+  padding: 0.5rem 0.625rem;
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.55;
+}
+.shipping-address-notice.is-error { background: var(--error-light); color: var(--error); }
+.shipping-address-notice.is-hint { background: #fff8e8; color: #725410; }
+.shipping-address-list { display: grid; gap: 0.5rem; }
+.shipping-address-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.625rem;
+  min-inline-size: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--surface);
+  cursor: pointer;
+}
+div.shipping-address-option { cursor: text; }
+label.shipping-address-option:hover { border-color: var(--accent); }
+.shipping-address-option.is-selected { border-color: var(--accent); background: var(--accent-light); }
+.shipping-address-option > input { flex: none; margin-block-start: 0.1875rem; }
+.shipping-address-body { display: grid; gap: 0.25rem; min-inline-size: 0; }
+.shipping-address-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem; min-inline-size: 0; }
+.shipping-address-head .badge { margin: 0; }
+.shipping-address-line, .shipping-address-contact, .shipping-address-body > small {
+  overflow-wrap: anywhere;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+.shipping-address-line { color: var(--ink); }
+.shipping-address-line small, .shipping-address-contact, .shipping-address-body > small { color: var(--muted); }
+.shipping-address-contact { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; }
+.shipping-address-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-block-start: 0.5rem; }
+.shipping-address-capability, .shipping-address-history {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0 0 0.5rem;
+  padding: 0.5rem 0.625rem;
+  border-radius: var(--control-radius);
+  font-size: 0.75rem;
+  line-height: 1.55;
+}
+.shipping-address-capability { background: #fff8e8; color: #725410; }
+.shipping-address-history {
+  border: 1px dashed var(--border);
+  background: var(--surface-subtle);
+  color: var(--muted);
+}
+.shipping-address-history strong { color: var(--ink); font-weight: 650; }
+.shipping-address-history span { overflow-wrap: anywhere; }
+
+/* ---------- 订单收货地址核对状态 ---------- */
+.shipping-status-panel {
+  display: grid;
+  gap: 0.375rem;
+  margin: 0.75rem 0;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--border);
+  border-inline-start: 4px solid var(--muted);
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+.shipping-status-panel.is-warning { border-inline-start-color: #b7791f; background: #fff8e8; color: #725410; }
+.shipping-status-panel.is-error { border-inline-start-color: var(--error); background: var(--error-light); color: var(--error); }
+.shipping-status-panel.is-success { border-inline-start-color: var(--accent); background: var(--accent-light); }
+.shipping-status-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.375rem 0.75rem; }
+.shipping-status-heading strong { font-weight: 700; }
+.shipping-status-heading small { margin: 0; color: inherit; opacity: 0.82; }
+.shipping-status-panel p { margin: 0; }
+.shipping-status-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-block-start: 0.25rem; }
+.shipping-status-text { display: inline-flex; align-items: center; font-weight: 650; line-height: 1.45; }
+.shipping-status-text.is-warning { color: #725410; }
+.shipping-status-text.is-error { color: var(--error); }
+.shipping-status-text.is-success { color: var(--accent); }
+.shipping-reconcile-inline { display: block; margin-block-start: 0.125rem; padding-inline: 0; font-size: 0.75rem; }
+
 /* ---------- 使用手册 ---------- */
 .help-manual { display: grid; grid-template-columns: 14rem minmax(0, 1fr); align-items: start; gap: var(--section-gap); min-inline-size: 0; inline-size: 100%; }
 .manual-topics {
@@ -1178,7 +1285,6 @@
 }
 .policy-grid-value input { text-align: end; }
 .policy-unit-row td[data-label="返利"] select { flex: 0 1 8rem; }
-.policy-unit-row td[data-label="销售单位"] select { flex: 0 1 8rem; }
 .policy-grid-gift {
   display: flex;
   flex-wrap: wrap;

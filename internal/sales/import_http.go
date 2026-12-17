@@ -13,10 +13,15 @@ import (
 )
 
 func RegisterImport(app *App, routes Routes) error {
-	register := func(path string, account bool, handler Handler) {
+	register := func(path string, account, schema bool, handler Handler) {
 		routes[path] = func(writer http.ResponseWriter, req *http.Request, user Identity) error {
 			if !user.Admin {
 				return Fail(403, "只有管理员可以修改和查看规则")
+			}
+			if schema {
+				if err := requirePolicySchema(req); err != nil {
+					return err
+				}
 			}
 			if account {
 				values := req.Header.Values("X-Policy-Expected-Account")
@@ -32,17 +37,17 @@ func RegisterImport(app *App, routes Routes) error {
 	}
 	const policy = "/api/admin/policy-import/"
 	const freight = "/api/admin/freight/import/"
-	register("POST "+policy+"{kind}", false, app.importDirect)
-	register("POST "+policy+"{kind}/preview", true, app.importBatch(false))
-	register("POST "+policy+"{kind}/confirm", true, app.importBatch(true))
-	register("GET "+policy+"{kind}/batches/{batch_id}", true, app.importStatus)
-	register("POST "+policy+"{kind}/batches/{batch_id}/close", true, app.importStatus)
-	register("GET "+policy+"customer-policies/template", false, importTemplateCSV("customer-policies-import.csv", importCombinedTemplateCSV()))
-	register("GET "+policy+"customer-policies/template.xlsx", true, app.importTemplateXLSX)
-	register("POST "+policy+"customer-policies/parse-xlsx", true, importParseXLSX)
-	register("GET "+freight+"template", false, importTemplateCSV("freight-import-template.csv", importFreightTemplate))
-	register("POST "+freight+"preview", false, app.importFreight(false))
-	register("POST "+freight+"confirm", false, app.importFreight(true))
+	register("POST "+policy+"{kind}", false, true, app.importDirect)
+	register("POST "+policy+"{kind}/preview", true, false, app.importBatch(false))
+	register("POST "+policy+"{kind}/confirm", true, true, app.importBatch(true))
+	register("GET "+policy+"{kind}/batches/{batch_id}", true, false, app.importStatus)
+	register("POST "+policy+"{kind}/batches/{batch_id}/close", true, false, app.importStatus)
+	register("GET "+policy+"customer-policies/template", false, false, importTemplateCSV("customer-policies-import.csv", importCombinedTemplateCSV()))
+	register("GET "+policy+"customer-policies/template.xlsx", true, false, app.importTemplateXLSX)
+	register("POST "+policy+"customer-policies/parse-xlsx", true, false, importParseXLSX)
+	register("GET "+freight+"template", false, false, importTemplateCSV("freight-import-template.csv", importFreightTemplate))
+	register("POST "+freight+"preview", false, false, app.importFreight(false))
+	register("POST "+freight+"confirm", false, true, app.importFreight(true))
 	return nil
 }
 
@@ -179,11 +184,51 @@ func (input importRequest) replay(ctx context.Context, db orderReader) (*importR
 	return importReplay(digest, receipt, input.kind, input.digest)
 }
 
-func (input importRequest) build(ctx context.Context, tx *sql.Tx, rows []importCSVRow, issues []importIssue, directory *importDirectory, source string) (*importPlan, error) {
+func (input importRequest) replayAfterFailure(ctx context.Context, failure error, db orderReader) (*importReceipt, error) {
+	receipt, err := input.replay(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if receipt != nil {
+		return receipt, nil
+	}
+	return nil, failure
+}
+
+// importBusinessTypes is deliberately separate from BusinessTypes: imports
+// must read a fresh, source-bound snapshot and never mutate shared cache state.
+func importBusinessTypes(ctx context.Context, catalog any) (Object, error) {
+	if reader, ok := catalog.(interface {
+		ImportBusinessTypes(context.Context) (Object, error)
+	}); ok {
+		return reader.ImportBusinessTypes(ctx)
+	}
+	// Narrow test/demonstration catalog adapters may only expose the legacy
+	// method. Production catalogService implements the read-only method above.
+	if legacy, ok := catalog.(interface {
+		BusinessTypes(context.Context, bool) Object
+	}); ok {
+		result := legacy.BusinessTypes(ctx, true)
+		if result == nil || result["degraded"] == true || result["stale"] == true || len(Objects(result["options"])) == 0 {
+			return nil, catalogUpstream("智邦业务类型选项暂不可用")
+		}
+		return result, nil
+	}
+	return nil, catalogUnavailable()
+}
+
+func importSourceChanged(err error) bool {
+	if api, ok := err.(*APIError); ok && api.Message == "智邦连接已变更，请重新预检" {
+		return true
+	}
+	return false
+}
+
+func (input importRequest) build(ctx context.Context, tx *sql.Tx, rows []importCSVRow, issues []importIssue, directory *importDirectory, source string, options Object, validateOptions bool) (*importPlan, error) {
 	var plan *importPlan
 	var err error
 	if input.kind == "customer-policies" {
-		plan, err = importBuildUnifiedPlan(ctx, tx, rows, directory, input.overwrite)
+		plan, err = importBuildUnifiedPlan(ctx, tx, rows, directory, input.overwrite, options, validateOptions)
 	} else {
 		plan, err = importBuildLegacyRulesPlan(ctx, tx, input.kind, rows, directory, false)
 	}
@@ -217,6 +262,22 @@ func (app *App) importBatch(confirm bool) Handler {
 		if err != nil {
 			return err
 		}
+		failOrReplay := func(failure error) error {
+			if importSourceChanged(failure) {
+				failure = Fail(409, "智邦连接已变更，请重新预检")
+			}
+			if !confirm {
+				return failure
+			}
+			receipt, replayErr := input.replayAfterFailure(ctx, failure, app.DB)
+			if replayErr != nil {
+				return replayErr
+			}
+			if receipt != nil {
+				return importRespond(writer, input.actor, receipt, true)
+			}
+			return failure
+		}
 		if confirm {
 			receipt, err := input.replay(ctx, app.DB)
 			if err != nil {
@@ -228,55 +289,157 @@ func (app *App) importBatch(confirm bool) Handler {
 		}
 		columns, _ := importColumns(input.kind)
 		rows, issues := importParse(input.csv, columns, true)
-		directory, source, unlock, err := importLoadDirectory(ctx, app, importLegacyNeedsDirectory(input.kind, rows), true)
-		if err != nil {
-			return err
+		needed := importLegacyNeedsDirectory(input.kind, rows)
+		hasGen := false
+		generation := uint64(0)
+		if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok {
+			hasGen, generation = true, catalog.SourceGeneration()
 		}
-		defer unlock()
-		tx, err := app.DB.BeginTx(ctx, nil)
+		directory, source, err := importFetchDirectory(ctx, app, needed, true)
 		if err != nil {
-			return err
+			return failOrReplay(err)
 		}
-		defer tx.Rollback()
-		if confirm {
-			receipt, err := input.replay(ctx, tx)
-			if err != nil {
-				return err
+		lockVerified := func() (func(), error) {
+			unlock, lockErr := importLockSource(app, needed, source)
+			if lockErr != nil {
+				return nil, lockErr
 			}
-			if receipt != nil {
+			if hasGen && needed {
+				if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
+					unlock()
+					return nil, Fail(409, "智邦连接已变更，请重新预检")
+				}
+			}
+			return unlock, nil
+		}
+		finalize := func(tx *sql.Tx, unlock func(), plan *importPlan) error {
+			if !confirm {
 				if err := tx.Commit(); err != nil {
+					unlock()
 					return err
 				}
+				unlock()
+				return JSON(writer, 200, plan.previewResponse())
+			}
+			receipt := &importReceipt{BatchID: input.id, Kind: input.kind, Status: "rejected", Code: "preview_stale", Message: "文件或相关档案、规则已变更，请重新预检整份文件", Issues: plan.Issues}
+			if plan.verifyToken(input.token) {
+				if err := plan.writeChanges(ctx, tx, input.actor, input.id); err != nil {
+					_ = tx.Rollback()
+					unlock()
+					return err
+				}
+				receipt.Status, receipt.Code, receipt.Message = "succeeded", "committed", "导入已完成"
+				receipt.Count = len(plan.Changes)
+				receipt.Created = int(Int(plan.Counts["created"]))
+				receipt.Overwritten = int(Int(plan.Counts["overwritten"]))
+				receipt.Unchanged = int(Int(plan.Counts["unchanged"]))
+			}
+			if err := importStoreReceipt(ctx, tx, input.actor, input.id, input.digest, receipt); err != nil {
+				_ = tx.Rollback()
+				unlock()
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				unlock()
+				return err
+			}
+			unlock()
+			return importRespond(writer, input.actor, receipt, true)
+		}
+
+		// Phase 1: lock source and build plan without touching the business-type
+		// endpoint. Ordinary, disabled, and unchanged-split imports commit here.
+		unlock, err := lockVerified()
+		if err != nil {
+			return failOrReplay(err)
+		}
+		tx, err := app.DB.BeginTx(ctx, nil)
+		if err != nil {
+			unlock()
+			return failOrReplay(err)
+		}
+		if confirm {
+			receipt, replayErr := input.replay(ctx, tx)
+			if replayErr != nil {
+				_ = tx.Rollback()
+				unlock()
+				return replayErr
+			}
+			if receipt != nil {
+				if commitErr := tx.Commit(); commitErr != nil {
+					unlock()
+					return commitErr
+				}
+				unlock()
 				return importRespond(writer, input.actor, receipt, true)
 			}
 		}
-		plan, err := input.build(ctx, tx, rows, issues, directory, source)
+		plan, err := input.build(ctx, tx, rows, issues, directory, source, nil, false)
 		if err != nil {
+			_ = tx.Rollback()
+			unlock()
 			return err
 		}
-		if !confirm {
-			if err := tx.Commit(); err != nil {
-				return err
+		if input.kind != "customer-policies" || len(plan.ExplicitSplits) == 0 {
+			return finalize(tx, unlock, plan)
+		}
+		_ = tx.Rollback()
+		unlock()
+
+		// Phase 2: fetch fresh read-only business-type options outside locks and
+		// transactions, then re-lock and rebuild against the same directory.
+		options, optErr := importBusinessTypes(ctx, app.Catalog)
+		if hasGen {
+			if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
+				return failOrReplay(Fail(409, "智邦连接已变更，请重新预检"))
 			}
-			return JSON(writer, 200, plan.previewResponse())
 		}
-		receipt := &importReceipt{BatchID: input.id, Kind: input.kind, Status: "rejected", Code: "preview_stale", Message: "文件或相关档案、规则已变更，请重新预检整份文件", Issues: plan.Issues}
-		if plan.verifyToken(input.token) {
-			if err := plan.writeChanges(ctx, tx, input.actor, input.id); err != nil {
-				return err
+		if optErr != nil {
+			if importSourceChanged(optErr) {
+				return failOrReplay(optErr)
 			}
-			receipt.Status, receipt.Code, receipt.Message = "succeeded", "committed", "导入已完成"
-			receipt.Count = len(plan.Changes)
-			receipt.Created = int(Int(plan.Counts["created"]))
-			receipt.Overwritten = int(Int(plan.Counts["overwritten"]))
-			receipt.Unchanged = int(Int(plan.Counts["unchanged"]))
+			if confirm {
+				receipt, replayErr := input.replayAfterFailure(ctx, optErr, app.DB)
+				if replayErr != nil && replayErr != optErr {
+					return replayErr
+				}
+				if receipt != nil {
+					return importRespond(writer, input.actor, receipt, true)
+				}
+			}
+			options = Object{"degraded": true, "options": []any{}}
 		}
-		if err := importStoreReceipt(ctx, tx, input.actor, input.id, input.digest, receipt); err != nil {
+		unlock2, err := lockVerified()
+		if err != nil {
+			return failOrReplay(err)
+		}
+		tx2, err := app.DB.BeginTx(ctx, nil)
+		if err != nil {
+			unlock2()
+			return failOrReplay(err)
+		}
+		if confirm {
+			receipt, replayErr := input.replay(ctx, tx2)
+			if replayErr != nil {
+				_ = tx2.Rollback()
+				unlock2()
+				return replayErr
+			}
+			if receipt != nil {
+				if commitErr := tx2.Commit(); commitErr != nil {
+					unlock2()
+					return commitErr
+				}
+				unlock2()
+				return importRespond(writer, input.actor, receipt, true)
+			}
+		}
+		plan2, err := input.build(ctx, tx2, rows, issues, directory, source, options, true)
+		if err != nil {
+			_ = tx2.Rollback()
+			unlock2()
 			return err
 		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		return importRespond(writer, input.actor, receipt, true)
+		return finalize(tx2, unlock2, plan2)
 	}
 }

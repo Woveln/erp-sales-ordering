@@ -21,7 +21,7 @@ type policyStamp struct {
 
 type policyRebateOp struct {
 	TypeID   int64        `json:"type_id"`
-	UnitID   *int64       `json:"unit_id"`
+	UnitID   *int64       `json:"-"`
 	Op       string       `json:"op"`
 	Expected *policyStamp `json:"expected" policy:"required"`
 	Value    *struct {
@@ -52,7 +52,7 @@ type policyCustomer struct {
 	Rebates   []policyRebateOp `json:"rebates" policy:"default"`
 	Gift      *policyGiftOp    `json:"gift"`
 	Freights  []struct {
-		UnitID           int64  `json:"unit_id"`
+		UnitID           int64  `json:"-"`
 		ExpectedRevision *int64 `json:"expected_revision" policy:"required"`
 		ExpectedCents    *int64 `json:"expected_unit_cents" policy:"required"`
 		UnitCents        int64  `json:"unit_cents"`
@@ -108,7 +108,7 @@ func (input *policyCustomer) prepare(customerID int64) error {
 		}
 		for index, op := range input.Rebates {
 			if op.TypeID != 1 || op.UnitID != nil {
-				return policyAt(Bad("客户全部商品只支持正常返利（不绑定销售单位）"), fmt.Sprintf("rebates.%d", index))
+				return policyAt(Bad("客户全部商品只支持正常返利"), fmt.Sprintf("rebates.%d", index))
 			}
 		}
 	}
@@ -117,11 +117,11 @@ func (input *policyCustomer) prepare(customerID int64) error {
 		op := &input.Rebates[index]
 		path := fmt.Sprintf("rebates.%d", index)
 		if !ValidID(op.TypeID) || op.UnitID != nil && *op.UnitID <= 0 {
-			return policyAt(Bad("返利种类或销售单位无效"), path)
+			return policyAt(Bad("返利种类无效"), path)
 		}
 		key := [2]int64{op.TypeID, policyValue(op.UnitID)}
 		if seen[key] {
-			return policyAt(Bad("同一返利种类与销售单位只能提交一次"), path)
+			return policyAt(Bad("同一返利种类只能提交一次"), path)
 		}
 		seen[key] = true
 		if err := policyCheckOp("返利", op.Op, op.Expected, op.Value != nil); err != nil {
@@ -147,14 +147,12 @@ func (input *policyCustomer) prepare(customerID int64) error {
 			}
 		}
 	}
-	units := map[int64]bool{}
+	if len(input.Freights) > 1 {
+		return policyAt(Bad("同一客户商品只能提交一条运费规则"), "freights")
+	}
 	for index := range input.Freights {
 		freight := &input.Freights[index]
 		path := fmt.Sprintf("freights.%d", index)
-		if freight.UnitID <= 0 || units[freight.UnitID] {
-			return policyAt(Bad("销售单位无效或重复"), path)
-		}
-		units[freight.UnitID] = true
 		if freight.ExpectedRevision != nil && *freight.ExpectedRevision <= 0 || (freight.ExpectedRevision != nil) != (freight.ExpectedCents != nil) {
 			return policyAt(Bad("运费基线版本无效"), path)
 		}
@@ -203,7 +201,7 @@ func policyCheckStamp(row *sql.Row, expected *policyStamp, path, kind string) er
 
 func (input *policyCustomer) verify(ctx context.Context, db policyDB, customerID int64) error {
 	for index, op := range input.Rebates {
-		row := db.QueryRowContext(ctx, `SELECT id,version,updated_at FROM rebate_rules WHERE scope=? AND customer_id=? AND product_id IS ? AND type_id=? AND COALESCE(unit_id,0)=COALESCE(?,0)`, op.rule.Scope, customerID, input.ProductID, op.TypeID, op.UnitID)
+		row := db.QueryRowContext(ctx, `SELECT id,version,updated_at FROM rebate_rules WHERE scope=? AND customer_id=? AND product_id IS ? AND type_id=?`, op.rule.Scope, customerID, input.ProductID, op.TypeID)
 		if err := policyCheckStamp(row, op.Expected, fmt.Sprintf("rebates.%d", index), "返利"); err != nil {
 			return err
 		}
@@ -255,7 +253,7 @@ func (input *policyCustomer) apply(ctx context.Context, db policyDB, customerID 
 		if err != nil {
 			return nil, policyAt(err, fmt.Sprintf("rebates.%d", index))
 		}
-		rebates = append(rebates, Object{"type_id": op.TypeID, "unit_id": op.UnitID, "rule": rule})
+		rebates = append(rebates, Object{"type_id": op.TypeID, "rule": rule})
 	}
 	result["rebates"] = rebates
 	if gift := input.Gift; gift != nil {
@@ -328,8 +326,14 @@ func (service *policyService) saveCustomer(writer http.ResponseWriter, req *http
 	if err = input.prepare(customerID); err != nil {
 		return err
 	}
-	if input.Gift != nil && input.Gift.Op == "save" {
-		if err = policyCheckOptions(ctx, service.app, input.Gift.rule); err != nil {
+	var source *policyOptionSnapshot
+	if input.Gift != nil && input.Gift.Op == "save" && input.Gift.rule.Enabled && policyGiftHasSplit(input.Gift.rule) {
+		if catalog, ok := service.app.Catalog.(*catalogService); ok {
+			source, err = catalog.policyOptionsSnapshot(ctx, input.Gift.rule)
+		} else {
+			err = policyCheckOptions(ctx, service.app, input.Gift.rule)
+		}
+		if err != nil {
 			return policyAt(err, "gift")
 		}
 	}
@@ -346,12 +350,34 @@ func (service *policyService) saveCustomer(writer http.ResponseWriter, req *http
 		}
 		unlock()
 	}
+	var sourceUnlock func()
+	if source != nil {
+		sourceUnlock, err = service.app.Catalog.(*catalogService).lockPolicySource(source)
+		if err != nil {
+			return policyAt(err, "gift")
+		}
+	}
+	unlocked := false
+	releaseSource := func() {
+		if sourceUnlock != nil && !unlocked {
+			unlocked = true
+			sourceUnlock()
+		}
+	}
+	defer releaseSource()
 	var result Object
 	err = service.write(ctx, func(db policyDB) error {
+		if err := source.verify(); err != nil {
+			return policyAt(err, "gift")
+		}
 		var err error
 		result, err = input.apply(ctx, db, customerID, user.Username)
+		if err == nil {
+			err = source.verify()
+		}
 		return err
 	})
+	releaseSource()
 	if err != nil {
 		return err
 	}

@@ -3,6 +3,7 @@ package sales
 import (
 	"context"
 	"database/sql"
+	"math/big"
 	"sync"
 	"time"
 )
@@ -40,6 +41,7 @@ type ContractService interface {
 type PolicyRef struct {
 	ProductID, UnitID, Quantity int64
 	Eligible                    bool
+	MainQuantity                *big.Rat
 }
 type RebateHit struct {
 	RateBPS              int64
@@ -56,6 +58,7 @@ type GiftHit struct {
 	Repeat                                           bool
 	MaxUses, GiftUnitID                              *int64
 	Split                                            []GiftSplit
+	Uses                                             int64
 }
 type Policies struct {
 	FallbackBPS          int64

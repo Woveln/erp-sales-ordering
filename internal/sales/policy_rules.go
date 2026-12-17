@@ -28,8 +28,8 @@ type policyTier struct {
 	Label         string            `json:"label"`
 	Repeat        bool              `json:"repeat" policy:"default"`
 	MaxUses       *int64            `json:"max_uses"`
-	BuyUnitID     *int64            `json:"buy_unit_id"`
-	GiftUnitID    *int64            `json:"gift_unit_id"`
+	BuyUnitID     *int64            `json:"-"`
+	GiftUnitID    *int64            `json:"-"`
 	Split         []policyGiftSplit `json:"split,omitempty" policy:"optional"`
 }
 
@@ -38,7 +38,7 @@ type policyRebateSave struct {
 	Category     *string `json:"category"`
 	CustomerID   *int64  `json:"customer_id"`
 	ProductID    *int64  `json:"product_id"`
-	UnitID       *int64  `json:"unit_id"`
+	UnitID       *int64  `json:"-"`
 	TypeID       int64   `json:"type_id"`
 	RateBPS      int64   `json:"rate_bps"`
 	PerUnitCents *int64  `json:"per_unit_cents"`
@@ -111,12 +111,7 @@ func policyCheckRebate(rule *policyRebateSave) error {
 		return Bad("返利规则的适用范围与客户/商品/类别不匹配")
 	}
 	if rule.UnitID != nil {
-		if *rule.UnitID <= 0 {
-			return Bad("返利规则的单位无效")
-		}
-		if rule.Scope != "customer_product" {
-			return Bad("只有按客户指定商品的返利规则可以绑定销售单位")
-		}
+		return Bad("规则不再接受单位字段，请重新填写主单位规则")
 	}
 	if rule.RateBPS < 0 || rule.RateBPS > 10000 {
 		return Bad("返利比例应为 0% 至 100%")
@@ -135,8 +130,8 @@ func policyCheckTier(tier *policyTier) error {
 	validQuantity := func(value int64) bool { return value > 0 && value <= 100000 }
 	if !ValidID(tier.GiftProductID) || !validQuantity(tier.BuyQuantity) || !validQuantity(tier.GiftQuantity) ||
 		tier.MaxUses != nil && (!tier.Repeat || !validQuantity(*tier.MaxUses)) || !policyText(tier.Label, 120) ||
-		tier.BuyUnitID != nil && *tier.BuyUnitID <= 0 || tier.GiftUnitID != nil && *tier.GiftUnitID <= 0 {
-		return Bad("档位数量、赠品、单位、名称或上限无效")
+		tier.BuyUnitID != nil || tier.GiftUnitID != nil {
+		return Bad("档位数量、赠品、名称或上限无效")
 	}
 	if tier.Split == nil {
 		return nil
@@ -179,7 +174,7 @@ func policyCheckGiftTiers(noAutoGift bool, tiers []policyTier) ([]policyTier, er
 		tiers = []policyTier{}
 	}
 	slices.SortStableFunc(tiers, func(left, right policyTier) int {
-		return slices.Compare([]int64{policyValue(left.BuyUnitID), left.BuyQuantity}, []int64{policyValue(right.BuyUnitID), right.BuyQuantity})
+		return slices.Compare([]int64{left.BuyQuantity}, []int64{right.BuyQuantity})
 	})
 	var last [2]int64
 	for index := range tiers {
@@ -212,6 +207,35 @@ func policyCheckGift(rule *policyGiftSave) error {
 }
 
 func policyCheckOptions(ctx context.Context, app *App, rule policyGiftSave) error {
+	if source, ok := app.Catalog.(*catalogService); ok {
+		captured, err := source.policyOptionsSnapshot(ctx, rule)
+		if err != nil {
+			return err
+		}
+		unlock, err := source.lockPolicySource(captured)
+		if err != nil {
+			return err
+		}
+		unlock()
+		return nil
+	}
+	var response Object
+	if app.Catalog != nil {
+		response = app.Catalog.BusinessTypes(ctx, false)
+	}
+	return policyCheckOptionsResponse(rule, response, false)
+}
+
+func policyGiftHasSplit(rule policyGiftSave) bool {
+	for _, tier := range rule.Tiers {
+		if len(tier.Split) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func policyCheckOptionsResponse(rule policyGiftSave, response Object, strict bool) error {
 	if !rule.Enabled {
 		return nil
 	}
@@ -219,15 +243,11 @@ func policyCheckOptions(ctx context.Context, app *App, rule policyGiftSave) erro
 	for _, tier := range rule.Tiers {
 		for _, segment := range tier.Split {
 			if available == nil {
-				var response Object
-				if app.Catalog != nil {
-					response = app.Catalog.BusinessTypes(ctx, false)
-				}
 				available = map[string]bool{}
 				for _, option := range Objects(response["options"]) {
 					available[Str(option["value"])] = true
 				}
-				if response["degraded"] == true || len(available) == 0 {
+				if response["degraded"] == true || strict && response["stale"] == true || len(available) == 0 {
 					return Bad("当前无法校验拆分业务类型选项，选项服务暂不可用，请稍后重试后再启用拆分档位")
 				}
 			}
@@ -269,12 +289,12 @@ func policyUpsertRebate(ctx context.Context, db policyDB, rule policyRebateSave,
 	if err != nil {
 		return 0, err
 	}
-	err = db.QueryRowContext(ctx, `INSERT INTO rebate_rules(scope,category,customer_id,product_id,unit_id,type_id,rate_bps,per_unit_cents,
-  enabled,starts_on,ends_on,version,source,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)
+	err = db.QueryRowContext(ctx, `INSERT INTO rebate_rules(scope,category,customer_id,product_id,type_id,rate_bps,per_unit_cents,
+  enabled,starts_on,ends_on,version,source,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?)
   ON CONFLICT DO UPDATE SET rate_bps=excluded.rate_bps,per_unit_cents=excluded.per_unit_cents,
   enabled=excluded.enabled,starts_on=excluded.starts_on,ends_on=excluded.ends_on,version=version+1,
   source=excluded.source,updated_by=excluded.updated_by,updated_at=excluded.updated_at RETURNING id,version`,
-		rule.Scope, rule.Category, rule.CustomerID, rule.ProductID, rule.UnitID, rule.TypeID, rule.RateBPS, rule.PerUnitCents,
+		rule.Scope, rule.Category, rule.CustomerID, rule.ProductID, rule.TypeID, rule.RateBPS, rule.PerUnitCents,
 		rule.Enabled, rule.StartsOn, rule.EndsOn, source, actor, Timestamp()).Scan(&id, &version)
 	if err != nil {
 		return 0, err

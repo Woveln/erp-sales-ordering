@@ -3,16 +3,45 @@ import { test } from 'node:test'
 import {
   canConfirmFreight, canPreviewImport, createFreightImportOperation, importLineNumber, importResultErrors, importResultText, importRowCustomer,
   importRowPrice, importRowProduct, importRowSkipNote, importRowSkipped, importSkipNote,
-  importStatusClass, importStatusLabel, importSummaryText,
+  importStatusClass, importStatusLabel, importSummaryText, FREIGHT_IMPORT_COLUMNS,
+  isValidFreightHeader, isValidFreightPreview,
 } from './src/freight-import.js'
 
 import { createPolicyActionGuard } from './src/policy-editor-state.js'
 
-test('独立运费导入只确认有凭证且单位完整的无错预览', () => {
-  const preview = { preview_token: '预览', summary: { total: 1, error: 0 }, rows: [{ unit_id: 369, status: 'new' }] }
+test('独立运费导入严格核对 5 列表头、整数单价并拒绝旧单位字段', () => {
+  assert.deepEqual(FREIGHT_IMPORT_COLUMNS, ['customer_code', 'customer_name', 'product_code', 'product_name', 'unit_price'])
+  assert.equal(isValidFreightHeader('customer_code,customer_name,product_code,product_name,unit_price\r\nC1,,P1,,1.20\r\n'), true)
+  assert.equal(isValidFreightHeader('\uFEFFcustomer_code,customer_name,product_code,product_name,unit_price\n'), true)
+  for (const badHeader of [
+    'customer_code,customer_name,product_code,product_name,unit_name,unit_price\n',
+    'customer_name,customer_code,product_code,product_name,unit_price\n',
+    'customer_code,product_code,unit_price\n',
+    '',
+  ]) assert.equal(isValidFreightHeader(badHeader), false)
+
+  const preview = { preview_token: '预览', summary: { total: 1, error: 0 }, rows: [{ status: 'new', unit_price_cents: 120 }] }
+  assert.equal(isValidFreightPreview(preview), true)
   assert.equal(canConfirmFreight(preview), true)
-  for (const patch of [{ preview_token: '' }, { rows: [{ status: 'new' }] }, { rows: [{ unit_id: 369, status: 'error' }] },
-    { summary: { total: 1, error: 1 } }]) assert.equal(canConfirmFreight({ ...preview, ...patch }), false)
+  assert.equal(isValidFreightPreview({ summary: { total: 1, error: 1 }, rows: [{ status: 'error', unit_price_cents: null }] }), true)
+  for (const patch of [
+    { preview_token: '' },
+    { unit_id: null },
+    { rows: [{ status: 'new' }] },
+    { rows: [{ status: 'new', unit_price_cents: null }] },
+    { rows: [{ status: 'new', unit_price_cents: '120' }] },
+    { rows: [{ status: 'new', unit_price_cents: -1 }] },
+    { rows: [{ status: 'new', unit_price_cents: 1000001 }] },
+    { rows: [{ status: 'new', unit_price_cents: 120, unit_id: null }] },
+    { rows: [{ status: 'new', unit_price_cents: 120, unit_id: 369 }] },
+    { rows: [{ status: 'new', unit_price_cents: 120, unit_name: '包' }] },
+    { rows: [{ status: 'new', unit_price_cents: 120, unit_name: null }] },
+    { rows: [{ status: 'new', unit_name: '包' }] },
+    { rows: [{ status: 'error', unit_price_cents: null }] },
+    { summary: { total: 1, error: 1 } },
+  ]) assert.equal(canConfirmFreight({ ...preview, ...patch }), false)
+  assert.equal(isValidFreightPreview({ summary: { total: 1, error: 0 }, rows: [{ status: 'new', unit_name: '包' }] }), false)
+  assert.equal(isValidFreightPreview({ summary: { total: 1, error: 1 }, rows: [{ status: 'error', unit_name: '包' }] }), false)
 })
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }

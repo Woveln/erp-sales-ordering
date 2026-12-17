@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -284,6 +285,29 @@ func catalogDemoProducts(customer int64, ids []int64, search string) []Object {
 		}
 	}
 	return rows
+}
+
+func catalogDemoQuantityGroup(id int64) string {
+	if id < 1 || id > 3 {
+		return ""
+	}
+	return `<table><tr><th>单位分组</th><th>单位</th><th>换算比例</th><th>采购主单位</th><th>停用</th></tr><tr><td>数量组</td><td>箱</td><td>1</td><td>是</td><td>否</td></tr></table>`
+}
+
+func catalogDemoRaw(path string) (string, bool) {
+	parsed, err := url.Parse(path)
+	if err != nil || parsed.Path != "/v1/raw" {
+		return "", false
+	}
+	target, err := url.Parse(parsed.Query().Get("path"))
+	if err != nil || !strings.EqualFold(target.Path, "/SYSA/product/content.asp") {
+		return "", false
+	}
+	id, err := strconv.ParseInt(target.Query().Get("ord"), 10, 64)
+	if err != nil {
+		return "", false
+	}
+	return catalogDemoQuantityGroup(id), true
 }
 
 func (service *catalogService) Products(ctx context.Context, customerID int64, ids []int64, fresh bool) ([]Object, error) {

@@ -9,13 +9,21 @@ import { BRIDGED_DETAIL_STATUS, collectLineErrors,
   manualTermsSummary, moneyText, priceSourceClass, priceSourceHint, quoteErrorText,
   manualPriceForGiftSwitch, manualPriceKey, manualPriceTarget,
   shouldRequestQuote, submitBlockReason, topLevelErrorText, unitPriceOf, parseFreightInput,
-  editSalesLine, freightInputState, freightRequestValue, salesUnitName,
-  confirmLineGuard,
-  lineFreightOf, freightSourceLabel, freightLineText } from './src/order-lines.js'
-import { FALLBACK_BUSINESS_TYPES, businessTypeChoices, businessTypeNotice,
+  editSalesLine, freightInputState, freightRequestValue, salesUnitName, normalizeGiftDetails,
+  isGiftDetailValid, upsertGiftDetail, hasGiftAssignmentConflict, hasLineOutboundConflict,
+  invalidateGiftDetailsForItems, lineOutboundFields, pruneGiftDetailsForQuote,
+  confirmLineGuard, OUTBOUND_FIELD_MAX_CHARS, unicodeCharCount, outboundFieldError,
+  itemOutboundError, giftDetailFieldError, giftDetailValidationError,
+  lineFreightOf, freightSourceLabel, freightLineText,
+  CUSTOMER_CONFLICT_CODE, CUSTOMER_CONFLICT_DEFAULT_MESSAGE, captureGiftLineContexts,
+  clearProductOutboundFields, extractCustomerOutboundConflicts, formatLineOutboundSummary,
+  canOpenReturnedEditor, hasOutOfPrivilegeReturnedConditions, hasPreservedOutboundInfo,
+  isCustomerOutboundConflictError, isEligibleGiftSourceItem, isReturnedPrivilegeBlocked,
+  reconcilePrunedGiftDetails } from './src/order-lines.js'
+import { FALLBACK_BUSINESS_TYPES, buildSalesLineCandidate, businessTypeChoices, businessTypeNotice,
   businessTypeOptionsState, businessTypeSelection, effectiveBusinessType, giftBusinessTypeOf,
-  normalizeBusinessTypeOptions, orderItemsInput, restoredBusinessType, restoredSalesItems,
-  salesItemInput, snapshotLineBusinessType
+  normalizeBusinessTypeOptions, orderItemsInput, resolveBusinessTypeConfig, restoredBusinessType,
+  restoredSalesItems, salesItemInput, snapshotLineBusinessType
 } from './src/line-business-types.js'
 import { logisticsChoices, logisticsCompaniesState, logisticsCompanyInput, logisticsNotice,
   logisticsSelection, normalizeLogisticsCompanies } from './src/logistics-company.js'
@@ -305,11 +313,23 @@ test('#14 合同明细：1840 分/10 件显示 ¥18.40 与 ¥184.00', () => {
   assert.equal(contractDetailValue(configuredDetail, 'logistics_company'), '顺丰')
 })
 
-test('常用单位数量沿用后端十进制文本，赠品不显示为金额', () => {
+test('旧常用数量字段不再显示，其他合同字段保留', () => {
   const detail = { configured: true, mapped: ['base_quantity'], base_quantity: '2.123456789123' }
   const fields = contractDetailFields(detail, { gift: true })
-  assert.equal(fields.find(field => field.key === 'base_quantity').value, '2.123456789123')
+  assert.ok(!fields.some(field => field.key === 'base_quantity'))
   assert.ok(!contractDetailFields(configuredDetail).some(field => field.key === 'base_quantity'))
+})
+
+test('主单位上报值取后端结果，数量保留文本精度且不依赖映射', () => {
+  const detail = { configured: false, mapped: [], contract_unit_name: '件', contract_quantity: '0.50',
+    contract_price_cents: 2000, contract_amount_cents: 1000 }
+  const fields = Object.fromEntries(contractDetailFields(detail, { gift: true }).map(field => [field.key, field.value]))
+  assert.equal(fields.contract_unit_name, '件')
+  assert.equal(fields.contract_quantity, '0.50')
+  assert.equal(fields.contract_price_cents, '¥20.00')
+  assert.equal(fields.contract_amount_cents, '¥10.00')
+  const missing = contractDetailFields({ ...detail, contract_quantity: null })
+  assert.equal(missing.find(field => field.key === 'contract_quantity').value, '—')
 })
 
 test('#14 合同明细：未配置的字段显示「未配置」而不是 0.00', () => {
@@ -680,19 +700,82 @@ test('#25 N2 0 元规则算命中：提示按规则 ¥0.00，手填非 0 仍爆�
   assert.equal(none.hint, '该客户此商品没有运费规则，可手动填写')
 })
 
-test('#25 行运费：来源与每单位金额优先取行级字段，旧后端回退合同明细', () => {
+test('#25 主单位规则行不虚构每销售单位单价，手填仍按销售单位覆盖', () => {
+  const blank = freightInputState({ ruleUnitCents: null, ruleTotalCents: 150,
+    ruleKnown: true, ruleSource: 'rule', text: '', unit: '包' })
+  assert.equal(blank.hasRule, true)
+  assert.equal(blank.tone, 'rule')
+  assert.equal(blank.cents, null)
+  assert.equal(blank.hint, '已命中主单位运费规则（本行合计 ¥1.50），留空即按规则计算')
+  assert.equal(freightRequestValue(blank), undefined)
+  const override = freightInputState({ ruleUnitCents: null, ruleTotalCents: 150,
+    ruleKnown: true, ruleSource: 'rule', text: '0.50', unit: '包' })
+  assert.equal(override.hasRule, true)
+  assert.equal(override.conflict, true)
+  assert.equal(override.cents, 50)
+  assert.equal(override.hint, '已命中主单位运费规则（规则合计 ¥1.50），手动值 ¥0.50/包 将覆盖')
+  assert.equal(freightRequestValue(override), 50)
+  const zero = freightInputState({ ruleUnitCents: null, ruleTotalCents: 0,
+    ruleKnown: true, ruleSource: 'rule', text: '0', unit: '包' })
+  assert.equal(zero.hasRule, true)
+  assert.equal(zero.cents, 0)
+  const none = freightInputState({ ruleUnitCents: null, ruleKnown: true, ruleSource: 'none', text: '', unit: '包' })
+  assert.equal(none.hasRule, false)
+  assert.equal(none.tone, 'none')
+})
+
+test('#25 行运费：手填保留每单位金额，规则行不把合同单价当手填单价', () => {
   const manual = lineFreightOf({ freight_unit_cents: 60, freight_cents: 120, freight_source: 'manual' })
   assert.deepEqual(manual, { unitCents: 60, totalCents: 120, source: 'manual' })
   assert.equal(freightSourceLabel(manual.source), '手动')
   const rule = lineFreightOf({ freight_unit_cents: 120, freight_cents: 1200, freight_source: 'rule' })
+  assert.deepEqual(rule, { unitCents: null, totalCents: 1200, source: 'rule' })
   assert.equal(freightSourceLabel(rule.source), '规则')
-  // 旧后端：只有 contract_detail 映射值。
   const legacy = lineFreightOf({ contract_detail: { configured: true, freight_unit_cents: 120, freight_total_cents: 240 } })
-  assert.deepEqual(legacy, { unitCents: 120, totalCents: 240, source: 'rule' })
+  assert.deepEqual(legacy, { unitCents: null, totalCents: 240, source: 'rule' })
   assert.deepEqual(lineFreightOf(null), { unitCents: null, totalCents: null, source: 'none' })
   assert.equal(freightLineText(manual, 2), '手动运费 ¥0.60/单位 × 2 = ¥1.20（覆盖规则运费）')
-  assert.equal(freightLineText(rule, 10), '规则运费 ¥1.20/单位 × 10 = ¥12.00')
+  assert.equal(freightLineText(rule, 10), '规则运费合计 ¥12.00（按商品主单位精确换算数量）')
   assert.equal(freightLineText(null, 10), '')
+  const restored = restoredSalesItems([
+    { product_id: 1, quantity: 10, unit_id: 369, freight_source: 'rule', freight_unit_cents: 15, row_key: 'r-1' },
+    { product_id: 2, quantity: 10, unit_id: 369, freight_source: 'manual', freight_unit_cents: 5, row_key: 'r-2' },
+    { product_id: 1, quantity: 1, unit_id: 368, gift: true, business_type: '促销', line_origin: 'rule_gift', row_key: 'gift-1-s2' },
+  ])
+  assert.equal(restored.length, 2)
+  assert.equal(restored[0].freight_unit_cents, null)
+  assert.equal(restored[1].freight_unit_cents, 5)
+  // 规则命中或返利命中的普通销售行要保留；自动搭赠（含拆分促销段）不回到 items。
+  const mixed = restoredSalesItems([
+    { product_id: 1, quantity: 10, unit_id: 369, freight_source: 'rule', freight_unit_cents: 15,
+      rule_source: 'customer_product', row_key: 'sale-1' },
+    { product_id: 1, quantity: 1, unit_id: 368, gift: true, business_type: '促销',
+      line_origin: 'rule_gift', rule_source: 'customer_product', row_key: 'gift-1-s1' },
+  ])
+  assert.deepEqual(mixed.map(item => item.row_key), ['sale-1'])
+  assert.equal(mixed[0].freight_unit_cents, null)
+})
+
+test('混仓/混货位合量赠品归属：规整、至少一项、覆盖与提交阻断', () => {
+  assert.deepEqual(normalizeGiftDetails(null), [])
+  assert.deepEqual(normalizeGiftDetails([
+    null,
+    { row_key: '  ', warehouse: '一仓' },
+    { row_key: ' g1 ', warehouse: ' 一仓 ', storage_location: null, outbound_method: ' 自提 ' },
+  ]), [{ row_key: 'g1', warehouse: '一仓', storage_location: '', outbound_method: '自提' }])
+  assert.equal(isGiftDetailValid({ warehouse: '  ', storage_location: '', outbound_method: null }), false)
+  assert.equal(isGiftDetailValid({ warehouse: '', storage_location: '', outbound_method: '配送' }), true)
+  const first = upsertGiftDetail([], 'g1', { warehouse: '一仓', storage_location: '', outbound_method: '' })
+  assert.deepEqual(first, [{ row_key: 'g1', warehouse: '一仓', storage_location: '', outbound_method: '' }])
+  const next = upsertGiftDetail(first, 'g1', { warehouse: '二仓', storage_location: 'A-1', outbound_method: '' })
+  assert.deepEqual(next, [{ row_key: 'g1', warehouse: '二仓', storage_location: 'A-1', outbound_method: '' }])
+  assert.deepEqual(upsertGiftDetail(next, ' ', { warehouse: '三仓' }), next)
+  assert.equal(hasGiftAssignmentConflict([{ requires_gift_assignment: true }]), true)
+  assert.equal(hasGiftAssignmentConflict([{ requires_gift_assignment: false }]), false)
+  assert.equal(hasGiftAssignmentConflict(null), false)
+  assert.equal(submitBlockReason({ quoteReady: true, needsGiftAssignment: true }),
+    '请明确选择自动赠品的仓库、库位或出库方式，并确认归属')
+  assert.equal(submitBlockReason({ quoteReady: true, needsGiftAssignment: false }), '')
 })
 
 // ---------- 明细行「业务类型」：选项状态、默认值、历史值与请求口径 ----------
@@ -950,6 +1033,16 @@ test('搭赠行展示：手工值优先，其次试算/合同明细，最后默�
 test('只读快照：已存值优先，旧数据按搭赠/正常给默认', () => {
   assert.equal(snapshotLineBusinessType({ business_type: '市场活动' }), '市场活动')
   assert.equal(snapshotLineBusinessType({ gift: true }), '赠送')
+  for (const quantity of [1, 2]) {
+    const history = [{ product_id: 1, quantity: 200, gift: false },
+      { product_id: 2, gift: true, line_origin: 'rule_gift', quantity, business_type: '赠送' },
+      { product_id: 2, gift: true, line_origin: 'rule_gift', quantity: 1, business_type: '促销' }]
+    assert.equal(snapshotLineBusinessType(history[2]), '促销')
+    for (const customerMode of [false, true]) {
+      const lines = history.map(line => customerMode ? { ...line, business_type: undefined } : line)
+      assert.deepEqual(restoredSalesItems(lines, null, { customerMode }).map(item => item.product_id), [1])
+    }
+  }
   assert.equal(snapshotLineBusinessType({ gift: false }), '正常')
   assert.equal(snapshotLineBusinessType({}), '正常')
 })
@@ -1114,4 +1207,598 @@ test('物流公司：自提不提交，送货提交去空白后的名称', () =>
   assert.equal(logisticsCompanyInput(true, ' 顺丰速运 '), '顺丰速运')
   // P2-4：不截断，超长值交给 selection 标 invalid（后端也会 400）。
   assert.equal(logisticsCompanyInput(true, '物'.repeat(60)), '物'.repeat(60))
+})
+
+test('双仓原行 warehouse/storage_location/outbound_method 在草稿/复制/退回、报价与提交全程保留，且不复制系统赠品', () => {
+  const snapshotLines = [
+    { product_id: 12, quantity: 5, unit_id: 7, row_key: 'A', warehouse: ' 成品仓 ', storage_location: ' A-01 ',
+      outbound_method: ' 整箱 ', business_type: '正常', freight_source: 'manual', freight_unit_cents: 85 },
+    { product_id: 12, quantity: 5, unit_id: 8, row_key: 'B', warehouse: '原料仓', storage_location: 'B-02',
+      outbound_method: '拆零', business_type: '正常', freight_source: 'manual', freight_unit_cents: 0 },
+    { product_id: 12, quantity: 2, unit_id: 7, row_key: 'explicit-gift', gift: true, line_origin: 'items',
+      rule_source: 'manual', business_type: '赠送', warehouse: '赠品仓', storage_location: 'G-1', outbound_method: '自提' },
+    // 系统自动赠品（含拆分段与仅带 source_row_keys/requires_gift_assignment 的快照）绝不复制到 items。
+    { product_id: 12, quantity: 1, unit_id: 7, row_key: 'gift-1-A-s0', gift: true, line_origin: 'rule_gift',
+      rule_source: 'customer', business_type: '赠送', warehouse: '成品仓', source_row_keys: ['A', 'B'] },
+    { product_id: 12, quantity: 1, unit_id: 7, row_key: 'gift-1-A-s1', gift: true,
+      business_type: '促销', source_row_keys: ['A', 'B'], requires_gift_assignment: false },
+  ]
+  const direct = orderItemsInput(snapshotLines.slice(0, 2))
+  assert.deepEqual(direct.map(line => [line.row_key, line.warehouse, line.storage_location, line.outbound_method]), [
+    ['A', '成品仓', 'A-01', '整箱'],
+    ['B', '原料仓', 'B-02', '拆零'],
+  ])
+  const restored = restoredSalesItems(snapshotLines, {
+    gifts: [{ product_id: 99, quantity: 1, warehouse: '老仓', storage_location: 'L-9', outbound_method: '直发' }],
+  })
+  assert.deepEqual(restored.map(item => item.row_key), ['A', 'B', 'explicit-gift', 'legacy-gift-0'])
+  const roundtripped = orderItemsInput(restored)
+  assert.deepEqual(roundtripped.map(line => [line.row_key, line.warehouse, line.storage_location, line.outbound_method]), [
+    ['A', '成品仓', 'A-01', '整箱'],
+    ['B', '原料仓', 'B-02', '拆零'],
+    ['explicit-gift', '赠品仓', 'G-1', '自提'],
+    ['legacy-gift-0', '老仓', 'L-9', '直发'],
+  ])
+  // 草稿/快照若意外含重复 row_key，恢复时主动去重且不丢失出库三字段。
+  const deduped = restoredSalesItems([
+    { product_id: 12, quantity: 3, row_key: 'dup', warehouse: '一仓', storage_location: 'A1', outbound_method: '配送' },
+    { product_id: 12, quantity: 4, row_key: 'dup', warehouse: '一仓', storage_location: 'A2', outbound_method: '配送' },
+  ])
+  assert.deepEqual(deduped.map(item => [item.row_key, item.storage_location]), [['dup', 'A1'], ['dup_', 'A2']])
+  assert.equal(lineOutboundFields({ warehouse: ' 一仓 ', storage_location: null, outbound_method: undefined }).warehouse, '一仓')
+})
+
+test('混仓冲突判定覆盖同仓、仅库位不同、仅出库方式不同与空仓，归属变更后失效重选', () => {
+  assert.equal(hasLineOutboundConflict([
+    { warehouse: '一仓', storage_location: 'A1', outbound_method: '整箱' },
+    { warehouse: ' 一仓 ', storage_location: 'A1', outbound_method: '整箱' },
+  ]), false)
+  assert.equal(hasLineOutboundConflict([
+    { warehouse: '一仓', storage_location: 'A1', outbound_method: '整箱' },
+    { warehouse: '一仓', storage_location: 'A2', outbound_method: '整箱' },
+  ]), true)
+  assert.equal(hasLineOutboundConflict([
+    { warehouse: '一仓', storage_location: 'A1', outbound_method: '整箱' },
+    { warehouse: '一仓', storage_location: 'A1', outbound_method: '拆零' },
+  ]), true)
+  assert.equal(hasLineOutboundConflict([
+    { warehouse: '', storage_location: '', outbound_method: '' },
+    { warehouse: '二仓', storage_location: '', outbound_method: '' },
+  ]), true)
+  assert.equal(hasLineOutboundConflict([
+    { warehouse: '', storage_location: '', outbound_method: '' },
+    { warehouse: '', storage_location: '', outbound_method: '' },
+  ]), false)
+  // normalizeGiftDetails 按 row_key 去重，避免恢复重复键触发后端 400。
+  assert.deepEqual(normalizeGiftDetails([
+    { row_key: 'g1', warehouse: '一仓', storage_location: '', outbound_method: '' },
+    { row_key: 'g2', warehouse: '二仓', storage_location: '', outbound_method: '' },
+    { row_key: 'g1', warehouse: '三仓', storage_location: 'C1', outbound_method: '' },
+  ]), [
+    { row_key: 'g2', warehouse: '二仓', storage_location: '', outbound_method: '' },
+    { row_key: 'g1', warehouse: '三仓', storage_location: 'C1', outbound_method: '' },
+  ])
+
+  const prevItems = [
+    { product_id: 12, row_key: 'A', business_type: '正常', warehouse: '一仓', storage_location: 'A1', outbound_method: '整箱', note: '' },
+    { product_id: 12, row_key: 'B', business_type: '正常', warehouse: '二仓', storage_location: 'B1', outbound_method: '整箱', note: '' },
+    { product_id: 99, row_key: 'C', business_type: '正常', warehouse: '三仓', storage_location: '', outbound_method: '', note: '' },
+    { product_id: 99, row_key: 'D', business_type: '正常', warehouse: '四仓', storage_location: '', outbound_method: '', note: '' },
+  ]
+  const quoteLines = [
+    { gift: true, row_key: 'gift-1-A-s0', source_product_id: 12, source_row_keys: ['A', 'B'] },
+    { gift: true, row_key: 'gift-1-A-s1', source_product_id: 12, source_row_keys: ['A', 'B'] },
+    { gift: true, row_key: 'gift-2-C', source_product_id: 99, source_row_keys: ['C', 'D'] },
+  ]
+  const assigned = [
+    { row_key: 'gift-1-A-s0', warehouse: '一仓', storage_location: '', outbound_method: '' },
+    { row_key: 'gift-1-A-s1', warehouse: '二仓', storage_location: '', outbound_method: '' },
+    { row_key: 'gift-2-C', warehouse: '三仓', storage_location: '', outbound_method: '' },
+  ]
+  // 只改备注/积分/手填运费时保留全部有效归属。
+  const noteEdited = prevItems.map(item => item.row_key === 'A' ? { ...item, note: '加急', points: 5 } : item)
+  assert.deepEqual(invalidateGiftDetailsForItems(assigned, prevItems, noteEdited, quoteLines), assigned)
+  // 改商品 12 的库位或删除来源行：商品 12 的两段拆分归属失效，商品 99 的归属保留。
+  const storageEdited = prevItems.map(item => item.row_key === 'A' ? { ...item, storage_location: 'A9' } : item)
+  assert.deepEqual(invalidateGiftDetailsForItems(assigned, prevItems, storageEdited, quoteLines).map(entry => entry.row_key), ['gift-2-C'])
+  const rowRemoved = prevItems.filter(item => item.row_key !== 'B')
+  assert.deepEqual(invalidateGiftDetailsForItems(assigned, prevItems, rowRemoved, quoteLines).map(entry => entry.row_key), ['gift-2-C'])
+  // 试算后裁剪：降到门槛下赠品消失、或来源不再冲突（统一成同仓）时自动清除旧归属。
+  assert.deepEqual(pruneGiftDetailsForQuote(assigned, [quoteLines[2]], prevItems).map(entry => entry.row_key), ['gift-2-C'])
+  const unifiedWarehouse = prevItems.map(item => item.product_id === 12
+    ? { ...item, warehouse: '一仓', storage_location: 'A1', outbound_method: '整箱' } : item)
+  assert.deepEqual(pruneGiftDetailsForQuote(assigned, quoteLines, unifiedWarehouse).map(entry => entry.row_key), ['gift-2-C'])
+})
+
+test('手填运费后改数量不显示旧规则合计，覆盖 0、清空与切换单位', () => {
+  // 数量 1 命中主单位规则合计 ¥1.80，手填 0 时当前数量仍显示规则合计 ¥1.80 且发送 0。
+  const qty1Manual0 = freightInputState({
+    ruleUnitCents: null, ruleTotalCents: 180, ruleTotalQuantity: 1, quantity: 1,
+    ruleKnown: true, ruleSource: 'rule', text: '0', unit: '包',
+  })
+  assert.equal(qty1Manual0.conflict, true)
+  assert.equal(freightRequestValue(qty1Manual0), 0)
+  assert.match(qty1Manual0.hint, /规则合计 ¥1\.80/)
+  // 改数量为 2 后，旧数量 1 的规则合计 ¥1.80 立即失效隐藏，仍保留命中规则冲突与手填 0。
+  const qty2Manual0 = freightInputState({
+    ruleUnitCents: null, ruleTotalCents: 180, ruleTotalQuantity: 1, quantity: 2,
+    ruleKnown: true, ruleSource: 'rule', text: '0', unit: '包',
+  })
+  assert.equal(qty2Manual0.overridden, true)
+  assert.equal(qty2Manual0.conflict, true)
+  assert.equal(qty2Manual0.hasRule, true)
+  assert.equal(freightRequestValue(qty2Manual0), 0)
+  assert.doesNotMatch(qty2Manual0.hint, /1\.80/)
+  assert.match(qty2Manual0.hint, /已命中主单位运费规则，手动值 ¥0\.00\/包 将覆盖/)
+  // 改数量后清空手填：在最新试算回来前也不展示旧合计，且请求不再发送 freight_unit_cents。
+  const qty2Cleared = freightInputState({
+    ruleUnitCents: null, ruleTotalCents: 180, ruleTotalQuantity: 1, quantity: 2,
+    ruleKnown: true, ruleSource: 'rule', text: '', unit: '包',
+  })
+  assert.equal(qty2Cleared.overridden, false)
+  assert.equal(freightRequestValue(qty2Cleared), undefined)
+  assert.doesNotMatch(qty2Cleared.hint, /1\.80/)
+  assert.match(qty2Cleared.hint, /已命中主单位运费规则，留空即按规则计算/)
+  // 最新试算按数量 2 返回 ¥3.60 后，重新展示正确合计。
+  const qty2Fresh = freightInputState({
+    ruleUnitCents: null, ruleTotalCents: 360, ruleTotalQuantity: 2, quantity: 2,
+    ruleKnown: true, ruleSource: 'rule', text: '', unit: '包',
+  })
+  assert.match(qty2Fresh.hint, /本行合计 ¥3\.60/)
+  // 切单位清空手填并省略 freight_unit_cents。
+  const switched = editSalesLine({ product_id: 12, unit_id: 7, freightText: '0', freight_unit_cents: 0 }, { unit_id: 8 })
+  assert.equal(switched.freightText, '')
+  assert.equal(switched.freight_unit_cents, null)
+  assert.equal('freight_unit_cents' in salesItemInput(switched), false)
+})
+
+test('gift_details 与出库字段统一按 100 Unicode 码点校验，覆盖 100/101、中文、控制字符与恢复旧值，不静默截断', () => {
+  assert.equal(OUTBOUND_FIELD_MAX_CHARS, 100)
+  const ascii100 = 'a'.repeat(100)
+  const ascii101 = 'a'.repeat(101)
+  const zh100 = '仓'.repeat(100)
+  const zh101 = '仓'.repeat(101)
+  // 非 BMP 字符在 UTF-16 中 length=200，按 Go utf8.RuneCountInString / Unicode 码点为 100。
+  const astral100 = '𠀀'.repeat(100)
+  const astral101 = '𠀀'.repeat(101)
+
+  assert.equal(unicodeCharCount(zh100), 100)
+  assert.equal(unicodeCharCount(zh101), 101)
+  assert.equal(astral100.length, 200)
+  assert.equal(unicodeCharCount(astral100), 100)
+  assert.equal(unicodeCharCount(astral101), 101)
+
+  assert.equal(outboundFieldError(ascii100, '仓库'), '')
+  assert.match(outboundFieldError(ascii101, '仓库'), /仓库不可超过 100 字（当前 101 字）/)
+  assert.equal(outboundFieldError(zh100, '库位'), '')
+  assert.match(outboundFieldError(zh101, '库位'), /库位不可超过 100 字（当前 101 字）/)
+  assert.equal(outboundFieldError(astral100, '出库方式'), '')
+  assert.match(outboundFieldError(astral101, '出库方式'), /出库方式不可超过 100 字（当前 101 字）/)
+  assert.match(outboundFieldError('一仓\u0007二区', '仓库'), /不可包含控制字符/)
+
+  assert.equal(isGiftDetailValid({ warehouse: zh100, storage_location: '', outbound_method: '' }), true)
+  assert.equal(isGiftDetailValid({ warehouse: zh101, storage_location: '', outbound_method: '' }), false)
+  assert.match(giftDetailValidationError({ warehouse: '', storage_location: zh101, outbound_method: '' }), /库位不可超过 100 字（当前 101 字）/)
+  assert.match(giftDetailValidationError({ warehouse: '', storage_location: '', outbound_method: '' }), /至少填写一项/)
+  assert.equal(giftDetailFieldError({ warehouse: zh100, storage_location: '', outbound_method: '' }), '')
+  assert.match(giftDetailFieldError({ warehouse: '', storage_location: '', outbound_method: zh101 }), /出库方式不可超过 100 字（当前 101 字）/)
+
+  // 恢复旧值（原前端 200 字上限写入的 >100 字记录）必须原样保留、绝不静默截断。
+  const restoredDetails = normalizeGiftDetails([{ row_key: 'gift-1', warehouse: zh101, storage_location: '', outbound_method: '' }])
+  assert.equal(restoredDetails.length, 1)
+  assert.equal(restoredDetails[0].warehouse, zh101)
+  assert.equal(unicodeCharCount(restoredDetails[0].warehouse), 101)
+
+  const restoredItems = restoredSalesItems([
+    { product_id: 12, quantity: 5, unit_id: 7, row_key: 'A', warehouse: zh101, storage_location: 'A1', outbound_method: '整箱' },
+    { product_id: 12, quantity: 5, unit_id: 8, row_key: 'B', warehouse: '二仓', storage_location: 'B2', outbound_method: '零拣' },
+  ])
+  assert.equal(restoredItems[0].warehouse, zh101)
+  assert.match(itemOutboundError(restoredItems[0]), /仓库不可超过 100 字（当前 101 字）/)
+
+  // 试算裁剪时不得把待用户缩短的旧超长归属静默删掉。
+  const quoteLines = [{ product_id: 99, gift: true, row_key: 'gift-1', source_row_keys: ['A', 'B'] }]
+  const kept = pruneGiftDetailsForQuote(restoredDetails, quoteLines, restoredItems)
+  assert.equal(kept.length, 1)
+  assert.equal(kept[0].warehouse, zh101)
+
+  // 添加商品弹窗守卫同步按 100 字拦截。
+  const blocked = confirmLineGuard({
+    product: { id: 12 }, gift: false, businessType: '正常', canManual: false,
+    quantity: 2, priceCents: 1000, freightState: { invalid: false },
+    warehouse: zh101,
+  })
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.focus, 'warehouse')
+  assert.match(blocked.error, /100 字（当前 101 字）/)
+  const allowed = confirmLineGuard({
+    product: { id: 12 }, gift: false, businessType: '正常', canManual: false,
+    quantity: 2, priceCents: 1000, freightState: { invalid: false },
+    warehouse: zh100, storage_location: astral100, outbound_method: ascii100,
+  })
+  assert.equal(allowed.ok, true)
+})
+
+test('客户模式恢复仅保留实购行与原出库信息，排除各类赠品并清除员工手填运费与业务覆盖', () => {
+  const lines = [
+    { product_id: 1, name: '餐盒 A', quantity: 5, unit_id: 1, row_key: 'r1', business_type: '促销',
+      freight_source: 'manual', freight_unit_cents: 0, warehouse: 'A仓', storage_location: 'A1', outbound_method: '整箱', note: '急发', points: 3 },
+    { product_id: 1, name: '餐盒 A', quantity: 5, unit_id: 1, row_key: 'r2', business_type: '正常',
+      freight_source: 'manual', freight_unit_cents: 150, warehouse: 'B仓', storage_location: '', outbound_method: '', note: '', points: 0 },
+    { product_id: 2, name: '纸杯 B', quantity: 1, unit_id: 2, row_key: 'auto-gift-1', gift: true,
+      line_origin: 'rule_gift', business_type: '促销', price_cents: 0, note: '搭赠', warehouse: 'D仓' },
+    { product_id: 3, name: '手工赠品', quantity: 1, unit_id: 3, row_key: 'g-manual', gift: true,
+      line_origin: 'items', business_type: '赠送', price_cents: 0, rule_source: 'manual', warehouse: 'E仓' },
+    { product_id: 4, name: '零价赠品', quantity: 1, unit_id: 4, gift: false, policy: '0 元搭赠', price_cents: 0 },
+  ]
+  const manual = {
+    reason: '内部调价',
+    prices: [{ row_key: 'r1', product_id: 1, price_cents: 800 }],
+    gifts: [{ product_id: 5, quantity: 2, business_type: '赠送', warehouse: 'F仓' }],
+    gift_details: [{ row_key: 'gift-1-r1', warehouse: 'D仓', storage_location: '', outbound_method: '' }],
+  }
+  const restored = restoredSalesItems(lines, manual, { customerMode: true })
+  assert.equal(restored.length, 2)
+  assert.deepEqual(restored.map(item => ({
+    product_id: item.product_id,
+    row_key: item.row_key,
+    business_type: item.business_type,
+    freight_unit_cents: item.freight_unit_cents,
+    warehouse: item.warehouse,
+    storage_location: item.storage_location,
+    outbound_method: item.outbound_method,
+    note: item.note,
+    points: item.points,
+  })), [
+    { product_id: 1, row_key: 'r1', business_type: '正常', freight_unit_cents: null, warehouse: 'A仓', storage_location: 'A1', outbound_method: '整箱', note: '急发', points: 3 },
+    { product_id: 1, row_key: 'r2', business_type: '正常', freight_unit_cents: null, warehouse: 'B仓', storage_location: '', outbound_method: '', note: '', points: 0 },
+  ])
+  // 请求序列化绝不携带 freight_unit_cents（含 0）。
+  const payload = orderItemsInput(restored)
+  assert.equal(payload.every(item => !('freight_unit_cents' in item)), true)
+  assert.equal(hasPreservedOutboundInfo(restored), true)
+  assert.equal(formatLineOutboundSummary(restored[0]), '仓库 A仓 · 库位 A1 · 出库方式 整箱')
+})
+
+test('客户混仓冲突提取、单品清除不伤他品且不误标为未计价', () => {
+  const items = [
+    { product_id: 1, product: { name: '餐盒 A' }, row_key: 'r1', warehouse: 'A仓', storage_location: 'A1', outbound_method: '整箱', quantity: 5 },
+    { product_id: 1, product: { name: '餐盒 A' }, row_key: 'r2', warehouse: 'B仓', storage_location: 'B2', outbound_method: '拆零', quantity: 5 },
+    { product_id: 2, product: { name: '纸杯 B' }, row_key: 'r3', warehouse: 'C仓', storage_location: 'C1', outbound_method: '', quantity: 3 },
+  ]
+  const lineErrors = [
+    { index: 0, product_id: 1, product_name: '餐盒 A', code: CUSTOMER_CONFLICT_CODE, message: CUSTOMER_CONFLICT_DEFAULT_MESSAGE },
+    { index: 1, product_id: 1, product_name: '餐盒 A', code: CUSTOMER_CONFLICT_CODE, message: CUSTOMER_CONFLICT_DEFAULT_MESSAGE },
+  ]
+  const conflicts = extractCustomerOutboundConflicts(lineErrors, items)
+  assert.equal(conflicts.length, 1)
+  assert.deepEqual(conflicts[0], {
+    productId: 1,
+    productName: '餐盒 A',
+    rowNumbers: [1, 2],
+    rowKeys: ['r1', 'r2'],
+    message: CUSTOMER_CONFLICT_DEFAULT_MESSAGE,
+  })
+  assert.equal(isCustomerOutboundConflictError(lineErrors[0]), true)
+  assert.equal(linePriceText({ quoteReady: false, quoteStatus: 'error', lineError: lineErrors[0] }), '出库信息冲突')
+  assert.match(submitBlockReason({
+    quoteReady: false, quoteStatus: 'error', unpricedCount: 0, customerConflictCount: 1,
+  }), /出库信息不一致.*联系业务员/)
+  assert.doesNotMatch(submitBlockReason({
+    quoteReady: false, quoteStatus: 'error', unpricedCount: 0, customerConflictCount: 1,
+  }), /未计价/)
+
+  // 明确确认只清冲突商品 1 的三项，不改动商品 2，不合并也不删行。
+  const cleared = clearProductOutboundFields(items, 1)
+  assert.equal(cleared.length, 3)
+  assert.deepEqual(lineOutboundFields(cleared[0]), { warehouse: '', storage_location: '', outbound_method: '' })
+  assert.deepEqual(lineOutboundFields(cleared[1]), { warehouse: '', storage_location: '', outbound_method: '' })
+  assert.deepEqual(lineOutboundFields(cleared[2]), { warehouse: 'C仓', storage_location: 'C1', outbound_method: '' })
+})
+
+test('退回订单权限外手工成交条件检测覆盖手工价、手填运费、手工赠品与业务类型覆盖', () => {
+  assert.equal(hasOutOfPrivilegeReturnedConditions({
+    lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'rule', gift: false, business_type: '正常' }],
+  }, { canReadStaffOptions: false, canManual: false }), false)
+  assert.equal(hasOutOfPrivilegeReturnedConditions({
+    lines: [{ product_id: 1, price_source: 'manual', freight_source: 'rule', gift: false }],
+  }, { canReadStaffOptions: false, canManual: false }), true)
+  assert.equal(hasOutOfPrivilegeReturnedConditions({
+    lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'manual', freight_unit_cents: 0, gift: false }],
+  }, { canReadStaffOptions: false, canManual: false }), true)
+  assert.equal(hasOutOfPrivilegeReturnedConditions({
+    lines: [{ product_id: 2, gift: true, line_origin: 'items', price_cents: 0 }],
+  }, { canReadStaffOptions: false, canManual: false }), true)
+  assert.equal(hasOutOfPrivilegeReturnedConditions({
+    lines: [{ product_id: 1, gift: false, business_type: '促销' }],
+  }, { canReadStaffOptions: false, canManual: false }), true)
+  // 有完整权限的员工不受限。
+  assert.equal(hasOutOfPrivilegeReturnedConditions({
+    manual_terms: { prices: [{ product_id: 1, price_cents: 500 }], gifts: [] },
+    lines: [{ product_id: 1, price_source: 'manual', freight_source: 'manual', gift: false, business_type: '促销' }],
+  }, { canReadStaffOptions: true, canManual: true }), false)
+})
+
+test('员工同键换仓、改资格、换赠品目标均失效旧归属，无关商品与非合格行改动不误清', () => {
+  const itemsAB = [
+    { product_id: 12, row_key: 'r1', business_type: '正常', warehouse: 'A仓', storage_location: '', outbound_method: '' },
+    { product_id: 12, row_key: 'r2', business_type: '正常', warehouse: 'B仓', storage_location: '', outbound_method: '' },
+    { product_id: 99, row_key: 'r3', business_type: '正常', warehouse: 'X仓', storage_location: '', outbound_method: '' },
+    { product_id: 99, row_key: 'r4', business_type: '正常', warehouse: 'Y仓', storage_location: '', outbound_method: '' },
+  ]
+  const quoteLines = [
+    { gift: true, row_key: 'gift-1-r1', product_id: 201, business_type: '赠送', source_product_id: 12, source_row_keys: ['r1', 'r2'] },
+    { gift: true, row_key: 'gift-2-r3', product_id: 301, business_type: '赠送', source_product_id: 99, source_row_keys: ['r3', 'r4'] },
+  ]
+  const contexts = captureGiftLineContexts(quoteLines, itemsAB)
+  const assigned = [
+    { row_key: 'gift-1-r1', warehouse: 'D仓', storage_location: '', outbound_method: '' },
+    { row_key: 'gift-2-r3', warehouse: 'Z仓', storage_location: '', outbound_method: '' },
+  ]
+  // 保持行键 r2 不变，仅把 B仓 改成 C仓 -> 商品 12 的 D仓 必须失效，商品 99 的 Z仓 保留（即使 quoteLines 为 null 也能靠 contexts 识别）。
+  const itemsAC = itemsAB.map(item => item.row_key === 'r2' ? { ...item, warehouse: 'C仓' } : item)
+  assert.deepEqual(
+    invalidateGiftDetailsForItems(assigned, itemsAB, itemsAC, null, contexts).map(entry => entry.row_key),
+    ['gift-2-r3'],
+  )
+  // 修改非合格的手工赠送行不影响商品 12 的合格来源归属。
+  const withManualGift = [...itemsAB, { product_id: 12, row_key: 'mg1', business_type: '赠送', warehouse: 'G仓', storage_location: '', outbound_method: '' }]
+  assert.deepEqual(invalidateGiftDetailsForItems(assigned, itemsAB, withManualGift, quoteLines, contexts), assigned)
+  // 把合格行 r2 改成促销（资格变化）-> 必须失效商品 12 的 D仓。
+  const promoChanged = itemsAB.map(item => item.row_key === 'r2' ? { ...item, business_type: '促销' } : item)
+  assert.deepEqual(
+    invalidateGiftDetailsForItems(assigned, itemsAB, promoChanged, quoteLines, contexts).map(entry => entry.row_key),
+    ['gift-2-r3'],
+  )
+  // 同 row_key 但试算换了赠品目标商品（201 -> 202）或拆分业务类型 -> pruneGiftDetailsForQuote 必须失效重选。
+  const targetSwitchedQuote = [
+    { gift: true, row_key: 'gift-1-r1', product_id: 202, business_type: '赠送', source_product_id: 12, source_row_keys: ['r1', 'r2'] },
+    quoteLines[1],
+  ]
+  assert.deepEqual(
+    pruneGiftDetailsForQuote(assigned, targetSwitchedQuote, itemsAB, { previousGiftContexts: contexts }).map(entry => entry.row_key),
+    ['gift-2-r3'],
+  )
+})
+
+test('reconcilePrunedGiftDetails：全空或消失超长同键立即 ready，曾发出的过期有效归属异键触发一次重算', () => {
+  const serialize = details => JSON.stringify({
+    items: [{ product_id: 1, quantity: 10 }],
+    manual_terms: details.filter(isGiftDetailValid).length ? { gift_details: details.filter(isGiftDetailValid) } : undefined,
+  })
+  // 场景 A：全空归属草稿恢复 -> forQuote 本就未发送空项，裁剪后序列化键相同 -> 立即 acceptResult=true，不卡试算中。
+  const emptyDraft = [{ row_key: 'gift-2-stale-empty-s0', warehouse: '', storage_location: '', outbound_method: '' }]
+  const sentEmptyKey = serialize(emptyDraft)
+  assert.deepEqual(reconcilePrunedGiftDetails({
+    sentQuoteKey: sentEmptyKey,
+    buildQuoteKeyForGiftDetails: serialize,
+    currentGiftDetails: emptyDraft,
+    prunedGiftDetails: [],
+  }), { updateGiftDetails: true, acceptResult: true, nextQuoteKey: sentEmptyKey })
+
+  // 场景 B：消失赠品的 101 码点归属 -> forQuote 未发超长项，裁剪后同键 -> 立即 ready。
+  const stale101 = [{ row_key: 'gift-gone', warehouse: '仓'.repeat(101), storage_location: '', outbound_method: '' }]
+  const sent101Key = serialize(stale101)
+  assert.deepEqual(reconcilePrunedGiftDetails({
+    sentQuoteKey: sent101Key,
+    buildQuoteKeyForGiftDetails: serialize,
+    currentGiftDetails: stale101,
+    prunedGiftDetails: [],
+  }), { updateGiftDetails: true, acceptResult: true, nextQuoteKey: sent101Key })
+
+  // 场景 C：曾发出的同仓旧有效归属 D仓 -> 裁剪后序列化键变化 -> acceptResult=false，触发一次重算收敛。
+  const staleValid = [{ row_key: 'gift-1-r1', warehouse: 'D仓', storage_location: '', outbound_method: '' }]
+  const sentValidKey = serialize(staleValid)
+  const recC = reconcilePrunedGiftDetails({
+    sentQuoteKey: sentValidKey,
+    buildQuoteKeyForGiftDetails: serialize,
+    currentGiftDetails: staleValid,
+    prunedGiftDetails: [],
+  })
+  assert.equal(recC.updateGiftDetails, true)
+  assert.equal(recC.acceptResult, false)
+  assert.notEqual(recC.nextQuoteKey, sentValidKey)
+})
+
+test('正控：20 包/件每件 3 元开 10 包自动 1.50 元、手填 0 与清空恢复', () => {
+  const auto10 = freightInputState({
+    ruleUnitCents: null, ruleTotalCents: 150, ruleTotalQuantity: 10, quantity: 10,
+    ruleKnown: true, ruleSource: 'rule', text: '', unit: '包',
+  })
+  assert.equal(auto10.overridden, false)
+  assert.equal(freightRequestValue(auto10), undefined)
+  assert.match(auto10.hint, /本行合计 ¥1\.50/)
+  const manual0 = freightInputState({
+    ruleUnitCents: null, ruleTotalCents: 150, ruleTotalQuantity: 10, quantity: 10,
+    ruleKnown: true, ruleSource: 'rule', text: '0', unit: '包',
+  })
+  assert.equal(manual0.overridden, true)
+  assert.equal(freightRequestValue(manual0), 0)
+  const restored = freightInputState({
+    ruleUnitCents: null, ruleTotalCents: 150, ruleTotalQuantity: 10, quantity: 10,
+    ruleKnown: true, ruleSource: 'rule', text: '', unit: '包',
+  })
+  assert.equal(restored.overridden, false)
+  assert.equal(freightRequestValue(restored), undefined)
+  assert.match(restored.hint, /本行合计 ¥1\.50/)
+})
+
+test('P1 表驱动：isReturnedPrivilegeBlocked 优先认顶层布尔，缺失才回退启发式，覆盖全量手调/赠品/运费/业务类型与非越权对照', () => {
+  const sanitizedSecondReturn = {
+    order: { id: 88, state: 'returned', return_revision: 2 },
+    can_edit: true,
+    returned_privilege_blocked: true,
+    snapshot: {
+      total_cents: 4000,
+      lines: [
+        { product_id: 1, quantity: 5, price_cents: 800, price_source: 'catalog', freight_source: 'rule', gift: false, business_type: '正常' },
+      ],
+    },
+  }
+  assert.equal(isReturnedPrivilegeBlocked(sanitizedSecondReturn, { canReadStaffOptions: false, canManual: false }), true)
+
+  // 顶层显式 false 优先生效，不被旧启发式误拦。
+  assert.equal(isReturnedPrivilegeBlocked({
+    order: { id: 89, state: 'returned', return_revision: 1 },
+    can_edit: true,
+    returned_privilege_blocked: false,
+    snapshot: {
+      lines: [{ product_id: 1, price_cents: 800, catalog_price_cents: 9200, price_source: 'catalog', gift: false }],
+    },
+  }, { canReadStaffOptions: false, canManual: false }), false)
+
+  // 非退回订单不触发退回重提阻断。
+  assert.equal(isReturnedPrivilegeBlocked({
+    order: { id: 90, state: 'approved' },
+    can_edit: false,
+    returned_privilege_blocked: true,
+    snapshot: { lines: [] },
+  }, { canReadStaffOptions: false, canManual: false }), false)
+
+  // 旧后端缺失 returned_privilege_blocked 时回退启发式。
+  const legacyCases = [
+    ['单行 catalog_price_cents 非空（仅原价字段触发）', { lines: [{ product_id: 1, price_cents: 800, catalog_price_cents: 9200, price_source: 'catalog', freight_source: 'rule', gift: false, business_type: '正常' }] }, {}, true],
+    ['manual_terms.prices 行键', { manual_terms: { prices: [{ row_key: 'r1', product_id: 1, price_cents: 800 }], gifts: [] }, lines: [] }, {}, true],
+    ['manual_terms.prices 旧商品键', { manual_terms: { prices: [{ product_id: 1, price_cents: 800 }], gifts: [] }, lines: [] }, {}, true],
+    ['manual_terms.gifts 旧手赠', { manual_terms: { prices: [], gifts: [{ product_id: 2, quantity: 1 }] }, lines: [] }, {}, true],
+    ['手填运费 0', { lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'manual', freight_unit_cents: 0, gift: false }] }, {}, true],
+    ['手填正运费', { lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'manual', freight_unit_cents: 150, gift: false }] }, {}, true],
+    ['items 新手赠', { lines: [{ product_id: 2, gift: true, line_origin: 'items', price_cents: 0 }] }, {}, true],
+    ['manual_gift 标记', { lines: [{ product_id: 2, gift: true, line_origin: 'manual_gift', price_cents: 0 }] }, {}, true],
+    ['legacy_gift 标记', { lines: [{ product_id: 2, gift: true, legacy_gift: true, price_cents: 0 }] }, {}, true],
+    ['from_legacy_gift 标记', { lines: [{ product_id: 2, gift: true, from_legacy_gift: true, price_cents: 0 }] }, {}, true],
+    ['rule_source=manual', { lines: [{ product_id: 2, gift: true, rule_source: 'manual', price_cents: 0 }] }, {}, true],
+    ['旧 0 元搭赠标记', { lines: [{ product_id: 2, gift: true, policy: '0 元搭赠', price_cents: 0 }] }, {}, true],
+    ['非正常业务类型覆盖（促销）', { lines: [{ product_id: 1, gift: false, business_type: '促销' }] }, {}, true],
+    ['自定义正常类型时字面正常算越权覆盖', { lines: [{ product_id: 1, gift: false, business_type: '正常' }] }, { normalBusinessType: '常规销售', giftBusinessType: '赠品' }, true],
+    ['自定义正常类型匹配时不误拦', { lines: [{ product_id: 1, gift: false, business_type: '常规销售' }] }, { normalBusinessType: '常规销售', giftBusinessType: '赠品' }, false],
+    ['普通 catalog 无 catalog_price_cents 与规则运费不误拦', { lines: [{ product_id: 1, price_cents: 800, price_source: 'catalog', freight_source: 'rule', gift: false, business_type: '正常' }] }, {}, false],
+    ['零价非赠品且无非正常类型不按零价误推', { lines: [{ product_id: 1, price_cents: 0, price_source: 'catalog', freight_source: 'none', gift: false, business_type: '' }] }, {}, false],
+    ['空 manual_terms 对象不误拦', { manual_terms: { prices: [], gifts: [], reason: '' }, lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'rule', gift: false }] }, {}, false],
+    ['仅有自动赠品 gift_details 不按手工越权拦', { manual_terms: { prices: [], gifts: [], gift_details: [{ row_key: 'gift-1', warehouse: 'D仓' }], reason: '' }, lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'rule', gift: false }] }, {}, false],
+    ['自动搭赠含拆分促销段不按手赠误拦', {
+      lines: [
+        { product_id: 1, price_source: 'scheme', freight_source: 'rule', gift: false, business_type: '正常' },
+        { product_id: 1, gift: true, line_origin: 'rule_gift', rule_source: 'customer_gift_rule', business_type: '赠送', price_cents: 0 },
+        { product_id: 1, gift: true, line_origin: 'rule_gift', rule_source: 'customer_gift_rule', business_type: '促销', price_cents: 0 },
+        { product_id: 1, gift: true, row_key: 'auto-gift-1', note: '搭赠', business_type: '促销', price_cents: 0 },
+      ],
+    }, {}, false],
+  ]
+  for (const [label, snapshot, extra, expected] of legacyCases) {
+    assert.equal(
+      isReturnedPrivilegeBlocked({ order: { id: 1, state: 'returned' }, can_edit: true, snapshot }, {
+        canReadStaffOptions: false,
+        canManual: false,
+        ...extra,
+      }),
+      expected,
+      label,
+    )
+  }
+
+  // canOpenReturnedEditor 角色与所有权矩阵。
+  const roleCases = [
+    ['客户本人越权退回单禁止进编辑器', { order: { state: 'returned' }, can_edit: true, returned_privilege_blocked: true, snapshot: { lines: [] } }, { staff: false, can_open_order: true, can_use_manual_terms: false }, false],
+    ['客户本人普通退回单允许进编辑器', { order: { state: 'returned' }, can_edit: true, returned_privilege_blocked: false, snapshot: { lines: [] } }, { staff: false, can_open_order: true, can_use_manual_terms: false }, true],
+    ['同客户非本人（can_edit=false）禁止进编辑器', { order: { state: 'returned' }, can_edit: false, returned_privilege_blocked: false, snapshot: { lines: [] } }, { staff: false, can_open_order: true, can_use_manual_terms: false }, false],
+    ['审核财务无本人编辑权（can_edit=false）禁止进编辑器', { order: { state: 'returned' }, can_edit: false, returned_privilege_blocked: false, snapshot: { lines: [] } }, { staff: true, can_open_order: true, can_use_manual_terms: false }, false],
+    ['员工本人允许进编辑器', { order: { state: 'returned' }, can_edit: true, returned_privilege_blocked: false, snapshot: { lines: [] } }, { staff: true, can_open_order: true, can_use_manual_terms: false }, true],
+    ['管理员允许进编辑器', { order: { state: 'returned' }, can_edit: true, returned_privilege_blocked: false, snapshot: { lines: [] } }, { staff: true, can_open_order: true, can_use_manual_terms: true }, true],
+  ]
+  for (const [label, orderView, identity, expected] of roleCases) {
+    assert.equal(canOpenReturnedEditor(orderView, identity), expected, label)
+  }
+})
+
+test('P2 表驱动：默认与自定义 normal_business_type / gift_business_type 统一来源过滤、候选构造与失效隔离', () => {
+  const custom = resolveBusinessTypeConfig({ normal_business_type: '常规销售', gift_business_type: '赠品' })
+  assert.equal(custom.normalType, '常规销售')
+  assert.equal(custom.giftType, '赠品')
+
+  // 来源资格对齐 quote.go:119：空值与配置正常有效；字面正常（自定义下）、样品、促销、配置赠送与旧赠品均排除。
+  const eligibilityCases = [
+    ['默认空值', { product_id: 1, business_type: '' }, {}, true],
+    ['默认正常', { product_id: 1, business_type: '正常' }, {}, true],
+    ['默认赠送排除', { product_id: 1, business_type: '赠送' }, {}, false],
+    ['默认样品排除', { product_id: 1, business_type: '样品' }, {}, false],
+    ['默认旧赠品排除', { product_id: 1, business_type: '', legacy_gift: true }, {}, false],
+    ['自定义空值有效', { product_id: 1, business_type: '' }, custom, true],
+    ['自定义常规销售有效', { product_id: 1, business_type: '常规销售' }, custom, true],
+    ['自定义下字面正常排除', { product_id: 1, business_type: '正常' }, custom, false],
+    ['自定义赠品排除', { product_id: 1, business_type: '赠品' }, custom, false],
+    ['自定义样品排除', { product_id: 1, business_type: '样品' }, custom, false],
+    ['自定义旧赠品排除', { product_id: 1, business_type: '常规销售', from_legacy_gift: true }, custom, false],
+  ]
+  for (const [label, item, cfg, expected] of eligibilityCases) {
+    assert.equal(isEligibleGiftSourceItem(item, cfg), expected, label)
+  }
+
+  // 候选行构造与 salesItemInput 默认序列化一致。
+  const candidateNormal = buildSalesLineCandidate({ product: { id: 12 }, quantity: 5, warehouse: ' C仓 ', row_key: 'cand-1' }, { canReadStaffOptions: true, ...custom })
+  assert.equal(candidateNormal.business_type, '常规销售')
+  assert.equal(candidateNormal.warehouse, 'C仓')
+  assert.equal(salesItemInput(candidateNormal, custom).business_type, '常规销售')
+  const candidateGift = buildSalesLineCandidate({ product: { id: 12 }, quantity: 1, gift: true, row_key: 'cand-g' }, { canReadStaffOptions: true, ...custom })
+  assert.equal(candidateGift.business_type, '赠品')
+
+  // 同赠品目标商品 ID（900）下，修改商品 12 只清商品 12 的归属 D/D，绝不误清商品 99 的 Z。
+  const itemsCustom = [
+    { product_id: 12, row_key: 'r1', business_type: '常规销售', warehouse: 'A仓', storage_location: 'S1', outbound_method: '整箱' },
+    { product_id: 12, row_key: 'r2', business_type: '常规销售', warehouse: 'B仓', storage_location: 'S1', outbound_method: '整箱' },
+    { product_id: 99, row_key: 'r3', business_type: '常规销售', warehouse: 'X仓', storage_location: '', outbound_method: '' },
+    { product_id: 99, row_key: 'r4', business_type: '常规销售', warehouse: 'Y仓', storage_location: '', outbound_method: '' },
+  ]
+  const quoteLines = [
+    { gift: true, row_key: 'gift-12-s0', product_id: 900, business_type: '赠品', source_product_id: 12, source_row_keys: ['r1', 'r2'] },
+    { gift: true, row_key: 'gift-12-s1', product_id: 900, business_type: '促销', source_product_id: 12, source_row_keys: ['r1', 'r2'] },
+    { gift: true, row_key: 'gift-99-s0', product_id: 900, business_type: '赠品', source_product_id: 99, source_row_keys: ['r3', 'r4'] },
+  ]
+  const contexts = captureGiftLineContexts(quoteLines, itemsCustom, custom)
+  const assigned = [
+    { row_key: 'gift-12-s0', warehouse: 'D仓', storage_location: '', outbound_method: '' },
+    { row_key: 'gift-12-s1', warehouse: 'D仓', storage_location: '', outbound_method: '' },
+    { row_key: 'gift-99-s0', warehouse: 'Z仓', storage_location: '', outbound_method: '' },
+  ]
+
+  // 自定义类型：同键改仓库、改库位、改出库方式、新增来源 C、删来源行、改资格均清商品 12 的 D/D 且保留商品 99 的 Z。
+  const invalidationVariants = [
+    ['改仓库 B->C', itemsCustom.map(i => i.row_key === 'r2' ? { ...i, warehouse: 'C仓' } : i)],
+    ['改库位 S1->S2', itemsCustom.map(i => i.row_key === 'r2' ? { ...i, storage_location: 'S2' } : i)],
+    ['改出库方式', itemsCustom.map(i => i.row_key === 'r2' ? { ...i, outbound_method: '拆零' } : i)],
+    ['新增同品来源 C', [...itemsCustom, candidateNormal]],
+    ['删除来源行 r2', itemsCustom.filter(i => i.row_key !== 'r2')],
+    ['资格切换 常规销售->样品', itemsCustom.map(i => i.row_key === 'r2' ? { ...i, business_type: '样品' } : i)],
+    ['资格切换 常规销售->赠品', itemsCustom.map(i => i.row_key === 'r2' ? { ...i, business_type: '赠品' } : i)],
+  ]
+  for (const [label, nextItems] of invalidationVariants) {
+    assert.deepEqual(
+      invalidateGiftDetailsForItems(assigned, itemsCustom, nextItems, quoteLines, contexts, custom).map(e => e.row_key),
+      ['gift-99-s0'],
+      label,
+    )
+  }
+
+  // 新增非来源行（样品、自定义赠品、旧赠品、自定义下的字面正常）不得误清 D/D/Z。
+  const nonSourceAdditions = [
+    ['新增样品', { product_id: 12, row_key: 'ns1', business_type: '样品', warehouse: 'C仓' }],
+    ['新增自定义赠品', { product_id: 12, row_key: 'ns2', business_type: '赠品', warehouse: 'C仓' }],
+    ['新增旧赠品', { product_id: 12, row_key: 'ns3', business_type: '', legacy_gift: true, warehouse: 'C仓' }],
+    ['自定义配置下新增字面正常', { product_id: 12, row_key: 'ns4', business_type: '正常', warehouse: 'C仓' }],
+  ]
+  for (const [label, extra] of nonSourceAdditions) {
+    assert.deepEqual(
+      invalidateGiftDetailsForItems(assigned, itemsCustom, [...itemsCustom, extra], quoteLines, contexts, custom).map(e => e.row_key),
+      ['gift-12-s0', 'gift-12-s1', 'gift-99-s0'],
+      label,
+    )
+  }
+
+  // 自定义 giftBusinessType 下 editSalesLine 和 manualPriceForGiftSwitch 也识别「赠品」。
+  const edited = editSalesLine({ product_id: 12, row_key: 'r1', unit_id: 10, freightText: '2.00', freight_unit_cents: 200 }, { business_type: '赠品' }, custom)
+  assert.equal(edited.freightText, '')
+  assert.equal(edited.freight_unit_cents, null)
+  const targetItem = { product_id: 12, row_key: 'r1', business_type: '常规销售' }
+  const switchedManual = manualPriceForGiftSwitch({ prices: { 'row:r1': '9.00', 'product:12': '8.00' } }, [targetItem], targetItem, custom)
+  assert.deepEqual(switchedManual.prices, {})
 })

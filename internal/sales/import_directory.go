@@ -126,23 +126,42 @@ func (d *importDirectory) productMatched(id int64) Object {
 	return Object{"id": id, "code": Str(object["code"]), "name": Str(object["name"])}
 }
 
-func importLoadDirectory(ctx context.Context, app *App, needed, fresh bool) (*importDirectory, string, func(), error) {
+func importFetchDirectory(ctx context.Context, app *App, needed, fresh bool) (*importDirectory, string, error) {
 	if !needed {
-		return importDirectoryIndex(nil, nil), "", func() {}, nil
+		return importDirectoryIndex(nil, nil), "", nil
 	}
 	catalog, ok := app.Catalog.(importCatalog)
 	if !ok || app.Catalog == nil {
-		return nil, "", nil, Fail(503, "请配置智邦档案接口或启动演示模式")
+		return nil, "", Fail(503, "请配置智邦档案接口或启动演示模式")
 	}
 	customers, products, source, err := catalog.ImportDirectory(ctx, fresh)
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", err
 	}
-	unlock, err := catalog.LockSource(source)
+	return importDirectoryIndex(customers, products), source, nil
+}
+
+func importLockSource(app *App, needed bool, source string) (func(), error) {
+	if !needed {
+		return func() {}, nil
+	}
+	catalog, ok := app.Catalog.(importCatalog)
+	if !ok || app.Catalog == nil {
+		return nil, Fail(503, "请配置智邦档案接口或启动演示模式")
+	}
+	return catalog.LockSource(source)
+}
+
+func importLoadDirectory(ctx context.Context, app *App, needed, fresh bool) (*importDirectory, string, func(), error) {
+	directory, source, err := importFetchDirectory(ctx, app, needed, fresh)
 	if err != nil {
 		return nil, "", nil, err
 	}
-	return importDirectoryIndex(customers, products), source, unlock, nil
+	unlock, err := importLockSource(app, needed, source)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return directory, source, unlock, nil
 }
 
 func importProductUnits(product Object, gift bool) (map[int64]string, bool) {
