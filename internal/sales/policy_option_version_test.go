@@ -10,11 +10,28 @@ import (
 	"time"
 )
 
+func serveGiftProduct(writer http.ResponseWriter, req *http.Request) bool {
+	switch req.URL.Path {
+	case catalogProducts:
+		fmt.Fprint(writer, strings.NewReplacer(`[1,"商品一"`, `[9,"商品一"`, `[2,"商品二"`, `[10,"商品二"`).Replace(catalogTestProducts))
+	case "/v1/price-schemes/lookup":
+		fmt.Fprint(writer, `{"ok":true,"lookup":{"found":false}}`)
+	case "/v1/raw":
+		fmt.Fprintf(writer, `{"raw":%q}`, mainUnitHTML([5]string{"数量组", "箱", "1", "是", "否"}))
+	default:
+		return false
+	}
+	return true
+}
+
 func TestPolicySaveRejectsSameSourceRevocation(test *testing.T) {
 	for _, combined := range []bool{false, true} {
 		test.Run(fmt.Sprint(combined), func(test *testing.T) {
 			var calls atomic.Int32
 			service, routes := catalogFixture(test, func(writer http.ResponseWriter, req *http.Request) {
+				if serveGiftProduct(writer, req) {
+					return
+				}
 				if req.URL.Path != catalogBusinessPath {
 					writer.WriteHeader(404)
 					return
