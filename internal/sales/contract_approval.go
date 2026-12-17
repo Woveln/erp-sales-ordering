@@ -134,6 +134,16 @@ func protectedEqual(left, right string, numeric bool) bool {
 	return customValuesMatch(EndpointFieldDescriptor{Kind: FieldKindNumericCol}, decode(left), decode(right))
 }
 
+func protectedDaysEqual(before, after string, journal *storeJournal, priorStage, currentStage EvaluateStage) bool {
+	if before == after {
+		return true
+	}
+	return journal != nil && journal.Intent.ordinaryDetail() &&
+		journal.Results[WriteKindDetailPost].State != "" &&
+		stageRank(priorStage) < stageRank(StagePostPatch) && stageRank(currentStage) >= stageRank(StagePostPatch) &&
+		before == `""` && (after == `"0"` || after == "0")
+}
+
 func (journal *storeJournal) checkApproval(obs Observation, claim *contractClaim) (string, bool) {
 	if obs.TransportOutcome != TransportOutcomeOK {
 		return "", false
@@ -188,7 +198,7 @@ func (journal *storeJournal) checkApproval(obs Observation, claim *contractClaim
 			break
 		}
 	}
-	if !storeDigestValid(proof.RemarkDigest) || len(proof.Cells) != len(obs.Rows) || prior != nil && (prior.RemarkDigest != proof.RemarkDigest || prior.Days != proof.Days || len(prior.Cells) != len(proof.Cells)) {
+	if !storeDigestValid(proof.RemarkDigest) || len(proof.Cells) != len(obs.Rows) || prior != nil && (prior.RemarkDigest != proof.RemarkDigest || !protectedDaysEqual(prior.Days, proof.Days, journal, priorStage, obs.Stage) || len(prior.Cells) != len(proof.Cells)) {
 		return protectedChange, true
 	}
 	for _, row := range obs.Rows {

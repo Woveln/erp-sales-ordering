@@ -110,6 +110,39 @@ func TestApprovalProtectedColumns(t *testing.T) {
 	}
 }
 
+func TestProtectedDaysEqual(t *testing.T) {
+	ordinary := FrozenIntent{CrossCheck: true, DetailProductOrd: true, Customer: FrozenCustomerIdentity{RemoteCustomerIDVerified: true, TrustedRemoteCustomerID: 7}}
+	postWrite := storeJournal{Intent: ordinary, Results: map[WriteKind]writeOutcomeRecord{WriteKindDetailPost: {State: "returned"}}}
+	noWrite := storeJournal{Intent: ordinary}
+	nonOrdinary := storeJournal{Intent: FrozenIntent{}, Results: postWrite.Results}
+	for _, test := range []struct {
+		name           string
+		before, after  string
+		journal        *storeJournal
+		prior, current EvaluateStage
+		want           bool
+	}{
+		{"identical", `"30"`, `"30"`, &postWrite, StagePostPatch, StageFinal, true},
+		{"patch empty to quoted zero", `""`, `"0"`, &postWrite, StagePrePatch, StagePostPatch, true},
+		{"patch empty to numeric zero", `""`, `0`, &postWrite, StagePrePatch, StagePostPatch, true},
+		{"empty to thirty", `""`, `"30"`, &postWrite, StagePrePatch, StagePostPatch, false},
+		{"zero to thirty", `"0"`, `"30"`, &postWrite, StagePrePatch, StagePostPatch, false},
+		{"thirty to zero", `"30"`, `"0"`, &postWrite, StagePrePatch, StagePostPatch, false},
+		{"zero to empty", `"0"`, `""`, &postWrite, StagePrePatch, StagePostPatch, false},
+		{"before patch", `""`, `"0"`, &postWrite, StageFirst, StagePrePatch, false},
+		{"after patch empty to zero", `""`, `"0"`, &postWrite, StagePostPatch, StageFinal, false},
+		{"after patch zero to empty", `"0"`, `""`, &postWrite, StagePostPatch, StageFinal, false},
+		{"missing write", `""`, `"0"`, &noWrite, StagePrePatch, StagePostPatch, false},
+		{"non ordinary", `""`, `"0"`, &nonOrdinary, StagePrePatch, StagePostPatch, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := protectedDaysEqual(test.before, test.after, test.journal, test.prior, test.current); got != test.want {
+				t.Fatalf("protectedDaysEqual(%s, %s) = %v, want %v", test.before, test.after, got, test.want)
+			}
+		})
+	}
+}
+
 func TestApprovalRestart(t *testing.T) {
 	mutations := map[string]func(Object){
 		"wrongOrd":     func(report Object) { report["ord"] = 123456 },
