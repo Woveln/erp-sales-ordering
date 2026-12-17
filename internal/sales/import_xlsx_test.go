@@ -82,7 +82,7 @@ func TestImportExcelRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, expected := range map[string][]string{"xl/workbook.xml": {"导入表", "返利选项", "hidden", "填写说明", "虚构示例（不导入）"}, "xl/worksheets/sheet1.xml": {"D2", "N2:N1001", "$A$2", "C2:C1001", "H2:H1001"}} {
+	for name, expected := range map[string][]string{"xl/workbook.xml": {"导入表", "返利选项", "hidden", "填写说明", "虚构示例（不导入）"}, "xl/worksheets/sheet1.xml": {"D2", "L2:L1001", "$A$2", "AA2:AA1001", "AS2:AS1001"}} {
 		file, err := archive.Open(name)
 		if err != nil {
 			t.Fatal(err)
@@ -99,7 +99,7 @@ func TestImportExcelRoundtrip(t *testing.T) {
 		}
 	}
 	styles := `<styleSheet><numFmts><numFmt numFmtId="165" formatCode="00000"/></numFmts><cellStyleXfs><xf numFmtId="9"/></cellStyleXfs><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="165"/><xf xfId="0" applyNumberFormat="false"/></cellXfs></styleSheet>`
-	data = importExcelFixture(t, `<row r="5" customFormat="1" s="3"><c r="A5" t="inlineStr"><is><t>示例,客户</t></is></c><c r="E5"><v>2.50E-2</v></c><c r="J5" s="2"><v>7</v></c><c r="R5" s="1"><v>61</v></c></row>`, styles)
+	data = importExcelFixture(t, `<row r="5" customFormat="1" s="3"><c r="A5" t="inlineStr"><is><t>示例,客户</t></is></c><c r="D5"><v>2.50E-2</v></c><c r="H5" s="2"><v>7</v></c><c r="P5" s="1"><v>61</v></c></row>`, styles)
 	text, err = importConvert(data)
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +109,7 @@ func TestImportExcelRoundtrip(t *testing.T) {
 		t.Fatal(err, records)
 	}
 	row := records[4]
-	if row[0] != "示例,客户" || row[4] != "2.5" || row[9] != "00007" || row[17] != "1900-03-01" {
+	if row[0] != "示例,客户" || row[importColRebatePercent] != "2.5" || row[importColCustomerCode] != "00007" || row[importColRebateStart] != "1900-03-01" {
 		t.Fatal(row)
 	}
 }
@@ -120,7 +120,7 @@ func TestImportExcelInvalid(t *testing.T) {
 		`<row r="2"><c r="B2"/><c r="B2"/></row>`:                   "重复的单元格",
 		`<row r="2"><c r="A3"/></row>`:                              "行号与所在行不一致",
 		`<row r="1002"><c r="D1002"><v>0</v></c></row>`:             "1000数据行",
-		`<row r="2"><c r="AV2" t="str"><v>1</v></c></row>`:          "超出模板47列",
+		`<row r="2"><c r="AT2" t="str"><v>1</v></c></row>`:          "超出模板45列",
 		`<row r="2"><c r="A2" t="str"><v>abc&#10;def</v></c></row>`: "控制字符",
 		`<row r="2"><c r="E2" s="999"><v>1</v></c></row>`:           "样式引用不存在",
 		`<mergeCell ref="A2:B2"/>`:                                  "合并单元格",
@@ -142,7 +142,7 @@ func TestImportExcelNumbers(t *testing.T) {
 		code, raw, want string
 		date1904        bool
 	}{
-		{4, "0.0%;0.00;0.0", "0.025", "2.5", false}, {4, "0.00;0%", "-0.025", "-2.5", false}, {4, "0.0%;0.0%;", "0", "", false}, {4, "0.00%", "0.000000001", "0.0000001", false}, {4, `0"%"`, "1", "", false}, {4, "[Red][>1]0%;0", "1", "", false}, {3, "[h]:mm", "1", "", false}, {17, "yyyy-mm-dd", "60", "", false}, {17, "yyyy-mm-dd", "59", "1900-02-28", false}, {17, "yyyy-mm-dd", "0", "1904-01-01", true}, {17, "yyyy-mm-dd hh:mm:ss", "2957003", "9999-12-31", true}, {17, "yyyy-mm-dd hh:mm:ss", "61.5", "", false}, {17, "General", "61", "", false}, {8, "0.0%", "0.01", "", false}, {9, "000000", "12", "000012", false}, {9, "General", "1234567890123456", "", false}, {5, "@", "1.5", "", false}, {24, "0", "2", "", false},
+		{importColRebatePercent, "0.0%;0.00;0.0", "0.025", "2.5", false}, {importColRebatePercent, "0.00;0%", "-0.025", "-2.5", false}, {importColRebatePercent, "0.0%;0.0%;", "0", "", false}, {importColRebatePercent, "0.00%", "0.000000001", "0.0000001", false}, {importColRebatePercent, `0"%"`, "1", "", false}, {importColRebatePercent, "[Red][>1]0%;0", "1", "", false}, {importColRebateAmount, "[h]:mm", "1", "", false}, {importColRebateStart, "yyyy-mm-dd", "60", "", false}, {importColRebateStart, "yyyy-mm-dd", "59", "1900-02-28", false}, {importColRebateStart, "yyyy-mm-dd", "0", "1904-01-01", true}, {importColRebateStart, "yyyy-mm-dd hh:mm:ss", "2957003", "9999-12-31", true}, {importColRebateStart, "yyyy-mm-dd hh:mm:ss", "61.5", "", false}, {importColRebateStart, "General", "61", "", false}, {importColFreight, "0.0%", "0.01", "", false}, {importColCustomerCode, "000000", "12", "000012", false}, {importColCustomerCode, "General", "1234567890123456", "", false}, {importColBuyQuantity, "@", "1.5", "", false}, {importColGiftEnabled, "0", "2", "", false},
 	} {
 		got, problem := importNumeric(test.raw, test.column, importFormatSections(test.code), test.date1904)
 		if got != test.want || (problem == "") != (test.want != "") {

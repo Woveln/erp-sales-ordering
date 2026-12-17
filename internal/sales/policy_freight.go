@@ -47,21 +47,20 @@ func (key freightKey) validate(directory *importDirectory) error {
 	if directory.customerByID[key.customer] == nil {
 		return Bad("请选择有效客户")
 	}
-	units, _ := importProductUnits(directory.productByID[key.product], false)
-	if _, ok := units[key.unit]; !ok || key.unit <= 0 {
-		return Bad("请选择该商品有效的销售单位")
+	if directory.productByID[key.product] == nil {
+		return Bad("请选择有效商品")
 	}
 	return nil
 }
 
 func (key freightKey) save(ctx context.Context, db policyDB, unitCents int64) (Object, error) {
-	if !ValidID(key.customer) || !ValidID(key.product) || key.unit <= 0 {
+	if !ValidID(key.customer) || !ValidID(key.product) {
 		return nil, Bad("请选择有效的智邦客户和商品")
 	}
 	if !policyCents(unitCents) {
 		return nil, Bad("每单位运费须为 0 至 10000 元")
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO customer_product_freight(customer_id,product_id,unit_id,unit_cents) VALUES(?,?,?,?) ON CONFLICT(customer_id,product_id,unit_id) DO UPDATE SET unit_cents=excluded.unit_cents`, key.customer, key.product, key.unit, unitCents)
+	_, err := db.ExecContext(ctx, `INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(?,?,?) ON CONFLICT(customer_id,product_id) DO UPDATE SET unit_cents=excluded.unit_cents`, key.customer, key.product, unitCents)
 	if err != nil {
 		return nil, err
 	}
@@ -72,12 +71,12 @@ func (key freightKey) save(ctx context.Context, db policyDB, unitCents int64) (O
 	if cents == nil || *cents != unitCents || revision == nil {
 		return nil, Fail(500, "运费规则写入后读回不一致")
 	}
-	return Object{"customer_id": key.customer, "product_id": key.product, "unit_id": key.unit, "unit_name": nil, "revision": *revision, "unit_cents": *cents}, nil
+	return Object{"customer_id": key.customer, "product_id": key.product, "revision": *revision, "unit_cents": *cents}, nil
 }
 
 func (key freightKey) current(ctx context.Context, db policyDB) (*int64, *int64, error) {
 	var cents, revision int64
-	err := db.QueryRowContext(ctx, `SELECT unit_cents,revision FROM freight_rates WHERE customer_id=? AND product_id=? AND unit_id=?`, key.customer, key.product, key.unit).Scan(&cents, &revision)
+	err := db.QueryRowContext(ctx, `SELECT unit_cents,revision FROM freight_rates WHERE customer_id=? AND product_id=?`, key.customer, key.product).Scan(&cents, &revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil
 	}
@@ -87,7 +86,7 @@ func (key freightKey) current(ctx context.Context, db policyDB) (*int64, *int64,
 func (key freightKey) baseline(ctx context.Context, db policyDB) (*int64, *int64, error) {
 	cents, revision, err := key.current(ctx, db)
 	if err == nil && cents == nil {
-		err = db.QueryRowContext(ctx, `SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=? AND unit_id=?`, key.customer, key.product, key.unit).Scan(&revision)
+		err = db.QueryRowContext(ctx, `SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=? AND unit_id IS NULL`, key.customer, key.product).Scan(&revision)
 	}
 	return cents, revision, err
 }
@@ -101,9 +100,6 @@ func (key freightKey) check(ctx context.Context, db policyDB, expected *int64) (
 }
 
 func (service *policyService) freightNames(ctx context.Context, rows []Object) {
-	for _, row := range rows {
-		row["unit_name"] = nil
-	}
 	catalog := service.app.Catalog
 	if catalog == nil {
 		return
@@ -135,7 +131,9 @@ func (service *policyService) freightNames(ctx context.Context, rows []Object) {
 			if product := byID[Int(row["product_id"])]; product != nil {
 				policyOptional(row, "product_name", product["name"])
 				policyOptional(row, "product_code", product["code"])
-				row["unit_name"] = productUnit(product, Int(row["unit_id"]))["name"]
+				if row["unit_name"] == nil && row["unit_id"] != nil {
+					row["unit_name"] = productUnit(product, Int(row["unit_id"]))["name"]
+				}
 			}
 		}
 	}
@@ -166,18 +164,15 @@ func (service *policyService) freight(writer http.ResponseWriter, req *http.Requ
 			return Missing("手填运费记录不存在")
 		}
 		var input struct {
-			Expected *int64 `json:"expected_revision" policy:"required"`
+			Expected  *int64 `json:"expected_revision" policy:"required"`
+			UnitCents int64  `json:"unit_cents"`
 		}
 		if err := policyBody(req, &input, policyStandard); err != nil {
 			return Bad("请求体格式不正确，请重新读取手填记录")
 		}
-		expected = input.Expected
+		expected, unitCents = input.Expected, input.UnitCents
 	} else {
 		key.customer, key.product, err = policyIDs(req)
-		if err != nil {
-			return err
-		}
-		key.unit, err = PathID(req, "unit_id")
 		if err != nil {
 			return err
 		}
@@ -191,7 +186,7 @@ func (service *policyService) freight(writer http.ResponseWriter, req *http.Requ
 				if _, err := key.check(ctx, db, &revision); err != nil {
 					return err
 				}
-				_, err := db.ExecContext(ctx, "DELETE FROM customer_product_freight WHERE customer_id=? AND product_id=? AND unit_id=?", key.customer, key.product, key.unit)
+				_, err := db.ExecContext(ctx, "DELETE FROM customer_product_freight WHERE customer_id=? AND product_id=?", key.customer, key.product)
 				return err
 			})
 			if err != nil {
@@ -216,18 +211,13 @@ func (service *policyService) freight(writer http.ResponseWriter, req *http.Requ
 	var row Object
 	err = service.write(ctx, func(db policyDB) error {
 		if id > 0 {
-			var unit *int64
-			err := db.QueryRowContext(ctx, "SELECT customer_id,product_id,unit_id,unit_cents FROM freight_manual_entries WHERE id=?", id).Scan(&key.customer, &key.product, &unit, &unitCents)
+			err := db.QueryRowContext(ctx, "SELECT customer_id,product_id FROM freight_manual_entries WHERE id=?", id).Scan(&key.customer, &key.product)
 			if errors.Is(err, sql.ErrNoRows) {
 				return Missing("手填运费记录不存在")
 			}
 			if err != nil {
 				return err
 			}
-			if unit == nil {
-				return Bad("手填记录缺少销售单位，无法采纳")
-			}
-			key.unit = *unit
 		}
 		if err := key.validate(directory); err != nil {
 			return err
@@ -243,8 +233,7 @@ func (service *policyService) freight(writer http.ResponseWriter, req *http.Requ
 		return err
 	}
 	product := directory.productByID[key.product]
-	units, _ := importProductUnits(product, false)
-	row["customer_name"], row["product_name"], row["product_code"], row["unit_name"] = directory.customerByID[key.customer]["name"], product["name"], product["code"], units[key.unit]
+	row["customer_name"], row["product_name"], row["product_code"] = directory.customerByID[key.customer]["name"], product["name"], product["code"]
 	return JSON(writer, 200, row)
 }
 
@@ -252,7 +241,10 @@ func (service *policyService) listFreight(manual bool) Handler {
 	return func(writer http.ResponseWriter, req *http.Request, user Identity) error {
 		values := queryValues(req)
 		filter := map[string]int64{}
-		for _, name := range []string{"customer_id", "product_id", "unit_id", "offset"} {
+		if values.Has("unit_id") {
+			return Bad("运费规则不再接受单位筛选，请重新读取")
+		}
+		for _, name := range []string{"customer_id", "product_id", "offset"} {
 			if !values.Has(name) {
 				continue
 			}
@@ -276,11 +268,11 @@ func (service *policyService) listFreight(manual bool) Handler {
 		const pageSize = 50
 		offset := filter["offset"]
 		label, key := "运费规则", "rates"
-		const where = ` WHERE (?1 IS NULL OR customer_id=?1) AND (?2 IS NULL OR product_id=?2) AND (?3 IS NULL OR unit_id=?3) `
-		query := "SELECT customer_id,product_id,unit_id,revision,unit_cents FROM freight_rates" + where + "ORDER BY customer_id,product_id,unit_id"
+		const where = ` WHERE (?1 IS NULL OR customer_id=?1) AND (?2 IS NULL OR product_id=?2) `
+		query := "SELECT customer_id,product_id,revision,unit_cents FROM freight_rates" + where + "ORDER BY customer_id,product_id"
 		if manual {
 			label, key = "手填运费", "entries"
-			query = "SELECT manual.*,rate.revision AS current_revision FROM freight_manual_entries manual LEFT JOIN freight_rates rate USING(customer_id,product_id,unit_id)" + where + "ORDER BY created_at DESC,id DESC"
+			query = "SELECT manual.*,rate.revision AS current_revision FROM freight_manual_entries manual LEFT JOIN freight_rates rate USING(customer_id,product_id)" + where + "ORDER BY created_at DESC,id DESC"
 		}
 		if offset < 0 || offset > math.MaxInt64-pageSize {
 			return Bad(label + "分页参数无效")
@@ -291,7 +283,7 @@ func (service *policyService) listFreight(manual bool) Handler {
 			}
 			return nil
 		}
-		rows, err := policyRows(req.Context(), service.app.DB, query+" LIMIT ?4 OFFSET ?5", param("customer_id"), param("product_id"), param("unit_id"), pageSize+1, offset)
+		rows, err := policyRows(req.Context(), service.app.DB, query+" LIMIT ?3 OFFSET ?4", param("customer_id"), param("product_id"), pageSize+1, offset)
 		if err != nil {
 			return err
 		}
@@ -306,6 +298,9 @@ func (service *policyService) listFreight(manual bool) Handler {
 		for _, row := range rows {
 			if row["created_by"] == nil {
 				delete(row, "created_by")
+			}
+			if manual {
+				policyAdoption(row)
 			}
 		}
 		service.freightNames(req.Context(), rows)

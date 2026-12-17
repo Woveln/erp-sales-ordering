@@ -6,8 +6,14 @@ import './session-boundary.css'
 import { APP_VERSION } from './version.js'
 import './theme.css'
 import { Chip, DateRange, Field, Icon, InfoTip, SearchField, Tooltip } from './ui.jsx'
-import { collectLineErrors, contractDetailFields, contractDetailOf, contractFieldStatusClass,
-  editSalesLine, giftContextKey, giftLineCounts, giftOriginLabel, parseFreightInput, salesUnitName,
+import { captureGiftLineContexts, clearProductOutboundFields, collectLineErrors, contractDetailFields,
+  canOpenReturnedEditor, contractDetailOf, contractFieldStatusClass, editSalesLine, extractCustomerOutboundConflicts,
+  giftContextKey, giftLineCounts, giftOriginLabel, hasGiftAssignmentConflict,
+  hasPreservedOutboundInfo,
+  giftDetailFieldError, invalidateGiftDetailsForItems, isCustomerOutboundConflictError,
+  isGiftDetailValid, isReturnedPrivilegeBlocked, itemOutboundError, normalizeGiftDetails, parseFreightInput,
+  pruneGiftDetailsForQuote, reconcilePrunedGiftDetails, RETURNED_PRIVILEGE_BLOCKED_MESSAGE,
+  salesUnitName, upsertGiftDetail,
   lineContractTotals, linePriceState, priceSourceClass, priceSourceHint,
   quoteErrorText, rememberedGiftCount, submitBlockReason,
   manualPriceForGiftSwitch, manualPriceKey, manualPriceTarget, productManualPriceKey } from './order-lines.js'
@@ -16,12 +22,14 @@ import { Brand, SidebarToggle, WorkspaceHelpLink, WorkspaceNav } from './sidebar
 import { initialSidebarCollapsed, persistSidebarCollapsed, workspaceClass } from './sidebar-state.js'
 import { ManualTermsSummary } from './manual-summary.jsx'
 import { OrderSnapshotLines } from './order-snapshot-lines.jsx'
-import { snapshotConversion, snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orders-inline.js'
+import { ContractPreviewTable } from './contract-preview-table.jsx'
+import { snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orders-inline.js'
 import { OrderEntryHelp } from './order-entry-help.jsx'
 import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
-import { businessTypeOptionsState, effectiveBusinessType, orderItemsInput,
-  restoredSalesItems, salesItemInput, snapshotLineBusinessType, FALLBACK_BUSINESS_TYPES } from './line-business-types.js'
+import { buildSalesLineCandidate, businessTypeOptionsState, DEFAULT_GIFT_BUSINESS_TYPE,
+  DEFAULT_NORMAL_BUSINESS_TYPE, effectiveBusinessType, fallbackBusinessTypeOptions, orderItemsInput,
+  resolveBusinessTypeConfig, restoredSalesItems, salesItemInput, snapshotLineBusinessType } from './line-business-types.js'
 import { logisticsChoices, logisticsCompaniesState, logisticsCompanyInput, logisticsNotice,
   logisticsSelection } from './logistics-company.js'
 import { ReportTable } from './report-table.jsx'
@@ -40,6 +48,17 @@ import { createSessionController, createSessionFetch, staleSessionError, reportA
 import { createPolicyImportApi, isPolicyBatchQuery } from './policy-import-batch.js'
 import { composeAbortSignals } from './abort-signals.js'
 import { attachDialogBackdropFallback } from './dialog-backdrop.js'
+import { isPolicySchemaConflict, isPolicyWriteRequest, policySchemaConflictMessage, withPolicySchemaHeader } from './policy-schema.js'
+import { ShippingAddressPicker, ShippingStatusPanel, ShippingStatusText } from './shipping-address.jsx'
+import {
+  historicalShippingAddress, matchShippingSelection, normalizeShippingAddresses,
+  normalizeShippingSelection, resolveInitialShippingSelection, savedShippingSelectionState,
+  shippingAddressChanged, shippingAddressLoadError, shippingAddressServiceUnavailable,
+  shippingAddressServiceUnavailableText, shippingAddressesPath, shippingCustomerKey,
+  shippingReconcileErrorText, shippingReconcileInput, shippingReconcilePath, shippingReconcileResultText,
+  shippingSelectionBody, shippingSelectionForRow, shippingSelectionState, shippingStatusMeta,
+  shippingSubmissionErrorText, shippingWriteUnavailable, shippingWriteUnavailableText,
+} from './shipping-selection.js'
 
 const status = { pending: '待审核', approved: '已审核', returned: '已退回', cancelled: '已取消' }
 const contractLabels = { pending: '待关联', uncertain: '写入结果待确认', linked: '已关联' }
@@ -111,9 +130,10 @@ const editTerms = (terms, items = []) => {
 }
 
 let sessionController = null
-async function sessionFetch(path, options = {}, consume = response => response) {
-  if (sessionController) return createSessionFetch(sessionController, (url, init) => fetch('/api' + url, init))(path, options, consume)
-  const { access, resource, capability, ...init } = options
+export async function sessionFetch(path, options = {}, consume = response => response) {
+  const requestOptions = withPolicySchemaHeader(path, options)
+  if (sessionController) return createSessionFetch(sessionController, (url, init) => fetch('/api' + url, init))(path, requestOptions, consume)
+  const { access, resource, capability, ...init } = requestOptions
   return consume(await fetch('/api' + path, init))
 }
 
@@ -128,7 +148,7 @@ function manualRequest(path, options) {
 }
 
 
-async function api(path, data, method = data === undefined ? 'GET' : 'POST', options = {}) {
+export async function api(path, data, method = data === undefined ? 'GET' : 'POST', options = {}) {
   const epoch = sessionController?.getSnapshot().epoch
   return sessionFetch(path, {
     method,
@@ -142,12 +162,17 @@ async function api(path, data, method = data === undefined ? 'GET' : 'POST', opt
       const problem = await res.json().catch(() => null)
       if (sessionController && !sessionController.isCurrent(epoch)) throw staleSessionError()
       const error = new Error(problem?.error ?? problem?.message ?? ('请求失败 (' + res.status + ')'))
-      if (res.status === 409 || (res.status === 404 && method === 'GET' && isPolicyBatchQuery(path))) error.body = problem
+      error.body = problem
+      if (typeof problem?.code === 'string') error.code = problem.code
       // 行级错误是可选契约：后端未带 line_errors 时保持旧行为，只显示顶层 error。
       if (Array.isArray(problem?.line_errors)) error.lineErrors = problem.line_errors
       // 新聚合接口用局部错误响应定位字段；其它接口没有 status/path 时保持旧行为。
       error.status = res.status
       if (typeof problem?.path === 'string') error.path = problem.path
+      if (isPolicyWriteRequest(path, method) && isPolicySchemaConflict(error)) {
+        error.policySchemaConflict = true
+        error.message = policySchemaConflictMessage(error)
+      }
       throw error
     }
     const result = res.status === 204 ? null : await res.json()
@@ -219,27 +244,45 @@ function useResource(path, refreshKey = 0, timeoutMs = 0, options = {}) {
   return { value: resolvedKey === requestKey ? value : null, error, refresh: () => setVersion(v => v + 1) }
 }
 
+function emptyShippingState(historical = null) {
+  return {
+    customerId: '', phase: 'idle', addresses: [], selection: null, invalidSelection: false,
+    explicitBlank: false, conflict: false, notice: '', tone: '', error: '', errorKind: '',
+    loaded: false, historical, writeEnabled: null,
+  }
+}
+
 export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId, draftEntry, canDraft, canManual,
-  canSubmitContract = false, canReadStaffOptions = false, username = '', onDraftChanged, onDirtyChange }) {
+  canSubmitContract = false, canReadStaffOptions = false, username = '',
+  normalBusinessType = DEFAULT_NORMAL_BUSINESS_TYPE, giftBusinessType = DEFAULT_GIFT_BUSINESS_TYPE,
+  onDraftChanged, onDirtyChange }) {
+  const businessTypeConfig = resolveBusinessTypeConfig({ normalBusinessType, giftBusinessType })
+  const fallbackTypes = fallbackBusinessTypeOptions(businessTypeConfig)
   const rebateTypes = useResource(customerId ? null : '/rebate-types').value ?? []
   const copyFrom = returned ?? repeated
   const draft = draftEntry?.draft
+  const initialShippingSaved = savedShippingSelectionState(
+    draft ? { shipping_selection: draft.shipping_selection, shipping_address: draft.shipping_address } : null,
+    copyFrom?.snapshot,
+  )
+  const initialShippingHistorical = historicalShippingAddress(copyFrom?.snapshot, draft)
+  const initialShippingMode = draft || returned ? 'restore' : repeated ? 'repeated' : 'new'
   const [customer, setCustomer] = useState(() => {
     if (draft?.customer_id) return { id: String(draft.customer_id), label: draft.customer_name }
     if (copyFrom) return { id: String(copyFrom.order.customer_id), label: copyFrom.snapshot.customer_name }
     return null
   })
-  const [addressEdit, setAddressEdit] = useState(draft?.address ?? copyFrom?.snapshot.address ?? null)
   const [deliveryMethod, setDeliveryMethod] = useState(draft?.delivery_method ?? copyFrom?.snapshot.delivery_method ?? 'delivery')
   const [freightMode, setFreightMode] = useState(draft?.freight_mode ?? copyFrom?.snapshot.freight_mode ?? '')
   // 整单物流公司（仅送货）：草稿/复制/退回重提都恢复已存值；旧数据没有该字段时为空。
   const [logisticsCompany, setLogisticsCompany] = useState(
-    draft?.logistics_company ?? copyFrom?.snapshot.logistics_company ?? '')
+    canReadStaffOptions ? (draft?.logistics_company ?? copyFrom?.snapshot.logistics_company ?? '') : '')
   // 草稿恢复/复制/退回重提共用同一映射：每行 business_type 与手填运费原样恢复，
   // 旧数据没有业务类型时正常行按「正常」。row_key 缺失时补发，保证行身份稳定。
   const [items, setItems] = useState(() => restoredSalesItems(
     draft?.items ?? copyFrom?.snapshot.lines ?? [],
-    draft?.manual_terms ?? copyFrom?.snapshot.manual_terms)
+    draft?.manual_terms ?? copyFrom?.snapshot.manual_terms,
+    { customerMode: !canReadStaffOptions, ...businessTypeConfig })
     .map(item => ({ ...item, row_key: item.row_key ?? newRowKey() })))
   const restoredKey = items.map(item => item.product_id).join(',')
   // 草稿恢复/复制开单时快照行不含销售单位字典，按商品重新拉取详情补全，
@@ -267,7 +310,6 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [header, setHeader] = useState(() => ({
     date: todayDate(), department: priorHeader.department ?? '',
     salesperson: priorHeader.salesperson ?? username,
-    recipient: priorHeader.recipient ?? '', recipient_phone: priorHeader.recipient_phone ?? '',
     discount_mode: priorHeader.discount_mode ?? 'amount',
     discount_value: priorHeader.discount_value == null ? '' : (Number(priorHeader.discount_value) / 100).toFixed(2),
     invoice_plan: priorHeader.invoice_plan ?? 'immediate',
@@ -279,8 +321,12 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   // 开单编号由后端按日生成（如 SO-20261203-0001），前端不再预生成或编辑；已有编号只读展示。
   const carriedNumber = returned?.order.number ?? draft?.order_number ?? ''
   const copiedNumber = repeated?.order.number ?? ''
-  const previousTerms = draft?.manual_terms ?? copyFrom?.snapshot.manual_terms
+  const previousTerms = canReadStaffOptions ? (draft?.manual_terms ?? copyFrom?.snapshot.manual_terms) : null
   const [manual, setManual] = useState(() => editTerms(previousTerms, items))
+  const [giftDetails, setGiftDetails] = useState(() => canReadStaffOptions ? normalizeGiftDetails(previousTerms?.gift_details) : [])
+  const [pendingClearProductId, setPendingClearProductId] = useState(null)
+  const lastTrustedQuoteLinesRef = useRef(null)
+  const giftContextsRef = useRef(new Map())
   const [quote, setQuote] = useState(null)
   const [quoteResultKey, setQuoteResultKey] = useState('')
   const [quoteStatus, setQuoteStatus] = useState('idle')
@@ -303,10 +349,12 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [requestId, setRequestId] = useState(() => newId())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [submitNotice, setSubmitNotice] = useState('')
+  const [shippingSubmitBlock, setShippingSubmitBlock] = useState('')
   // 明细行业务类型选项：页面加载拉一次；失败/为空回退「正常 / 赠送」，不挡开单。
   // 重试带 refresh=1 让后端跳过 60 秒缓存，重新向智邦取一次。
   const [businessTypes, setBusinessTypes] = useState(() => ({
-    options: FALLBACK_BUSINESS_TYPES, loading: true, degraded: false, stale: false, error: '',
+    options: fallbackTypes, loading: true, degraded: false, stale: false, error: '',
   }))
   const [businessTypeRefresh, setBusinessTypeRefresh] = useState(0)
   useEffect(() => {
@@ -316,13 +364,13 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     setBusinessTypes(previous => ({ ...previous, loading: true, error: '' }))
     api('/business-type-options' + (businessTypeRefresh > 0 ? '?refresh=1' : ''), undefined, 'GET', { access: 'optional', signal: controller.signal })
       .then(data => {
-        if (active) setBusinessTypes({ ...businessTypeOptionsState(data), loading: false })
+        if (active) setBusinessTypes({ ...businessTypeOptionsState(data, businessTypeConfig), loading: false })
       })
       .catch(err => {
-        if (active) setBusinessTypes({ ...businessTypeOptionsState(null, { error: err.message }), loading: false })
+        if (active) setBusinessTypes({ ...businessTypeOptionsState(null, { error: err.message, ...businessTypeConfig }), loading: false })
       })
     return () => { active = false; controller.abort() }
-  }, [businessTypeRefresh, canReadStaffOptions])
+  }, [businessTypeRefresh, canReadStaffOptions, businessTypeConfig.normalType, businessTypeConfig.giftType])
   // 物流公司下拉：页面加载拉一次智邦档案；失败/为空只提示可先不选，不挡开单。
   // 重试带 refresh=1 让后端跳过 300 秒缓存，重新向智邦取一次。
   const [logistics, setLogistics] = useState(() => ({
@@ -369,7 +417,329 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const currentCustomer = customerId ? record : customer
   const loadingProfile = !!selectedId && !profile.value && !profile.error
   const delivery = deliveryMethod === 'delivery'
-  const address = addressEdit ?? record?.address ?? customer?.address ?? ''
+  const [shipping, setShipping] = useState(() => ({
+    ...emptyShippingState(initialShippingHistorical),
+    selection: initialShippingSaved.selection,
+    invalidSelection: initialShippingSaved.invalid,
+    explicitBlank: initialShippingSaved.explicitBlank,
+  }))
+  const shippingRef = useRef(shipping)
+  shippingRef.current = shipping
+  const shippingSequence = useRef(0)
+  const shippingAbort = useRef(null)
+  const shippingContext = useRef({
+    mode: initialShippingMode,
+    saved: initialShippingSaved.selection,
+    invalidSaved: initialShippingSaved.invalid,
+    explicitBlank: initialShippingSaved.explicitBlank,
+    historical: initialShippingHistorical,
+  })
+  const [shippingReload, setShippingReload] = useState(0)
+
+  function commitShipping(next) {
+    shippingRef.current = next
+    setShipping(next)
+  }
+
+  function resetShippingState() {
+    shippingSequence.current += 1
+    shippingAbort.current?.abort()
+    shippingContext.current = { mode: 'new', saved: null, invalidSaved: false, explicitBlank: false, historical: null }
+    setShippingSubmitBlock('')
+    commitShipping(emptyShippingState(null))
+  }
+
+  function finishShippingError({ ticket, customerKey, mode, saved, invalidSaved, historical, info, preserve, conflict }) {
+    if (ticket !== shippingSequence.current) return
+    const latest = shippingRef.current
+    const clickedBlank = latest.explicitBlank
+    const keepSelection = preserve || mode === 'refresh' || mode === 'conflict'
+    let selection = null
+    let invalidSelection = false
+    let keepConflict = false
+    if (clickedBlank) {
+      selection = null
+    } else if (keepSelection) {
+      selection = latest.selection
+      invalidSelection = latest.invalidSelection
+      keepConflict = latest.conflict || mode === 'conflict' || conflict
+    } else if (mode === 'restore') {
+      selection = normalizeShippingSelection(saved)
+      invalidSelection = Boolean(invalidSaved && !selection)
+    }
+    commitShipping({
+      ...emptyShippingState(historical),
+      customerId: customerKey,
+      phase: 'error',
+      selection,
+      invalidSelection,
+      explicitBlank: clickedBlank,
+      conflict: keepConflict,
+      error: info.message,
+      errorKind: info.kind,
+      loaded: false,
+    })
+  }
+
+  function startShippingRequest({
+    customerKey, mode, saved, invalidSaved, historical,
+    preserve = false, conflict = false, preselected, savedBlank = false,
+  }) {
+    const ticket = ++shippingSequence.current
+    shippingAbort.current?.abort()
+    const previous = shippingRef.current
+    if (!customerKey) {
+      commitShipping(emptyShippingState(historical ?? previous.historical))
+      return Promise.resolve()
+    }
+    const keepSelection = preserve || mode === 'refresh' || mode === 'conflict'
+    const keepBlank = previous.customerId === customerKey
+      ? previous.explicitBlank
+      : Boolean(mode === 'restore' && savedBlank)
+    const selected = keepBlank ? null
+      : preselected !== undefined ? preselected
+        : keepSelection ? previous.selection
+          : mode === 'restore' ? normalizeShippingSelection(saved) : null
+    const invalidSelection = keepBlank ? false
+      : keepSelection ? previous.invalidSelection
+        : Boolean(mode === 'restore' && invalidSaved && !selected)
+    const keepConflict = keepBlank ? false
+      : conflict || (keepSelection && previous.conflict) || mode === 'conflict'
+    const keepHistorical = historical ?? previous.historical
+    commitShipping({
+      ...emptyShippingState(keepHistorical),
+      customerId: customerKey,
+      phase: 'loading',
+      selection: selected,
+      invalidSelection,
+      explicitBlank: keepBlank,
+      conflict: keepConflict,
+      writeEnabled: previous.customerId === customerKey ? previous.writeEnabled : null,
+      notice: keepConflict ? '收货地址已变化，请重新选择或明确选择留空下单' : '',
+      tone: keepConflict ? 'error' : '',
+    })
+    const controller = new AbortController()
+    shippingAbort.current = controller
+    return api(shippingAddressesPath(customerKey), undefined, 'GET', {
+      signal: controller.signal, cache: 'no-store',
+    }).then(raw => {
+      if (ticket !== shippingSequence.current || controller.signal.aborted) return
+      const normalized = normalizeShippingAddresses(raw, customerKey)
+      if (!normalized.ok) {
+        finishShippingError({
+          ticket, customerKey, mode, saved, invalidSaved, historical: keepHistorical,
+          info: shippingAddressLoadError({ code: normalized.code }), preserve, conflict: keepConflict,
+        })
+        return
+      }
+      const latest = shippingRef.current
+      const clickedBlank = latest.explicitBlank
+      let resolved
+      if (clickedBlank) {
+        resolved = { selection: null, invalid: false, conflict: false, notice: '', tone: '' }
+      } else if (mode === 'conflict' || latest.conflict) {
+        resolved = resolveInitialShippingSelection({
+          mode: 'conflict',
+          addresses: normalized.addresses,
+          saved: latest.selection ?? normalizeShippingSelection(saved),
+          invalidSelection: latest.invalidSelection,
+        })
+      } else if (mode === 'refresh' || preserve) {
+        const current = latest.selection
+        const matched = matchShippingSelection(normalized.addresses, current)
+        if (current) {
+          resolved = matched
+            ? { selection: shippingSelectionForRow(matched), invalid: false, conflict: false, notice: '', tone: '' }
+            : {
+              selection: current, invalid: false, conflict: false,
+              notice: '所选收货地址已变更或不可用，请重新选择或明确留空下单', tone: 'error',
+            }
+        } else if (latest.invalidSelection) {
+          resolved = {
+            selection: null, invalid: true, conflict: false,
+            notice: '原收货地址选择信息不完整，请重新选择或明确留空下单', tone: 'error',
+          }
+        } else {
+          resolved = {
+            selection: null, invalid: false, conflict: false,
+            notice: latest.notice, tone: latest.tone,
+          }
+        }
+      } else {
+        resolved = resolveInitialShippingSelection({
+          mode, addresses: normalized.addresses, saved, invalidSelection: invalidSaved,
+          allowAutoSelect: normalized.writeEnabled,
+        })
+      }
+      commitShipping({
+        ...emptyShippingState(keepHistorical),
+        customerId: customerKey,
+        phase: 'ready',
+        addresses: normalized.addresses,
+        selection: resolved.selection,
+        invalidSelection: Boolean(resolved.invalid),
+        explicitBlank: clickedBlank,
+        conflict: Boolean(resolved.conflict),
+        notice: resolved.notice ?? '',
+        tone: resolved.tone ?? '',
+        loaded: true,
+        writeEnabled: normalized.writeEnabled,
+      })
+      shippingContext.current = {
+        mode: 'refresh', saved: null, invalidSaved: false,
+        explicitBlank: clickedBlank, historical: keepHistorical,
+      }
+    }).catch(error => {
+      if (ticket !== shippingSequence.current || controller.signal.aborted || error?.name === 'AbortError') return
+      finishShippingError({
+        ticket, customerKey, mode, saved, invalidSaved, historical: keepHistorical,
+        info: shippingAddressLoadError(error), preserve, conflict: keepConflict,
+      })
+    })
+  }
+
+  function reloadShipping() {
+    if (!delivery) return
+    const customerKey = shippingCustomerKey(selectedId)
+    if (!customerKey) return
+    const latest = shippingRef.current
+    const ctx = shippingContext.current
+    if (latest.conflict) {
+      startShippingRequest({
+        customerKey, mode: 'conflict', saved: ctx.saved, invalidSaved: false,
+        historical: latest.historical, preserve: true, preselected: latest.selection, conflict: true,
+      })
+    } else if (latest.phase === 'error') {
+      startShippingRequest({
+        customerKey, mode: ctx.mode, saved: ctx.saved, invalidSaved: ctx.invalidSaved,
+        historical: latest.historical, preserve: ctx.mode === 'refresh', savedBlank: ctx.explicitBlank,
+      })
+    } else {
+      startShippingRequest({
+        customerKey, mode: 'refresh', saved: null, invalidSaved: false,
+        historical: latest.historical, preserve: true,
+      })
+    }
+  }
+
+  function retryShipping() {
+    setShippingSubmitBlock('')
+    reloadShipping()
+  }
+
+  function reloadShippingAfterConflict() {
+    if (!delivery) return
+    const customerKey = shippingCustomerKey(selectedId)
+    if (!customerKey) return
+    const latest = shippingRef.current
+    const selection = latest.selection ?? normalizeShippingSelection(shippingContext.current.saved)
+    shippingContext.current = {
+      ...shippingContext.current, mode: 'conflict', saved: selection, invalidSaved: false, explicitBlank: false,
+    }
+    startShippingRequest({
+      customerKey, mode: 'conflict', saved: selection, invalidSaved: false,
+      historical: latest.historical, preserve: true, preselected: selection, conflict: true,
+    })
+  }
+
+  function chooseShippingAddress(row) {
+    if (!delivery || !row) return
+    const next = shippingSelectionForRow(row)
+    setShippingSubmitBlock('')
+    shippingContext.current = {
+      mode: 'refresh', saved: null, invalidSaved: false, explicitBlank: false,
+      historical: shippingRef.current.historical,
+    }
+    commitShipping({
+      ...shippingRef.current,
+      selection: next,
+      invalidSelection: false,
+      explicitBlank: false,
+      conflict: false,
+      error: '',
+      errorKind: '',
+      notice: '',
+      tone: '',
+    })
+    change(() => {})
+  }
+
+  function clearShippingSelection() {
+    if (!delivery) return
+    setShippingSubmitBlock('')
+    shippingContext.current = {
+      mode: 'refresh', saved: null, invalidSaved: false, explicitBlank: true,
+      historical: shippingRef.current.historical,
+    }
+    commitShipping({
+      ...shippingRef.current,
+      selection: null,
+      invalidSelection: false,
+      explicitBlank: true,
+      conflict: false,
+      error: '',
+      errorKind: '',
+      notice: '',
+      tone: '',
+    })
+    change(() => {})
+  }
+
+  useEffect(() => {
+    if (!delivery || !selectedId) {
+      shippingSequence.current += 1
+      shippingAbort.current?.abort()
+      const historical = delivery ? shippingContext.current.historical : null
+      shippingContext.current = { mode: 'new', saved: null, invalidSaved: false, explicitBlank: false, historical: null }
+      commitShipping(emptyShippingState(historical))
+      return undefined
+    }
+    const customerKey = shippingCustomerKey(selectedId)
+    if (!customerKey) {
+      shippingSequence.current += 1
+      shippingAbort.current?.abort()
+      commitShipping({
+        ...emptyShippingState(shippingContext.current.historical),
+        phase: 'error',
+        error: '无法确认订货客户编号，可留空下单或重新选择客户。',
+        errorKind: 'invalid',
+      })
+      return undefined
+    }
+    const ctx = shippingContext.current
+    startShippingRequest({
+      customerKey, mode: ctx.mode, saved: ctx.saved, invalidSaved: ctx.invalidSaved,
+      historical: ctx.historical, savedBlank: ctx.explicitBlank,
+    })
+    return () => { shippingAbort.current?.abort() }
+    // 客户或交付方式变化时重置上下文；手动重载由 shippingReload 触发，迟到响应由 ticket 丢弃。
+  }, [selectedId, delivery, shippingReload])
+
+  useEffect(() => () => {
+    shippingSequence.current += 1
+    shippingAbort.current?.abort()
+  }, [])
+
+  const shippingRow = delivery ? matchShippingSelection(shipping.addresses, shipping.selection) : null
+  const shippingUiState = shippingSelectionState({
+    delivery,
+    addresses: shipping.addresses,
+    selection: shipping.selection,
+    loading: shipping.phase === 'loading',
+    loaded: shipping.loaded,
+    error: shipping.error,
+    notice: shipping.notice,
+    tone: shipping.tone,
+    explicitBlank: shipping.explicitBlank,
+    conflict: shipping.conflict,
+    invalidSelection: shipping.invalidSelection,
+    writeDisabled: shipping.writeEnabled === false,
+  })
+  const shippingBlockReason = shippingSubmitBlock || shippingUiState.blockReason
+  const shippingDisplayState = shippingSubmitBlock
+    ? { ...shippingUiState, notice: shippingSubmitBlock, tone: 'error' }
+    : shippingUiState
+  const shippingBody = shippingSelectionBody(delivery, shipping.selection, shippingRow)
   // 列表可用时送货必选物流公司；列表降级/加载中不阻断，值不在档案内则要求重选。
   const logisticsState = logisticsSelection({
     value: logisticsCompany, options: logistics.options,
@@ -379,12 +749,33 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const logisticsBlockReason = canReadStaffOptions && delivery && (logisticsState.missing || logisticsState.invalid)
     ? logisticsState.hint : ''
   const totalQuantity = items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
-  const manualInput = () => {
+  const previousHasManualPrice = (previousTerms?.prices?.length ?? 0) > 0 || (previousTerms?.gifts?.length ?? 0) > 0
+  const returnedPrivilegeBlocked = Boolean(returned && isReturnedPrivilegeBlocked(returned, {
+    canReadStaffOptions,
+    canManual,
+    ...businessTypeConfig,
+  }))
+  const returnedPrivilegeReason = returnedPrivilegeBlocked
+    ? RETURNED_PRIVILEGE_BLOCKED_MESSAGE
+    : ''
+  const manualInput = ({ giftDetailsOverride = null } = {}) => {
+    if (!canReadStaffOptions) return undefined
+    const rawDetails = normalizeGiftDetails(giftDetailsOverride ?? giftDetails)
+    const normalizedDetails = rawDetails.filter(isGiftDetailValid)
     if (previousTerms && !canManual) {
       // 旧 gifts 已迁移到 items；没有调价时不再返回空 gifts 的无效手工条款。
-      return previousTerms.prices.length ? { ...previousTerms, gifts: [] } : undefined
+      const priorPrices = Array.isArray(previousTerms.prices) ? previousTerms.prices : []
+      if (!priorPrices.length && !normalizedDetails.length) return undefined
+      const { gift_details: _droppedGiftDetails, ...restTerms } = previousTerms
+      return {
+        ...restTerms,
+        prices: priorPrices,
+        gifts: [],
+        reason: previousTerms.reason ?? '',
+        ...(normalizedDetails.length ? { gift_details: normalizedDetails } : {}),
+      }
     }
-    if (!canManual) return undefined
+    if (!canManual) return normalizedDetails.length ? { prices: [], gifts: [], gift_details: normalizedDetails, reason: '' } : undefined
     const prices = Object.entries(manual.prices)
       .filter(([, value]) => String(value ?? '').trim() !== '')
       .map(([key, value]) => {
@@ -392,33 +783,42 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         return target ? { ...target, price_cents: moneyCents(String(value)) } : null
       })
       .filter(Boolean)
-    if (!prices.length) return undefined
-    return { prices, gifts: [], reason: manual.reason }
+    if (!prices.length && !normalizedDetails.length) return undefined
+    return {
+      prices,
+      gifts: [],
+      reason: manual.reason ?? '',
+      ...(normalizedDetails.length ? { gift_details: normalizedDetails } : {}),
+    }
   }
   // items[] 只在用户真的手填了每单位运费时才带 freight_unit_cents，留空按规则计算。
   // business_type 始终带上：正常行缺省「正常」，与试算/提交共用同一份入参。
   // 必须定义在 input() 之前：input() 在渲染期就会被调用，晚于它的 const 会触发 TDZ。
-  const itemInput = salesItemInput
-  const lineInput = itemInput
   const discount = parseOrderDiscount(header.discount_value, header.discount_mode)
   const headerInput = () => ({
     ...header,
+    recipient: shippingBody.recipient,
+    recipient_phone: shippingBody.recipient_phone,
     discount_value: discount.value,
     invoice_type: header.invoice_type.trim() || null,
   })
-  const input = () => ({
+  const input = ({ forQuote = false, giftDetailsOverride = null } = {}) => ({
     request_id: requestId, customer_id: Number(currentCustomer.id),
-    header: headerInput(), address: delivery ? address : '',
+    header: headerInput(), address: shippingBody.address,
+    shipping_selection: shippingBody.shipping_selection ?? null,
     delivery_method: deliveryMethod || undefined,
     freight_mode: freightMode || undefined,
-    logistics_company: logisticsCompanyInput(delivery, logisticsCompany),
-    items: orderItemsInput(items), remark,
-    manual_terms: manualInput(),
+    logistics_company: canReadStaffOptions ? logisticsCompanyInput(delivery, logisticsCompany) : undefined,
+    items: orderItemsInput(items, businessTypeConfig), remark,
+    manual_terms: manualInput({ forQuote, giftDetailsOverride }),
   })
   const freightError = items.some(item => parseFreightInput(item.freightText).invalid)
     ? '请先修正明细中的运费' : ''
-  const canQuote = !!currentCustomer && items.length > 0 && !discount.error && !freightError
-  const quoteInput = canQuote ? input() : null
+  const itemOutboundValidationError = items.map(itemOutboundError).find(Boolean) || ''
+  const giftDetailValidationErrorText = giftDetails.map(giftDetailFieldError).find(Boolean) || ''
+  const outboundError = itemOutboundValidationError || giftDetailValidationErrorText
+  const canQuote = !!currentCustomer && items.length > 0 && !discount.error && !freightError && !itemOutboundValidationError && !shippingBlockReason
+  const quoteInput = canQuote ? input({ forQuote: true }) : null
   const quoteKey = quoteInput ? JSON.stringify(quoteInput) : ''
   const quoteTriggerKey = quoteInput ? quoteKey : JSON.stringify({
     customer_id: currentCustomer?.id ?? null,
@@ -431,9 +831,11 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const quoteLineErrors = quoteReady && Array.isArray(quote?.line_errors) ? quote.line_errors : []
   const activeLineErrors = quoteReady ? quoteLineErrors : lineErrors
   const { byRow: lineErrorsByRow, unplaced: unplacedLineErrors } = collectLineErrors(activeLineErrors, items)
-  const unpricedCount = lineErrorsByRow.size
+  const customerConflicts = !canReadStaffOptions ? extractCustomerOutboundConflicts(activeLineErrors, items) : []
+  const preservedOutboundNotice = !canReadStaffOptions && customerConflicts.length === 0 && hasPreservedOutboundInfo(items)
+  const unpricedCount = [...lineErrorsByRow.values()].filter(entry => !isCustomerOutboundConflictError(entry)).length
   // 合计只累计可计价的行：还有未计价行时金额一律显示「待补全」，不给看似确定的合计。
-  const quoteComplete = quoteReady && unpricedCount === 0 && unplacedLineErrors.length === 0
+  const quoteComplete = quoteReady && unpricedCount === 0 && customerConflicts.length === 0 && unplacedLineErrors.length === 0
   const pricedQuantity = quoteReady
     ? quote.lines.filter(line => !line.gift).reduce((sum, line) => sum + Number(line.quantity || 0), 0)
     : totalQuantity
@@ -442,11 +844,14 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   // 保留上次成功试算的赠品记忆（#16 复审二）。
   const currentGiftContext = giftContextKey({ customerId: currentCustomer?.id ?? customerId, items })
   const rememberedGifts = rememberedGiftCount({ lastGiftCount, lastGiftContext, currentGiftContext })
-  const submitReason = freightError || submitBlockReason({
+  const needsGiftAssignment = canReadStaffOptions && quoteReady && hasGiftAssignmentConflict(quote.lines)
+  const submitReason = returnedPrivilegeReason || freightError || outboundError || (busy ? '正在处理，请稍候' : shippingBlockReason) || submitBlockReason({
     quoteReady, quoteStatus, unpricedCount, unplacedCount: unplacedLineErrors.length,
-    invoiceReady, busy, needsAddress: delivery && !address.trim(), loadingProfile,
+    invoiceReady, busy, loadingProfile,
     needsLogistics: !!logisticsBlockReason, logisticsReason: logisticsState.hint,
-    lockedManual: !canManual && !!previousTerms,
+    needsGiftAssignment, customerConflictCount: customerConflicts.length,
+    lockedManual: !canManual && previousHasManualPrice,
+    lockedPrivilegeReason: returnedPrivilegeReason,
   })
 
   // 行级错误就地展示：能落到行的错误不进顶部；定位不到行的才回退到顶层文案。
@@ -478,9 +883,33 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       try {
         const result = await api('/quote', quoteInput, 'POST', { signal: abort.signal })
         if (!active) return
+        const nextContexts = canReadStaffOptions ? captureGiftLineContexts(result.lines, items, businessTypeConfig) : new Map()
+        if (canReadStaffOptions) {
+          const prunedDetails = pruneGiftDetailsForQuote(giftDetails, result.lines, items, {
+            lineErrors: result.line_errors,
+            previousGiftContexts: giftContextsRef.current,
+            ...businessTypeConfig,
+          })
+          const reconciliation = reconcilePrunedGiftDetails({
+            sentQuoteKey: quoteKey,
+            buildQuoteKeyForGiftDetails: nextDetails => JSON.stringify(input({ forQuote: true, giftDetailsOverride: nextDetails })),
+            currentGiftDetails: giftDetails,
+            prunedGiftDetails: prunedDetails,
+          })
+          lastTrustedQuoteLinesRef.current = result.lines
+          if (reconciliation.updateGiftDetails) {
+            setGiftDetails(prunedDetails)
+            if (!reconciliation.acceptResult) {
+              giftContextsRef.current = nextContexts
+              return
+            }
+          }
+          giftContextsRef.current = nextContexts
+        }
         setQuote(result)
         // 只记自动搭赠；items 里的赠品行按行身份展示，不占自动搭赠数量。
-        setLastGiftCount(result.lines.filter(line => line.gift && line.rule_source !== 'manual').length)
+        const itemRowKeys = new Set(items.map(item => item.row_key).filter(Boolean))
+        setLastGiftCount(result.lines.filter(line => line.gift && line.rule_source !== 'manual' && !(line.row_key && itemRowKeys.has(line.row_key))).length)
         setLastGiftContext(currentGiftContext)
         setQuoteResultKey(quoteKey)
         setQuoteStatus('ready')
@@ -488,6 +917,27 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         if (!active) return
         setQuote(null)
         setQuoteResultKey('')
+        if (shippingAddressChanged(err)) {
+          setQuoteStatus('idle')
+          setLineErrors([])
+          setError('收货地址已变化，请重新选择，或明确选择留空下单。已保留原选择，不会自动改用其他地址或回填客户档案地址。')
+          reloadShippingAfterConflict()
+          return
+        }
+        if (shippingWriteUnavailable(err)) {
+          setQuoteStatus('idle')
+          setLineErrors([])
+          setError(shippingWriteUnavailableText())
+          reloadShipping()
+          return
+        }
+        if (shippingAddressServiceUnavailable(err)) {
+          setQuoteStatus('idle')
+          setLineErrors([])
+          setError(shippingAddressServiceUnavailableText())
+          reloadShipping()
+          return
+        }
         setQuoteStatus('error')
         applyLineErrors(err)
       }
@@ -502,9 +952,11 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   function change(fn) {
     fn()
     onDirtyChange?.(true)
+    setPendingClearProductId(null)
     setQuote(null)
     setQuoteResultKey('')
     setError('')
+    setSubmitNotice('')
     setLineErrors([])
     setDraftSaved('')
     setRequestId(newId())
@@ -512,27 +964,58 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   // 弹窗预览：把「当前明细 + 待加入的一行」按同一套入参试算，右侧只读展示后端返回的合同明细字段。
   // 新产生的赠品也留在 items[]（business_type=赠送），manual_terms 只保留旧手工搭赠与手改价。
   async function previewLine({ product: picked, quantity, unit_id, gift, business_type, price_cents,
-    freight_unit_cents, reason }) {
+    freight_unit_cents, reason, warehouse = '', storage_location = '', outbound_method = '' }) {
     if (!currentCustomer) throw new Error('请先选择订货客户')
     if (discount.error) throw new Error(discount.error)
+    if (shippingBlockReason) throw new Error(shippingBlockReason)
     const id = Number(picked.id)
     const previewKey = newRowKey()
-    const base = manualInput() ?? { prices: [], gifts: [], reason: manual.reason }
+    const candidate = buildSalesLineCandidate({
+      product: picked, quantity, unit_id, gift, business_type, freight_unit_cents,
+      warehouse, storage_location, outbound_method, row_key: previewKey,
+    }, { canReadStaffOptions, ...businessTypeConfig })
+    const nextItems = [...items, candidate]
+    const quotedLines = quote?.lines ?? lastTrustedQuoteLinesRef.current
+    const previewGiftDetails = canReadStaffOptions
+      ? invalidateGiftDetailsForItems(giftDetails, items, nextItems, quotedLines, giftContextsRef.current, businessTypeConfig)
+      : []
+    const base = manualInput({ forQuote: true, giftDetailsOverride: previewGiftDetails })
+    const { gift_details: _ignoredBaseGiftDetails, ...baseRest } = base && typeof base === 'object' ? base : {}
+    const basePrices = Array.isArray(base?.prices) ? base.prices : []
+    const baseGiftDetails = Array.isArray(base?.gift_details) ? base.gift_details : []
     // 赠品行不新增/不改手工调价；正常行手改价按这一新行的 row_key 记录，
     // 同商品其它行保留自己的价格。
-    const prices = gift || price_cents == null
-      ? base.prices
-      : [...base.prices, { row_key: previewKey, product_id: id, price_cents }]
-    const manualTerms = { reason: reason || base.reason || '', prices, gifts: [] }
-    const nextItems = [...items, {
-      product_id: id, product: picked, quantity, unit_id,
-      business_type: business_type || (gift ? '赠送' : '正常'),
-      freight_unit_cents: freight_unit_cents ?? null, note: '', points: 0, row_key: previewKey,
-    }]
-    const result = await api('/quote', {
-      ...input(), request_id: newId(), items: nextItems.map(lineInput),
-      manual_terms: manualTerms.prices.length ? manualTerms : undefined,
-    })
+    const prices = !canReadStaffOptions || gift || price_cents == null
+      ? basePrices
+      : [...basePrices, { row_key: previewKey, product_id: id, price_cents }]
+    const manualTerms = canReadStaffOptions && (prices.length > 0 || baseGiftDetails.length > 0)
+      ? {
+        ...baseRest,
+        reason: reason || base?.reason || manual.reason || '',
+        prices,
+        gifts: [],
+        ...(baseGiftDetails.length ? { gift_details: baseGiftDetails } : {}),
+      }
+      : undefined
+    let result
+    try {
+      result = await api('/quote', {
+        ...input({ forQuote: true, giftDetailsOverride: previewGiftDetails }),
+        request_id: newId(),
+        items: orderItemsInput(nextItems, businessTypeConfig),
+        manual_terms: manualTerms,
+      })
+    } catch (err) {
+      if (shippingAddressChanged(err)) {
+        reloadShippingAfterConflict()
+        throw new Error('收货地址已变化，请重新选择，或明确选择留空下单。已保留原选择，不会自动改用其他地址或回填客户档案地址。')
+      }
+      if (shippingAddressServiceUnavailable(err)) {
+        reloadShipping()
+        throw new Error(shippingAddressServiceUnavailableText())
+      }
+      throw err
+    }
     // row_key 是行的稳定身份：同一商品可同时有正常行和多条赠品行，不能按 product_id 猜。
     const preview = result.lines.find(line => line.row_key === previewKey)
       ?? result.lines.find(line => !line.row_key && Number(line.product_id) === id && !!line.gift === !!gift
@@ -548,20 +1031,27 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     return preview
   }
   function addLineFromDialog({ product: picked, quantity, unit_id, gift, business_type: businessType,
-    price_cents, freight_unit_cents: freightUnitCents, baseline_cents: baselineCents, reason }) {
+    price_cents, freight_unit_cents: freightUnitCents, baseline_cents: baselineCents, reason,
+    warehouse = '', storage_location = '', outbound_method = '' }) {
     const id = Number(picked.id)
     // 手改价按弹窗给的「该行试算默认价」基准判定（方案命中即方案价），不再拿所选单位档案价当基准：
     // 客户有方案价时把价格改回档案价，早先会被判成没改，调价被静默丢掉。
-    const manualCents = price_cents != null && price_cents !== baselineCents ? price_cents : null
+    const manualCents = canReadStaffOptions && canManual && price_cents != null && price_cents !== baselineCents ? price_cents : null
     const rowKey = newRowKey()
+    const candidate = buildSalesLineCandidate({
+      product: picked, quantity, unit_id, gift, business_type: businessType,
+      freight_unit_cents: freightUnitCents, warehouse, storage_location, outbound_method,
+      row_key: rowKey,
+    }, { canReadStaffOptions, ...businessTypeConfig })
+    const nextItems = [...items, candidate]
+    const quotedLines = quote?.lines ?? lastTrustedQuoteLinesRef.current
     change(() => {
-      setItems(previous => [...previous, {
-        product_id: id, product: picked, quantity, unit_id,
-        business_type: businessType || (gift ? '赠送' : '正常'),
-        freight_unit_cents: freightUnitCents ?? null, note: '', points: 0, row_key: rowKey,
-      }])
+      setItems(nextItems)
+      if (canReadStaffOptions) {
+        setGiftDetails(previous => invalidateGiftDetailsForItems(previous, items, nextItems, quotedLines, giftContextsRef.current, businessTypeConfig))
+      }
       // 赠品行不写 manual_terms，也不动同商品正常行已有的手改价。
-      if (gift) return
+      if (gift || !canReadStaffOptions) return
       // 弹窗确认时只有「手改过单价」才会带 price_cents；没带就只清这一行的调价记录，
       // 不沿用上一行的手改价，也不影响同商品其它行。
       const priceKey = manualPriceKey({ row_key: rowKey })
@@ -584,8 +1074,13 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   function removeLine(item) {
     // 只删除这一行自己的调价；同商品其它行（含赠品行）的价格不受影响。
     const priceKey = manualPriceKey(item)
+    const nextItems = items.filter(entry => entry !== item)
+    const quotedLines = quote?.lines ?? lastTrustedQuoteLinesRef.current
     change(() => {
-      setItems(previous => previous.filter(entry => entry !== item))
+      setItems(nextItems)
+      if (canReadStaffOptions) {
+        setGiftDetails(previous => invalidateGiftDetailsForItems(previous, items, nextItems, quotedLines, giftContextsRef.current, businessTypeConfig))
+      }
       setManual(previous => {
         if (!(priceKey in previous.prices)) return previous
         const { [priceKey]: dropped, ...prices } = previous.prices
@@ -594,38 +1089,115 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     })
   }
   async function submitOrder() {
-    if (discount.error || freightError) { setError(discount.error || freightError); return }
+    if (returnedPrivilegeReason || discount.error || freightError || outboundError) {
+      setError(returnedPrivilegeReason || discount.error || freightError || outboundError)
+      return
+    }
+    if (shippingBlockReason) { setError(shippingBlockReason); return }
     setBusy(true)
     setError('')
+    setSubmitNotice('')
     try {
       if (header.date !== todayDate()) {
         change(() => setHeader(previous => ({ ...previous, date: todayDate() })))
         throw new Error('已进入新的开单日期，正在重新试算，请稍后提交')
       }
-      if (delivery && !address.trim()) throw new Error('请填写本次订单的收货地址')
       if (!quoteReady) throw new Error('正在更新订单试算，请稍候')
+      if (needsGiftAssignment) throw new Error('请明确选择自动赠品的仓库、库位或出库方式，并确认归属')
       const submission = { ...input(), expected: quote,
         ...(draftRef.revision ? { draft: draftRef } : {}),
       }
-      const saved = canSubmitContract && !returned
-        ? await api('/sales-contracts', submission)
-        : await api(returned ? '/orders/' + returned.order.id + '/resubmit' : '/orders',
-          returned ? { return_revision: returned.order.return_revision, input: submission } : submission)
+      let saved
+      if (canSubmitContract && !returned) {
+        saved = await api('/sales-contracts', submission)
+      } else if (returned) {
+        saved = await api('/orders/' + encodeURIComponent(String(returned.order.id)) + '/resubmit', {
+          return_revision: returned.order.return_revision, input: submission,
+        })
+      } else {
+        saved = await api('/orders', submission)
+      }
       // 带草稿提交成功后，owner 草稿列表随本次提交一起变化，共享状态立即重取。
       if (draftRef.revision) onDraftChanged?.()
       onSaved(saved)
     } catch (err) {
-      if (canSubmitContract && !returned) {
+      if (shippingAddressChanged(err)) {
+        setQuote(null)
+        setQuoteResultKey('')
+        setQuoteStatus('idle')
+        setLineErrors([])
+        setShippingSubmitBlock('')
+        setError('收货地址已变化，请重新选择，或明确选择留空下单。已保留原选择，不会自动重试或改用客户档案地址。')
+        reloadShippingAfterConflict()
+        return
+      }
+      if (shippingWriteUnavailable(err)) {
+        setQuote(null)
+        setQuoteResultKey('')
+        setQuoteStatus('idle')
+        setLineErrors([])
+        setError('')
+        setShippingSubmitBlock(shippingWriteUnavailableText())
+        reloadShipping()
+        return
+      }
+      if (shippingAddressServiceUnavailable(err)) {
+        setQuote(null)
+        setQuoteResultKey('')
+        setQuoteStatus('idle')
+        setLineErrors([])
+        setError('')
+        setShippingSubmitBlock(shippingAddressServiceUnavailableText())
+        reloadShipping()
+        return
+      }
+      if (err?.body?.order) {
+        if (draftRef.revision) onDraftChanged?.()
+        onSaved(err.body)
+        return
+      }
+      const shippingError = shippingSubmissionErrorText(err)
+      if (shippingError) {
+        setQuote(null)
+        setQuoteResultKey('')
+        setQuoteStatus('error')
+        setLineErrors([])
+        setError(shippingError)
+        return
+      }
+      if (!returned) {
         try {
-          const existing = await api('/orders/' + requestId)
-          if (draftRef.revision) onDraftChanged?.()
-          onSaved(existing)
-          return
+          const existing = await api('/orders/' + encodeURIComponent(requestId))
+          if (existing?.order) {
+            if (draftRef.revision) onDraftChanged?.()
+            onSaved(existing)
+            return
+          }
         } catch { /* The order was not durably created; keep the original error below. */ }
+      }
+      if (returned && err?.status === 403) {
+        const base = String(err.message ?? '').trim().replace(/[。！!]+$/, '')
+        const suffix = /刷新/.test(base)
+          ? (/管理员/.test(base) ? '' : '，请联系有权限的管理员处理')
+          : (/管理员/.test(base) ? '，请刷新页面核对最新状态' : '，请刷新页面并联系有权限的管理员处理')
+        setLineErrors([])
+        setError((base || '当前账号无权重新提交此退回订单') + suffix + '。')
+        return
+      }
+      if (err.status === 409 && /搭赠归属/.test(err.message ?? '')) {
+        setRequestId(newId())
+        setQuoteRetry(value => value + 1)
+        setSubmitNotice(err.message)
+        return
       }
       if (err.message.includes('已变化')) {
         setRequestId(newId())
-        setError('订单资料已变化，正在自动更新价格与搭赠…')
+        setSubmitNotice('订单资料已变化，正在自动更新价格与搭赠…')
+        return
+      }
+      const localGuard = !err?.status && /正在更新订单试算|已进入新的开单日期/.test(err?.message ?? '')
+      if (!localGuard && (!err?.status || err.status >= 500)) {
+        setError('提交结果暂未确认，请先到订单列表或原单详情核对是否已生成订单，不要重复提交；已创建的合同不会重复新增。')
         return
       }
       setQuote(null)
@@ -636,18 +1208,28 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     finally { setBusy(false) }
   }
   async function saveDraft() {
-    if (discount.error || freightError) { setError(discount.error || freightError); return }
+    if (discount.error || freightError || outboundError) { setError(discount.error || freightError || outboundError); return }
     setBusy(true)
     setError('')
     setDraftSaved('')
     try {
+      const staleHistory = delivery && !shippingRow && (shipping.selection || shipping.invalidSelection)
+        ? shipping.historical : null
+      const draftHeader = {
+        ...headerInput(),
+        recipient: shippingBody.recipient || staleHistory?.recipient || '',
+        recipient_phone: shippingBody.recipient_phone
+          || staleHistory?.mobile || staleHistory?.phone || '',
+      }
       const saved = await api('/order-drafts/' + draftRef.id, { revision: draftRef.revision, draft: {
-        header: headerInput(),
+        header: draftHeader,
         customer_id: customer ? Number(customer.id) : null, customer_name: customer?.label ?? '',
-        address: delivery ? address : '', delivery_method: deliveryMethod || null,
+        address: delivery ? (shippingBody.address || staleHistory?.address || '') : '',
+        delivery_method: deliveryMethod || null,
+        shipping_selection: delivery ? normalizeShippingSelection(shipping.selection) : null,
         freight_mode: freightMode || null,
         logistics_company: delivery ? logisticsCompany.trim() || null : null, remark,
-          items: items.map(item => ({ ...salesItemInput(item),
+          items: items.map(item => ({ ...salesItemInput(item, businessTypeConfig),
             freight_unit_cents: item.freight_unit_cents ?? null,
             name: item.product.name, code: item.product.code, unit: salesUnitName(item.product, item.unit_id) })),
         manual_terms: manualInput(),
@@ -663,17 +1245,30 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     }
     finally { setBusy(false) }
   }
-  function updateLine(rowKey, patch) {
+  function updateLine(rowKey, rawPatch) {
     // 业务类型改成「赠送」行内就地更新：该行仍留在 items[]，后端按赠送处理，
     // 同一商品可以同时有正常行和赠品行；按 row_key 定位，不能按 product_id 一次改多行。
+    const patch = canReadStaffOptions
+      ? rawPatch
+      : Object.fromEntries(Object.entries(rawPatch).filter(([key]) => !['freightText', 'freight_unit_cents', 'business_type', 'warehouse', 'storage_location', 'outbound_method'].includes(key)))
+    if (Object.keys(patch).length === 0) return
     const target = items.find(item => item.row_key === rowKey)
+    const nextItems = items.map(item => item.row_key === rowKey ? editSalesLine(item, patch, businessTypeConfig) : item)
+    const quotedLines = quote?.lines ?? lastTrustedQuoteLinesRef.current
     change(() => {
-      setItems(previous =>
-        previous.map(item => item.row_key === rowKey ? editSalesLine(item, patch) : item))
-      // 同商品还有正常行时保留调价；只有全切成赠送后才清掉这条已无正常行承载的覆盖。
-      if (target && patch.business_type === '赠送') {
-        setManual(previous => manualPriceForGiftSwitch(previous, items, target))
+      setItems(nextItems)
+      if (canReadStaffOptions) {
+        setGiftDetails(previous => invalidateGiftDetailsForItems(previous, items, nextItems, quotedLines, giftContextsRef.current, businessTypeConfig))
       }
+      // 同商品还有正常行时保留调价；只有全切成赠送后才清掉这条已无正常行承载的覆盖。
+      if (canReadStaffOptions && target && patch.business_type === businessTypeConfig.giftType) {
+        setManual(previous => manualPriceForGiftSwitch(previous, items, target, businessTypeConfig))
+      }
+    })
+  }
+  function confirmClearProductOutbound(productId) {
+    change(() => {
+      setItems(previous => clearProductOutboundFields(previous, productId))
     })
   }
   return <div className="order-entry-lite">
@@ -694,11 +1289,22 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           {customerId ? <div><span className="muted">订货客户<span className="required-mark" aria-label="必填">*</span></span><p>{record?.name ?? (profile.error || null) ??
             (profile.value ? '智邦未返回该客户资料' : '正在读取客户资料…')}</p></div> :
           <CatalogSelect useResource={useResource} kind="customers" label="订货客户" required disabled={busy}
-            value={customer?.id ?? ''} onChange={selected => change(() => {
-              setCustomer(selected); setItems([]); setAddressEdit(null); setManual(blankTerms)
-            })} />}
+            value={customer?.id ?? ''} onChange={selected => {
+              resetShippingState()
+              change(() => {
+                lastTrustedQuoteLinesRef.current = null
+                giftContextsRef.current = new Map()
+                setCustomer(selected); setItems([]); setAddressEdit(null); setManual(blankTerms); setGiftDetails([])
+              })
+              setShippingReload(value => value + 1)
+            }} />}
           <label>交付方式<select value={deliveryMethod} disabled={!currentCustomer || busy}
-            onChange={e => change(() => setDeliveryMethod(e.target.value))}>
+            onChange={event => {
+              const next = event.target.value
+              resetShippingState()
+              change(() => setDeliveryMethod(next))
+              setShippingReload(value => value + 1)
+            }}>
             {Object.entries(deliveryMethods).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select></label>
           {canReadStaffOptions && delivery && <label>物流公司<select value={logisticsCompany} disabled={!currentCustomer || busy}
@@ -719,16 +1325,20 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
             <option value="">未选择</option>
             {freightModes.map(mode => <option key={mode} value={mode}>{mode}</option>)}
           </select></label>
-          {delivery && <>
-            <label>收货人<input maxLength={100} value={header.recipient} disabled={!currentCustomer || busy}
-              onChange={event => change(() => setHeader({ ...header, recipient: event.target.value }))} /></label>
-            <label>收货电话<input maxLength={50} value={header.recipient_phone} disabled={!currentCustomer || busy}
-              onChange={event => change(() => setHeader({ ...header, recipient_phone: event.target.value }))} /></label>
-            <label className="wide-field"><span>收货地址<span className="required-mark" aria-label="必填">*</span></span>
-              <input maxLength={200} required value={address}
-              disabled={!currentCustomer || busy} placeholder={loadingProfile ? '正在读取智邦客户地址…' : '填写本次订单的收货地址'}
-              onChange={e => change(() => setAddressEdit(e.target.value))} /></label>
-          </>}
+          {delivery && (selectedId ? <ShippingAddressPicker
+            addresses={shipping.addresses}
+            selection={shipping.selection}
+            status={shippingDisplayState}
+            loading={shipping.phase === 'loading'}
+            error={shipping.error}
+            disabled={busy}
+            busy={busy}
+            historical={shipping.historical}
+            writeEnabled={shipping.writeEnabled}
+            onSelect={chooseShippingAddress}
+            onClear={clearShippingSelection}
+            onRetry={retryShipping}
+          /> : <div className="wide-field muted">选择订货客户后可选择客户收货地址，也可留空下单。</div>)}
           {!customerId && profile.error && <div className="wide-field error" role="alert">
             客户详情读取失败。{profile.error} <button className="text-button" onClick={profile.refresh}>重试</button>
           </div>}
@@ -740,6 +1350,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         {unplacedLineErrors.length > 0 && <p className="inline-alert error" role="alert">{unplacedLineErrors.map(entry => entry.message).join('；')}</p>}
         {items.length === 0 ? <Empty text={currentCustomer ? '添加商品开始开单' : '先选择订货客户'} /> :
           <OrderLinesTable canReadStaffOptions={canReadStaffOptions} canManual={canManual} items={items} quote={quote} quoteReady={quoteReady} quoteStatus={quoteStatus} busy={busy}
+            normalBusinessType={businessTypeConfig.normalType} giftBusinessType={businessTypeConfig.giftType}
             lineErrorsByRow={lineErrorsByRow} lastGiftCount={rememberedGifts} expandedLines={expandedLines}
             businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
             onRetryBusinessTypes={() => {
@@ -747,13 +1358,30 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
               setBusinessTypeRefresh(value => value + 1)
             }}
             onToggleDetail={toggleLineDetail} onChangeLine={updateLine}
+            giftDetails={giftDetails}
+            customerConflicts={customerConflicts}
+            pendingClearProductId={pendingClearProductId}
+            onRequestClearProductOutbound={productId => setPendingClearProductId(productId)}
+            onConfirmClearProductOutbound={confirmClearProductOutbound}
+            onCancelClearProductOutbound={() => setPendingClearProductId(null)}
+            preservedOutboundNotice={preservedOutboundNotice}
+            onAssignGift={(rowKey, detail) => {
+              if (quote?.lines) {
+                const latestContexts = captureGiftLineContexts(quote.lines, items, businessTypeConfig)
+                if (latestContexts.has(rowKey)) giftContextsRef.current.set(rowKey, latestContexts.get(rowKey))
+              }
+              change(() => setGiftDetails(previous => upsertGiftDetail(previous, rowKey, detail)))
+            }}
+            onClearGift={rowKey => change(() => setGiftDetails(previous => previous.filter(entry => entry.row_key !== rowKey)))}
+            onClearAllGiftDetails={() => change(() => setGiftDetails([]))}
             onRemove={removeLine} />}
         <div className="picker line-picker">
           <button type="button" className="button add-line-button" disabled={!currentCustomer || busy || !!freightError}
             onClick={() => setPickerOpen(true)}><Icon name="plus" />添加商品</button>
         </div>
       </section>
-      {!canManual && previousTerms && <p className="inline-alert" role="status">此单包含手工调价或搭赠，请由有权限的员工继续处理。</p>}
+      {returnedPrivilegeReason && <p className="inline-alert error" role="alert">{returnedPrivilegeReason}</p>}
+      {!returnedPrivilegeReason && !canManual && previousHasManualPrice && <p className="inline-alert" role="status">此单包含手工调价或搭赠，请由有权限的员工继续处理。</p>}
       <section className="card">
         <label className="note order-entry-remark"><span>合同备注</span><textarea aria-label="订单备注" maxLength={200} rows={1} disabled={busy}
           className={remarkExpanded ? 'is-expanded' : undefined} onFocus={() => setRemarkExpanded(true)}
@@ -854,14 +1482,16 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
           onChange={next => change(() => setManual(next))} />}
         {(quoteStatus === 'waiting' || quoteStatus === 'loading') &&
           <p className="muted" role="status">正在根据当前开单内容更新价格与搭赠…</p>}
-        {!!lineErrorsByRow.size && <p className="error" role="status">商品明细中有 {lineErrorsByRow.size} 行需要处理，请查看对应行下方的提示。</p>}
+        {unpricedCount > 0 && <p className="error" role="status">商品明细中有 {unpricedCount} 行需要处理，请查看对应行下方的提示。</p>}
+        {customerConflicts.length > 0 && <p className="error" role="alert">有 {customerConflicts.length} 种商品的出库信息不一致，请在上方明细区确认清除后再重新试算，或联系业务员处理。</p>}
         {quoteReady && !invoiceReady && <p className="error" role="status">请选择本单票据类型及税率。</p>}
-        {error && <p className="error" role="alert">{error}</p>}
+        {(shippingSubmitBlock || error) && <p className="error" role="alert">{shippingSubmitBlock || error}</p>}
+        {submitNotice && <p className="error" role="alert">{submitNotice}</p>}
         {quoteStatus === 'error' && canQuote && <button type="button" className="button secondary" disabled={busy}
           onClick={() => change(() => setQuoteRetry(value => value + 1))}>重新试算</button>}
         {draftSaved && <p className="muted" role="status">{draftSaved}</p>}
         {freightError && <p className="error" role="status">{freightError}</p>}
-        {canDraft && <button className="button secondary" disabled={busy || !!discount.error || !!freightError || (!canManual && !!previousTerms) || (!customer && !remark.trim())}
+        {canDraft && <button className="button secondary" disabled={busy || !!discount.error || !!freightError || !!outboundError || !!returnedPrivilegeReason || (!canManual && previousHasManualPrice) || (!customer && !remark.trim())}
           onClick={saveDraft}>保存草稿</button>}
         <button className="button primary" disabled={!!submitReason} title={submitReason || undefined}
           onClick={submitOrder}>
@@ -874,14 +1504,15 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     <AddLineDialog canReadStaffOptions={canReadStaffOptions} open={pickerOpen} onClose={() => setPickerOpen(false)} onConfirm={addLineFromDialog}
       previewLine={previewLine} api={api} useResource={useResource} customerId={currentCustomer?.id}
       canManual={canManual}
+      normalBusinessType={businessTypeConfig.normalType} giftBusinessType={businessTypeConfig.giftType}
       businessTypeOptions={businessTypes.options} businessTypeStatus={businessTypes}
       defaultReason={manual.reason} disabled={busy || !currentCustomer} />
     </div>
   </div>
 }
 
-function approvalLabel(order, identity) {
-  if (order.contract_submitted) return '核对合同并完成审核'
+function approvalLabel(order, identity, shippingContractCreated = false) {
+  if (order.contract_submitted || shippingContractCreated) return '核对合同并完成审核'
   return identity.contract_submission_required ? '审核并提交智邦合同' : '审核通过'
 }
 
@@ -979,13 +1610,40 @@ function OrderList({ onOpen, refreshKey, identity }) {
         setReviewResult({ order, text: '订单已删除。' })
       } else {
         const result = await api('/orders/' + order.id + '/actions', 'approve')
-        setReviewResult({ order, text: result.order.zhibang_number
-          ? '审核通过，智邦合同 ' + result.order.zhibang_number + ' 已核对。' : '审核通过。' })
+        const meta = shippingStatusMeta(result, { staff: true })
+        const contractNumber = result?.order?.zhibang_number
+        const shippingText = meta.recognized && ['pending_verification', 'conflict', 'verified'].includes(meta.status)
+          ? meta.label + '。' : ''
+        setReviewResult({ order, text: shippingText
+          ? (contractNumber ? '审核通过，智邦合同 ' + contractNumber + '。' : '审核通过。') + shippingText
+          : (contractNumber ? '审核通过，智邦合同 ' + contractNumber + ' 已核对。' : '审核通过。') })
       }
     } catch (err) {
-      setReviewResult({ order, text: err.message, error: true })
+      setReviewResult({ order, text: shippingSubmissionErrorText(err) || err.message, error: true })
     } finally {
       resource.refresh()
+      setReviewing(current => ({ ...current, [order.id]: false }))
+    }
+  }
+  async function reconcileShipping(row) {
+    const order = row?.order
+    const payload = shippingReconcileInput(row)
+    if (!order?.id || !payload) {
+      setReviewResult({ order: order ?? { number: '' },
+        text: shippingReconcileErrorText({ body: { code: 'no_shipping_progress' } }), error: true })
+      return
+    }
+    setReviewing(current => ({ ...current, [order.id]: true }))
+    setReviewResult(null)
+    try {
+      const result = await api(shippingReconcilePath(order.id), payload)
+      setReviewResult({ order: result?.order ?? order,
+        text: shippingReconcileResultText(result, { staff: true }), error: false })
+      resource.refresh()
+    } catch (err) {
+      setReviewResult({ order, text: shippingReconcileErrorText(err), error: true })
+      if (err?.code === 'shipping_progress_changed') resource.refresh()
+    } finally {
       setReviewing(current => ({ ...current, [order.id]: false }))
     }
   }
@@ -1077,9 +1735,14 @@ function OrderList({ onOpen, refreshKey, identity }) {
       !rows?.length ? <Empty text={rows ? '暂无符合条件的记录，可调整日期区间或清空筛选条件' : '正在加载…'} /> :
       <div className="table-scroll orders-scroll" role="region" aria-label="订单查询结果" tabIndex={0}>
         <table className="orders-table"><thead><tr><th scope="col" className="order-expand-cell" aria-label="展开商品"></th><th scope="col">订单号</th><th scope="col">客户</th><th scope="col">日期</th>
-          <th scope="col" className="numeric">金额</th>{staff && <th scope="col" className="numeric">总返利<InfoTip label="总返利口径">取订单快照：待审核为预计，已审核为确认，退回或取消仅留痕；不代表已付款。订单金额不含运费。</InfoTip></th>}<th scope="col">搭赠</th><th scope="col">状态</th>{staff && <th scope="col">智邦合同</th>}
+          <th scope="col" className="numeric">金额</th>{staff && <th scope="col" className="numeric">总返利<InfoTip label="总返利口径">取订单快照：待审核为预计，已审核为确认，退回或取消仅留痕；不代表已付款。订单金额不含运费。</InfoTip></th>}<th scope="col">搭赠</th><th scope="col">状态</th><th scope="col">收货地址</th>{staff && <th scope="col">智邦合同</th>}
           <th scope="col">操作</th></tr></thead>
-          <tbody>{rows.map(({ order, snapshot, can_review, can_delete }) => <Fragment key={order.id}>
+          <tbody>{rows.map(row => {
+            const { order, snapshot, can_review, can_delete } = row
+            const shippingMeta = shippingStatusMeta(row, { staff })
+            const shippingContractCreated = ['pending_verification', 'conflict'].includes(shippingMeta.status)
+            const reconcilePayload = shippingReconcileInput(row)
+            return <Fragment key={order.id}>
             <tr className="order-summary-row" onClick={event => { if (shouldToggleOrderRow(event.target)) toggleExpanded(order.id) }}>
             <td className="order-expand-cell"><button type="button" className="icon-button order-expand-button"
               aria-expanded={expandedId === order.id} aria-controls={'order-inline-' + order.id}
@@ -1091,6 +1754,11 @@ function OrderList({ onOpen, refreshKey, identity }) {
             {staff && <td className="numeric" title={rebateSnapshotLabel(order.state)}>{snapshotMoney(snapshot.rebate_cents)}</td>}
             <td>{snapshot.lines?.some(line => line.gift) ? '有' : '—'}</td>
             <td><Badge state={order.state} /></td>
+            <td><ShippingStatusText meta={shippingMeta} />
+              {shippingMeta.canReconcile && reconcilePayload && <button type="button"
+                className="text-button shipping-reconcile-inline" disabled={reviewing[order.id]}
+                onClick={() => reconcileShipping(row)}>{reviewing[order.id] ? '核对中…' : '只读核对'}</button>}
+            </td>
             {staff && <td>{order.zhibang_number ?? (order.contract_submitted
               ? <Tooltip content="已提交智邦合同，回查结果暂未确认，可在订单详情中重新回查。" align="end">
                 <span className="contract-flag" tabIndex={0}>写入结果待确认</span>
@@ -1099,15 +1767,15 @@ function OrderList({ onOpen, refreshKey, identity }) {
             <td data-order-action><div className="order-row-actions">
               {staff && can_review && order.state === 'pending' &&
                 <button className="button primary" disabled={reviewing[order.id] || Boolean(blocked)}
-                  onClick={() => act(order)}>{reviewing[order.id] ? '处理中…' : approvalLabel(order, identity)}</button>}
+                  onClick={() => act(order)}>{reviewing[order.id] ? '处理中…' : approvalLabel(order, identity, shippingContractCreated)}</button>}
               <button className="button secondary" onClick={() => onOpen(order.id)}>详情</button>
-              {can_delete && <button className="text-button danger-text" disabled={reviewing[order.id]}
+              {can_delete && !shippingContractCreated && <button className="text-button danger-text" disabled={reviewing[order.id]}
                 onClick={() => act(order, true)}>删除订单</button>}
             </div></td>
           </tr>
           <tr id={'order-inline-' + order.id} hidden={expandedId !== order.id} className="order-inline-row">
-            <td colSpan={staff ? 10 : 8}>{expandedId === order.id && <OrderSnapshotLines snapshot={snapshot} staff={staff} />}</td>
-          </tr></Fragment>)}</tbody></table>
+            <td colSpan={staff ? 10 : 8}>{expandedId === order.id && <OrderSnapshotLines snapshot={snapshot} />}</td>
+          </tr></Fragment>})}</tbody></table>
       </div>}
   </section>
 }
@@ -1228,9 +1896,11 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd, retryRevision
   </section>
 }
 
-function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = false, onClose }) {
+export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = false, onClose }) {
   const rebateTypes = useResource(identity.staff ? '/rebate-types' : null).value ?? []
-  const { value, error, refresh } = useResource('/orders/' + id)
+  const { value: loadedValue, error, refresh } = useResource('/orders/' + id)
+  const [shippingView, setShippingView] = useState(null)
+  const [reconciling, setReconciling] = useState(false)
   const [errorAction, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [preview, setPreview] = useState(null)
@@ -1238,9 +1908,15 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
   const [contract, setContract] = useState('')
   const [notice, setNotice] = useState('')
   const [fulfillmentRefresh, setFulfillmentRefresh] = useState(0)
+  const value = shippingView ?? loadedValue
+  useEffect(() => {
+    setShippingView(null)
+    setReconciling(false)
+  }, [id])
   async function perform(suffix, body, success) {
     setError('')
     setNotice('')
+    setShippingView(null)
     if (suffix === 'contract-lookup') setLookup(null)
     setBusy(true)
     try {
@@ -1256,7 +1932,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
         setNotice(success)
       }
     } catch (e) {
-      setError(e.message)
+      setError(shippingSubmissionErrorText(e) || e.message)
       if (['actions', 'contract-submit'].includes(suffix)) refresh()
     }
     finally { setBusy(false) }
@@ -1282,6 +1958,41 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
     </>
   }
   const { order, snapshot, can_edit, can_review, can_manage_contract, can_delete } = value
+  const businessTypeConfig = resolveBusinessTypeConfig(identity)
+  const returnedBlocked = order.state === 'returned' && can_edit && isReturnedPrivilegeBlocked(value, {
+    canReadStaffOptions: Boolean(identity.staff),
+    canManual: Boolean(identity.can_use_manual_terms),
+    ...businessTypeConfig,
+  })
+  const shippingMeta = shippingStatusMeta(value, { staff: identity.staff })
+  const shippingContractCreated = ['pending_verification', 'conflict'].includes(shippingMeta.status)
+  const canDeleteOrder = can_delete && !shippingContractCreated
+  async function reconcileShipping() {
+    if (reconciling) return
+    const payload = shippingReconcileInput(value)
+    if (!payload) {
+      setError(shippingReconcileErrorText({ body: { code: 'no_shipping_progress' } }))
+      return
+    }
+    setError('')
+    setNotice('')
+    setReconciling(true)
+    try {
+      const updated = await api(shippingReconcilePath(id), payload)
+      if (updated?.order && updated?.snapshot) setShippingView(updated)
+      else {
+        setShippingView(null)
+        refresh()
+      }
+      setNotice(shippingReconcileResultText(updated, { staff: identity.staff }))
+    } catch (err) {
+      setError(shippingReconcileErrorText(err))
+      if (err?.code === 'shipping_progress_changed') {
+        setShippingView(null)
+        refresh()
+      }
+    } finally { setReconciling(false) }
+  }
   async function removeOrder() {
     if (!window.confirm('删除这张待审核订单？')) return
     setError('')
@@ -1299,19 +2010,32 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
     <button className="button secondary" onClick={dialog ? onClose : onBack}>返回列表</button>
     {order.state === 'pending' && can_review && <>
       <button className="button primary" disabled={busy || Boolean(approvalBlock(identity))}
-        onClick={() => perform('actions', 'approve', identity.contract_submission_required ? '订单已审核，智邦合同已提交并核对。' : '订单已审核。')}>
-        {approvalLabel(order, identity)}
+        onClick={() => perform('actions', 'approve', shippingContractCreated
+          ? '订单已审核，原智邦合同状态已刷新。'
+          : (identity.contract_submission_required ? '订单已审核，智邦合同已提交；收货地址状态以页面显示为准。' : '订单已审核。'))}>
+        {approvalLabel(order, identity, shippingContractCreated)}
       </button>
-      {!order.contract_submitted && <button className="button secondary" disabled={busy} onClick={() => perform('actions', 'return', '订单已退回。')}>退回</button>}
+      {!order.contract_submitted && !shippingContractCreated && <button className="button secondary" disabled={busy} onClick={() => perform('actions', 'return', '订单已退回。')}>退回</button>}
       {approvalBlock(identity) && <p className="inline-alert">{approvalBlock(identity)}</p>}
     </>}
-    {order.state === 'returned' && can_edit && onEditReturned && <button className="button primary" disabled={busy}
-      onClick={() => onEditReturned(value)}>修改后重新提交</button>}
+    {order.state === 'returned' && can_edit && onEditReturned && <button className="button primary"
+      disabled={busy || returnedBlocked}
+      title={returnedBlocked ? RETURNED_PRIVILEGE_BLOCKED_MESSAGE : undefined}
+      onClick={() => {
+        if (returnedBlocked) {
+          setError(RETURNED_PRIVILEGE_BLOCKED_MESSAGE)
+          return
+        }
+        onEditReturned(value)
+      }}>修改后重新提交</button>}
     {onRepeat && <button className="button secondary" disabled={busy} onClick={() => onRepeat(value)}>{identity.staff ? '复制开单' : '再次订购'}</button>}
-    {can_delete && <button type="button" className="text-button danger-text" disabled={busy} onClick={removeOrder}>删除订单</button>}
-    {order.state === 'returned' && (can_edit || can_review) && <button className="button secondary" disabled={busy}
+    {canDeleteOrder && <button type="button" className="text-button danger-text" disabled={busy} onClick={removeOrder}>删除订单</button>}
+    {order.state === 'returned' && !shippingContractCreated && (can_edit || can_review) && <button className="button secondary" disabled={busy}
       onClick={() => { if (window.confirm('取消这张订单？')) perform('actions', 'cancel', '订单已取消。') }}>取消订单</button>}
   </div>
+  const returnedBlockedAlert = returnedBlocked && !errorAction
+    ? <p className="inline-alert error" role="alert">{RETURNED_PRIVILEGE_BLOCKED_MESSAGE}</p>
+    : null
   const noticeLine = (errorAction || notice) && <p className={'inline-alert ' + (errorAction ? 'error' : 'success')} role={errorAction ? 'alert' : 'status'}>{errorAction || notice}</p>
   // 摘要区分组展示：空组不渲染，智邦合同状态归一为 number / uncertain / pending。
   const hasDeliveryInfo = Boolean(snapshot.header.recipient || snapshot.header.recipient_phone
@@ -1322,12 +2046,14 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
     ? <div className="order-dialog-subhead">
         <h2>{snapshot.customer_name}</h2>
         <small className="muted">共 {snapshot.lines.length} 行商品</small>
-        {snapshot.manual_terms && <span className="badge pending">手工调整</span>}
+        {identity.staff && snapshot.manual_terms && <span className="badge pending">手工调整</span>}
       </div>
     : <div className="card-title spread"><div><h2>{snapshot.customer_name}</h2><small className="break-word">{order.number}</small></div>
         <Badge state={order.state} /></div>
   const summarySection = <section className={dialog ? 'order-dialog-section' : 'card'}>
     {summaryHead}
+      <ShippingStatusPanel meta={shippingMeta} orderNumber={order.number}
+        busy={reconciling} disabled={busy} onReconcile={reconcileShipping} />
       <div className="detail-groups">
         <section className="detail-group">
           <h3 className="detail-group-title">单据信息</h3>
@@ -1390,7 +2116,6 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
         <table><thead><tr><th scope="col">商品</th><th scope="col">型号</th><th scope="col">类型</th>
           <th scope="col">业务类型</th>
           <th scope="col" className="numeric">数量</th>
-          {identity.staff && <th scope="col" className="numeric">常用换算</th>}
           <th scope="col" className="numeric">成交单价</th><th scope="col" className="numeric">整单优惠</th>
           <th scope="col" className="numeric">行应收</th>
           {(snapshot.freight_cents ?? 0) > 0 && <th scope="col" className="numeric">行运费</th>}
@@ -1399,13 +2124,12 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
         <tbody>{snapshot.lines.map((line, index) => <tr key={index}><td><strong>{line.name}</strong><small>{line.code}</small></td>
           <td>{line.model || '—'}</td>
           <td>{line.gift ? <span className="badge approved">{giftOriginLabel(line)}</span> : '销售'}</td>
-          <td>{snapshotLineBusinessType(line)}</td>
+          <td>{identity.staff ? snapshotLineBusinessType(line, businessTypeConfig) : '—'}</td>
           <td className="numeric">{line.quantity} {line.unit}</td>
-          {identity.staff && <td className="numeric">{snapshotConversion(line)}</td>}
           <td className="numeric">{yuan(line.price_cents)}</td><td className="numeric">{yuan(line.discount_cents)}</td>
           <td className="numeric">{yuan(line.price_cents * line.quantity - line.discount_cents)}</td>
           {(snapshot.freight_cents ?? 0) > 0 && <td className="numeric">{yuan(line.freight_cents ?? 0)}</td>}
-          <td>{line.note || '—'}</td><td>{line.points || 0}</td>
+          <td>{line.line_origin === 'rule_gift' && line.policy === '搭赠' && line.note === '搭赠｜搭赠' ? '搭赠' : line.note || '—'}</td><td>{line.points || 0}</td>
           {identity.staff && <td>{line.policy ?? '—'}</td>}</tr>)}</tbody></table></div>
       {order.remark && <p className="inline-alert">备注 · {order.remark}</p>}
       {identity.staff && value.events?.length > 0 && <details className="order-events">
@@ -1416,18 +2140,27 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
       </details>}
       {identity.staff && snapshot.manual_terms && <p className="inline-alert">手工调价／手工赠送审批原因 · {snapshot.manual_terms.reason}</p>}
       {!dialog && actions}
+      {!dialog && returnedBlockedAlert}
       {!dialog && noticeLine}
     </section>
-  const contractSection = order.state === 'approved' && identity.staff ? <section className={dialog ? 'order-dialog-section' : 'card'}>
+  const contractSection = order.state === 'pending' && identity.staff && can_manage_contract && identity.can_lookup_contract ? <section className={dialog ? 'order-dialog-section' : 'card'}>
+    <button className="button secondary" disabled={busy} onClick={() => perform('contract-lookup')}>核对原合同</button>
+    <p className="muted">只查询合同，不会提交或批准订单。结果不明时请联系财务，不要重新开单。</p>
+    {lookup && <p className="inline-alert" role="status">{lookup.status === 'found'
+      ? `查到同号候选合同 ${lookup.number}，尚未证明由本单创建，请财务核对。`
+      : lookup.status === 'not_found' ? '未查到同号合同，不能据此重发。' : '无法确认合同归属，请财务核对原单。'}</p>}
+  </section> : order.state === 'approved' && identity.staff ? <section className={dialog ? 'order-dialog-section' : 'card'}>
     <div className="card-title spread"><h2>智邦合同</h2>
       <InfoTip label="合同字段预览说明">字段预览展示将要提交到智邦的合同报文，可先核对客户、商品明细与返利口径再提交。</InfoTip></div>
       {can_manage_contract && !order.zhibang_number && approvalBlock(identity) &&
         <p className="inline-alert">{approvalBlock(identity)}</p>}
+      {shippingContractCreated && !order.zhibang_number &&
+        <p className="inline-alert">收货地址状态显示智邦合同已创建，请先回查或人工关联原合同，不要重复提交新增。</p>}
       <div className="detail-actions"><button className="button secondary" disabled={busy}
         onClick={() => preview ? setPreview(null) : perform('contract-preview')}>{preview ? '收起字段预览' : '查看字段预览'}</button>
         {identity.can_lookup_contract && <button className="button secondary" disabled={busy}
           onClick={() => perform('contract-lookup')}>回查智邦合同</button>}
-        {identity.can_submit_contract && can_manage_contract && !order.zhibang_number && <button className="button primary" disabled={busy}
+        {identity.can_submit_contract && can_manage_contract && !order.zhibang_number && !(shippingContractCreated && !order.contract_submitted) && <button className="button primary" disabled={busy}
           onClick={() => {
             if (order.contract_submitted || window.confirm('将这张订单提交为智邦销售合同？')) {
               perform('contract-submit', {}, '已在智邦读回合同并核对订单明细。')
@@ -1439,8 +2172,9 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
           placeholder="输入已核对的智邦合同编号" onChange={e => setContract(e.target.value)} />
           <button className="button primary" disabled={busy}>人工关联</button></form>}
       </div>
+      {!order.zhibang_number && <p className="muted">智邦待审批时请等待审批结束，再从原入口核对。审批状态无法确认或合同内容已变化时，请联系管理员核对原合同，不要重新开单。</p>}
       {lookup && <p className="inline-alert" role="status">{{
-        found: `已找到合同 ${lookup.number}（内部 ID ${lookup.id}），请核对合同明细。`,
+        found: lookup.ownership === 'linked' ? `已关联 ${lookup.number}（内部 ID ${lookup.id}）。` : `查到同号候选合同 ${lookup.number}，请财务核对归属。`,
         not_found: '当前智邦账号未查到编号完全一致的合同。',
         ambiguous: '查到多份同编号合同，请到智邦人工核对。',
         customer_mismatch: '合同客户名称与订单快照不同，请到智邦人工核对。',
@@ -1451,21 +2185,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
         {preview.contract_write_notes?.length > 0 && <div className="inline-alert">
           {preview.contract_write_notes.map((note, index) => <p key={index}>{note}</p>)}
         </div>}
-        {Array.isArray(preview.detail_status) && preview.detail_status.length > 0 && <table className="detail-status">
-          <thead><tr><th>商品</th><th>业务类型</th><th>数量</th><th>单价</th><th>金额</th><th>运费</th><th>返利</th><th>智邦明细字段</th></tr></thead>
-          <tbody>{preview.detail_status.map((line, index) => <tr key={index}>
-            <td>{line.product}{line.gift ? <span className="badge pending">{line.gift_origin === 'manual' ? '手工赠送' : '搭赠'}</span> : null}</td>
-            <td>{line.business_type}</td>
-            <td className="numeric">{line.quantity}</td>
-            <td className="numeric">{yuan(line.price_cents)}</td>
-            <td className="numeric">{yuan(line.amount_cents)}</td>
-            <td className="numeric">{yuan(line.freight_cents)}</td>
-            <td className="numeric">{line.rebate_cents == null ? '—' : yuan(line.rebate_cents)}</td>
-            <td>{line.fields.map((field, fieldIndex) => <span key={fieldIndex}
-              className={`badge ${contractFieldStatusClass(field.status)}`}
-              title={field.field}>{field.label} {field.value} {field.status}</span>)}</td>
-          </tr>)}</tbody>
-        </table>}
+        <ContractPreviewTable lines={preview.detail_status} />
         <pre>{JSON.stringify(preview.contract, null, 2)}</pre>
         <small>{preview.pending_verification.join('；')}</small>
       </div>}
@@ -1480,6 +2200,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
       {fulfillmentSection}
     </div>
     <footer className="order-dialog-foot">
+      {returnedBlockedAlert}
       {noticeLine}
       {actions}
     </footer>
@@ -1491,7 +2212,7 @@ function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = 
   </div>
 }
 
-function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat }) {
+export function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat }) {
   const ref = useRef(null)
   const closeRef = useRef(onClose)
   const finished = useRef(false)
@@ -1523,7 +2244,11 @@ function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat }) {
   }
   return <dialog className="order-dialog" ref={ref} aria-labelledby="order-dialog-title" closedby="any">
     <OrderDetail id={id} identity={identity} dialog onClose={requestClose} onBack={requestClose}
-      onEditReturned={onEditReturned && (order => { requestClose(); onEditReturned(order) })}
+      onEditReturned={onEditReturned && (order => {
+        if (!canOpenReturnedEditor(order, identity)) return
+        requestClose()
+        onEditReturned(order)
+      })}
       onRepeat={onRepeat && (order => { requestClose(); onRepeat(order) })} />
   </dialog>
 }
@@ -1776,11 +2501,14 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
 
   const editorMode = returned ? 'returned' : repeated ? 'repeated' : draft ? 'draft' : pageKey === 'new' ? 'new' : null
   const orderContextActive = Boolean(returned || repeated || draft)
+  const businessTypeConfig = resolveBusinessTypeConfig(identity)
   const commonEditor = {
     canManual: identity.can_use_manual_terms,
     canReadStaffOptions: Boolean(identity.staff),
     canSubmitContract: identity.can_submit_contract,
     username: identity.username,
+    normalBusinessType: businessTypeConfig.normalType,
+    giftBusinessType: businessTypeConfig.giftType,
     onDraftChanged: ownerDrafts.refresh,
     onDirtyChange: setOrderDirty,
   }
@@ -1864,7 +2592,14 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
               setOrderDirty(false); leaveOrderContext(); setPage('orders'); setOrderId(saved.order.id)
             }} />}
           {orderId && !returned && !repeated && !draft && <OrderDialog key={orderId} id={orderId} identity={identity}
-            onEditReturned={identity.can_open_order ? order => { setOrderId(null); setReturned(order) } : undefined}
+            onEditReturned={identity.can_open_order ? order => {
+              if (!canOpenReturnedEditor(order, identity)) {
+                setNotice(RETURNED_PRIVILEGE_BLOCKED_MESSAGE)
+                return
+              }
+              setOrderId(null)
+              setReturned(order)
+            } : undefined}
             onRepeat={identity.can_open_order ? order => { setOrderId(null); setRepeated(order) } : undefined}
             onClose={() => { setOrderId(null); setReportRefresh(value => value + 1) }} />}
           {!orderContextActive && pageKey === 'orders' && <OrderList onOpen={open} refreshKey={reportRefresh} identity={identity} />}

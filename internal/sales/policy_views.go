@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-const policyRebateQuery = `SELECT r.id,r.scope,r.category,r.customer_id,r.product_id,r.unit_id,r.type_id,t.name AS type_name,
+const policyRebateQuery = `SELECT r.id,r.scope,r.category,r.customer_id,r.product_id,r.type_id,t.name AS type_name,
  r.rate_bps,r.per_unit_cents,r.enabled,r.starts_on,r.ends_on,r.version,r.source,r.updated_by,r.updated_at
  FROM rebate_rules r LEFT JOIN rebate_types t ON t.id=r.type_id `
 const policyGiftQuery = `SELECT id,scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,ends_on,
@@ -46,7 +46,7 @@ func policyTiers(row Object) ([]Object, error) {
 	delete(row, "tiers_json")
 	result := make([]Object, len(tiers))
 	for index, tier := range tiers {
-		value := Object{"buy_quantity": tier.BuyQuantity, "gift_product_id": tier.GiftProductID, "gift_quantity": tier.GiftQuantity, "label": tier.Label, "repeat": tier.Repeat, "max_uses": tier.MaxUses, "buy_unit_id": tier.BuyUnitID, "gift_unit_id": tier.GiftUnitID}
+		value := Object{"buy_quantity": tier.BuyQuantity, "gift_product_id": tier.GiftProductID, "gift_quantity": tier.GiftQuantity, "label": tier.Label, "repeat": tier.Repeat, "max_uses": tier.MaxUses}
 		if tier.Split != nil {
 			value["split"] = tier.Split
 		}
@@ -115,7 +115,7 @@ func (service *policyService) saveGift(writer http.ResponseWriter, req *http.Req
 	if err := policyCheckGift(&rule); err != nil {
 		return err
 	}
-	var source *catalogSource
+	var source *policyOptionSnapshot
 	if policyGiftHasSplit(rule) && rule.Enabled {
 		if catalog, ok := service.app.Catalog.(*catalogService); ok {
 			var err error
@@ -145,8 +145,14 @@ func (service *policyService) saveGift(writer http.ResponseWriter, req *http.Req
 	defer releaseSource()
 	var row Object
 	err := service.write(req.Context(), func(db policyDB) error {
+		if err := source.verify(); err != nil {
+			return err
+		}
 		var err error
 		row, err = policyStoreGift(req.Context(), db, rule, user.Username)
+		if err == nil {
+			err = source.verify()
+		}
 		return err
 	})
 	releaseSource()

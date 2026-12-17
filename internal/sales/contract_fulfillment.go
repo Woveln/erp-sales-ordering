@@ -328,6 +328,9 @@ func (service *contractService) store(ctx context.Context, id string, input cont
 	} else if issue != nil || !attach {
 		return Conflict("请先核实人工登记合同的内部 ID")
 	} else {
+		if err = ensureNoOpenContractClaim(ctx, tx, id, false); err != nil {
+			return err
+		}
 		var duplicate bool
 		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM contract_exports WHERE zhibang_id=?)", input.ID).Scan(&duplicate); err != nil {
 			return err

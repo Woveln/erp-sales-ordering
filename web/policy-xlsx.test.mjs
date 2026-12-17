@@ -11,6 +11,7 @@ import { withMissingBrowserApis } from './browser-capabilities.helper.mjs'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import * as batchApi from './src/policy-import-batch.js'
+import { isPolicySchemaConflict, policySchemaConflictMessage } from './src/policy-schema.js'
 
 const actor = '模拟管理员'
 const identity = { username: actor, can_manage_rules: true }
@@ -202,7 +203,7 @@ function importHarness(api, onImported = async () => {}, initiallyOpen = true) {
     return { open, selectFile, previewFile, confirmFile, checkBatch, retryBatch, setOverwrite, resetDialog,
       downloadCombinedTemplate, refreshRules, refreshFailed, run, file, review, batch, receipt, receiptExcel, feedback, sourceReady, ready, busy }
   }; ReviewedPolicyImport`, {
-    ...batchApi, TextEncoder, console,
+    ...batchApi, isPolicySchemaConflict, policySchemaConflictMessage, TextEncoder, console,
     maxFileBytes: policyCsvMaxBytes, importKinds: {}, combinedConfig: { countUnit: '项' },
     combinedReviewRows: () => [], downloadTemplate: () => {},
     useId: () => 'test-import', useEffect: () => {}, useMemo: calculate => calculate(),
@@ -285,6 +286,42 @@ test('actual import component resets old preview on reselection and keeps one ba
     assert.equal(reads, 2)
     assert.equal(confirms, 1)
     assert.equal(storage.size, 0)
+  } finally {
+    delete globalThis.sessionStorage
+  }
+})
+
+test('actual import component clears new batch on schema-conflict 409 without retrying and keeps file/review', async () => {
+  const storage = new Map()
+  globalThis.sessionStorage = {
+    getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key),
+  }
+  let confirms = 0, reads = 0
+  try {
+    const render = importHarness(async (path, body) => {
+      if (path.endsWith('/parse-xlsx')) return { csv: exampleCsv }
+      if (path.endsWith('/preview')) return examplePreview({ actor, overwrite: body.overwrite })
+      if (path.endsWith('/confirm')) {
+        confirms++
+        throw Object.assign(new Error('政策配置已升级，请刷新页面后重试'), {
+          status: 409,
+          body: { error: '政策配置已升级，请刷新页面后重试' },
+        })
+      }
+      assert.fail(`unexpected API call: ${path}`)
+    }, async () => { reads++ })
+    render().selectFile(file('旧页.xlsx'))
+    render().setOverwrite(true)
+    await render().previewFile()
+    assert.equal(render().ready, true)
+    await render().confirmFile()
+    assert.equal(confirms, 1)
+    assert.equal(reads, 0)
+    assert.equal(render().batch, null)
+    assert.equal(storage.size, 0)
+    assert.equal(render().file.name, '旧页.xlsx')
+    assert.equal(render().review.csv, exampleCsv)
+    assert.match(render().feedback, /政策配置已升级.*刷新页面/)
   } finally {
     delete globalThis.sessionStorage
   }

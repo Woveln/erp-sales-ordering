@@ -20,6 +20,12 @@ func (input *orderInput) prepare() error {
 	if input.Items == nil || !slices.Contains([]string{"", "delivery", "pickup"}, input.Delivery) || !slices.Contains([]string{"rate", "amount"}, input.Header.DiscountMode) || !slices.Contains([]string{"immediate", "deferred"}, input.Header.InvoicePlan) {
 		return Fail(422, "订单格式无效")
 	}
+	if input.Delivery == "pickup" {
+		input.ShippingSelection = shippingSelectionField{}
+		input.Address = ""
+		input.Header.Recipient = ""
+		input.Header.RecipientPhone = ""
+	}
 	if input.Draft != nil {
 		if !uuidPattern.MatchString(input.Draft.ID) || !uuidPattern.MatchString(input.Draft.Revision) {
 			return Fail(422, "草稿编号无效")
@@ -61,18 +67,8 @@ func (app *App) quote(writer http.ResponseWriter, req *http.Request, user Identi
 		}
 	}
 	visible := viewerSnapshot(snapshot, user)
-	app.Contract.AttachDetail(visible)
-	if !user.Staff() {
-		for _, line := range Objects(visible["lines"]) {
-			detail := Obj(line["contract_detail"])
-			delete(detail, "business_type")
-			if detail["mapped"] != nil {
-				keys := []string{}
-				if Decode([]byte(jsonText(detail["mapped"])), &keys) == nil {
-					detail["mapped"] = slices.DeleteFunc(keys, func(key string) bool { return key == "base_quantity" })
-				}
-			}
-		}
+	if user.Staff() {
+		app.Contract.AttachDetail(visible)
 	}
 	return JSON(writer, 200, visible)
 }
@@ -82,12 +78,23 @@ func (app *App) confirmed(ctx context.Context, user Identity, input orderInput, 
 	if err != nil {
 		return nil, err
 	}
+	if user.Staff() && input.Terms != nil && len(input.Terms.GiftDetails) > 0 {
+		kept := Objects(Obj(snapshot["manual_terms"])["gift_details"])
+		if len(kept) != len(input.Terms.GiftDetails) {
+			return nil, Conflict("搭赠归属已变化或已失效，请重新试算并确认后再提交")
+		}
+	}
 	if problems := Objects(snapshot["line_errors"]); len(problems) > 0 {
 		message := fmt.Sprintf("有 %d 行明细无法计价，请先修复后再提交", len(problems))
 		if len(problems) == 1 {
 			message = Str(problems[0]["message"])
 		}
 		return nil, &APIError{Status: 400, Message: message, LineErrors: problems}
+	}
+	for _, line := range Objects(snapshot["lines"]) {
+		if line["requires_gift_assignment"] == true {
+			return nil, Bad("同一商品存在不同仓库、货位或出库方式，请明确选择搭赠行归属后再提交")
+		}
 	}
 	if err = checkRemark(snapshot, input.Remark); err != nil {
 		return nil, err
@@ -156,6 +163,62 @@ func existingOrder(ctx context.Context, db orderReader, id, body string, user Id
 	return ReadOrder(ctx, db, id, user)
 }
 
+type preparedDirect struct {
+	intent   FrozenIntent
+	request  ContractEnvelopeRequest
+	boundary LeaseBoundary
+}
+
+type preparedDirectKey struct{}
+
+func (app *App) prepareDirect(ctx context.Context, service *contractService, user Identity, input orderInput, snapshot Object) (*preparedDirect, error) {
+	day := LocalTime().Format("20060102")
+	var sequence int64
+	if err := app.DB.QueryRowContext(ctx, "SELECT COALESCE((SELECT last_seq FROM order_number_counters WHERE day=?),0)", day).Scan(&sequence); err != nil {
+		return nil, err
+	}
+	for range 1000 {
+		sequence++
+		number := fmt.Sprintf("%s%s-%04d", app.Prefix, day, sequence)
+		var taken bool
+		if err := app.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM orders WHERE number=?)", number).Scan(&taken); err != nil {
+			return nil, err
+		}
+		if taken {
+			continue
+		}
+		order := Object{"id": input.RequestID, "number": number, "customer_id": input.CustomerID, "snapshot": snapshot, "remark": input.Remark, "total_cents": snapshot["total_cents"], "return_revision": int64(0)}
+		payload, err := service.payload(ctx, order)
+		if err != nil {
+			return nil, err
+		}
+		intent, request, err := service.buildFrozenIntent(ctx, order, payload, ContractEntryDirectCreate, 1, 0)
+		if err != nil {
+			return nil, err
+		}
+		if err = ValidateFrozenIntentInvariants(intent); err != nil {
+			return nil, err
+		}
+		if err = verifyContractOrderAmountConsistency(order, snapshot, &intent); err != nil {
+			return nil, err
+		}
+		decision := EvaluateContractPreflight(service.capabilityProfileFor(ctx, intent), intent)
+		if !decision.Allowed {
+			return nil, FailCode(409, preflightErrorCode(decision), decision.Reason)
+		}
+		if err = service.validateBusiness(ctx, snapshot); err != nil {
+			return nil, err
+		}
+		if intent.Shipping.Selected {
+			if err = service.revalidateShippingBeforeAdd(ctx, snapshot, intent); err != nil {
+				return nil, err
+			}
+		}
+		return &preparedDirect{intent: intent, request: request}, nil
+	}
+	return nil, Conflict("今日订单编号已全部占用，请次日再试")
+}
+
 func (app *App) createOrder(ctx context.Context, user Identity, input orderInput, direct bool) (Object, error) {
 	if direct && !user.Staff() {
 		return nil, Permitted(false)
@@ -167,12 +230,31 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 		return nil, Fail(503, "请使用已启用合同写入的智邦账号开单")
 	}
 	id, body := input.RequestID, string(input.receipt())
-	finish := func(order Object) (Object, error) {
+	finish := func(order Object, newlyCreated bool) (Object, error) {
 		if !direct {
-			return VisibleOrder(order, user)
+			return app.visibleOrder(order, user)
 		}
-		if order["state"] != "approved" {
+		if user.Username != Str(order["created_by"]) {
+			return nil, Missing("订单不存在")
+		}
+		if order["zhibang_id"] != nil {
+			return app.verifiedAttachedOrder(ctx, user, id, &body)
+		}
+		service, isSvc := app.Contract.(*contractService)
+		if order["state"] == "approved" {
+			if isSvc {
+				return service.submitWithEntry(ctx, user, id, nil, ContractEntryApprovedSubmit)
+			}
+			return app.Contract.Submit(ctx, user, id, nil)
+		}
+		claim, _ := order["contract_claim"].(*contractClaim)
+		isDirectPending := newlyCreated || (claim != nil && claim.EntryMode == string(ContractEntryDirectCreate))
+		if !isDirectPending {
 			return nil, Conflict("该请求编号已用于尚未确认的本地订单")
+		}
+		rev := Int(order["return_revision"])
+		if isSvc {
+			return service.submitWithEntry(ctx, user, id, &rev, ContractEntryDirectCreate)
 		}
 		return app.Contract.Submit(ctx, user, id, nil)
 	}
@@ -181,11 +263,24 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 		return nil, err
 	}
 	if order != nil {
-		return finish(order)
+		return finish(order, false)
 	}
 	snapshot, err := app.confirmed(ctx, user, input, nil, direct)
 	if err != nil {
 		return nil, err
+	}
+	var prepared *preparedDirect
+	if direct {
+		if service, ok := app.Contract.(*contractService); ok {
+			ctx = context.WithValue(ctx, creationPreviewKey{}, new(contractProof))
+			if err = service.preflightDirectCreate(ctx, user, input.CustomerID, snapshot); err != nil {
+				return nil, err
+			}
+			prepared, err = app.prepareDirect(ctx, service, user, input, snapshot)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	tx, err := app.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -200,7 +295,7 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 		if err = tx.Rollback(); err != nil {
 			return nil, err
 		}
-		return finish(order)
+		return finish(order, false)
 	}
 	if input.Draft != nil {
 		if err = discardDraft(ctx, tx, user, *input.Draft); err != nil {
@@ -218,10 +313,6 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 	if !user.Staff() {
 		source = "customer"
 	}
-	if direct {
-		state = "approved"
-		approved = stamp
-	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO orders(id,number,customer_id,state,created_at,approved_at,snapshot,total_cents,remark,request_body,created_by,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, number, input.CustomerID, state, stamp, approved, jsonText(snapshot), Int(snapshot["total_cents"]), input.Remark, body, user.Username, source)
 	if err != nil {
 		return nil, err
@@ -229,20 +320,26 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 	if err = app.Policy.RecordFreight(ctx, tx, id, input.CustomerID, snapshot, user.Username); err != nil {
 		return nil, err
 	}
-	if direct {
-		if _, err = tx.ExecContext(ctx, "INSERT INTO contract_exports(order_id,external_number) VALUES(?,?)", id, number); err != nil {
-			return nil, err
-		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO order_events(order_id,actor,action,created_at) VALUES(?,?,'approved',?)", id, user.Username, stamp); err != nil {
-			return nil, err
-		}
-	}
 	order, err = ReadOrder(ctx, tx, id, user)
 	if err != nil {
 		return nil, err
 	}
+	if prepared != nil {
+		service := app.Contract.(*contractService)
+		intent := prepared.intent
+		if number != intent.OrderNumber || !service.originOK() {
+			return nil, Conflict("订单号或来源已变化，请重新提交")
+		}
+		profile := service.capabilityProfileFor(ctx, intent)
+		storeCtx := contractSubmitContext(ctx, user, intent, profile, EvaluateContractPreflight(profile, intent))
+		prepared.boundary, err = service.beginClaimTx(context.WithValue(storeCtx, preparedDirectKey{}, prepared), tx, user, intent, &intent.ReturnRevision)
+		if err != nil {
+			return nil, err
+		}
+		ctx = context.WithValue(ctx, preparedDirectKey{}, prepared)
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
-	return finish(order)
+	return finish(order, true)
 }

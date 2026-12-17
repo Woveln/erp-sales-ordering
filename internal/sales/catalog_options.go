@@ -19,6 +19,7 @@ const catalogLogisticsPath = "/v1/logistics-companies?enabled_only=1"
 type catalogOptions struct {
 	mu                     sync.Mutex
 	fetch                  sync.Mutex
+	policyWrites           sync.RWMutex
 	sourceID               string
 	seq                    atomic.Int64
 	stored, failed, forced time.Time
@@ -142,6 +143,8 @@ func (state *catalogOptions) read(ctx context.Context, source *catalogSource, lo
 	}
 	state.mu.Unlock()
 	doc, err := source.get(ctx, path)
+	state.policyWrites.Lock()
+	defer state.policyWrites.Unlock()
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if result := catalogParseOptions(doc, logistics); err == nil && result != nil {

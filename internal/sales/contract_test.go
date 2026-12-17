@@ -62,22 +62,7 @@ func TestContractQuantityGroupAndExactConversion(t *testing.T) {
 	if group == nil || group.target != "件" {
 		t.Fatalf("bad group: %+v", group)
 	}
-	for _, tc := range []struct{ source, target, want string }{{"20", "1", "20"}, {"0.5", "20", "0.025"}, {"1", "20", "0.05"}} {
-		got, reason := contractConvert(1, tc.source, tc.target)
-		if got != tc.want {
-			t.Fatalf("%v: got %q %s want %q", tc, got, reason, tc.want)
-		}
-	}
-	if got, _ := contractConvert(3, "20", "0.5"); got != "120" {
-		t.Fatalf("converted %q", got)
-	}
-	if _, reason := contractConvert(1, "1", "3"); reason == "" {
-		t.Fatal("nonterminating accepted")
-	}
-	if contractReadback("2.123456789123456789") != contractReadback("2123456789123456789e-18") {
-		t.Fatal("readback precision lost")
-	}
-	if contractReadback("0") != "" || contractParseGroup(`<table><tr><td>单位分组</td>`, "包") != nil {
+	if contractParseGroup(`<table><tr><td>单位分组</td>`, "包") != nil {
 		t.Fatal("malformed data accepted")
 	}
 }
@@ -88,9 +73,9 @@ func TestContractPayloadUnitsGiftsAndHeaders(t *testing.T) {
 		"zhibang_name": "客户", "address": "地址", "freight_cents": int64(101), "freight_mode": "客户承担客户自付",
 		"logistics_company": "顺丰", "header": map[string]any{"date": "2026-12-15", "invoice_type": "增值税专用发票（13%）", "invoice_tax_rate": 13, "salesperson": "张三"},
 		"lines": []any{
-			map[string]any{"product_id": 1, "name": "A", "code": "A", "unit": "箱", "unit_id": 2, "quantity": 3, "price_cents": 1000, "discount_cents": 0, "freight_cents": 100, "rebate_cents": 200, "gift": false, "business_type": "正常", "base_quantity": "2", "note": ""},
-			map[string]any{"product_id": 2, "name": "B", "code": "B", "unit": "包", "quantity": 2, "price_cents": 0, "discount_cents": 0, "freight_cents": 1, "gift": true, "rule_source": "manual", "policy": "买赠", "note": "备注"},
-			map[string]any{"product_id": 3, "name": "B", "code": "B", "unit": "包", "quantity": 1, "price_cents": 0, "discount_cents": 0, "gift": true, "line_origin": "rule_gift", "business_type": "促销", "policy": "活动", "discount_policy": "活动", "note": ""},
+			map[string]any{"product_id": 1, "name": "A", "code": "A", "unit": "包", "unit_id": 2, "quantity": 10, "price_cents": 100, "discount_cents": 0, "freight_cents": 100, "rebate_cents": 200, "gift": false, "business_type": "正常", "contract_unit": Object{"unit_name": "件", "source_factor": "1", "target_factor": "20", "quantity": "0.50", "price_cents": int64(2000), "amount_cents": int64(1000)}, "note": ""},
+			map[string]any{"product_id": 2, "name": "B", "code": "B", "unit": "包", "quantity": 2, "price_cents": 0, "discount_cents": 0, "freight_cents": 1, "gift": true, "rule_source": "manual", "policy": "买赠", "contract_unit": Object{"unit_name": "件", "source_factor": "1", "target_factor": "20", "quantity": "0.10", "price_cents": int64(0), "amount_cents": int64(0)}, "note": "备注"},
+			map[string]any{"product_id": 3, "name": "B", "code": "B", "unit": "包", "quantity": 2, "price_cents": 0, "discount_cents": 0, "freight_cents": 1, "gift": true, "line_origin": "rule_gift", "business_type": "促销", "policy": "活动", "discount_policy": "活动", "contract_unit": Object{"unit_name": "件", "source_factor": "1", "target_factor": "20", "quantity": "0.10", "price_cents": int64(0), "amount_cents": int64(0)}, "note": ""},
 		},
 	}
 	order := Object{"number": "SO-20261215-0001", "approved_at": "2026-12-15T10:00:00+08:00", "remark": "", "snapshot": snapshot}
@@ -102,8 +87,8 @@ func TestContractPayloadUnitsGiftsAndHeaders(t *testing.T) {
 	if len(items) != 3 || items[1]["Intro"] != "手工赠送｜买赠；备注" || items[2]["Intro"] != "搭赠｜活动" {
 		t.Fatalf("intro %+v", items)
 	}
-	if items[0][contractBusiness] != "正常" || items[0][contractBase] != nil {
-		t.Fatal("missing bridge value")
+	if items[0][contractBusiness] != "正常" || items[0][contractBase] != nil || items[0]["productUnitName"] != "件" || items[0]["Num"] != json.Number("0.50") || items[0]["Price"] != json.Number("20.0") {
+		t.Fatalf("converted item %+v", items[0])
 	}
 	if items[1]["ProductCode"] != items[2]["ProductCode"] || items[2][contractBusiness] != "促销" {
 		t.Fatal("same-code lines collapsed")
@@ -118,16 +103,16 @@ func TestContractPayloadUnitsGiftsAndHeaders(t *testing.T) {
 	}
 	service.AttachDetail(snapshot)
 	detail := Obj(Objects(snapshot["lines"])[0]["contract_detail"])
-	if Int(detail["rebate_unit_cents"]) != 67 || detail["logistics_company"] != "顺丰" || detail["base_quantity"] != "2" {
+	if Int(detail["rebate_unit_cents"]) != 20 || detail["logistics_company"] != "顺丰" || detail["contract_unit_name"] != "件" || detail["contract_quantity"] != "0.50" || Int(detail["contract_price_cents"]) != 2000 || Int(detail["contract_amount_cents"]) != 1000 || detail["base_quantity"] != nil {
 		t.Fatal(detail)
 	}
 }
 
 func TestContractPairReversedSameCodeLinesAndSparseConflict(t *testing.T) {
 	service := contractTestService(t)
-	snapshot := Object{"freight_mode": "公司承担公司自付", "header": map[string]any{"date": "2026-12-15", "invoice_type": "增值税专用发票（13%）", "invoice_tax_rate": 13}, "lines": []any{
-		map[string]any{"name": "商品", "code": "CODE", "unit": "箱", "unit_id": 1, "quantity": 2, "price_cents": 1000, "discount_cents": 0, "freight_cents": 100, "gift": false, "warehouse": "成品", "base_quantity": "2", "points": 10, "business_type": "正常", "discount_policy": "返利甲"},
-		map[string]any{"name": "商品", "code": "CODE", "unit": "箱", "unit_id": 1, "quantity": 2, "price_cents": 1000, "discount_cents": 0, "freight_cents": 0, "gift": false, "warehouse": "原料", "base_quantity": "2", "points": 5, "business_type": "正常", "discount_policy": "返利乙"},
+	snapshot := Object{"zhibang_name": "客户", "freight_mode": "公司承担公司自付", "header": map[string]any{"date": "2026-12-15", "invoice_type": "增值税专用发票（13%）", "invoice_tax_rate": 13}, "lines": []any{
+		map[string]any{"name": "商品", "code": "CODE", "unit": "箱", "unit_id": 1, "quantity": 2, "price_cents": 1000, "discount_cents": 0, "freight_cents": 100, "gift": false, "warehouse": "成品", "contract_unit": Object{"unit_name": "箱", "source_factor": "1", "target_factor": "1", "quantity": "2.00", "price_cents": int64(1000), "amount_cents": int64(2000)}, "points": 10, "business_type": "正常", "discount_policy": "返利甲"},
+		map[string]any{"name": "商品", "code": "CODE", "unit": "箱", "unit_id": 1, "quantity": 2, "price_cents": 1000, "discount_cents": 0, "freight_cents": 0, "gift": false, "warehouse": "原料", "contract_unit": Object{"unit_name": "箱", "source_factor": "1", "target_factor": "1", "quantity": "2.00", "price_cents": int64(1000), "amount_cents": int64(2000)}, "points": 5, "business_type": "正常", "discount_policy": "返利乙"},
 	}}
 	order := Object{"number": "SO-1", "approved_at": "2026-12-15T00:00:00Z", "remark": "", "snapshot": snapshot}
 	sent, err := service.payload(context.Background(), order)
@@ -138,16 +123,23 @@ func TestContractPairReversedSameCodeLinesAndSparseConflict(t *testing.T) {
 		map[string]any{"Id": 22, "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "原料", "Points": 5, "!B__SysCusmf_4023": "顺丰"},
 		map[string]any{"Id": 11, "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "成品", "Points": 10, "F2": "1.00", "!B__SysCusmf_4023": "顺丰"},
 	}}
-	rows, err := service.pair(detail, sent, snapshot)
+	detail["Htid"], detail["CompanyName"], detail["Money1"], detail["InvoiceMode"] = sent["HTId"], sent["CompanyName"], "40.00", sent["InvoiceMode"]
+	detail["!B__SysCusmf_1"], detail["!B__SysCusmf_2"], detail["!B__SysCusmf_3"], detail["!B__SysCusmf_4"] = sent["!B__SysCusmf_1"], sent["!B__SysCusmf_2"], sent["!B__SysCusmf_3"], sent["!B__SysCusmf_4"]
+	intent, err := service.buildSingleTreeFrozenIntent(1, 0, false, snapshot, sent, 4000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows[0].ID != 11 || rows[1].ID != 22 || rows[0].before["Warehouse"] != "成品" {
-		t.Fatalf("wrong pairing %+v", rows)
+	obs := EvaluateContract(StageFirst, intent, Wire{Endpoint: ContractEndpointDetail, TransportOutcome: TransportOutcomeOK, HTTP: 200, Parsed: detail}, nil)
+	if len(obs.Blockers) > 0 || obs.Binding == nil {
+		t.Fatalf("unexpected blockers: %+v", obs.Blockers)
+	}
+	if obs.Binding.IndexToRowID[0] != 11 || obs.Binding.IndexToRowID[1] != 22 || obs.Rows[0].Warehouse != "成品" {
+		t.Fatalf("wrong pairing %+v %+v", obs.Binding, obs.Rows)
 	}
 	detail["contractlist"].([]any)[0].(map[string]any)["Warehouse"] = "成品"
 	detail["contractlist"].([]any)[0].(map[string]any)["Points"] = 10
-	if _, err := service.pair(detail, sent, snapshot); err == nil {
+	amb := EvaluateContract(StageFirst, intent, Wire{Endpoint: ContractEndpointDetail, TransportOutcome: TransportOutcomeOK, HTTP: 200, Parsed: detail}, nil)
+	if len(amb.Blockers) == 0 {
 		t.Fatal("ambiguous clone accepted")
 	}
 }
@@ -155,10 +147,15 @@ func TestContractPairReversedSameCodeLinesAndSparseConflict(t *testing.T) {
 func TestContractVerifyRejectsChangedUnitOrAmount(t *testing.T) {
 	service := contractTestService(t)
 	sent := Object{"HTId": "SO-1", "CompanyName": "客户", "DeliveryAddress": "地址", "Remark": "", "InvoiceMode": 2, "!B__SysCusmf_1": 0, "!B__SysCusmf_2": "无搭赠", "contractList": []any{map[string]any{"ProductCode": "A", "productUnitName": "箱", "Num": 2, "Price": 10, "Concessions": 0, "InvoiceTypeName": "普通", "Intro": ""}}}
-	saved := Object{"Htid": "SO-1", "CompanyName": "客户", "Intro4": "地址", "Intro2": "", "InvoiceMode": 2, "!B__SysCusmf_1": 0, "!B__SysCusmf_2": "无搭赠", "Money1": 20, "contractlist": []any{map[string]any{"Order1": "A", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Concessions": 0, "InvoiceType": "普通", "Intro": ""}}}
+	saved := Object{"Htid": "SO-1", "CompanyName": "客户", "Intro4": "地址", "Intro2": "", "InvoiceMode": 2, "!B__SysCusmf_1": 0, "!B__SysCusmf_2": "无搭赠", "Money1": 20, "contractlist": []any{map[string]any{"Id": 1, "Order1": "A", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Concessions": 0, "InvoiceType": "普通", "Intro": ""}}}
 	if err := service.verify(saved, sent, 2000); err != nil {
 		t.Fatal(err)
 	}
+	delete(saved["contractlist"].([]any)[0].(map[string]any), "Id")
+	if err := service.verify(saved, sent, 2000); err == nil {
+		t.Fatal("missing row id accepted")
+	}
+	saved["contractlist"].([]any)[0].(map[string]any)["Id"] = 1
 	saved["contractlist"].([]any)[0].(map[string]any)["UnitName"] = "包"
 	if err := service.verify(saved, sent, 2000); err == nil {
 		t.Fatal("unit mismatch accepted")
@@ -169,31 +166,53 @@ func TestContractVerifyRejectsChangedUnitOrAmount(t *testing.T) {
 	}
 }
 
-func TestContractClaimAllowsSingleWriter(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "contract.sqlite")
-	db, err := OpenDB(path)
+func approvalClaimFixture(t *testing.T, env *shippingTestEnv, id string) (context.Context, FrozenIntent, int64) {
+	t.Helper()
+	user := shippingFinance()
+	order, err := ReadOrder(t.Context(), env.app.DB, id, user)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	if _, err = db.Exec(`INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,remark,request_body) VALUES('o1','SO-1',1,'approved','2026-12-15T00:00:00Z','{}',0,'','{}')`); err != nil {
+	payload, err := env.contract.payload(t.Context(), order)
+	if err != nil {
 		t.Fatal(err)
 	}
-	service := &contractService{app: &App{DB: db}}
-	user := Identity{Username: "u", Token: "token", Admin: true}
+	intent, _, err := env.contract.buildFrozenIntent(t.Context(), order, payload, ContractEntryFinanceApprove, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := env.contract.capabilityProfileFor(t.Context(), intent)
+	decision := EvaluateContractPreflight(profile, intent)
+	if !decision.Allowed {
+		t.Fatal(decision.Reason)
+	}
+	return contractSubmitContext(t.Context(), user, intent, profile, decision), intent, intent.ReturnRevision
+}
+
+func TestContractClaimAllowsSingleWriter(t *testing.T) {
+	env := newShippingTestEnv(t)
+	id := shippingCreateOrder(t, env, false, "delivery")
+	ctx, intent, revision := approvalClaimFixture(t, env, id)
 	start := make(chan struct{})
 	var group sync.WaitGroup
 	var successes int
 	var mu sync.Mutex
+	var firstErr error
 	for index := 0; index < 2; index++ {
 		group.Add(1)
 		go func() {
 			defer group.Done()
 			<-start
-			err := service.claim(context.Background(), user, "o1", Object{"HTId": "SO-1"}, nil)
+			_, err := env.contract.BeginContractClaimFromIntent(ctx, shippingFinance(), intent, &revision)
 			if err == nil {
 				mu.Lock()
 				successes++
+				mu.Unlock()
+			} else {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
 				mu.Unlock()
 			}
 		}()
@@ -201,11 +220,11 @@ func TestContractClaimAllowsSingleWriter(t *testing.T) {
 	close(start)
 	group.Wait()
 	if successes != 1 {
-		t.Fatalf("claimed %d times", successes)
+		t.Fatalf("claimed %d times: %v", successes, firstErr)
 	}
 	var stored string
-	if err := db.QueryRow("SELECT submitted_payload FROM contract_exports WHERE order_id='o1'").Scan(&stored); err != nil || stored != `{"HTId":"SO-1"}` {
-		t.Fatalf("stored %q %v", stored, err)
+	if err := env.app.DB.QueryRow("SELECT order_id FROM contract_claims WHERE order_id=? AND stage='checking'", id).Scan(&stored); err != nil || stored != id {
+		t.Fatalf("stored claim %q %v", stored, err)
 	}
 }
 
@@ -245,6 +264,23 @@ func (fake *contractFakeCatalog) BusinessTypes(context.Context, bool) Object {
 	return Object{"degraded": false, "options": []any{Object{"value": "正常"}, Object{"value": "赠送"}, Object{"value": "促销"}}}
 }
 func (fake *contractFakeCatalog) Logistics(context.Context, bool) Object { return Object{} }
+func (fake *contractFakeCatalog) ReadEnvelope(ctx context.Context, endpoint ContractEndpoint, request ContractEnvelopeRequest) (Wire, error) {
+	return readStubEnvelope(ctx, endpoint, request, nil, fake.Bridge)
+}
+
+func simulatedReadMapping(service *contractService) string {
+	return BuildEndpointFieldTable(service.write, service.headers, service.fields, service.policy).MappingVersion + ":" + service.mappingVersion()
+}
+
+func enableSyntheticContractBinding(service *contractService) {
+	service.app.Contract = service
+	service.simulatedCapabilities = &ContractCapabilityProfile{
+		ProtectedReadMapping: simulatedReadMapping(service),
+		AttributionMode:      AttributionReceiptOrd, AttributionProofRef: "sim:receipt", EvidenceSource: "sim:exclusive", ApprovalReadVerified: true,
+		ExclusiveDetailWriteProof: true, RequiredSplitMappingsReady: true, AddCompanyIDSupported: true,
+	}
+}
+
 func (fake *contractFakeCatalog) Bridge(_ context.Context, method, path, token string, body Object) (Object, error) {
 	if fake.bridgeErr != nil {
 		return nil, fake.bridgeErr
@@ -277,6 +313,10 @@ func (fake *contractFakeCatalog) Bridge(_ context.Context, method, path, token s
 		}
 		if fake.afterAdd != nil {
 			fake.afterAdd(body)
+			if fake.contract != nil && Int(body["CompanyId"]) == 81 {
+				fake.contract["CompanyId"], fake.contract["Ord"] = body["CompanyId"], fake.remote
+				return Object{"Code": 200, "Data": fake.contract}, nil
+			}
 		}
 		return Object{"Code": 500, "Msg": "response lost"}, nil
 	case contractDetailPath:
@@ -297,7 +337,9 @@ func (fake *contractFakeCatalog) Bridge(_ context.Context, method, path, token s
 				if Int(row["Id"]) != id {
 					continue
 				}
-				row[contractBusiness] = patch["business_type"]
+				if biz, ok := patch["business_type"].(string); ok && biz != "" {
+					row[contractBusiness] = biz
+				}
 				for key, value := range Obj(patch["fields"]) {
 					if key != fake.skip {
 						row[key] = value
@@ -348,16 +390,23 @@ func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {
 	service := contractTestService(t)
 	fake := &contractFakeCatalog{remote: 1}
 	service.app = &App{DB: db, Catalog: fake}
+	enableSyntheticContractBinding(service)
 	snapshot := Object{
-		"zhibang_name": "客户", "address": "地址", "total_cents": 3000, "freight_cents": 101, "freight_mode": "公司承担公司自付", "logistics_company": "顺丰",
+		"zhibang_customer_id": "81",
+		"zhibang_name":        "客户", "address": "地址", "total_cents": 3000, "freight_cents": 101, "freight_mode": "公司承担公司自付", "logistics_company": "顺丰",
 		"header": map[string]any{"date": "2026-12-15", "invoice_type": "增值税专用发票（13%）", "invoice_tax_rate": 13, "invoice_plan": "immediate"},
 		"lines": []any{
-			map[string]any{"product_id": 1, "name": "A", "code": "A", "unit": "箱", "unit_id": 2, "quantity": 3, "price_cents": 1000, "discount_cents": 0, "freight_cents": 100, "gift": false, "business_type": "正常", "base_quantity": "2", "base_unit_name": "件", "purchase_main_quantity": true, "points": 10},
-			map[string]any{"product_id": 2, "name": "B", "code": "A", "unit": "箱", "unit_id": 2, "quantity": 1, "price_cents": 0, "discount_cents": 0, "freight_cents": 1, "gift": true, "business_type": "赠送", "line_origin": "rule_gift", "discount_policy": "满赠", "base_quantity": "2", "base_unit_name": "件", "purchase_main_quantity": true, "points": 5},
+			map[string]any{"product_id": 1, "name": "A", "code": "A", "unit": "箱", "unit_id": 2, "quantity": 3, "price_cents": 1000, "discount_cents": 0, "freight_cents": 100, "gift": false, "business_type": "正常", "contract_unit": Object{"unit_name": "件", "source_factor": "1", "target_factor": "2", "quantity": "1.50", "price_cents": int64(2000), "amount_cents": int64(3000)}, "points": 10},
+			map[string]any{"product_id": 2, "name": "B", "code": "A", "unit": "箱", "unit_id": 2, "quantity": 1, "price_cents": 0, "discount_cents": 0, "freight_cents": 1, "gift": true, "business_type": "赠送", "line_origin": "rule_gift", "discount_policy": "满赠", "contract_unit": Object{"unit_name": "件", "source_factor": "1", "target_factor": "2", "quantity": "0.50", "price_cents": int64(0), "amount_cents": int64(0)}, "points": 5},
 		},
 	}
 	fake.afterAdd = func(sent Object) {
 		fake.contract = contractSyntheticDetail(sent)
+		for _, row := range Objects(fake.contract["contractlist"]) {
+			for _, key := range []string{contractBusiness, contractDiscount, "!B__SysCusmf_4023", "F1", "F2", "R1", "R2", "FM"} {
+				row[key] = ""
+			}
+		}
 	}
 	encoded, _ := json.Marshal(snapshot)
 	if _, err = db.Exec(`INSERT INTO orders(id,number,customer_id,state,created_at,return_revision,snapshot,total_cents,remark,request_body) VALUES('o1','SO-1',1,'pending','2026-12-15T00:00:00Z',0,?,3000,'','{}')`, string(encoded)); err != nil {
@@ -402,6 +451,9 @@ func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {
 	if _, err = db.Exec(`INSERT INTO orders(id,number,customer_id,state,created_at,return_revision,snapshot,total_cents,remark,request_body) VALUES('o2','SO-2',1,'approved','2026-12-15T00:00:00Z',0,?,3000,'','{}')`, string(encoded)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = db.Exec(`INSERT INTO order_events(order_id,actor,action,created_at) VALUES('o2','u','approved',?)`, Timestamp()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = service.Submit(context.Background(), user, "o2", nil); err == nil {
 		t.Fatal("unknown result must be refused")
 	}
@@ -409,18 +461,23 @@ func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {
 		t.Fatalf("retry added again: %v %d", err, len(fake.added))
 	}
 	fake.contract = contractSyntheticDetail(fake.added[0])
-	fake.skip = contractBase
-	if _, err = service.Submit(t.Context(), user, "o2", nil); contractStatus(err) != 409 {
-		t.Fatalf("missing 4637: %v", err)
+	for _, row := range Objects(fake.contract["contractlist"]) {
+		for _, key := range []string{contractBusiness, contractDiscount, "!B__SysCusmf_4023", "F1", "F2", "R1", "R2", "FM"} {
+			row[key] = ""
+		}
 	}
 	fake.skip = contractDiscount
 	delete(Objects(fake.contract["contractlist"])[1], contractDiscount)
-	if _, err = service.Submit(t.Context(), user, "o2", nil); contractStatus(err) != 409 || !strings.Contains(err.Error(), "4089") {
-		t.Fatalf("missing 4089: %v", err)
+	if _, err = service.Submit(t.Context(), user, "o2", nil); contractStatus(err) != 409 {
+		t.Fatalf("unbound result with missing 4089: %v", err)
 	}
 	fake.skip = ""
-	if _, err = service.Submit(context.Background(), user, "o2", nil); err != nil {
-		t.Fatal(err)
+	Objects(fake.contract["contractlist"])[1][contractDiscount] = ""
+	if _, err = service.Submit(context.Background(), user, "o2", nil); contractStatus(err) != 409 {
+		t.Fatalf("unbound appearance was accepted: %v", err)
+	}
+	if err = db.QueryRow(`SELECT count(*) FROM contract_exports WHERE order_id='o2' AND zhibang_id IS NOT NULL`).Scan(&count); err != nil || count != 0 {
+		t.Fatal("unbound contract attached", err)
 	}
 	if len(fake.added) != 1 {
 		t.Fatal("submitted again after appearance")
@@ -430,11 +487,17 @@ func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {
 	if _, err = db.Exec(`INSERT INTO orders(id,number,customer_id,state,created_at,snapshot,total_cents,request_body) VALUES('o3','SO-3',1,'approved','2026-12-15T00:00:00Z',?,3000,'{}')`, string(encoded)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = db.Exec(`INSERT INTO order_events(order_id,actor,action,created_at) VALUES('o3','u','approved',?)`, Timestamp()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = service.Submit(t.Context(), user, "o3", nil); contractStatus(err) != 422 {
 		t.Fatal(err)
 	}
-	if err = db.QueryRow(`SELECT COUNT(*) FROM contract_exports WHERE order_id='o3' AND submitted_payload IS NULL`).Scan(&count); err != nil || count != 1 {
-		t.Fatal("validation failure not released", err)
+	if err = db.QueryRow(`SELECT COUNT(*) FROM contract_exports WHERE order_id='o3'`).Scan(&count); err != nil || count != 0 {
+		t.Fatal("rejected add produced an export", err)
+	}
+	if err = db.QueryRow(`SELECT COUNT(*) FROM contract_write_ledger WHERE order_id='o3' AND kind='add'`).Scan(&count); err != nil || count != 1 {
+		t.Fatal("rejected add lost its write evidence", err)
 	}
 }
 func contractSyntheticDetail(sent Object) Object {
@@ -449,6 +512,8 @@ func contractSyntheticDetail(sent Object) Object {
 		rows = append(rows, row)
 	}
 	result := Object{"Htid": sent["HTId"], "CompanyName": sent["CompanyName"], "Intro4": sent["DeliveryAddress"], "Intro2": sent["Remark"], "InvoiceMode": sent["InvoiceMode"], "Money1": "30.00", "contractlist": rows}
+	result["SpStatus"] = "无需审批"
+	syntheticProtectedFields(result)
 	if value, ok := sent["DeliveryWay"]; ok {
 		result["Intro5"] = value
 	}
@@ -458,6 +523,20 @@ func contractSyntheticDetail(sent Object) Object {
 		}
 	}
 	return result
+}
+
+func syntheticProtectedFields(doc Object) {
+	if _, exists := doc["FkDays"]; !exists {
+		doc["FkDays"] = json.Number("0")
+	}
+	for _, row := range Objects(doc["contractlist"]) {
+		for _, suffix := range protectedColumns {
+			key := "sysIcusIInheritIdIidI" + suffix
+			if _, exists := row[key]; !exists {
+				row[key] = json.Number("12")
+			}
+		}
+	}
 }
 
 func TestContractFulfillmentRoutes(t *testing.T) {
@@ -546,14 +625,11 @@ func TestContractFulfillmentRoutes(t *testing.T) {
 
 func TestContractHistoricalSnapshotAndSparseReplay(t *testing.T) {
 	service := contractTestService(t)
-	line := Object{"code": "A", "name": "产品", "unit": "箱", "quantity": 1, "price_cents": 100, "discount_cents": 0, "business_type": "正常", "freight_cents": 100}
-	clone := Object{"code": "A", "name": "产品", "unit": "箱", "quantity": 1, "price_cents": 100, "discount_cents": 0, "business_type": "促销"}
-	snapshot := Object{"header": Object{"date": "2026-12-15", "invoice_type": "增值税专用发票", "invoice_tax_rate": 13}, "lines": []Object{line, clone}}
+	unit := Object{"unit_name": "箱", "source_factor": "1", "target_factor": "1", "quantity": "1.00", "price_cents": int64(100), "amount_cents": int64(100)}
+	line := Object{"code": "A", "name": "产品", "unit": "箱", "quantity": 1, "price_cents": 100, "discount_cents": 0, "business_type": "正常", "freight_cents": 100, "contract_unit": unit}
+	clone := Object{"code": "A", "name": "产品", "unit": "箱", "quantity": 1, "price_cents": 100, "discount_cents": 0, "business_type": "促销", "contract_unit": unit}
+	snapshot := Object{"zhibang_name": "客户", "header": Object{"date": "2026-12-15", "invoice_type": "增值税专用发票", "invoice_tax_rate": 13}, "lines": []Object{line, clone}}
 	order := Object{"snapshot": snapshot, "remark": strings.Repeat("长", 201), "number": "SO-1"}
-	warning, err := service.quantityWarning(snapshot)
-	if err != nil || warning != contractBaseWarning {
-		t.Fatal(warning, err)
-	}
 	payload, err := service.payload(t.Context(), order)
 	if err != nil || payload["Remark"] != order["remark"] {
 		t.Fatal(err)
@@ -562,19 +638,36 @@ func TestContractHistoricalSnapshotAndSparseReplay(t *testing.T) {
 		t.Fatal("new remark length not validated")
 	}
 	detail := contractSyntheticDetail(payload)
+	detail["Money1"] = "2.00"
 	rows := Objects(detail["contractlist"])
+	for _, row := range rows {
+		row[contractBusiness] = ""
+		row["F2"] = ""
+	}
 	rows[1]["F2"] = "1.00"
-	if _, err = service.pair(detail, payload, snapshot); contractStatus(err) != 409 || !strings.Contains(err.Error(), "残留") {
+	intent, err := service.buildSingleTreeFrozenIntent(1, 0, false, snapshot, payload, 200)
+	if err != nil {
 		t.Fatal(err)
 	}
-	delete(rows[1], "F2")
-	paired, err := service.pair(detail, payload, snapshot)
-	if err != nil || paired[0].ID != 1 || paired[1].Business != "促销" {
-		t.Fatal(paired, err)
+	if obs := EvaluateContract(StageFirst, intent, Wire{Endpoint: ContractEndpointDetail, TransportOutcome: TransportOutcomeOK, HTTP: 200, Parsed: detail}, nil); len(obs.Blockers) == 0 {
+		t.Fatal("ambiguous protected clone accepted")
 	}
-	line["base_quantity"] = "1"
-	if _, err = service.quantityWarning(snapshot); contractStatus(err) != 409 {
-		t.Fatal("partial historical quantity accepted")
+	rows[1]["F2"] = ""
+	if obs := EvaluateContract(StageFirst, intent, Wire{Endpoint: ContractEndpointDetail, TransportOutcome: TransportOutcomeOK, HTTP: 200, Parsed: detail}, nil); len(obs.Blockers) == 0 {
+		t.Fatal("different-target clone accepted")
+	}
+	clone["business_type"] = "正常"
+	clone["freight_cents"] = 100
+	intentIdentical, err := service.buildSingleTreeFrozenIntent(1, 0, false, snapshot, payload, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obs := EvaluateContract(StageFirst, intentIdentical, Wire{Endpoint: ContractEndpointDetail, TransportOutcome: TransportOutcomeOK, HTTP: 200, Parsed: detail}, nil); len(obs.Blockers) > 0 || obs.Binding == nil || obs.Binding.IndexToRowID[0] != 1 || obs.Binding.IndexToRowID[1] != 2 {
+		t.Fatalf("interchangeable clone rejected: %+v", obs.Blockers)
+	}
+	delete(line, "contract_unit")
+	if _, err = service.payload(t.Context(), order); contractStatus(err) != 409 {
+		t.Fatal("missing contract_unit accepted")
 	}
 	for _, test := range []struct {
 		raw  string

@@ -72,6 +72,17 @@ func TestBinaryOrderRejections(test *testing.T) {
 	if err != nil || json.Unmarshal(data, &baseline) != nil || len(baseline) != 204 {
 		test.Fatal("无效的历史错误样本", err)
 	}
+	overridesData, err := os.ReadFile("testdata/order-errors-shipping-141.json")
+	overrides := map[string]string{}
+	if err != nil || json.Unmarshal(overridesData, &overrides) != nil || len(overrides) != 12 {
+		test.Fatal("无效的 141 收货地址错误样本覆盖", err)
+	}
+	for key, value := range overrides {
+		if _, exists := baseline[key]; !exists {
+			test.Fatalf("未知的 141 收货地址错误样本覆盖键 %q", key)
+		}
+		baseline[key] = value
+	}
 	for key, value := range baseline {
 		baseline[key] = strings.ReplaceAll(value, "<today>", LocalTime().Format(time.DateOnly))
 	}

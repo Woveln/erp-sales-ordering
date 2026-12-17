@@ -10,6 +10,7 @@ import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { paths, mockContractFields } from './zhibang.mjs'
 import { orderItemsInput, restoredSalesItems } from '../web/src/line-business-types.js'
+import { isPolicyWriteRequest, POLICY_SCHEMA_HEADER, POLICY_SCHEMA_VERSION } from '../web/src/policy-schema.js'
 
 const repo = fileURLToPath(new URL('..', import.meta.url))
 const stackScript = join(repo, 'mock/e2e-stack.mjs')
@@ -95,10 +96,18 @@ function http(base, path, data, headers = {}, method = data === undefined ? 'GET
   const url = new URL(path, base)
   assert.equal(url.hostname, '127.0.0.1', 'Test must use loopback mock services')
   const body = data === undefined ? null : Buffer.from(JSON.stringify(data))
+  const requestHeaders = { ...headers }
+  const skipPolicySchema = requestHeaders.__skipPolicySchema === true
+  delete requestHeaders.__skipPolicySchema
+  const policyPath = url.pathname.startsWith('/api/') ? url.pathname.slice(4) : url.pathname
+  const hasSchemaHeader = Object.keys(requestHeaders).some(key => key.toLowerCase() === POLICY_SCHEMA_HEADER.toLowerCase())
+  if (!skipPolicySchema && base !== mock && isPolicyWriteRequest(policyPath, method) && !hasSchemaHeader) {
+    requestHeaders[POLICY_SCHEMA_HEADER] = POLICY_SCHEMA_VERSION
+  }
   return new Promise((resolve, reject) => {
     const req = request(url, {
       method, timeout: 45000,
-      headers: { ...headers, ...(body && { 'Content-Type': 'application/json', 'Content-Length': body.length }) },
+      headers: { ...requestHeaders, ...(body && { 'Content-Type': 'application/json', 'Content-Length': body.length }) },
     }, response => {
       const chunks = []
       response.on('data', chunk => chunks.push(chunk))
@@ -121,6 +130,30 @@ async function ok(base, path, data, headers) {
   assert.equal(result.status, 200, JSON.stringify(result.body))
   return result
 }
+
+test('policy writes require exactly one X-Policy-Schema: 28 and reject legacy requests without side effects', {
+  skip: skipCatalogRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'admin', password: 'mock-sales-admin' })
+  const admin = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const write = headers => http(sales, '/api/admin/rules/1/1',
+    { rebate_bps: 777, gift: null, enabled: true }, { ...admin, ...headers })
+  const listPath = '/api/admin/rebate-rules?scope=customer_product&customer_id=1&product_id=1'
+  const before = await ok(sales, listPath, undefined, admin)
+  assert.equal((await write({ __skipPolicySchema: true })).status, 409)
+  assert.equal((await write({ 'X-Policy-Schema': '27' })).status, 409)
+  assert.equal((await write({ 'X-Policy-Schema': ['28', '28'] })).status, 409)
+  assert.equal((await write({ 'X-Policy-Schema': '' })).status, 409)
+  const unchanged = await ok(sales, listPath, undefined, admin)
+  assert.deepEqual(unchanged.body, before.body, 'legacy policy writes must not mutate rules')
+  try {
+    const saved = await write({})
+    assert.equal(saved.status, 200, JSON.stringify(saved.body))
+    assert.equal(saved.body.rebate_bps, 777)
+  } finally {
+    assert.equal((await http(sales, '/api/admin/rules/1/1', undefined, admin, 'DELETE')).status, 204)
+  }
+})
 
 test('staff drafts are private, revision-checked and consumed transactionally', {
   skip: skipCatalogRun,
@@ -379,15 +412,53 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   contract.HTId = wrong.number
   contract.contractList[0].Price = 1
   contract.contractList = JSON.stringify(contract.contractList)
+  const countersBeforeWrong = (await ok(mock, '/__test/counters')).body
   assert.equal((await ok(mock, paths.contractAdd, contract, tokenHeader)).body.Code, 200)
   assert.equal((await http(sales, '/api' + wrong.root + '/actions', 'approve', browser)).status, 409)
   assert.equal((await api(wrong.root)).order.state, 'pending')
   assert.equal((await api(wrong.root)).order.zhibang_number, null)
+  const countersAfterWrong = (await ok(mock, '/__test/counters')).body
+  assert.equal(countersAfterWrong.addCount, countersBeforeWrong.addCount + 1)
+  assert.equal(countersAfterWrong.detailFieldsWriteCount, countersBeforeWrong.detailFieldsWriteCount)
+  const wrongLookup = (await ok(mock, paths.contractList, { session: header.session, cmdkey: 'refresh',
+    datas: [{ id: 'htbh', val: wrong.number }] })).body.body.source.table
+  const wrongCandidate = String(wrongLookup.rows[0][0])
+  {
+    const db = new DatabaseSync(join(dirname(log), 'sales.sqlite'))
+    try {
+      const claim = db.prepare('SELECT stage,conflict_reason,observed_ord,candidate_ids_json FROM contract_claims WHERE order_id=?').get(wrong.id)
+      assert.equal(claim?.stage, 'conflict')
+      assert.equal(claim?.conflict_reason, 'contract_collision')
+      assert.equal(claim?.observed_ord, wrongCandidate)
+      assert(JSON.parse(claim?.candidate_ids_json ?? '[]').includes(wrongCandidate), JSON.stringify(claim))
+      const linkedCount = db.prepare('SELECT COUNT(*) AS n FROM contract_exports WHERE order_id=? AND zhibang_id IS NOT NULL').get(wrong.id)
+      assert.equal(linkedCount.n, 0)
+      const approvalCount = db.prepare("SELECT COUNT(*) AS n FROM order_events WHERE order_id=? AND action='approved'").get(wrong.id)
+      assert.equal(approvalCount.n, 0)
+      const rebateCount = db.prepare('SELECT COUNT(*) AS n FROM rebate_entries WHERE order_id=?').get(wrong.id)
+      assert.equal(rebateCount.n, 0)
+    } finally {
+      db.close()
+    }
+  }
+
+  // 有发送凭证的错价单：首次 add 断应答落库发送凭证，随后上游价格被改；回查触发 verify/mismatch，零后续写入。
+  const tampered = await createOrder()
+  const countersBeforeTampered = (await ok(mock, '/__test/counters')).body
+  await ok(mock, '/__test/drop-next-add?on=1')
+  assert.equal((await http(sales, '/api' + tampered.root + '/actions', 'approve', browser)).status, 409)
+  assert.equal((await ok(mock, `/__test/mutate-contract-price?htbh=${encodeURIComponent(tampered.number)}&price=1`)).body.mutated, true)
+  assert.equal((await http(sales, '/api' + tampered.root + '/actions', 'approve', browser)).status, 409)
+  assert.equal((await api(tampered.root)).order.state, 'pending')
+  assert.equal((await api(tampered.root)).order.zhibang_number, null)
+  const countersAfterTampered = (await ok(mock, '/__test/counters')).body
+  assert.equal(countersAfterTampered.addCount, countersBeforeTampered.addCount + 1)
+  assert.equal(countersAfterTampered.detailFieldsWriteCount, countersBeforeTampered.detailFieldsWriteCount)
 
   const added = readFileSync(log, 'utf8').split(/\r?\n/)
     .filter(line => line.startsWith('{')).map(line => JSON.parse(line))
     .filter(record => record.path === paths.contractAdd)
-  for (const number of [first.number, second.number, wrong.number]) {
+  for (const number of [first.number, second.number, wrong.number, tampered.number]) {
     assert.equal(added.filter(record => record.request.number === number).length, 1)
   }
   const audit = readFileSync(join(dirname(log), 'sales-error.log'), 'utf8')
@@ -397,6 +468,8 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert(audit.some(row => row.event === 'zhibang.response' && row.data.order_id === first.id &&
     row.data.endpoint === paths.contractDetail && row.data.http_status === 200 && row.data.erp_code === 200))
   assert(audit.some(row => row.event === 'contract.progress' && row.data.order_id === wrong.id &&
+    row.data.stage === 'collision' && row.data.outcome === 'frozen'))
+  assert(audit.some(row => row.event === 'contract.progress' && row.data.order_id === tampered.id &&
     row.data.stage === 'verify' && row.data.outcome === 'mismatch'))
   assert(!JSON.stringify(audit).includes(header.session))
   assert(!JSON.stringify(audit).includes('mock-password'))
@@ -763,8 +836,8 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.equal(saved.Extras, undefined)
     assert.equal(saved[mockContractFields.freightAmount], 5.8)
     assert.equal(Math.round(saved.Money1 * 100), expected.total_cents)
-    assert.deepEqual(saved.contractlist.map(row => [row.num1, row.sysIcusIInheritIdIidI4090, row.sysIcusIInheritIdIidI4091]),
-      [[20, '0.11', '2.20'], [2, '1.80', '3.60']])
+    assert.deepEqual(saved.contractlist.map(row => [row.UnitName, row.num1, row.sysIcusIInheritIdIidI4090, row.sysIcusIInheritIdIidI4091]),
+      [['件', 1, '0.11', '2.20'], ['件', 2, '1.80', '3.60']])
     const packPath = '/api/admin/freight/1/3/369'
     assert.equal((await http(mirrorSales, `${packPath}?expected_revision=${revisions.get(packPath)}`, undefined, staff, 'DELETE')).status, 204)
     revisions.delete(packPath)
@@ -978,6 +1051,19 @@ test('bridged detail columns round-trip and drop detection', {
   assert(droppedPreview.contract_write_notes.some(note =>
     note.includes('智邦合同明细回读缺键：单件返利（sysIcusIInheritIdIidI4092）')),
   JSON.stringify(droppedPreview.contract_write_notes))
+  {
+    const db = new DatabaseSync(join(dirname(log), 'sales.sqlite'))
+    try {
+      const rows = db.prepare('SELECT kind, detail FROM contract_write_notes WHERE order_id=?').all(negative.order.id)
+      assert(rows.some(item => item.kind === 'detail_field_missing' &&
+        item.detail.includes('智邦合同明细回读缺键：单件返利（sysIcusIInheritIdIidI4092）')),
+      JSON.stringify(rows))
+      const unique = new Set(rows.map(item => `${item.kind}\0${item.detail}`))
+      assert.equal(unique.size, rows.length, '告警记录不应重复：' + JSON.stringify(rows))
+    } finally {
+      db.close()
+    }
+  }
   assert.equal(negative.linked.state, 'approved')
 })
 
@@ -998,16 +1084,16 @@ test('base quantities round-trip through Bridge with ordinary decimal text', {
     remark: 'MOCK-SHUFFLE-DETAILS',
   }
   const quote = await api('/quote', input)
-  assert.deepEqual(quote.lines.map(line => line.contract_detail.base_quantity), ['2.123456789123000001', '2'])
+  assert.deepEqual(quote.lines.map(line => [line.contract_detail.contract_unit_name, line.contract_detail.contract_quantity]), [['箱', '2.12'], ['箱', '2.00']])
   const { order, snapshot } = await api('/orders', { ...input, expected: quote })
-  assert.deepEqual(snapshot.lines.map(line => line.base_quantity), ['2.123456789123000001', '2'])
-  assert.deepEqual(snapshot.lines.map(line => line.base_unit_name), ['箱', '箱'])
+  assert.deepEqual(snapshot.lines.map(line => line.contract_unit.quantity), ['2.12', '2.00'])
+  assert.deepEqual(snapshot.lines.map(line => line.contract_unit.unit_name), ['箱', '箱'])
   const { order: linked } = await api(`/orders/${order.id}/actions`, 'approve')
   assert.ok(linked.zhibang_id)
 
   const field = mockContractFields.baseQuantity
   const sent = JSON.parse((await ok(mock, '/__test/last-contract-add')).body.body.contractList)
-  assert.deepEqual(sent.map(row => [row.productUnitName, row.Num]), [['件', 3], ['箱', 2]])
+  assert.deepEqual(sent.map(row => [row.productUnitName, row.Num]), [['箱', 2.12], ['箱', 2]])
   assert.ok(sent.every(row => !Object.hasOwn(row, field)))
   assert.ok(sent.every(row => !Object.hasOwn(row, 'base_unit_name')))
   const auth = (await ok(mock, paths.login, { datas: [
@@ -1016,27 +1102,33 @@ test('base quantities round-trip through Bridge with ordinary decimal text', {
   ] })).body.header.session
   const detail = (await ok(mock, paths.contractDetail,
     { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
-  assert.deepEqual(detail.contractlist.map(row => [row.num1, row[field]]), [[2, '2'], [3, '2.123456789123000001']])
+  assert.deepEqual(detail.contractlist.map(row => [row.num1, row[field] || '']), [[2, ''], [2.12, '']])
 
-  const packs = { ...input, request_id: randomUUID(), remark: '', items: [{ product_id: 3, quantity: 200, unit_id: 369 }] }
+  const packs = { ...input, request_id: randomUUID(), remark: '', items: [{ product_id: 3, quantity: 10, unit_id: 369 }] }
   const preview = await api('/quote', packs)
-  assert.equal(preview.lines[0].contract_detail.base_quantity, '10')
-  assert.equal(preview.total_cents, 20000)
+  assert.equal(preview.lines[0].contract_detail.contract_quantity, '0.50')
+  assert.equal(preview.lines[0].contract_detail.contract_unit_name, '件')
+  assert.equal(preview.lines[0].contract_detail.contract_price_cents, 2000)
+  assert.equal(preview.lines[0].contract_detail.contract_amount_cents, 1000)
+  assert.equal(preview.total_cents, 1000)
   const created = await api('/orders', { ...packs, expected: preview })
   const converted = created.snapshot.lines[0]
-  assert.deepEqual([converted.quantity, converted.unit, converted.base_quantity, converted.base_unit_name], [200, '包', '10', '件'])
+  assert.deepEqual([converted.quantity, converted.unit, converted.contract_unit.quantity, converted.contract_unit.unit_name], [10, '包', '0.50', '件'])
   const approved = await api(`/orders/${created.order.id}/actions`, 'approve')
+  const sentPacks = JSON.parse((await ok(mock, '/__test/last-contract-add')).body.body.contractList)
+  assert.deepEqual(sentPacks.map(row => [row.productUnitName, row.Num, row.Price]), [['件', 0.5, 20]])
+  assert.ok(sentPacks.every(row => !Object.hasOwn(row, field)))
   const saved = (await ok(mock, paths.contractDetail,
     { ord: Number(approved.order.zhibang_id) }, detailAuthHeader(auth))).body.Data
-  assert.deepEqual(saved.contractlist.map(row => [row.num1, row[field]]), [[200, '10']])
+  assert.equal(Math.round(saved.Money1 * 100), 1000)
+  assert.deepEqual(saved.contractlist.map(row => [row.UnitName, row.num1, row[field] || '']), [['件', 0.5, '']])
 
   const missingColumn = { ...input, request_id: randomUUID(), remark: 'MOCK-SKIP-4637' }
   const expected = await api('/quote', missingColumn)
   const { order: pending } = await api('/orders', { ...missingColumn, expected })
-  const rejected = await http(mirrorSales, `/api/orders/${pending.id}/actions`, 'approve', browser)
-  assert.equal(rejected.status, 409, JSON.stringify(rejected.body))
-  assert.match(rejected.body.error, /4637.*被 Bridge 跳过/)
-  assert.equal((await api(`/orders/${pending.id}`)).order.zhibang_id, null)
+  const skipped = await http(mirrorSales, `/api/orders/${pending.id}/actions`, 'approve', browser)
+  assert.equal(skipped.status, 200, JSON.stringify(skipped.body))
+  assert.ok((await api(`/orders/${pending.id}`)).order.zhibang_id)
 })
 
 // 智邦升级后的真实回读形状：contract/detail 明细不再返回发送侧固定键 productUnitName，
@@ -1612,6 +1704,65 @@ test('gift split pairing failure writes zero bridge rows and retries without add
   }
 })
 
+// 新单不再发 4637，但实例里已有人工填写的 4637 时，Bridge 补写其他列只能更新对应列，不能清空/覆盖 4637。
+// 同时核对销售端请求（contract/add 原始报文）和网关实际保存表单（mock last-detail-save）及详情回读。
+test('existing manual 4637 detail value is preserved when Bridge patches other columns', {
+  skip: skipFullRun,
+}, async () => {
+  await ok(mock, `/__test/preset-detail?column=${encodeURIComponent(mockContractFields.baseQuantity)}&value=77`)
+  try {
+    const login = await ok(mirrorSales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+    const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+    const api = (path, data) => ok(mirrorSales, '/api' + path, data, browser).then(result => result.body)
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:preserve4637' },
+    ] })).body.header.session
+
+    const input = {
+      request_id: randomUUID(), customer_id: 2,
+      header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
+      freight_mode: '公司承担客户代付',
+      logistics_company: '顺丰速运',
+      delivery_method: 'delivery',
+      address: '苏州模拟收货点',
+      items: [{ product_id: 1, quantity: 2, unit_id: 7, freight_unit_cents: 125 }],
+      remark: '人工4637保留',
+    }
+    const quote = await api('/quote', input)
+    const { order } = await api('/orders', { ...input, expected: quote })
+    const approved = await api(`/orders/${order.id}/actions`, 'approve')
+    assert.ok(approved.order.zhibang_id)
+
+    // 销售端请求：add 报文不含 4637，且换算了单位。
+    const added = JSON.parse((await ok(mock, '/__test/last-contract-add')).body.body.contractList)
+    assert.equal(added.length, 1)
+    assert.equal(added[0].productUnitName, '箱')
+    assert.equal(Object.hasOwn(added[0], mockContractFields.baseQuantity), false)
+
+    // 网关实际表单：Bridge 回填老版修改页时带出了 4637=77，补写其他列后表单中仍保留 77。
+    const saved = (await ok(mock, '/__test/last-detail-save')).body.rows
+    assert.equal(saved.length, 1)
+    assert.equal(saved[0][mockContractFields.baseQuantity], '77')
+    assert.equal(saved[0].sysIcusIInheritIdIidI4102, '正常')
+    assert.equal(saved[0].sysIcusIInheritIdIidI4023, '顺丰速运')
+    assert.equal(saved[0].sysIcusIInheritIdIidI4088, '公司承担客户代付')
+    assert.equal(saved[0].sysIcusIInheritIdIidI4090, '1.25')
+    assert.equal(saved[0].sysIcusIInheritIdIidI4091, '2.50')
+
+    // 详情回读：4637 原值保留，其他补写列已写入。
+    const detail = (await ok(mock, paths.contractDetail, { ord: Number(approved.order.zhibang_id) }, detailAuthHeader(auth))).body.Data
+    assert.equal(detail.contractlist[0][mockContractFields.baseQuantity], '77')
+    assert.equal(detail.contractlist[0].sysIcusIInheritIdIidI4102, '正常')
+    assert.equal(detail.contractlist[0].sysIcusIInheritIdIidI4023, '顺丰速运')
+    assert.equal(detail.contractlist[0].sysIcusIInheritIdIidI4088, '公司承担客户代付')
+    assert.equal(detail.contractlist[0].sysIcusIInheritIdIidI4090, '1.25')
+    assert.equal(detail.contractlist[0].sysIcusIInheritIdIidI4091, '2.50')
+  } finally {
+    await ok(mock, '/__test/preset-detail?column=')
+  }
+})
+
 test('same product sale plus manual gift round-trips normal and gift business types', {
   skip: skipFullRun,
 }, async () => {
@@ -2069,23 +2220,36 @@ test('unit switch reprices lines by the chosen sales unit and persists unit on s
   assert.deepEqual(units, [[6, '件', 920], [7, '箱', 9200]])
 
   // 按件开单：价格方案按单位配置（件 = 150 元），试算行价 15000 分并标注方案来源。
+  // 商品 1 数量组 件->箱 倍率 0.707818929707666667，3 件折算 2.12 箱，行金额 45000 分无法用整数分单价精确保分，写前拦截且零新增。
   const input = { request_id: randomUUID(), customer_id: 1,
     header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 },
     items: [{ product_id: 1, quantity: 3, unit_id: 6 }],
     remark: '多单位开单', logistics_company: '顺丰速运', delivery_method: 'delivery', address: '苏州模拟收货点' }
-  const quote = await api('/quote', input)
-  const line = quote.lines.find(item => !item.gift)
-  assert.equal(line.price_cents, 15000)
-  assert.equal(line.price_source, 'scheme')
-  assert.equal(line.unit, '件')
-  assert.equal(line.unit_id, 6)
-  assert.equal(quote.total_cents, 45000)
+  const beforeAdds = (await ok(mock, '/__test/last-contract-add')).body?.body?.HTId ?? null
+  const blockedQuote = await http(mirrorSales, '/api/quote', input, browser)
+  assert.equal(blockedQuote.status, 400)
+  assert.match(blockedQuote.body.error, /金额不一致/)
+  const blockedOrder = await http(mirrorSales, '/api/orders', input, browser)
+  assert.equal(blockedOrder.status, 400)
+  const afterAdds = (await ok(mock, '/__test/last-contract-add')).body?.body?.HTId ?? null
+  assert.equal(afterAdds, beforeAdds)
 
-  const { order } = await api('/orders', { ...input, expected: quote })
+  // 正常单位切换成功用例：商品 3 按包（369，20 包/件）切换下单，保留原销售单位与快照。
+  const switchInput = { ...input, request_id: randomUUID(), items: [{ product_id: 3, quantity: 10, unit_id: 369 }] }
+  const quote = await api('/quote', switchInput)
+  const line = quote.lines.find(item => !item.gift)
+  assert.equal(line.price_cents, 100)
+  assert.equal(line.unit, '包')
+  assert.equal(line.unit_id, 369)
+  assert.equal(line.contract_detail.contract_unit_name, '件')
+  assert.equal(line.contract_detail.contract_quantity, '0.50')
+  assert.equal(quote.total_cents, 1000)
+
+  const { order } = await api('/orders', { ...switchInput, expected: quote })
   const detail = await api('/orders/' + order.id)
   const savedLine = detail.snapshot.lines.find(item => !item.gift)
-  assert.equal(savedLine.unit_id, 6)
-  assert.equal(savedLine.unit, '件')
+  assert.equal(savedLine.unit_id, 369)
+  assert.equal(savedLine.unit, '包')
 
   // 选错单位（价格缺失）只降级该行：试算返回 200 + line_errors，但提交仍整体拒绝，不产生订单。
   const badItems = [{ product_id: 2, quantity: 1, unit_id: 999 }]
@@ -2099,21 +2263,21 @@ test('unit switch reprices lines by the chosen sales unit and persists unit on s
   assert.equal(badSubmit.body.line_errors[0].code, 'unit_unknown')
 
   const policyPath = '/api/admin/customer-policies/1'
-  const savedPolicy = await http(mirrorSales, policyPath, { product_id: 1,
+  const savedPolicy = await http(mirrorSales, policyPath, { product_id: 3,
     rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: null,
       value: { rate_bps: 0, per_unit_cents: 200, enabled: true, starts_on: null, ends_on: null } }] }, browser, 'PUT')
   assert.equal(savedPolicy.status, 200, JSON.stringify(savedPolicy.body))
   const rule = savedPolicy.body.rebates[0].rule
   try {
     assert.equal(rule.per_unit_cents, 200)
-    const pieces = await api('/quote', { ...input, request_id: randomUUID(),
-      items: [{ product_id: 1, quantity: 10, unit_id: 6, business_type: '正常' }] })
+    const pieces = await api('/quote', { ...switchInput, request_id: randomUUID(),
+      items: [{ product_id: 3, quantity: 10, unit_id: 369, business_type: '正常' }] })
     const piecesLine = pieces.lines.find(item => !item.gift)
-    assert.equal(piecesLine.unit, '件')
+    assert.equal(piecesLine.unit, '包')
     assert.equal(piecesLine.rebate_cents, 2000)
     assert.equal(pieces.rebate_cents, 2000)
   } finally {
-    const removed = await http(mirrorSales, policyPath, { product_id: 1,
+    const removed = await http(mirrorSales, policyPath, { product_id: 3,
       rebates: [{ type_id: 1, unit_id: null, op: 'delete',
         expected: { id: rule.id, version: rule.version, updated_at: rule.updated_at } }] }, browser, 'PUT')
     assert.equal(removed.status, 200, JSON.stringify(removed.body))

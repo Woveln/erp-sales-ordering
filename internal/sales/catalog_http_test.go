@@ -65,7 +65,7 @@ func catalogHTTP(test *testing.T, routes Routes, user Identity, method, path, bo
 
 func TestCatalogDemoAndRoles(test *testing.T) {
 	service, routes := catalogFixture(test, nil)
-	if len(routes) != 13 {
+	if len(routes) != 14 {
 		test.Fatal(len(routes))
 	}
 	staff, customer := Identity{}, Identity{CustomerID: 1}

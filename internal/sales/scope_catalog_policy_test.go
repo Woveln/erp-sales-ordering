@@ -81,9 +81,10 @@ func TestScopeManualRejectsSourceSwitchAndABA(t *testing.T) {
 			}()
 			<-entered
 			other := httptest.NewServer(http.NotFoundHandler())
+			original := service.URL()
 			service.switchSource(other.URL)
 			if aba {
-				service.switchSource(other.URL + "/aba")
+				service.switchSource(original)
 			}
 			close(release)
 			if status := <-result; status != 503 {

@@ -71,6 +71,9 @@ func (fixture importFixture) request(method, path, actor, expected string, input
 	req := httptest.NewRequest(method, "/api/admin/"+path, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Actor", actor)
+	if method != "GET" && method != "HEAD" {
+		req.Header.Set(PolicySchemaHeader, PolicySchemaVersion)
+	}
 	if expected != "" {
 		req.Header.Set("X-Policy-Expected-Account", base64.RawURLEncoding.EncodeToString([]byte(expected)))
 	}
@@ -90,11 +93,13 @@ const importTestRoot = "policy-import/customer-policies/"
 
 func splitImportCSV(split ...string) string {
 	row := make([]string, len(importCombined))
-	row[0], row[1], row[2], row[5], row[6], row[7], row[9], row[10] = "模拟甲", "模拟点心", "件", "10", fmt.Sprint(max(1, len(split)/2)), "件", "A", "P"
-	row[19], row[20], row[21], row[22], row[24] = "指定客户", "按本页档位赠送", "拆分测试", "达标只赠一次", "是"
+	row[importColCustomerName], row[importColProductName] = "模拟甲", "模拟点心"
+	row[importColBuyQuantity], row[importColGiftQuantity] = "10", fmt.Sprint(max(1, len(split)/2))
+	row[importColCustomerCode], row[importColProductCode] = "A", "P"
+	row[importColGiftScope], row[importColGiftArrangement], row[importColGiftLabel], row[importColGiftRepeat], row[importColGiftEnabled] = "指定客户", "按本页档位赠送", "拆分测试", "达标只赠一次", "是"
 	for index := 0; index+1 < len(split) && index/2 < 10; index += 2 {
-		row[27+index] = split[index]
-		row[28+index] = split[index+1]
+		row[importColSplit1Quantity+index] = split[index]
+		row[importColSplit1Business+index] = split[index+1]
 	}
 	return strings.Join(importCombined, ",") + "\n" + strings.Join(row, ",") + "\n"
 }
@@ -119,10 +124,19 @@ func TestImportSplitSegmentsAndLegacyWidths(t *testing.T) {
 			t.Fatalf("segments %#v impact %#v", segments, impact)
 		}
 	}
-	legacyFields := strings.Split(strings.Split(splitImportCSV("1", "赠送", "1", "促销"), "\n")[1], ",")[:27]
-	legacy := strings.Join(importCombined[:27], ",") + "\n" + strings.Join(legacyFields, ",") + "\n"
-	if rows, issues := importParse(legacy, importCombined, true); len(issues) != 0 || len(rows) != 1 || len(rows[0].Fields) != len(importCombined) {
-		t.Fatalf("legacy parse rows=%v issues=%v", rows, issues)
+	for _, width := range []int{25, 27, 31} {
+		legacyFields := strings.Split(strings.Split(splitImportCSV("1", "赠送", "1", "促销"), "\n")[1], ",")[:width]
+		legacy := strings.Join(importCombined[:width], ",") + "\n" + strings.Join(legacyFields, ",") + "\n"
+		if _, issues := importParse(legacy, importCombined, true); len(issues) == 0 || issues[0].Code != "csv_header" {
+			t.Fatalf("legacy width %d must be rejected, got issues=%v", width, issues)
+		}
+	}
+	legacy47Header := append([]string{"客户名称", "销售商品名称", "销售单位"}, importCombined[2:6]...)
+	legacy47Header = append(legacy47Header, "赠品单位")
+	legacy47Header = append(legacy47Header, importCombined[6:]...)
+	legacy47 := strings.Join(legacy47Header, ",") + "\n" + strings.Repeat(",", len(legacy47Header)-1) + "\n"
+	if _, issues := importParse(legacy47, importCombined, true); len(issues) == 0 || issues[0].Code != "csv_header" {
+		t.Fatalf("legacy 47-col template must be rejected, got issues=%v", issues)
 	}
 }
 
@@ -232,23 +246,23 @@ func TestImportConfirmConcurrent(t *testing.T) {
 	for range 6 {
 		group.Go(func() {
 			status, result := fixture.post(importTestRoot+"confirm", input)
-			if status != 200 || result["code"] != "committed" || Int(result["created"]) != 6 || result["actor"] != "admin" {
+			if status != 200 || result["code"] != "committed" || Int(result["created"]) != 5 || result["actor"] != "admin" {
 				t.Errorf("%d %v", status, result)
 			}
 		})
 	}
 	group.Wait()
-	for name, want := range map[string]int{"policy_import_batches": 1, "rule_audit": 3, "customer_product_freight_audit": 3, "rebate_rules": 2, "gift_rules_v2": 1} {
+	for name, want := range map[string]int{"policy_import_batches": 1, "rule_audit": 3, "customer_product_freight_audit": 2, "rebate_rules": 2, "gift_rules_v2": 1} {
 		if got := fixture.count(t, name); got != want {
 			t.Errorf("%s got %d want %d", name, got, want)
 		}
 	}
 	var audits int
-	if err := fixture.app.DB.QueryRow("SELECT count(*) FROM customer_product_freight_audit WHERE batch_id=? AND actor='admin'", input["batch_id"]).Scan(&audits); err != nil || audits != 3 {
+	if err := fixture.app.DB.QueryRow("SELECT count(*) FROM customer_product_freight_audit WHERE batch_id=? AND actor='admin'", input["batch_id"]).Scan(&audits); err != nil || audits != 2 {
 		t.Fatal(audits, err)
 	}
 	status, result := fixture.post(importTestRoot+"preview", Object{"csv": csv})
-	if status != 200 || Int(result["unchanged"]) != 6 {
+	if status != 200 || Int(result["unchanged"]) != 5 {
 		t.Fatal(status, result)
 	}
 	input["csv"] = csv + "\n"
@@ -346,7 +360,7 @@ func TestImportDirectAndFreight(t *testing.T) {
 			t.Fatal(kind, status, result)
 		}
 	}
-	input := Object{"content": "customer_code,customer_name,product_code,product_name,unit_name,unit_price\nA,,P,,件,12.50\nA,,P,,件,1\nB,,P,,包,1.111\n"}
+	input := Object{"content": "customer_code,customer_name,product_code,product_name,unit_price\nA,,P,,12.50\nA,,P,,1\nB,,P,,1.111\n"}
 	if status, result := fixture.post("freight/import/preview", input); status != 200 || Int(Obj(result["summary"])["error"]) != 2 || result["preview_token"] != nil {
 		t.Fatal(status, result)
 	}
@@ -356,7 +370,7 @@ func TestImportDirectAndFreight(t *testing.T) {
 	if fixture.count(t, "customer_product_freight") != 0 {
 		t.Fatal("partial bad batch")
 	}
-	input["content"] = "customer_code,customer_name,product_code,product_name,unit_name,unit_price\nA,,P,,件,12.50\n"
+	input["content"] = "customer_code,customer_name,product_code,product_name,unit_price\nA,,P,,12.50\n"
 	status, result := fixture.post("freight/import/preview", input)
 	if status != 200 || Int(Obj(result["summary"])["new"]) != 1 {
 		t.Fatal(status, result)

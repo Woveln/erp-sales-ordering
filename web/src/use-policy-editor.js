@@ -27,7 +27,7 @@ export async function readPolicyFreight(api, customerId, productId, signal) {
     if (signal?.aborted || !Array.isArray(page?.rates) || (page.next_offset != null &&
       (!Number.isSafeInteger(page.next_offset) || page.next_offset <= offset))) throw new Error('运费清单读取结果不完整，请重试。')
     for (const rate of page.rates) {
-      const key = `${rate?.product_id}/${rate?.unit_id}`
+      const key = String(rate?.product_id)
       if (!isFreightRule(rate) || String(rate.customer_id) !== String(customerId) || seen.has(key) ||
         (productId != null && String(rate.product_id) !== String(productId))) throw new Error('运费清单读取结果不完整或坐标不匹配，请重试。')
       seen.add(key)
@@ -50,7 +50,7 @@ export async function readPolicySnapshot(api, customerId, productId, { signal } 
   if (!Array.isArray(rows) || !Array.isArray(giftRows)) throw new Error('规则读取结果不完整，请重试。')
   const matches = row => String(row.customer_id) === String(customerId) && (all || String(row.product_id) === String(productId))
   return policySnapshot({ rebates: rows.filter(matches), gift: giftRows.find(matches) ?? null,
-    freight: all ? undefined : Object.fromEntries(rates.map(rate => [rate.unit_id, rate])),
+    freight: all ? undefined : Object.fromEntries(rates.map(rate => ['product', rate])),
     remark: all ? undefined : remarks[0] ?? null })
 }
 

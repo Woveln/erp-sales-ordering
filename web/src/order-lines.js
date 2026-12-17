@@ -3,6 +3,7 @@
 //
 // 后端契约：试算/提交失败可带 `line_errors: [{ index, product_id, code, message }]`。
 // 该字段是可选增强，缺失时前端回退到顶层 `error` 字符串，两种响应都要能跑。
+import { resolveBusinessTypeConfig } from './line-business-types.js'
 
 /** 明细行的稳定身份：新行带 row_key，旧行沿用主表相同的 row-序号 回退。 */
 export function lineRowKey(item, index) {
@@ -97,6 +98,7 @@ export function linePriceState({ quoteReady, quoteStatus, quoteLine }) {
  * - 试算中：显示「计算中…」。
  */
 export function linePriceText({ quoteReady = false, quoteStatus = null, quoteLine = null, lineError = null } = {}) {
+  if (isCustomerOutboundConflictError(lineError)) return '出库信息冲突'
   if (lineError) return '待修复'
   if (quoteReady) {
     const cents = typeof quoteLine?.price_cents === 'number' ? quoteLine.price_cents : null
@@ -188,20 +190,168 @@ export function giftPlaceholderText({ quoteReady = false, quoteStatus = null, gi
  */
 export function submitBlockReason({ quoteReady = false, quoteStatus = null, unpricedCount = 0,
   unplacedCount = 0, invoiceReady = true, busy = false, needsAddress = false,
-  needsLogistics = false, logisticsReason = '',
-  loadingProfile = false, lockedManual = false } = {}) {
+  needsLogistics = false, logisticsReason = '', needsGiftAssignment = false,
+  customerConflictCount = 0, loadingProfile = false, lockedManual = false,
+  lockedPrivilegeReason = '' } = {}) {
   if (busy) return '正在处理，请稍候'
+  if (lockedPrivilegeReason) return lockedPrivilegeReason
+  if (customerConflictCount > 0) return '同一商品的出库信息不一致，请清除冲突商品的出库信息后重新试算，或联系业务员处理'
   if (unpricedCount > 0) return '商品明细中有 ' + unpricedCount + ' 行未计价，请先修复后再提交'
   if (unplacedCount > 0) return '有需要处理的明细提示，请先修复后再提交'
   if (!quoteReady) {
     return quoteStatus === 'error' ? '试算未完成，请先重新试算' : '正在更新订单试算，请稍候'
   }
+  if (needsGiftAssignment) return '请明确选择自动赠品的仓库、库位或出库方式，并确认归属'
   if (!invoiceReady) return '请选择本单票据类型及税率'
   if (loadingProfile) return '正在读取客户资料，请稍候'
   if (needsAddress) return '请填写本次订单的收货地址'
   if (needsLogistics) return logisticsReason || '请选择物流公司'
   if (lockedManual) return '此单包含手工调价或搭赠，请由有权限的员工继续处理'
   return ''
+}
+
+export const CUSTOMER_CONFLICT_CODE = 'gift_assignment_conflict'
+export const CUSTOMER_CONFLICT_DEFAULT_MESSAGE = '同一商品的出库信息不一致。若本次无需指定出库信息，请清除该商品的出库信息后重新试算。需保留不同出库安排，请联系业务员。'
+
+export function isCustomerOutboundConflictError(entry) {
+  return entry?.code === CUSTOMER_CONFLICT_CODE
+}
+
+export function extractCustomerOutboundConflicts(lineErrors, items = []) {
+  const errors = Array.isArray(lineErrors) ? lineErrors : []
+  const list = Array.isArray(items) ? items : []
+  const byProduct = new Map()
+  for (const raw of errors) {
+    if (!isCustomerOutboundConflictError(raw)) continue
+    const productId = Number(raw?.product_id)
+    if (!Number.isFinite(productId) || productId <= 0) continue
+    const index = Number(raw?.index)
+    const hasIndex = raw?.index != null && raw?.index !== '' && Number.isInteger(index)
+    const matchedIndex = hasIndex && index >= 0 && index < list.length && Number(list[index]?.product_id) === productId
+      ? index
+      : list.findIndex(entry => Number(entry?.product_id) === productId)
+    const matchedItem = matchedIndex >= 0 ? list[matchedIndex] : null
+    const productName = (typeof raw?.product_name === 'string' && raw.product_name.trim())
+      || matchedItem?.product?.name
+      || matchedItem?.name
+      || ('商品 #' + productId)
+    const message = (typeof raw?.message === 'string' && raw.message.trim()) || CUSTOMER_CONFLICT_DEFAULT_MESSAGE
+    if (!byProduct.has(productId)) {
+      byProduct.set(productId, { productId, productName, rowNumbers: [], rowKeys: [], message })
+    }
+    const group = byProduct.get(productId)
+    if (matchedIndex >= 0) {
+      const rowNumber = matchedIndex + 1
+      if (!group.rowNumbers.includes(rowNumber)) group.rowNumbers.push(rowNumber)
+      const rowKey = lineRowKey(matchedItem, matchedIndex)
+      if (!group.rowKeys.includes(rowKey)) group.rowKeys.push(rowKey)
+    }
+  }
+  for (const group of byProduct.values()) {
+    group.rowNumbers.sort((left, right) => left - right)
+  }
+  return [...byProduct.values()]
+}
+
+export function formatLineOutboundSummary(line) {
+  const fields = lineOutboundFields(line)
+  return [
+    fields.warehouse ? '仓库 ' + fields.warehouse : '',
+    fields.storage_location ? '库位 ' + fields.storage_location : '',
+    fields.outbound_method ? '出库方式 ' + fields.outbound_method : '',
+  ].filter(Boolean).join(' · ')
+}
+
+export function hasPreservedOutboundInfo(items) {
+  return Array.isArray(items) && items.some(item => {
+    const fields = lineOutboundFields(item)
+    return Boolean(fields.warehouse || fields.storage_location || fields.outbound_method)
+  })
+}
+
+export function clearProductOutboundFields(items, productId) {
+  const target = Number(productId)
+  return (Array.isArray(items) ? items : []).map(item => Number(item?.product_id) === target
+    ? { ...item, warehouse: '', storage_location: '', outbound_method: '' }
+    : item)
+}
+
+export const RETURNED_PRIVILEGE_BLOCKED_MESSAGE = '此退回订单包含超出当前账号权限的手工成交条件，请联系有权限的管理员处理，避免重算变动原成交价。'
+
+export function hasOutOfPrivilegeReturnedConditions(snapshot, {
+  canReadStaffOptions = false,
+  canManual = false,
+  normalBusinessType,
+  giftBusinessType,
+  normal_business_type,
+  gift_business_type,
+} = {}) {
+  if (!snapshot) return false
+  const { normalType, giftType } = resolveBusinessTypeConfig({
+    normalBusinessType,
+    giftBusinessType,
+    normal_business_type,
+    gift_business_type,
+  })
+  const manualTerms = snapshot.manual_terms
+  if (!canManual) {
+    if ((Array.isArray(manualTerms?.prices) && manualTerms.prices.length > 0)
+      || (Array.isArray(manualTerms?.gifts) && manualTerms.gifts.length > 0)) {
+      return true
+    }
+  }
+  const lines = Array.isArray(snapshot.lines) ? snapshot.lines : []
+  for (const line of lines) {
+    if (!line) continue
+    if (!canManual && (line.price_source === 'manual' || line.catalog_price_cents != null)) return true
+    if (!canReadStaffOptions) {
+      if (line.freight_source === 'manual') return true
+      if (line.line_origin === 'manual_gift' || line.legacy_gift === true || line.from_legacy_gift === true || line.policy === '0 元搭赠') return true
+      if (line.gift === true && (line.line_origin === 'items' || line.rule_source === 'manual')) return true
+      const isRuleGift = line.line_origin === 'rule_gift'
+        || (line.rule_source && line.rule_source !== 'manual')
+        || Array.isArray(line.source_row_keys)
+        || typeof line.requires_gift_assignment === 'boolean'
+      const businessType = line.business_type == null ? '' : String(line.business_type).trim()
+      if (!line.gift && !isRuleGift && businessType && (businessType !== normalType || businessType === giftType)) return true
+    }
+  }
+  return false
+}
+
+/** 退回重提越权判定：优先认服务端顶层 returned_privilege_blocked 布尔，旧响应缺失时才回退快照启发式。 */
+export function isReturnedPrivilegeBlocked(orderView, {
+  canReadStaffOptions = false,
+  canManual = false,
+  normalBusinessType,
+  giftBusinessType,
+  normal_business_type,
+  gift_business_type,
+} = {}) {
+  if (!orderView) return false
+  if (orderView.order?.state && orderView.order.state !== 'returned') return false
+  if (typeof orderView.returned_privilege_blocked === 'boolean') {
+    return orderView.returned_privilege_blocked
+  }
+  return hasOutOfPrivilegeReturnedConditions(orderView.snapshot ?? orderView, {
+    canReadStaffOptions,
+    canManual,
+    normalBusinessType,
+    giftBusinessType,
+    normal_business_type,
+    gift_business_type,
+  })
+}
+
+/** 订单详情/弹窗进入退回重提编辑器的统一守卫：越权退回单禁止进入编辑器，仍保留取消与再次订购。 */
+export function canOpenReturnedEditor(orderView, identity) {
+  if (!identity?.can_open_order || !orderView) return false
+  if (orderView.order?.state !== 'returned' || orderView.can_edit === false) return false
+  return !isReturnedPrivilegeBlocked(orderView, {
+    canReadStaffOptions: Boolean(identity.staff),
+    canManual: Boolean(identity.can_use_manual_terms),
+    ...resolveBusinessTypeConfig(identity),
+  })
 }
 
 /**
@@ -236,7 +386,6 @@ export function priceSourceClass(quoteLine) {
  */
 export const CONTRACT_DETAIL_FIELDS = [
   ['business_type', '业务类型'],
-  ['base_quantity', '常用单位数量'],
   ['rebate_unit_cents', '单件返利'],
   ['rebate_total_cents', '合计返利'],
   ['freight_unit_cents', '单件运费'],
@@ -270,11 +419,17 @@ export function contractDetailValue(detail, key) {
 
 /** 展开区与弹窗共用的一行字段表；搭赠行返利按「不计返利」表达。 */
 export function contractDetailFields(detail, { gift = false } = {}) {
-  return CONTRACT_DETAIL_FIELDS.filter(([key]) => key !== 'base_quantity' || detail?.mapped?.includes(key)).map(([key, label]) => {
+  const uploadFields = [
+    ['contract_unit_name', '上报单位'], ['contract_quantity', '上报数量'],
+    ['contract_price_cents', '上报单价'], ['contract_amount_cents', '上报金额'],
+  ].filter(([key]) => detail && Object.prototype.hasOwnProperty.call(detail, key))
+  return [...uploadFields, ...CONTRACT_DETAIL_FIELDS].map(([key, label]) => {
     const value = gift && (key === 'rebate_unit_cents' || key === 'rebate_total_cents')
       ? '不计返利'
-      : contractDetailValue(detail, key)
-    return { key, label, value, missing: value === '未配置' || value === '无值' }
+      : key.startsWith('contract_')
+        ? detail[key] == null ? '—' : key.endsWith('_cents') ? moneyText(detail[key]) : String(detail[key])
+        : contractDetailValue(detail, key)
+    return { key, label, value, missing: value === '未配置' || value === '无值' || value === '—' }
   })
 }
 
@@ -421,8 +576,9 @@ export function manualPriceTarget(key, items = []) {
  * 明细表把某行切成「赠送」时，只清理这一行自己的手工调价；
  * 同商品其它正常行的价格互不影响。旧商品级记录只在该商品已无正常行时清理。
  */
-export function manualPriceForGiftSwitch(manual = null, items = [], target = null) {
+export function manualPriceForGiftSwitch(manual = null, items = [], target = null, config = {}) {
   if (!target || !manual?.prices) return manual
+  const { giftType } = resolveBusinessTypeConfig(config)
   const prices = { ...manual.prices }
   let changed = false
   if (target.row_key) {
@@ -435,7 +591,7 @@ export function manualPriceForGiftSwitch(manual = null, items = [], target = nul
   const productKey = productManualPriceKey(target.product_id)
   if (productKey in prices) {
     const otherNormal = (Array.isArray(items) ? items : []).some(item =>
-      item !== target && Number(item.product_id) === Number(target.product_id) && item.business_type !== '赠送')
+      item !== target && Number(item.product_id) === Number(target.product_id) && item.business_type !== giftType)
     if (!otherNormal) {
       delete prices[productKey]
       changed = true
@@ -463,14 +619,299 @@ export function salesUnitName(product, unitId) {
   return product?.units?.find(unit => String(unit.unit_id) === String(unitId))?.name || product?.unit || '单位'
 }
 
-export function editSalesLine(item, patch) {
-  if (patch.business_type === '赠送' || ('unit_id' in patch && patch.unit_id !== item.unit_id)) {
+export function editSalesLine(item, patch, config = {}) {
+  const { giftType } = resolveBusinessTypeConfig(config)
+  if (patch.business_type === giftType || ('unit_id' in patch && patch.unit_id !== item.unit_id)) {
     return { ...item, ...patch, freightText: '', freight_unit_cents: null }
   }
   if ('freightText' in patch) {
     return { ...item, ...patch, freight_unit_cents: parseFreightInput(patch.freightText).cents }
   }
   return { ...item, ...patch }
+}
+
+export const OUTBOUND_FIELD_MAX_CHARS = 100
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F-\u009F]/
+
+/** 按 Unicode 码点计数，与后端 utf8.RuneCountInString 保持一致。 */
+export function unicodeCharCount(value) {
+  return Array.from(value == null ? '' : String(value)).length
+}
+
+/** 校验仓库/库位/出库方式：去首尾空白后不得含控制字符，按 Unicode 码点最多 100 字，不静默截断。 */
+export function outboundFieldError(value, label = '出库字段') {
+  const text = value == null ? '' : String(value).trim()
+  if (!text) return ''
+  if (CONTROL_CHAR_PATTERN.test(text)) return label + '不可包含控制字符'
+  const count = unicodeCharCount(text)
+  if (count > OUTBOUND_FIELD_MAX_CHARS) {
+    return label + '不可超过 ' + OUTBOUND_FIELD_MAX_CHARS + ' 字（当前 ' + count + ' 字）'
+  }
+  return ''
+}
+
+export function itemOutboundError(item) {
+  return outboundFieldError(item?.warehouse, '仓库')
+    || outboundFieldError(item?.storage_location, '库位')
+    || outboundFieldError(item?.outbound_method, '出库方式')
+}
+
+export function giftDetailFieldError(detail) {
+  return outboundFieldError(detail?.warehouse, '仓库')
+    || outboundFieldError(detail?.storage_location, '库位')
+    || outboundFieldError(detail?.outbound_method, '出库方式')
+}
+
+function hasAnyGiftDetailText(detail) {
+  return [detail?.warehouse, detail?.storage_location, detail?.outbound_method]
+    .some(value => value != null && String(value).trim() !== '')
+}
+
+export function giftDetailValidationError(detail) {
+  const fieldError = giftDetailFieldError(detail)
+  if (fieldError) return fieldError
+  if (!hasAnyGiftDetailText(detail)) return '仓库、库位、出库方式至少填写一项后才能解除归属冲突。'
+  return ''
+}
+
+export function lineOutboundFields(line) {
+  return {
+    warehouse: line?.warehouse == null ? '' : String(line.warehouse).trim(),
+    storage_location: line?.storage_location == null ? '' : String(line.storage_location).trim(),
+    outbound_method: line?.outbound_method == null ? '' : String(line.outbound_method).trim(),
+  }
+}
+
+/** 规整自动赠品归属覆盖记录：过滤缺 row_key 的无效项，按 row_key 去重（后值覆盖先值），保留三字段字符串形态。 */
+export function normalizeGiftDetails(list) {
+  if (!Array.isArray(list)) return []
+  const byKey = new Map()
+  for (const entry of list) {
+    const rowKey = entry?.row_key == null ? '' : String(entry.row_key).trim()
+    if (!rowKey) continue
+    byKey.delete(rowKey)
+    byKey.set(rowKey, {
+      row_key: rowKey,
+      warehouse: entry?.warehouse == null ? '' : String(entry.warehouse).trim(),
+      storage_location: entry?.storage_location == null ? '' : String(entry.storage_location).trim(),
+      outbound_method: entry?.outbound_method == null ? '' : String(entry.outbound_method).trim(),
+    })
+  }
+  return [...byKey.values()]
+}
+
+/** 后端要求 warehouse / storage_location / outbound_method trim 后至少一项非空，且每项不超过 100 字（Unicode 码点）且无控制字符。 */
+export function isGiftDetailValid(detail) {
+  return !giftDetailValidationError(detail)
+}
+
+export function upsertGiftDetail(list, rowKey, detail) {
+  const key = String(rowKey ?? '').trim()
+  if (!key) return normalizeGiftDetails(list)
+  const next = {
+    row_key: key,
+    warehouse: detail?.warehouse == null ? '' : String(detail.warehouse).trim(),
+    storage_location: detail?.storage_location == null ? '' : String(detail.storage_location).trim(),
+    outbound_method: detail?.outbound_method == null ? '' : String(detail.outbound_method).trim(),
+  }
+  return [...normalizeGiftDetails(list).filter(entry => entry.row_key !== key), next]
+}
+
+export function hasGiftAssignmentConflict(lines) {
+  return Array.isArray(lines) && lines.some(line => line?.requires_gift_assignment === true)
+}
+
+/** 判断同一商品的来源明细行是否存在仓库、库位或出库方式不一致。 */
+export function hasLineOutboundConflict(lines) {
+  const list = Array.isArray(lines) ? lines : []
+  if (list.length < 2) return false
+  const first = lineOutboundFields(list[0])
+  return list.slice(1).some(line => {
+    const current = lineOutboundFields(line)
+    return current.warehouse !== first.warehouse
+      || current.storage_location !== first.storage_location
+      || current.outbound_method !== first.outbound_method
+  })
+}
+
+/** 对齐后端 quote.go：仅非旧赠品、非赠品且业务类型为空或等于已配置正常类型的实购行参与自动搭赠来源。 */
+export function isEligibleGiftSourceItem(item, config = {}) {
+  if (!item) return false
+  if (item.legacy_gift === true || item.from_legacy_gift === true || item.gift === true) return false
+  const productId = Number(item.product_id)
+  if (!Number.isFinite(productId) || productId <= 0) return false
+  const { normalType, giftType } = resolveBusinessTypeConfig(config)
+  const raw = item.business_type == null ? '' : String(item.business_type).trim()
+  if (raw === '') return normalType !== giftType
+  if (raw === giftType) return false
+  return raw === normalType
+}
+
+function productSourceSignature(items, config = {}) {
+  const { normalType } = resolveBusinessTypeConfig(config)
+  const byProduct = new Map()
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!isEligibleGiftSourceItem(item, config)) continue
+    const productId = Number(item?.product_id)
+    const business = item?.business_type == null ? normalType : String(item.business_type).trim() || normalType
+    const outbound = lineOutboundFields(item)
+    const signature = [
+      item?.row_key == null ? '' : String(item.row_key).trim(),
+      business,
+      outbound.warehouse,
+      outbound.storage_location,
+      outbound.outbound_method,
+    ].join('\u0000')
+    if (!byProduct.has(productId)) byProduct.set(productId, [])
+    byProduct.get(productId).push(signature)
+  }
+  return new Map([...byProduct.entries()].map(([productId, entries]) => [productId, entries.join('\u0001')]))
+}
+
+function giftSourceSignature(giftLine, itemByKey, config = {}) {
+  const { normalType } = resolveBusinessTypeConfig(config)
+  const keys = Array.isArray(giftLine?.source_row_keys) ? giftLine.source_row_keys.map(String) : []
+  if (!keys.length) return ''
+  return keys.map(key => {
+    const item = itemByKey.get(key)
+    if (!item) return key
+    const business = item.business_type == null ? normalType : String(item.business_type).trim() || normalType
+    const outbound = lineOutboundFields(item)
+    return [key, business, outbound.warehouse, outbound.storage_location, outbound.outbound_method].join('\u0000')
+  }).join('\u0001')
+}
+
+export function captureGiftLineContexts(quoteLines, items = [], config = {}) {
+  const { giftType } = resolveBusinessTypeConfig(config)
+  const itemByKey = new Map()
+  for (const item of Array.isArray(items) ? items : []) {
+    if (item?.row_key) itemByKey.set(String(item.row_key), item)
+  }
+  const contexts = new Map()
+  for (const line of Array.isArray(quoteLines) ? quoteLines : []) {
+    if (!line?.gift || !line.row_key || itemByKey.has(String(line.row_key))) continue
+    const rowKey = String(line.row_key)
+    contexts.set(rowKey, {
+      row_key: rowKey,
+      source_product_id: line.source_product_id == null ? null : Number(line.source_product_id),
+      source_row_keys: Array.isArray(line.source_row_keys) ? line.source_row_keys.map(String) : [],
+      source_signature: giftSourceSignature(line, itemByKey, config),
+      gift_product_id: Number(line.product_id),
+      gift_business_type: line.business_type == null ? giftType : String(line.business_type).trim() || giftType,
+    })
+  }
+  return contexts
+}
+
+/** 来源行增删、改业务类型或改仓库/库位/出库方式时，使对应商品的旧赠品归属失效并要求重选。 */
+export function invalidateGiftDetailsForItems(giftDetails, previousItems, nextItems, quoteLines = null, giftContexts = null, config = {}) {
+  const normalized = normalizeGiftDetails(giftDetails)
+  if (!normalized.length) return normalized
+  const before = productSourceSignature(previousItems, config)
+  const after = productSourceSignature(nextItems, config)
+  const changedProducts = new Set()
+  for (const productId of new Set([...before.keys(), ...after.keys()])) {
+    if (before.get(productId) !== after.get(productId)) changedProducts.add(productId)
+  }
+  if (changedProducts.size === 0) return normalized
+  const previousRowProduct = new Map()
+  for (const item of Array.isArray(previousItems) ? previousItems : []) {
+    if (item?.row_key) previousRowProduct.set(String(item.row_key), Number(item.product_id))
+  }
+  const giftOwner = new Map()
+  for (const line of Array.isArray(quoteLines) ? quoteLines : []) {
+    if (!line?.gift || !line.row_key) continue
+    const owners = new Set()
+    if (line.source_product_id != null) owners.add(Number(line.source_product_id))
+    for (const sourceKey of Array.isArray(line.source_row_keys) ? line.source_row_keys : []) {
+      const key = String(sourceKey)
+      if (previousRowProduct.has(key)) owners.add(previousRowProduct.get(key))
+    }
+    if (owners.size > 0) giftOwner.set(String(line.row_key), owners)
+  }
+  if (giftContexts instanceof Map) {
+    for (const [rowKey, context] of giftContexts.entries()) {
+      if (giftOwner.has(rowKey)) continue
+      const owners = new Set()
+      if (context?.source_product_id != null) owners.add(Number(context.source_product_id))
+      for (const sourceKey of Array.isArray(context?.source_row_keys) ? context.source_row_keys : []) {
+        const key = String(sourceKey)
+        if (previousRowProduct.has(key)) owners.add(previousRowProduct.get(key))
+      }
+      if (owners.size > 0) giftOwner.set(rowKey, owners)
+    }
+  }
+  return normalized.filter(entry => {
+    const owners = giftOwner.get(entry.row_key)
+    if (!owners) return false
+    return ![...owners].some(productId => changedProducts.has(productId))
+  })
+}
+
+/** 试算返回后裁剪失效的赠品归属：已消失赠品、空白归属或来源已无冲突的归属一律清除。 */
+export function pruneGiftDetailsForQuote(giftDetails, quoteLines, items = [], {
+  lineErrors = [],
+  previousGiftContexts = null,
+  normalBusinessType,
+  giftBusinessType,
+  normal_business_type,
+  gift_business_type,
+} = {}) {
+  const normalized = normalizeGiftDetails(giftDetails)
+  if (!normalized.length) return normalized
+  const config = resolveBusinessTypeConfig({ normalBusinessType, giftBusinessType, normal_business_type, gift_business_type })
+  const itemByKey = new Map()
+  for (const item of Array.isArray(items) ? items : []) {
+    if (item?.row_key) itemByKey.set(String(item.row_key), item)
+  }
+  const activeGifts = new Map()
+  for (const line of Array.isArray(quoteLines) ? quoteLines : []) {
+    if (line?.gift && line.row_key && !itemByKey.has(String(line.row_key))) activeGifts.set(String(line.row_key), line)
+  }
+  const hasLineErrors = Array.isArray(lineErrors) && lineErrors.length > 0
+  return normalized.filter(entry => {
+    if (!hasAnyGiftDetailText(entry)) return false
+    const giftLine = activeGifts.get(entry.row_key)
+    if (!giftLine) return hasLineErrors
+    if (Array.isArray(giftLine.source_row_keys) && giftLine.source_row_keys.length > 0) {
+      const sources = giftLine.source_row_keys.map(key => itemByKey.get(String(key))).filter(Boolean)
+      if (!hasLineOutboundConflict(sources)) return false
+    }
+    const previous = previousGiftContexts instanceof Map ? previousGiftContexts.get(entry.row_key) : null
+    if (previous) {
+      const nextProductId = Number(giftLine.product_id)
+      const nextBusinessType = giftLine.business_type == null ? config.giftType : String(giftLine.business_type).trim() || config.giftType
+      const nextSignature = giftSourceSignature(giftLine, itemByKey, config)
+      if (Number.isFinite(previous.gift_product_id) && Number.isFinite(nextProductId)
+        && previous.gift_product_id !== nextProductId) return false
+      if (previous.gift_business_type && previous.gift_business_type !== nextBusinessType) return false
+      if (previous.source_signature && nextSignature && previous.source_signature !== nextSignature) return false
+    }
+    return true
+  })
+}
+
+/** 比较裁剪后的 forQuote 完整序列化键与本次实际发出的试算键：同键立即采纳 ready，异键再触发一次试算。 */
+export function reconcilePrunedGiftDetails({
+  sentQuoteKey = '',
+  buildQuoteKeyForGiftDetails,
+  currentGiftDetails = [],
+  prunedGiftDetails = [],
+} = {}) {
+  const current = normalizeGiftDetails(currentGiftDetails)
+  const pruned = normalizeGiftDetails(prunedGiftDetails)
+  const changed = current.length !== pruned.length || JSON.stringify(current) !== JSON.stringify(pruned)
+  if (!changed) {
+    return { updateGiftDetails: false, acceptResult: true, nextQuoteKey: sentQuoteKey }
+  }
+  const nextQuoteKey = typeof buildQuoteKeyForGiftDetails === 'function'
+    ? buildQuoteKeyForGiftDetails(pruned)
+    : sentQuoteKey
+  return {
+    updateGiftDetails: true,
+    acceptResult: nextQuoteKey === sentQuoteKey,
+    nextQuoteKey,
+  }
 }
 
 /**
@@ -480,12 +921,15 @@ export function editSalesLine(item, patch) {
  * - 有值：算手填；命中规则且与规则不同时 conflict 为真（输入框爆红，但仍可提交）。
  * `ruleKnown` 表示后端已经按新契约返回了运费来源；旧后端没有这些字段时不做「命中/未命中」判断。
  */
-export function freightInputState({ ruleUnitCents = null, ruleKnown = false, ruleSource = null, text = '', unit = '单位' } = {}) {
+export function freightInputState({ ruleUnitCents = null, ruleTotalCents = null, ruleTotalQuantity = null, quantity = null, ruleKnown = false, ruleSource = null, text = '', unit = '单位' } = {}) {
   const parsed = parseFreightInput(text)
   // `freight_source` 是后端给的权威口径：'rule' 表示命中规则（0 元规则也算命中），'none' 表示查不到规则。
   // 旧后端没有来源字段时退回「单价大于 0 才算命中」，与接口升级前的表现保持一致。
-  const hasRule = ruleKnown && ruleUnitCents != null
-    && (ruleSource != null ? ruleSource === 'rule' : ruleUnitCents > 0)
+  const hasRule = ruleKnown
+    && (ruleSource != null ? ruleSource === 'rule' : (ruleUnitCents != null && ruleUnitCents > 0))
+  const totalMatchesQuantity = ruleTotalQuantity == null || quantity == null
+    || Number(ruleTotalQuantity) === Number(quantity)
+  const effectiveRuleTotalCents = totalMatchesQuantity ? ruleTotalCents : null
   if (parsed.invalid) {
     // 输入非法时也要保留「有没有命中规则」，否则提示会被误写成「没有规则」。
     return { cents: null, overridden: false, conflict: false, invalid: true, hasRule, tone: 'invalid',
@@ -499,10 +943,15 @@ export function freightInputState({ ruleUnitCents = null, ruleKnown = false, rul
       return { cents: 0, overridden: false, conflict: false, invalid: false, hasRule: false, tone: 'none',
         hint: '该客户此商品没有运费规则，可手动填写' }
     }
+    if (ruleUnitCents == null) {
+      return { cents: null, overridden: false, conflict: false, invalid: false, hasRule: true, tone: 'rule',
+        hint: effectiveRuleTotalCents != null
+          ? '已命中主单位运费规则（本行合计 ' + moneyText(effectiveRuleTotalCents) + '），留空即按规则计算'
+          : '已命中主单位运费规则，留空即按规则计算' }
+    }
     return { cents: ruleUnitCents, overridden: false, conflict: false, invalid: false, hasRule: true, tone: 'rule',
       hint: '按规则 ' + moneyText(ruleUnitCents) + '/' + unit + '，留空即按规则计算' }
   }
-  const conflict = hasRule && parsed.cents !== ruleUnitCents
   if (!ruleKnown) {
     return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: false, tone: 'manual',
       hint: '按手动值 ' + moneyText(parsed.cents) + '/' + unit + '计算' }
@@ -511,6 +960,13 @@ export function freightInputState({ ruleUnitCents = null, ruleKnown = false, rul
     return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: false, tone: 'manual',
       hint: '该客户此商品没有运费规则，将按手动值 ' + moneyText(parsed.cents) + '/' + unit + '计算' }
   }
+  if (ruleUnitCents == null) {
+    return { cents: parsed.cents, overridden: true, conflict: true, invalid: false, hasRule: true, tone: 'conflict',
+      hint: effectiveRuleTotalCents != null
+        ? '已命中主单位运费规则（规则合计 ' + moneyText(effectiveRuleTotalCents) + '），手动值 ' + moneyText(parsed.cents) + '/' + unit + ' 将覆盖'
+        : '已命中主单位运费规则，手动值 ' + moneyText(parsed.cents) + '/' + unit + ' 将覆盖' }
+  }
+  const conflict = parsed.cents !== ruleUnitCents
   if (!conflict) {
     return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: true, tone: 'rule',
       hint: '与规则一致 ' + moneyText(ruleUnitCents) + '/' + unit }
@@ -524,7 +980,9 @@ export function freightInputState({ ruleUnitCents = null, ruleKnown = false, rul
  * 运费格式不合法时绝不静默按规则价落行，必须先改好输入。
  */
 export function confirmLineGuard({ product = null, gift = false, businessType = '', canManual = false,
-  quantity = null, priceCents = null, freightState = null, needsTerms = false, reason = '' } = {}) {
+  quantity = null, priceCents = null, freightState = null, needsTerms = false, reason = '',
+  warehouse = '', storage_location = '', outbound_method = '', giftBusinessType } = {}) {
+  const { giftType } = resolveBusinessTypeConfig({ giftBusinessType })
   if (!product) return { ok: false, error: '请先选择商品', focus: null }
   if (!Number.isInteger(quantity) || quantity < 1) return { ok: false, error: '数量必须是大于 0 的整数', focus: 'quantity' }
   if (gift && !canManual) return { ok: false, error: '当前账号没有手工赠送权限', focus: null }
@@ -532,7 +990,7 @@ export function confirmLineGuard({ product = null, gift = false, businessType = 
     return { ok: false, error: '请填写成交单价；0 元仅样品可提交', focus: 'price' }
   }
   if (!gift && priceCents === 0 && String(businessType).trim() !== '样品') {
-    return { ok: false, error: '正常/促销行成交价需大于 0；如需 0 元请选择业务类型「样品」或「赠送」',
+    return { ok: false, error: '正常/促销行成交价需大于 0；如需 0 元请选择业务类型「样品」或「' + giftType + '」',
       focus: 'price' }
   }
   if (!gift && freightState?.invalid) {
@@ -541,6 +999,12 @@ export function confirmLineGuard({ product = null, gift = false, businessType = 
   if (needsTerms && !String(reason ?? '').trim()) {
     return { ok: false, error: gift ? '请填写手工赠送审批原因' : '手改单价需要填写审批原因', focus: 'reason' }
   }
+  const warehouseError = outboundFieldError(warehouse, '仓库')
+  if (warehouseError) return { ok: false, error: warehouseError, focus: 'warehouse' }
+  const storageError = outboundFieldError(storage_location, '库位')
+  if (storageError) return { ok: false, error: storageError, focus: 'storage_location' }
+  const outboundError = outboundFieldError(outbound_method, '出库方式')
+  if (outboundError) return { ok: false, error: outboundError, focus: 'outbound_method' }
   return { ok: true, error: '', focus: null }
 }
 
@@ -559,18 +1023,11 @@ export function lineFreightOf(quoteLine, quantity = null) {
   const pick = (value, fallback) => (typeof value === 'number' && Number.isFinite(value) ? value
     : typeof fallback === 'number' && Number.isFinite(fallback) ? fallback : null)
   const totalCents = pick(quoteLine?.freight_cents, detail?.freight_total_cents)
-  const quantityValue = Number.isInteger(quantity) ? quantity
-    : Number.isInteger(quoteLine?.quantity) ? quoteLine.quantity : null
-  // 后端只给手填行回填每单位值（规则行的 freight_unit_cents 省略），规则行用
-  // 「行合计 ÷ 数量」还原每单位价，避免把已生效的规则运费显示成「—」。
-  const declaredUnit = pick(quoteLine?.freight_unit_cents, detail?.freight_unit_cents)
-  const unitCents = declaredUnit != null ? declaredUnit
-    : totalCents != null && quantityValue != null && quantityValue > 0
-      ? Math.round(totalCents / quantityValue) : null
   const declared = quoteLine?.freight_source
   const source = declared === 'manual' || declared === 'rule' || declared === 'none'
     ? declared
     : (totalCents != null && totalCents > 0 ? 'rule' : 'none')
+  const unitCents = source === 'manual' ? pick(quoteLine?.freight_unit_cents, null) : null
   return { unitCents, totalCents, source }
 }
 
@@ -590,6 +1047,7 @@ export function freightLineText(freight, quantity = null, unit = '单位') {
   const { unitCents, totalCents, source } = freight
   if (totalCents == null) return ''
   const label = freightSourceLabel(source)
+  if (source !== 'manual') return (label || '规则') + '运费合计 ' + moneyText(totalCents) + '（按商品主单位精确换算数量）'
   const pieces = []
   if (unitCents != null) pieces.push((label && source !== 'none' ? label + '运费 ' : '运费 ') + moneyText(unitCents) + '/' + unit)
   if (quantity != null && Number(quantity) > 0) pieces.push('× ' + Number(quantity))

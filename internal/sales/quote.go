@@ -2,9 +2,12 @@ package sales
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -69,10 +72,16 @@ func (state *quoteState) checkSplits(ctx context.Context) error {
 	}
 	options := state.app.Catalog.BusinessTypes(ctx, false)
 	if options["degraded"] == true || len(Objects(options["options"])) == 0 {
+		if !state.user.Staff() {
+			return Bad("当前赠品规则暂不可用，请联系管理员或业务员处理")
+		}
 		return Bad(fmt.Sprintf("拆分搭赠%s的业务类型当前无法校验，选项服务暂不可用，请稍后重试或请管理员修正规则并停用拆分", rules[slices.Min(values)]))
 	}
 	for _, value := range values {
 		if !optionContains(options, value) {
+			if !state.user.Staff() {
+				return Bad("当前赠品规则暂不可用，请联系管理员或业务员处理")
+			}
 			return Bad(fmt.Sprintf("拆分搭赠%s的业务类型「%s」不在智邦当前可选项内，请管理员修正规则或停用该规则后重试", rules[value], value))
 		}
 	}
@@ -98,14 +107,27 @@ func (state *quoteState) load(ctx context.Context, customer Object, fresh bool) 
 	if err := load(ids); err != nil {
 		return err
 	}
-	for _, item := range state.input.Items {
+	for index, item := range state.input.Items {
+		if state.products[item.ProductID] == nil {
+			state.refs = append(state.refs, PolicyRef{ProductID: item.ProductID})
+			continue
+		}
 		unitID := Int(state.products[item.ProductID]["unit_id"])
 		if item.UnitID != nil && *item.UnitID > 0 {
 			unitID = *item.UnitID
 		}
 		business := strings.TrimSpace(textOf(item.BusinessType))
 		eligible := !state.user.Staff() || (!item.Legacy && (business == "" || business == state.normal) && business != state.gift)
-		state.refs = append(state.refs, PolicyRef{ProductID: item.ProductID, UnitID: unitID, Quantity: item.Quantity, Eligible: eligible})
+		_, quantity, quantityErr := state.mainEvidence(ctx, state.products[item.ProductID], unitID, item.Quantity)
+		if quantityErr != nil {
+			var api *APIError
+			if !errors.As(quantityErr, &api) || api.Status >= 500 {
+				return quantityErr
+			}
+			state.problem(index, "main_unit_invalid", api.Message)
+			eligible = false
+		}
+		state.refs = append(state.refs, PolicyRef{ProductID: item.ProductID, UnitID: unitID, Quantity: item.Quantity, Eligible: eligible, MainQuantity: quantity})
 	}
 	tx, err := state.app.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -140,6 +162,24 @@ func (state *quoteState) load(ctx context.Context, customer Object, fresh bool) 
 	if len(missing) > 0 {
 		if err = load(slices.Sorted(maps.Keys(missing))); err != nil {
 			return err
+		}
+	}
+	for index, rules := range state.policies.Gifts {
+		if state.failed[index] != nil {
+			continue
+		}
+		for _, rule := range rules {
+			if state.products[rule.GiftProductID] == nil {
+				continue
+			}
+			if _, err := state.mainGroup(ctx, state.products[rule.GiftProductID]); err != nil {
+				var api *APIError
+				if errors.As(err, &api) && api.Status < 500 {
+					state.problem(index, "gift_unit_invalid", api.Message)
+					break
+				}
+				return err
+			}
 		}
 	}
 	for index, item := range state.input.Items {
@@ -181,12 +221,10 @@ func (state *quoteState) assemble(ctx context.Context, snapshot Object) error {
 			continue
 		}
 		total += Int(line["price_cents"]) * item.Quantity
-		freight += Int(line["freight_cents"])
 		state.sales[index] = line
 		state.lines = append(state.lines, line)
 		state.lineSource = append(state.lineSource, index)
 		for _, gift := range gifts {
-			freight += Int(gift["freight_cents"])
 			state.lines = append(state.lines, gift)
 			state.lineSource = append(state.lineSource, -1)
 			if gift["rule_source"] == "customer_product" && state.policies.Remarks[item.ProductID] != "" {
@@ -196,6 +234,11 @@ func (state *quoteState) assemble(ctx context.Context, snapshot Object) error {
 	}
 	if len(state.lines) > 200 {
 		return Bad("销售和搭赠明细合计不可超过 200 行")
+	}
+	var freightErr error
+	freight, freightErr = state.allocateFreight()
+	if freightErr != nil {
+		return freightErr
 	}
 	if total > 100000000000 {
 		return Bad("订单金额超出上限")
@@ -212,7 +255,9 @@ func (state *quoteState) assemble(ctx context.Context, snapshot Object) error {
 	}
 	discount = min(discount, total)
 	allocateDiscount(state.lines, discount, total)
-	state.rebates(snapshot)
+	if err := state.rebates(snapshot); err != nil {
+		return err
+	}
 	if len(state.failed) > 0 {
 		problems := []Object{}
 		for _, index := range slices.Sorted(maps.Keys(state.failed)) {
@@ -243,10 +288,10 @@ func (state *quoteState) assemble(ctx context.Context, snapshot Object) error {
 	return nil
 }
 
-func (state *quoteState) rebates(snapshot Object) {
+func (state *quoteState) rebates(snapshot Object) error {
 	byType := map[int64]int64{1: 0}
-	triggers := map[[2]int64]int64{}
-	policies := map[int64]map[[2]int64]RebateHit{}
+	triggers := map[[2]int64]*big.Rat{}
+	amounts := map[int64][]*big.Rat{}
 	normalRates := map[string]int64{}
 	normalAmounts := map[string]int64{}
 	for position, sale := range state.lines {
@@ -259,34 +304,34 @@ func (state *quoteState) rebates(snapshot Object) {
 			continue
 		}
 		id := Int(sale["product_id"])
-		if policies[id] == nil {
-			policies[id] = map[[2]int64]RebateHit{}
-		}
 		names := []string{}
 		hits := state.policies.Rebates[index]
 		for _, kind := range slices.Sorted(maps.Keys(hits)) {
 			hit := hits[kind]
-			coord := [2]int64{kind, 0}
-			if hit.UnitID != nil {
-				coord[1] = *hit.UnitID
+			amount := new(big.Rat)
+			if hit.PerUnitCents != nil {
+				amount.Mul(policyMainAmount(sale), new(big.Rat).SetInt64(*hit.PerUnitCents))
+			} else {
+				amount.SetFrac(big.NewInt(rebateNumerator(sale, hit)), big.NewInt(10000))
 			}
-			if _, ok := policies[id][coord]; !ok {
-				policies[id][coord] = hit
+			if amounts[kind] == nil {
+				amounts[kind] = make([]*big.Rat, len(state.lines))
 			}
-			numerator := rebateNumerator(sale, hit)
+			amounts[kind][position] = amount
 			if hit.Source == "customer_product" && state.policies.Remarks[id] != "" {
-				triggers[[2]int64{id, kind}] += numerator
+				key := [2]int64{id, kind}
+				if triggers[key] == nil {
+					triggers[key] = new(big.Rat)
+				}
+				triggers[key].Add(triggers[key], amount)
 			}
 			if kind == 1 {
-				sale["rebate_cents"] = numerator / 10000
 				sale["rule_source"] = hit.Source
-				if hit.UnitID == nil {
-					key := fmt.Sprint(Int(sale["product_id"]))
-					if hit.PerUnitCents != nil {
-						normalAmounts[key] = *hit.PerUnitCents
-					} else {
-						normalRates[key] = hit.RateBPS
-					}
+				key := fmt.Sprint(Int(sale["product_id"]))
+				if hit.PerUnitCents != nil {
+					normalAmounts[key] = *hit.PerUnitCents
+				} else {
+					normalRates[key] = hit.RateBPS
 				}
 			}
 			if name := strings.TrimSpace(state.policies.RebateNames[kind]); name != "" && !slices.Contains(names, name) {
@@ -297,25 +342,30 @@ func (state *quoteState) rebates(snapshot Object) {
 			sale["discount_policy"] = strings.Join(names, ",")
 		}
 	}
-	for key, numerator := range triggers {
-		if numerator >= 5000 {
+	for key, amount := range triggers {
+		if amount.Cmp(big.NewRat(1, 2)) >= 0 {
 			state.triggered[key[0]] = true
 		}
 	}
-	for index, sale := range state.sales {
-		if !state.refs[index].Eligible {
-			continue
+	var totalRebate int64
+	for _, kind := range slices.Sorted(maps.Keys(amounts)) {
+		values := amounts[kind]
+		field := "rebate_type_cents"
+		if kind == 1 {
+			field = "rebate_cents"
 		}
-		for coord, hit := range policies[Int(sale["product_id"])] {
-			if hit.UnitID == nil || *hit.UnitID == Int(sale["unit_id"]) {
-				byType[coord[0]] += rebateNumerator(sale, hit)
-			}
+		amount, err := policyAllocate(state.lines, values, field)
+		if err != nil {
+			return err
+		}
+		byType[kind] = amount
+		totalRebate += amount
+		if totalRebate > 100000000000 {
+			return Bad("订单返利超出上限")
 		}
 	}
-	var totalRebate int64
-	for kind, amount := range byType {
-		byType[kind] = (amount + 5000) / 10000
-		totalRebate += byType[kind]
+	for _, line := range state.lines {
+		delete(line, "rebate_type_cents")
 	}
 	snapshot["rebate_cents"] = totalRebate
 	snapshot["rebate_by_type"] = toObject(byType)
@@ -326,6 +376,7 @@ func (state *quoteState) rebates(snapshot Object) {
 		snapshot["product_rebate_per_unit_cents"] = toObject(normalAmounts)
 	}
 	snapshot["rebate_bps"] = state.policies.FallbackBPS
+	return nil
 }
 
 func rebateNumerator(sale Object, hit RebateHit) int64 {
@@ -347,15 +398,25 @@ func (app *App) calculate(ctx context.Context, user Identity, input orderInput, 
 	if customer == nil {
 		return nil, Bad("智邦没有该客户或当前账号不可查看")
 	}
-	address := strings.TrimSpace(input.Address)
-	if address == "" {
-		address = strings.TrimSpace(Str(customer["address"]))
+	rawCustomerID := strings.TrimSpace(Str(customer["zhibang_customer_id"]))
+	if rawCustomerID != "" && (!shippingCanonicalUint(rawCustomerID) || rawCustomerID != strconv.FormatInt(input.CustomerID, 10)) {
+		rawCustomerID = ""
 	}
+	address := ""
+	var frozenShipping Object
 	if input.Delivery == "pickup" {
-		address = ""
-	}
-	if input.Delivery == "delivery" && (address == "" || chars(address) > 200) {
-		return nil, Bad("送货订单须填写 1 至 200 字的收货地址")
+		input.ShippingSelection = shippingSelectionField{}
+		input.Address = ""
+		input.Header.Recipient = ""
+		input.Header.RecipientPhone = ""
+	} else if selection := input.ShippingSelection.selection(); selection != nil {
+		var err error
+		frozenShipping, err = app.resolveShippingSelectionRaw(ctx, input.CustomerID, rawCustomerID, *selection)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		address = strings.TrimSpace(input.Address)
 	}
 	var company any
 	if input.Delivery != "pickup" && input.Company != nil {
@@ -392,6 +453,17 @@ func (app *App) calculate(ctx context.Context, user Identity, input orderInput, 
 		header.BusinessType = "正常"
 	}
 	snapshot := Object{"customer_name": customer["name"], "zhibang_name": customer["name"], "customer_category": customer["category"], "address": address, "header": toObject(header), "rebate_bps": int64(0), "discount_cents": int64(0), "total_cents": int64(0), "freight_cents": int64(0), "lines": []Object{}}
+	if rawCustomerID != "" {
+		snapshot["zhibang_customer_id"] = rawCustomerID
+		if service, ok := app.Contract.(*contractService); ok && service.creationSource != "" {
+			snapshot["contract_customer_source"] = service.creationSource
+		}
+	}
+	if frozenShipping != nil {
+		if err = applyFrozenShipping(snapshot, frozenShipping); err != nil {
+			return nil, err
+		}
+	}
 	if customer["category"] == nil {
 		delete(snapshot, "customer_category")
 	}
@@ -409,6 +481,44 @@ func (app *App) calculate(ctx context.Context, user Identity, input orderInput, 
 	}
 	if err = state.assemble(ctx, snapshot); err != nil {
 		return nil, err
+	}
+	if !user.Staff() && len(state.conflictProducts) > 0 {
+		const customerConflictMsg = "同一商品的出库信息不一致。若本次无需指定出库信息，请清除该商品的出库信息后重新试算。需保留不同出库安排，请联系业务员。"
+		problems := []Object{}
+		for index, item := range input.Items {
+			if !state.conflictProducts[item.ProductID] || index >= len(state.refs) || !state.refs[index].Eligible {
+				continue
+			}
+			name := ""
+			if product := state.products[item.ProductID]; product != nil {
+				name = Str(product["name"])
+			}
+			problems = append(problems, Object{
+				"index":        index,
+				"product_id":   item.ProductID,
+				"product_name": name,
+				"code":         "gift_assignment_conflict",
+				"message":      customerConflictMsg,
+			})
+		}
+		return nil, &APIError{Status: 400, Message: customerConflictMsg, LineErrors: problems}
+	}
+	if input.Terms != nil && len(input.Terms.GiftDetails) > 0 {
+		kept := slices.Clone(input.Terms.GiftDetails)[:0]
+		for _, detail := range input.Terms.GiftDetails {
+			if state.conflictGiftKeys[detail.RowKey] && (strings.TrimSpace(detail.Warehouse) != "" || strings.TrimSpace(detail.Storage) != "" || strings.TrimSpace(detail.Outbound) != "") {
+				kept = append(kept, detail)
+			}
+		}
+		if len(kept) != len(input.Terms.GiftDetails) {
+			pruned := *input.Terms
+			pruned.GiftDetails = kept
+			if len(pruned.Prices) == 0 && len(pruned.Gifts) == 0 && len(pruned.GiftDetails) == 0 {
+				delete(snapshot, "manual_terms")
+			} else {
+				snapshot["manual_terms"] = toObject(&pruned)
+			}
+		}
 	}
 	return snapshot, nil
 }

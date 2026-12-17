@@ -96,9 +96,11 @@ func TestImportScopeDisabledInheritedAndStructuralErrorsSkipOptionsAndLocateSing
 
 	// 1. Explicitly disabled split row: preview + confirm must perform 0 option reads.
 	disabledRow := make([]string, len(importCombined))
-	disabledRow[0], disabledRow[1], disabledRow[2], disabledRow[5], disabledRow[6], disabledRow[7], disabledRow[9], disabledRow[10] = "模拟甲", "模拟点心", "件", "10", "2", "件", "A", "P"
-	disabledRow[19], disabledRow[20], disabledRow[21], disabledRow[22], disabledRow[24] = "指定客户", "按本页档位赠送", "停用拆分", "达标只赠一次", "否"
-	disabledRow[27], disabledRow[28], disabledRow[29], disabledRow[30] = "1", "赠送", "1", "任意未校验类型"
+	disabledRow[importColCustomerName], disabledRow[importColProductName] = "模拟甲", "模拟点心"
+	disabledRow[importColBuyQuantity], disabledRow[importColGiftQuantity] = "10", "2"
+	disabledRow[importColCustomerCode], disabledRow[importColProductCode] = "A", "P"
+	disabledRow[importColGiftScope], disabledRow[importColGiftArrangement], disabledRow[importColGiftLabel], disabledRow[importColGiftRepeat], disabledRow[importColGiftEnabled] = "指定客户", "按本页档位赠送", "停用拆分", "达标只赠一次", "否"
+	disabledRow[importColSplit1Quantity], disabledRow[importColSplit1Business], disabledRow[importColSplit2Quantity], disabledRow[importColSplit2Business] = "1", "赠送", "1", "任意未校验类型"
 	disabledCSV := strings.Join(importCombined, ",") + "\n" + strings.Join(disabledRow, ",") + "\n"
 	disabledInput := fixture.preview(t, disabledCSV)
 	if status, result := fixture.post(importTestRoot+"confirm", disabledInput); status != 200 || result["code"] != "committed" {
@@ -110,9 +112,11 @@ func TestImportScopeDisabledInheritedAndStructuralErrorsSkipOptionsAndLocateSing
 
 	// 2. Blank enabled column inheriting disabled state: 0 option reads.
 	inheritRow := make([]string, len(importCombined))
-	inheritRow[0], inheritRow[1], inheritRow[2], inheritRow[5], inheritRow[6], inheritRow[7], inheritRow[9], inheritRow[10] = "模拟甲", "模拟点心", "件", "20", "4", "件", "A", "P"
-	inheritRow[19], inheritRow[20], inheritRow[21], inheritRow[22], inheritRow[24] = "指定客户", "按本页档位赠送", "继承停用", "达标只赠一次", ""
-	inheritRow[27], inheritRow[28], inheritRow[29], inheritRow[30] = "2", "赠送", "2", "继承未校验"
+	inheritRow[importColCustomerName], inheritRow[importColProductName] = "模拟甲", "模拟点心"
+	inheritRow[importColBuyQuantity], inheritRow[importColGiftQuantity] = "20", "4"
+	inheritRow[importColCustomerCode], inheritRow[importColProductCode] = "A", "P"
+	inheritRow[importColGiftScope], inheritRow[importColGiftArrangement], inheritRow[importColGiftLabel], inheritRow[importColGiftRepeat], inheritRow[importColGiftEnabled] = "指定客户", "按本页档位赠送", "继承停用", "达标只赠一次", ""
+	inheritRow[importColSplit1Quantity], inheritRow[importColSplit1Business], inheritRow[importColSplit2Quantity], inheritRow[importColSplit2Business] = "2", "赠送", "2", "继承未校验"
 	inheritCSV := strings.Join(importCombined, ",") + "\n" + strings.Join(inheritRow, ",") + "\n"
 	if status, preview := fixture.post(importTestRoot+"preview", Object{"csv": inheritCSV, "overwrite": true}); status != 200 || len(Objects(preview["issues"])) != 0 {
 		t.Fatalf("空白继承停用预检应通过: %d %#v", status, preview)
@@ -124,12 +128,16 @@ func TestImportScopeDisabledInheritedAndStructuralErrorsSkipOptionsAndLocateSing
 	// 3. Single-segment split on line 3 beside a valid ordinary tier on line 2:
 	// must report at line 3 column 拆分2数量 and make 0 option reads.
 	line2 := make([]string, len(importCombined))
-	line2[0], line2[1], line2[2], line2[5], line2[6], line2[7], line2[9], line2[10] = "模拟乙", "模拟点心", "件", "30", "2", "件", "B", "P"
-	line2[19], line2[20], line2[21], line2[22], line2[24] = "指定客户", "按本页档位赠送", "正常档", "达标只赠一次", "是"
+	line2[importColCustomerName], line2[importColProductName] = "模拟乙", "模拟点心"
+	line2[importColBuyQuantity], line2[importColGiftQuantity] = "30", "2"
+	line2[importColCustomerCode], line2[importColProductCode] = "B", "P"
+	line2[importColGiftScope], line2[importColGiftArrangement], line2[importColGiftLabel], line2[importColGiftRepeat], line2[importColGiftEnabled] = "指定客户", "按本页档位赠送", "正常档", "达标只赠一次", "是"
 	line3 := make([]string, len(importCombined))
-	line3[0], line3[1], line3[2], line3[5], line3[6], line3[7], line3[9], line3[10] = "模拟乙", "模拟点心", "件", "40", "2", "件", "B", "P"
-	line3[19], line3[20], line3[21], line3[22], line3[24] = "指定客户", "按本页档位赠送", "单段错", "达标只赠一次", "是"
-	line3[27], line3[28] = "2", "赠送"
+	line3[importColCustomerName], line3[importColProductName] = "模拟乙", "模拟点心"
+	line3[importColBuyQuantity], line3[importColGiftQuantity] = "40", "2"
+	line3[importColCustomerCode], line3[importColProductCode] = "B", "P"
+	line3[importColGiftScope], line3[importColGiftArrangement], line3[importColGiftLabel], line3[importColGiftRepeat], line3[importColGiftEnabled] = "指定客户", "按本页档位赠送", "单段错", "达标只赠一次", "是"
+	line3[importColSplit1Quantity], line3[importColSplit1Business] = "2", "赠送"
 	singleSegCSV := strings.Join(importCombined, ",") + "\n" + strings.Join(line2, ",") + "\n" + strings.Join(line3, ",") + "\n"
 	status, preview := fixture.post(importTestRoot+"preview", Object{"csv": singleSegCSV, "overwrite": true})
 	if status != 200 {
@@ -253,9 +261,11 @@ func TestImportScopeExplicitTierIgnoresRetiredOldTierAndLocatesAllSegments(t *te
 		return Object{"options": []any{Object{"value": "赠送"}, Object{"value": "促销"}}}
 	}
 	row := make([]string, len(importCombined))
-	row[0], row[1], row[2], row[5], row[6], row[7], row[9], row[10] = "模拟甲", "模拟点心", "件", "20", "4", "件", "A", "P"
-	row[19], row[20], row[21], row[22], row[24] = "指定客户", "按本页档位赠送", "新档", "达标只赠一次", "是"
-	row[27], row[28], row[29], row[30] = "2", "赠送", "2", "促销"
+	row[importColCustomerName], row[importColProductName] = "模拟甲", "模拟点心"
+	row[importColBuyQuantity], row[importColGiftQuantity] = "20", "4"
+	row[importColCustomerCode], row[importColProductCode] = "A", "P"
+	row[importColGiftScope], row[importColGiftArrangement], row[importColGiftLabel], row[importColGiftRepeat], row[importColGiftEnabled] = "指定客户", "按本页档位赠送", "新档", "达标只赠一次", "是"
+	row[importColSplit1Quantity], row[importColSplit1Business], row[importColSplit2Quantity], row[importColSplit2Business] = "2", "赠送", "2", "促销"
 	addCSV := strings.Join(importCombined, ",") + "\n" + strings.Join(row, ",") + "\n"
 	status, preview := fixture.post(importTestRoot+"preview", Object{"csv": addCSV, "overwrite": true})
 	if status != 200 || len(Objects(preview["issues"])) != 0 {
@@ -269,13 +279,17 @@ func TestImportScopeExplicitTierIgnoresRetiredOldTierAndLocatesAllSegments(t *te
 	// Two rows with multiple invalid segments (including duplicate invalid names)
 	// must report every segment at its exact source line and column.
 	row2 := make([]string, len(importCombined))
-	row2[0], row2[1], row2[2], row2[5], row2[6], row2[7], row2[9], row2[10] = "模拟甲", "模拟点心", "件", "30", "2", "件", "A", "P"
-	row2[19], row2[20], row2[21], row2[22], row2[24] = "指定客户", "按本页档位赠送", "错1", "达标只赠一次", "是"
-	row2[27], row2[28], row2[29], row2[30] = "1", "甲错", "1", "甲错"
+	row2[importColCustomerName], row2[importColProductName] = "模拟甲", "模拟点心"
+	row2[importColBuyQuantity], row2[importColGiftQuantity] = "30", "2"
+	row2[importColCustomerCode], row2[importColProductCode] = "A", "P"
+	row2[importColGiftScope], row2[importColGiftArrangement], row2[importColGiftLabel], row2[importColGiftRepeat], row2[importColGiftEnabled] = "指定客户", "按本页档位赠送", "错1", "达标只赠一次", "是"
+	row2[importColSplit1Quantity], row2[importColSplit1Business], row2[importColSplit2Quantity], row2[importColSplit2Business] = "1", "甲错", "1", "甲错"
 	row3 := make([]string, len(importCombined))
-	row3[0], row3[1], row3[2], row3[5], row3[6], row3[7], row3[9], row3[10] = "模拟甲", "模拟点心", "件", "40", "2", "件", "A", "P"
-	row3[19], row3[20], row3[21], row3[22], row3[24] = "指定客户", "按本页档位赠送", "错2", "达标只赠一次", "是"
-	row3[27], row3[28], row3[29], row3[30] = "1", "赠送", "1", "丙错"
+	row3[importColCustomerName], row3[importColProductName] = "模拟甲", "模拟点心"
+	row3[importColBuyQuantity], row3[importColGiftQuantity] = "40", "2"
+	row3[importColCustomerCode], row3[importColProductCode] = "A", "P"
+	row3[importColGiftScope], row3[importColGiftArrangement], row3[importColGiftLabel], row3[importColGiftRepeat], row3[importColGiftEnabled] = "指定客户", "按本页档位赠送", "错2", "达标只赠一次", "是"
+	row3[importColSplit1Quantity], row3[importColSplit1Business], row3[importColSplit2Quantity], row3[importColSplit2Business] = "1", "赠送", "1", "丙错"
 	multiCSV := strings.Join(importCombined, ",") + "\n" + strings.Join(row2, ",") + "\n" + strings.Join(row3, ",") + "\n"
 	status, multiPreview := fixture.post(importTestRoot+"preview", Object{"csv": multiCSV, "overwrite": true})
 	if status != 200 {

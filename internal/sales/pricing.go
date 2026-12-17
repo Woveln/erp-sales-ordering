@@ -73,28 +73,27 @@ func newLine(product Object, quantity, unitID int64, gift bool, rates map[freigh
 	if gift {
 		line["price_cents"] = int64(0)
 	}
-	if rate, ok := rates[freightUnit{id, unitID}]; ok {
-		line["freight_source"] = "rule"
-		line["freight_cents"] = quantity * rate
-	}
 	return line
 }
 
 type quoteState struct {
-	app          *App
-	user         Identity
-	input        orderInput
-	normal, gift string
-	products     map[int64]Object
-	refs         []PolicyRef
-	policies     Policies
-	failed       map[int]Object
-	usedKeys     map[string]bool
-	legacyPriced map[int64]bool
-	lines        []Object
-	sales        map[int]Object
-	triggered    map[int64]bool
-	lineSource   []int
+	app              *App
+	user             Identity
+	input            orderInput
+	normal, gift     string
+	products         map[int64]Object
+	refs             []PolicyRef
+	policies         Policies
+	failed           map[int]Object
+	usedKeys         map[string]bool
+	legacyPriced     map[int64]bool
+	lines            []Object
+	sales            map[int]Object
+	triggered        map[int64]bool
+	lineSource       []int
+	mainGroups       map[int64]*purchaseMainGroup
+	conflictGiftKeys map[string]bool
+	conflictProducts map[int64]bool
 }
 
 func (state *quoteState) problem(index int, code, message string) {
@@ -212,6 +211,12 @@ func (state *quoteState) saleLine(ctx context.Context, index int) (Object, error
 	line["note"] = item.Note
 	line["points"] = item.Points
 	line["auxiliary_quantity"] = item.Auxiliary
+	evidence, _, err := state.mainEvidence(ctx, state.products[item.ProductID], state.refs[index].UnitID, item.Quantity)
+	if err != nil {
+		state.problem(index, "main_unit_invalid", err.Error())
+		return nil, nil
+	}
+	line["policy_quantity"] = evidence
 	if declared {
 		line["gift"] = true
 		line["rule_source"] = "manual"
@@ -264,32 +269,25 @@ func (state *quoteState) giftLines(index int) []Object {
 		return result
 	}
 	for _, rule := range state.policies.Gifts[index] {
-		uses := int64(1)
-		if rule.Repeat {
-			uses = item.Quantity / rule.BuyQuantity
-			if rule.MaxUses != nil {
-				uses = min(uses, *rule.MaxUses)
-			}
-		}
+		uses := rule.Uses
 		if uses <= 0 || rule.GiftQuantity > 100000/uses {
 			state.problem(index, "gift_quantity", "搭赠数量超出上限")
 			return nil
 		}
 		product := state.products[rule.GiftProductID]
-		unit := Int(product["unit_id"])
-		if rule.GiftUnitID != nil {
-			unit = *rule.GiftUnitID
-			if productUnit(product, unit) == nil {
-				state.problem(index, "gift_unit_invalid", fmt.Sprintf("搭赠规则指定的赠品单位（ID %d）不属于赠品「%s」的销售单位", unit, product["name"]))
-				return nil
-			}
+		group := state.mainGroups[rule.GiftProductID]
+		if group == nil {
+			state.problem(index, "gift_unit_invalid", "赠品主单位不可用，请核对赠品商品数量组")
+			return nil
 		}
+		unit := group.targetID
 		segments := rule.Split
 		if len(segments) == 0 {
 			segments = []GiftSplit{{Quantity: rule.GiftQuantity}}
 		}
 		for position, segment := range segments {
 			line := newLine(product, uses*segment.Quantity, unit, true, state.policies.Freight)
+			line["policy_quantity"] = Object{"unit_id": unit, "unit_name": group.target, "source_factor": group.factors[group.target], "target_factor": group.factors[group.target], "numerator": fmt.Sprint(uses * segment.Quantity), "denominator": "1"}
 			line["policy"] = rule.Label
 			line["discount_policy"] = rule.Label
 			line["source_product_id"] = item.ProductID
@@ -306,7 +304,45 @@ func (state *quoteState) giftLines(index int) []Object {
 			line["warehouse"] = item.Warehouse
 			line["storage_location"] = item.Storage
 			line["outbound_method"] = item.Outbound
-			line["note"] = "搭赠｜" + rule.Label
+			sources := []string{}
+			conflict := false
+			for source, ref := range state.refs {
+				if ref.ProductID != item.ProductID || !ref.Eligible {
+					continue
+				}
+				origin := state.input.Items[source]
+				sources = append(sources, *origin.RowKey)
+				if origin.Warehouse != item.Warehouse || origin.Storage != item.Storage || origin.Outbound != item.Outbound {
+					conflict = true
+				}
+			}
+			if conflict {
+				line["warehouse"], line["storage_location"], line["outbound_method"] = "", "", ""
+				if state.conflictGiftKeys == nil {
+					state.conflictGiftKeys = map[string]bool{}
+				}
+				state.conflictGiftKeys[Str(line["row_key"])] = true
+				if state.conflictProducts == nil {
+					state.conflictProducts = map[int64]bool{}
+				}
+				state.conflictProducts[item.ProductID] = true
+			}
+			line["source_row_keys"] = sources
+			line["requires_gift_assignment"] = conflict
+			if conflict && state.input.Terms != nil {
+				for _, detail := range state.input.Terms.GiftDetails {
+					if detail.RowKey == line["row_key"] {
+						if strings.TrimSpace(detail.Warehouse) != "" || strings.TrimSpace(detail.Storage) != "" || strings.TrimSpace(detail.Outbound) != "" {
+							line["warehouse"], line["storage_location"], line["outbound_method"] = detail.Warehouse, detail.Storage, detail.Outbound
+							line["requires_gift_assignment"] = false
+						}
+					}
+				}
+			}
+			line["note"] = "搭赠"
+			if label := strings.TrimSpace(rule.Label); label != "" && label != "搭赠" {
+				line["note"] = "搭赠｜" + rule.Label
+			}
 			result = append(result, line)
 		}
 	}

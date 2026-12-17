@@ -64,7 +64,7 @@ func TestPolicyLateFailureRollsBackAndConcurrentSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := `{"product_id":10,"rebates":[{"type_id":1,"op":"save","expected":` + string(stamp) + `,"value":{"rate_bps":900,"enabled":true}}],"gift":{"op":"save","expected":null,"value":{"no_auto_gift":true,"enabled":true,"tiers":[]}},"freights":[{"unit_id":7,"expected_revision":null,"expected_unit_cents":null,"unit_cents":125}]}`
+	body := `{"product_id":10,"rebates":[{"type_id":1,"op":"save","expected":` + string(stamp) + `,"value":{"rate_bps":900,"enabled":true}}],"gift":{"op":"save","expected":null,"value":{"no_auto_gift":true,"enabled":true,"tiers":[]}},"freights":[{"expected_revision":null,"expected_unit_cents":null,"unit_cents":125}]}`
 	if _, err = db.Exec(`CREATE TRIGGER fail_freight BEFORE INSERT ON customer_product_freight BEGIN SELECT RAISE(ABORT,'injected failure'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +91,7 @@ func TestPolicyLateFailureRollsBackAndConcurrentSave(t *testing.T) {
 		go func() {
 			req := httptest.NewRequest("PUT", path, strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(PolicySchemaHeader, PolicySchemaVersion)
 			req.SetPathValue("customer_id", "100")
 			<-start
 			results <- save(httptest.NewRecorder(), req, policyAdmin())
@@ -117,6 +118,9 @@ func policyCall(t *testing.T, handler Handler, method, path string, pathValues m
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	if method != "GET" && method != "HEAD" {
+		req.Header.Set(PolicySchemaHeader, PolicySchemaVersion)
+	}
 	for name, value := range pathValues {
 		req.SetPathValue(name, value)
 	}
@@ -179,6 +183,9 @@ func TestPolicyLegacyMigrationResolveAndAudit(t *testing.T) {
 		if name < "0006" {
 			continue
 		}
+		if name[:4] == "0028" {
+			break
+		}
 		text, _ := assets.Files.ReadFile("migrations/" + name)
 		if _, err := db.Exec(string(text)); err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -189,9 +196,6 @@ func TestPolicyLegacyMigrationResolveAndAudit(t *testing.T) {
 			}
 		}
 	}
-	if _, err := db.Exec(`INSERT INTO customer_product_freight(customer_id,product_id,unit_id,unit_cents) VALUES(100,10,7,125)`); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := db.Exec(`INSERT INTO customer_product_remarks(customer_id,product_id,remark,version) VALUES(100,10,'到货前联系',? )`, "11111111-1111-4111-8111-111111111111"); err != nil {
 		t.Fatal(err)
 	}
@@ -201,6 +205,24 @@ func TestPolicyLegacyMigrationResolveAndAudit(t *testing.T) {
 	}
 	if legacy != 7 {
 		t.Fatalf("migrated archive rows=%d", legacy)
+	}
+	text28, _ := assets.Files.ReadFile("migrations/0028_policy_purchase_main.sql")
+	if _, err := db.Exec(string(text28)); err != nil {
+		t.Fatalf("0028: %v", err)
+	}
+	var resetRebates, resetGifts, resetFreight int
+	if err := db.QueryRow(`SELECT (SELECT count(*) FROM rebate_rules),(SELECT count(*) FROM gift_rules_v2),(SELECT count(*) FROM customer_product_freight)`).Scan(&resetRebates, &resetGifts, &resetFreight); err != nil || resetRebates != 0 || resetGifts != 0 || resetFreight != 0 {
+		t.Fatalf("0028 reset failed: %d %d %d %v", resetRebates, resetGifts, resetFreight, err)
+	}
+	if _, err := db.Exec(`INSERT INTO rebate_rules(scope,customer_id,product_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES
+		('customer_all',100,NULL,1,500,1,1,'manual','2026-01-01T00:00:00+08:00'),
+		('customer_product',100,10,1,1000,1,1,'manual','2026-01-01T00:00:00+08:00'),
+		('customer_product',100,10,2,300,1,1,'manual','2026-01-01T00:00:00+08:00');
+		INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_at) VALUES
+		('customer',100,10,0,'[{"buy_quantity":5,"gift_product_id":20,"gift_quantity":1,"label":"买五赠一","repeat":false}]',1,1,'manual','2026-01-01T00:00:00+08:00'),
+		('all',NULL,10,0,'[{"buy_quantity":10,"gift_product_id":21,"gift_quantity":2,"label":"通用档","repeat":true}]',1,1,'manual','2026-01-01T00:00:00+08:00');
+		INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(100,10,125)`); err != nil {
+		t.Fatal(err)
 	}
 	service := &policyService{&App{DB: db}}
 	tx, err := db.Begin()
@@ -224,7 +246,7 @@ func TestPolicyLegacyMigrationResolveAndAudit(t *testing.T) {
 	if result.Gifts[0][0].Label != "买五赠一" || result.Gifts[0][1].Label != "通用档" {
 		t.Fatalf("gift rules=%#v", result.Gifts[0])
 	}
-	if result.Freight[freightUnit{10, 7}] != 125 || result.Remarks[10] != "到货前联系" {
+	if result.Freight[freightUnit{10, 0}] != 125 || result.Remarks[10] != "到货前联系" {
 		t.Fatalf("freight/remarks=%#v %#v", result.Freight, result.Remarks)
 	}
 }
@@ -232,11 +254,10 @@ func TestPolicyLegacyMigrationResolveAndAudit(t *testing.T) {
 func TestPolicyResolveRebatePriorityGiftBlockAndDates(t *testing.T) {
 	db := policyMigrations(t, "")
 	seed := []string{
-		`INSERT INTO rebate_rules(scope,customer_id,product_id,unit_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES('customer_all',100,NULL,NULL,1,500,1,1,'manual','2026-01-01T00:00:00+08:00')`,
-		`INSERT INTO rebate_rules(scope,customer_id,product_id,unit_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES('customer_product',100,10,NULL,1,0,1,1,'manual','2026-01-01T00:00:00+08:00')`,
-		`INSERT INTO rebate_rules(scope,customer_id,product_id,unit_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES('customer_product',100,20,5,1,700,1,1,'manual','2026-01-01T00:00:00+08:00')`,
-		`INSERT INTO rebate_rules(scope,customer_id,product_id,unit_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES('customer_product',100,20,NULL,1,100,1,1,'manual','2026-01-01T00:00:00+08:00')`,
-		`INSERT INTO rebate_rules(scope,customer_id,product_id,unit_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES('customer_product',100,30,NULL,1,900,0,1,'manual','2026-01-01T00:00:00+08:00')`,
+		`INSERT INTO rebate_rules(scope,customer_id,product_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES('customer_all',100,NULL,1,500,1,1,'manual','2026-01-01T00:00:00+08:00')`,
+		`INSERT INTO rebate_rules(scope,customer_id,product_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES('customer_product',100,10,1,0,1,1,'manual','2026-01-01T00:00:00+08:00')`,
+		`INSERT INTO rebate_rules(scope,customer_id,product_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES('customer_product',100,20,1,700,1,1,'manual','2026-01-01T00:00:00+08:00')`,
+		`INSERT INTO rebate_rules(scope,customer_id,product_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES('customer_product',100,30,1,900,0,1,'manual','2026-01-01T00:00:00+08:00')`,
 		`INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_at) VALUES('customer',100,10,1,'[]',1,1,'manual','2026-01-01T00:00:00+08:00')`,
 		`INSERT INTO gift_rules_v2(scope,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_at) VALUES('all',10,0,'[{"buy_quantity":1,"gift_product_id":9,"gift_quantity":1,"label":"通用","repeat":true}]',1,1,'manual','2026-01-01T00:00:00+08:00')`,
 		`INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,starts_on,version,source,updated_at) VALUES('customer',100,30,0,'[{"buy_quantity":1,"gift_product_id":9,"gift_quantity":1,"label":"未来","repeat":true}]',1,'2027-01-01',1,'manual','2026-01-01T00:00:00+08:00')`,
@@ -258,7 +279,7 @@ func TestPolicyResolveRebatePriorityGiftBlockAndDates(t *testing.T) {
 	if result.Rebates[0][1].RateBPS != 0 {
 		t.Fatalf("explicit zero did not block fallback: %#v", result.Rebates[0])
 	}
-	if result.Rebates[1][1].RateBPS != 700 || result.Rebates[2][1].RateBPS != 100 {
+	if result.Rebates[1][1].RateBPS != 700 || result.Rebates[2][1].RateBPS != 700 {
 		t.Fatalf("unit priority=%#v %#v", result.Rebates[1], result.Rebates[2])
 	}
 	if result.Rebates[3][1].RateBPS != 500 {
@@ -276,8 +297,8 @@ func TestPolicyCustomerBundleRollbackSuccessAndPrecision(t *testing.T) {
 	db := policyMigrations(t, "")
 	routes := policyRoutes(t, db, nil)
 	handler := routes["PUT /api/admin/customer-policies/{customer_id}"]
-	gift := `{"no_auto_gift":false,"enabled":true,"starts_on":null,"ends_on":null,"tiers":[{"buy_quantity":2,"gift_product_id":9,"gift_quantity":1,"label":"买二赠一","repeat":true,"max_uses":null,"buy_unit_id":null,"gift_unit_id":null}]}`
-	body := `{"product_id":10,"rebates":[{"type_id":1,"unit_id":null,"op":"save","expected":null,"value":{"rate_bps":1200,"per_unit_cents":null,"enabled":true,"starts_on":null,"ends_on":null}}],"gift":{"op":"save","expected":null,"value":` + gift + `},"freights":[{"unit_id":7,"expected_revision":1,"expected_unit_cents":99,"unit_cents":0}]}`
+	gift := `{"no_auto_gift":false,"enabled":true,"starts_on":null,"ends_on":null,"tiers":[{"buy_quantity":2,"gift_product_id":9,"gift_quantity":1,"label":"买二赠一","repeat":true,"max_uses":null}]}`
+	body := `{"product_id":10,"rebates":[{"type_id":1,"op":"save","expected":null,"value":{"rate_bps":1200,"per_unit_cents":null,"enabled":true,"starts_on":null,"ends_on":null}}],"gift":{"op":"save","expected":null,"value":` + gift + `},"freights":[{"expected_revision":1,"expected_unit_cents":99,"unit_cents":0}]}`
 	status, response := policyCall(t, handler, "PUT", "/api/admin/customer-policies/100", map[string]string{"customer_id": "100"}, body)
 	if status != 409 || response["path"] != "freights.0" {
 		t.Fatalf("expected freight conflict, got %d %#v", status, response)
@@ -289,7 +310,7 @@ func TestPolicyCustomerBundleRollbackSuccessAndPrecision(t *testing.T) {
 		}
 	}
 	body = strings.Replace(body, `"expected_revision":1,"expected_unit_cents":99`, `"expected_revision":null,"expected_unit_cents":null`, 1)
-	body = strings.Replace(body, `"freights":[{"unit_id":7,"expected_revision":null,"expected_unit_cents":null,"unit_cents":0}]}`, `"freights":[{"unit_id":7,"expected_revision":null,"expected_unit_cents":null,"unit_cents":0}],"remark":{"expected_version":null,"text":"到货前联系"}}`, 1)
+	body = strings.Replace(body, `"freights":[{"expected_revision":null,"expected_unit_cents":null,"unit_cents":0}]}`, `"freights":[{"expected_revision":null,"expected_unit_cents":null,"unit_cents":0}],"remark":{"expected_version":null,"text":"到货前联系"}}`, 1)
 	status, response = policyCall(t, handler, "PUT", "/api/admin/customer-policies/100", map[string]string{"customer_id": "100"}, body)
 	if status != 200 {
 		t.Fatalf("bundle failed %d %#v", status, response)
@@ -303,7 +324,7 @@ func TestPolicyCustomerBundleRollbackSuccessAndPrecision(t *testing.T) {
 	if audits != 2 {
 		t.Fatalf("audits=%d", audits)
 	}
-	stale := `{"product_id":10,"rebates":[{"type_id":1,"unit_id":null,"op":"save","expected":null,"value":{"rate_bps":1300,"per_unit_cents":null,"enabled":true}}]}`
+	stale := `{"product_id":10,"rebates":[{"type_id":1,"op":"save","expected":null,"value":{"rate_bps":1300,"per_unit_cents":null,"enabled":true}}]}`
 	status, response = policyCall(t, handler, "PUT", "/api/admin/customer-policies/100", map[string]string{"customer_id": "100"}, stale)
 	if status != 409 || response["path"] != "rebates.0" {
 		t.Fatalf("stale baseline %d %#v", status, response)
@@ -314,12 +335,13 @@ func TestPolicyCustomerBundleRollbackSuccessAndPrecision(t *testing.T) {
 		t.Fatalf("rollback changed version=%d", version)
 	}
 	cases := []struct{ body, path string }{
-		{`{"product_id":10,"rebates":[{"type_id":1,"unit_id":null,"op":"save","expected":null,"value":{"rate_bps":1,"per_unit_cents":1000001,"enabled":true}}]}`, `rebates.0`},
-		{`{"product_id":10,"freights":[{"unit_id":7,"expected_revision":null,"expected_unit_cents":null,"unit_cents":-1}]}`, `freights.0`},
-		{`{"product_id":10,"freights":[{"unit_id":7,"expected_revision":null,"expected_unit_cents":null,"unit_cents":1000001}]}`, `freights.0`},
-		{`{"product_id":10,"freights":[{"unit_id":7,"expected_revision":null,"expected_unit_cents":null,"unit_cents":1.5}]}`, ``},
-		{`{"product_id":10,"freights":[{"unit_id":7,"unit_cents":0}]}`, ``},
-		{`{"product_id":10,"freights":[{"unit_id":7,"expected_revision":null,"expected_unit_cents":null,"unit_cents":0}],"unknown":1}`, ``},
+		{`{"product_id":10,"rebates":[{"type_id":1,"op":"save","expected":null,"value":{"rate_bps":1,"per_unit_cents":1000001,"enabled":true}}]}`, `rebates.0`},
+		{`{"product_id":10,"rebates":[{"type_id":1,"unit_id":7,"op":"save","expected":null,"value":{"rate_bps":100,"enabled":true}}]}`, ``},
+		{`{"product_id":10,"freights":[{"expected_revision":null,"expected_unit_cents":null,"unit_cents":-1}]}`, `freights.0`},
+		{`{"product_id":10,"freights":[{"expected_revision":null,"expected_unit_cents":null,"unit_cents":1000001}]}`, `freights.0`},
+		{`{"product_id":10,"freights":[{"expected_revision":null,"expected_unit_cents":null,"unit_cents":1.5}]}`, ``},
+		{`{"product_id":10,"freights":[{"unit_cents":0}]}`, ``},
+		{`{"product_id":10,"freights":[{"expected_revision":null,"expected_unit_cents":null,"unit_cents":0}],"unknown":1}`, ``},
 		{`{"product_id":10,"gift":{"op":"save","expected":null,"value":{"no_auto_gift":false,"enabled":true,"tiers":[{"buy_quantity":1,"gift_product_id":9,"gift_quantity":3,"label":"拆分","split":[{"quantity":1,"business_type":"赠送"}]}]}}}`, `gift`},
 	}
 	for _, item := range cases {
@@ -346,7 +368,10 @@ func TestPolicyRuleRoutesAuditSplitAndNames(t *testing.T) {
 	if status != 400 || Int(response["id"]) != 2 {
 		t.Fatalf("duplicate type %d %#v", status, response)
 	}
-	body := `{"scope":"customer_product","category":null,"customer_id":100,"product_id":10,"unit_id":7,"type_id":2,"rate_bps":0,"per_unit_cents":250,"enabled":true,"starts_on":"2026-01-01","ends_on":"2026-12-31"}`
+	if status, _ := policyCall(t, routes["POST /api/admin/rebate-rules"], "POST", "/api/admin/rebate-rules", nil, `{"scope":"customer_product","category":null,"customer_id":100,"product_id":10,"unit_id":7,"type_id":2,"rate_bps":0,"per_unit_cents":250,"enabled":true}`); status != 422 {
+		t.Fatalf("legacy unit_id must be rejected, got %d", status)
+	}
+	body := `{"scope":"customer_product","category":null,"customer_id":100,"product_id":10,"type_id":2,"rate_bps":0,"per_unit_cents":250,"enabled":true,"starts_on":"2026-01-01","ends_on":"2026-12-31"}`
 	status, response = policyCall(t, routes["POST /api/admin/rebate-rules"], "POST", "/api/admin/rebate-rules", nil, body)
 	if status != 200 || response["customer_name"] != "模拟客户" || response["product_name"] != "模拟商品" || Int(response["version"]) != 1 {
 		t.Fatalf("save rebate %d %#v", status, response)
@@ -397,50 +422,45 @@ func TestPolicyRuleRoutesAuditSplitAndNames(t *testing.T) {
 func TestPolicyFreightRecordTransactionAndList(t *testing.T) {
 	db := policyMigrations(t, "")
 	routes := policyRoutes(t, db, nil)
-	savePath := "/api/admin/freight/100/10/7"
-	saveParams := map[string]string{"customer_id": "100", "product_id": "10", "unit_id": "7"}
-	status, response := policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}/{unit_id}"], "PUT", savePath, saveParams, `{"unit_cents":0,"expected_revision":null}`)
-	if status != 200 || Int(response["unit_cents"]) != 0 || Int(response["revision"]) != 1 || Int(response["unit_id"]) != 7 {
+	savePath := "/api/admin/freight/100/10"
+	saveParams := map[string]string{"customer_id": "100", "product_id": "10"}
+	status, response := policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}"], "PUT", savePath, saveParams, `{"unit_cents":0,"expected_revision":null}`)
+	if status != 200 || Int(response["unit_cents"]) != 0 || Int(response["revision"]) != 1 {
 		t.Fatalf("free freight %d %#v", status, response)
 	}
-	if status, _ = policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}/{unit_id}"], "PUT", savePath, saveParams, `{"unit_cents":9,"expected_revision":null}`); status != 409 {
+	if status, _ = policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}"], "PUT", savePath, saveParams, `{"unit_cents":9,"expected_revision":null}`); status != 409 {
 		t.Fatal(status)
 	}
-	if status, response = policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}/{unit_id}"], "PUT", savePath, saveParams, `{"unit_cents":125,"expected_revision":1}`); status != 200 || Int(response["revision"]) != 2 {
+	if status, response = policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}"], "PUT", savePath, saveParams, `{"unit_cents":125,"expected_revision":1}`); status != 200 || Int(response["revision"]) != 2 {
 		t.Fatal(status, response)
 	}
-	if status, response = policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}/{unit_id}"], "PUT", savePath, saveParams, `{"unit_cents":125,"expected_revision":1}`); status != 409 {
+	if status, response = policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}"], "PUT", savePath, saveParams, `{"unit_cents":125,"expected_revision":1}`); status != 409 {
 		t.Fatal(status, response)
 	}
-	if status, _ = policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}/{unit_id}"], "PUT", "/api/admin/freight/100/10/99", map[string]string{"customer_id": "100", "product_id": "10", "unit_id": "99"}, `{"unit_cents":125,"expected_revision":null}`); status != 400 {
+	if status, _ = policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}"], "PUT", "/api/admin/freight/100/99", map[string]string{"customer_id": "100", "product_id": "99"}, `{"unit_cents":125,"expected_revision":null}`); status != 400 {
 		t.Fatal(status)
 	}
 	status, response = policyCall(t, routes["GET /api/admin/freight"], "GET", "/api/admin/freight?offset=0", nil, "")
 	if status != 200 || len(Objects(response["rates"])) != 1 || response["previous_offset"] != nil || response["next_offset"] != nil {
 		t.Fatalf("freight list %d %#v", status, response)
 	}
-	status, response = policyCall(t, routes["GET /api/admin/freight"], "GET", "/api/admin/freight?unit_id=7", nil, "")
-	if status != 200 || len(Objects(response["rates"])) != 1 {
-		t.Fatal(status, response)
+	if status, response = policyCall(t, routes["GET /api/admin/freight"], "GET", "/api/admin/freight?unit_id=7", nil, ""); status != 400 {
+		t.Fatalf("unit_id query must be rejected: %d %#v", status, response)
 	}
-	status, response = policyCall(t, routes["GET /api/admin/freight"], "GET", "/api/admin/freight?unit_id=6", nil, "")
-	if status != 200 || len(Objects(response["rates"])) != 0 {
-		t.Fatal(status, response)
-	}
-	if status, _ = policyCall(t, routes["DELETE /api/admin/freight/{customer_id}/{product_id}/{unit_id}"], "DELETE", "/api/admin/freight/100/10/6", map[string]string{"customer_id": "100", "product_id": "10", "unit_id": "6"}, ""); status != 400 {
+	if status, _ = policyCall(t, routes["DELETE /api/admin/freight/{customer_id}/{product_id}"], "DELETE", "/api/admin/freight/100/10", saveParams, ""); status != 400 {
 		t.Fatal(status)
 	}
-	if status, response = policyCall(t, routes["DELETE /api/admin/freight/{customer_id}/{product_id}/{unit_id}"], "DELETE", "/api/admin/freight/100/10/7?expected_revision=1", map[string]string{"customer_id": "100", "product_id": "10", "unit_id": "7"}, ""); status != 409 {
+	if status, response = policyCall(t, routes["DELETE /api/admin/freight/{customer_id}/{product_id}"], "DELETE", "/api/admin/freight/100/10?expected_revision=1", saveParams, ""); status != 409 {
 		t.Fatal(status, response)
 	}
-	if status, _ = policyCall(t, routes["DELETE /api/admin/freight/{customer_id}/{product_id}/{unit_id}"], "DELETE", "/api/admin/freight/100/10/7?expected_revision=2", map[string]string{"customer_id": "100", "product_id": "10", "unit_id": "7"}, ""); status != 204 {
+	if status, _ = policyCall(t, routes["DELETE /api/admin/freight/{customer_id}/{product_id}"], "DELETE", "/api/admin/freight/100/10?expected_revision=2", saveParams, ""); status != 204 {
 		t.Fatal(status)
 	}
 	var auditCount int
-	if err := db.QueryRow("SELECT count(*) FROM customer_product_freight_audit WHERE unit_id=7").Scan(&auditCount); err != nil || auditCount != 3 {
+	if err := db.QueryRow("SELECT count(*) FROM customer_product_freight_audit WHERE unit_id IS NULL").Scan(&auditCount); err != nil || auditCount != 3 {
 		t.Fatal(auditCount, err)
 	}
-	status, response = policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}/{unit_id}"], "PUT", savePath, saveParams, `{"unit_cents":125,"expected_revision":null}`)
+	status, response = policyCall(t, routes["PUT /api/admin/freight/{customer_id}/{product_id}"], "PUT", savePath, saveParams, `{"unit_cents":125,"expected_revision":null}`)
 	if status != 200 {
 		t.Fatal(status, response)
 	}
@@ -494,7 +514,7 @@ func TestPolicyLegacyEndpointsCompatibility(t *testing.T) {
 	if status != 200 || len(Objects(response["categories"])) != 1 || Obj(Objects(response["categories"])[0])["category"] != "VIP" {
 		t.Fatalf("default list %d %#v", status, response)
 	}
-	status, response = policyCall(t, routes["POST /api/admin/default-rules/product/{product_id}"], "POST", "/api/admin/default-rules/product/10", map[string]string{"product_id": "10"}, `{"enabled":true,"tiers":[{"buy_quantity":3,"gift_product_id":10,"gift_quantity":1,"label":"通用","repeat":true,"max_uses":2,"buy_unit_id":null,"gift_unit_id":null}]}`)
+	status, response = policyCall(t, routes["POST /api/admin/default-rules/product/{product_id}"], "POST", "/api/admin/default-rules/product/10", map[string]string{"product_id": "10"}, `{"enabled":true,"tiers":[{"buy_quantity":3,"gift_product_id":10,"gift_quantity":1,"label":"通用","repeat":true,"max_uses":2}]}`)
 	if status != 204 {
 		t.Fatalf("product defaults %d %#v", status, response)
 	}
@@ -537,9 +557,12 @@ func TestPolicyLegacyEndpointsCompatibility(t *testing.T) {
 
 func TestPolicyDeletesRemarksAndFreightPrecision(t *testing.T) {
 	db := policyMigrations(t, "")
+	if _, err := db.Exec(`INSERT INTO rebate_types(id,name) VALUES(2,'陈列费')`); err != nil {
+		t.Fatal(err)
+	}
 	routes := policyRoutes(t, db, nil)
 	save := routes["PUT /api/admin/customer-policies/{customer_id}"]
-	first := `{"product_id":10,"rebates":[{"type_id":1,"unit_id":null,"op":"save","expected":null,"value":{"rate_bps":10000,"per_unit_cents":null,"enabled":true,"starts_on":"2024-02-29","ends_on":"2024-02-29"}},{"type_id":1,"unit_id":7,"op":"save","expected":null,"value":{"rate_bps":0,"per_unit_cents":1000000,"enabled":true,"starts_on":null,"ends_on":null}}],"gift":{"op":"save","expected":null,"value":{"no_auto_gift":false,"enabled":true,"starts_on":null,"ends_on":null,"tiers":[{"buy_quantity":1,"gift_product_id":10,"gift_quantity":1,"label":"测试","repeat":true,"max_uses":null,"buy_unit_id":7,"gift_unit_id":7}]}},"freights":[{"unit_id":7,"expected_revision":null,"expected_unit_cents":null,"unit_cents":1000000}],"remark":{"expected_version":null,"text":"  \uFEFF初始备注  "}}`
+	first := `{"product_id":10,"rebates":[{"type_id":1,"op":"save","expected":null,"value":{"rate_bps":10000,"per_unit_cents":null,"enabled":true,"starts_on":"2024-02-29","ends_on":"2024-02-29"}},{"type_id":2,"op":"save","expected":null,"value":{"rate_bps":0,"per_unit_cents":1000000,"enabled":true,"starts_on":null,"ends_on":null}}],"gift":{"op":"save","expected":null,"value":{"no_auto_gift":false,"enabled":true,"starts_on":null,"ends_on":null,"tiers":[{"buy_quantity":1,"gift_product_id":10,"gift_quantity":1,"label":"测试","repeat":true,"max_uses":null}]}},"freights":[{"expected_revision":null,"expected_unit_cents":null,"unit_cents":1000000}],"remark":{"expected_version":null,"text":"  \uFEFF初始备注  "}}`
 	status, response := policyCall(t, save, "PUT", "/api/admin/customer-policies/100", map[string]string{"customer_id": "100"}, first)
 	if status != 200 {
 		t.Fatalf("precision bundle %d %#v", status, response)
@@ -556,7 +579,7 @@ func TestPolicyDeletesRemarksAndFreightPrecision(t *testing.T) {
 		t.Fatalf("manual freight list %d %#v", status, response)
 	}
 	manualID := Int(Obj(Objects(response["entries"])[0])["id"])
-	status, response = policyCall(t, routes["POST /api/admin/freight/manual/{id}/adopt"], "POST", "/api/admin/freight/manual/"+strconv.FormatInt(manualID, 10)+"/adopt", map[string]string{"id": strconv.FormatInt(manualID, 10)}, `{"expected_revision":1}`)
+	status, response = policyCall(t, routes["POST /api/admin/freight/manual/{id}/adopt"], "POST", "/api/admin/freight/manual/"+strconv.FormatInt(manualID, 10)+"/adopt", map[string]string{"id": strconv.FormatInt(manualID, 10)}, `{"expected_revision":1,"unit_cents":1000000}`)
 	if status != 200 || Int(response["unit_cents"]) != 1_000_000 {
 		t.Fatalf("adopt %d %#v", status, response)
 	}
@@ -576,7 +599,7 @@ func TestPolicyDeletesRemarksAndFreightPrecision(t *testing.T) {
 	if err := db.QueryRow("SELECT id,updated_at FROM gift_rules_v2 WHERE customer_id=100 AND product_id=10").Scan(&giftID, &giftUpdated); err != nil {
 		t.Fatal(err)
 	}
-	second := `{"product_id":10,"rebates":[{"type_id":1,"unit_id":null,"op":"delete","expected":{"id":` + strconv.FormatInt(Int(stamp0["id"]), 10) + `,"version":1,"updated_at":"` + Str(stamp0["updated_at"]) + `"}},{"type_id":1,"unit_id":7,"op":"delete","expected":{"id":` + strconv.FormatInt(Int(stamp1["id"]), 10) + `,"version":1,"updated_at":"` + Str(stamp1["updated_at"]) + `"}}],"gift":{"op":"delete","expected":{"id":` + strconv.FormatInt(giftID, 10) + `,"version":1,"updated_at":"` + giftUpdated + `"}},"freights":[{"unit_id":7,"expected_revision":1,"expected_unit_cents":1000000,"unit_cents":0}],"remark":{"expected_version":"` + remarkVersion + `","text":null}}`
+	second := `{"product_id":10,"rebates":[{"type_id":1,"op":"delete","expected":{"id":` + strconv.FormatInt(Int(stamp0["id"]), 10) + `,"version":1,"updated_at":"` + Str(stamp0["updated_at"]) + `"}},{"type_id":2,"op":"delete","expected":{"id":` + strconv.FormatInt(Int(stamp1["id"]), 10) + `,"version":1,"updated_at":"` + Str(stamp1["updated_at"]) + `"}}],"gift":{"op":"delete","expected":{"id":` + strconv.FormatInt(giftID, 10) + `,"version":1,"updated_at":"` + giftUpdated + `"}},"freights":[{"expected_revision":1,"expected_unit_cents":1000000,"unit_cents":0}],"remark":{"expected_version":"` + remarkVersion + `","text":null}}`
 	status, response = policyCall(t, save, "PUT", "/api/admin/customer-policies/100", map[string]string{"customer_id": "100"}, second)
 	if status != 200 || Obj(Objects(response["rebates"])[0])["rule"] != nil || response["gift"] != nil || response["remark"] != nil || Int(Obj(Objects(response["freights"])[0])["unit_cents"]) != 0 {
 		t.Fatalf("delete bundle %d %#v", status, response)
@@ -595,6 +618,7 @@ type policyCatalogStub struct {
 	customers []Object
 	products  []Object
 	business  Object
+	raw       map[int64]string
 }
 
 func (stub *policyCatalogStub) Login(context.Context, string, string) (string, error) { return "", nil }
@@ -615,7 +639,13 @@ func (stub *policyCatalogStub) BusinessTypes(context.Context, bool) Object {
 	return stub.business
 }
 func (stub *policyCatalogStub) Logistics(context.Context, bool) Object { return Object{} }
-func (stub *policyCatalogStub) Bridge(context.Context, string, string, string, Object) (Object, error) {
+func (stub *policyCatalogStub) Bridge(_ context.Context, _, path, _ string, _ Object) (Object, error) {
+	const prefix = "/v1/raw?path=%2FSYSA%2Fproduct%2Fcontent.asp%3Ford%3D"
+	if stub.raw != nil && strings.HasPrefix(path, prefix) {
+		if id, err := strconv.ParseInt(strings.TrimPrefix(path, prefix), 10, 64); err == nil {
+			return Object{"raw": stub.raw[id]}, nil
+		}
+	}
 	return Object{}, nil
 }
 func (stub *policyCatalogStub) ImportDirectory(context.Context, bool) ([]Object, []Object, string, error) {

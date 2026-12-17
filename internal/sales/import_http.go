@@ -13,10 +13,15 @@ import (
 )
 
 func RegisterImport(app *App, routes Routes) error {
-	register := func(path string, account bool, handler Handler) {
+	register := func(path string, account, schema bool, handler Handler) {
 		routes[path] = func(writer http.ResponseWriter, req *http.Request, user Identity) error {
 			if !user.Admin {
 				return Fail(403, "只有管理员可以修改和查看规则")
+			}
+			if schema {
+				if err := requirePolicySchema(req); err != nil {
+					return err
+				}
 			}
 			if account {
 				values := req.Header.Values("X-Policy-Expected-Account")
@@ -32,17 +37,17 @@ func RegisterImport(app *App, routes Routes) error {
 	}
 	const policy = "/api/admin/policy-import/"
 	const freight = "/api/admin/freight/import/"
-	register("POST "+policy+"{kind}", false, app.importDirect)
-	register("POST "+policy+"{kind}/preview", true, app.importBatch(false))
-	register("POST "+policy+"{kind}/confirm", true, app.importBatch(true))
-	register("GET "+policy+"{kind}/batches/{batch_id}", true, app.importStatus)
-	register("POST "+policy+"{kind}/batches/{batch_id}/close", true, app.importStatus)
-	register("GET "+policy+"customer-policies/template", false, importTemplateCSV("customer-policies-import.csv", importCombinedTemplateCSV()))
-	register("GET "+policy+"customer-policies/template.xlsx", true, app.importTemplateXLSX)
-	register("POST "+policy+"customer-policies/parse-xlsx", true, importParseXLSX)
-	register("GET "+freight+"template", false, importTemplateCSV("freight-import-template.csv", importFreightTemplate))
-	register("POST "+freight+"preview", false, app.importFreight(false))
-	register("POST "+freight+"confirm", false, app.importFreight(true))
+	register("POST "+policy+"{kind}", false, true, app.importDirect)
+	register("POST "+policy+"{kind}/preview", true, false, app.importBatch(false))
+	register("POST "+policy+"{kind}/confirm", true, true, app.importBatch(true))
+	register("GET "+policy+"{kind}/batches/{batch_id}", true, false, app.importStatus)
+	register("POST "+policy+"{kind}/batches/{batch_id}/close", true, false, app.importStatus)
+	register("GET "+policy+"customer-policies/template", false, false, importTemplateCSV("customer-policies-import.csv", importCombinedTemplateCSV()))
+	register("GET "+policy+"customer-policies/template.xlsx", true, false, app.importTemplateXLSX)
+	register("POST "+policy+"customer-policies/parse-xlsx", true, false, importParseXLSX)
+	register("GET "+freight+"template", false, false, importTemplateCSV("freight-import-template.csv", importFreightTemplate))
+	register("POST "+freight+"preview", false, false, app.importFreight(false))
+	register("POST "+freight+"confirm", false, true, app.importFreight(true))
 	return nil
 }
 

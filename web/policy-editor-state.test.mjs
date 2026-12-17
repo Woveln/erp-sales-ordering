@@ -7,9 +7,9 @@ import { browserModes, withMissingBrowserApis } from './browser-capabilities.hel
 import { readPolicySnapshot } from './src/use-policy-editor.js'
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
-const rule = (id = 1, type_id = 1, rate_bps = 100, extras = {}) => ({ id, type_id, customer_id: 1, product_id: 2, unit_id: null,
+const rule = (id = 1, type_id = 1, rate_bps = 100, extras = {}) => ({ id, type_id, customer_id: 1, product_id: 2,
   rate_bps, per_unit_cents: null, enabled: true, starts_on: null, ends_on: null, version: 1, updated_at: 'v1', ...extras })
-const snapshot = (rebates = [rule()], freight = null, gift = null) => policySnapshot({ rebates, freight: freight == null ? {} : { 368: { unit_cents: freight, revision: 1 } }, gift })
+const snapshot = (rebates = [rule()], freight = null, gift = null) => policySnapshot({ rebates, freight: freight == null ? {} : { product: { unit_cents: freight, revision: 1 } }, gift })
 const editValue = (editor, value, index = 0) => editor.edit(D => { D.rebates[index].value = value; return D })
 const setup = async (options = {}) => {
   const e = createPolicyEditor({ contextKey: '1/product/2', read: async () => snapshot(), write: async () => ({}), ...options })
@@ -54,9 +54,9 @@ test('通用列表读取跟随导入锁，失败不变成空列表，重试仅�
 
 for (const mode of browserModes) {
   test(`joint policy editing and authoritative save (${mode})`, () => withMissingBrowserApis(mode, async () => {
-    const tier = (buy_unit_id, buy_quantity) => ({ buy_unit_id, buy_quantity, gift_quantity: 2, label: undefined,
+    const tier = buy_quantity => ({ buy_quantity, gift_quantity: 2, label: undefined,
       split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }] })
-    const gift = { id: 20, customer_id: 1, product_id: 2, version: 1, enabled: true, tiers: [tier(null, 10), tier(2, 5)] }
+    const gift = { id: 20, customer_id: 1, product_id: 2, version: 1, enabled: true, tiers: [tier(10), tier(5)] }
     const unknown = policySnapshot({ gift, freight: undefined })
     assert.deepEqual(unknown, { rebates: [], gift, freight: undefined })
     assert.notEqual(unknown.gift.tiers[0].split[0], gift.tiers[0].split[0])
@@ -77,9 +77,10 @@ for (const mode of browserModes) {
       assert.deepEqual(Object.keys(body), ['rebates', 'gift'])
       assert.equal(body.rebates[0].value.rate_bps, 250)
       assert.equal(body.gift.expected.version, 1)
-      assert.deepEqual(body.gift.value.tiers.map(row => row.buy_unit_id), [2, null])
+      assert.deepEqual(body.gift.value.tiers.map(row => row.buy_quantity), [5, 10])
+      assert.equal('buy_unit_id' in body.gift.value.tiers[0], false)
       assert.deepEqual(body.gift.value.tiers[1].split, gift.tiers[0].split)
-      return { rebates: [{ type_id: 1, unit_id: null, rule: rule(1, 1, 250, { version: 2 }) }],
+      return { rebates: [{ type_id: 1, rule: rule(1, 1, 250, { version: 2 }) }],
         gift: { ...body.gift.value, id: 20, version: 2, tiers: [...body.gift.value.tiers].reverse() } }
     } })
     const initial = editor.getSnapshot()
@@ -87,8 +88,8 @@ for (const mode of browserModes) {
     editor.edit(draft => { draft.gift.form.tiers.reverse(); return draft })
     const reordered = editor.getSnapshot()
     assert.equal(diffPolicy(reordered.baseline, reordered.draft).dirty, false)
-    assert.deepEqual(reordered.draft.gift.form.tiers.map(row => row.buy_unit_id), ['2', ''])
-    assert.deepEqual(initial.draft.gift.form.tiers.map(row => row.buy_unit_id), ['', '2'])
+    assert.deepEqual(reordered.draft.gift.form.tiers.map(row => row.buy_quantity), ['5', '10'])
+    assert.deepEqual(initial.draft.gift.form.tiers.map(row => row.buy_quantity), ['10', '5'])
     editor.edit(draft => { draft.gift.form.tiers[0].split[0].business_type = '样品'; draft.rebates[0].value = '2.5'; return draft })
     assert.equal(reordered.draft.gift.form.tiers[0].split[0].business_type, '赠送')
     assert.equal(await editor.save(), true)
@@ -152,7 +153,7 @@ test('P1-C local delete/remote update uses latest stamp and asks to delete new v
   const B = snapshot(), D = policyDraft(B); D.rebates = []
   const merged = reconcilePolicy(B, D, snapshot([rule(1, 1, 300, { version: 6, updated_at: 'v6' })]))
   assert.equal(merged.items[0].kind, 'deleteChanged'); assert.match(merged.items[0].detail, /删除.*最新版本/)
-  assert.deepEqual(merged.diff.body.rebates[0], { type_id: 1, unit_id: null, op: 'delete', expected: { id: 1, version: 6, updated_at: 'v6' } })
+  assert.deepEqual(merged.diff.body.rebates[0], { type_id: 1, op: 'delete', expected: { id: 1, version: 6, updated_at: 'v6' } })
 })
 
 test('new business row merges by coordinate; blank placeholder stays separate from the remote row', () => {
@@ -177,7 +178,7 @@ test('P1-1 4%/7% + 4.5% edit + overlapping blank: 409 D=450 survives adoption an
     write: async body => {
       payloads.push(body)
       if (payloads.length === 1) throw Object.assign(new Error('conflict'), { status: 409 })
-      return { rebates: [{ type_id: 1, unit_id: null, rule: rule(1, 1, 450, { version: 3, updated_at: 'v3' }) }] }
+      return { rebates: [{ type_id: 1, rule: rule(1, 1, 450, { version: 3, updated_at: 'v3' }) }] }
     } })
   editValue(e, '4.5')
   e.edit(D => ({ ...D, rebates: [...D.rebates, rebateForm(null, 'blank-overlap')] }))
@@ -187,7 +188,7 @@ test('P1-1 4%/7% + 4.5% edit + overlapping blank: 409 D=450 survives adoption an
   assert.equal(await e.save(), false)
   assert.equal(payloads[0].rebates.length, 1); assert.equal(payloads[0].rebates[0].value.rate_bps, 450)
   const state = e.getSnapshot(), conflict = reconcilePolicy(state.baseline, state.draft, state.latest)
-  assert.equal(conflict.items.find(item => item.key === '1:all').D.rate_bps, 450)
+  assert.equal(conflict.items.find(item => item.key === '1').D.rate_bps, 450)
   e.adopt()
   assert.deepEqual(e.getSnapshot().draft.rebates.map(row => row.value), ['4.5', '7', ''])
   assert.equal(persistedRebateRule(e.getSnapshot().draft.rebates[2], S.rebates), null)
@@ -203,7 +204,7 @@ test('P1-1 meaningful duplicate coordinates fail before PUT; reconciliation reta
   const e = await setup({ write: async () => { writes++; return {} } })
   e.edit(D => ({ ...D, rebates: [...D.rebates, { ...rebateForm(null, 'duplicate'), value: '4.5' }] }))
   assert.equal(await e.save(), false); assert.equal(writes, 0)
-  assert.match(e.getSnapshot().errors['draft:duplicate'], /同一返利种类与单位只能设置一条/)
+  assert.match(e.getSnapshot().errors['draft:duplicate'], /同一返利种类只能设置一条/)
   const merged = reconcilePolicy(e.getSnapshot().baseline, e.getSnapshot().draft, snapshot())
   assert.deepEqual(merged.draft.rebates.map(row => row.value), ['1', '4.5'])
   assert.ok(merged.diff.errors['draft:duplicate'])
@@ -215,7 +216,7 @@ test('P1-1 placeholders do not mask deleted/blank persisted rows, independent of
   D.rebates[1].value = ''
   const normalized = normalizeRebateDrafts(B.rebates, D.rebates)
   assert.equal(normalized.placeholders[0], blank)
-  assert.equal(normalized.byCoordinate.get('1:all').uid, 'saved-1')
+  assert.equal(normalized.byCoordinate.get('1').uid, 'saved-1')
   assert.ok(diffPolicy(B, D).errors['draft:saved-1'])
   D.rebates = [blank]
   assert.equal(diffPolicy(B, D).body.rebates[0].op, 'delete')
@@ -280,25 +281,25 @@ test('P1-E two reads racing publish only complete latest generation, never overw
   b.resolve(snapshot([rule(1, 1, 300)], 0)); await next
   editValue(e, '7')
   a.resolve(snapshot([rule(1, 1, 100)], 120)); await old
-  assert.equal(e.getSnapshot().draft.rebates[0].value, '7'); assert.equal(e.getSnapshot().baseline.freight[368].unit_cents, 0)
+  assert.equal(e.getSnapshot().draft.rebates[0].value, '7'); assert.equal(e.getSnapshot().baseline.freight.product.unit_cents, 0)
 })
 
 for (const baseline of [null, 120]) test('P1-E freight ' + baseline + ' -> 0 valid, collapsed state irrelevant, expected explicit', async () => {
   let body
-  const e = await setup({ read: async () => snapshot([], baseline), write: async value => { body = value; return { freights: [{ unit_id: 368, unit_cents: 0, revision: 2 }] } } })
-  e.edit(D => ({ ...D, freight: { 368: '0' } }))
+  const e = await setup({ read: async () => snapshot([], baseline), write: async value => { body = value; return { freights: [{ unit_cents: 0, revision: 2 }] } } })
+  e.edit(D => ({ ...D, freight: { product: '0' } }))
   await e.save()
-  assert.deepEqual(body.freights, [{ unit_id: 368, expected_revision: baseline == null ? null : 1, expected_unit_cents: baseline, unit_cents: 0 }])
-  assert.equal(e.getSnapshot().baseline.freight[368].unit_cents, 0); assert.equal(diffPolicy(e.getSnapshot().baseline, e.getSnapshot().draft).dirty, false)
+  assert.deepEqual(body.freights, [{ expected_revision: baseline == null ? null : 1, expected_unit_cents: baseline, unit_cents: 0 }])
+  assert.equal(e.getSnapshot().baseline.freight.product.unit_cents, 0); assert.equal(diffPolicy(e.getSnapshot().baseline, e.getSnapshot().draft).dirty, false)
 })
 
 test('P1-E freight unknown value and bad raw input are explicit errors, leave blank never deletes', () => {
   const B = policySnapshot({ rebates: [], freight: undefined }), D = policyDraft(B)
-  D.freight[368] = '0'
-  assert.match(diffPolicy(B, D).errors['freight:368'], /尚未读取成功/)
+  D.freight.product = '0'
+  assert.match(diffPolicy(B, D).errors['freight:product'], /尚未读取成功/)
   B.freight = {}
-  for (const raw of ['1.234', 'bad', '-1', '10000.01']) { D.freight[368] = raw; assert.ok(diffPolicy(B, D).errors['freight:368']) }
-  B.freight = { 368: { unit_cents: 120, revision: 1 } }; D.freight[368] = ''
+  for (const raw of ['1.234', 'bad', '-1', '10000.01']) { D.freight.product = raw; assert.ok(diffPolicy(B, D).errors['freight:product']) }
+  B.freight = { product: { unit_cents: 120, revision: 1 } }; D.freight.product = ''
   assert.equal(diffPolicy(B, D).body.freights, undefined)
   assert.equal(diffPolicy(B, D).dirty, true)
   assert.equal(moneyCents('0'), 0)
@@ -322,7 +323,7 @@ for (const scope of ['1/all', '1/product/2']) {
     const B = snapshot(operation === 'create' ? [] : [rule()]), S = snapshot([rule(7, 1, 500, { version: 4, updated_at: 'v4' })])
     const e = await setup({ contextKey: scope, read: async () => ++reads === 1 ? B : S,
       write: async body => { payloads.push(body); if (++puts === 1) throw Object.assign(new Error('conflict'), { status: 409 });
-        return { rebates: [{ type_id: 1, unit_id: null, rule: operation === 'delete' ? null : rule(7, 1, 400, { version: 5 }) }] } } })
+        return { rebates: [{ type_id: 1, rule: operation === 'delete' ? null : rule(7, 1, 400, { version: 5 }) }] } } })
     if (operation === 'create') e.edit(D => ({ ...D, rebates: [{ ...rebateForm(null), value: '4' }] }))
     else if (operation === 'delete') e.edit(D => ({ ...D, rebates: [] }))
     else editValue(e, '4')
@@ -409,7 +410,7 @@ test('P1-D successful import performs one discard reload for each registered sco
 
 test('same-tick save twice freezes D/payload/targets and sends exactly one write', async () => {
   const gate = deferred(); let puts = 0
-  const e = await setup({ write: async body => { puts++; assert.equal(body.rebates[0].value.rate_bps, 300); await gate.promise; return { rebates: [{ type_id: 1, unit_id: null, rule: rule(1, 1, 300, { version: 2 }) }] } } })
+  const e = await setup({ write: async body => { puts++; assert.equal(body.rebates[0].value.rate_bps, 300); await gate.promise; return { rebates: [{ type_id: 1, rule: rule(1, 1, 300, { version: 2 }) }] } } })
   editValue(e, '3'); const first = e.save(), second = e.save()
   editValue(e, '9'); assert.equal(e.getSnapshot().draft.rebates[0].value, '3'); assert.equal(puts, 1)
   gate.resolve(); assert.equal(await first, true); assert.equal(await second, false)
@@ -439,7 +440,7 @@ test('permission errors and disposal never publish stale success or lose local D
 test('all customer coordinate reset rejects old save/GET replies; a new customer starts empty until success', async () => {
   const gate = deferred(), e = await setup({ contextKey: 'customer-A/all', write: () => gate.promise })
   editValue(e, '3'); const oldSave = e.save(); e.reset('customer-B/all')
-  gate.resolve({ rebates: [{ type_id: 1, unit_id: null, rule: rule(1, 1, 300) }] }); await oldSave
+  gate.resolve({ rebates: [{ type_id: 1, rule: rule(1, 1, 300) }] }); await oldSave
   assert.equal(e.getSnapshot().contextKey, 'customer-B/all'); assert.equal(e.getSnapshot().baseline, null)
   assert.equal(await e.save(), false)
 })
@@ -472,7 +473,7 @@ test('gift tiers merge as one business field; disjoint remote header is retained
 })
 
 test('P2-2 lost 200 for [20,10] tiers reads [10,20], adoption clears dirty with no second PUT', async () => {
-  const tier = quantity => ({ buy_quantity: quantity, buy_unit_id: null, gift_product_id: 3, gift_unit_id: null,
+  const tier = quantity => ({ buy_quantity: quantity, gift_product_id: 3,
     gift_quantity: 2, label: '模拟搭赠', repeat: false, max_uses: null,
     split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }] })
   const gift = { id: 20, version: 1, updated_at: 'v1', enabled: true, no_auto_gift: false, tiers: [tier(5)] }
@@ -493,14 +494,14 @@ test('P2-2 lost 200 for [20,10] tiers reads [10,20], adoption clears dirty with 
   assert.equal(await e.save(), false); assert.equal(puts, 1)
 })
 
-test('P2-2 tier equality sorts None/units/quantity like server but never reorders split segments or raw invalid drafts', () => {
-  const tier = (unit, quantity) => ({ buy_quantity: quantity, buy_unit_id: unit, gift_product_id: 3, gift_quantity: 2,
+test('P2-2 tier equality sorts by buy_quantity like server but never reorders split segments or raw invalid drafts', () => {
+  const tier = quantity => ({ buy_quantity: quantity, gift_product_id: 3, gift_quantity: 2,
     label: '模拟档位', repeat: false, split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }] })
-  const gift = { id: 20, version: 1, enabled: true, tiers: [tier(null, 10), tier(null, 20), tier(2, 5), tier(3, 1)] }
+  const gift = { id: 20, version: 1, enabled: true, tiers: [tier(10), tier(20), tier(5), tier(1)] }
   const B = snapshot([], null, gift), D = policyDraft(B)
   D.gift.form.tiers.reverse()
   assert.equal(diffPolicy(B, D).dirty, false)
-  assert.deepEqual(D.gift.form.tiers.map(t => [t.buy_unit_id, t.buy_quantity]), [['3', '1'], ['2', '5'], ['', '20'], ['', '10']])
+  assert.deepEqual(D.gift.form.tiers.map(t => t.buy_quantity), ['1', '5', '20', '10'])
   D.gift.form.tiers[0].split.reverse()
   assert.equal(diffPolicy(B, D).dirty, true, 'split order remains meaningful')
   D.gift.form.tiers[1].buy_quantity = 'not a number'
@@ -509,10 +510,4 @@ test('P2-2 tier equality sorts None/units/quantity like server but never reorder
   assert.deepEqual(merged.draft.gift.form.tiers, raw)
   assert.equal(merged.draft.gift.form.enabled, false)
   assert.equal(merged.diff.dirty, true)
-  const invalidUnit = policyDraft(B)
-  invalidUnit.gift.form.tiers[0].buy_unit_id = 'invalid-unit'
-  assert.equal(diffPolicy(B, invalidUnit).dirty, true, 'NaN must not compare equal to a valid null unit')
-  const preserved = reconcilePolicy(B, invalidUnit, snapshot([], null, { ...gift, version: 2 }))
-  assert.equal(preserved.draft.gift.form.tiers[0].buy_unit_id, 'invalid-unit')
-  assert.equal(preserved.diff.dirty, true)
 })

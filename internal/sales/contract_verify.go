@@ -1,14 +1,17 @@
 package sales
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"maps"
+	"io"
 	"math"
+	"math/big"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 func contractText(value any) string {
@@ -23,14 +26,8 @@ func contractInteger(value any) (int64, bool) {
 	return number, err == nil
 }
 func contractScale(value any, places int) (int64, bool) {
-	text := contractText(value)
-	whole, fraction, _ := strings.Cut(text, ".")
-	fraction = strings.TrimRight(fraction, "0")
-	if !contractDigits(whole) || len(fraction) > places || fraction != "" && !contractDigits(fraction) {
-		return 0, false
-	}
-	number, err := strconv.ParseInt(whole+fraction+strings.Repeat("0", places-len(fraction)), 10, 64)
-	return number, err == nil
+	scaled, state := parseExactFixed(value, places)
+	return scaled, state == FieldStateValid || state == FieldStateZero
 }
 func contractEqualAmount(left, right any) bool {
 	actual, ok := contractScale(left, 2)
@@ -40,9 +37,11 @@ func contractEqualAmount(left, right any) bool {
 func contractEquivalent(actual, expected any) bool {
 	switch expected.(type) {
 	case int, int64, float64, json.Number:
-		want, err := strconv.ParseFloat(contractText(expected), 64)
-		got, parseErr := strconv.ParseFloat(strings.TrimSpace(contractText(actual)), 64)
-		return err == nil && parseErr == nil && want == got
+		want, wantState := parseExactFixed(expected, 6)
+		got, gotState := parseExactFixed(actual, 6)
+		return (wantState == FieldStateValid || wantState == FieldStateZero) &&
+			(gotState == FieldStateValid || gotState == FieldStateZero) &&
+			want == got
 	}
 	return reflect.DeepEqual(actual, expected)
 }
@@ -82,71 +81,6 @@ func contractAbsent(value any) bool {
 	return value == nil || value == false || contractEquivalent(value, 0)
 }
 
-type contractBucket struct {
-	code, unit, intro string
-	quantity, price   int64
-}
-type contractSignature struct {
-	contractBucket
-	model, invoice string
-}
-
-func (service *contractService) signature(row Object, saved bool) (contractSignature, bool) {
-	code, unit, model, quantity, price, invoice := "ProductCode", "productUnitName", "ProductType", "Num", "Price", "InvoiceTypeName"
-	if saved {
-		code, unit, model, quantity, price, invoice = "Order1", contractTrim(service.write["detail_unit"]), "Type1", "num1", Str(service.write["detail_price"]), "InvoiceType"
-		if unit == "" || unit == "UnitName" {
-			unit = "UnitName"
-			if _, ok := row[unit].(string); !ok {
-				unit = "Unit"
-			}
-		}
-	}
-	var result contractSignature
-	var codeOK, qtyOK, priceOK, invoiceOK bool
-	result.code, codeOK = contractFirstText(row, code)
-	result.unit = contractTrim(row[unit])
-	result.model, _ = contractFirstText(row, model, "ProductType")
-	result.quantity, qtyOK = contractScale(row[quantity], 0)
-	result.price, priceOK = contractScale(row[price], 2)
-	result.invoice, invoiceOK = contractFirstText(row, invoice, "InvoiceTypeName")
-	result.intro = contractTrim(row["Intro"])
-	return result, codeOK && result.unit != "" && qtyOK && priceOK && invoiceOK
-}
-func (service *contractService) signatures(rows []Object, saved bool) map[contractSignature]int {
-	counts := map[contractSignature]int{}
-	for _, row := range rows {
-		signature, ok := service.signature(row, saved)
-		if !ok {
-			return nil
-		}
-		counts[signature]++
-	}
-	return counts
-}
-func (service *contractService) discounts(rows []Object, saved bool) (map[contractBucket]int, bool) {
-	key := "Concessions"
-	if saved {
-		key = Str(service.write["detail_discount"])
-	}
-	discounts := map[contractBucket]int{}
-	nonzero := false
-	for _, row := range rows {
-		signature, _ := service.signature(row, saved)
-		discount, ok := contractScale(contractActual(row, key), 2)
-		if !ok {
-			return nil, true
-		}
-		nonzero = nonzero || discount != 0
-		code, _ := contractFirstText(row, "ProductCode", "Order1")
-		quantity, valid := contractScale(row["Num"], 0)
-		if !valid {
-			quantity = signature.quantity
-		}
-		discounts[contractBucket{code: code, unit: signature.unit, quantity: quantity, price: discount}]++
-	}
-	return discounts, nonzero
-}
 func contractIsArray(value any) bool {
 	switch value.(type) {
 	case []any, []Object:
@@ -154,175 +88,10 @@ func contractIsArray(value any) bool {
 	}
 	return false
 }
-func (service *contractService) verify(saved, sent Object, total int64) error {
-	for _, key := range []string{"DeliveryAddress", "DeliveryWay", "Remark", "InvoiceMode"} {
-		expected, ok := sent[key]
-		if !ok || expected == "" || key != "Remark" && contractBlank(expected) {
-			continue
-		}
-		if !contractEquivalent(contractActual(saved, key), expected) {
-			return Conflict("智邦合同地址、交付方式、备注或开票计划与开单内容不一致，暂不关联")
-		}
-	}
-	amount, ok := contractScale(saved[Str(service.write["detail_total"])], 2)
-	totalOK := ok && amount == total
-	if extras, valid := contractScale(sent["Extras"], 2); valid {
-		if actual, present := contractScale(contractFirst(saved, "Extras", "extras"), 2); present && actual != extras {
-			return Conflict("智邦合同运杂费与订单运费不一致，暂不关联")
-		}
-		totalOK = totalOK || ok && amount == total+extras
-	}
-	mismatch := Conflict("智邦合同编号、客户、总额、返利搭赠或运费承担方式与订单不一致，暂不关联")
-	_, customerExists := saved["CompanyName"]
-	if !totalOK || contractTrim(saved["Htid"]) != contractTrim(sent["HTId"]) || customerExists && contractTrim(saved["CompanyName"]) != contractTrim(sent["CompanyName"]) {
-		return mismatch
-	}
-	for _, key := range []string{"rebate_amount", "gift_summary", "freight_amount", "freight_mode"} {
-		field := Str(service.policy[key])
-		if field == "" {
-			continue
-		}
-		if _, present := sent[field]; !present && strings.HasPrefix(key, "freight_") {
-			continue
-		}
-		if strings.HasSuffix(key, "amount") {
-			if !contractEqualAmount(saved[field], sent[field]) {
-				return mismatch
-			}
-		} else {
-			left, ok := contractFirstText(saved, field)
-			right, valid := contractFirstText(sent, field)
-			if !ok || !valid || left != right {
-				return mismatch
-			}
-		}
-	}
-	expected, actual := Objects(sent["contractList"]), Objects(saved["contractlist"])
-	signatures := service.signatures(expected, false)
-	if !contractIsArray(sent["contractList"]) || !contractIsArray(saved["contractlist"]) || signatures == nil || !maps.Equal(signatures, service.signatures(actual, true)) {
-		return Conflict("智邦合同商品、单位、数量、单价、票据类型或搭赠备注与订单不一致，暂不关联")
-	}
-	if len(expected) > 0 {
-		if rate, ok := contractScale(expected[0]["TaxRate"], 2); ok {
-			for _, row := range actual {
-				tax, valid := contractScale(contractFirst(row, "taxRate", "TaxRate"), 2)
-				flag := contractFirst(row, "isTax", "IsTax")
-				number, _ := contractInteger(flag)
-				_, lower := row["isTax"]
-				_, upper := row["IsTax"]
-				if !valid || tax != rate || (lower || upper) && flag != true && flag != "是" && flag != "含税" && number != 1 {
-					return Conflict("智邦合同税率或含税标记与订单不一致，暂不关联")
-				}
-			}
-		}
-	}
-	if service.write["detail_discount"] != nil {
-		if discounts, check := service.discounts(expected, false); check {
-			if discounts == nil {
-				return Conflict("合同预览中的优惠明细无法核对")
-			}
-			savedDiscounts, _ := service.discounts(actual, true)
-			if savedDiscounts == nil {
-				return Conflict("智邦合同未返回优惠明细，暂不关联")
-			}
-			if !maps.Equal(discounts, savedDiscounts) {
-				return Conflict("智邦合同整单优惠与开单内容不一致，暂不关联")
-			}
-		}
-	}
-	for _, field := range contractHeaders {
-		key := Str(service.headers[field.key])
-		if value, exists := sent[key]; exists && !contractEquivalent(contractActual(saved, key), value) {
-			return Conflict("智邦合同业务字段与开单内容不一致，暂不关联")
-		}
-	}
-	for _, field := range contractStrict {
-		key := Str(service.fields[field.key])
-		if key == "" {
-			continue
-		}
-		remaining := slices.Clone(actual)
-		for _, row := range expected {
-			index := slices.IndexFunc(remaining, func(item Object) bool { return contractEquivalent(contractActual(item, key), row[key]) })
-			if index < 0 {
-				return Conflict("智邦合同辅助明细与开单内容不一致，暂不关联")
-			}
-			remaining[index] = remaining[len(remaining)-1]
-			remaining = remaining[:len(remaining)-1]
-		}
-	}
-	return nil
-}
-
-func contractNormalize(value any) string {
-	if flag, ok := value.(bool); ok {
-		return strconv.FormatBool(flag)
-	}
-	text := strings.TrimSpace(contractText(value))
-	number, err := strconv.ParseFloat(text, 64)
-	if err != nil {
-		return text
-	}
-	if math.IsInf(number, 0) || math.IsNaN(number) {
-		return ""
-	}
-	if number == 0 {
-		return "0"
-	}
-	return strings.TrimRight(strings.TrimRight(strconv.FormatFloat(number, 'f', 10, 64), "0"), ".")
-}
-func (service *contractService) native(row Object, saved bool) map[string]string {
-	values := map[string]string{}
-	for _, keys := range [][2]string{{"ProductName", "Title"}, {"ProductType", "Type1"}, {"InvoiceTypeName", "InvoiceType"}} {
-		key := keys[0]
-		if saved {
-			key = keys[1]
-		}
-		if text, _ := contractFirstText(row, key, keys[0]); text != "" {
-			values[keys[0]] = text
-		}
-	}
-	discount, rate, tax := row["Concessions"], row["TaxRate"], row["IsTax"]
-	if saved {
-		key := Str(service.write["detail_discount"])
-		if key == "" {
-			key = "Concessions"
-		}
-		discount = contractActual(row, key)
-		rate = contractFirst(row, "taxRate", "TaxRate")
-		tax = contractFirst(row, "isTax", "IsTax")
-	}
-	for key, value := range (Object{"discount": discount, "rate": rate}) {
-		if amount, ok := contractScale(value, 2); ok {
-			values[key] = strconv.FormatInt(amount, 10)
-		}
-	}
-	if tax != nil {
-		values["tax"] = contractNormalize(tax)
-	}
-	for _, field := range contractStrict {
-		key := Str(service.fields[field.key])
-		if key == "" {
-			continue
-		}
-		value := row[key]
-		if saved && field.key == "points" {
-			value = contractActual(row, key)
-		}
-		if field.key == "points" || field.key == "auxiliary_quantity" {
-			if value != nil {
-				values[field.key] = contractNormalize(value)
-			}
-		} else if text := contractTrim(value); text != "" {
-			values[field.key] = text
-		}
-	}
-	return values
-}
 
 type contractWriteRow struct {
 	ID       int64             `json:"row_id"`
-	Business string            `json:"business_type"`
+	Business string            `json:"business_type,omitempty"`
 	Fields   map[string]string `json:"fields,omitempty"`
 	index    int
 	before   Object
@@ -331,177 +100,927 @@ type contractWriteRow struct {
 func contractPairError(message string) error {
 	return Conflict(message + "，请按原订单号在智邦核查合同明细后再重试")
 }
-func contractIndex(rows []Object, refreshed bool) (map[int64]Object, error) {
-	index := map[int64]Object{}
-	for _, row := range rows {
-		id, ok := contractInteger(row["Id"])
-		if !ok {
-			id, _ = contractInteger(row["id"])
-		}
-		if id <= 0 {
-			message := "智邦合同明细缺少有效行 ID"
-			if refreshed {
-				message += "，无法核对补写结果"
-			}
-			return nil, contractPairError(message)
-		}
-		if index[id] != nil {
-			message := "智邦合同明细行 ID 重复"
-			if refreshed {
-				message = fmt.Sprintf("智邦合同明细行 ID %d 重复，无法核对补写结果", id)
-			}
-			return nil, contractPairError(message)
-		}
-		index[id] = row
+
+// CheckDuplicateJSONKeys validates UTF-8, single JSON document, and rejects duplicate
+// keys recursively across all nested objects and arrays.
+func CheckDuplicateJSONKeys(raw []byte) error {
+	if !utf8.Valid(raw) {
+		return fmt.Errorf("JSON 报文包含无效 UTF-8 字节")
 	}
-	return index, nil
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	if err := checkDuplicateJSONValue(decoder); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("JSON 报文包含多个顶层文档或尾随内容")
+		}
+		return err
+	}
+	return nil
 }
 
-func (service *contractService) pair(saved, sent, snapshot Object) ([]contractWriteRow, error) {
-	if service.fields["business_type"] != contractBusiness {
-		return nil, nil
-	}
-	lines, expected, actual := Objects(snapshot["lines"]), Objects(sent["contractList"]), Objects(saved["contractlist"])
-	if len(expected) != len(lines) {
-		return nil, contractPairError("已提交合同报文与订单快照行数不一致")
-	}
-	if len(expected) != len(actual) {
-		return nil, contractPairError("智邦合同明细行数与订单不一致")
-	}
-	index, err := contractIndex(actual, false)
+func checkDuplicateJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
 	if err != nil {
+		if err == io.EOF {
+			return nil
+		}
+		return err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return fmt.Errorf("JSON 对象键类型无效")
+			}
+			if seen[key] {
+				return fmt.Errorf("JSON 对象存在重复键 %q", key)
+			}
+			seen[key] = true
+			if err := checkDuplicateJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	case '[':
+		for decoder.More() {
+			if err := checkDuplicateJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	}
+	return nil
+}
+
+func decodeStrictJSONObject(raw []byte) (Object, error) {
+	if err := CheckDuplicateJSONKeys(raw); err != nil {
 		return nil, err
 	}
-	sentGroups := map[contractBucket][]int{}
-	savedGroups := map[contractBucket][]int64{}
-	for position, row := range expected {
-		signature, ok := service.signature(row, false)
-		if !ok || signature.code == "" {
-			return nil, contractPairError("已提交合同报文缺少商品编码或有效明细")
-		}
-		sentGroups[signature.contractBucket] = append(sentGroups[signature.contractBucket], position)
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("JSON 报文为空")
 	}
-	for id, row := range index {
-		signature, ok := service.signature(row, true)
-		if !ok {
-			return nil, contractPairError("智邦合同明细与订单商品、单位、数量、单价或备注不一致")
-		}
-		savedGroups[signature.contractBucket] = append(savedGroups[signature.contractBucket], id)
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	var doc Object
+	if err := decoder.Decode(&doc); err != nil {
+		return nil, err
 	}
-	result := make([]contractWriteRow, len(lines))
-	for bucket, positions := range sentGroups {
-		ids := savedGroups[bucket]
-		if len(ids) != len(positions) {
-			return nil, contractPairError("智邦合同明细行数与订单不一致")
-		}
-		slices.Sort(ids)
-		if len(ids) == 1 {
-			result[positions[0]] = service.planRow(snapshot, lines[positions[0]], positions[0], ids[0], index[ids[0]])
-			continue
-		}
-		if err := service.pairClones(result, positions, ids, expected, index, snapshot); err != nil {
-			return nil, err
-		}
+	if doc == nil {
+		return nil, fmt.Errorf("JSON 顶层不是对象")
 	}
-	return result, nil
-}
-func (service *contractService) planRow(snapshot, line Object, position int, id int64, before Object) contractWriteRow {
-	return contractWriteRow{ID: id, Business: service.business(line), Fields: service.bridgeValues(snapshot, line), index: position, before: before}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, fmt.Errorf("JSON 报文包含尾随内容")
+	}
+	return doc, nil
 }
 
-func (service *contractService) pairClones(result []contractWriteRow, positions []int, ids []int64, expected []Object, index map[int64]Object, snapshot Object) error {
-	known := map[string]bool{}
-	for _, key := range strings.Fields("ProductCode productUnitName Num Price Intro ProductName ProductType InvoiceTypeName Concessions TaxRate IsTax Discount") {
-		known[key] = true
+func parseExactFixed(value any, places int) (int64, FieldValueState) {
+	if value == nil {
+		return 0, FieldStateNull
 	}
-	for _, field := range slices.Concat(contractStrict, contractAdvisory) {
-		known[Str(service.fields[field.key])] = true
+	var text string
+	switch typed := value.(type) {
+	case bool:
+		return 0, FieldStateInvalid
+	case int:
+		if typed < 0 {
+			return 0, FieldStateInvalid
+		}
+		text = strconv.Itoa(typed)
+	case int64:
+		if typed < 0 {
+			return 0, FieldStateInvalid
+		}
+		text = strconv.FormatInt(typed, 10)
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) || typed < 0 {
+			return 0, FieldStateInvalid
+		}
+		text = strconv.FormatFloat(typed, 'f', -1, 64)
+	case json.Number:
+		text = strings.TrimSpace(string(typed))
+		if text == "" {
+			return 0, FieldStateInvalid
+		}
+	case string:
+		text = strings.TrimSpace(typed)
+		if text == "" {
+			return 0, FieldStateBlank
+		}
+	default:
+		return 0, FieldStateInvalid
 	}
-	var baseline map[string]string
-	native := map[int]map[string]string{}
-	keys := map[string]bool{}
-	for _, position := range positions {
-		row := expected[position]
-		other := map[string]string{}
-		for key, value := range row {
-			if !known[key] && !contractAbsent(value) {
-				other[key] = contractNormalize(value)
-			}
+	whole, rawFraction, hasDot := strings.Cut(text, ".")
+	if strings.Contains(rawFraction, ".") || !contractDigits(whole) {
+		return 0, FieldStateInvalid
+	}
+	if hasDot && (rawFraction == "" || !contractDigits(rawFraction)) {
+		return 0, FieldStateInvalid
+	}
+	fraction := strings.TrimRight(rawFraction, "0")
+	if len(fraction) > places {
+		return 0, FieldStateInvalid
+	}
+	combined := strings.TrimLeft(whole, "0")
+	if combined == "" {
+		combined = "0"
+	}
+	digits := combined + fraction + strings.Repeat("0", places-len(fraction))
+	scaled, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil {
+		return 0, FieldStateInvalid
+	}
+	if scaled == 0 {
+		return 0, FieldStateZero
+	}
+	return scaled, FieldStateValid
+}
+
+func parseExactPositiveID(value any) (int64, FieldValueState) {
+	if value == nil {
+		return 0, FieldStateNull
+	}
+	switch typed := value.(type) {
+	case bool:
+		return 0, FieldStateInvalid
+	case int:
+		if typed == 0 {
+			return 0, FieldStateZero
 		}
-		if baseline != nil && !maps.Equal(other, baseline) {
-			return contractPairError("智邦合同明细同组行存在无法核对的原生字段差异")
+		if typed < 0 {
+			return 0, FieldStateInvalid
 		}
-		baseline = other
-		native[position] = service.native(row, false)
-		for key := range native[position] {
-			keys[key] = true
+		return int64(typed), FieldStateValid
+	case int64:
+		if typed == 0 {
+			return 0, FieldStateZero
+		}
+		if typed < 0 {
+			return 0, FieldStateInvalid
+		}
+		return typed, FieldStateValid
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) || math.Trunc(typed) != typed {
+			return 0, FieldStateInvalid
+		}
+		if typed == 0 {
+			return 0, FieldStateZero
+		}
+		if typed < 0 || typed >= float64(int64(1)<<53) {
+			return 0, FieldStateInvalid
+		}
+		return int64(typed), FieldStateValid
+	case json.Number:
+		text := strings.TrimSpace(string(typed))
+		if text == "" || !contractDigits(text) {
+			return 0, FieldStateInvalid
+		}
+		parsed, err := strconv.ParseInt(text, 10, 64)
+		if err != nil {
+			return 0, FieldStateInvalid
+		}
+		if parsed == 0 {
+			return 0, FieldStateZero
+		}
+		return parsed, FieldStateValid
+	case string:
+		text := strings.TrimSpace(typed)
+		if text == "" {
+			return 0, FieldStateBlank
+		}
+		if !contractDigits(text) {
+			return 0, FieldStateInvalid
+		}
+		parsed, err := strconv.ParseInt(text, 10, 64)
+		if err != nil {
+			return 0, FieldStateInvalid
+		}
+		if parsed == 0 {
+			return 0, FieldStateZero
+		}
+		return parsed, FieldStateValid
+	default:
+		return 0, FieldStateInvalid
+	}
+}
+
+func parseContractIsTax(value any) (bool, FieldValueState) {
+	if value == nil {
+		return false, FieldStateNull
+	}
+	switch typed := value.(type) {
+	case bool:
+		return typed, FieldStateValid
+	case string:
+		text := strings.TrimSpace(typed)
+		if text == "" {
+			return false, FieldStateBlank
+		}
+		switch text {
+		case "是", "含税", "1", "true":
+			return true, FieldStateValid
+		case "否", "不含税", "0", "false":
+			return false, FieldStateValid
+		default:
+			return false, FieldStateInvalid
+		}
+	case int, int64, float64, json.Number:
+		num, st := parseExactPositiveID(typed)
+		if st == FieldStateZero {
+			return false, FieldStateValid
+		}
+		if st == FieldStateValid && num == 1 {
+			return true, FieldStateValid
+		}
+		return false, FieldStateInvalid
+	default:
+		return false, FieldStateInvalid
+	}
+}
+
+func readAliasPositiveID(row Object, keys ...string) (int64, FieldValueState, string) {
+	var found bool
+	var result int64
+	state := FieldStateMissing
+	for _, key := range keys {
+		raw, exists := row[key]
+		if !exists {
+			continue
+		}
+		val, st := parseExactPositiveID(raw)
+		if st != FieldStateValid {
+			return 0, st, fmt.Sprintf("字段 %s 的 ID 值非法或非正整数", key)
+		}
+		if !found {
+			found = true
+			result = val
+			state = FieldStateValid
+		} else if val != result {
+			return 0, FieldStateInvalid, fmt.Sprintf("字段别名 %s 存在冲突值", strings.Join(keys, "/"))
 		}
 	}
-	differs := []string{}
-	missing := map[string]bool{}
-	for key := range keys {
-		first, exists := native[positions[0]][key]
-		different := false
-		for _, position := range positions {
-			value, present := native[position][key]
-			different = different || value != first || exists != present
-			missing[key] = missing[key] || !present
+	return result, state, ""
+}
+
+func readAliasFixed(row Object, places int, keys ...string) (int64, FieldValueState, string) {
+	var found bool
+	var result int64
+	state := FieldStateMissing
+	for _, key := range keys {
+		raw, exists := row[key]
+		if !exists {
+			continue
 		}
-		if different {
-			differs = append(differs, key)
+		val, st := parseExactFixed(raw, places)
+		if st != FieldStateValid && st != FieldStateZero {
+			return 0, st, fmt.Sprintf("字段 %s 的数值非法或超出精度", key)
+		}
+		if !found {
+			found = true
+			result = val
+			state = st
+		} else if val != result {
+			return 0, FieldStateInvalid, fmt.Sprintf("字段别名 %s 存在冲突值", strings.Join(keys, "/"))
 		}
 	}
-	slices.Sort(differs)
-	project := func(values map[string]string) string {
-		var text strings.Builder
-		for _, key := range differs {
-			value, ok := values[key]
-			if !ok && !missing[key] {
-				return ""
-			}
-			fmt.Fprintf(&text, "%d:%s", len(value), value)
-		}
-		return text.String()
+	return result, state, ""
+}
+
+func readAliasIsTax(row Object, keys ...string) (bool, FieldValueState, string) {
+	if len(keys) == 0 {
+		keys = []string{"isTax", "IsTax"}
 	}
-	groups := map[string][]int64{}
-	for _, id := range ids {
-		key := project(service.native(index[id], true))
-		if key == "" && len(differs) > 0 {
-			return contractPairError("智邦合同明细同组行的区分字段无法回读，无法唯一配对")
+	var found bool
+	var result bool
+	state := FieldStateMissing
+	for _, key := range keys {
+		raw, exists := row[key]
+		if !exists {
+			continue
 		}
-		groups[key] = append(groups[key], id)
+		val, st := parseContractIsTax(raw)
+		if st != FieldStateValid {
+			return false, st, fmt.Sprintf("字段 %s 的含税标记非法", key)
+		}
+		if !found {
+			found = true
+			result = val
+			state = FieldStateValid
+		} else if val != result {
+			return false, FieldStateInvalid, fmt.Sprintf("字段别名 %s 存在冲突值", strings.Join(keys, "/"))
+		}
 	}
-	lines := Objects(snapshot["lines"])
-	planned := map[string][]contractWriteRow{}
-	for _, position := range positions {
-		key := project(native[position])
-		matches, ok := groups[key]
+	return result, state, ""
+}
+
+func readAliasTextStrict(row Object, keys ...string) (string, FieldValueState, string) {
+	var found bool
+	var result string
+	state := FieldStateMissing
+	for _, key := range keys {
+		raw, exists := row[key]
+		if !exists {
+			continue
+		}
+		if raw == nil {
+			return "", FieldStateNull, fmt.Sprintf("字段 %s 为 null", key)
+		}
+		text, ok := raw.(string)
 		if !ok {
-			return contractPairError("智邦合同明细同组行原生字段不一致，无法唯一配对")
+			return "", FieldStateInvalid, fmt.Sprintf("字段 %s 类型非字符串", key)
 		}
-		if len(matches) == 0 {
-			return contractPairError("智邦合同明细同组行基数不一致")
+		trimmed := strings.TrimSpace(text)
+		st := FieldStateValid
+		if trimmed == "" {
+			st = FieldStateBlank
 		}
-		id := matches[0]
-		groups[key] = matches[1:]
-		row := service.planRow(snapshot, lines[position], position, id, index[id])
-		result[position] = row
-		planned[key] = append(planned[key], row)
+		if !found {
+			found = true
+			result = trimmed
+			state = st
+		} else if trimmed != result {
+			return "", FieldStateInvalid, fmt.Sprintf("字段别名 %s 存在冲突值", strings.Join(keys, "/"))
+		}
 	}
-	for _, rows := range planned {
-		fields := map[string]bool{}
-		for _, row := range rows {
-			for key := range row.Fields {
-				fields[key] = true
+	return result, state, ""
+}
+
+func readOptionalAliasText(row Object, keys ...string) (string, FieldValueState, string) {
+	var found bool
+	var result string
+	state := FieldStateMissing
+	for _, key := range keys {
+		raw, exists := row[key]
+		if !exists {
+			continue
+		}
+		if raw == nil {
+			if !found {
+				found = true
+				result = ""
+				state = FieldStateNull
+			} else if result != "" {
+				return "", FieldStateInvalid, fmt.Sprintf("字段别名 %s 存在冲突值", strings.Join(keys, "/"))
+			}
+			continue
+		}
+		text, ok := raw.(string)
+		if !ok {
+			return "", FieldStateInvalid, fmt.Sprintf("字段 %s 类型非字符串", key)
+		}
+		trimmed := strings.TrimSpace(text)
+		st := FieldStateValid
+		if trimmed == "" {
+			st = FieldStateBlank
+		}
+		if !found {
+			found = true
+			result = trimmed
+			state = st
+		} else if trimmed != result {
+			return "", FieldStateInvalid, fmt.Sprintf("字段别名 %s 存在冲突值", strings.Join(keys, "/"))
+		}
+	}
+	return result, state, ""
+}
+
+func readIsGiftEvidence(row Object) (string, FieldValueState, string) {
+	var found bool
+	var result string
+	state := FieldStateMissing
+	for _, key := range []string{"IsGift", "isGift"} {
+		raw, exists := row[key]
+		if !exists {
+			continue
+		}
+		if raw == nil {
+			return "", FieldStateNull, fmt.Sprintf("原生字段 %s 为 null", key)
+		}
+		text, ok := raw.(string)
+		if !ok {
+			return "", FieldStateInvalid, fmt.Sprintf("原生字段 %s 类型非法", key)
+		}
+		trimmed := strings.TrimSpace(text)
+		if trimmed != "是" && trimmed != "否" {
+			return "", FieldStateInvalid, fmt.Sprintf("原生字段 %s 值 %q 非法", key, trimmed)
+		}
+		if !found {
+			found = true
+			result = trimmed
+			state = FieldStateValid
+		} else if trimmed != result {
+			return "", FieldStateInvalid, "原生字段 IsGift/isGift 存在冲突值"
+		}
+	}
+	return result, state, ""
+}
+
+func readUnitEvidenceWithTable(row Object, table EndpointFieldTable) (unitName, unitMode string, unitID int64, unitIDState FieldValueState, errMsg string) {
+	configured := strings.TrimSpace(table.DetailUnitKey)
+	if configured != "" && configured != "UnitName" {
+		raw, exists := row[configured]
+		if !exists {
+			return "", "", 0, FieldStateMissing, fmt.Sprintf("明细缺少自定义单位名称字段 %s", configured)
+		}
+		text, ok := raw.(string)
+		if !ok || strings.TrimSpace(text) == "" {
+			return "", "", 0, FieldStateInvalid, fmt.Sprintf("明细自定义单位名称字段 %s 为空或类型非法", configured)
+		}
+		unitName = strings.TrimSpace(text)
+	} else {
+		rawName, hasName := row["UnitName"]
+		if hasName {
+			text, ok := rawName.(string)
+			if !ok {
+				return "", "", 0, FieldStateInvalid, "明细 UnitName 类型非法"
+			}
+			trimmed := strings.TrimSpace(text)
+			if trimmed == "" {
+				return "", "", 0, FieldStateBlank, "明细 UnitName 为空字符串，禁止回退 Unit"
+			}
+			unitName = trimmed
+		} else {
+			rawUnit, hasUnit := row["Unit"]
+			if !hasUnit {
+				return "", "", 0, FieldStateMissing, "明细缺少 UnitName 与 Unit 字段"
+			}
+			text, ok := rawUnit.(string)
+			if !ok || strings.TrimSpace(text) == "" || contractDigits(strings.TrimSpace(text)) {
+				return "", "", 0, FieldStateInvalid, "明细缺少 UnitName 且 Unit 非有效文本单位名称"
+			}
+			unitName = strings.TrimSpace(text)
+		}
+	}
+	rawUnit, hasUnit := row["Unit"]
+	if !hasUnit {
+		return unitName, "absent", 0, FieldStateMissing, ""
+	}
+	if rawUnit == nil {
+		return "", "", 0, FieldStateNull, "明细 Unit 字段为 null"
+	}
+	if id, st := parseExactPositiveID(rawUnit); st == FieldStateValid {
+		return unitName, "id", id, FieldStateValid, ""
+	} else if st == FieldStateZero || st == FieldStateBlank {
+		return "", "", 0, st, "明细 Unit 字段为零或空字符串"
+	}
+	if text, ok := rawUnit.(string); ok {
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" {
+			return "", "", 0, FieldStateBlank, "明细 Unit 字段为空字符串"
+		}
+		if trimmed == unitName {
+			return unitName, "text", 0, FieldStateValid, ""
+		}
+		return "", "", 0, FieldStateInvalid, fmt.Sprintf("明细 Unit 文本值 %q 与单位名称 %q 不一致", trimmed, unitName)
+	}
+	return "", "", 0, FieldStateInvalid, "明细 Unit 字段类型非法"
+}
+
+func readCustomCellValue(row Object, desc EndpointFieldDescriptor) ObservedCell {
+	aliases := desc.WireAliases
+	if len(aliases) == 0 && desc.LogicalKey != "" {
+		aliases = []string{desc.LogicalKey}
+	}
+	key := desc.LogicalKey
+	if len(aliases) > 0 {
+		key = aliases[0]
+	}
+	var found bool
+	var result ObservedCell
+	result.Key = key
+	result.State = FieldStateMissing
+	for _, alias := range aliases {
+		raw, exists := row[alias]
+		if !exists {
+			continue
+		}
+		cell := classifyCustomCell(key, raw, desc)
+		if !found {
+			found = true
+			result = cell
+		} else if cell.State != result.State || cell.Value != result.Value {
+			return ObservedCell{Key: key, State: FieldStateInvalid}
+		}
+	}
+	return result
+}
+
+func classifyCustomCell(key string, raw any, desc EndpointFieldDescriptor) ObservedCell {
+	if raw == nil {
+		return ObservedCell{Key: key, State: FieldStateNull}
+	}
+	switch typed := raw.(type) {
+	case string:
+		if typed == "" {
+			return ObservedCell{Key: key, State: FieldStateBlank}
+		}
+		trimmed := strings.TrimSpace(typed)
+		if trimmed == "" {
+			if desc.AllowWhitespaceBlank {
+				return ObservedCell{Key: key, State: FieldStateBlank}
+			}
+			return ObservedCell{Key: key, State: FieldStateInvalid, Value: typed}
+		}
+		if desc.Kind == FieldKindNumericCol {
+			val, st := parseExactFixed(trimmed, 6)
+			if st == FieldStateZero {
+				return ObservedCell{Key: key, State: FieldStateZero, Value: trimmed}
+			}
+			if st == FieldStateValid {
+				_ = val
+				return ObservedCell{Key: key, State: FieldStateValid, Value: trimmed}
+			}
+			return ObservedCell{Key: key, State: FieldStateInvalid, Value: trimmed}
+		}
+		if desc.Kind == FieldKindCategory {
+			if _, st := parseExactFixed(trimmed, 6); st == FieldStateZero {
+				return ObservedCell{Key: key, State: FieldStateZero, Value: trimmed}
 			}
 		}
-		for _, key := range slices.Sorted(maps.Keys(fields)) {
-			for _, row := range rows {
-				if _, written := row.Fields[key]; !written && !contractBlank(row.before[key]) {
-					return contractPairError(fmt.Sprintf("智邦合同明细行 %d 的「%s」列已有值而本次计划未写入，重放会残留旧值，请人工核查", row.ID, key))
+		return ObservedCell{Key: key, State: FieldStateValid, Value: trimmed}
+	case int, int64, float64, json.Number:
+		scaled, st := parseExactFixed(typed, 6)
+		if st == FieldStateZero {
+			return ObservedCell{Key: key, State: FieldStateZero, Value: "0"}
+		}
+		if st == FieldStateValid {
+			if desc.Kind == FieldKindCategory {
+				return ObservedCell{Key: key, State: FieldStateInvalid, Value: fmt.Sprint(typed)}
+			}
+			_ = scaled
+			return ObservedCell{Key: key, State: FieldStateValid, Value: strings.TrimSpace(fmt.Sprint(typed))}
+		}
+		return ObservedCell{Key: key, State: FieldStateInvalid}
+	default:
+		return ObservedCell{Key: key, State: FieldStateInvalid}
+	}
+}
+
+func computeLineGrossCents(qtyScaled, priceCents int64) (int64, bool) {
+	if qtyScaled < 0 || priceCents < 0 {
+		return 0, false
+	}
+	gross := new(big.Int).Mul(big.NewInt(qtyScaled), big.NewInt(priceCents))
+	gross.Add(gross, big.NewInt(50))
+	gross.Quo(gross, big.NewInt(100))
+	if !gross.IsInt64() {
+		return 0, false
+	}
+	return gross.Int64(), true
+}
+
+// Internal header verification helpers retained from contract_verify.go per REVIEW.md:
+// verifies header identity, customer, totals/extras, delivery/remark/invoice mode,
+// policy fields, and configured header business fields using the single EndpointFieldTable.
+type protectedFreightEvidence struct {
+	Key     string          `json:"key"`
+	Aliases []string        `json:"aliases"`
+	State   FieldValueState `json:"state"`
+	Cents   int64           `json:"cents"`
+}
+
+func readProtectedFreight(doc Object, desc EndpointFieldDescriptor) *protectedFreightEvidence {
+	evidence := &protectedFreightEvidence{Key: desc.SendKey, Aliases: desc.WireAliases, State: FieldStateMissing}
+	if len(evidence.Aliases) == 0 {
+		evidence.Aliases = []string{desc.SendKey}
+	}
+	for _, alias := range evidence.Aliases {
+		raw, exists := doc[alias]
+		if !exists {
+			continue
+		}
+		amount, state := parseExactFixed(raw, 2)
+		if state == FieldStateInvalid || evidence.State != FieldStateMissing && (state != evidence.State || amount != evidence.Cents) {
+			evidence.State = FieldStateInvalid
+			return evidence
+		}
+		evidence.State, evidence.Cents = state, amount
+	}
+	return evidence
+}
+
+func verifyHeaderAgainstIntent(stage EvaluateStage, intent FrozenIntent, doc Object) (ObservedIdentity, []ObservationBlocker) {
+	var ident ObservedIdentity
+	ident.HTIdState = FieldStateMissing
+	ident.RemoteOrdState = FieldStateMissing
+	ident.HeaderIDState = FieldStateMissing
+	ident.CompanyNameState = FieldStateMissing
+	ident.CompanyIDState = FieldStateMissing
+	ident.TotalState = FieldStateMissing
+	ident.ExtrasState = FieldStateMissing
+	ident.HeaderFieldStates = map[string]FieldValueState{}
+	ident.PolicyFieldStates = map[string]FieldValueState{}
+
+	var blockers []ObservationBlocker
+	addBlock := func(code, fieldKey, msg string) {
+		blockers = append(blockers, ObservationBlocker{
+			Code:          code,
+			FatalFreeze:   true,
+			SnapshotIndex: -1,
+			FieldKey:      fieldKey,
+			Message:       msg,
+		})
+	}
+
+	expectedOrd := intent.ExpectedRemoteOrd
+	if expectedOrd <= 0 {
+		expectedOrd = intent.CandidateOrd
+	}
+
+	// Header Ord/ord and synonymous Id/id must agree and match remote positive integer ID.
+	hdrOrd, ordSt, ordErr := readAliasPositiveID(doc, "Ord", "ord")
+	ident.RemoteOrd = hdrOrd
+	ident.RemoteOrdState = ordSt
+	if ordErr != "" {
+		addBlock("header_ord_invalid", "Ord", "智邦合同头 Ord 异常："+ordErr)
+	} else if ordSt == FieldStateValid && expectedOrd > 0 && hdrOrd != expectedOrd {
+		addBlock("header_ord_mismatch", "Ord", fmt.Sprintf("智邦合同头 Ord(%d) 与目标合同 ID(%d) 不一致", hdrOrd, expectedOrd))
+	}
+
+	hdrID, idSt, idErr := readAliasPositiveID(doc, "Id", "id")
+	ident.HeaderID = hdrID
+	ident.HeaderIDState = idSt
+	if idErr != "" {
+		addBlock("header_id_invalid", "Id", "智邦合同头 Id 异常："+idErr)
+	} else if idSt == FieldStateValid {
+		if expectedOrd > 0 && hdrID != expectedOrd {
+			addBlock("header_id_mismatch", "Id", fmt.Sprintf("智邦合同头 Id(%d) 与目标合同 ID(%d) 不一致", hdrID, expectedOrd))
+		}
+		if ordSt == FieldStateValid && hdrID != hdrOrd {
+			addBlock("header_id_ord_conflict", "Id", fmt.Sprintf("智邦合同头 Id(%d) 与 Ord(%d) 存在冲突", hdrID, hdrOrd))
+		}
+	}
+
+	// Header Htid vs HTId business contract number.
+	htidKeys := []string{"Htid", "HTId"}
+	htid, htidSt, htidErr := readAliasTextStrict(doc, htidKeys...)
+	ident.HTId = htid
+	ident.HTIdState = htidSt
+	if htidErr != "" {
+		addBlock("header_htid_invalid", "Htid", "智邦合同编号异常："+htidErr)
+	} else if stage == StageReceipt {
+		if htidSt == FieldStateValid && intent.Header.HTId != "" && htid != intent.Header.HTId {
+			addBlock("header_htid_mismatch", "Htid", "合同新增回执编号与订单不一致")
+		}
+	} else {
+		if htidSt != FieldStateValid || htid != intent.Header.HTId {
+			addBlock("header_htid_mismatch", "Htid", "智邦合同编号与订单不一致")
+		}
+	}
+
+	// Customer name MUST be verified on detail stages; on receipt verified if present.
+	wantCustomer := strings.TrimSpace(cmp.Or(intent.Customer.CustomerName, intent.Header.CompanyName))
+	compName, compNameSt, compNameErr := readAliasTextStrict(doc, "CompanyName")
+	ident.CompanyName = compName
+	ident.CompanyNameState = compNameSt
+	if compNameErr != "" {
+		addBlock("header_customer_name_invalid", "CompanyName", "智邦合同客户名称异常："+compNameErr)
+	} else if stage == StageReceipt {
+		if compNameSt == FieldStateValid && wantCustomer != "" && compName != wantCustomer {
+			addBlock("header_customer_name_mismatch", "CompanyName", "合同新增回执客户名称与订单不一致")
+		}
+	} else {
+		if compNameSt != FieldStateValid || compName != wantCustomer {
+			addBlock("header_customer_name_mismatch", "CompanyName", "智邦合同客户名称与订单不一致")
+		}
+	}
+
+	// Customer ID: never guess when server-frozen trusted remote ID is unproven.
+	compID, compIDSt, compIDErr := readAliasPositiveID(doc, "CompanyId", "CustomerId", "customer_id")
+	ident.CompanyID = compID
+	ident.CompanyIDState = compIDSt
+	if compIDErr != "" {
+		addBlock("header_customer_id_invalid", "CompanyId", "智邦合同客户 ID 异常："+compIDErr)
+	} else if compIDSt == FieldStateValid {
+		if !intent.Customer.RemoteCustomerIDVerified || intent.Customer.TrustedRemoteCustomerID <= 0 {
+			addBlock("header_customer_id_unproven", "CompanyId", fmt.Sprintf("智邦合同返回客户 ID(%d)，但订单未冻结可信同命名空间远端客户 ID，禁止猜测", compID))
+		} else if compID != intent.Customer.TrustedRemoteCustomerID {
+			addBlock("header_customer_id_mismatch", "CompanyId", fmt.Sprintf("智邦合同客户 ID(%d) 与订单客户 ID(%d) 不一致", compID, intent.Customer.TrustedRemoteCustomerID))
+		}
+	} else if stage != StageReceipt && !intent.Customer.AllowMissingRemoteID && intent.Customer.RemoteCustomerIDVerified && intent.Customer.TrustedRemoteCustomerID > 0 {
+		addBlock("header_customer_id_missing", "CompanyId", "智邦合同缺少必需的远端客户 ID")
+	}
+
+	isReceipt := stage == StageReceipt
+
+	// Header net total (detail_total) & Extras verification.
+	// On StageReceipt, only verify declared totalKey if present in the receipt; never assume unknown semantics.
+	declaredTotalKey := strings.TrimSpace(intent.FieldTable.DetailTotalKey)
+	totalKey := cmp.Or(declaredTotalKey, "Money1")
+	rawTotal, hasTotal := doc[totalKey]
+	if !hasTotal {
+		ident.TotalState = FieldStateMissing
+		if !isReceipt {
+			addBlock("header_total_missing", totalKey, "智邦合同缺少总额字段 "+totalKey)
+		}
+	} else if !isReceipt || declaredTotalKey != "" {
+		totalVal, totalSt := parseExactFixed(rawTotal, 2)
+		ident.TotalCents = totalVal
+		ident.TotalState = totalSt
+		if (totalSt != FieldStateValid && totalSt != FieldStateZero) || totalVal != intent.Header.TotalCents {
+			code := "header_total_mismatch"
+			if isReceipt {
+				code = "receipt_header_total_mismatch"
+			}
+			addBlock(code, totalKey, "智邦合同总额与订单不一致")
+		}
+	}
+
+	// Freight is strictly separated into policy custom field; Extras must never carry non-zero amount.
+	exVal, exSt, exErr := readAliasFixed(doc, 2, "Extras", "extras")
+	ident.ExtrasCents = exVal
+	ident.ExtrasState = exSt
+	if exErr != "" {
+		addBlock("header_extras_invalid", "Extras", "智邦合同运杂费异常："+exErr)
+	} else if exSt == FieldStateValid && exVal != 0 {
+		addBlock("header_extras_unexpected", "Extras", "智邦合同返回非零运杂费与订单不一致")
+	}
+
+	// DeliveryAddress/Intro4, DeliveryWay/Intro5, Remark/Intro2 (strict text, preserves leading zeros).
+	for _, spec := range []struct {
+		key     string
+		aliases []string
+		want    string
+	}{
+		{"DeliveryAddress", []string{"Intro4", "DeliveryAddress"}, intent.Header.DeliveryAddress},
+		{"DeliveryWay", []string{"Intro5", "DeliveryWay"}, intent.Header.DeliveryWay},
+		{"Remark", []string{"Intro2", "Remark"}, intent.Header.Remark},
+	} {
+		got, st, errMsg := readOptionalAliasText(doc, spec.aliases...)
+		ident.HeaderFieldStates[spec.key] = st
+		if errMsg != "" {
+			addBlock("header_field_conflict", spec.key, "智邦合同头字段别名冲突或非法："+errMsg)
+			continue
+		}
+		if isReceipt && st == FieldStateMissing {
+			continue
+		}
+		if spec.want != "" && got != spec.want {
+			addBlock("header_field_mismatch", spec.key, "智邦合同地址、交付方式或备注与开单内容不一致")
+		}
+	}
+
+	// InvoiceMode (exact integer enum).
+	if intent.Header.InvoiceMode != "" {
+		wantMode, wantSt := parseExactFixed(intent.Header.InvoiceMode, 0)
+		gotMode, gotSt, modeErr := readAliasFixed(doc, 0, "InvoiceMode")
+		ident.HeaderFieldStates["InvoiceMode"] = gotSt
+		if !isReceipt || gotSt != FieldStateMissing || modeErr != "" {
+			if modeErr != "" || (wantSt != FieldStateValid && wantSt != FieldStateZero) || (gotSt != FieldStateValid && gotSt != FieldStateZero) || gotMode != wantMode {
+				addBlock("header_invoice_mode_mismatch", "InvoiceMode", "智邦合同开票计划与开单内容不一致")
+			}
+		}
+	}
+
+	// Policy fields (amounts as fixed2, summary/freight_mode as strict text).
+	for _, desc := range intent.FieldTable.PolicyFields {
+		want, hasWant := intent.Header.PolicyFields[desc.LogicalKey]
+		if desc.LogicalKey == "freight_amount" && intent.Header.FreightCents == 0 {
+			evidence := readProtectedFreight(doc, desc)
+			ident.ProtectedFreight = evidence
+			ident.PolicyFieldStates[desc.LogicalKey] = evidence.State
+			if hasWant || evidence.State == FieldStateInvalid {
+				addBlock("freight_protection_invalid", desc.LogicalKey, "合同运费参考值或字段映射异常，请人工核对")
+			}
+			continue
+		}
+		if !hasWant {
+			continue
+		}
+		aliases := desc.WireAliases
+		if len(aliases) == 0 && desc.SendKey != "" {
+			aliases = []string{desc.SendKey}
+		}
+		if desc.Kind == FieldKindFixed2 {
+			wantAmt, wantSt := parseExactFixed(want, 2)
+			gotAmt, gotSt, errMsg := readAliasFixed(doc, 2, aliases...)
+			ident.PolicyFieldStates[desc.LogicalKey] = gotSt
+			if !isReceipt || gotSt != FieldStateMissing || errMsg != "" {
+				if errMsg != "" || (wantSt != FieldStateValid && wantSt != FieldStateZero) || (gotSt != FieldStateValid && gotSt != FieldStateZero) || gotAmt != wantAmt {
+					addBlock("header_policy_amount_mismatch", desc.LogicalKey, "智邦合同返利或运费金额字段与订单不一致")
+				}
+			}
+		} else {
+			gotText, gotSt, errMsg := readAliasTextStrict(doc, aliases...)
+			ident.PolicyFieldStates[desc.LogicalKey] = gotSt
+			if !isReceipt || gotSt != FieldStateMissing || errMsg != "" {
+				if errMsg != "" || gotSt != FieldStateValid || gotText != strings.TrimSpace(want) {
+					addBlock("header_policy_text_mismatch", desc.LogicalKey, "智邦合同搭赠摘要或运费承担方式与订单不一致")
 				}
 			}
 		}
+	}
+
+	// Configured header business fields (strict text, preserves leading zeros, checks aliases).
+	for _, desc := range intent.FieldTable.HeaderFields {
+		want, hasWant := intent.Header.HeaderFields[desc.LogicalKey]
+		if !hasWant || want == "" {
+			continue
+		}
+		aliases := desc.WireAliases
+		if len(aliases) == 0 && desc.SendKey != "" {
+			aliases = []string{desc.SendKey}
+		}
+		gotText, gotSt, errMsg := readAliasTextStrict(doc, aliases...)
+		ident.HeaderFieldStates[desc.LogicalKey] = gotSt
+		if !isReceipt || gotSt != FieldStateMissing || errMsg != "" {
+			if errMsg != "" || gotSt != FieldStateValid || gotText != strings.TrimSpace(want) {
+				addBlock("header_business_field_mismatch", desc.LogicalKey, "智邦合同业务字段与开单内容不一致")
+			}
+		}
+	}
+	return ident, blockers
+}
+
+func tarjanSCC(n int, adj [][]int) [][]int {
+	index := 0
+	indices := make([]int, n)
+	lowlink := make([]int, n)
+	onStack := make([]bool, n)
+	for i := 0; i < n; i++ {
+		indices[i] = -1
+	}
+	var stack []int
+	var sccs [][]int
+	var strongConnect func(v int)
+	strongConnect = func(v int) {
+		indices[v] = index
+		lowlink[v] = index
+		index++
+		stack = append(stack, v)
+		onStack[v] = true
+		for _, w := range adj[v] {
+			if indices[w] < 0 {
+				strongConnect(w)
+				if lowlink[w] < lowlink[v] {
+					lowlink[v] = lowlink[w]
+				}
+			} else if onStack[w] {
+				if indices[w] < lowlink[v] {
+					lowlink[v] = indices[w]
+				}
+			}
+		}
+		if lowlink[v] == indices[v] {
+			var comp []int
+			for {
+				w := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				onStack[w] = false
+				comp = append(comp, w)
+				if w == v {
+					break
+				}
+			}
+			sccs = append(sccs, comp)
+		}
+	}
+	for v := 0; v < n; v++ {
+		if indices[v] < 0 {
+			strongConnect(v)
+		}
+	}
+	return sccs
+}
+
+// SINGLE-TREE ADAPTER (remove on integration): contract_submit.go still invokes service.verify before patch.
+// Forwards strictly to the single unified EvaluateContract pure entry point without legacy dual-matching.
+func (service *contractService) verify(saved, sent Object, total int64) error {
+	if saved == nil || sent == nil {
+		return Conflict("智邦返回报文或提交报文为空")
+	}
+	intent, err := service.buildSingleTreeFrozenIntent(0, 0, false, nil, sent, total)
+	if err != nil {
+		return err
+	}
+	obs := EvaluateContract(StageFirst, intent, Wire{
+		Endpoint:         ContractEndpointDetail,
+		TransportOutcome: TransportOutcomeOK,
+		HTTP:             200,
+		Parsed:           saved,
+	}, nil)
+	if len(obs.Blockers) > 0 {
+		return Conflict(obs.Blockers[0].Message)
 	}
 	return nil
 }

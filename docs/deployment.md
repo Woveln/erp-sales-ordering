@@ -1,5 +1,7 @@
 # 销售开单生产部署指南
 
+送货且已选地址时，须配置业务类型明细映射和物流公司明细映射 `detail_fields.logistics_company`（4023）。每行含赠品均须回读到所选物流公司，补写失败、跳过或与人工值冲突时暂停设址。留空地址和自提不触发此项设址检查。
+
 本文以一台能访问智邦的 Linux 内网服务器为例，使用 systemd 托管原生 Go 服务，React 和 API 由同一个服务提供。应用默认监听本机回环地址，可用 `SALES_BIND` 或 `--bind` 调整。员工通过智邦登录，后续档案请求使用员工自己的会话。合同写入、客户入口账号和发货同步分别通过部署配置启用。
 
 ## 1. 部署前准备
@@ -140,7 +142,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/api/customers
 curl -fsS http://<bridge 主机>:<端口>/healthz
 ```
 
-访问 `/api/customers` 的命令在未登录时应返回 401。Bridge `/healthz` 的 `contract_save.configured` 必须为 `true`，表示已同时配置 `ZB_SAVE_USER` 和 `ZB_SAVE_PASSWORD`（或 `ZB_SAVE_PASSWORD_FILE`）。该端点免鉴权，仅检查凭据是否已配置，不校验令牌或账号是否有合同修改权限。为 `false` 时，`POST /v1/contracts/{ord}/detail-fields` 返回 `config_error`，所有桥接列均无法补写。需要写入 4637 的订单和拆分搭赠订单会返回 409 并暂停关联，其他订单记录补写失败告警后仍可关联。请先补齐 Bridge 凭据并重启。已提交合同的订单按原单号核查后在原订单重试，已关联订单需在智邦手工核对补填。随后通过 HTTPS 页面用获授权的智邦测试账号登录并选品，核对返回的客户价、单位、订单金额和月度返利，并验证开单员填写的单据票据类型进入合同明细。健康检查只表示应用存活，需通过客户查询和商品试算验证智邦实际连通。
+未登录访问 `/api/customers` 应返回 401。Bridge `/healthz` 的 `contract_save.configured=true` 仅表示配置了保存账号，不证明具备写权限、创建归属凭证或并发写保护。上线前请验证这些能力及实际合同回读。
 
 ## 4. 给内部用户访问
 
@@ -262,7 +264,7 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 - `deferred_invoice_status`：延后开票时使用的开票计划。`deferred_invoice_mode` 可单独覆盖延后时的开票类型。
 - `detail_total`、`detail_price`、可选 `detail_unit`、`contract_list_json_text`：详情响应字段及明细传输格式。旧配置中的 `detail_tax_rate` 被忽略，不再用于写入或回读。智邦升级后详情明细的 `Unit` 变成单位 ID、单位名称在 `UnitName`，`detail_unit` 应配置 `UnitName`（内置默认已从 `Unit` 改为 `UnitName`）：未配置或配置为默认 `UnitName` 时读 `UnitName`——该键已存在且为字符串时只读它（空串/纯空白直接判不一致返回 409，不回退）；仅当该键缺失或为非字符串（`null`/数字等）且旧实例只有 `Unit` 文本时才回退 `Unit`，不再混入发送侧键 `productUnitName`。显式配置其它自定义键（例如 `SalesUnitLabel`，或旧部署的 `Unit`）时**只读该配置键**：键缺失、`null`、非字符串、空串或纯空白都会让合同提交返回 409「智邦合同商品、单位、数量、单价、票据类型或搭赠备注与订单不一致」，不会回退到 `UnitName` / `productUnitName` / `Unit`；因此升级后的实例不要把 `detail_unit` 继续配成 `Unit`（`Unit` 是单位 ID，会与提交的单位名称不符）。发送侧、回查核对与明细补写配对共用同一套读取口径。
 
-配置校验分两条路径，不要混读：环境变量 `ZHIBANG_CONTRACT_WRITE` 和启动时从数据库读出的旧覆盖值都走**启动加载**。对既有返利/运费等 Bridge 补写列，若缺少 `business_type` 到 4102 的映射，服务仍会启动并打印中文告警；整批补写会跳过，合同预览/订单记录降级 `detail_field` 告警，管理员可进入设置页修复。**常用单位数量 4637 是例外**：启用后要求 `business_type` 映射、4637 固定映射及商品 `product_id=ord`、`unit_id=unitjb`、`unit_names=units` 映射；任一缺失或错误都会使启动配置校验失败，以免该字段静默失效。**「系统管理 → 智邦设置 → 智邦高级设置」的保存接口**也会严格校验，缺少前置条件时返回 400。因而旧环境变量或数据库配置若启用了 4637 但映射不完整，须先修正配置才能启动；一般旧 Bridge 列配置的启动兼容行为不变。
+旧配置中的 `base_quantity` 不再用于合同补写。部署时请核对主单位、业务类型、物流公司和运费字段映射。
 
 原点实例的 `detail_fields` 示例（要写七列桥接明细 + 业务类型时显式加入下列键；出厂默认只有 `points` 与 `business_type`，改为其他实例时逐个核对键名；七列桥接明细只走 Bridge，不会进 contract/add）：
 
@@ -288,19 +290,11 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 
 `ZHIBANG_CONTRACT_POLICY_FIELDS` 可选，用于映射本系统算出的订单确认返利合计、赠送摘要、运费参考和运费承担方式。默认保留在本系统，搭赠商品以独立零价明细写入合同。两个必填键为 `rebate_amount`、`gift_summary`，两个可选键为 `freight_amount`、`freight_mode`，四个键必须互不相同；订单有运费但未配置 `freight_amount` 时提交会被拒绝。已配置本映射但缺少 `freight_mode`，且选择了运费承担方式时也拒绝；整个映射未配置时，承担方式仅保存在本系统，不因此拒绝。旧「政策」和「单件返利金额」字段不用配置。
 
-### 启用常用单位数量（合同明细 4637）
+### 合同主单位与开单前提
 
-此列默认关闭。启用前确认目标实例的合同明细有数值列 `sysIcusIInheritIdIidI4637`，详情可按明细 `Id` 回读。使用具备以下能力的 Bridge（已核对 2.0.5）并确认 `/healthz` 的 `contract_save.configured=true`。
+合同按商品采购主单位换算数量与单价并核对金额，不再发送 4637。旧订单按原快照核对，不以当前档案重算。
 
-1. 在「系统管理 → 智邦设置 → 智邦高级设置」核对 `ZHIBANG_CATALOG_FIELDS` 中的 `product_id=ord`、`unit_id=unitjb`、`unit_names=units`，保留原有单位价格等映射。`unitjb` 来自商品列表，指向数量组基本单位。
-2. 在现有 `ZHIBANG_CONTRACT_WRITE` 的 `detail_fields` 内加入 `"base_quantity": "sysIcusIInheritIdIidI4637"`，并保留 `"business_type": "sysIcusIInheritIdIidI4102"`。保存后重启服务。通过环境变量配置时也要合并到完整 JSON，并核对是否有数据库覆盖值。显式启用 4637 后，启动和保存都会校验这些映射；环境变量/数据库覆盖若不满足条件，服务不会以该配置启动。
-3. 试算含不同商品、同商品多单位和赠品的订单，核对各行合同明细预览。每次试算或创建订单时，每种商品通过 Bridge `GET /v1/raw` 读取一次 `/SYSA/product/content.asp?ord=商品ord` 的数量组。以唯一启用且标为采购主单位的行为目标，只有一个基本单位时可不标记。常用单位数量等于开单数量乘来源倍率再除以采购主单位倍率。每件 20 包、主单位为件时，200 包折合 10 件。档案缺失、标志不明确或结果为循环小数时停止试算。
-
-升级前核对已保存旧基本单位数量的未关联合同。这些订单提交时返回 409，需人工核账，系统不会按新档案重算或用旧值覆盖智邦。
-
-合同回查成功后，由 `POST /v1/contracts/{ord}/detail-fields` 按明细 ID 向 `fields` 写入不带单位的十进制字符串。需要写入 4637 的订单若补写失败（含 Bridge 未配置补写账号）、Bridge 报告跳过此列、合同详情 `Data.contractlist` 同一 ID 的商品、单位或数量发生变化，或 4637 回读缺失、为空或与快照数值不符，系统返回 409 并暂停关联。按原单号核查后在原订单重试，已提交的合同只回查和补写。该 409 严格校验是 4637 的例外；其他一般 Bridge 补写列仍按前述规则告警后关联。若目标实例会截断小数，先确认其字段精度。
-
-历史订单没有此快照值时会提示并跳过 4637。停用前先处理已留存该值的待审核、待核对订单，再删除 `base_quantity` 映射并重启。映射被移除后，这类未完成订单需要恢复映射才可继续写入。
+自动开单必须有与本次请求绑定的创建凭证、可信客户身份、审批状态、账期和逐行保护字段。当前正式构建未启用模拟协商，缺少这些证明时暂停自动提交。升级前必须确认业务可用性，不能以本地回环通过代替正式验收。
 
 ### 搭赠档位拆分（10 送 2 拆 1+1）的映射要求
 
@@ -384,7 +378,7 @@ ZB_SAVE_PASSWORD=<密码>
 # 或用 ZB_SAVE_PASSWORD_FILE 指向仅服务账号可读的密码文件
 ```
 
-配置后补写以 `ZB_SAVE_USER` 身份审计，合同新增仍由开单员工身份完成。上线时用 `GET {Bridge}/healthz` 确认 `contract_save.configured=true`。为 `false` 时，Bridge 补写接口返回 `config_error`，需要写入 4637 的订单和拆分搭赠订单会返回 409 并暂停关联。补齐配置并重启 Bridge 后，按原单号核查并在原订单重试。其他订单记录补写失败告警后仍可关联，需在智邦手工核对补填。
+补写须同时核实保存权限与并发写保护。保存结果不明确时保留原单，只读核对，不要重复提交。
 
 `ZHIBANG_BRIDGE_TOKEN` 用于以 Bridge 网关身份发起读取，必须与 Bridge 的 `ZB_ACCESS_TOKEN` 相同；Bridge 未启用访问令牌时留空。未配置 `ZHIBANG_URL` 且数据库中没有已保存地址时，服务启动会直接报中文错误，不会探测网络。
 

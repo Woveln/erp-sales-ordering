@@ -20,9 +20,15 @@ func (coreCatalog) Customer(_ context.Context, id int64, _ bool) (Object, error)
 func (coreCatalog) Products(_ context.Context, _ int64, ids []int64, _ bool) ([]Object, error) {
 	result := []Object{}
 	for _, id := range ids {
-		result = append(result, Object{"id": id, "price_cents": int64(25), "name": "演示品", "unit": "箱", "units": []Object{{"unit_id": int64(1), "name": "箱"}}, "code": "DEMO"})
+		result = append(result, Object{"id": id, "price_cents": int64(25), "name": "演示品", "unit": "箱", "unit_id": int64(1), "units": []Object{{"unit_id": int64(1), "name": "箱"}}, "code": "DEMO"})
 	}
 	return result, nil
+}
+func (coreCatalog) Bridge(_ context.Context, _, path, _ string, _ Object) (Object, error) {
+	if strings.HasPrefix(path, "/v1/raw?path=%2FSYSA%2Fproduct%2Fcontent.asp%3Ford%3D") {
+		return Object{"raw": catalogDemoQuantityGroup(1)}, nil
+	}
+	return Object{}, nil
 }
 
 type coreContract struct{ ContractService }
@@ -71,7 +77,7 @@ func TestOrderRetryAndReturn(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	if Int(snapshot["rebate_cents"]) != 1 || snapshot["contract_remark"] != "内部备注" || Int(Objects(snapshot["lines"])[0]["rebate_cents"]) != 0 {
+	if Int(snapshot["rebate_cents"]) != 1 || snapshot["contract_remark"] != "内部备注" || Int(Objects(snapshot["lines"])[0]["rebate_cents"]) != 1 || Int(Objects(snapshot["lines"])[1]["rebate_cents"]) != 0 {
 		test.Fatal(snapshot)
 	}
 	input.Expected = viewerSnapshot(snapshot, user)

@@ -97,6 +97,7 @@ func TestPolicySaveReleasesSourceLockBeforeWritingResponse(t *testing.T) {
 
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(PolicySchemaHeader, PolicySchemaVersion)
 			for key, value := range tc.values {
 				req.SetPathValue(key, value)
 			}

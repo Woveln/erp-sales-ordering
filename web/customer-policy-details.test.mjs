@@ -16,24 +16,24 @@ function activePanel(html) {
 
 test('首开优先已有返利、搭赠或运费，只有一个分区可见', () => {
   for (const [baseline, expected] of [
-    [{ rebates: [rebate], gift, freight: { 368: { unit_cents: 250, revision: 1, unit_name: '包' } } }, 'rebate'],
-    [{ gift, freight: { 368: { unit_cents: 250, revision: 1, unit_name: '包' } } }, 'gift'],
-    [{ freight: { 368: { unit_cents: 0, revision: 1, unit_name: '包' } } }, 'freight'],
+    [{ rebates: [rebate], gift, freight: { product: { unit_cents: 250, revision: 1, main_unit_name: '件' } } }, 'rebate'],
+    [{ gift, freight: { product: { unit_cents: 250, revision: 1, main_unit_name: '件' } } }, 'gift'],
+    [{ freight: { product: { unit_cents: 0, revision: 1, main_unit_name: '件' } } }, 'freight'],
     [{}, 'rebate'],
   ]) {
     const html = renderDetails({ baseline })
     assert.equal(activePanel(html), expected)
     assert.match(html, new RegExp(`aria-selected="true" aria-controls="[^"]+-panel-${expected}" tabindex="0"`))
-    assert.match(html, /本商品各销售单位行共用此编辑区/)
+    assert.match(html, /商品主单位：<!-- -->件/)
   }
 })
 
-test('返利单位展示档案名称，已有坐标锁定且新增规则仍能选不同单位', () => {
+test('返利按种类唯一锁定已有坐标，新增规则可选不同返利种类且无单位选择', () => {
   const html = renderRebates()
   const [, saved, staged] = html.split('class="rg-tier"')
-  assert.match(saved, /正常返利 · 件/)
-  assert.match(saved, /<select[^>]* disabled=""><option value="">全部单位/)
-  assert.match(staged, /<select[^>]*><option value="">全部单位<\/option><option value="10" selected="">包<\/option><option value="11">件/)
+  assert.match(saved, /正常返利/)
+  assert.doesNotMatch(html, /全部单位/)
+  assert.match(staged, /陈列费/)
   assert.match(saved, /有效期与启停/)
   assert.match(saved, /版本 <!-- -->2/)
 })
@@ -47,22 +47,22 @@ test('保存错误优先打开对应分区，字段标注与错误说明关联',
   assert.match(giftError, /id="policy-gift-ends_on"[^>]*aria-invalid="true" aria-describedby="policy-gift-error"/)
   assert.match(giftError, /拆分赠品行/)
   assert.match(giftError, /单订单最多触发次数/)
-  const freightError = renderDetails({ baseline: { gift, freight: { 368: { unit_cents: 0, revision: 1 } } }, errors: { 'freight:368': '模拟金额错误' } })
+  const freightError = renderDetails({ baseline: { gift, freight: { product: { unit_cents: 0, revision: 1 } } }, errors: { 'freight:product': '模拟金额错误' } })
   assert.equal(activePanel(freightError), 'freight')
-  assert.match(freightError, /id="policy-freight-368"[^>]*aria-invalid="true" aria-describedby="policy-freight-368-error"/)
+  assert.match(freightError, /id="policy-freight-product"[^>]*aria-invalid="true" aria-describedby="policy-freight-product-error"/)
 })
 
 test('未读取运费保持锁定并提供重试，成功读取的零元可回显', () => {
   const failed = renderFailedFreight()
   assert.match(failed, /模拟运费读取失败/)
   assert.match(failed, /重试读取/)
-  assert.match(failed, /id="policy-freight-368"[^>]* disabled=""/)
+  assert.match(failed, /id="policy-freight-product"[^>]* disabled=""/)
   assert.match(failed, /到「客户商品运费」删除规则或采纳手动录入/)
-  const zero = renderDetails({ baseline: { freight: { 368: { unit_cents: 0, revision: 1, unit_name: '包' } } }, sources: { allGift: 'error' }, locked: true })
+  const zero = renderDetails({ baseline: { freight: { product: { unit_cents: 0, revision: 1, main_unit_name: '件' } } }, sources: { allGift: 'error' }, locked: true })
   assert.equal(activePanel(zero), 'freight')
-  assert.match(zero, /¥0\.00\/包/)
+  assert.match(zero, /¥0\.00\/件/)
   assert.match(zero, /来源读取失败/)
-  assert.match(zero, /id="policy-freight-368"[^>]* disabled=""/)
+  assert.match(zero, /id="policy-freight-product"[^>]* disabled=""/)
 })
 
 test('待删除规则继续显示恢复入口与原版本，未配置搭赠只显示添加入口', () => {
@@ -70,7 +70,7 @@ test('待删除规则继续显示恢复入口与原版本，未配置搭赠只�
     draft.rebates = []
     draft.gift.state = 'deleted'
   } })
-  assert.match(deleted, /撤销删除 <!-- -->正常返利 · 单位 11/)
+  assert.match(deleted, /撤销删除 <!-- -->正常返利/)
   assert.match(deleted, /1 待删/)
   assert.match(deleted, /待删除/)
   assert.match(deleted, /版本 <!-- -->3/)

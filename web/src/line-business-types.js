@@ -21,6 +21,29 @@ export const FALLBACK_BUSINESS_TYPES = [
 export const DEFAULT_NORMAL_BUSINESS_TYPE = '正常'
 export const DEFAULT_GIFT_BUSINESS_TYPE = '赠送'
 
+const trimmedText = value => (value == null ? '' : String(value).trim())
+
+export function resolveBusinessTypeConfig(config = {}) {
+  const rawNormal = config?.normalBusinessType ?? config?.normal_business_type ?? config?.normalType
+  const rawGift = config?.giftBusinessType ?? config?.gift_business_type ?? config?.giftType
+  const normalType = trimmedText(rawNormal) || DEFAULT_NORMAL_BUSINESS_TYPE
+  const giftType = trimmedText(rawGift) || DEFAULT_GIFT_BUSINESS_TYPE
+  return {
+    normalType,
+    giftType,
+    normalBusinessType: normalType,
+    giftBusinessType: giftType,
+  }
+}
+
+export function fallbackBusinessTypeOptions(config = {}) {
+  const { normalType, giftType } = resolveBusinessTypeConfig(config)
+  return normalizeBusinessTypeOptions([
+    { value: normalType, label: normalType },
+    { value: giftType, label: giftType },
+  ])
+}
+
 /** 把接口返回的 options 规整成 { value, label }[]：去空、去重、label 缺省用 value。 */
 export function normalizeBusinessTypeOptions(options) {
   const seen = new Set()
@@ -40,12 +63,13 @@ export function normalizeBusinessTypeOptions(options) {
  * 请求失败（error 非空）或 options 为空时回退为 正常 / 赠送，并标记 degraded，
  * 保证选项服务不可用不挡开单；此时错误原因原样留给页面提示。
  */
-export function businessTypeOptionsState(payload = null, { error = '' } = {}) {
+export function businessTypeOptionsState(payload = null, { error = '', normalBusinessType, giftBusinessType, normal_business_type, gift_business_type } = {}) {
   const options = normalizeBusinessTypeOptions(payload?.options)
   const reason = typeof error === 'string' ? error.trim() : ''
+  const fallback = fallbackBusinessTypeOptions({ normalBusinessType, giftBusinessType, normal_business_type, gift_business_type })
   if (!options.length || reason) {
     return {
-      options: FALLBACK_BUSINESS_TYPES,
+      options: fallback,
       degraded: true,
       stale: false,
       error: reason,
@@ -67,15 +91,16 @@ export function businessTypeOptionsState(payload = null, { error = '' } = {}) {
  * 一行的业务类型：已存值优先；缺省时正常行「正常」、搭赠行「赠送」。
  * 历史值即使不在当前选项里也原样保留，由界面标成旧值，避免静默改值。
  */
-export function effectiveBusinessType({ value = '', gift = false } = {}) {
+export function effectiveBusinessType({ value = '', gift = false, normalBusinessType, giftBusinessType, normal_business_type, gift_business_type } = {}) {
   const stored = value == null ? '' : String(value).trim()
   if (stored) return stored
-  return gift ? DEFAULT_GIFT_BUSINESS_TYPE : DEFAULT_NORMAL_BUSINESS_TYPE
+  const { normalType, giftType } = resolveBusinessTypeConfig({ normalBusinessType, giftBusinessType, normal_business_type, gift_business_type })
+  return gift ? giftType : normalType
 }
 
 /** 草稿 / 复制订单 / 退回重提恢复正常行时的取值；旧数据没有该字段按「正常」。 */
-export function restoredBusinessType(line) {
-  return effectiveBusinessType({ value: line?.business_type, gift: false })
+export function restoredBusinessType(line, config = {}) {
+  return effectiveBusinessType({ value: line?.business_type, gift: false, ...config })
 }
 
 /**
@@ -85,19 +110,36 @@ export function restoredBusinessType(line) {
  * 不做 product_id/数量/属性匹配，也不吞并任何行。下一次保存即清空 gifts。
  */
 function isItemGiftLine(line, hasLegacyGifts) {
+  if (line?.line_origin === 'rule_gift') return false
+  if (Array.isArray(line?.source_row_keys) || typeof line?.requires_gift_assignment === 'boolean') return false
   if (!line?.gift) return true
   if (line.line_origin === 'items') return true
-  if (line.line_origin === 'manual_gift' || line.line_origin === 'rule_gift') return false
+  if (line.line_origin === 'manual_gift') return false
+  if (line.rule_source && line.rule_source !== 'manual') return false
   if (line.row_key) return true
   // 没有来源标记的旧快照：只认显式的 0 元搭赠 items 行；规则自动行由规则重算，
   // 旧 gifts 的序列化行由下面的 gifts 单向展开恢复，不能按商品/数量猜哪条是它。
-  if (line.rule_source && line.rule_source !== 'manual') return false
   if (line.policy === '0 元搭赠') return true
   // 没有 gifts 可展开时，保留旧手工赠品行比静默丢行安全；有 gifts 时以 gifts 为准。
   return !hasLegacyGifts && line.rule_source === 'manual'
 }
 
-function legacyGiftItem(gift, index, template) {
+function isCustomerPurchasedLine(line, config = {}) {
+  if (!line) return false
+  if (line.gift) return false
+  if (line.line_origin === 'rule_gift' || line.line_origin === 'manual_gift') return false
+  if (line.legacy_gift || line.from_legacy_gift) return false
+  if (line.rule_source && line.rule_source !== '') return false
+  if (line.policy === '0 元搭赠') return false
+  if (Array.isArray(line.source_row_keys) || typeof line.requires_gift_assignment === 'boolean') return false
+  const { giftType } = resolveBusinessTypeConfig(config)
+  const businessType = trimmedText(line.business_type)
+  if (businessType === giftType || businessType === DEFAULT_GIFT_BUSINESS_TYPE) return false
+  if (Number(line.price_cents) === 0 && trimmedText(line.note) === '搭赠') return false
+  return true
+}
+
+function legacyGiftItem(gift, index, template, config = {}) {
   const productId = Number(gift?.product_id)
   const product = template
     ? { ...template, id: productId }
@@ -108,7 +150,7 @@ function legacyGiftItem(gift, index, template) {
     quantity: gift.quantity,
     fromSnapshot: true,
     unit_id: gift.unit_id ?? template?.unit_id ?? null,
-    business_type: effectiveBusinessType({ value: gift.business_type, gift: true }),
+    business_type: effectiveBusinessType({ value: gift.business_type, gift: true, ...config }),
     freight_unit_cents: gift.freight_unit_cents ?? null,
     note: gift.note ?? '',
     points: gift.points ?? 0,
@@ -125,36 +167,58 @@ function legacyGiftItem(gift, index, template) {
   }
 }
 
-export function restoredSalesItems(lines, manual = null) {
+export function restoredSalesItems(lines, manual = null, { customerMode = false, normalBusinessType, giftBusinessType, normal_business_type, gift_business_type } = {}) {
+  const config = { normalBusinessType, giftBusinessType, normal_business_type, gift_business_type }
+  const { normalType } = resolveBusinessTypeConfig(config)
   const sourceLines = Array.isArray(lines) ? lines : []
-  const gifts = Array.isArray(manual?.gifts) ? manual.gifts : []
+  const gifts = customerMode ? [] : (Array.isArray(manual?.gifts) ? manual.gifts : [])
   const hasLegacyGifts = gifts.length > 0
-  const usedKeys = new Set(sourceLines.map(line => line?.row_key).filter(Boolean).map(String))
-  const legacyItems = gifts.map((gift, index) => {
-    const template = sourceLines.find(line => Number(line?.product_id) === Number(gift?.product_id))
-    const item = legacyGiftItem(gift, index, template)
-    let key = item.row_key
+  const usedKeys = new Set()
+  const uniqueKey = raw => {
+    const base = trimmedText(raw)
+    if (!base) return undefined
+    let key = base
     while (usedKeys.has(key)) key += '_'
     usedKeys.add(key)
-    return { ...item, row_key: key }
-  })
+    return key
+  }
   const items = sourceLines
-    .filter(line => isItemGiftLine(line, hasLegacyGifts))
-    .map(line => ({
-      product_id: line.product_id,
-      product: line,
-      quantity: line.quantity,
-      fromSnapshot: true,
-      unit_id: line.unit_id ?? null,
-      business_type: effectiveBusinessType({ value: line.business_type, gift: !!line.gift }),
-      freight_unit_cents: line.freight_unit_cents ?? null,
-      note: line.note ?? '',
-      points: line.points ?? 0,
-      row_key: line.row_key,
-      legacy_gift: !!line.legacy_gift,
-      policy: line.policy ?? null,
-      source_product_id: line.source_product_id ?? null,
-    }))
+    .filter(line => customerMode ? isCustomerPurchasedLine(line, config) : isItemGiftLine(line, hasLegacyGifts))
+    .map(line => {
+      const base = {
+        product_id: line.product_id,
+        product: line,
+        quantity: line.quantity,
+        fromSnapshot: true,
+        unit_id: line.unit_id ?? null,
+        business_type: effectiveBusinessType({ value: line.business_type, gift: !!line.gift, ...config }),
+        freight_unit_cents: line.freight_source === 'rule' || line.freight_source === 'none' ? null : line.freight_unit_cents ?? null,
+        warehouse: line.warehouse == null ? '' : String(line.warehouse),
+        storage_location: line.storage_location == null ? '' : String(line.storage_location),
+        outbound_method: line.outbound_method == null ? '' : String(line.outbound_method),
+        note: line.note ?? '',
+        points: line.points ?? 0,
+        row_key: uniqueKey(line.row_key),
+        legacy_gift: !!line.legacy_gift,
+        policy: line.policy ?? null,
+        source_product_id: line.source_product_id ?? null,
+      }
+      if (!customerMode) return base
+      return {
+        ...base,
+        business_type: normalType,
+        freight_unit_cents: null,
+        freightText: '',
+        legacy_gift: false,
+        policy: null,
+        source_product_id: null,
+      }
+    })
+  const legacyItems = gifts.map((gift, index) => {
+    const template = sourceLines.find(line => Number(line?.product_id) === Number(gift?.product_id))
+    const item = legacyGiftItem(gift, index, template, config)
+    return { ...item, row_key: uniqueKey(item.row_key) }
+  })
   return [...items, ...legacyItems]
 }
 
@@ -170,8 +234,8 @@ export function businessTypeChoices(options, value = '') {
 }
 
 /** 一行业务类型的展示与校验状态；missing 表示历史值不在当前选项里。 */
-export function businessTypeSelection({ value = '', gift = false, options = [] } = {}) {
-  const current = effectiveBusinessType({ value, gift })
+export function businessTypeSelection({ value = '', gift = false, options = [], normalBusinessType, giftBusinessType, normal_business_type, gift_business_type } = {}) {
+  const current = effectiveBusinessType({ value, gift, normalBusinessType, giftBusinessType, normal_business_type, gift_business_type })
   const normalized = normalizeBusinessTypeOptions(options)
   const missing = !normalized.some(option => option.value === current)
   return {
@@ -182,21 +246,23 @@ export function businessTypeSelection({ value = '', gift = false, options = [] }
 }
 
 /** 明细区顶部提示：加载中 / 请求失败 / 降级 / 最近一次成功值，按严重程度只显示一条。 */
-export function businessTypeNotice(status = {}) {
+export function businessTypeNotice(status = {}, config = {}) {
+  const { normalType, giftType } = resolveBusinessTypeConfig(config)
+  const pairLabel = `「${normalType} / ${giftType}」`
   if (status?.loading) {
     return { tone: 'loading', text: '正在读取业务类型选项…', retry: false }
   }
   if (status?.error) {
     return {
       tone: 'error',
-      text: '业务类型选项读取失败，已回退为「正常 / 赠送」：' + status.error + '。可点重试刷新。',
+      text: '业务类型选项读取失败，已回退为' + pairLabel + '：' + status.error + '。可点重试刷新。',
       retry: true,
     }
   }
   if (status?.degraded) {
     return {
       tone: 'degraded',
-      text: '当前连不上智邦，业务类型暂时只能选择「正常 / 赠送」；恢复后可点重试刷新。',
+      text: '当前连不上智邦，业务类型暂时只能选择' + pairLabel + '；恢复后可点重试刷新。',
       retry: true,
     }
   }
@@ -206,15 +272,53 @@ export function businessTypeNotice(status = {}) {
   return { tone: '', text: '', retry: false }
 }
 
+/** 弹窗预览与确认共用的候选明细行构造：默认值与 salesItemInput 序列化口径完全一致。 */
+export function buildSalesLineCandidate({
+  product,
+  quantity,
+  unit_id = null,
+  gift = false,
+  business_type = '',
+  freight_unit_cents = null,
+  warehouse = '',
+  storage_location = '',
+  outbound_method = '',
+  note = '',
+  points = 0,
+  row_key = '',
+} = {}, { canReadStaffOptions = true, normalBusinessType, giftBusinessType, normal_business_type, gift_business_type } = {}) {
+  const config = resolveBusinessTypeConfig({ normalBusinessType, giftBusinessType, normal_business_type, gift_business_type })
+  const resolvedType = canReadStaffOptions
+    ? effectiveBusinessType({ value: business_type, gift: !!gift, normalBusinessType: config.normalType, giftBusinessType: config.giftType })
+    : config.normalType
+  return {
+    product_id: Number(product?.id),
+    product,
+    quantity,
+    unit_id: unit_id ?? null,
+    business_type: resolvedType,
+    freight_unit_cents: canReadStaffOptions ? (freight_unit_cents ?? null) : null,
+    note: trimmedText(note),
+    points: Number(points || 0),
+    row_key: trimmedText(row_key),
+    warehouse: canReadStaffOptions ? trimmedText(warehouse) : '',
+    storage_location: canReadStaffOptions ? trimmedText(storage_location) : '',
+    outbound_method: canReadStaffOptions ? trimmedText(outbound_method) : '',
+  }
+}
+
 /** 正常销售行提交/试算的 items[] 元素；business_type 始终带上（缺省按正常）。 */
-export function salesItemInput(item = {}) {
+export function salesItemInput(item = {}, config = {}) {
   return {
     product_id: item.product_id,
     quantity: Number(item.quantity),
     unit_id: item.unit_id ?? null,
-    note: item.note?.trim() ?? '',
+    warehouse: trimmedText(item.warehouse),
+    storage_location: trimmedText(item.storage_location),
+    outbound_method: trimmedText(item.outbound_method),
+    note: trimmedText(item.note),
     points: Number(item.points || 0),
-    business_type: effectiveBusinessType({ value: item.business_type, gift: false }),
+    business_type: effectiveBusinessType({ value: item.business_type, gift: false, ...config }),
     ...(item.row_key ? { row_key: String(item.row_key) } : {}),
     ...(item.freight_unit_cents != null ? { freight_unit_cents: item.freight_unit_cents } : {}),
     ...(item.from_legacy_gift || item.legacy_gift
@@ -228,20 +332,21 @@ export function salesItemInput(item = {}) {
 }
 
 /** 试算/提交共用的 items[] 构造：恢复后的行也走同一口径，避免某条请求漏带业务类型。 */
-export function orderItemsInput(items) {
-  return (Array.isArray(items) ? items : []).map(salesItemInput)
+export function orderItemsInput(items, config = {}) {
+  return (Array.isArray(items) ? items : []).map(item => salesItemInput(item, config))
 }
 
 /** 搭赠行的展示值：手工值优先，其次试算行/合同明细里的值，最后默认「赠送」。 */
-export function giftBusinessTypeOf(gift = null, quoteLine = null) {
+export function giftBusinessTypeOf(gift = null, quoteLine = null, config = {}) {
+  const { giftType } = resolveBusinessTypeConfig(config)
   const stored = gift?.business_type == null ? '' : String(gift.business_type).trim()
   if (stored) return stored
   const quoted = quoteLine?.business_type ?? quoteLine?.contract_detail?.business_type
   if (quoted != null && String(quoted).trim()) return String(quoted).trim()
-  return DEFAULT_GIFT_BUSINESS_TYPE
+  return giftType
 }
 
 /** 只读快照（订单详情 / 客户视图 / 行内快照）展示已存值，旧数据按默认补。 */
-export function snapshotLineBusinessType(line) {
-  return effectiveBusinessType({ value: line?.business_type, gift: !!line?.gift })
+export function snapshotLineBusinessType(line, config = {}) {
+  return effectiveBusinessType({ value: line?.business_type, gift: !!line?.gift, ...config })
 }

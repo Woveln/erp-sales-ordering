@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { DefaultRuleManagement, WindowFields } from './default-rule-management.jsx'
 import { CatalogSelect } from './catalog-select.jsx'
 import { RebateManagement } from './rebate-management.jsx'
+import { isPolicySchemaConflict, policySchemaConflictMessage, readPolicyDeleteError } from './policy-schema.js'
 
 const blank = { customer: '', product: '', rate: '0', rebateMode: 'rate', unitAmount: '0',
   enabled: true, starts_on: '', ends_on: '', gift: false, giftProduct: '', buy: '10', give: '1',
@@ -43,7 +44,7 @@ function SpecificRules({ useResource, api, sessionFetch }) {
     try {
       if (remove) {
         const response = await sessionFetch(path, { method: 'DELETE' })
-        if (!response.ok) throw new Error((await response.json()).error ?? '无法移除规则')
+        if (!response.ok) throw await readPolicyDeleteError(response, '无法移除规则')
         setForm(blank)
       } else {
         await api(path, {
@@ -57,7 +58,7 @@ function SpecificRules({ useResource, api, sessionFetch }) {
       }
       setMessage(remove ? '已移除专属规则，使用默认规则。' : '规则已保存。')
       rules.refresh()
-    } catch (err) { setError(err.message) }
+    } catch (err) { setError(isPolicySchemaConflict(err) ? policySchemaConflictMessage(err) : err.message) }
     finally { setBusy(false) }
   }
   const visible = (rules.value ?? []).filter(row =>

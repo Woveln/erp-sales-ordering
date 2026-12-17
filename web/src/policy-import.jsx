@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { guardedPolicyImport } from './policy-editor-state.js'
 import { POLICY_ACCESS } from './session-refresh.js'
+import { isPolicySchemaConflict, policySchemaConflictMessage } from './policy-schema.js'
 import {
   canConfirmPolicyPreview, closePolicyBatch, combinedPolicyKind, confirmPolicyImport, policyBatchId, policyBatchStorage,
   isPolicyXlsx, policyFileError, previewPolicyImport, queryPolicyBatch, readCombinedPolicyFile, readCombinedPolicyTemplate,
@@ -44,12 +45,12 @@ const importKinds = {
     columns: ['customer_code', 'customer_name', 'product_code', 'product_name',
       'rebate_type', 'method', 'value'],
     examples: [{ title: '客户商品返利', fields: [['客户编号', 'DEMO-C01'], ['销售商品编号', 'DEMO-P01'],
-      ['返利种类', '正常返利'], ['返利方式', '销售单位定额'], ['返利值', '1.20']] }],
+      ['返利种类', '正常返利'], ['返利方式', '主单位定额'], ['返利值', '1.20']] }],
     scope: '按客户、商品和返利种类更新规则。',
     instructions: [
       '列顺序为客户编号、客户名称、销售商品编号、销售商品名称、已配置的返利种类名称、返利方式、返利值。每种返利填写一行。',
       '客户和商品各有编号、名称两列，填写其中一列即可；两列都填时必须指向同一对象，否则整批拒绝。编号不区分大小写，名称区分大小写。',
-      '返利方式填「成交额比例」或「销售单位定额」。对应返利值分别以百分比（如 2.50）或元（如 1.20）填写。',
+      '返利方式填「成交额比例」或「主单位定额」。对应返利值分别以百分比（如 2.50）或每商品主单位金额（元，如 1.20）填写。',
     ],
   },
   'rebate-rules': {
@@ -62,15 +63,15 @@ const importKinds = {
       { title: '客户全部商品', fields: [['客户编号', 'DEMO-C01'], ['返利种类', '正常返利'],
         ['返利方式', '成交额比例'], ['返利值', '3.00']] },
       { title: '客户指定商品', fields: [['客户编号', 'DEMO-C01'], ['销售商品编号', 'DEMO-P01'],
-        ['返利种类', '正常返利'], ['返利方式', '销售单位定额'], ['返利值', '1.20']] },
+        ['返利种类', '正常返利'], ['返利方式', '主单位定额'], ['返利值', '1.20']] },
     ],
-    scope: '按客户类别、客户全部商品或客户指定商品更新规则。客户指定商品的导入规则适用全部单位。',
+    scope: '按客户类别、客户全部商品或客户指定商品更新规则。定额统一按商品主单位精确换算。',
     overwrite: '相同范围、客户类别或客户、商品和返利种类的现有规则会被覆盖。同一规则在文件中只能填写一行。',
     instructions: [
       directoryHelp,
       '客户类别只填类别，客户全部商品只填客户，客户指定商品须填写客户与销售商品。用不到的类别和档案列留空。',
       '返利种类填「返利种类管理」中已有的名称。客户类别与客户全部商品只支持「正常返利」。',
-      '成交额比例按百分比填数字，如 2.50 表示 2.5%。销售单位定额仅用于客户指定商品，按每销售单位的金额（元）填写。返利值最多保留两位小数。',
+      '成交额比例按百分比填数字，如 2.50 表示 2.5%。主单位定额仅用于客户指定商品，按每商品主单位的金额（元）填写。返利值最多保留两位小数。',
       windowHelp,
     ],
     countUnit: '行',
@@ -105,24 +106,25 @@ const importKinds = {
 const combinedConfig = {
   title: '优惠与规则',
   countUnit: '项',
-  countHelp: '搭赠按规则组计数，运费按客户、商品和销售单位计数。',
+  countHelp: '搭赠按规则组计数，运费按客户与商品计数；旧版含单位模板已停用，请重新下载 45 列模板。',
   examples: [
-    { title: '同品按包', fields: [['客户名称', '模拟禾川'], ['销售商品名称', '模拟点心'], ['销售单位', '包'],
-      ['定额返利（元）', '1.25'], ['搭赠买入量', '10'], ['搭赠赠送量', '1'], ['赠品单位', '包'], ['每单位运费（元）', '0.50']] },
-    { title: '同品按件', fields: [['客户名称', '模拟禾川'], ['销售商品名称', '模拟点心'], ['销售单位', '件'],
-      ['返利比例（%）', '2.5'], ['搭赠买入量', '10'], ['搭赠赠送量', '2'], ['赠品单位', '件'],
+    { title: '同品主单位单行', fields: [['客户名称', '模拟禾川'], ['销售商品名称', '模拟点心'],
+      ['定额返利（元）', '1.25'], ['搭赠买入量', '10'], ['搭赠赠送量', '1'], ['每单位运费（元）', '3.00']] },
+    { title: '主单位拆分搭赠', fields: [['客户名称', '模拟禾川'], ['销售商品名称', '模拟点心'],
+      ['返利比例（%）', '2.5'], ['搭赠买入量', '10'], ['搭赠赠送量', '2'],
       ['拆分1数量 / 业务类型', '1 / 赠送'], ['拆分2数量 / 业务类型', '1 / 促销']] },
   ],
   instructions: [
     directoryHelp,
-    '一行可同时填返利、搭赠和运费。包、件等销售单位各用一行，按档案名称填写。显式填写「全部单位」可定位旧的全单位规则。',
-    '通常填写每销售单位的定额返利（元），也可改填成交额比例（%）。两列选一列，最多两位小数，合法的 0 会写入。',
-    '填写搭赠档位时，赠品商品编号和名称都留空即使用销售商品，原异品可能被更换。要保留原异品，请填写它的编号或名称。赠品单位可填「默认单位」。',
-    '运费必填具体销售单位，包、件可设不同金额。同一客户、商品、销售单位的重复金额一致时合并，不一致时须修正。',
+    '本模板固定 45 列，已移除原销售单位与赠品单位列；旧版 27 列、31 列或 47 列模板会被直接拒绝，升级后请下载新模板重新整理配置。',
+    '一行可同时填返利、搭赠和运费，均按商品主单位生效；开单时按不同销售单位下单会自动精确换算后合并计算（如 20 包一件时，10 包按半件计费）。',
+    '通常填写每商品主单位的定额返利（元），也可改填成交额比例（%）。两列选一列，最多两位小数，合法的 0 会写入。',
+    '填写搭赠档位时，买入门槛按销售商品主单位，赠送数量按赠品自身主单位；赠品商品编号和名称都留空即使用销售商品，原异品可能被更换。要保留原异品，请填写它的编号或名称。',
+    '运费按每商品主单位填写。同一客户、商品的重复运费金额一致时合并，不一致时须修正。',
     '返利默认是「客户指定商品」的正常返利。也可按「客户全部商品」或「客户类别」设置正常返利比例。搭赠可选「指定客户」或「所有客户」。',
-    '模板后部可设返利种类、分别启停返利与搭赠、填写有效期以及选择循环赠送和每单上限。模板末尾追加拆分1至拆分10共20列，可将一档赠送拆成 2 至 10 行；每段数量和业务类型须成对填写，数量合计必须等于搭赠赠送量。业务类型以下拉选项为准。',
+    '模板后部可设返利种类、分别启停返利与搭赠、填写有效期以及选择循环赠送和每单上限。模板 Z 至 AS 列为拆分1至拆分10共20列，可将一档赠送拆成 2 至 10 行；每段数量和业务类型须成对填写，数量合计必须等于搭赠赠送量。业务类型以下拉选项为准。',
     '日期使用 YYYY-MM-DD，首尾均计入有效期。填「不限」可清除相应日期或循环上限。「不自动搭赠」作用于整组；拆分档位请在对应规则页面核对。',
-    '已有全单位「不自动搭赠」时，只能用「全部单位」档位在表中解除；仅调整指定单位时请打开规则编辑。已有拆分档位时，空白拆分列仍受保护，不会静默清除拆分。',
+    '已有拆分档位时，空白拆分列仍受保护，不会静默清除拆分；如需调整拆分结构，请填写完整拆分列或在「优惠与规则」页面编辑。',
   ],
 }
 
@@ -216,6 +218,14 @@ function ImportImpact({ config, id, reviewable = false }) {
 }
 
 export function importRequestError(error) {
+  if (isPolicySchemaConflict(error)) {
+    return {
+      type: 'rejected',
+      title: '页面版本已更新，请刷新页面',
+      message: policySchemaConflictMessage(error),
+      help: '本批未写入。请刷新页面加载最新规则界面后再重新导入，勿直接重试。',
+    }
+  }
   const message = error.message
   const row = /^CSV 第 (\d+) 行：/.exec(message)
   if (error.status >= 400 && error.status < 500 && ![408, 499].includes(error.status)) {
@@ -581,13 +591,20 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
     }
   }
 
-  async function requestBatch(entry, current, request) {
+  async function requestBatch(entry, current, request, { clearOnSchemaConflict = false } = {}) {
     if (!checkCurrentBatch(entry, current)) return
     setBatch({ ...entry, missing: false })
     let result
     try {
       result = await request()
     } catch (error) {
+      if (isPolicySchemaConflict(error)) {
+        if (clearOnSchemaConflict) {
+          try { policyBatchStorage(account, entry.kind).clear(entry.id) } catch {}
+          setBatch(null)
+        }
+        throw Object.assign(error, { message: policySchemaConflictMessage(error) })
+      }
       if (checkCurrentBatch(entry, current)) throw error
       return
     }
@@ -615,7 +632,8 @@ function ReviewedPolicyImport({ kind, account, api, onImported, showNotice = tru
         setFeedback('无法在本页保存批次号，尚未发送确认请求。请检查浏览器的会话存储设置后重试。')
         return
       }
-      await requestBatch(entry, current, () => confirmPolicyImport(api, account, kind, entry.payload))
+      await requestBatch(entry, current, () => confirmPolicyImport(api, account, kind, entry.payload),
+        { clearOnSchemaConflict: true })
     }, true)
   }
 

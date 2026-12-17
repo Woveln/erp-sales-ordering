@@ -204,7 +204,7 @@ func importConvert(data []byte) (string, error) {
 		}
 	}
 	if count != 1 {
-		return "", Bad("Excel 必须包含唯一的「导入表」工作表，第1行须为模板27、31或47列")
+		return "", Bad("Excel 必须包含唯一的「导入表」工作表，第1行须为模板45列")
 	}
 	if id == "" {
 		return "", importInvalidExcel()
@@ -303,7 +303,7 @@ func importCellValue(cell *importXMLNode, column int, formats *importExcelStyles
 }
 
 func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []string, date1904 bool) (string, error) {
-	rows := make([][47]string, importMaxRows+1)
+	rows := make([][45]string, importMaxRows+1)
 	seen := map[[2]int]bool{}
 	last, size := 1, 0
 	large := Bad("Excel 转换后的 CSV 最大 512 KiB，请分批导入")
@@ -334,7 +334,7 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 		if problem != "" {
 			return "", cellError(row, column, problem)
 		}
-		if column == 4 && strings.HasSuffix(value, "%") {
+		if column == importColRebatePercent && strings.HasSuffix(value, "%") {
 			value, ok = importExcelDecimal(strings.TrimSuffix(value, "%"), 0)
 			if !ok {
 				return "", cellError(row, column, "百分比无效，请填写2.5或2.5%")
@@ -351,9 +351,9 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 			return "", cellError(row, column, "每次最多导入1000数据行，请移至第2至1001行")
 		}
 		if column >= len(importCombined) {
-			return "", cellError(row, column, "超出模板47列（旧模板27/31列），请删除多余内容")
+			return "", cellError(row, column, "超出模板45列，请删除多余内容并重新下载模板")
 		}
-		if row == 1 && column >= 27 && value != "" && value != importCombined[column] {
+		if row == 1 && column >= 25 && value != "" && value != importCombined[column] {
 			return "", cellError(row, column, "列名或顺序与模板不一致，请重新下载模板")
 		}
 		if strings.IndexFunc(value, unicode.IsControl) >= 0 {
@@ -368,8 +368,8 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 			width = index + 1
 		}
 	}
-	if width != 27 && width != 31 && width != 47 {
-		return "", cellError(1, max(width, 27)-1, "表头必须是27、31或47列")
+	if width != 45 {
+		return "", cellError(1, max(width, 45)-1, "表头必须是45列，旧模板已停止使用")
 	}
 	for column, title := range importCombined[:width] {
 		if rows[0][column] != title {

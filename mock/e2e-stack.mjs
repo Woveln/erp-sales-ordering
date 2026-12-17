@@ -57,6 +57,7 @@ const CATALOG_FIELDS = {
   product_id: 'product_id', product_code: 'product_code', product_name: 'product_name',
   product_model: 'product_model', product_stock: 'stock',
   product_auxiliary_unit: 'auxiliary_unit', unit: 'unit', price: 'price',
+  unit_id: 'archive_unit_id', unit_names: 'archive_units', unit_prices: 'archive_unit_prices',
   minimum_quantity: 'minimum_quantity', quantity_multiple: 'quantity_multiple',
 }
 // 取价镜像要求商品档案映射整数单位键；另带销售单位字典让单位名/单位价也走真实列。
@@ -209,6 +210,7 @@ function startSales(bin, options) {
     ZHIBANG_CONTRACT_WRITE: JSON.stringify(options.contractWrite ?? CONTRACT_WRITE),
     ZHIBANG_SHIPMENT_FIELDS: JSON.stringify(SHIPMENT_FIELDS),
     ZHIBANG_SHIPMENT_SYNC_SECONDS: '3600',
+    ...(options.extraEnv ?? {}),
   }
   const child = spawn(bin, [], {
     cwd: root, env, detached: true,
@@ -275,9 +277,14 @@ async function start(options) {
 
     const salesDb = join(runDir, 'sales.sqlite')
     const mirrorDb = join(runDir, 'mirror.sqlite')
+    const positiveEnv = {
+      ...(options.exclusiveWindow ? { SALES_CONTRACT_EXCLUSIVE_WINDOW: 'exclusive' } : {}),
+      ...(options.upstreamUniqueHtid ? { SALES_CONTRACT_UPSTREAM_UNIQUE_HTID: 'unique' } : {}),
+    }
     const salesOptions = (label, db, catalogFields) => ({
       db, catalogFields, adminHash, bridgeBase, log: log(label), errorLog: errorLog(label),
       salesPort: label === 'sales' ? options.salesPort : 0,
+      extraEnv: positiveEnv,
     })
     const mainOptions = salesOptions('sales', salesDb, CATALOG_FIELDS)
     if (options.recordPort) mainOptions.bridgeBase = 'http://127.0.0.1:' + Number(options.recordPort)
@@ -303,7 +310,48 @@ async function start(options) {
       db: headerTypeDb, catalogFields: CATALOG_FIELDS, adminHash, bridgeBase,
       log: log('header-type'), errorLog: errorLog('header-type'), salesPort: 0,
       contractWrite: headerTypeWrite, orderNumberPrefix: 'HEAD-',
+      extraEnv: positiveEnv,
     })
+    let defaultSalesBase = null
+    let defaultBaseSalesBase = null
+    let nonExclusiveSalesBase = null
+    if (options.withDefaultSales) {
+      const defaultDb = join(runDir, 'default-sales.sqlite')
+      const defaultBaseDb = join(runDir, 'default-base-sales.sqlite')
+      const nonExclusiveDb = join(runDir, 'non-exclusive-sales.sqlite')
+      started.defaultSales = startSales(salesBin, {
+        db: defaultDb, catalogFields: CATALOG_FIELDS, adminHash, bridgeBase,
+        log: log('default-sales'), errorLog: errorLog('default-sales'), salesPort: 0,
+        orderNumberPrefix: 'DEF-',
+      })
+      started.defaultBaseSales = startSales(salesBin, {
+        db: defaultBaseDb, catalogFields: MIRROR_CATALOG_FIELDS, adminHash, bridgeBase,
+        log: log('default-base-sales'), errorLog: errorLog('default-base-sales'), salesPort: 0,
+        orderNumberPrefix: 'DEFBASE-',
+        contractWrite: {
+          ...CONTRACT_WRITE,
+          detail_fields: { ...CONTRACT_WRITE.detail_fields, base_quantity: mockContractFields.baseQuantity },
+        },
+      })
+      started.nonExclusiveSales = startSales(salesBin, {
+        db: nonExclusiveDb, catalogFields: CATALOG_FIELDS, adminHash, bridgeBase,
+        log: log('non-exclusive-sales'), errorLog: errorLog('non-exclusive-sales'), salesPort: 0,
+        orderNumberPrefix: 'NONEX-',
+        extraEnv: { SALES_CONTRACT_EXCLUSIVE_WINDOW: 'non_exclusive', SALES_CONTRACT_UPSTREAM_UNIQUE_HTID: 'unique' },
+      })
+      const waitSales = label => waitFor(label, async () => {
+        const parsed = salesUrl(log(label), label)
+        if (!parsed) return null
+        await healthy(parsed.url, '/api/health')
+        return parsed.url
+      })
+      defaultSalesBase = await waitSales('default-sales')
+      defaultBaseSalesBase = await waitSales('default-base-sales')
+      nonExclusiveSalesBase = await waitSales('non-exclusive-sales')
+      seed(defaultDb, adminHash, customerHash)
+      seed(defaultBaseDb, adminHash, customerHash)
+      seed(nonExclusiveDb, adminHash, customerHash)
+    }
     const salesBase = await waitFor('sales', async () => {
       const parsed = salesUrl(log('sales'), 'sales')
       if (!parsed) return null
@@ -330,6 +378,11 @@ async function start(options) {
     const manifest = {
       data_dir: runDir, sales: salesBase, mirror: mirrorBase,
       header_type_sales: headerTypeBase,
+      ...(defaultSalesBase ? {
+        default_sales: defaultSalesBase,
+        default_base_sales: defaultBaseSalesBase,
+        non_exclusive_sales: nonExclusiveSalesBase,
+      } : {}),
       mock: mockBase, bridge: bridgeBase, cold_bridge: coldBridgeBase,
       log: log('mock'), bridge_log: log('bridge'), cold_bridge_log: log('cold-bridge'),
       sales_log: log('sales'), mirror_log: log('mirror'),
@@ -384,6 +437,9 @@ try {
       recordPort: args['record-port'],
       targetDir: args['target-dir'], salesBin: args['sales-bin'], bridgeBin: args['bridge-bin'],
       dropFirstResponse: args['drop-first-contract-response'] === true,
+      exclusiveWindow: args['exclusive-window'] === true,
+      upstreamUniqueHtid: args['upstream-unique-htid'] === true,
+      withDefaultSales: args['with-default-sales'] === true,
     })
     console.log(JSON.stringify(manifest))
   } else if (command === 'stop') {

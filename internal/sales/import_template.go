@@ -23,11 +23,11 @@ func importTemplateRow(row int, values []string, headers bool) string {
 		style := 0
 		if headers {
 			switch {
-			case column == 3 || column == 4 || column >= 13 && column <= 18:
+			case column == 2 || column == 3 || column >= 11 && column <= 16:
 				style = 3
-			case column >= 5 && column <= 7 || column == 11 || column == 12 || column >= 19:
+			case column == 4 || column == 5 || column == 9 || column == 10 || column >= 17:
 				style = 4
-			case column == 8:
+			case column == 6:
 				style = 5
 			default:
 				style = 1
@@ -51,16 +51,14 @@ func importTemplateBookWithBusinessTypes(types, businessTypes []string, business
 		dynamic bool
 		message string
 	}{
-		{"C", "件,包,全部单位", true, false, "销售单位：常用件、包，也可输入商品档案其他合法单位。全部单位表示不固定单位；请核对预检显示的适用范围。"},
-		{"H", "件,包,默认单位", true, false, "赠品单位：可输入赠品档案其他合法单位；默认单位随赠品档案，不能填全部单位。"},
-		{"O", "客户指定商品,客户全部商品,客户类别", false, false, "留空默认客户指定商品；客户全部商品和客户类别只支持正常返利比例。"},
-		{"Q", "是,否", false, false, "可留空；空白沿用现有规则状态，新规则默认启用。"},
-		{"T", "指定客户,所有客户", false, false, "可留空，默认指定客户。"},
-		{"U", "按本页档位赠送,不自动搭赠", false, false, "可留空，默认按本页档位赠送；不自动搭赠时清空档位各列。"},
-		{"W", "达标只赠一次,每满门槛赠一次", false, false, "可留空；修改现有档位请核对预检结果。"},
-		{"Y", "是,否", false, false, "可留空；空白沿用现有规则状态，新规则默认启用。"},
+		{"M", "客户指定商品,客户全部商品,客户类别", false, false, "留空默认客户指定商品；客户全部商品和客户类别只支持正常返利比例。"},
+		{"O", "是,否", false, false, "可留空；空白沿用现有规则状态，新规则默认启用。"},
+		{"R", "指定客户,所有客户", false, false, "可留空，默认指定客户。"},
+		{"S", "按本页档位赠送,不自动搭赠", false, false, "可留空，默认按本页档位赠送；不自动搭赠时清空档位各列。"},
+		{"U", "达标只赠一次,每满门槛赠一次", false, false, "可留空；修改现有档位请核对预检结果。"},
+		{"W", "是,否", false, false, "可留空；空白沿用现有规则状态，新规则默认启用。"},
 	}
-	for _, column := range []string{"AC", "AE", "AG", "AI", "AK", "AM", "AO", "AQ", "AS", "AU"} {
+	for _, column := range []string{"AA", "AC", "AE", "AG", "AI", "AK", "AM", "AO", "AQ", "AS"} {
 		validations = append(validations, struct {
 			column, list string
 			custom       bool
@@ -69,15 +67,15 @@ func importTemplateBookWithBusinessTypes(types, businessTypes []string, business
 		}{column, strings.Join(businessTypes, ","), true, true, "拆分业务类型：须填写智邦当前有效业务类型，并与同段数量成对填写。"})
 	}
 	var sheet strings.Builder
-	sheet.WriteString(importSheetStart + `<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane xSplit="3" ySplit="1" topLeftCell="D2" activePane="bottomRight" state="frozen"/><selection pane="topRight" activeCell="D1" sqref="D1"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/><selection pane="topRight"/><selection pane="bottomRight"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="2" width="24.7109375" customWidth="1" style="2"/><col min="3" max="47" width="19.7109375" customWidth="1" style="2"/></cols><sheetData>` + importTemplateRow(1, importCombined, true) + `</sheetData>`)
+	sheet.WriteString(importSheetStart + `<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane xSplit="3" ySplit="1" topLeftCell="D2" activePane="bottomRight" state="frozen"/><selection pane="topRight" activeCell="D1" sqref="D1"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/><selection pane="topRight"/><selection pane="bottomRight"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="2" width="24.7109375" customWidth="1" style="2"/><col min="3" max="45" width="19.7109375" customWidth="1" style="2"/></cols><sheetData>` + importTemplateRow(1, importCombined, true) + `</sheetData>`)
 	count := len(validations)
 	if len(types) > 0 {
 		count++
 	}
 	fmt.Fprintf(&sheet, `<dataValidations count="%d">`, count)
 	for _, validation := range validations {
-		if validation.column == "O" && len(types) > 0 {
-			fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" promptTitle="返利种类" prompt="按下载时的配置提供选项；留空为正常返利。配置变更后请重新下载，导入以预检时配置为准。" sqref="N2:N1001"><formula1>'返利选项'!$A$1:$A$%d</formula1></dataValidation>`, len(types))
+		if validation.column == "M" && len(types) > 0 {
+			fmt.Fprintf(&sheet, `<dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" promptTitle="返利种类" prompt="按下载时的配置提供选项；留空为正常返利。配置变更后请重新下载，导入以预检时配置为准。" sqref="L2:L1001"><formula1>'返利选项'!$A$1:$A$%d</formula1></dataValidation>`, len(types))
 		}
 		flag := ` showErrorMessage="1"`
 		if validation.custom {
@@ -115,10 +113,10 @@ func importTemplateBookWithBusinessTypes(types, businessTypes []string, business
 		add("业务类型选项", businessTypes, true)
 	}
 	add("填写说明", []string{
-		"仅导入名为「导入表」的工作表；第1行47列名称与顺序不可改。旧27列表格也可导入，拆分列按空白处理。拆分1、2列直接填写，拆分3至10列可留空。第2至1001行为数据区，中间空行保留原行号。",
+		"仅导入名为「导入表」的工作表；第1行45列名称与顺序不可改。旧27、31、47列模板均已停止使用。拆分1、2列直接填写，拆分3至10列可留空。第2至1001行为数据区，中间空行保留原行号。",
 		"蓝色为返利，绿色为搭赠，黄色为运费，灰色为档案标识。只填写需要的政策，空白与显式0不同；0运费/0返利均有效。",
 		"客户和商品填名称或编号，两个都填时须指向同一档案。本模板不包含真实客户或完整客户资料。",
-		"销售单位常用件、包，也可手填档案其他合法单位；全部单位表示不固定销售单位。赠品单位可选默认单位，不能选全部单位。请核对预检适用范围。",
+		"规则统一按商品采购主单位计算。定额返利与运费为每主单位金额，搭赠门槛按销售商品主量，赠品数量按赠品主单位；销售取价仍按订单所选销售单位。",
 		"返利比例填写2.5表示2.5%，也支持Excel百分比单元格2.5%；定额返利和比例每行只填一种，金额单位为元。",
 		"返利种类来自下载时本系统配置，留空默认正常返利；客户全部商品、客户类别只支持正常返利比例。",
 		"返利启用、搭赠启用可选是/否，空白沿用已有状态，新规则默认启用。日期填写YYYY-MM-DD，截止日含当天；填写不限以清除已有日期。",
@@ -131,7 +129,7 @@ func importTemplateBookWithBusinessTypes(types, businessTypes []string, business
 		"上传只转换，不保存规则。须继续预检并确认；覆盖范围、单位、档位和日期以原有CSV预检结果为准。",
 		"虚构示例页仅说明填法，不会被导入。请勿将模拟名称当作真实档案。",
 	}, false)
-	example := importPlainSheet + `<cols><col min="1" max="47" width="19.7109375" customWidth="1"/></cols><sheetData>` + importTemplateRow(1, importCombined, false) + importTemplateRow(2, []string{"虚构甲商贸", "虚构点心", "包", "1.25", "", "10", "2", "默认单位", "0.50", "00001", "00002", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "1", "赠送", "1", "促销"}, false) + importTemplateRow(3, []string{"虚构乙商贸", "虚构点心", "件", "", "2.5", "", "", "", "0", "00003"}, false) + `</sheetData></worksheet>`
+	example := importPlainSheet + `<cols><col min="1" max="45" width="19.7109375" customWidth="1"/></cols><sheetData>` + importTemplateRow(1, importCombined, false) + importTemplateRow(2, []string{"虚构甲商贸", "虚构点心", "1.25", "", "10", "2", "0.50", "00001", "00002", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "1", "赠送", "1", "促销"}, false) + importTemplateRow(3, []string{"虚构乙商贸", "虚构点心", "", "2.5", "", "", "0", "00003"}, false) + `</sheetData></worksheet>`
 	book.Sheets = append(book.Sheets, reportSheet{Name: "虚构示例（不导入）", XML: example})
 	return book
 }

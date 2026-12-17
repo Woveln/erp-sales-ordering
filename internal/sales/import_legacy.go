@@ -207,7 +207,7 @@ func importRebateRow(ctx context.Context, tx *sql.Tx, v *importRowValidation, d 
 	} else {
 		return nil, false, err
 	}
-	method, methodOK := v.choice(7, []struct{ Label, Value string }{{"成交额比例", "percent"}, {"销售单位定额", "fixed"}})
+	method, methodOK := v.choice(7, []struct{ Label, Value string }{{"成交额比例", "percent"}, {"主单位定额", "fixed"}})
 	var rateBPS, perUnit *int64
 	if methodOK {
 		if method == "percent" {
@@ -215,7 +215,7 @@ func importRebateRow(ctx context.Context, tx *sql.Tx, v *importRowValidation, d 
 				rateBPS = &value
 			}
 		} else {
-			if value, ok := v.amount(8, "每销售单位返利（元）", 1_000_000); ok {
+			if value, ok := v.amount(8, "每主单位返利（元）", 1_000_000); ok {
 				zero := int64(0)
 				rateBPS, perUnit = &zero, &value
 			}

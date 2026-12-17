@@ -13,6 +13,19 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	PolicySchemaHeader  = "X-Policy-Schema"
+	PolicySchemaVersion = "28"
+)
+
+func requirePolicySchema(req *http.Request) error {
+	values := req.Header.Values(PolicySchemaHeader)
+	if len(values) != 1 || values[0] != PolicySchemaVersion {
+		return Conflict("政策配置已升级，请刷新页面后重试")
+	}
+	return nil
+}
+
 func RegisterPolicy(app *App, routes Routes) error {
 	service := &policyService{app}
 	app.Policy = service
@@ -37,8 +50,8 @@ func RegisterPolicy(app *App, routes Routes) error {
 		"GET /api/admin/freight":                                              service.listFreight(false),
 		"GET /api/admin/freight/manual":                                       service.listFreight(true),
 		"POST /api/admin/freight/manual/{id}/adopt":                           service.freight,
-		"PUT /api/admin/freight/{customer_id}/{product_id}/{unit_id}":         service.freight,
-		"DELETE /api/admin/freight/{customer_id}/{product_id}/{unit_id}":      service.freight,
+		"PUT /api/admin/freight/{customer_id}/{product_id}":                   service.freight,
+		"DELETE /api/admin/freight/{customer_id}/{product_id}":                service.freight,
 		"GET /api/admin/rules":                                                service.legacyList,
 		"POST /api/admin/rules/{customer_id}/{product_id}":                    service.legacyRule,
 		"DELETE /api/admin/rules/{customer_id}/{product_id}":                  service.legacyRule,
@@ -50,9 +63,15 @@ func RegisterPolicy(app *App, routes Routes) error {
 		"POST /api/admin/rebate-policies/{customer_id}/{product_id}/{kind}":   service.legacyRates,
 		"DELETE /api/admin/rebate-policies/{customer_id}/{product_id}/{kind}": service.legacyRates,
 	}) {
+		isWrite := !strings.HasPrefix(pattern, "GET ") && pattern != "POST /api/admin/rebate-types"
 		routes[pattern] = func(writer http.ResponseWriter, req *http.Request, user Identity) error {
 			if !user.Admin {
 				return Fail(403, "只有管理员可以修改和查看规则")
+			}
+			if isWrite {
+				if err := requirePolicySchema(req); err != nil {
+					return err
+				}
 			}
 			return handler(writer, req, user)
 		}
@@ -164,6 +183,9 @@ func policyShape(decoder *json.Decoder, typ reflect.Type, nullable, strict bool)
 				return false
 			}
 			name := Str(key)
+			if name == "unit_id" || name == "buy_unit_id" || name == "gift_unit_id" {
+				return false
+			}
 			field, known := fields[name]
 			if !known {
 				if strict {

@@ -24,6 +24,8 @@ import { createPolicyActionGuard, createPolicyState, diffPolicy, persistedRebate
 import { ManualTermsSummary } from './src/manual-summary.jsx'
 import { OrderEntryHelp } from './src/order-entry-help.jsx'
 import { HelpManual, ManualContent, ManualImagePreview } from './src/help-manual.jsx'
+import { ShippingAddressPicker, ShippingStatusPanel, ShippingStatusText } from './src/shipping-address.jsx'
+import { shippingStatusMeta } from './src/shipping-selection.js'
 
 export const renderHelpManual = (identity, initialTopicId, catalog) => renderToString(<ManualContent
   identity={identity} initialTopicId={initialTopicId} catalog={catalog} />)
@@ -33,17 +35,42 @@ export const renderManualImagePreview = (step, catalog) => renderToString(<Manua
   catalog={catalog} onClose={() => {}} />)
 
 import { OrderSnapshotLines } from './src/order-snapshot-lines.jsx'
+import { ContractPreviewTable } from './src/contract-preview-table.jsx'
+import { ContractDetailChips } from './src/order-lines-table.jsx'
+export const renderContractPreviewTable = lines => renderToString(<ContractPreviewTable lines={lines} />)
+export const renderContractDetailChips = detail => renderToString(<ContractDetailChips detail={detail} />)
 export const renderOrderSnapshotLines = (snapshot, staff = true) => renderToString(<OrderSnapshotLines snapshot={snapshot} staff={staff} />)
 
 export const renderOrderEntryHelp = () => renderToString(<OrderEntryHelp onClose={() => {}} />)
 export const renderCompactManualSummary = () => renderToString(<ManualTermsSummary compact
   value={{ prices: [{ product_id: 1, price_cents: 100 }], gifts: [], reason: '演示调整' }} onChange={() => {}} />)
+
+const shippingSampleAddresses = [
+  { address_id: 'sa_001', address_version: 'v1_001', is_default: true, recipient: '合成收件人甲',
+    mobile: '13800000000', phone: null, address: '合成省合成市合成路 1 号', postal_code: '000000' },
+  { address_id: 'sa_002', address_version: 'v1_002', is_default: false, recipient: '合成收件人乙',
+    mobile: null, phone: '0512-00000000', address: '合成省合成市合成路 2 号', postal_code: '000001' },
+]
+
+export function renderShippingAddressPicker({ addresses = shippingSampleAddresses, selection = null,
+  writeEnabled = true, status = {}, historical = null } = {}) {
+  return renderToString(<ShippingAddressPicker addresses={addresses} selection={selection}
+    status={status} writeEnabled={writeEnabled} historical={historical} />)
+}
+
+export function renderShippingStatusPanel({ view, staff = true, orderNumber = 'SO-SHIP-0001', busy = false } = {}) {
+  return renderToString(<ShippingStatusPanel meta={shippingStatusMeta(view, { staff })}
+    orderNumber={orderNumber} busy={busy} onReconcile={() => {}} />)
+}
+
+export function renderShippingStatusText({ view, staff = true } = {}) {
+  return renderToString(<ShippingStatusText meta={shippingStatusMeta(view, { staff })} />)
+}
 import { FreightManagement } from './src/freight-management.jsx'
 import { RebateRulesPage, GiftRulesPage, RebateCustomerDialog, GiftCustomerDialog, GiftAllDialog, LoadError } from './src/rebate-gift-rules.jsx'
 // 拆分纯函数供单测直接断言；显式 re-export 防止 esbuild tree-shake 掉未在页面里使用的导入。
 export { tierToForm, tierPayload, splitToForm, splitPayload, giftSplitTotal, giftSplitBrief,
   giftSplitTypesState, validateGiftForm, giftSplitEnabledSubmitError, giftSubmitTiers } from './src/rebate-gift-rules.jsx'
-import { UnitSelect } from './src/rule-units.jsx'
 import { FreightImportDialog, FreightImportPreview } from './src/freight-import.jsx'
 
 const identity = { role: 'admin', staff: true, customer_id: null }
@@ -146,6 +173,25 @@ export function renderOrderLinesItemGift() {
 export function renderOrderLinesGiftDetail() {
   return renderToString(<OrderLinesTable items={lineItems} quote={lineQuote} quoteReady quoteStatus="ready"
     expandedLines={{ 'gift-2--0': true }} onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+// 混仓/混货位合量触发的自动赠品：出库归属不唯一时必须显式选择，不能默认扣首行库存。
+export function renderOrderLinesMixedWarehouseGift({ assigned = false, giftDetail = null, items = lineItems, expandedLines = { 'gift-4-row-0': true } } = {}) {
+  const giftLine = { product_id: 4, gift: true, rule_source: 'rule', line_origin: 'rule_gift',
+    name: '自动赠品盘', code: 'G002', unit: '个', quantity: 1, policy: '满 10 件赠 1 个',
+    row_key: 'gift-4-row-0', requires_gift_assignment: !assigned, source_row_keys: ['row-1', 'row-2'],
+    ...(assigned ? { warehouse: giftDetail?.warehouse ?? '一仓' } : {}),
+    contract_detail: { ...lineDetail, business_type: '赠送', gift_flag: '是',
+      rebate_unit_cents: null, rebate_total_cents: null, freight_total_cents: 60 } }
+  const quote = { lines: [lineQuote.lines[0], giftLine] }
+  const giftDetails = giftDetail
+    ? [{ row_key: 'gift-4-row-0', warehouse: '', storage_location: '', outbound_method: '', ...giftDetail }]
+    : assigned
+    ? [{ row_key: 'gift-4-row-0', warehouse: '一仓', storage_location: '', outbound_method: '' }]
+    : []
+  return renderToString(<OrderLinesTable canManual items={items} quote={quote} quoteReady quoteStatus="ready"
+    giftDetails={giftDetails} expandedLines={expandedLines} onClearAllGiftDetails={() => {}}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
 
 // 试算失败（quoteReady=false 且该行有 line_error）：展开区不能逐项显示「未配置」。
@@ -299,7 +345,7 @@ export function renderOrderLinesBusinessTypes() {
 }
 
 // item 46：拆分档位两行赠品各显示自己的业务类型，行展开键用后端 row_key。
-export function renderOrderLinesSplitGifts() {
+export function renderOrderLinesSplitGifts(staff = true, firstQuantity = 1) {
   const splitQuote = { lines: [
     { product_id: 1, gift: false, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 10,
       price_cents: 12345, price_source: 'scheme', policy: null, contract_detail: lineDetail },
@@ -314,7 +360,13 @@ export function renderOrderLinesSplitGifts() {
       contract_detail: { ...lineDetail, business_type: '促销', rebate_unit_cents: null,
         rebate_total_cents: null, freight_total_cents: 60 } },
   ] }
-  return renderToString(<OrderLinesTable items={lineItems} quote={splitQuote} quoteReady quoteStatus="ready"
+  splitQuote.lines[1].quantity = firstQuantity
+  if (!staff) for (const line of splitQuote.lines) {
+    delete line.business_type
+    delete line.contract_detail
+    delete line.policy
+  }
+  return renderToString(<OrderLinesTable items={lineItems} quote={splitQuote} quoteReady quoteStatus="ready" canReadStaffOptions={staff}
     expandedLines={{ 'gift-5-row-0-s1': true }}
     onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
 }
@@ -508,9 +560,9 @@ export function renderOrderLinesRuleFreight() {
 
 const freightRatePage = {
   rates: [
-    { customer_id: 1, product_id: 1, unit_id: 368, unit_name: '包', revision: 1, unit_cents: 120, customer_name: '禾川商贸（模拟）',
+    { customer_id: 1, product_id: 1, main_unit_name: '件', revision: 1, unit_cents: 120, customer_name: '禾川商贸（模拟）',
       product_name: '荞麦窝窝头', product_code: 'DEMO-001' },
-    { customer_id: 123, product_id: 456, unit_id: 369, revision: 1, unit_cents: 0, customer_name: null,
+    { customer_id: 123, product_id: 456, main_unit_name: '件', revision: 1, unit_cents: 0, customer_name: null,
       product_name: null, product_code: null },
   ],
   previous_offset: null, next_offset: 50,
@@ -520,7 +572,8 @@ const freightManualPage = {
   entries: [
     { id: 9, created_at: '2026-12-07T06:30:45+08:00', order_number: 'SO-20261207-0001',
       customer_id: 1, customer_name: '禾川商贸（模拟）', product_id: 2, product_name: '红糖馒头',
-      product_code: 'DEMO-002', unit_id: 369, unit_name: '件', current_revision: null, freight_unit_cents: 60, quantity: 2 },
+      product_code: 'DEMO-002', unit_id: 369, unit_name: '包', unit_cents: 60, current_revision: null,
+      adoption_unit_cents: 100, adoption_reason: '', main_unit_name: '件', quantity: 2 },
   ],
   previous_offset: null, next_offset: 50,
 }
@@ -556,9 +609,9 @@ export function renderFreightManagementEmpty() {
 
 const giftRule = {
   id: 4, customer_id: 1, customer_name: '禾川商贸（模拟）',
-  product_id: 2, product_name: '红糖馒头', enabled: true,
-  tiers: [{ buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_product_name: '模拟商品3',
-    gift_unit_id: 369, gift_quantity: 2, label: '满 10 箱送 2 包', repeat: false, max_uses: null }],
+  product_id: 2, product_name: '红糖馒头', main_unit_name: '件', enabled: true,
+  tiers: [{ buy_quantity: 10, gift_product_id: 3, gift_product_name: '模拟商品3',
+    gift_main_unit_name: '个', gift_quantity: 2, label: '满 10 件送 2 个', repeat: false, max_uses: null }],
 }
 
 export function renderRebateRulesDefaultTab() {
@@ -576,15 +629,15 @@ export function renderRebateCustomerDialogNew() {
     rows={[]} types={[]} rule={null} onClose={() => {}} onSaved={() => {}} />)
 }
 
-export function renderRebateCustomerDialogWithUnit() {
+export function renderRebateCustomerDialogEditing() {
   return renderToString(<RebateCustomerDialog useResource={okResource([])} api={api}
     rows={[]} types={[]} rule={{ id: 3, scope: 'customer_product', customer_id: 1,
-      customer_name: '禾川商贸（模拟）', product_id: 2, product_name: '红糖馒头',
-      type_id: 1, per_unit_cents: 500, unit_id: 369, enabled: true }}
+      customer_name: '禾川商贸（模拟）', product_id: 2, product_name: '红糖馒头', main_unit_name: '件',
+      type_id: 1, per_unit_cents: 500, enabled: true }}
     onClose={() => {}} onSaved={() => {}} />)
 }
 
-export function renderGiftCustomerDialogWithUnits() {
+export function renderGiftCustomerDialogEditing() {
   return renderToString(<GiftCustomerDialog useResource={okResource([])} api={api}
     rows={[]} rule={giftRule} onClose={() => {}} onSaved={() => {}} />)
 }
@@ -595,8 +648,8 @@ const splitRule = {
   ...giftRule,
   id: 5,
   tiers: [{
-    buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_product_name: '模拟商品3',
-    gift_unit_id: 369, gift_quantity: 2, label: '买十送二拆分', repeat: false, max_uses: null,
+    buy_quantity: 10, gift_product_id: 3, gift_product_name: '模拟商品3',
+    gift_main_unit_name: '个', gift_quantity: 2, label: '买十送二拆分', repeat: false, max_uses: null,
     split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }],
   }],
 }
@@ -721,13 +774,6 @@ export function renderGiftCustomerDialogNoAutoGiftSplitDraft() {
       error: '请求失败 (500)', degraded: true, retry: () => {} }} />)
 }
 
-export function renderUnitSelect() {
-  return renderToString(<UnitSelect label="购买单位"
-    units={[{ unit_id: 368, name: '箱' }, { unit_id: 369, name: '包' }]}
-    value="368" onChange={() => {}} placeholder="任意单位"
-    hint="只在该单位的销售行上按数量判断，不做换算。" />)
-}
-
 // #30 批量导入：弹窗静态结构（模板下载 + 文件/粘贴 + 预览入口）。
 export function renderFreightImportDialog() {
   return renderToString(<FreightImportDialog open api={api} onClose={() => {}} disabled={false} />)
@@ -794,31 +840,31 @@ export function renderDraftBoxFor(state = {}) {
 export { draftCountText, draftBoxSummary, draftEditorKey, pageDeclaresTabs, createSingleFlight }
 
 const policyTypes = [{ id: 1, name: '正常返利' }, { id: 2, name: '陈列费' }]
-const policyUnits = [{ unit_id: 368, name: '箱' }, { unit_id: 369, name: '包' }]
 const policyRebates = [
   { id: 11, scope: 'customer_product', customer_id: 1, customer_name: '禾川商贸', product_id: 2,
-    product_name: '红糖馒头', type_id: 1, type_name: '正常返利', rate_bps: 150, per_unit_cents: null,
-    unit_id: null, enabled: true, starts_on: null, ends_on: null, version: 3,
+    product_name: '红糖馒头', main_unit_name: '件', type_id: 1, type_name: '正常返利',
+    rate_bps: 150, per_unit_cents: null, enabled: true, starts_on: null, ends_on: null, version: 3,
     updated_at: '2026-12-01T10:00:00+08:00', updated_by: 'admin' },
   { id: 12, scope: 'customer_product', customer_id: 1, customer_name: '禾川商贸', product_id: 2,
-    product_name: '红糖馒头', type_id: 2, type_name: '陈列费', rate_bps: 0, per_unit_cents: 500,
-    unit_id: 368, enabled: true, starts_on: '2026-01-01', ends_on: '2026-12-31', version: 2,
+    product_name: '红糖馒头', main_unit_name: '件', type_id: 2, type_name: '陈列费',
+    rate_bps: 0, per_unit_cents: 500, enabled: true, starts_on: '2026-01-01', ends_on: '2026-12-31', version: 2,
     updated_at: '2026-12-01T10:00:00+08:00', updated_by: 'admin' },
 ]
 const policyGift = {
   id: 21, scope: 'customer', customer_id: 1, customer_name: '禾川商贸', product_id: 2,
-  product_name: '红糖馒头', no_auto_gift: false, enabled: true, starts_on: null, ends_on: null,
+  product_name: '红糖馒头', main_unit_name: '件', no_auto_gift: false, enabled: true, starts_on: null, ends_on: null,
   version: 4, updated_at: '2026-12-01T10:00:00+08:00', updated_by: 'admin',
-  tiers: [{ buy_quantity: 10, buy_unit_id: 368, gift_product_id: 3, gift_product_name: '赠品勺',
-    gift_unit_id: 369, gift_quantity: 2, label: '买十送二', repeat: false, max_uses: null,
+  tiers: [{ buy_quantity: 10, gift_product_id: 3, gift_product_name: '赠品勺',
+    gift_product: { id: 3, name: '赠品勺', main_unit_name: '个' }, gift_main_unit_name: '个',
+    gift_quantity: 2, label: '买十送二', repeat: false, max_uses: null,
     split: [{ quantity: 1, business_type: '赠送' }, { quantity: 1, business_type: '促销' }] }],
 }
 
-const policyProduct = { id: '2', label: '红糖馒头', detail: 'P002 · 箱' }
-export function renderProductPolicyEditor(guard = null, baseline = { rebates: policyRebates, gift: policyGift, freight: { 368: { unit_cents: 0, revision: 1, unit_name: '包' } } }, types = policyTypes) {
+const policyProduct = { id: '2', label: '红糖馒头', detail: 'P002 · 箱', main_unit_name: '件' }
+export function renderProductPolicyEditor(guard = null, baseline = { rebates: policyRebates, gift: policyGift, freight: { product: { unit_cents: 0, revision: 1, main_unit_name: '件' } } }, types = policyTypes, product = policyProduct) {
   const state = createPolicyState('1/product/2', 0, baseline)
   const editor = { state, diff: diffPolicy(state.baseline, state.draft), edit() {} }
-  return renderToString(<ProductPolicyDetails customer={{ id: '1', label: '禾川商贸' }} product={policyProduct}
+  return renderToString(<ProductPolicyDetails customer={{ id: '1', label: '禾川商贸' }} product={product}
     locked={Boolean(guard && guard.getSnapshot().phase !== 'idle')} editor={editor} splitTypes={{ options: [], ready: true }}
     sources={{ allGift: { ...policyGift, scope: 'all', customer_id: null, customer_name: null, id: 31 },
     categoryRule: { id: 41, scope: 'category', category: '5', rate_bps: 100, enabled: true,
@@ -827,23 +873,20 @@ export function renderProductPolicyEditor(guard = null, baseline = { rebates: po
     api={api} useResource={okResource([])} onOpenFreightTab={() => {}} />)
 }
 
-export function renderPolicyGridRow({ busy = false, complex = false, unconfigured = false, unitSpecific = false,
-  product = policyProduct, remark = null, freight = unconfigured ? {} : { 368: { unit_cents: 0, revision: 1 } }, expanded = false, directory,
-  preferred = [], crossUnit = false } = {}) {
+export function renderPolicyGridRow({ busy = false, complex = false, unconfigured = false,
+  product = policyProduct, remark = null, freight = unconfigured ? {} : { product: { unit_cents: 0, revision: 1, main_unit_name: '件' } },
+  expanded = false } = {}) {
   const rebates = unconfigured ? [] : complex ? policyRebates : policyRebates.slice(0, 1)
-  const baseline = { rebates: unitSpecific ? rebates.map(rule => ({ ...rule, unit_id: 368 })) : rebates,
-    gift: complex ? policyGift : crossUnit ? { ...policyGift, tiers: [{ buy_quantity: 10, buy_unit_id: 369,
-      gift_quantity: 2, gift_product_id: 2, gift_unit_id: 368 }] } : null, freight, remark }
-  return renderToString(<table><tbody><PolicyGridRow product={product} model="400g" expanded={expanded} preferred={preferred}
-    directory={directory ?? { status: 'ready', defaultUnit: '368', units: new Map([['368', '包'], ['369', '件']]) }}
+  const baseline = { rebates, gift: complex ? policyGift : null, freight, remark }
+  return renderToString(<table><tbody><PolicyGridRow product={product} model="400g" expanded={expanded}
     state={createPolicyState('1/product/2', 0, baseline)} busy={busy} remarkHintId="contract-remark-hint" /></tbody></table>)
 }
 
 export function renderFreightPolicyUnknown() {
-  return renderToString(<FreightPolicySection value={{ 368: '' }} readStatus="unknown" busy={false} />)
+  return renderToString(<FreightPolicySection value={{ product: '' }} mainUnitName="件" readStatus="unknown" busy={false} />)
 }
 export function renderFreightPolicyError() {
-  return renderToString(<FreightPolicySection value={{ 368: '2' }} readStatus="error" error="精确运费读取失败" busy={false} onRetry={() => {}} />)
+  return renderToString(<FreightPolicySection value={{ product: '2' }} mainUnitName="件" readStatus="error" error="精确运费读取失败" busy={false} onRetry={() => {}} />)
 }
 export function renderCustomerLineDialog() {
   return renderToString(<AddLineDialog canReadStaffOptions={false} open={false} api={api} useResource={() => ({ value: [], error: '', refresh() {} })} />)
@@ -853,27 +896,27 @@ export function renderWorkspaceDenial(identity) {
     session={{ resources: { policies: { blocked: true, status: 'checking' } } }} />)
 }
 export function renderFreightPolicyZero() {
-  return renderToString(<FreightPolicySection units={[{ unit_id: 368, name: '包' }]} baseline={{ 368: { unit_cents: 0, revision: 1 } }} readStatus="success" busy={false}
-    value={{ 368: '0.00' }} changed={false} onChange={() => {}} onOpenFreightTab={() => {}} />)
+  return renderToString(<FreightPolicySection mainUnitName="件" baseline={{ product: { unit_cents: 0, revision: 1 } }} readStatus="success" busy={false}
+    value={{ product: '0.00' }} changed={false} onChange={() => {}} onOpenFreightTab={() => {}} />)
 }
 
 export function renderFreightPolicyChangedCollapsed() {
-  return renderToString(<FreightPolicySection units={[{ unit_id: 368, name: '包' }]} baseline={{ 368: { unit_cents: 120, revision: 1 } }} readStatus="success" busy={false}
-    value={{ 368: '2.00' }} changed={true} onChange={() => {}} onOpenFreightTab={() => {}} />)
+  return renderToString(<FreightPolicySection mainUnitName="件" baseline={{ product: { unit_cents: 120, revision: 1 } }} readStatus="success" busy={false}
+    value={{ product: '2.00' }} changed={true} onChange={() => {}} onOpenFreightTab={() => {}} />)
 }
 
 export function renderRebateLinesWithNewRow() {
   return renderToString(<RebateLinesEditor drafts={[ui_new_draft]} deleted={[]} onChange={() => {}}
-    onDelete={() => {}} onRestore={() => {}} units={policyUnits} types={policyTypes}
+    onDelete={() => {}} onRestore={() => {}} types={policyTypes}
     errors={{}} busy={false} />)
 }
 
 export function renderRebateLinesOverlappingPlaceholder() {
-  const rules = [{ ...policyRebates[0], unit_id: null, rate_bps: 400 }, { ...policyRebates[1], unit_id: null, rate_bps: 700, per_unit_cents: null }]
+  const rules = [{ ...policyRebates[0], rate_bps: 400 }, { ...policyRebates[1], rate_bps: 700, per_unit_cents: null }]
   const rows = [...rules.map(rule => rebateForm(rule)), rebateForm(null, 'new-overlap')]
   const drafts = rows.map(row => ({ ...row, rule: persistedRebateRule(row, rules) }))
   return renderToString(<RebateLinesEditor drafts={drafts} deleted={[]} onChange={() => {}}
-    onDelete={() => {}} onRestore={() => {}} units={policyUnits} types={policyTypes} busy={false} />)
+    onDelete={() => {}} onRestore={() => {}} types={policyTypes} busy={false} />)
 }
 
 export function renderPreviewLockedProductPolicyEditor() {
@@ -897,8 +940,9 @@ export function renderPolicySourceWithBlock() {
     categoryRule={{ id: 41, rate_bps: 100, enabled: true, starts_on: null, ends_on: null }}
     allRebate={{ id: 51, rate_bps: 200, enabled: true, starts_on: null, ends_on: null }}
     allRebateState="ready"
-    allGift={{ id: 31, product_id: 2, no_auto_gift: false, enabled: true, starts_on: null, ends_on: null,
-      tiers: [{ buy_quantity: 10, gift_product_id: 3, gift_quantity: 2, label: '买十送二' }] }}
+    allGift={{ id: 31, product_id: 2, main_unit_name: '件', no_auto_gift: false, enabled: true, starts_on: null, ends_on: null,
+      tiers: [{ buy_quantity: 10, gift_product_id: 3, gift_product: { id: 3, name: '赠品勺', main_unit_name: '个' },
+        gift_quantity: 2, label: '买十送二' }] }}
     productRebates={policyRebates.slice(0, 1)}
     giftBaseline={{ id: 21, product_id: 2, no_auto_gift: true, enabled: true, starts_on: null,
       ends_on: null, version: 4, tiers: [] }} />)
@@ -961,8 +1005,71 @@ export function renderPolicySourceSummary() {
     categoryRule={{ id: 1, rate_bps: 100, enabled: true }} allRebate={null} allGift={null} />)
 }
 
+export function renderCustomerAddLineDialog() {
+  return renderToString(<AddLineDialog open canReadStaffOptions={false} canManual={false}
+    onClose={() => {}} onConfirm={() => {}} previewLine={async () => null}
+    api={async () => []} useResource={okResource([])} customerId={1} />)
+}
+
+export function renderCustomerMixedConflictTable({ pendingClearProductId = null } = {}) {
+  const items = [
+    { product_id: 1, product: { id: 1, name: '餐盒 A', code: 'P001', unit: '箱', units: [{ unit_id: 1, name: '箱', price_cents: 1000 }] },
+      quantity: 5, unit_id: 1, business_type: '正常', row_key: 'r1', warehouse: 'A仓', storage_location: '', outbound_method: '' },
+    { product_id: 1, product: { id: 1, name: '餐盒 A', code: 'P001', unit: '箱', units: [{ unit_id: 1, name: '箱', price_cents: 1000 }] },
+      quantity: 5, unit_id: 1, business_type: '正常', row_key: 'r2', warehouse: 'B仓', storage_location: '', outbound_method: '' },
+  ]
+  const message = '同一商品的出库信息不一致。若本次无需指定出库信息，请清除该商品的出库信息后重新试算。需保留不同出库安排，请联系业务员。'
+  const lineErrorsByRow = new Map([
+    ['r1', { code: 'gift_assignment_conflict', message }],
+    ['r2', { code: 'gift_assignment_conflict', message }],
+  ])
+  return renderToString(<OrderLinesTable canReadStaffOptions={false} canManual={false}
+    items={items} quote={null} quoteReady={false} quoteStatus="error"
+    lineErrorsByRow={lineErrorsByRow}
+    customerConflicts={[{ productId: 1, productName: '餐盒 A', rowNumbers: [1, 2], rowKeys: ['r1', 'r2'], message }]}
+    pendingClearProductId={pendingClearProductId}
+    onRequestClearProductOutbound={() => {}}
+    onConfirmClearProductOutbound={() => {}}
+    onCancelClearProductOutbound={() => {}}
+    expandedLines={{ r1: true }}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+export function renderCustomerQuoteWithoutContractDetail() {
+  const items = [
+    { product_id: 1, product: { id: 1, name: '餐盒 A', code: 'P001', unit: '箱', units: [{ unit_id: 1, name: '箱', price_cents: 1000 }] },
+      quantity: 10, unit_id: 1, business_type: '正常', row_key: 'r1', warehouse: 'A仓', storage_location: '', outbound_method: '' },
+  ]
+  const quote = {
+    total_cents: 10000, discount_cents: 0, freight_cents: 4000,
+    lines: [
+      { product_id: 1, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 10, price_cents: 1000, price_source: 'scheme',
+        freight_cents: 4000, freight_source: 'rule', gift: false, row_key: 'r1' },
+      { product_id: 1, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 2, price_cents: 0,
+        freight_cents: 800, freight_source: 'rule', gift: true, line_origin: 'rule_gift', row_key: 'auto-gift-1', note: '搭赠', policy: null },
+    ],
+  }
+  return renderToString(<OrderLinesTable canReadStaffOptions={false} canManual={false}
+    items={items} quote={quote} quoteReady quoteStatus="ready" preservedOutboundNotice
+    expandedLines={{ r1: true, 'auto-gift-1': true }}
+    onToggleDetail={() => {}} onChangeLine={() => {}} onRemove={() => {}} />)
+}
+
+export function renderCustomerReturnedPrivilegedOrder() {
+  const returned = {
+    order: { id: 'o-ret-1', number: 'SO-RET-001', customer_id: 1, return_revision: 2 },
+    snapshot: {
+      customer_name: '禾川商贸', address: '上海市测试路 1 号', delivery_method: 'delivery',
+      header: { date: '2026-12-17', invoice_type: '不开票', invoice_tax_rate: 0, invoice_plan: 'immediate' },
+      lines: [{ product_id: 1, name: '餐盒 A', code: 'P001', unit: '箱', quantity: 5, unit_id: 1,
+        price_cents: 880, price_source: 'manual', freight_source: 'rule', gift: false, row_key: 'r1' }],
+    },
+  }
+  return renderToString(<OrderEditor canReadStaffOptions={false} canManual={false} customerId={1}
+    returned={returned} onSaved={() => {}} onCancel={() => {}} />)
+}
 export { POLICY_TABS, buildPolicyPayload, applyRebateResponse, policyPathError, conflictDiffText,
   customerPolicyEntries, giftFormFromRule, giftSignature, parseMoneyCents, rebateCoordinate,
   rebateDraftFromRule, blankRebateDraft, ruleStateText, validateRebateDraft, duplicateRebateCoordinates,
   policyConflictItems, nextRebateRowKey,
-  policyTypes, policyUnits, policyRebates, policyGift }
+  policyTypes, policyRebates, policyGift }

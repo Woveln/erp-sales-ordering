@@ -126,49 +126,42 @@ export function unitLabel(unitId, unitName, emptyLabel = '未指定单位', miss
 }
 
 export function rebateUnitLabel(rule) {
-  if (rule?.unit_id === null || rule?.unit_id === undefined || rule?.unit_id === '') {
-    return rule?.scope === 'customer_all' ? '不区分单位' : '全部单位'
-  }
-  return unitLabel(rule.unit_id, rule.unit_name, '未知单位', rule.unit_name_missing === true)
+  return rule?.scope === 'customer_all' ? '成交额比例' : text(rule?.main_unit_name) || '商品主单位'
 }
 
 export function rebateAmountText(rule) {
-  const unit = rule?.unit_id === null || rule?.unit_id === undefined || rule?.unit_id === ''
-    ? '' : unitLabel(rule.unit_id, rule.unit_name, '未知单位', rule.unit_name_missing === true)
+  const unit = text(rule?.main_unit_name) || '主单位'
   if (rule?.per_unit_cents !== null && rule?.per_unit_cents !== undefined && rule?.per_unit_cents !== '') {
     const value = Number(rule.per_unit_cents)
     if (!Number.isFinite(value)) return '未设置返利值'
-    return '¥' + (value / 100).toFixed(2) + '/' + (unit || (rule?.scope === 'customer_all' ? '不区分单位' : '全部单位'))
+    return '¥' + (value / 100).toFixed(2) + '/' + unit
   }
   if (rule?.rate_bps !== null && rule?.rate_bps !== undefined && rule?.rate_bps !== '') {
     const value = percentText(rule.rate_bps)
-    return value + (unit ? '（' + unit + '）' : '')
+    return value
   }
   return '未设置返利值'
 }
 
 export function rebateValueLabel(rule) {
-  const unit = rule?.unit_id === null || rule?.unit_id === undefined || rule?.unit_id === ''
-    ? '' : unitLabel(rule.unit_id, rule.unit_name, '未知单位', rule.unit_name_missing === true)
+  const unit = text(rule?.main_unit_name) || '主单位'
   if (rule?.per_unit_cents !== null && rule?.per_unit_cents !== undefined && rule?.per_unit_cents !== '') {
     const value = Number(rule.per_unit_cents)
     if (!Number.isFinite(value)) return '未设置返利值'
-    const scope = unit || (rule?.scope === 'customer_all' ? '不区分单位' : '全部单位')
-    return '按销售单位定额 ¥' + (value / 100).toFixed(2) + ' / ' + scope
+    return '按主单位定额 ¥' + (value / 100).toFixed(2) + ' / ' + unit
   }
   if (rule?.rate_bps !== null && rule?.rate_bps !== undefined && rule?.rate_bps !== '') {
-    const scope = unit ? '仅 ' + unit : (rule?.scope === 'customer_all' ? '不区分单位' : '全部单位')
-    return '按成交额 ' + percentText(rule.rate_bps) + '（' + scope + '）'
+    return '按成交额 ' + percentText(rule.rate_bps)
   }
   return '未设置返利值'
 }
 
 export function giftTierBuyUnit(tier) {
-  return unitLabel(tier?.buy_unit_id, tier?.buy_unit_name, '任意销售单位', tier?.buy_unit_name_missing === true)
+  return text(tier?.main_unit_name) || '商品主单位'
 }
 
 export function giftTierGiftUnit(tier) {
-  return unitLabel(tier?.gift_unit_id, tier?.gift_unit_name, '默认单位', tier?.gift_unit_name_missing === true)
+  return text(tier?.gift_main_unit_name) || '赠品主单位'
 }
 
 export function giftTierBuyText(tier) {
@@ -274,7 +267,7 @@ function searchableText(customer, today = shanghaiToday()) {
   const values = [customer.label, customer.code, customer.id]
   for (const rule of customer.rebate_rules) {
     values.push(rule.scope, rule.product_id, rule.product_name, rule.product_code,
-      rule.unit_id, rule.unit_name, rule.type_id, rule.type_name, rule.rebate_type_name,
+      rule.main_unit_name, rule.type_id, rule.type_name, rule.rebate_type_name,
       rebateProductLabel(rule), rebateTypeLabel(rule), rebateUnitLabel(rule),
       rebateValueLabel(rule), rebateAmountText(rule), ruleDateRange(rule),
       POLICY_STATE_LABELS[policyState(rule, today)] ?? '')
@@ -287,8 +280,8 @@ function searchableText(customer, today = shanghaiToday()) {
     if (rule.tiers_invalid === true || rule.no_auto_gift === true) continue
     for (const tier of list(rule.tiers)) {
       if (!tier || typeof tier !== 'object') continue
-      values.push(tier.label, tier.buy_unit_id, tier.buy_unit_name, tier.gift_product_id,
-        tier.gift_product_name, tier.gift_product_code, tier.gift_unit_id, tier.gift_unit_name,
+      values.push(tier.label, tier.main_unit_name, tier.gift_product_id,
+        tier.gift_product_name, tier.gift_product_code, tier.gift_main_unit_name,
         giftTierBuyText(tier), giftTierGiftProductLabel(tier, rule), giftTierGiftProductCode(tier, rule),
         quantityText(tier.gift_quantity), giftTierGiftUnit(tier), giftTierBusinessTypes(tier),
         giftTierModeText(tier))

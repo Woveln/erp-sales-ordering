@@ -93,19 +93,16 @@ func importRuleStateOf(rule importRule) importRuleState {
 
 func importCurrentRebate(ctx context.Context, tx *sql.Tx, rule policyRebateSave) (Object, error) {
 	coordinate := "scope='customer_product' AND customer_id=? AND product_id=?"
-	args := []any{rule.CustomerID, rule.ProductID, rule.TypeID, int64(0)}
+	args := []any{rule.CustomerID, rule.ProductID, rule.TypeID}
 	if rule.Scope == "category" {
 		coordinate = "scope='category' AND category=?"
-		args = []any{rule.Category, rule.TypeID, int64(0)}
+		args = []any{rule.Category, rule.TypeID}
 	} else if rule.Scope == "customer_all" {
 		coordinate = "scope='customer_all' AND customer_id=?"
-		args = []any{rule.CustomerID, rule.TypeID, int64(0)}
-	}
-	if rule.UnitID != nil {
-		args[len(args)-1] = *rule.UnitID
+		args = []any{rule.CustomerID, rule.TypeID}
 	}
 	row := tx.QueryRowContext(ctx, `SELECT id,version,updated_at,rate_bps,per_unit_cents,enabled,starts_on,ends_on
- FROM rebate_rules WHERE `+coordinate+` AND type_id=? AND COALESCE(unit_id,0)=?`, args...)
+ FROM rebate_rules WHERE `+coordinate+` AND type_id=?`, args...)
 	var id, version, rate int64
 	var updated string
 	var perUnit *int64
@@ -187,31 +184,11 @@ func importTierHasSplit(tier policyTier) bool { return len(tier.Split) > 0 }
 func importTierPreview(tier policyTier, productID int64, directory *importDirectory, unified bool) Object {
 	object := Object{
 		"buy_quantity": tier.BuyQuantity, "gift_product_id": tier.GiftProductID, "gift_quantity": tier.GiftQuantity,
-		"label": tier.Label, "repeat": tier.Repeat, "max_uses": tier.MaxUses, "buy_unit_id": tier.BuyUnitID, "gift_unit_id": tier.GiftUnitID,
+		"label": tier.Label, "repeat": tier.Repeat, "max_uses": tier.MaxUses,
 		"gift_product": directory.productMatched(tier.GiftProductID),
 	}
 	if len(tier.Split) > 0 {
 		object["split"] = tier.Split
-	}
-	if unified {
-		if tier.BuyUnitID != nil {
-			if product := directory.productByID[productID]; product != nil {
-				units, _ := importProductUnits(product, false)
-				if name, ok := units[*tier.BuyUnitID]; ok {
-					object["buy_unit_name"] = name
-				}
-			}
-		}
-		if tier.GiftUnitID != nil {
-			if product := directory.productByID[tier.GiftProductID]; product != nil {
-				units, ok := importProductUnits(product, true)
-				if ok {
-					if name, found := units[*tier.GiftUnitID]; found {
-						object["gift_unit_name"] = name
-					}
-				}
-			}
-		}
 	}
 	return object
 }
@@ -228,7 +205,7 @@ func importDescribeChange(ctx context.Context, tx *sql.Tx, rule importRule, line
 	impact := Object{
 		"lines": lines, "action": "create", "rule_id": nil, "version": nil, "old_state": nil, "new_state": nil,
 		"replaces_entire_group": false, "old_tiers": []Object{}, "new_tiers": []Object{}, "category": nil,
-		"customer_id": nil, "product_id": nil, "type_id": nil, "unit_id": nil,
+		"customer_id": nil, "product_id": nil, "type_id": nil,
 	}
 	if unified {
 		impact["kind"] = nil
@@ -238,7 +215,7 @@ func importDescribeChange(ctx context.Context, tx *sql.Tx, rule importRule, line
 	if rule.Rebate != nil {
 		kind = "rebate"
 		item := rule.Rebate
-		impact["scope"], impact["category"], impact["customer_id"], impact["product_id"], impact["type_id"], impact["unit_id"] = item.Scope, item.Category, item.CustomerID, item.ProductID, item.TypeID, item.UnitID
+		impact["scope"], impact["category"], impact["customer_id"], impact["product_id"], impact["type_id"] = item.Scope, item.Category, item.CustomerID, item.ProductID, item.TypeID
 		state := importRuleState{item.Enabled, item.StartsOn, item.EndsOn}
 		details := Object{}
 		if unified {
@@ -304,12 +281,12 @@ func importDescribeChange(ctx context.Context, tx *sql.Tx, rule importRule, line
 	} else if rule.Freight != nil {
 		kind = "freight"
 		item := rule.Freight
-		impact["scope"], impact["customer_id"], impact["product_id"], impact["unit_id"] = "customer_product", item.CustomerID, item.ProductID, item.UnitID
-		impact["new_state"] = Object{"unit_id": item.UnitID, "unit_cents": item.UnitCents}
+		impact["scope"], impact["customer_id"], impact["product_id"] = "customer_product", item.CustomerID, item.ProductID
+		impact["new_state"] = Object{"unit_cents": item.UnitCents}
 		if current != nil {
 			impact["version"] = current["revision"]
 			if current["unit_cents"] != nil {
-				impact["old_state"] = Object{"unit_id": item.UnitID, "unit_cents": current["unit_cents"]}
+				impact["old_state"] = Object{"unit_cents": current["unit_cents"]}
 				if Int(current["unit_cents"]) == item.UnitCents {
 					impact["action"] = "unchanged"
 				} else {
@@ -571,8 +548,8 @@ func (plan *importPlan) writeChanges(ctx context.Context, tx *sql.Tx, actor, bat
 					previous = *item.PreviousRevision
 				}
 				err = tx.QueryRowContext(ctx, `UPDATE customer_product_freight_audit SET actor=?,batch_id=?
- WHERE id=(SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=? AND unit_id=?) AND id > ? RETURNING id`,
-					actor, batchID, item.CustomerID, item.ProductID, item.UnitID, previous).Scan(&auditID)
+ WHERE id=(SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=? AND unit_id IS NULL) AND id > ? RETURNING id`,
+					actor, batchID, item.CustomerID, item.ProductID, previous).Scan(&auditID)
 			} else if saveErr != nil {
 				err = saveErr
 			}

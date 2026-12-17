@@ -79,7 +79,22 @@ func (app *App) Public(user Identity) Object {
 	if service, ok := app.Contract.(interface{ Enabled() bool }); ok {
 		configured = live && service.Enabled()
 	}
-	return Object{"username": user.Username, "role": role, "provider": provider, "customer_id": customer, "can_view_rebates": user.Finance(), "staff": staff, "can_open_order": demo || !local, "can_manage_rules": user.Admin, "can_manage_personnel": user.Admin, "can_manage_settings": user.Admin && live, "contract_submission_required": !demo, "contract_write_configured": configured, "can_use_manual_terms": staff, "can_lookup_contract": staff && user.Token != "" && live && app.Settings["ZHIBANG_CONTRACT_LIST_FIELDS"] != "", "can_submit_contract": staff && user.Token != "" && configured}
+	result := Object{"username": user.Username, "role": role, "provider": provider, "customer_id": customer, "can_view_rebates": user.Finance(), "staff": staff, "can_open_order": demo || !local, "can_manage_rules": user.Admin, "can_manage_personnel": user.Admin, "can_manage_settings": user.Admin && live, "contract_submission_required": !demo, "contract_write_configured": configured, "can_use_manual_terms": staff, "can_lookup_contract": staff && user.Token != "" && live && app.Settings["ZHIBANG_CONTRACT_LIST_FIELDS"] != "", "can_submit_contract": staff && user.Token != "" && configured}
+	if staff {
+		normal, gift := "正常", "赠送"
+		if app.Contract != nil {
+			n, g := app.Contract.BusinessTypes()
+			if strings.TrimSpace(n) != "" {
+				normal = strings.TrimSpace(n)
+			}
+			if strings.TrimSpace(g) != "" {
+				gift = strings.TrimSpace(g)
+			}
+		}
+		result["normal_business_type"] = normal
+		result["gift_business_type"] = gift
+	}
+	return result
 }
 
 var uuidPattern = regexp.MustCompile(`(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)

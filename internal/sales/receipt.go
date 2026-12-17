@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-var snapshotFields = strings.Fields(`customer_name zhibang_name address delivery_method freight_mode logistics_company manual_terms customer_category rebate_bps header discount_cents rebate_cents rebate_by_type product_rebate_bps product_rebate_per_unit_cents total_cents freight_cents contract_remark lines line_errors`)
-var lineFields = strings.Fields(`base_quantity base_unit_name purchase_main_quantity product_id code name unit unit_id quantity price_cents discount_cents gift legacy_gift discount_policy policy source_product_id rule_source catalog_price_cents price_source price_note scheme_title effect_from effect_to unit_name refreshed_at model stock auxiliary_unit auxiliary_quantity warehouse storage_location outbound_method note points business_type business_type_verified freight_cents freight_unit_cents freight_source rebate_cents row_key line_origin`)
+var snapshotFields = strings.Fields(`customer_name zhibang_name address shipping_address delivery_method freight_mode logistics_company manual_terms customer_category rebate_bps header discount_cents rebate_cents rebate_by_type product_rebate_bps product_rebate_per_unit_cents total_cents freight_cents contract_remark lines line_errors`)
+var lineFields = strings.Fields(`base_quantity base_unit_name purchase_main_quantity contract_unit policy_quantity source_row_keys requires_gift_assignment product_id code name unit unit_id quantity price_cents discount_cents gift legacy_gift discount_policy policy source_product_id rule_source catalog_price_cents price_source price_note scheme_title effect_from effect_to unit_name refreshed_at model stock auxiliary_unit auxiliary_quantity warehouse storage_location outbound_method note points business_type business_type_verified freight_cents freight_unit_cents freight_source rebate_cents row_key line_origin`)
 
 func orderedJSON(obj Object, fields []string) json.RawMessage {
 	var text strings.Builder

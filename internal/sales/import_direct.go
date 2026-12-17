@@ -123,12 +123,12 @@ func importDirectRebates(ctx context.Context, tx *sql.Tx, kind string, rows []im
 			switch fields[5] {
 			case "成交额比例":
 				rule.RateBPS, err = importRowAmount(row, 6, "返利比例（%）", 10000)
-			case "销售单位定额":
+			case "主单位定额":
 				var amount int64
-				amount, err = importRowAmount(row, 6, "每销售单位返利（元）", 1000000)
+				amount, err = importRowAmount(row, 6, "每主单位返利（元）", 1000000)
 				rule.PerUnitCents = &amount
 			default:
-				return importRowError(row.Line, "返利方式请填写「成交额比例」或「销售单位定额」")
+				return importRowError(row.Line, "返利方式请填写「成交额比例」或「主单位定额」")
 			}
 			if err != nil {
 				return err
@@ -215,7 +215,7 @@ func importDirectProducts(ctx context.Context, tx *sql.Tx, rows []importCSVRow, 
 	return len(ids), nil
 }
 
-const importFreightTemplate = "customer_code,customer_name,product_code,product_name,unit_name,unit_price\nC001,禾川商贸（模拟）,DEMO-001,荞麦窝窝头,箱,12.50\n"
+const importFreightTemplate = "customer_code,customer_name,product_code,product_name,unit_price\nC001,禾川商贸（模拟）,DEMO-001,荞麦窝窝头,12.50\n"
 
 func importFreightMatch(code, name, kind string, names, codes map[string][]int64) (int64, string) {
 	id, problem, message := importLookupDirectory(code, name, kind+"名称", kind, names, codes)
@@ -232,8 +232,6 @@ func importFreightMatch(code, name, kind string, names, codes map[string][]int64
 }
 
 type freightImportRow struct {
-	UnitID         *int64  `json:"unit_id"`
-	UnitName       string  `json:"unit_name"`
 	Line           uint64  `json:"line"`
 	CustomerCode   string  `json:"customer_code"`
 	CustomerName   *string `json:"customer_name"`
@@ -251,7 +249,7 @@ type freightImportRow struct {
 func freightImportPayload(actor, content string, overwrite bool, rows []freightImportRow) []byte {
 	out := make([]any, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, Object{"unit_id": row.UnitID, "unit_name": row.UnitName, "line": row.Line,
+		out = append(out, Object{"line": row.Line,
 			"customer_code": row.CustomerCode, "customer_name": row.CustomerName, "product_code": row.ProductCode, "product_name": row.ProductName,
 			"unit_price_cents": row.UnitPriceCents, "revision": row.revision, "existing": row.existing})
 	}
@@ -275,14 +273,14 @@ func verifyFreightToken(payload []byte, token string) error {
 	return nil
 }
 func (app *App) readFreightImport(ctx context.Context, tx *sql.Tx, directory *importDirectory, input string, overwrite bool) ([]freightImportRow, error) {
-	parsed, issues := importParse(input, strings.Split("customer_code,customer_name,product_code,product_name,unit_name,unit_price", ","), false)
+	parsed, issues := importParse(input, strings.Split("customer_code,customer_name,product_code,product_name,unit_price", ","), false)
 	if len(issues) > 0 {
 		return nil, importIssueError(issues[0])
 	}
 	result, seen := []freightImportRow{}, map[freightKey]uint64{}
 	for _, row := range parsed {
 		fields := row.Fields
-		item := freightImportRow{Line: row.Line, UnitName: strings.TrimSpace(fields[4])}
+		item := freightImportRow{Line: row.Line}
 		customer, message := importFreightMatch(fields[0], fields[1], "客户", directory.customerName, directory.customerCode)
 		var product int64
 		if message == "" {
@@ -315,29 +313,17 @@ func (app *App) readFreightImport(ctx context.Context, tx *sql.Tx, directory *im
 				}
 			}
 		}
-		units, _ := importProductUnits(directory.productByID[product], false)
 		if message == "" {
-			var matches []int64
-			for id, name := range units {
-				if id > 0 && item.UnitName != "" && strings.TrimSpace(name) == item.UnitName {
-					matches = append(matches, id)
-				}
-			}
-			if len(matches) != 1 {
-				message = "请填写该商品唯一匹配的销售单位名称"
-			} else {
-				item.UnitID = &matches[0]
-				item.key = freightKey{customer, product, matches[0]}
-			}
+			item.key = freightKey{customer, product, 0}
 		}
-		cents, ok := importDecimalHundredths(fields[5])
+		cents, ok := importDecimalHundredths(fields[4])
 		if message == "" {
 			if !ok || cents < 0 || cents > 1000000 {
 				message = "每单位运费必须为 0 至 10000，最多两位小数"
 			} else {
 				item.UnitPriceCents, item.cents = &cents, cents
 				if first, duplicate := seen[item.key]; duplicate {
-					message = fmt.Sprintf("文件内重复：与第 %d 行指向同一条「客户 × 商品 × 销售单位」，请删掉重复行", first)
+					message = fmt.Sprintf("文件内重复：与第 %d 行指向同一条「客户 × 商品」，请删掉重复行", first)
 				} else {
 					seen[item.key] = row.Line
 				}
