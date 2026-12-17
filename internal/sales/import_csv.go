@@ -35,6 +35,19 @@ type importIssue struct {
 type importCSVRow struct {
 	Line   uint64
 	Fields []string
+	legacy []string
+}
+
+var importOldColumns = slices.Concat(importCombined[:2], []string{"销售单位"}, importCombined[2:6], []string{"赠品单位"}, importCombined[6:])
+
+func importPolicyColumns(width int) []string {
+	switch width {
+	case 27, 31, 47:
+		return importOldColumns[:width]
+	case 45:
+		return importCombined
+	}
+	return nil
 }
 
 func importColumns(kind string) ([]string, error) {
@@ -104,8 +117,12 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 	for i := range header {
 		header[i] = strings.TrimSpace(header[i])
 	}
+	combined := slices.Equal(columns, importCombined)
+	if combined {
+		columns = importPolicyColumns(len(header))
+	}
 	width := len(columns)
-	if !slices.Equal(header, columns) {
+	if width == 0 || !slices.Equal(header, columns) {
 		add(importIssue{Code: "csv_header", Message: "CSV 列名或顺序与模板不一致，请重新下载模板"})
 		return nil, issues
 	}
@@ -152,7 +169,12 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 			lineIssue(line, "csv_format", "请检查是否使用英文逗号分列、引号成对且每行列数一致")
 			continue
 		}
-		rows = append(rows, importCSVRow{Line: line, Fields: fields})
+		row := importCSVRow{Line: line, Fields: fields}
+		if combined && width != len(importCombined) {
+			row.legacy = fields
+			row.Fields = slices.Concat(fields[:2], fields[3:7], fields[8:])
+		}
+		rows = append(rows, row)
 	}
 	if dataRecords == 0 && len(issues) == 0 {
 		add(importIssue{Code: "csv_empty", Message: "CSV 没有待导入的数据"})

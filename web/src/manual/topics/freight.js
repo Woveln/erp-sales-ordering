@@ -58,7 +58,7 @@ export default {
       },
       {
         title: '批量维护主单位运费',
-        text: '在「优惠与规则」页头点「批量导入」，下载 45 列 Excel 或 CSV 模板填写「每单位运费（元）」（旧版 27、31、47 列模板会被拒绝）。独立运费 CSV 固定 5 列：customer_code,customer_name,product_code,product_name,unit_price，均表示每商品主单位金额。留空保留原规则，填 0 写入零价。预检有错误时不写入任何行。',
+        text: '在「优惠与规则」页头点「批量导入」，下载 45 列 Excel 或 CSV 模板填写「每单位运费（元）」（旧版 27、31、47 列须指定唯一销售单位且与主单位一致，零运费也要核对）。独立运费 CSV 固定 5 列：customer_code,customer_name,product_code,product_name,unit_price，均表示每商品主单位金额。留空保留原规则，填 0 写入零价。预检有错误时不写入任何行。',
         gate: 'manage-rules',
       },
       {

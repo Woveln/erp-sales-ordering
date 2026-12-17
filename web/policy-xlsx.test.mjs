@@ -53,6 +53,18 @@ test('Excel template downloads binary with existing expected-account and protect
   await assert.rejects(readCombinedPolicyXlsxTemplate(async () => '<html>Login</html>', actor), /Excel 模板/)
 })
 
+test('旧表单位只供核对，仍拒绝规则中的旧单位字段', async () => {
+  const preview = structuredClone(examplePreview({ actor }))
+  const read = () => previewPolicyImport(async () => preview, actor, 'customer-policies', exampleCsv, true)
+  preview.rows[0].legacy_source = { width: 27, sale: '全部单位', gift: '' }
+  assert.equal((await read()).rows[0].legacy_source.sale, '全部单位')
+  preview.impacts[0].unit_id = 1
+  await assert.rejects(read, /无法核对/)
+  delete preview.impacts[0].unit_id
+  preview.rows[0].legacy_source.width = 29
+  await assert.rejects(read, /无法核对/)
+})
+
 test('Excel upload sends original bytes and passes returned CSV unchanged into preview and confirm', async () => {
   const bytes = Uint8Array.of(80, 75, 3, 4, 0, 255).buffer
   const { request } = await sessionApi(async (path, options) => {

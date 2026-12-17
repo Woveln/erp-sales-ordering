@@ -199,8 +199,8 @@ function CustomerPolicyImportRow({ row }) {
     {expanded && <tr id={detailsId} className="policy-import-row-detail"><td colSpan={7}>
       <dl>{details.map((detail, index) => <Fragment key={index}>
         <dt>{detail.label}</dt>
-        <dd><ChangeValue label="现有值" value={detail.before} />
-          <ChangeValue label="导入后" value={detail.after} />
+        <dd>{detail.before != null && <ChangeValue label="现有值" value={detail.before} />}
+          {detail.after != null && <ChangeValue label="导入后" value={detail.after} />}
           {detail.note && <p className="muted">{detail.note}</p>}</dd>
       </Fragment>)}</dl>
     </td></tr>}
@@ -276,6 +276,9 @@ export function combinedReviewRows(preview, excel = false) {
     const fields = row.fields
     const changes = impacts.get(row.line) ?? []
     const detail = []
+    const source = row.legacy_source
+    if (source) detail.push({ label: `旧表原值（${source.width} 列）`,
+      note: `销售单位 ${source.sale || '未填'}，赠品单位 ${source.gift || '未填'}。导入后按商品主单位生效。` })
     const policyScopes = {}
     let giftTargetChange = null
     let replacesWithSameProduct = false

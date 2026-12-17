@@ -12,6 +12,7 @@ type importCatalog interface {
 }
 
 type importDirectory struct {
+	mainGroups   map[int64]*purchaseMainGroup
 	customers    []Object
 	products     []Object
 	customerByID map[int64]Object

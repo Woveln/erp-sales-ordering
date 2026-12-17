@@ -135,8 +135,8 @@ func TestImportSplitSegmentsAndLegacyWidths(t *testing.T) {
 	legacy47Header = append(legacy47Header, "赠品单位")
 	legacy47Header = append(legacy47Header, importCombined[6:]...)
 	legacy47 := strings.Join(legacy47Header, ",") + "\n" + strings.Repeat(",", len(legacy47Header)-1) + "\n"
-	if _, issues := importParse(legacy47, importCombined, true); len(issues) == 0 || issues[0].Code != "csv_header" {
-		t.Fatalf("legacy 47-col template must be rejected, got issues=%v", issues)
+	if _, issues := importParse(legacy47, importCombined, true); len(issues) == 0 || issues[0].Code != "csv_empty" {
+		t.Fatalf("legacy 47-col empty template, got issues=%v", issues)
 	}
 }
 
