@@ -237,6 +237,9 @@ func checkTexts(fields ...textLimit) string {
 	return ""
 }
 func (input orderInput) validate(user Identity) error {
+	if err := input.checkShippingPermission(user); err != nil {
+		return err
+	}
 	if len(input.Items) < 1 || len(input.Items) > 100 {
 		return Bad("商品明细须为 1 至 100 行")
 	}

@@ -127,6 +127,11 @@ func (app *App) transition(ctx context.Context, user Identity, id, action string
 	now := LocalTime()
 	stamp := now.Format(time.RFC3339Nano)
 	pending := order["state"] == "pending"
+	if action == "approve" {
+		if err = checkOrderShippingPermission(order); err != nil {
+			return nil, err
+		}
+	}
 	if service, ok := app.Contract.(*contractService); ok && pending && action == "return" && user.Finance() {
 		claim, _ := order["contract_claim"].(*contractClaim)
 		if claim != nil && claim.Stage == "checking" && claim.SendAttempt == 0 && claim.ReturnRevision == Int(order["return_revision"]) {

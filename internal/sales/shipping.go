@@ -8,6 +8,22 @@ import (
 	"strings"
 )
 
+func checkShippingPermission(staff bool, delivery string, selected bool) error {
+	if !staff && delivery != "pickup" && selected {
+		return Fail(403, "仅员工可选择收货地址，客户订单请留空提交")
+	}
+	return nil
+}
+
+func (input orderInput) checkShippingPermission(user Identity) error {
+	return checkShippingPermission(user.Staff(), input.Delivery, input.ShippingSelection.selection() != nil)
+}
+
+func checkOrderShippingPermission(order Object) error {
+	snapshot := Obj(order["snapshot"])
+	return checkShippingPermission(order["source"] == "staff", Str(snapshot["delivery_method"]), snapshot["shipping_address"] != nil)
+}
+
 type shippingSelectionField struct {
 	Present bool
 	Value   *shippingSelection

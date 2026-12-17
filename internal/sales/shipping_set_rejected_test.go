@@ -6,6 +6,53 @@ import (
 	"testing"
 )
 
+func TestShippingStaffSelectionPermission(t *testing.T) {
+	env := newShippingTestEnv(t)
+	customer := Identity{Username: "customer7", CustomerID: 7}
+	input := shippingOrderInput(shippingSelectionFixture(), "delivery")
+	if _, err := env.preparedInput(customer, input); contractStatus(err) != 403 {
+		t.Fatalf("customer quote: %v", err)
+	}
+	if _, err := env.app.createOrder(t.Context(), customer, input, false); contractStatus(err) != 403 {
+		t.Fatalf("customer submit: %v", err)
+	}
+	id := shippingPreparedPending(t, env)
+	if _, err := env.app.DB.Exec(`UPDATE orders SET source='customer',created_by=? WHERE id=?`, customer.Username, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shippingFinanceApprove(env, id); contractStatus(err) != 403 {
+		t.Fatalf("legacy approval: %v", err)
+	}
+	var revision int64
+	if _, err := env.contract.Submit(t.Context(), shippingFinance(), id, &revision); contractStatus(err) != 403 {
+		t.Fatalf("legacy contract submit: %v", err)
+	}
+	state, links, approvals := shippingPendingOrderState(t, env, id)
+	if _, _, gets, puts, saves := env.bridge.counts(); gets != 0 || puts != 0 || saves != 0 || len(shippingCatalogAdds(env)) != 0 || state != "pending" || links != 0 || approvals != 0 {
+		t.Fatalf("unexpected customer operations: %d/%d/%d, %s %d/%d", gets, puts, saves, state, links, approvals)
+	}
+	for _, delivery := range []string{"delivery", "pickup"} {
+		env := newShippingTestEnv(t)
+		blank := shippingOrderInput(nil, delivery)
+		if delivery == "pickup" {
+			blank.ShippingSelection = input.ShippingSelection
+		}
+		prepared, err := env.preparedInput(customer, blank)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = env.app.createOrder(t.Context(), customer, prepared, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = shippingFinanceApprove(env, prepared.RequestID); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, gets, puts, saves := env.bridge.counts(); gets != 0 || puts != 0 || saves != 0 || len(shippingCatalogAdds(env)) != 1 {
+			t.Fatalf("%s operations: %d/%d/%d", delivery, gets, puts, saves)
+		}
+	}
+}
+
 func TestPendingLookupDoesNotClaimOrApprove(t *testing.T) {
 	env := newShippingTestEnv(t)
 	id := shippingPreparedPending(t, env)

@@ -224,6 +224,9 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 }
 
 func (app *App) createOrderAttempt(ctx context.Context, user Identity, input orderInput, direct bool, retries int) (Object, error) {
+	if err := input.checkShippingPermission(user); err != nil {
+		return nil, err
+	}
 	if direct && !user.Staff() {
 		return nil, Permitted(false)
 	}
