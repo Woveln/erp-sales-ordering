@@ -59,14 +59,14 @@ if (mode === 'seed') {
   db.close()
 } else if (mode === 'pre') {
   const db = new DatabaseSync(path, { readOnly: true })
-  verifyMigrations(db, 29)
+  verifyMigrations(db, 32)
   verifyIntegrity(db)
   verifyHistorical(db)
   assert.equal(db.prepare('SELECT count(*) AS count FROM customer_product_freight').get().count, 0, '新运费表升级后应初空')
   assert.equal(db.prepare('SELECT count(*) AS count FROM customer_product_freight_audit WHERE unit_id IS NULL').get().count, 1)
   assert.equal(db.prepare('SELECT count(*) AS count FROM freight_manual_entries WHERE unit_id IS NULL').get().count, 1)
   db.close()
-  console.log('升级后初始状态：1–29 校验和一致，旧价 125 归档，新表空，旧审计与手填单位均为 NULL')
+  console.log('升级后初始状态：1–32 校验和一致，旧价 125 归档，新表空，旧审计与手填单位均为 NULL')
 } else if (mode === 'check') {
   let cookie = ''
   async function call(method, route, body) {
@@ -105,7 +105,7 @@ if (mode === 'seed') {
   console.log('升级库重启后主单位运费 180 保留')
 } else if (mode === 'verify') {
   const db = new DatabaseSync(path, { readOnly: true })
-  verifyMigrations(db, 29)
+  verifyMigrations(db, 32)
   verifyIntegrity(db)
   verifyHistorical(db)
   assert.deepEqual(
@@ -115,14 +115,14 @@ if (mode === 'seed') {
       .map(row => row.new_unit_cents), [125, 11, null, 180])
   assert.equal(db.prepare('SELECT count(*) AS count FROM freight_manual_entries WHERE unit_id IS NULL').get().count, 1)
   db.close()
-  console.log('/data/data/sales.sqlite 24 → 29 并重启：迁移校验和、完整性、外键、历史单、序号、旧运费和审计全部通过')
+  console.log('/data/data/sales.sqlite 24 → 32 并重启：迁移校验和、完整性、外键、历史单、序号、旧运费和审计全部通过')
 } else if (mode === 'empty') {
   const db = new DatabaseSync(path, { readOnly: true })
-  verifyMigrations(db, 29)
+  verifyMigrations(db, 32)
   verifyIntegrity(db)
-  assert.equal(db.prepare('SELECT count(*) AS count FROM _sqlx_migrations WHERE version=29 AND success=1').get().count, 1)
+  assert.equal(db.prepare('SELECT count(*) AS count FROM _sqlx_migrations WHERE version=32 AND success=1').get().count, 1)
   db.close()
-  console.log('空库首次启动并重启：0001–0029 全部成功、校验和及完整性通过')
+  console.log('空库首次启动并重启：0001–0032 全部成功、校验和及完整性通过')
 } else {
   throw new Error('未知验证阶段：' + mode)
 }

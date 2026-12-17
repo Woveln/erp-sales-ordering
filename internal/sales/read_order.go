@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-const orderFields = `SELECT o.return_revision,o.id,o.number,o.customer_id,o.state,o.created_at,o.approved_at,o.snapshot,o.total_cents,o.remark,e.zhibang_number,e.zhibang_id,e.submitted_payload IS NOT NULL,o.created_by,o.source,` + orderShippingProgressColumns + `,` + orderContractClaimColumns + ` FROM orders o LEFT JOIN contract_exports e ON e.order_id=o.id LEFT JOIN contract_shipping_progress p ON p.order_id=o.id LEFT JOIN contract_claims c ON c.order_id=o.id WHERE o.deleted_at IS NULL AND (? OR CASE WHEN ?<>0 THEN o.customer_id=? ELSE o.created_by=? END)`
+const manualStatusSQL = `(SELECT CASE WHEN state='pending' THEN 'pending_verification' WHEN conflicted THEN 'conflict' WHEN drifted THEN 'drifted' WHEN verified_digest IS NOT NULL THEN 'verified' END FROM manual_shipping_attempts WHERE order_id=o.id)`
+const orderFields = `SELECT o.return_revision,o.id,o.number,o.customer_id,o.state,o.created_at,o.approved_at,o.snapshot,o.total_cents,o.remark,e.zhibang_number,e.zhibang_id,e.submitted_payload IS NOT NULL,o.created_by,o.source,` + manualStatusSQL + `,` + orderShippingProgressColumns + `,` + orderContractClaimColumns + ` FROM orders o LEFT JOIN contract_exports e ON e.order_id=o.id LEFT JOIN contract_shipping_progress p ON p.order_id=o.id LEFT JOIN contract_claims c ON c.order_id=o.id WHERE o.deleted_at IS NULL AND (? OR CASE WHEN ?<>0 THEN o.customer_id=? ELSE o.created_by=? END)`
 
 func scanOrder(row scanner) (Object, error) {
 	fields := strings.Fields("return_revision id number customer_id state created_at approved_at snapshot total_cents remark zhibang_number zhibang_id contract_submitted created_by source")
@@ -20,6 +21,8 @@ func scanOrder(row scanner) (Object, error) {
 	for index := range values {
 		refs = append(refs, &values[index])
 	}
+	var manualStatus sql.NullString
+	refs = append(refs, &manualStatus)
 	var progressScan shippingProgressScan
 	refs = append(refs, progressScan.dest()...)
 	var claimScan contractClaimScan
@@ -31,6 +34,9 @@ func scanOrder(row scanner) (Object, error) {
 		return nil, err
 	}
 	order := Object{}
+	if manualStatus.Valid {
+		order["manual_status"] = manualStatus.String
+	}
 	for index, key := range fields {
 		order[key] = values[index]
 	}
@@ -116,6 +122,7 @@ func viewerSnapshot(snapshot Object, user Identity) Object {
 	view := maps.Clone(snapshot)
 	delete(view, "contract_remark")
 	delete(view, "shipping_address")
+	delete(view, "after_add_shipping")
 	delete(view, "shipping_proof")
 	delete(view, "zhibang_customer_id")
 	delete(view, "contract_customer_source")
@@ -180,6 +187,7 @@ func visibleOrderWithBusinessTypes(order Object, user Identity, normalBusinessTy
 	visible := maps.Clone(order)
 	delete(visible, "snapshot")
 	delete(visible, "shipping_progress")
+	delete(visible, "manual_status")
 	delete(visible, "contract_claim")
 	if !user.Staff() {
 		for _, key := range strings.Fields("created_by source zhibang_number zhibang_id contract_submitted") {
@@ -190,6 +198,12 @@ func visibleOrderWithBusinessTypes(order Object, user Identity, normalBusinessTy
 	progress, _ := order["shipping_progress"].(*shippingProgress)
 	hasContract := order["zhibang_id"] != nil || order["zhibang_number"] != nil
 	shippingStatus, shippingReason := shippingStatusFor(snapshot, progress, hasContract)
+	if status := Str(order["manual_status"]); status != "" && hasContract && snapshot["delivery_method"] == "delivery" {
+		shippingStatus, shippingReason = status, "manual_address"
+		if status == "drifted" {
+			shippingStatus, shippingReason = "conflict", "manual_drift"
+		}
+	}
 	shippingActions := []string{}
 	staff := user.Staff()
 	claim, _ := order["contract_claim"].(*contractClaim)
@@ -211,6 +225,9 @@ func visibleOrderWithBusinessTypes(order Object, user Identity, normalBusinessTy
 	}
 	snapshotView := viewerSnapshot(snapshot, user)
 	if staff {
+		if frozen := Obj(snapshot["after_add_shipping"]); frozen != nil {
+			snapshotView["shipping_selection"] = Object{"address_id": frozen["address_id"], "address_version": frozen["address_version"]}
+		}
 		if selection, _, _, present, err := decodeFrozenShipping(snapshot); err == nil && present {
 			snapshotView["shipping_selection"] = Object{"address_id": selection.AddressID, "address_version": selection.AddressVersion}
 		}

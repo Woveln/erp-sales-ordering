@@ -65,8 +65,9 @@ type shippingPutFail struct {
 }
 
 type shippingFakeBridge struct {
-	t      *testing.T
-	server *httptest.Server
+	manualWrite bool
+	t           *testing.T
+	server      *httptest.Server
 
 	mu                    sync.Mutex
 	addresses             map[string][]shippingAddressEntry
@@ -96,6 +97,7 @@ type shippingFakeBridge struct {
 	getStatus             int
 	getCode               string
 	afterGet              func()
+	afterList             func()
 	beforePut             func()
 	afterPut              func()
 }
@@ -168,11 +170,19 @@ func (bridge *shippingFakeBridge) contractDocument(ord, customer string, state s
 	return Object{
 		"ok": true, "ord": json.Number(ord), "customer_id": json.Number(customer),
 		"contract_version": fmt.Sprintf("fixture-%t", state.Present),
+		"address_revision": storeHash(address),
 		"shipping_address": address,
 	}
 }
 
 func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == "/v1/contracts/capabilities" {
+		bridge.mu.Lock()
+		manual := bridge.manualWrite
+		bridge.mu.Unlock()
+		bridge.writeJSON(writer, 200, Object{"shipping": Object{"read": true, "list": true, "manual_write": manual}})
+		return
+	}
 	if req.URL.Path == "/healthz" {
 		bridge.mu.Lock()
 		bridge.healthCalls++
@@ -196,7 +206,7 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 		}
 		bridge.writeJSON(writer, 200, Object{
 			"ok": true, "service": "zhibang-bridge",
-			"features": Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write}},
+			"features": Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write, "contract_read_enabled": true}},
 		})
 		return
 	}
@@ -205,7 +215,7 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 		bridge.handleCustomerList(writer, req, parts[2])
 		return
 	}
-	if len(parts) == 4 && parts[0] == "v1" && parts[1] == "contracts" && parts[3] == "shipping-address" {
+	if (len(parts) == 4 || len(parts) == 5 && parts[4] == "manual" && req.Method == http.MethodPut) && parts[0] == "v1" && parts[1] == "contracts" && parts[3] == "shipping-address" {
 		bridge.handleContract(writer, req, parts[2])
 		return
 	}
@@ -218,6 +228,7 @@ func (bridge *shippingFakeBridge) handleCustomerList(writer http.ResponseWriter,
 	bridge.lastListPath = req.URL.Path
 	read := bridge.readEnabled
 	status, code, raw := bridge.listStatus, bridge.listCode, bridge.listRaw
+	afterList := bridge.afterList
 	customerOverride := bridge.listCustomer
 	entries := append([]shippingAddressEntry(nil), bridge.addresses[rawCustomer]...)
 	bridge.mu.Unlock()
@@ -248,6 +259,9 @@ func (bridge *shippingFakeBridge) handleCustomerList(writer http.ResponseWriter,
 		entries = []shippingAddressEntry{}
 	}
 	bridge.writeJSON(writer, 200, Object{"ok": true, "customer_id": customer, "addresses": entries})
+	if afterList != nil {
+		afterList()
+	}
 }
 
 func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req *http.Request, rawOrd string) {
@@ -318,7 +332,20 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 
 	body, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
 	var decoded Object
-	if err != nil || Decode(body, &decoded) != nil || len(decoded) != 4 {
+	manual := strings.HasSuffix(req.URL.Path, "/manual")
+	if err != nil || Decode(body, &decoded) != nil {
+		bridge.writeError(writer, 400, "bad_request", "请求无效")
+		return
+	}
+	if manual {
+		if len(decoded) != 3 || decoded["replace_existing"] != state.Present || decoded["expected_address_revision"] != bridge.contractDocument(rawOrd, customerDefault, state)["address_revision"] {
+			bridge.writeError(writer, 409, "state_conflict", "版本变化")
+			return
+		}
+		decoded = Obj(decoded["selection"])
+		write = bridge.manualWrite
+	}
+	if len(decoded) != 4 {
 		bridge.writeError(writer, 400, "bad_request", "PUT 仅接受规范的四字段 JSON")
 		return
 	}
@@ -400,7 +427,7 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 	}
 	bridge.mu.Lock()
 	current := bridge.state
-	if current.Present {
+	if current.Present && !manual {
 		if shippingFiveEqual(current.Fields, desired) && current.MissingKey == "" && current.Raw == "" {
 			bridge.mu.Unlock()
 			bridge.writeJSON(writer, 200, bridge.contractDocument(rawOrd, customerID, current))

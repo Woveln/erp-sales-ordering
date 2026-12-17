@@ -1833,6 +1833,21 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 		attachRes.Order["unwritten_items"] = unwrittenItemsObjects(unwritten)
 	}
 	progressAudit("attach", "verified")
+	if snapshot["after_add_shipping"] != nil {
+		if err := service.updateAttachedShipping(ctx, user, id, nil, true, Object{}); err != nil {
+			attachRes.Order["shipping_after_add"] = "check_required"
+		} else {
+			attachRes.Order["shipping_after_add"] = "verified"
+		}
+		var status string
+		if err := service.app.DB.QueryRowContext(ctx, `SELECT COALESCE(`+manualStatusSQL+`,'pending_verification') FROM orders o WHERE o.id=?`, id).Scan(&status); err == nil {
+			if status == "drifted" {
+				status = "conflict"
+				Obj(attachRes.Order["order"])["shipping_reason"] = "manual_drift"
+			}
+			Obj(attachRes.Order["order"])["shipping_status"] = status
+		}
+	}
 	return attachRes.Order, nil
 }
 

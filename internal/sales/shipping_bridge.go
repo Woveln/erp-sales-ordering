@@ -88,6 +88,7 @@ type shippingFiveFields struct {
 }
 
 type contractShippingRead struct {
+	AddressRevision string
 	ContractVersion string
 	Ord             string
 	CustomerID      string
@@ -96,6 +97,7 @@ type contractShippingRead struct {
 }
 
 type shippingCapabilities struct {
+	ContractRead bool
 	ReadEnabled  bool
 	WriteEnabled bool
 }
@@ -471,7 +473,7 @@ func (client *shippingClient) capabilities(ctx context.Context) (shippingCapabil
 		return shippingCapabilities{}, &shippingBridgeError{Kind: "unavailable", Code: "shipping_address_unavailable", HTTPStatus: status}
 	}
 	write = write && client.isolatedWriteProof != nil && shippingLoopbackBase(client.configuredBase()) && client.isolatedWriteProof(ctx, caps)
-	return shippingCapabilities{ReadEnabled: read, WriteEnabled: write}, nil
+	return shippingCapabilities{ReadEnabled: read, WriteEnabled: write, ContractRead: caps["contract_read_enabled"] == true}, nil
 }
 
 func (client *shippingClient) addresses(ctx context.Context, customerID string) ([]shippingAddressEntry, error) {
@@ -576,6 +578,7 @@ func parseContractShipping(doc Object, expectedOrd, expectedCustomer string, sta
 		return contractShippingRead{}, shippingShapeError("incomplete_snapshot", status)
 	}
 	read := contractShippingRead{Ord: ord, CustomerID: customer}
+	read.AddressRevision, _ = shippingOpaque(doc["address_revision"])
 	read.ContractVersion, _ = shippingOpaque(doc["contract_version"])
 	if raw == nil {
 		read.Null = true

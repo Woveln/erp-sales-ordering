@@ -78,6 +78,8 @@ func RegisterContract(app *App, routes Routes) error {
 	routes["POST /api/orders/{id}/contract-submit"] = service.submitHandler
 	routes["POST /api/orders/{id}/contract-link"] = service.link
 	routes["POST /api/orders/{id}/shipping-address/reconcile"] = service.reconcileShipping
+	routes["GET /api/orders/{id}/shipping-address"] = service.manualShipping
+	routes["PUT /api/orders/{id}/shipping-address"] = service.manualShipping
 	service.fulfillmentRoutes(routes)
 	return nil
 }

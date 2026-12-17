@@ -1,5 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { canReadManualShipping, manualConflictMessage } from './src/shipping-selection.js'
+
+test('手动读取现址仅限有权员工管理的已关联合同送货单', () => {
+  const user = { staff: true, can_submit_contract: true }
+  const order = { state: 'approved', zhibang_id: '71', zhibang_number: 'fixture' }
+  const view = { order, snapshot: { delivery_method: 'delivery' }, can_manage_contract: true }
+  assert.equal(canReadManualShipping(user, view), true)
+  for (const change of [{staff:false}, {can_submit_contract:false}]) {
+    assert.equal(canReadManualShipping({...user,...change}, view), false)
+  }
+  for (const change of [{can_manage_contract:false}, {snapshot:{delivery_method:'pickup'}},
+    {order:{...order,state:'pending'}}, {order:{...order,zhibang_id:null}}, {order:{...order,zhibang_number:null}}]) {
+    assert.equal(canReadManualShipping(user, {...view,...change}), false)
+  }
+})
 import {
   defaultShippingAddressStatus, defaultShippingSelection, historicalShippingAddress,
   matchShippingSelection, normalizeShippingAddresses, normalizeShippingSelection,
@@ -554,4 +569,34 @@ test('地址行匹配严格按 address_id 与 address_version 原串，不猜大
   assert.equal(matchShippingSelection(rows, { address_id: 'abc', address_version: 'v 1' }), null)
   assert.equal(matchShippingSelection(rows, { address_id: 'Abc ', address_version: 'v1' }), null)
   assert.equal(normalizeShippingSelection({ address_id: 'A', address_version: '1', extra: true }).address_id, 'A')
+})
+test('合同补录和换址按最近核对结果显示，不开放旧核对操作', () => {
+  for (const [shipping_status, label] of Object.entries({
+    verified: '收货地址已核对', pending_verification: '合同已创建，收货地址待核对',
+    conflict: '收货地址冲突，请人工核对', not_selected: '未选择收货地址', not_required: '自提（无需收货地址）',
+  })) {
+    const view = { order: { state: 'approved', shipping_status, shipping_reason: 'manual_address' } }
+    const meta = shippingStatusMeta(view, { staff: true })
+    assert.equal(meta.label, label)
+    assert.equal(meta.canReconcile, false)
+    if (['conflict', 'pending_verification'].includes(shipping_status)) {
+      assert.match(meta.detail, /联系有权限/)
+      Object.assign(view.order, { zhibang_id: '7', zhibang_number: 'Z' })
+      Object.assign(view, { can_manage_contract: true, snapshot: { delivery_method: 'delivery' } })
+      for (const can_submit_contract of [true, false]) {
+        const identity = { staff: true, can_submit_contract }
+        const result = shippingStatusMeta(view, { staff: true, identity })
+        assert.match(result.detail, can_submit_contract ? /读取合同收货地址/ : /联系有权限/)
+        assert.doesNotMatch(result.detail, /重新选择/)
+      }
+    }
+    assert.equal(shippingStatusMeta(view).reason, null)
+  }
+})
+
+test('冲突回读仅可写且有候选时提示重新选址', () => {
+  for (const result of [{ pending: true }, { verified: true }, { writable: false }, { writable: true, addresses: [] }]) {
+    assert.doesNotMatch(manualConflictMessage(result), /重新选择/)
+  }
+  assert.match(manualConflictMessage({ writable: true, addresses: [{}] }), /重新选择/)
 })
