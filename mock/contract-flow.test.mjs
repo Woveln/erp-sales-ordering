@@ -744,8 +744,8 @@ test('customer-product freight is frozen at order creation and written to the co
   ])
   const api = (path, data) => ok(mirrorSales, '/api' + path, data, staff).then(result => result.body)
   const revisions = new Map()
-  const writeRate = async (product, unit_cents, unit = product + 6) => {
-    const path = `/api/admin/freight/1/${product}/${unit}`
+  const writeRate = async (product, unit_cents) => {
+    const path = `/api/admin/freight/1/${product}`
     const result = await http(mirrorSales, path, { unit_cents, expected_revision: revisions.get(path) ?? null }, staff, 'PUT')
     if (result.status === 200) revisions.set(path, result.body.revision)
     return result
@@ -888,10 +888,10 @@ test('manual line freight is recorded on submission and can be adopted as a rule
   assert.equal(entry.product_code, 'DEMO-001')
   assert.equal((await http(mirrorSales, '/api/admin/freight/manual/999999/adopt', {}, staff)).status, 404)
   assert.equal(entry.unit_id, 7)
-  const adopted = await api(`/admin/freight/manual/${entry.id}/adopt`, { expected_revision: entry.current_revision })
+  const adopted = await api(`/admin/freight/manual/${entry.id}/adopt`, { expected_revision: entry.current_revision, unit_cents: 300 })
   assert.equal(adopted.unit_cents, 300)
   assert.equal((await api('/admin/freight?customer_id=1&product_id=1')).rates[0].unit_cents, 300)
-  assert.equal((await http(mirrorSales, `/api/admin/freight/1/1/7?expected_revision=${adopted.revision}`, undefined, staff, 'DELETE')).status, 204)
+  assert.equal((await http(mirrorSales, `/api/admin/freight/1/1?expected_revision=${adopted.revision}`, undefined, staff, 'DELETE')).status, 204)
 })
 
 // 三层链路：开单服务 → 临时 zhibang-bridge → mock/zhibang.mjs。
@@ -2256,15 +2256,15 @@ test('unit switch reprices lines by the chosen sales unit and persists unit on s
   const badQuote = await http(mirrorSales, '/api/quote', { ...input, request_id: randomUUID(),
     items: badItems }, browser)
   assert.equal(badQuote.status, 200)
-  assert.equal(badQuote.body.line_errors[0].code, 'unit_unknown')
+  assert.equal(badQuote.body.line_errors[0].code, 'main_unit_invalid')
   const badSubmit = await http(mirrorSales, '/api/orders', { ...input, request_id: randomUUID(),
     items: badItems }, browser)
   assert.equal(badSubmit.status, 400)
-  assert.equal(badSubmit.body.line_errors[0].code, 'unit_unknown')
+  assert.equal(badSubmit.body.line_errors[0].code, 'main_unit_invalid')
 
   const policyPath = '/api/admin/customer-policies/1'
   const savedPolicy = await http(mirrorSales, policyPath, { product_id: 3,
-    rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: null,
+    rebates: [{ type_id: 1, op: 'save', expected: null,
       value: { rate_bps: 0, per_unit_cents: 200, enabled: true, starts_on: null, ends_on: null } }] }, browser, 'PUT')
   assert.equal(savedPolicy.status, 200, JSON.stringify(savedPolicy.body))
   const rule = savedPolicy.body.rebates[0].rule
@@ -2274,11 +2274,11 @@ test('unit switch reprices lines by the chosen sales unit and persists unit on s
       items: [{ product_id: 3, quantity: 10, unit_id: 369, business_type: '正常' }] })
     const piecesLine = pieces.lines.find(item => !item.gift)
     assert.equal(piecesLine.unit, '包')
-    assert.equal(piecesLine.rebate_cents, 2000)
-    assert.equal(pieces.rebate_cents, 2000)
+    assert.equal(piecesLine.rebate_cents, 100)
+    assert.equal(pieces.rebate_cents, 100)
   } finally {
     const removed = await http(mirrorSales, policyPath, { product_id: 3,
-      rebates: [{ type_id: 1, unit_id: null, op: 'delete',
+      rebates: [{ type_id: 1, op: 'delete',
         expected: { id: rule.id, version: rule.version, updated_at: rule.updated_at } }] }, browser, 'PUT')
     assert.equal(removed.status, 200, JSON.stringify(removed.body))
   }
@@ -2699,7 +2699,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
   const clearRates = async () => {
     const page = await adminApi('/admin/freight?customer_id=1&product_id=1')
     for (const rate of page.rates) {
-      assert.equal((await http(mirrorSales, `/api/admin/freight/1/1/${rate.unit_id}?expected_revision=${rate.revision}`, undefined, admin, 'DELETE')).status, 204)
+      assert.equal((await http(mirrorSales, `/api/admin/freight/1/1?expected_revision=${rate.revision}`, undefined, admin, 'DELETE')).status, 204)
     }
   }
   await clearRates()
@@ -2715,9 +2715,9 @@ test('unified customer policy writes rebate, split gift and freight in one trans
   try {
     const created = await putPolicy({
       product_id: 1,
-      rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: null, value: rebateValue(200) }],
+      rebates: [{ type_id: 1, op: 'save', expected: null, value: rebateValue(200) }],
       gift: { op: 'save', expected: null, value: giftValue() },
-      freights: [{ unit_id: 7, expected_revision: null, expected_unit_cents: null, unit_cents: 125 }],
+      freights: [{ expected_revision: null, expected_unit_cents: null, unit_cents: 125 }],
     })
     assert.equal(created.status, 200, JSON.stringify(created.body))
     assert.equal(created.body.customer_id, 1)
@@ -2803,13 +2803,13 @@ test('unified customer policy writes rebate, split gift and freight in one trans
 
     // 明确输入 0：有效零价规则，整单（含赠品）运费归零。
     const zero = await putPolicy({
-      product_id: 1, freights: [{ unit_id: 7, expected_revision: created.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 0 }],
+      product_id: 1, freights: [{ expected_revision: created.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 0 }],
     })
     assert.equal(zero.status, 200, JSON.stringify(zero.body))
     assert.equal(zero.body.freights[0].unit_cents, 0)
     assert.equal((await api('/quote', orderInput(10))).freight_cents, 0)
     const restored = await putPolicy({
-      product_id: 1, freights: [{ unit_id: 7, expected_revision: zero.body.freights[0].revision, expected_unit_cents: 0, unit_cents: 125 }],
+      product_id: 1, freights: [{ expected_revision: zero.body.freights[0].revision, expected_unit_cents: 0, unit_cents: 125 }],
     })
     assert.equal(restored.body.freights[0].unit_cents, 125)
 
@@ -2873,7 +2873,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     //（降级无缓存时拒绝启用由 src/tests.rs 的单连接池用例覆盖。）
     const rejected = await putPolicy({
       product_id: 1,
-      rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: rebateStamp,
+      rebates: [{ type_id: 1, op: 'save', expected: rebateStamp,
         value: rebateValue(300) }],
       gift: { op: 'save', expected: null, value: {
         no_auto_gift: false, enabled: true, starts_on: null, ends_on: null,
@@ -2882,7 +2882,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
           split: [{ quantity: 1, business_type: '赠送' },
             { quantity: 1, business_type: '已失效类型' }] }],
       } },
-      freights: [{ unit_id: 7, expected_revision: restored.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 0 }],
+      freights: [{ expected_revision: restored.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 0 }],
     })
     assert.equal(rejected.status, 400, JSON.stringify(rejected.body))
     assert.equal(rejected.body.path, 'gift')
@@ -2904,7 +2904,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     assert.equal(catalogProduct.unit, '箱')
     const previousRebate = rebateStamp
     const fixed = await putPolicy({ product_id: 1,
-      rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: previousRebate,
+      rebates: [{ type_id: 1, op: 'save', expected: previousRebate,
         value: { ...rebateValue(0), per_unit_cents: 200 } }] })
     assert.equal(fixed.status, 200, JSON.stringify(fixed.body))
     const fixedRule = fixed.body.rebates[0].rule
@@ -2923,7 +2923,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     const sale = { product_id: 1, quantity: 10, business_type: '正常' }
     const invalidUnit = await api('/quote', orderInput(10, [{ ...sale, unit_id: 99 }]))
     assert.deepEqual(invalidUnit.line_errors, [{ index: 0, product_id: 1,
-      code: 'unit_unknown', message: '所选单位不在该商品的销售单位中' }])
+      code: 'main_unit_invalid', message: '所选单位不在该商品的销售单位中' }])
     assert.deepEqual(invalidUnit.lines, [])
     assert.equal(invalidUnit.rebate_cents, 0)
 
@@ -2956,7 +2956,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
   } finally {
     if (rebateStamp) {
       const removedRebate = await putPolicy({
-        product_id: 1, rebates: [{ type_id: 1, unit_id: null, op: 'delete', expected: rebateStamp }],
+        product_id: 1, rebates: [{ type_id: 1, op: 'delete', expected: rebateStamp }],
       })
       assert.equal(removedRebate.status, 200, JSON.stringify(removedRebate.body))
     }
@@ -3035,7 +3035,7 @@ test('customer product policy remarks stay private and write once from the order
   const gift = await put({
     product_id: 1,
     remark: { expected_version: null, text: firstNote },
-    freights: [{ unit_id: 7, expected_revision: null, expected_unit_cents: null, unit_cents: 25 }],
+    freights: [{ expected_revision: null, expected_unit_cents: null, unit_cents: 25 }],
     gift: { op: 'save', expected: null, value: {
       no_auto_gift: false, enabled: true, tiers: [
         { buy_quantity: 20, gift_product_id: 2, gift_quantity: 2, label: '模拟客户满20赠2' },
@@ -3045,7 +3045,7 @@ test('customer product policy remarks stay private and write once from the order
   const rebate = await put({
     product_id: 2,
     remark: { expected_version: null, text: secondNote },
-    rebates: [{ type_id: 1, unit_id: null, op: 'save', expected: null,
+    rebates: [{ type_id: 1, op: 'save', expected: null,
       value: { rate_bps: 0, per_unit_cents: 100, enabled: true } }],
   })
   t.after(async () => {
@@ -3054,7 +3054,7 @@ test('customer product policy remarks stay private and write once from the order
     }
     assert.equal((await call('/admin/gift-rules/' + gift.gift.id, undefined, admin, 'DELETE')).status, 204)
     assert.equal((await call('/admin/rebate-rules/' + rebate.rebates[0].rule.id, undefined, admin, 'DELETE')).status, 204)
-    assert.equal((await call(`/admin/freight/1/1/7?expected_revision=${gift.freights[0].revision}`, undefined, admin, 'DELETE')).status, 204)
+    assert.equal((await call(`/admin/freight/1/1?expected_revision=${gift.freights[0].revision}`, undefined, admin, 'DELETE')).status, 204)
   })
   assert.deepEqual(await api(policyPath + '?product_id=2'), [rebate.remark])
   const beforeLegacy = (await counters()).addCount
