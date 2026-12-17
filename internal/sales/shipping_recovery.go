@@ -220,7 +220,7 @@ func (service *contractService) syncShippingAddressStrict(ctx context.Context, u
 		return updated, nil
 	}
 	caps, capErr := client.capabilities(ctx)
-	if capErr != nil || !caps.ReadEnabled || !caps.WriteEnabled {
+	if capErr != nil || !caps.ReadEnabled || !caps.WriteEnabled || read.ContractVersion == "" {
 		status, reason, sticky := "pending_verification", "set_failed", false
 		if capErr != nil {
 			status, reason, sticky = shippingWriteFailureState(capErr)
@@ -253,7 +253,7 @@ func (service *contractService) syncShippingAddressStrict(ctx context.Context, u
 		updated.Revision = revision
 		return nil
 	}
-	writeRead, putErr := client.setContractShipping(ctx, ord, customerText, selection, beforeSend)
+	writeRead, putErr := client.setContractShipping(ctx, ord, customerText, read.ContractVersion, selection, beforeSend)
 	if putErr != nil {
 		status, reason, sticky := shippingWriteFailureState(putErr)
 		if shippingIdentityFailure(putErr) {
