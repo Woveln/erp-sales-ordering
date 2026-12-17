@@ -108,7 +108,7 @@ INSERT INTO legacy_rule_records(batch,source_table,source_key,payload,target_kin
 				test.Fatal(err)
 			}
 
-   app := &App{DB: reopened, Catalog: policyGiftFixture(20)}
+			app := &App{DB: reopened, Catalog: policyGiftFixture(20)}
 			routes := Routes{}
 			if err = RegisterPolicy(app, routes); err != nil {
 				test.Fatal(err)
