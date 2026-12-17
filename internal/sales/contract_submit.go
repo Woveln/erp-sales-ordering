@@ -75,6 +75,8 @@ func (service *contractService) lookupHandler(writer http.ResponseWriter, req *h
 		out["id"] = strconv.FormatInt(lookup.RemoteOrd, 10)
 		if Str(order["zhibang_id"]) == out["id"] && Str(order["zhibang_number"]) == lookup.ContractNumber {
 			out["ownership"] = "linked"
+		} else if claim != nil && claim.ProtocolVersion == claimProtocolV2 && claim.AddEvidence == addEvidenceAcknowledged && claim.ConfirmedOrd == out["id"] {
+			service.inspectBoundContract(req.Context(), user, order, claim, lookup.RemoteOrd, out)
 		}
 	case LookupNotFound:
 		out["status"] = "not_found"
@@ -91,6 +93,65 @@ func (service *contractService) lookupHandler(writer http.ResponseWriter, req *h
 		}
 	}
 	return JSON(writer, 200, out)
+}
+
+func (service *contractService) inspectBoundContract(ctx context.Context, user Identity, order Object, claim *contractClaim, ord int64, out Object) {
+	if claim.ContractNumber != Str(order["number"]) || claim.ReturnRevision != Int(order["return_revision"]) || claim.SnapshotDigest != contractSnapshotDigest(Obj(order["snapshot"])) || claim.CustomerID != Int(order["customer_id"]) {
+		return
+	}
+	ctx = withContractStoreContext(ctx, contractStoreContext{User: user, EntryMode: ContractEntryMode(claim.EntryMode), VerifyObservationTransition: verifyStoreTransition})
+	tx, err := service.app.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return
+	}
+	journal, err := replayStoreChain(ctx, tx, claim, false)
+	if closeErr := tx.Rollback(); err != nil || closeErr != nil {
+		return
+	}
+	intent := journal.Intent
+	if intent.Creation == nil || len(journal.Chain) == 0 || journal.Chain[0].Stage != StageReceipt || journal.Chain[0].Identity.RemoteOrd != ord || journal.Chain[0].Identity.CreationBinding != creationBinding(intent, journal.Chain[0]) {
+		return
+	}
+	if service.revalidateCreation(ctx, intent) != nil {
+		out["reason"] = "source_unconfirmed"
+		return
+	}
+	wire, err := service.ReadContractDetailEnvelope(ctx, user.Token, intent.OrderID, ord)
+	if err != nil || wire.TransportOutcome != TransportOutcomeOK {
+		out["reason"] = "detail_unavailable"
+		return
+	}
+	root, signals := extractApprovalSignals(wire, string(StageFinal))
+	data := Obj(root["Data"])
+	if !exactContractNumber(root["Code"], 200) || !exactContractNumber(data["ord"], ord) || !exactContractNumber(data["CompanyId"], intent.Customer.TrustedRemoteCustomerID) || data["Htid"] != intent.OrderNumber || !creationAliases(data, intent, ord) || !creationAliases(root, intent, ord) {
+		out["reason"] = "contract_identity_mismatch"
+		return
+	}
+	out["ownership"] = "receipt_bound"
+	out["approval"] = "unconfirmed"
+	if signals.Verdict == "pending" {
+		out["approval"] = "pending"
+	} else if !signals.veto() && data["SpStatus"] == "无需审批" && data["CurSp"] == "" {
+		out["approval"] = "not_required"
+	}
+	if !atomicShipping(intent) {
+		return
+	}
+	out["shipping"] = "unconfirmed"
+	read, address, err := service.readContractShippingViaEnvelope(ctx, intent.OrderID, ord, formatPositiveOrd(intent.Customer.TrustedRemoteCustomerID))
+	version, _ := data["contract_version"].(string)
+	if err != nil || strings.TrimSpace(version) == "" || address.Parsed["contract_version"] != version || buildShippingVerificationBinding(intent, ord, read, address.RawDigest).HasConflict {
+		return
+	}
+	out["shipping"] = "address_matches_only"
+	result := journal.Results[WriteKindShippingPut]
+	if result.State != "returned" || result.ContractVersion != version || !journal.validAtomicOutcome(WriteKindShippingPut, &result) || !validBillDigest(journal.Baseline) {
+		return
+	}
+	proof := shippingReadProof{ContractOrd: ord, ContractVersion: version}
+	if service.compareShippingObservation(ctx, intent, journal, &proof) == nil && proof.Baseline == journal.Baseline {
+		out["shipping"] = "baseline_matches"
+	}
 }
 
 func (service *contractService) storedPayload(ctx context.Context, order Object) (Object, bool, error) {

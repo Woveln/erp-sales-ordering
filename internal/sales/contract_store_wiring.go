@@ -36,6 +36,16 @@ func (service *contractService) checkShippingVersion(ctx context.Context, intent
 	if journal.latest().Identity.Approval == nil {
 		return storeInvalid()
 	}
+	if err = tx.Rollback(); err != nil {
+		return err
+	}
+	return service.compareShippingObservation(ctx, intent, journal, proof)
+}
+
+func (service *contractService) compareShippingObservation(ctx context.Context, intent FrozenIntent, journal *storeJournal, proof *shippingReadProof) error {
+	if journal.latest().Identity.Approval == nil {
+		return storeInvalid()
+	}
 	version := journal.latest().Identity.Approval.ContractVersion
 	params := Object{"expected_number": intent.OrderNumber}
 	if result, found := journal.Results[WriteKindShippingPut]; found {
@@ -53,9 +63,6 @@ func (service *contractService) checkShippingVersion(ctx context.Context, intent
 	}
 	if strings.TrimSpace(version) == "" || version != proof.ContractVersion {
 		return storeInvalid()
-	}
-	if err = tx.Rollback(); err != nil {
-		return err
 	}
 	wire, err := service.ReadShippingEnvelope(ctx, ContractEndpoint{Kind: ContractEndpointShippingRead, Method: http.MethodPost, Path: "/v1/contracts/" + formatPositiveOrd(proof.ContractOrd) + "/shipping-observation", OrderID: intent.OrderID}, ContractEnvelopeRequest{Body: params})
 	doc := wire.Parsed

@@ -582,11 +582,27 @@ func TestWiringSelectedLogistics(t *testing.T) {
 }
 
 func TestWiringApprovalOverlap(t *testing.T) {
+	for _, phase := range []string{"detail", "shipping"} {
+		t.Run(phase, func(t *testing.T) { checkApprovalOverlap(t, phase) })
+	}
+}
+
+func checkApprovalOverlap(t *testing.T, phase string) {
 	env := newShippingTestEnv(t)
 	id := shippingPreparedPending(t, env)
 	env.ship.timeout = 15 * time.Second
 	arrived, release := make(chan struct{}), make(chan struct{})
-	env.bridge.beforePut = func() { close(arrived); <-release }
+	patches := 0
+	env.catalog.onPatch = func() {
+		patches++
+		if phase == "detail" && patches == 1 {
+			close(arrived)
+			<-release
+		}
+	}
+	if phase == "shipping" {
+		env.bridge.beforePut = func() { close(arrived); <-release }
+	}
 	approve := func() error {
 		_, err := env.app.transition(t.Context(), shippingFinance(), id, "approve")
 		return err
@@ -622,7 +638,7 @@ func TestWiringApprovalOverlap(t *testing.T) {
 	_, links, approved := shippingPendingOrderState(t, env, id)
 	_, rebates := shippingContractEvents(t, env, id)
 	t.Logf("after 1 owner + 3 overlaps + 3 replays: add/get/put/save/link/approve/rebate=%d/%d/%d/%d/%d/%d/%d", len(env.catalog.added), gets, puts, saves, links, approved, rebates)
-	if len(env.catalog.added) != 1 || gets != 4 || puts != 1 || saves != 1 || links != 1 || approved != 1 || rebates != 1 {
+	if len(env.catalog.added) != 1 || patches != 1 || gets != 4 || puts != 1 || saves != 1 || links != 1 || approved != 1 || rebates != 1 {
 		t.Fatal("repeated effects")
 	}
 }

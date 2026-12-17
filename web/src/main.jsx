@@ -2146,7 +2146,9 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
   const contractSection = order.state === 'pending' && identity.staff && can_manage_contract && identity.can_lookup_contract ? <section className={dialog ? 'order-dialog-section' : 'card'}>
     <button className="button secondary" disabled={busy} onClick={() => perform('contract-lookup')}>核对原合同</button>
     <p className="muted">只查询合同，不会提交或批准订单。结果不明时请联系财务，不要重新开单。</p>
-    {lookup && <p className="inline-alert" role="status">{lookup.status === 'found'
+    {lookup && <p className="inline-alert" role="status">{lookup.ownership === 'receipt_bound'
+      ? `原合同 ${lookup.number} 的创建回执已核对。${lookup.approval === 'pending' ? '智邦待审批。' : ''}${lookup.shipping === 'address_matches_only' ? '地址相同，保存结果仍未确认。' : ''}请财务核对，订单尚未批准。`
+      : lookup.status === 'found'
       ? `查到同号候选合同 ${lookup.number}，尚未证明由本单创建，请财务核对。`
       : lookup.status === 'not_found' ? '未查到同号合同，不能据此重发。' : '无法确认合同归属，请财务核对原单。'}</p>}
   </section> : order.state === 'approved' && identity.staff ? <section className={dialog ? 'order-dialog-section' : 'card'}>

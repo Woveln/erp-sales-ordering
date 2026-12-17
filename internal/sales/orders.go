@@ -220,6 +220,10 @@ func (app *App) prepareDirect(ctx context.Context, service *contractService, use
 }
 
 func (app *App) createOrder(ctx context.Context, user Identity, input orderInput, direct bool) (Object, error) {
+	return app.createOrderAttempt(ctx, user, input, direct, 2)
+}
+
+func (app *App) createOrderAttempt(ctx context.Context, user Identity, input orderInput, direct bool, retries int) (Object, error) {
 	if direct && !user.Staff() {
 		return nil, Permitted(false)
 	}
@@ -230,7 +234,7 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 		return nil, Fail(503, "请使用已启用合同写入的智邦账号开单")
 	}
 	id, body := input.RequestID, string(input.receipt())
-	finish := func(order Object, newlyCreated bool) (Object, error) {
+	finish := func(order Object) (Object, error) {
 		if !direct {
 			return app.visibleOrder(order, user)
 		}
@@ -248,8 +252,7 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 			return app.Contract.Submit(ctx, user, id, nil)
 		}
 		claim, _ := order["contract_claim"].(*contractClaim)
-		isDirectPending := newlyCreated || (claim != nil && claim.EntryMode == string(ContractEntryDirectCreate))
-		if !isDirectPending {
+		if claim == nil || claim.EntryMode != string(ContractEntryDirectCreate) {
 			return nil, Conflict("该请求编号已用于尚未确认的本地订单")
 		}
 		rev := Int(order["return_revision"])
@@ -263,7 +266,7 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 		return nil, err
 	}
 	if order != nil {
-		return finish(order, false)
+		return finish(order)
 	}
 	snapshot, err := app.confirmed(ctx, user, input, nil, direct)
 	if err != nil {
@@ -295,7 +298,7 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 		if err = tx.Rollback(); err != nil {
 			return nil, err
 		}
-		return finish(order, false)
+		return finish(order)
 	}
 	if input.Draft != nil {
 		if err = discardDraft(ctx, tx, user, *input.Draft); err != nil {
@@ -307,6 +310,15 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 	number, err := nextNumber(ctx, tx, app.Prefix, now)
 	if err != nil {
 		return nil, err
+	}
+	if prepared != nil && number != prepared.intent.OrderNumber {
+		if err = tx.Rollback(); err != nil {
+			return nil, err
+		}
+		if retries == 0 {
+			return nil, Conflict("订单编号已变化，请重新提交")
+		}
+		return app.createOrderAttempt(ctx, user, input, direct, retries-1)
 	}
 	state, source := "pending", "staff"
 	var approved any
@@ -327,7 +339,7 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 	if prepared != nil {
 		service := app.Contract.(*contractService)
 		intent := prepared.intent
-		if number != intent.OrderNumber || !service.originOK() {
+		if !service.originOK() {
 			return nil, Conflict("订单号或来源已变化，请重新提交")
 		}
 		profile := service.capabilityProfileFor(ctx, intent)
@@ -341,5 +353,11 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
-	return finish(order, true)
+	if prepared != nil {
+		return app.Contract.(*contractService).submitWithEntry(ctx, user, id, &prepared.intent.ReturnRevision, ContractEntryDirectCreate)
+	}
+	if direct {
+		return app.Contract.Submit(ctx, user, id, nil)
+	}
+	return finish(order)
 }
