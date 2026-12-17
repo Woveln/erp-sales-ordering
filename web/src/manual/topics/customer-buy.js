@@ -4,7 +4,7 @@ export default {
     {
       key: 'default',
       title: '商品订购',
-      intro: '选择商品和数量，核对收货信息与金额后提交订单。',
+      intro: '选择商品和数量，核对收货信息与金额后提交订单。同一商品的不同明细若只能靠备注区分，请先联系销售人员确认如何分单。',
       steps: [
         {
           key: 'delivery',
