@@ -337,6 +337,7 @@ const (
 
 type ObservedIdentity struct {
 	CreationBinding   string                     `json:"creation_binding,omitempty"`
+	InitialFreight    *initialFreightEvidence    `json:"initial_freight,omitempty"`
 	Approval          *approvalEvidence          `json:"approval,omitempty"`
 	HTId              string                     `json:"htid,omitempty"`
 	HTIdState         FieldValueState            `json:"htid_state"`

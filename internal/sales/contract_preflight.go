@@ -414,6 +414,9 @@ func EvaluateContractWithVerifiedHistory(intent FrozenIntent, stage EvaluateStag
 		}
 		if intent.Creation != nil && stage == StageReceipt && matchesCreationReceipt(wire, intent, evaluated.Identity.RemoteOrd) {
 			evaluated.Identity.CreationBinding = creationBinding(intent, evaluated)
+			if intent.Creation.CompletionSchema == completionSubmissionSchema && intent.Creation.Tenant == "loopback" {
+				evaluated.Identity.InitialFreight = readInitialFreight(doc, len(intent.Lines), evaluated.Identity.CreationBinding)
+			}
 		}
 		if intent.Creation != nil && stage != StageReceipt && (doc["CurSp"] != "" || doc["Htid"] != intent.OrderNumber || !exactContractNumber(doc["ord"], intent.ExpectedRemoteOrd) || !exactContractNumber(doc["CompanyId"], intent.Customer.TrustedRemoteCustomerID)) {
 			evaluated.Identity.Approval.ReviewerState = "invalid"

@@ -6,6 +6,49 @@ import (
 	"testing"
 )
 
+func TestSystemFreightOriginal(test *testing.T) {
+	binding := storeHash("creation")
+	for _, scenario := range []string{"system", "explicit", "unknown", "manual", "version", "duplicate", "missing", "changed", "other", "zero", "negative", "leading"} {
+		test.Run(scenario, func(sub *testing.T) {
+			cell := Object{"Id": "103", "source": "system", "value": "0"}
+			doc := Object{"contract_version": "v1", "initial_freight": []any{cell}}
+			lines := []Object{{"Id": "103", freightTotalKey: "0", freightUnitKey: ""}}
+			targets := map[int64]map[string]string{103: {freightTotalKey: "10.00", freightUnitKey: "20.00"}}
+			version, reference := "v1", binding
+			switch scenario {
+			case "explicit", "unknown", "manual":
+				cell["source"] = scenario
+			case "version":
+				version = "v2"
+			case "duplicate":
+				doc["initial_freight"] = []any{cell, cell}
+			case "missing":
+				delete(lines[0], freightTotalKey)
+			case "changed":
+				lines[0][freightTotalKey] = "0.00"
+			case "other":
+				reference = storeHash("other")
+			case "zero":
+				targets[103][freightTotalKey] = "0"
+			case "negative":
+				targets[103][freightTotalKey] = "-1"
+			case "leading":
+				cell["Id"] = "0103"
+			}
+			rows, err := prepareCompletionRows(lines, targets, readInitialFreight(doc, 1, binding), version, reference)
+			if scenario != "system" {
+				if err == nil {
+					sub.Fatal(rows)
+				}
+				return
+			}
+			if err != nil || len(rows) != 1 || Obj(rows[0]["expected_fields"])[freightTotalKey] != "0" || Obj(rows[0]["expected_fields"])[freightUnitKey] != "" {
+				sub.Fatal(rows, err)
+			}
+		})
+	}
+}
+
 func TestCompletionOriginalValues(test *testing.T) {
 	const prefix = "sysIcusIInheritIdIidI"
 	line := Object{"Id": "103", prefix + "4102": "正常", prefix + "4023": "模拟物流", prefix + "4089": "", prefix + "4090": "", prefix + "4091": "0"}

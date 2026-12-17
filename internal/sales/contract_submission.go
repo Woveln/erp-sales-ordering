@@ -8,7 +8,55 @@ import (
 const detailSubmissionSchema = "detail-submission/v1"
 const completionSubmissionSchema = "completion-submission/v1"
 
+type initialFreightEvidence struct {
+	Version, Binding string
+	Rows             map[int64]initialFreightCell
+}
+type initialFreightCell struct{ Source, Value string }
+
+func readInitialFreight(doc Object, count int, binding string) *initialFreightEvidence {
+	version, _ := doc["contract_version"].(string)
+	lines, ok := doc["initial_freight"].([]any)
+	if !ok || count <= 0 || len(lines) != count || strings.TrimSpace(version) == "" || !storeDigestValid(binding) {
+		return nil
+	}
+	proof := &initialFreightEvidence{Version: version, Binding: binding, Rows: map[int64]initialFreightCell{}}
+	for _, item := range lines {
+		row := Obj(item)
+		idText, _ := row["Id"].(string)
+		id := parsePositiveOrd(idText)
+		source, _ := row["source"].(string)
+		value, valid := row["value"].(string)
+		if !exactKeys(row, "Id", "source", "value") || id <= 0 || formatPositiveOrd(id) != idText || proof.Rows[id].Source != "" || !valid || source != "system" && source != "explicit" && source != "unknown" {
+			return nil
+		}
+		proof.Rows[id] = initialFreightCell{source, value}
+	}
+	return proof
+}
+
+func (proof *initialFreightEvidence) matches(lines []Object, version, binding string) bool {
+	if proof == nil || proof.Version != version || proof.Binding != binding || !storeDigestValid(binding) || len(lines) == 0 || len(lines) != len(proof.Rows) {
+		return false
+	}
+	seen := map[int64]bool{}
+	for _, line := range lines {
+		id, state := parseExactPositiveID(line["Id"])
+		cell, found := proof.Rows[id]
+		if state != FieldStateValid || seen[id] || !found || line[freightTotalKey] != cell.Value {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
+}
+
 func completionRows(lines []Object, targets map[int64]map[string]string) ([]Object, error) {
+	return prepareCompletionRows(lines, targets, nil, "", "")
+}
+
+func prepareCompletionRows(lines []Object, targets map[int64]map[string]string, proof *initialFreightEvidence, version, binding string) ([]Object, error) {
+	verified := proof.matches(lines, version, binding)
 	seen := map[int64]bool{}
 	rows := []Object{}
 	for _, line := range lines {
@@ -25,7 +73,9 @@ func completionRows(lines []Object, targets map[int64]map[string]string) ([]Obje
 		row := Object{"row_id": id, "expected_fields": expected}
 		for field, target := range changes {
 			prior, ok := line[field].(string)
-			if !ok || prior != "" || strings.TrimSpace(target) == "" {
+			amount, amountState := parseExactFixed(target, 2)
+			systemZero := verified && field == freightTotalKey && prior == "0" && proof.Rows[id].Source == "system" && amountState == FieldStateValid && amount > 0
+			if !ok || prior != "" && !systemZero || strings.TrimSpace(target) == "" {
 				return nil, storeInvalid()
 			}
 			expected[field] = prior
