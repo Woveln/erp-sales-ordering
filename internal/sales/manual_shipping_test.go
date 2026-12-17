@@ -85,21 +85,26 @@ func TestManualShippingAfterAdd(t *testing.T) {
 	}{
 		{"success", nil, 200},
 		{"replace", nil, 200},
+		{"replace-mixed-zero", nil, 200},
 		{"conflict", &shippingPutFail{Status: 409, Code: "state_conflict"}, 409},
 		{"timeout", &shippingPutFail{Status: 504, Code: "upstream_timeout"}, 502},
 		{"timeout-committed", &shippingPutFail{Status: 504, Code: "upstream_timeout", Commit: true}, 200},
 		{"timeout-mismatch", &shippingPutFail{Status: 504, Code: "upstream_timeout", Commit: true, ReadbackBad: true}, 502},
 	} {
-		t.Run(tc.name, func(t *testing.T) { testManualShipping(t, tc.failure, tc.status) })
+		t.Run(tc.name, func(t *testing.T) { testManualShipping(t, tc.name, tc.failure, tc.status) })
 	}
 }
 
-func testManualShipping(t *testing.T, failure *shippingPutFail, status int) {
+func testManualShipping(t *testing.T, name string, failure *shippingPutFail, status int) {
 	env := newShippingTestEnv(t)
 	env.ship.isolatedWriteProof = nil
 	env.bridge.manualWrite = true
 	owner := shippingOwner()
-	prepared, err := env.preparedInput(owner, shippingOrderInput(nil, "delivery"))
+	input := shippingOrderInput(nil, "delivery")
+	if name == "replace-mixed-zero" {
+		input.Items = append(input.Items, orderItem{ProductID: 1, Quantity: 1, BusinessType: shippingText("赠送")})
+	}
+	prepared, err := env.preparedInput(owner, input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +137,21 @@ func testManualShipping(t *testing.T, failure *shippingPutFail, status int) {
 			}
 		}
 	}
-	if t.Name() == "TestManualShippingAfterAdd/replace" {
+	if name == "replace-mixed-zero" {
+		rows := Objects(env.catalog.contract["contractlist"])
+		prices := map[string]int64{}
+		for _, row := range rows {
+			price, valid := contractScale(row["priceAfterTax"], 2)
+			if !valid {
+				t.Fatal("missing contract price")
+			}
+			prices[Str(row[contractBusiness])] = price
+		}
+		if gift, found := prices["赠送"]; !found || gift != 0 || prices["正常"] != 1000 || len(rows) != 2 {
+			t.Fatalf("unexpected mixed contract prices: %v", prices)
+		}
+	}
+	if name == "replace" || name == "replace-mixed-zero" {
 		env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFiveFields{Address: shippingText("旧地址")}})
 	}
 	initial, err := call(owner, "GET", nil)
@@ -140,6 +159,9 @@ func testManualShipping(t *testing.T, failure *shippingPutFail, status int) {
 		t.Fatal(err)
 	}
 	entry := shippingAddressFixture()
+	if name == "replace-mixed-zero" && initial["has_existing"] != true {
+		t.Fatal("expected existing address before replacement")
+	}
 	body := Object{"address_id": entry.AddressID, "expected_address_version": entry.AddressVersion, "expected_contract_version": initial["contract_version"], "confirmation_id": initial["confirmation_id"], "expected_address_revision": initial["address_revision"], "replace_existing": initial["has_existing"]}
 	env.bridge.setFail(failure)
 	result, err := call(owner, "PUT", body)
