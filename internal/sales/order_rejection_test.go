@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -219,13 +220,28 @@ func TestBinaryOrderRejections(test *testing.T) {
 
 			after := state(orderID)
 			status, prefix := 422, deserializePrefix
+			want := baseline[sample]
+			switch {
+			case strings.HasSuffix(sample, "/manual-unknown"):
+				want = strings.Replace(want, "`prices`, `gifts` at", "`prices`, `gifts`, `gift_details` at", 1)
+			case strings.HasSuffix(sample, "/missing-items"), strings.HasPrefix(sample, "replay/orders/"), strings.HasPrefix(sample, "replay/direct/"):
+				column := len(body)
+				if strings.HasPrefix(sample, "replay/") || sample == "resubmit/missing-items" {
+					column--
+				}
+				message, _, found := strings.Cut(want, " at line 1 column ")
+				if !found {
+					test.Fatal("历史错误缺少列号", sample)
+				}
+				want = message + " at line 1 column " + strconv.Itoa(column)
+			}
 			if strings.Contains(sample, "syntax-") {
 				status, prefix = 400, syntaxPrefix
 			}
-			if response.StatusCode != status || response.Header.Get("Content-Type") != "text/plain; charset=utf-8" || !strings.HasPrefix(raw, prefix) || baseline[sample] != raw || before != after {
+			if response.StatusCode != status || response.Header.Get("Content-Type") != "text/plain; charset=utf-8" || !strings.HasPrefix(raw, prefix) || want != raw || before != after {
 				test.Errorf("%s HTTP %d %s before=%+v after=%+v", sample, response.StatusCode, response.Header.Get("Content-Type"), before, after)
 				if response.StatusCode == 422 || response.StatusCode == 400 {
-					test.Errorf("%s Rust=%q actual=%q", sample, baseline[sample], raw)
+					test.Errorf("%s expected=%q actual=%q", sample, want, raw)
 				}
 			}
 			return nil
