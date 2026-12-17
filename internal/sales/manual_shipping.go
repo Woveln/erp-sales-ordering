@@ -2,7 +2,6 @@ package sales
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net/http"
 	"strconv"
@@ -79,6 +78,13 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		return err
 	}
 	writing := input != nil || automatic
+	old, err := app.manualAttempt(ctx, id)
+	if err != nil {
+		return err
+	}
+	if writing && (old.state == "pending" || automatic && old.state != "" || input != nil && (old.state != "ready" || old.confirmation != input.Confirmation || old.operator != user.Username)) {
+		return staleObservation()
+	}
 	client := app.shippingClient()
 	caps, err := client.capabilities(ctx)
 	if err != nil || !caps.ContractRead {
@@ -93,40 +99,54 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		return app.shippingAPIError(err, "无法核对合同收货地址")
 	}
 	digest := func(fields shippingFiveFields) string { return storeHash([]any{ord, customer, fields.object()}) }
-	var pendingID, pendingDigest string
-	err = app.DB.QueryRowContext(ctx, `SELECT confirmation_id,target_digest FROM manual_shipping_attempts WHERE order_id=? AND state='pending'`, id).Scan(&pendingID, &pendingDigest)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	writable := manual && current.ContractVersion != "" && current.AddressRevision != "" && pendingID == ""
-	view["current"], view["contract_version"], view["writable"], view["address_revision"], view["has_existing"] = current.Fields.object(), current.ContractVersion, writable, current.AddressRevision, current.Fields.completed()
-	if pendingID != "" && !writing {
-		view["pending"] = true
-		if digest(current.Fields) == pendingDigest {
-			if _, err = app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET state='verified',verified_digest=target_digest,conflicted=0 WHERE confirmation_id=? AND state='pending'`, pendingID); err != nil {
-				return err
+	writable := manual && current.ContractVersion != "" && current.AddressRevision != "" && old.state != "pending"
+	binding := storeHash([]any{ord, customer, current.ContractVersion, current.AddressRevision, current.Fields.object()})
+	next := old
+	if !writing {
+		var entries []shippingAddressEntry
+		if old.state == "pending" {
+			lock := manualWriter(id)
+			lock.Lock()
+			defer lock.Unlock()
+			if !current.Null && current.Fields.completed() && digest(current.Fields) == old.target {
+				next = old.confirmed()
 			}
-			view["pending"], view["verified"] = false, true
+		} else {
+			next.drift = old.verified.Valid && old.verified.String != digest(current.Fields)
+			if writable {
+				entries, err = client.addressesRaw(ctx, customer)
+				if err == nil {
+					next.state, next.operator, next.confirmation, next.target = "ready", user.Username, UUID(), binding
+				}
+			}
+			if old.state == "ready" && next.confirmation == old.confirmation {
+				next.confirmation = UUID()
+			}
 		}
-	}
-	if !writing && pendingID == "" {
-		if _, err := app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET conflicted=1 WHERE order_id=? AND state!='pending' AND verified_digest<>?`, id, digest(current.Fields)); err != nil {
-			return err
+		if saveErr := app.advanceManual(ctx, id, old, next); saveErr != nil {
+			return saveErr
 		}
-	}
-	if !writable {
-		if writing {
-			return Conflict("当前合同收货地址仅可查看")
+		if err != nil {
+			return app.shippingAPIError(err, "无法读取客户地址")
+		}
+		view["current"], view["contract_version"], view["writable"], view["address_revision"], view["has_existing"] = current.Fields.object(), current.ContractVersion, writable, current.AddressRevision, current.Fields.completed()
+		if old.state == "pending" {
+			view["pending"], view["verified"] = next.state == "pending", next.state == "verified"
+		}
+		if writable {
+			view["confirmation_id"], view["addresses"] = next.confirmation, entries
 		}
 		return nil
 	}
+	if !writable {
+		return Conflict("当前合同收货地址仅可查看")
+	}
+	if automatic {
+		next.confirmation, next.operator, next.target = UUID(), user.Username, digest(current.Fields)
+	}
 	changed := func(message string) error {
-		if automatic {
-			_, err = app.DB.ExecContext(ctx, `INSERT INTO manual_shipping_attempts(confirmation_id,order_id,operator,target_digest,state,conflicted) VALUES(?,?,?,?,'conflict',1) ON CONFLICT(order_id) DO NOTHING`, UUID(), id, user.Username, digest(current.Fields))
-		} else {
-			_, err = app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET state='conflict',conflicted=1 WHERE order_id=? AND confirmation_id=? AND operator=? AND state='ready'`, id, input.Confirmation, user.Username)
-		}
-		if err != nil {
+		next.state, next.conflict = "conflict", true
+		if err := app.advanceManual(ctx, id, old, next); err != nil {
 			return err
 		}
 		return Conflict(message)
@@ -139,28 +159,14 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		}
 		frozen = fields
 		existing := current.Fields.completed()
-		input = &manualShippingInput{Confirmation: UUID(), Revision: current.AddressRevision, Replace: &existing, ContractVersion: current.ContractVersion, AddressID: selection.AddressID, AddressVersion: selection.AddressVersion}
+		input = &manualShippingInput{Confirmation: next.confirmation, Revision: current.AddressRevision, Replace: &existing, ContractVersion: current.ContractVersion, AddressID: selection.AddressID, AddressVersion: selection.AddressVersion}
 	}
-	if writing && (input.ContractVersion != current.ContractVersion || input.Revision != current.AddressRevision || *input.Replace != current.Fields.completed()) {
+	if !automatic && old.target != binding || input.ContractVersion != current.ContractVersion || input.Revision != current.AddressRevision || *input.Replace != current.Fields.completed() {
 		return changed("合同已变化，请重新读取")
 	}
 	entries, err := client.addressesRaw(ctx, customer)
 	if err != nil {
 		return app.shippingAPIError(err, "无法读取客户地址")
-	}
-	binding := storeHash([]any{ord, customer, current.ContractVersion, current.AddressRevision, current.Fields.object()})
-	if !writing {
-		confirmation := UUID()
-		result, err := app.DB.ExecContext(ctx, `INSERT INTO manual_shipping_attempts(confirmation_id,order_id,operator,target_digest,state) VALUES(?,?,?,?,'ready') ON CONFLICT(order_id) DO UPDATE SET confirmation_id=excluded.confirmation_id,operator=excluded.operator,target_digest=excluded.target_digest,state='ready',created_at=CURRENT_TIMESTAMP WHERE state!='pending'`, confirmation, id, user.Username, binding)
-		if err != nil {
-			return err
-		}
-		if count, _ := result.RowsAffected(); count != 1 {
-			return Conflict("收货地址正在核对，请重新读取")
-		}
-		view["confirmation_id"] = confirmation
-		view["addresses"] = entries
-		return nil
 	}
 	var target shippingFiveFields
 	for _, entry := range entries {
@@ -178,20 +184,11 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 	if err != nil {
 		return err
 	}
-	var result sql.Result
-	if automatic {
-		result, err = app.DB.ExecContext(ctx, `INSERT INTO manual_shipping_attempts(confirmation_id,order_id,operator,target_digest,state) VALUES(?,?,?,?,'pending') ON CONFLICT(order_id) DO NOTHING`, input.Confirmation, id, user.Username, digest(target))
-	} else {
-		result, err = app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET state='pending',target_digest=? WHERE order_id=? AND confirmation_id=? AND operator=? AND target_digest=? AND state='ready'`, digest(target), id, input.Confirmation, user.Username, binding)
-	}
-	if err != nil {
-		return err
-	}
-	if count, _ := result.RowsAffected(); count != 1 {
-		return Conflict("本次确认已失效，请重新读取")
-	}
-	finish := func(state string) error {
-		_, err := app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET state=?,verified_digest=CASE WHEN ?='verified' THEN target_digest END,conflicted=? WHERE confirmation_id=? AND state='pending'`, state, state, state == "conflict", input.Confirmation)
+	lock := manualWriter(id)
+	lock.Lock()
+	defer lock.Unlock()
+	next.state, next.target, next.rev = "pending", digest(target), old.rev+1
+	if err := app.advanceManual(ctx, id, old, next); err != nil {
 		return err
 	}
 	if !shippingFiveEqual(current.Fields, target) {
@@ -200,7 +197,9 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		after, readErr := client.contractShippingRaw(ctx, ord, customer)
 		var failure *shippingBridgeError
 		if errors.As(writeErr, &failure) && failure.Kind == "conflict" {
-			if err := finish("conflict"); err != nil {
+			failed := next
+			failed.state, failed.conflict = "conflict", true
+			if err := app.advanceManual(ctx, id, next, failed); err != nil {
 				return err
 			}
 			return Conflict("合同或地址已变化，请重新读取")
@@ -208,11 +207,12 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		if readErr != nil || after.Null || !shippingFiveEqual(after.Fields, target) {
 			return FailCode(502, "shipping_unverified", "未能确认修改结果，请只读取现址，不要重复提交")
 		}
-		view["current"] = after.Fields.object()
+		current = after
 	}
-	if err := finish("verified"); err != nil {
+	if err := app.advanceManual(ctx, id, next, next.confirmed()); err != nil {
 		return err
 	}
+	view["current"], view["has_existing"] = current.Fields.object(), current.Fields.completed()
 	view["verified"], view["writable"] = true, false
 	return nil
 }

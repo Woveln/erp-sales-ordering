@@ -97,6 +97,7 @@ type shippingFakeBridge struct {
 	getStatus             int
 	getCode               string
 	afterGet              func()
+	afterList             func()
 	beforePut             func()
 	afterPut              func()
 }
@@ -227,6 +228,7 @@ func (bridge *shippingFakeBridge) handleCustomerList(writer http.ResponseWriter,
 	bridge.lastListPath = req.URL.Path
 	read := bridge.readEnabled
 	status, code, raw := bridge.listStatus, bridge.listCode, bridge.listRaw
+	afterList := bridge.afterList
 	customerOverride := bridge.listCustomer
 	entries := append([]shippingAddressEntry(nil), bridge.addresses[rawCustomer]...)
 	bridge.mu.Unlock()
@@ -257,6 +259,9 @@ func (bridge *shippingFakeBridge) handleCustomerList(writer http.ResponseWriter,
 		entries = []shippingAddressEntry{}
 	}
 	bridge.writeJSON(writer, 200, Object{"ok": true, "customer_id": customer, "addresses": entries})
+	if afterList != nil {
+		afterList()
+	}
 }
 
 func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req *http.Request, rawOrd string) {

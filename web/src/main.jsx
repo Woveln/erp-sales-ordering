@@ -1619,7 +1619,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
         setReviewResult({ order, text: '订单已删除。' })
       } else {
         const result = await api('/orders/' + order.id + '/actions', 'approve')
-        const meta = shippingStatusMeta(result, { staff: true })
+        const meta = shippingStatusMeta(result, { staff: identity.staff, identity })
         const contractNumber = result?.order?.zhibang_number
         const shippingText = meta.recognized && ['pending_verification', 'conflict', 'verified'].includes(meta.status)
           ? meta.label + '。' : ''
@@ -1750,7 +1750,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
           <th scope="col">操作</th></tr></thead>
           <tbody>{rows.map(row => {
             const { order, snapshot, can_review, can_delete } = row
-            const shippingMeta = shippingStatusMeta(row, { staff })
+            const shippingMeta = shippingStatusMeta(row, { staff, identity })
             const shippingContractCreated = ['pending_verification', 'conflict'].includes(shippingMeta.status)
             const reconcilePayload = shippingReconcileInput(row)
             return <Fragment key={order.id}>
@@ -1907,7 +1907,7 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd, retryRevision
   </section>
 }
 
-export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = false, onClose }) {
+export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = false, onClose, onShippingSettled }) {
   const rebateTypes = useResource(identity.staff ? '/rebate-types' : null).value ?? []
   const { value: loadedValue, error, refresh } = useResource('/orders/' + id)
   const [shippingView, setShippingView] = useState(null)
@@ -1977,7 +1977,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
     canManual: Boolean(identity.can_use_manual_terms),
     ...businessTypeConfig,
   })
-  const shippingMeta = shippingStatusMeta(value, { staff: identity.staff, lookup })
+  const shippingMeta = shippingStatusMeta(value, { staff: identity.staff, identity, lookup })
   const shippingContractCreated = ['pending_verification', 'conflict'].includes(shippingMeta.status)
   const canDeleteOrder = can_delete && !shippingContractCreated
   async function reconcileShipping() {
@@ -2070,7 +2070,9 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
       <ShippingStatusPanel meta={shippingMeta} orderNumber={order.number}
         busy={reconciling} disabled={busy} onReconcile={reconcileShipping} />
       {canReadManualShipping(identity, value) &&
-        <ManualShipping key={order.id} order={order} selection={snapshot.shipping_selection} api={api} onRefresh={setShippingView} disabled={busy || reconciling} />}
+        <ManualShipping key={order.id} order={order} selection={snapshot.shipping_selection} api={api} onSettled={onShippingSettled}
+          onRefresh={updated => setShippingView(updated ?? { ...value, order: { ...order, shipping_status: '', shipping_actions: [] } })}
+          disabled={busy || reconciling} />}
       <div className="detail-groups">
         <section className="detail-group">
           <h3 className="detail-group-title">单据信息</h3>
@@ -2234,7 +2236,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
   </div>
 }
 
-export function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat }) {
+export function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat, onShippingSettled }) {
   const ref = useRef(null)
   const closeRef = useRef(onClose)
   const finished = useRef(false)
@@ -2265,7 +2267,7 @@ export function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat })
     }
   }
   return <dialog className="order-dialog" ref={ref} aria-labelledby="order-dialog-title" closedby="any">
-    <OrderDetail id={id} identity={identity} dialog onClose={requestClose} onBack={requestClose}
+    <OrderDetail id={id} identity={identity} dialog onClose={requestClose} onBack={requestClose} onShippingSettled={onShippingSettled}
       onEditReturned={onEditReturned && (order => {
         if (!canOpenReturnedEditor(order, identity)) return
         requestClose()
@@ -2614,6 +2616,7 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
               setOrderDirty(false); leaveOrderContext(); setPage('orders'); setOrderId(saved.order.id)
             }} />}
           {orderId && !returned && !repeated && !draft && <OrderDialog key={orderId} id={orderId} identity={identity}
+            onShippingSettled={() => setReportRefresh(value => value + 1)}
             onEditReturned={identity.can_open_order ? order => {
               if (!canOpenReturnedEditor(order, identity)) {
                 setNotice(RETURNED_PRIVILEGE_BLOCKED_MESSAGE)

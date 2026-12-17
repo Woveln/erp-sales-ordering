@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { canReadManualShipping } from './src/shipping-selection.js'
+import { canReadManualShipping, manualConflictMessage } from './src/shipping-selection.js'
 
 test('手动读取现址仅限有权员工管理的已关联合同送货单', () => {
   const user = { staff: true, can_submit_contract: true }
@@ -579,7 +579,24 @@ test('合同补录和换址按最近核对结果显示，不开放旧核对操�
     const meta = shippingStatusMeta(view, { staff: true })
     assert.equal(meta.label, label)
     assert.equal(meta.canReconcile, false)
-    if (['conflict', 'pending_verification'].includes(shipping_status)) assert.match(meta.detail, /读取合同收货地址/)
+    if (['conflict', 'pending_verification'].includes(shipping_status)) {
+      assert.match(meta.detail, /联系有权限/)
+      Object.assign(view.order, { zhibang_id: '7', zhibang_number: 'Z' })
+      Object.assign(view, { can_manage_contract: true, snapshot: { delivery_method: 'delivery' } })
+      for (const can_submit_contract of [true, false]) {
+        const identity = { staff: true, can_submit_contract }
+        const result = shippingStatusMeta(view, { staff: true, identity })
+        assert.match(result.detail, can_submit_contract ? /读取合同收货地址/ : /联系有权限/)
+        assert.doesNotMatch(result.detail, /重新选择/)
+      }
+    }
     assert.equal(shippingStatusMeta(view).reason, null)
   }
+})
+
+test('冲突回读仅可写且有候选时提示重新选址', () => {
+  for (const result of [{ pending: true }, { verified: true }, { writable: false }, { writable: true, addresses: [] }]) {
+    assert.doesNotMatch(manualConflictMessage(result), /重新选择/)
+  }
+  assert.match(manualConflictMessage({ writable: true, addresses: [{}] }), /重新选择/)
 })

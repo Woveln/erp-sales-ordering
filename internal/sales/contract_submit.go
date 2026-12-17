@@ -1841,6 +1841,10 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 		}
 		var status string
 		if err := service.app.DB.QueryRowContext(ctx, `SELECT COALESCE(`+manualStatusSQL+`,'pending_verification') FROM orders o WHERE o.id=?`, id).Scan(&status); err == nil {
+			if status == "drifted" {
+				status = "conflict"
+				Obj(attachRes.Order["order"])["shipping_reason"] = "manual_drift"
+			}
 			Obj(attachRes.Order["order"])["shipping_status"] = status
 		}
 	}

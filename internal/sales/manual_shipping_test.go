@@ -125,8 +125,12 @@ func testManualShipping(t *testing.T, failure *shippingPutFail, status int) {
 		}
 		return result, err
 	}
-	if _, err := call(Identity{Username: "other", Token: "token"}, "GET", nil); err == nil {
-		t.Fatal("other employee allowed")
+	for _, denied := range []Identity{{Username: "other", Token: "token"}, {Username: owner.Username}, {Username: "finance", ReviewFinance: true}, {Username: "customer7", CustomerID: 7}} {
+		for _, method := range []string{"GET", "PUT"} {
+			if _, err := call(denied, method, Object{"address_id": "1", "expected_address_version": "v", "expected_contract_version": "v", "confirmation_id": "invalid", "expected_address_revision": "r", "replace_existing": false}); err == nil {
+				t.Fatal("unauthorized shipping operation allowed")
+			}
+		}
 	}
 	if t.Name() == "TestManualShippingAfterAdd/replace" {
 		env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFiveFields{Address: shippingText("旧地址")}})

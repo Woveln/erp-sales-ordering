@@ -1,12 +1,14 @@
-import { useState } from 'react'
-import { matchShippingSelection } from './shipping-selection.js'
+import { useEffect, useRef, useState } from 'react'
+import { manualConflictMessage, matchShippingSelection } from './shipping-selection.js'
 import { ShippingAddressPicker } from './shipping-address.jsx'
 
 function describe(row) {
   return `收货人：${row.recipient || '无'}，手机：${row.mobile || '无'}，电话：${row.phone || '无'}，地址：${row.address || '无'}，邮编：${row.postal_code || '无'}`
 }
 
-export function ManualShipping({ order, selection, api, disabled, onRefresh }) {
+export function ManualShipping({ order, selection, api, disabled, onRefresh, onSettled }) {
+  const sequence = useRef(0)
+  useEffect(() => () => { sequence.current++ }, [order.id])
   const [view, setView] = useState(null)
   const [selected, setSelected] = useState('')
   const [busy, setBusy] = useState(false)
@@ -17,6 +19,8 @@ export function ManualShipping({ order, selection, api, disabled, onRefresh }) {
     if (write && !row) return
     if (write && view.has_existing && !window.confirm(`确认替换合同 ${order.zhibang_number} 的收货地址？\n原：${describe(view.current)}\n新：${describe(row)}`)) return
     const path = `/orders/${encodeURIComponent(order.id)}/shipping-address`
+    const ticket = ++sequence.current
+    const active = () => ticket === sequence.current
     setBusy(true)
     setError('')
     setSelected('')
@@ -30,22 +34,36 @@ export function ManualShipping({ order, selection, api, disabled, onRefresh }) {
         expected_address_version: row.address_version,
         expected_contract_version: view.contract_version,
       }, 'PUT') : await api(path)
+      if (!active()) return
       setView(result)
       if (!write && !result.has_existing) setSelected(matchShippingSelection(result.addresses, selection)?.address_id ?? '')
     } catch (err) {
+      if (!active()) return
       if (write && err.status === 409) {
         try {
-          setView(await api(path))
-          setError('合同或地址已变化，请核对现址并重新选择。')
+          const fresh = await api(path)
+          if (!active()) return
+          setView(fresh)
+          setError(manualConflictMessage(fresh))
         } catch (readError) { setError(readError.message) }
       } else setError(write ? `${err.message} 请重新读取现址核对，不要重复提交。` : err.message)
     } finally {
       try {
-        onRefresh(await api(`/orders/${encodeURIComponent(order.id)}`))
+        if (active()) {
+          const updated = await api(`/orders/${encodeURIComponent(order.id)}`)
+          if (updated?.order?.id !== order.id || !updated.snapshot) throw new Error()
+          if (active()) onRefresh(updated)
+        }
       } catch {
-        setError(previous => `${previous} 地址状态未刷新，请重新打开订单核对。`)
+        if (active()) {
+          onRefresh(null)
+          setView(null)
+          setSelected('')
+          setError('地址状态未刷新，旧结果不可用，请重新读取核对。')
+        }
       }
-      setBusy(false)
+      if (active()) setBusy(false)
+      onSettled?.()
     }
   }
   return <section className="detail-group">

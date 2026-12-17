@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const manualStatusSQL = `(SELECT CASE WHEN state='pending' THEN 'pending_verification' WHEN conflicted THEN 'conflict' WHEN verified_digest IS NOT NULL THEN 'verified' END FROM manual_shipping_attempts WHERE order_id=o.id)`
+const manualStatusSQL = `(SELECT CASE WHEN state='pending' THEN 'pending_verification' WHEN conflicted THEN 'conflict' WHEN drifted THEN 'drifted' WHEN verified_digest IS NOT NULL THEN 'verified' END FROM manual_shipping_attempts WHERE order_id=o.id)`
 const orderFields = `SELECT o.return_revision,o.id,o.number,o.customer_id,o.state,o.created_at,o.approved_at,o.snapshot,o.total_cents,o.remark,e.zhibang_number,e.zhibang_id,e.submitted_payload IS NOT NULL,o.created_by,o.source,` + manualStatusSQL + `,` + orderShippingProgressColumns + `,` + orderContractClaimColumns + ` FROM orders o LEFT JOIN contract_exports e ON e.order_id=o.id LEFT JOIN contract_shipping_progress p ON p.order_id=o.id LEFT JOIN contract_claims c ON c.order_id=o.id WHERE o.deleted_at IS NULL AND (? OR CASE WHEN ?<>0 THEN o.customer_id=? ELSE o.created_by=? END)`
 
 func scanOrder(row scanner) (Object, error) {
@@ -200,6 +200,9 @@ func visibleOrderWithBusinessTypes(order Object, user Identity, normalBusinessTy
 	shippingStatus, shippingReason := shippingStatusFor(snapshot, progress, hasContract)
 	if status := Str(order["manual_status"]); status != "" && hasContract && snapshot["delivery_method"] == "delivery" {
 		shippingStatus, shippingReason = status, "manual_address"
+		if status == "drifted" {
+			shippingStatus, shippingReason = "conflict", "manual_drift"
+		}
 	}
 	shippingActions := []string{}
 	staff := user.Staff()
