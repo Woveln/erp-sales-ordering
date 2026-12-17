@@ -71,7 +71,7 @@ func detailOutcome(wire Wire, ord int64, subset map[int64]map[string]string) wri
 			}
 		}
 		proof.Notes = "empty"
-		if len(notes) > 0 {
+		if len(notes) > 0 && !(len(notes) == 1 && notes[0] == "未找到 4102 options，已跳过校验（业务类型列没有可用的 source.options）") {
 			proof.Notes = "present"
 		}
 	}

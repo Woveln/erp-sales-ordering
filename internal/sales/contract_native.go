@@ -1449,6 +1449,18 @@ func linesInterchangeable(a, b FrozenLineIntent) bool {
 	return maps.Equal(a.TargetFields, b.TargetFields)
 }
 
+// Fresh split gifts can have identical native values. When only the blank
+// business type differs, assign segments in ascending row ID order.
+func freshSplitPair(intent FrozenIntent, a, b FrozenLineIntent, row ObservedRow) bool {
+	if !intent.CrossCheck || !a.IsSplit || !b.IsSplit || row.CustomCells[contractBusiness].State != FieldStateBlank {
+		return false
+	}
+	a.TargetBusinessType = b.TargetBusinessType
+	a.TargetFields = maps.Clone(a.TargetFields)
+	a.TargetFields[contractBusiness] = b.TargetFields[contractBusiness]
+	return linesInterchangeable(a, b)
+}
+
 func observedRowsInterchangeable(a, b ObservedRow, deny WriteDeny, locked map[int64]map[string]string) bool {
 	if a.ParentOrd != b.ParentOrd ||
 		a.ParentOrdState != b.ParentOrdState ||
@@ -1843,7 +1855,7 @@ func evaluateRowCustomCells(
 			cell = ObservedCell{Key: key, State: FieldStateMissing}
 		}
 		target := lineTargetForCustomField(line, desc)
-		systemZero := key == freightTotalKey && row.SystemFreight != nil && cell.State == FieldStateZero
+		systemZero := fillableFreightCell(*row, key) && cell.State == FieldStateZero
 
 		canCompleteBlank := completion && (cell.State == FieldStateBlank || systemZero) && (stage == StageFirst || stage == StagePrePatch)
 		if stage != StageReceipt && target != "" && (key == freightUnitKey || key == freightTotalKey) && !canCompleteBlank && (cell.State != FieldStateValid && cell.State != FieldStateZero || !customValuesMatch(desc, cell.Value, target)) {
@@ -1895,7 +1907,7 @@ func evaluateRowCustomCells(
 		firstWasBlank := cell.State == FieldStateBlank || systemZero
 		if firstRow != nil {
 			fc, ok := firstRow.CustomCells[key]
-			firstWasBlank = ok && (fc.State == FieldStateBlank || key == freightTotalKey && firstRow.SystemFreight != nil && fc.State == FieldStateZero)
+			firstWasBlank = ok && (fc.State == FieldStateBlank || fillableFreightCell(*firstRow, key) && fc.State == FieldStateZero)
 			if !firstWasBlank {
 				deny.denyCell(row.RowID, key, "first read was not explicit blank")
 			}
@@ -1916,7 +1928,7 @@ func evaluateRowCustomCells(
 
 		// Rule 2: If a previously observed non-blank value (e.g. Valid/Zero/Null) disappeared or turned blank, block!
 		if hasBefore && (beforeCell.State == FieldStateValid || beforeCell.State == FieldStateZero || beforeCell.State == FieldStateNull) {
-			if key == freightTotalKey && prevRow != nil && prevRow.SystemFreight != nil && beforeCell.State == FieldStateZero && (stage == StagePostPatch || stage == StagePreAddress || stage == StageFinal) && customValuesMatch(desc, cell.Value, target) {
+			if prevRow != nil && fillableFreightCell(*prevRow, key) && beforeCell.State == FieldStateZero && (stage == StagePostPatch || stage == StagePreAddress || stage == StageFinal) && customValuesMatch(desc, cell.Value, target) {
 				hasBefore = false
 			}
 			if hasBefore && (cell.State != beforeCell.State || cell.Value != beforeCell.Value && !(desc.Kind == FieldKindNumericCol && customValuesMatch(desc, cell.Value, beforeCell.Value))) {
@@ -2510,7 +2522,7 @@ func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent Frozen
 					if frozenIntent.CrossCheck {
 						for other, candidate := range frozenIntent.Lines {
 							matches, _ := rowMatchesLineStrict(parsedRows[j], candidate, frozenIntent.FieldTable)
-							if other != i && matches && !linesInterchangeable(frozenIntent.Lines[i], candidate) && !rowTargetsConfirmed(parsedRows[j], frozenIntent.Lines[i], frozenIntent.FieldTable) {
+							if other != i && matches && !linesInterchangeable(frozenIntent.Lines[i], candidate) && !freshSplitPair(frozenIntent, frozenIntent.Lines[i], candidate, parsedRows[j]) && !rowTargetsConfirmed(parsedRows[j], frozenIntent.Lines[i], frozenIntent.FieldTable) {
 								edges[i][j] = false
 								break
 							}
@@ -2561,7 +2573,7 @@ func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent Frozen
 				curLine := frozenIntent.Lines[idx]
 				curRow := cloneObservedRow(parsedRows[matchL[idx]])
 				curRow.AllowMask = computeInitialAllowMask(curRow, curLine, frozenIntent.FieldTable, obs.Deny)
-				if (!linesInterchangeable(baseLine, curLine) && !readOnlyRowsEquivalent(frozenIntent, baseLine, curLine, baseRow, curRow)) || !observedRowsInterchangeable(baseRow, curRow, obs.Deny, locked) {
+				if (!linesInterchangeable(baseLine, curLine) && !freshSplitPair(frozenIntent, baseLine, curLine, baseRow) && !readOnlyRowsEquivalent(frozenIntent, baseLine, curLine, baseRow, curRow)) || !observedRowsInterchangeable(baseRow, curRow, obs.Deny, locked) {
 					interchangeable = false
 					break
 				}
@@ -2753,6 +2765,19 @@ func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent Frozen
 
 	for idx := 0; idx < n; idx++ {
 		row := &assignedByLine[idx]
+		// Legacy add initializes both totals to zero with a blank unit price.
+		// Require the same untouched pair on both reads before the single save.
+		if frozenIntent.CrossCheck && (stage == StageFirst || stage == StagePrePatch) && doc["SpStatus"] == "无需审批" {
+			targets := frozenIntent.Lines[idx].TargetFields
+			for total, unit := range map[string]string{freightTotalKey: freightUnitKey, rebateTotalKey: rebateUnitKey} {
+				if targets[total] != "" && targets[unit] != "" && row.CustomCells[unit].State == FieldStateBlank && row.CustomCells[total].State == FieldStateZero {
+					if row.InitialZeroPair == nil {
+						row.InitialZeroPair = map[string]bool{}
+					}
+					row.InitialZeroPair[total] = true
+				}
+			}
+		}
 		if row.SystemFreight != nil {
 			amount, state := parseExactFixed(frozenIntent.Lines[idx].TargetFields[freightTotalKey], 2)
 			if state != FieldStateValid || amount <= 0 {
@@ -2787,7 +2812,7 @@ func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent Frozen
 		evaluateRowCustomCells(
 			stage,
 			frozenIntent.Shipping.Selected,
-			completionEnabled(frozenIntent),
+			completionEnabled(frozenIntent) || frozenIntent.CrossCheck,
 			row,
 			frozenIntent.Lines[idx],
 			frozenIntent.FieldTable,

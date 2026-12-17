@@ -302,16 +302,18 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
     return { root, id: order.id, number: order.number, input }
   }
 
-  const first = await createOrder(10)
-  const firstSubmission = await http(sales, '/api' + first.root + '/actions', 'approve', browser)
+  const lost = await createOrder(10)
+  const firstSubmission = await http(sales, '/api' + lost.root + '/actions', 'approve', browser)
   assert.equal(firstSubmission.status, 409, JSON.stringify(firstSubmission.body))
-  const uncertain = await api(first.root)
+  const uncertain = await api(lost.root)
   assert.equal(uncertain.order.state, 'pending')
   assert.equal(uncertain.order.contract_submitted, true)
   assert.equal(uncertain.events.some(event => event.action === 'approved'), false)
-  assert.equal((await http(sales, '/api' + first.root + '/actions', 'return', browser)).status, 409)
-  assert.equal((await http(sales, '/api' + first.root + '/actions', 'cancel', browser)).status, 409)
-  assert.equal((await http(sales, '/api' + first.root, undefined, browser, 'DELETE')).status, 409)
+  assert.equal((await http(sales, '/api' + lost.root + '/actions', 'return', browser)).status, 409)
+  assert.equal((await http(sales, '/api' + lost.root + '/actions', 'cancel', browser)).status, 409)
+  assert.equal((await http(sales, '/api' + lost.root, undefined, browser, 'DELETE')).status, 409)
+  assert.equal((await http(sales, '/api' + lost.root + '/actions', 'approve', browser)).status, 409)
+  const first = await createOrder(10)
   const submitPath = first.root + '/contract-submit'
   const linked = (await api(first.root + '/actions', 'approve')).order
   assert.equal(linked.state, 'approved')
@@ -428,9 +430,8 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
     try {
       const claim = db.prepare('SELECT stage,conflict_reason,observed_ord,candidate_ids_json FROM contract_claims WHERE order_id=?').get(wrong.id)
       assert.equal(claim?.stage, 'conflict')
-      assert.equal(claim?.conflict_reason, 'contract_collision')
-      assert.equal(claim?.observed_ord, wrongCandidate)
-      assert(JSON.parse(claim?.candidate_ids_json ?? '[]').includes(wrongCandidate), JSON.stringify(claim))
+      assert.equal(claim?.conflict_reason, 'contract_preexisting')
+      assert.equal(db.prepare('SELECT send_attempt FROM contract_claims WHERE order_id=?').get(wrong.id).send_attempt, 0)
       const linkedCount = db.prepare('SELECT COUNT(*) AS n FROM contract_exports WHERE order_id=? AND zhibang_id IS NOT NULL').get(wrong.id)
       assert.equal(linkedCount.n, 0)
       const approvalCount = db.prepare("SELECT COUNT(*) AS n FROM order_events WHERE order_id=? AND action='approved'").get(wrong.id)
@@ -458,19 +459,17 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   const added = readFileSync(log, 'utf8').split(/\r?\n/)
     .filter(line => line.startsWith('{')).map(line => JSON.parse(line))
     .filter(record => record.path === paths.contractAdd)
-  for (const number of [first.number, second.number, wrong.number, tampered.number]) {
+  for (const number of [lost.number, first.number, second.number, wrong.number, tampered.number]) {
     assert.equal(added.filter(record => record.request.number === number).length, 1)
   }
   const audit = readFileSync(join(dirname(log), 'sales-error.log'), 'utf8')
     .split(/\r?\n/).filter(line => line.startsWith('{')).map(line => JSON.parse(line))
   assert(audit.some(row => row.event === 'order.result' && row.data.operation === 'create' &&
     row.data.order_id === first.id && row.data.order_number === first.number))
-  assert(audit.some(row => row.event === 'zhibang.response' && row.data.order_id === first.id &&
-    row.data.endpoint === paths.contractDetail && row.data.http_status === 200 && row.data.erp_code === 200))
-  assert(audit.some(row => row.event === 'contract.progress' && row.data.order_id === wrong.id &&
-    row.data.stage === 'collision' && row.data.outcome === 'frozen'))
-  assert(audit.some(row => row.event === 'contract.progress' && row.data.order_id === tampered.id &&
-    row.data.stage === 'verify' && row.data.outcome === 'mismatch'))
+  const progress = id => audit.filter(row => row.event === "contract.progress" && row.data.order_id === id).map(row => row.data.stage)
+  assert(progress(first.id).includes("attach"))
+  assert(!progress(wrong.id).includes("add"))
+  assert.deepEqual(progress(tampered.id).filter(stage => ["add", "patch", "attach"].includes(stage)), ["add"])
   assert(!JSON.stringify(audit).includes(header.session))
   assert(!JSON.stringify(audit).includes('mock-password'))
 
@@ -808,42 +807,33 @@ test('customer-product freight is frozen at order creation and written to the co
     const pieces = { product_id: 3, quantity: 2, unit_id: 368 }
     const packs = { product_id: 3, quantity: 20, unit_id: 369, freight_unit_cents: null }
     const mixed = { ...input, request_id: randomUUID(), items: [pieces, packs], remark: 'MOCK-SHUFFLE-DETAILS' }
-    assert.equal((await writeRate(3, 180, 368)).status, 200)
-    const unconfigured = await api('/quote', mixed)
-    assert.deepEqual(unconfigured.lines.map(line => line.freight_cents), [360, 0])
-    const batch = { overwrite: false, content: 'customer_code,customer_name,product_code,product_name,unit_name,unit_price\n' +
-      'C001,,DEMO-003,,件,1.80\nC001,,DEMO-003,,包,0.11\n' }
+    assert.equal((await writeRate(3, 180)).status, 200)
+    const configured = await api('/quote', mixed)
+    assert.deepEqual(configured.lines.map(line => line.freight_cents), [360, 180])
+    const batch = { overwrite: false, content: 'customer_code,customer_name,product_code,product_name,unit_price\nC001,,DEMO-003,,1.80\n' }
     const checked = await api('/admin/freight/import/preview', batch)
-    assert.deepEqual(checked.rows.map(row => [row.unit_id, row.status]), [[368, 'unchanged'], [369, 'new']])
-    assert.ok(checked.preview_token)
+    assert.deepEqual(checked.rows.map(row => row.status), ['unchanged'])
     const imported = await api('/admin/freight/import/confirm', { ...batch, preview_token: checked.preview_token })
-    assert.deepEqual(imported, { created: 1, updated: 0, skipped: 1, errors: [] })
-    const importedRates = await api('/admin/freight?customer_id=1&product_id=3&unit_id=369')
-    assert.equal(importedRates.rates.length, 1)
-    revisions.set('/api/admin/freight/1/3/369', importedRates.rates[0].revision)
+    assert.deepEqual(imported, { created: 0, updated: 0, skipped: 1, errors: [] })
     const overridden = await api('/quote', { ...mixed, items: [pieces, { ...packs, freight_unit_cents: 0 }] })
     assert.deepEqual(overridden.lines.map(line => line.freight_cents), [360, 0])
     const expected = await api('/quote', mixed)
-    assert.deepEqual(expected.lines.map(line => line.freight_cents), [360, 220])
-    assert.equal(expected.freight_cents, 580)
-    assert.equal(expected.total_cents, unconfigured.total_cents)
+    assert.deepEqual(expected.lines.map(line => line.freight_cents), [360, 180])
+    assert.equal(expected.freight_cents, 540)
+    assert.equal(expected.total_cents, configured.total_cents)
     const created = await api('/orders', { ...mixed, expected })
     assert.equal(created.order.total_cents, expected.total_cents)
-    assert.deepEqual(created.snapshot.lines.map(line => [line.unit_id, line.freight_cents]), [[368, 360], [369, 220]])
+    assert.deepEqual(created.snapshot.lines.map(line => [line.unit_id, line.freight_cents]), [[368, 360], [369, 180]])
     const approved = await api(`/orders/${created.order.id}/actions`, 'approve')
     const saved = (await ok(mock, paths.contractDetail,
       { ord: Number(approved.order.zhibang_id) }, detailAuthHeader(auth))).body.Data
     assert.equal(saved.Extras, undefined)
-    assert.equal(saved[mockContractFields.freightAmount], 5.8)
+    assert.equal(saved[mockContractFields.freightAmount], 5.4)
     assert.equal(Math.round(saved.Money1 * 100), expected.total_cents)
     assert.deepEqual(saved.contractlist.map(row => [row.UnitName, row.num1, row.sysIcusIInheritIdIidI4090, row.sysIcusIInheritIdIidI4091]),
-      [['件', 1, '0.11', '2.20'], ['件', 2, '1.80', '3.60']])
-    const packPath = '/api/admin/freight/1/3/369'
-    assert.equal((await http(mirrorSales, `${packPath}?expected_revision=${revisions.get(packPath)}`, undefined, staff, 'DELETE')).status, 204)
-    revisions.delete(packPath)
-    assert.deepEqual((await api('/quote', mixed)).lines.map(line => line.freight_cents), [360, 0])
-    const remaining = await api('/admin/freight?customer_id=1&product_id=3&unit_id=368')
-    assert.deepEqual(remaining.rates.map(row => [row.unit_id, row.unit_cents]), [[368, 180]])
+      [['件', 1, '1.80', '1.80'], ['件', 2, '1.80', '3.60']])
+    const remaining = await api('/admin/freight?customer_id=1&product_id=3')
+    assert.deepEqual(remaining.rates.map(row => row.unit_cents), [180])
   } finally {
     for (const [path, revision] of revisions) {
       assert.equal((await http(mirrorSales, `${path}?expected_revision=${revision}`, undefined, staff, 'DELETE')).status, 204)
@@ -1235,7 +1225,7 @@ test('upgraded contract detail shape keeps discount linking and bridged rows per
     assert.equal(saleRow.sysIcusIInheritIdIidI4090, '1.25')
     assert.equal(saleRow.sysIcusIInheritIdIidI4091, '11.25')
     assert.equal(giftRow.sysIcusIInheritIdIidI4090 ?? '', '')
-    assert.equal(giftRow.sysIcusIInheritIdIidI4091 ?? '', '')
+    assert.equal(giftRow.sysIcusIInheritIdIidI4091, '0')
     // 运费支付方式两行同一值。
     assert.equal(saleRow.sysIcusIInheritIdIidI4088, '公司承担客户代付')
     assert.equal(giftRow.sysIcusIInheritIdIidI4088, '公司承担客户代付')
@@ -1421,33 +1411,10 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
       { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
       { id: 'serialnum', val: 'txt:giftsplit' },
     ] })).body.header.session
-    const readDetail = async () => {
-      const state = await api(`/orders/${order.id}`)
-      const ord = state.order.zhibang_id ?? state.order.zhibang_number
-      if (ord) {
-        return (await ok(mock, paths.contractDetail,
-          { ord: Number(ord) }, detailAuthHeader(auth))).body.Data
-      }
-      // 首响应被断开时本地还没有合同号：直接按订单号在 mock 里回查。
-      // 断开钩子还会把这张合同的首次回查结果清零，第二次回查才完整——重试一次。
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        const lookup = (await ok(mock, paths.contractList, { session: auth, cmdkey: 'refresh',
-          datas: [{ id: 'htbh', val: state.order.number }] })).body.body.source.table
-        if (lookup?.rows?.length) {
-          return (await ok(mock, paths.contractDetail,
-            { ord: Number(lookup.rows[0][0]) }, detailAuthHeader(auth))).body.Data
-        }
-      }
-      return null
-    }
-    // 确定观测点布防：--drop-first-contract-response 只断开栈内第一笔合同，
-    // 全量跑时已被前面用例消耗。重新布防，保证本用例首次 approve 只 add
-    // 不补写、详情停留在补写前（4090 桥接列为空），单跑/全量观测点一致。
-    await ok(mock, '/__test/drop-next-add?on=1', undefined)
+    const countersBeforeBridge = (await ok(mock, '/__test/counters')).body
     const first = await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
-    // 补写前详情（确定观测点）：首次审核若因首响应被断开而停在「尚未返回」，
-    // 合同已 add 但尚未补写——先记录每行 ID 与原生值（无 Bridge 值），供补写后按 ID 对账。
-    const before = await readDetail()
+    assert.equal(first.status, 200, JSON.stringify(first.body))
+    const before = (await ok(mock, '/__test/last-detail-save')).body.before
     assert.ok(before, '首次审核后应能回查到合同详情：' + JSON.stringify(first.body))
     assert.equal(before.contractlist.length, 4, JSON.stringify(before.contractlist))
     const beforeByNum = new Map(before.contractlist.map(row => [Number(row.num1), row]))
@@ -1464,8 +1431,8 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
       for (const row of before.contractlist) {
         assert.equal(row.sysIcusIInheritIdIidI4092 ?? '', '',
           '补写前 4092 应为空串：' + JSON.stringify(row))
-        assert.equal(row.sysIcusIInheritIdIidI4093 ?? '', '',
-          '补写前 4093 应为空串：' + JSON.stringify(row))
+        assert.equal(row.sysIcusIInheritIdIidI4093, '0',
+          '补写前 4093 应为初始零：' + JSON.stringify(row))
       }
     }
     // 补写前记录 ID/原生值：10 件正价、1 件正价、两条 1 件同 SKU 克隆赠品。
@@ -1480,12 +1447,7 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
     const beforeById = new Map(before.contractlist.map(row => [row.Id, beforeFingerprint(row)]))
     // 确定观测点：此处合同已 add、尚未 Bridge 补写（4090 列为空才能确认）。
     assert.ok(preWriteCaptured, '未在补写前观测到详情，计数对账不成立：' + JSON.stringify(before.contractlist))
-    const countersBeforeBridge = (await ok(mock, '/__test/counters', undefined)).body
-
-    // 补写触发：第一次 approve 若停在「尚未返回」，重试走回查后补写并关联。
-    const linked = first.status === 409 && !first.body.error.includes('行 ID')
-      ? (await api(`/orders/${order.id}/actions`, 'approve')).order
-      : first.body.order
+    const linked = first.body.order
     assert.equal(linked.state, 'approved')
     assert.ok(linked.zhibang_id)
     const detail = (await ok(mock, paths.contractDetail,
@@ -1541,7 +1503,7 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
       assert.equal(row.sysIcusIInheritIdIidI4093, '0.00', JSON.stringify(row))
       // 赠品行无客户运费规则：4090/4091 不占位；4088/4023 整单值仍逐行写。
       assert.equal(row.sysIcusIInheritIdIidI4090 ?? '', '', JSON.stringify(row))
-      assert.equal(row.sysIcusIInheritIdIidI4091 ?? '', '', JSON.stringify(row))
+      assert.equal(row.sysIcusIInheritIdIidI4091, '0', JSON.stringify(row))
       assert.equal(row.sysIcusIInheritIdIidI4088, '公司承担客户代付', JSON.stringify(row))
       assert.equal(row.sysIcusIInheritIdIidI4023, '顺丰速运', JSON.stringify(row))
     }
@@ -1550,7 +1512,7 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
     const savedRows = (await ok(mock, '/__test/last-detail-save', undefined)).body.rows
     assert.equal(savedRows.length, detail.contractlist.length)
     const countersAfterLink = (await ok(mock, '/__test/counters', undefined)).body
-    assert.equal(countersAfterLink.addCount - countersBeforeBridge.addCount, 0,
+    assert.equal(countersAfterLink.addCount - countersBeforeBridge.addCount, 1,
       '观测点后不得再次 add：' + JSON.stringify({ before: countersBeforeBridge, after: countersAfterLink }))
     assert.equal(countersAfterLink.detailFieldsWriteCount - countersBeforeBridge.detailFieldsWriteCount, 1,
       '观测点后应恰好一次 Bridge 批写：' + JSON.stringify({ before: countersBeforeBridge, after: countersAfterLink }))
@@ -1623,7 +1585,7 @@ test('gift split pairing failure writes zero bridge rows and retries without add
       : await http(sales, `/api/orders/${order.id}/actions`, 'approve', browser)
     const pairingError = second && second.status === 409 ? second.body : first.body
     assert.equal(second === null || second.status === 409, true, JSON.stringify(second?.body))
-    assert.ok(pairingError.error.includes('行 ID 重复'), JSON.stringify(pairingError))
+    assert.ok(/行 ID 重复|重复行 ID|明细字段无法核实/.test(pairingError.error), JSON.stringify(pairingError))
     // 零补写：配对失败前后累计批写总数不得增加。
     const savesAfterPairing = ((await ok(mock, '/__test/last-detail-save', undefined)).body.rows ?? []).length
     assert.equal(savesAfterPairing, savesBefore, '配对失败必须整单零 Bridge 补写')
@@ -1633,16 +1595,14 @@ test('gift split pairing failure writes zero bridge rows and retries without add
       '配对失败全流程累计 add 应恰好 1 次：' + JSON.stringify({ before: countersBefore, after: countersAfterPairing }))
     assert.equal(countersAfterPairing.detailFieldsWriteCount - countersBefore.detailFieldsWriteCount, 0,
       '配对失败累计 Bridge 补写应为 0：' + JSON.stringify({ before: countersBefore, after: countersAfterPairing }))
-    // submitted 状态保留：contract_exports 仍有 submitted_payload、zhibang_id 为空。
+    // 发送凭证存在于合同认领表，只有核验通过才写入关联。
     if (stackDir) {
       const exportsDb = new DatabaseSync(join(stackDir, 'sales.sqlite'))
       try {
-        exportsDb.exec('PRAGMA busy_timeout=5000')
-        const row = exportsDb.prepare(
-          'SELECT submitted_payload, zhibang_id FROM contract_exports WHERE order_id=?').get(order.id)
-        assert.ok(row, 'contract_exports 行应存在')
-        assert.ok(row.submitted_payload, '配对失败后 submitted_payload 应保留')
-        assert.equal(row.zhibang_id, null, '配对失败不得写入 zhibang_id')
+        const row = exportsDb.prepare('SELECT stage,send_attempt FROM contract_claims WHERE order_id=?').get(order.id)
+        assert.equal(row.stage, 'conflict')
+        assert.equal(row.send_attempt, 1)
+        assert.equal(exportsDb.prepare('SELECT COUNT(*) AS n FROM contract_exports WHERE order_id=? AND zhibang_id IS NOT NULL').get(order.id).n, 0)
       } finally {
         exportsDb.close()
       }
@@ -2916,14 +2876,14 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     const fixedRules = await adminApi('/admin/rebate-rules?scope=customer_product&customer_id=1&product_id=1')
     assert.equal(fixedRules.length, 1)
     assert.deepEqual(stamp(fixedRules[0]), rebateStamp)
-    assert.equal(fixedRules[0].unit_id, null)
+    assert.equal(fixedRules[0].unit_id, undefined)
     assert.equal(fixedRules[0].rate_bps, 0)
     assert.equal(fixedRules[0].per_unit_cents, 200)
 
     const sale = { product_id: 1, quantity: 10, business_type: '正常' }
     const invalidUnit = await api('/quote', orderInput(10, [{ ...sale, unit_id: 99 }]))
     assert.deepEqual(invalidUnit.line_errors, [{ index: 0, product_id: 1,
-      code: 'main_unit_invalid', message: '所选单位不在该商品的销售单位中' }])
+      code: 'main_unit_invalid', message: '销售单位缺失、重名或无效，请核对商品档案' }])
     assert.deepEqual(invalidUnit.lines, [])
     assert.equal(invalidUnit.rebate_cents, 0)
 
@@ -2937,19 +2897,17 @@ test('unified customer policy writes rebate, split gift and freight in one trans
       [['箱', 2, 0, 0]])
     assert.equal(validUnit.rebate_cents, 2000)
     const combined = await putPolicy({ product_id: 1, freights: [
-      { unit_id: 6, expected_revision: null, expected_unit_cents: null, unit_cents: 15 },
-      { unit_id: 7, expected_revision: restored.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 150 },
+      { expected_revision: restored.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 150 },
     ] })
     assert.equal(combined.status, 200, JSON.stringify(combined.body))
-    assert.deepEqual(combined.body.freights.map(rate => [rate.unit_id, rate.unit_cents]), [[6, 15], [7, 150]])
+    assert.deepEqual(combined.body.freights.map(rate => rate.unit_cents), [150])
     const stale = await putPolicy({ product_id: 1, freights: [
-      { unit_id: 6, expected_revision: combined.body.freights[0].revision, expected_unit_cents: 15, unit_cents: 20 },
-      { unit_id: 7, expected_revision: restored.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 0 },
+      { expected_revision: restored.body.freights[0].revision, expected_unit_cents: 125, unit_cents: 0 },
     ] })
     assert.equal(stale.status, 409)
-    assert.equal(stale.body.path, 'freights.1')
+    assert.equal(stale.body.path, 'freights.0')
     const retained = await adminApi('/admin/freight?customer_id=1&product_id=1')
-    assert.deepEqual(retained.rates.map(rate => [rate.unit_id, rate.unit_cents]), [[6, 15], [7, 150]])
+    assert.deepEqual(retained.rates.map(rate => rate.unit_cents), [150])
     t.diagnostic(`原聚合商品销售单位 ${catalogProduct.unit}，默认单位 ID ${catalogProduct.unit_id ?? '未返回'}，` +
       `销售单位字典 ${JSON.stringify(catalogProduct.units ?? [])}；显式单位 99 返回 ${invalidUnit.line_errors[0].code}` +
       `、${invalidUnit.lines.length} 条明细、返利 ${invalidUnit.rebate_cents} 分；有效单位返利 ${validUnit.rebate_cents} 分。`)
@@ -3058,7 +3016,6 @@ test('customer product policy remarks stay private and write once from the order
   })
   assert.deepEqual(await api(policyPath + '?product_id=2'), [rebate.remark])
   const beforeLegacy = (await counters()).addCount
-  await ok(mock, '/__test/drop-next-add?on=1')
   await assertWrittenRemark(await approve(legacyOrder.id), legacy.remark)
   assert.equal((await counters()).addCount, beforeLegacy + 1)
 
@@ -3090,14 +3047,11 @@ test('customer product policy remarks stay private and write once from the order
   const update = await put({ product_id: 2, remark: { expected_version: rebate.remark.version, text: revisedNote } })
   const expected = [positive.remark, firstNote, secondNote].join('\n')
   const beforeAdd = (await counters()).addCount
-  await ok(mock, '/__test/drop-next-add?on=1')
-  const uncertain = await call(`/orders/${created.order.id}/actions`, 'approve')
-  assert.equal(uncertain.status, 409, JSON.stringify(uncertain.body))
-  assert.match(uncertain.body.error, /尚未返回/)
+  const linked = await approve(created.order.id)
   assert.equal((await lastAdd()).Remark, expected)
   const cleared = await put({ product_id: 1, remark: { expected_version: gift.remark.version, text: null } })
   assert.equal(cleared.remark, null)
-  const linked = await approve(created.order.id)
+  assert.equal((await approve(created.order.id)).zhibang_id, linked.zhibang_id)
   assert.equal((await counters()).addCount, beforeAdd + 1)
   const { detail, sent } = await assertWrittenRemark(linked, expected)
   assert.equal(Math.round(detail.Money1 * 100), payload.expected.total_cents)

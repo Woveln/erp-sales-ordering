@@ -202,7 +202,7 @@ func EvaluateContractPreflight(profile ContractCapabilityProfile, intent FrozenI
 
 	decision.Allowed = true
 	decision.HoldStatus = ""
-	if completionEnabled(intent) {
+	if completionEnabled(intent) || intent.CrossCheck && intent.HasMappedDetailFields {
 		decision.AllowDetailWrite = true
 	} else if intent.HasSplitLines && profile.ExclusiveDetailWriteProof {
 		decision.AllowDetailWrite = true

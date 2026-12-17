@@ -378,6 +378,7 @@ type ObservedCell struct {
 }
 
 type ObservedRow struct {
+	InitialZeroPair    map[string]bool            `json:"initial_zero_pair,omitempty"`
 	SystemFreight      *initialFreightEvidence    `json:"system_freight,omitempty"`
 	OriginalFields     map[string]string          `json:"original_fields,omitempty"`
 	RowID              int64                      `json:"row_id"`

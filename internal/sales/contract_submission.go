@@ -19,9 +19,18 @@ func initialBinding(proof *initialFreightEvidence) string {
 	return proof.Binding
 }
 
+const rebateUnitKey = "sysIcusIInheritIdIidI4092"
+const rebateTotalKey = "sysIcusIInheritIdIidI4093"
+
 func fillableFreightCell(row ObservedRow, key string) bool {
 	cell, exists := row.CustomCells[key]
-	return exists && (cell.State == FieldStateBlank || key == freightTotalKey && cell.State == FieldStateZero && row.SystemFreight != nil && row.SystemFreight.Rows[row.RowID] == (initialFreightCell{Source: "system", Value: "0"}) && row.OriginalFields[key] == "0")
+	if !exists || cell.State != FieldStateZero {
+		return exists && cell.State == FieldStateBlank
+	}
+	if row.InitialZeroPair[key] {
+		return key == freightTotalKey && row.CustomCells[freightUnitKey].State == FieldStateBlank || key == rebateTotalKey && row.CustomCells[rebateUnitKey].State == FieldStateBlank
+	}
+	return key == freightTotalKey && row.SystemFreight != nil && row.SystemFreight.Rows[row.RowID] == (initialFreightCell{Source: "system", Value: "0"}) && row.OriginalFields[key] == "0"
 }
 
 func initialFromRows(rows []ObservedRow) *initialFreightEvidence {

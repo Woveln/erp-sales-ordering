@@ -166,6 +166,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   // 桥接专用明细列没有进 add（mock 会静默丢弃这些键，不能只看回读）。
   let lastContractAdd = null
   let lastDetailSave = null
+  let beforeSave = null
   let pendingDetail = null
   // 累计请求计数：最后一次报文/行数会掩盖重复调用，负例用例必须对计数做差。
   const counters = { addCount: 0, detailFieldsWriteCount: 0, detailReadCount: 0 }
@@ -280,7 +281,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     // 明细行单元格按 dbname 取当前值，让 Bridge 只 patch 传入列、其余列原样回传。
     page.contractlist.rows = items.map(line => columns.map(dbname => {
       if (dbname === BUSINESS_TYPE_COLUMN) return line.businessType ?? ''
-      if (BRIDGED_DETAIL_COLUMNS.includes(dbname)) return (line.detail ?? {})[dbname] ?? ''
+      if (BRIDGED_DETAIL_COLUMNS.includes(dbname)) return (line.detail ?? {})[dbname] ?? (['sysIcusIInheritIdIidI4091', 'sysIcusIInheritIdIidI4093'].includes(dbname) ? '0' : '')
       return {
         id: line.Id, ord: contract.id, title: line.ProductName, Order1: line.ProductCode,
         Unit: line.productUnitName, num1: line.Num, money1: line.Price, IsGift: '否',
@@ -484,6 +485,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         return rawReply('<ajaxscript>(app||parent.app).PopMessage("无法保存，系统检测到重复提交。")</ajaxscript>')
       }
       counters.detailFieldsWriteCount += 1
+      beforeSave = structuredClone(detailData(contract))
       lastDetailSave = legacyContractList(body).map(row => ({ id: row.id, ...Object.fromEntries(Object.entries(row).filter(([k]) => k.startsWith('sysIcus'))) }))
       for (const row of legacyContractList(body)) {
         const line = contract.items.find(item => String(item.Id) === String(row.id))
@@ -659,6 +661,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   }
   // e2e 测试钩子：返回最后一次 contract/add 收到的原始报文。
   handle.lastContractAdd = () => lastContractAdd
+  handle.beforeSave = () => beforeSave
   handle.lastDetailSave = () => lastDetailSave
   // e2e 测试钩子：预置后续新增合同的服务端人工明细列值（如人工 4637），
   // 用于核对 Bridge 补写其他列时网关表单与详情是否原样保留。
@@ -751,7 +754,7 @@ function serve() {
     // 与开单侧降级用例；GET 不带 on 时只读当前状态。
     if (req.method === 'GET' && url.pathname === '/__test/last-detail-save') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ rows: mock.lastDetailSave() }))
+      res.end(JSON.stringify({ rows: mock.lastDetailSave(), before: mock.beforeSave() }))
       return
     }
     if (req.method === 'GET' && url.pathname === '/__test/preset-detail') {

@@ -401,6 +401,7 @@ func (service *contractService) capabilityProfileFor(ctx context.Context, intent
 	profile.AttributionMode = AttributionNone
 	if intent.CrossCheck {
 		profile.AttributionMode = "success_cross_check"
+		profile.EvidenceSource = "fresh-contract-double-read/v1"
 		profile.AttributionProofRef = "mobile/tel/v1"
 		profile.ApprovalReadVerified = true
 		profile.ProtectedReadMapping = intent.MappingVersion
@@ -608,7 +609,7 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 		payload = maps.Clone(payload)
 		payload["CompanyId"] = customer.TrustedRemoteCustomerID
 	}
-	if service.canCrossCheck(customer) || creation != nil && creation.CompletionSchema == completionSubmissionSchema {
+	if creation != nil && creation.CompletionSchema == completionSubmissionSchema {
 		for index, line := range lines {
 			for key, value := range line.TargetFields {
 				if strings.HasPrefix(key, "sysIcusIInheritIdIidI") && key != contractBase {
@@ -636,7 +637,9 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("当前实例未验证新增合同行运费写入能力，已暂停新增")
 		}
 		for key, value := range map[string]string{freightUnitKey: contractCents(price), freightTotalKey: contractCents(total)} {
-			sentItems[index][key] = value
+			if !service.canCrossCheck(customer) {
+				sentItems[index][key] = value
+			}
 			lines[index].TargetFields[key] = value
 		}
 		payload["contractList"] = sentItems
@@ -1633,7 +1636,7 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 	}
 
 	if claim.DetailAttempt == 0 && !verifiedState.HasDetailLedger {
-		shouldAttemptDetailWrite := boundary.LeaseGeneration == 1 && preflight.AllowDetailWrite && (service.allowsDetailWrite() || completionEnabled(intent)) && service.warning == "" &&
+		shouldAttemptDetailWrite := boundary.LeaseGeneration == 1 && preflight.AllowDetailWrite && (service.allowsDetailWrite() || completionEnabled(intent) || intent.CrossCheck) && service.warning == "" &&
 			(hist == nil || !hist.Prior.Deny.BlockAllWrites)
 		if shouldAttemptDetailWrite && stageRank(verifiedState.LastCleanStage) < stageRank(StagePostPatch) {
 			prePatchObs, prePatchCommit, preErr := service.runDetailStage(ctx, user, intent, StagePrePatch, remoteOrd, &boundary, &hist)
