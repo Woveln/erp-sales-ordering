@@ -319,7 +319,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         .map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => {
         const row = {
           ...line,
-          Id: line.Id, Ord: contract.id,
+          Id: line.Id, Ord: products.find(product => product.code === line.ProductCode)?.id,
           InvoiceType: InvoiceTypeName, Type1: ProductType,
           Title: line.ProductName, Order1: line.ProductCode,
           // 智邦升级后 Unit 是单位 ID，单位名称在 UnitName。默认模式让 Unit 也保留名称，
