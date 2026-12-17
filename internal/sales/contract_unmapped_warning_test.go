@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,7 +20,7 @@ type unmappedPolicy struct {
 }
 
 func (policy unmappedPolicy) Resolve(_ context.Context, _ *sql.Tx, _ int64, _ string, refs []PolicyRef, _ string) (Policies, error) {
-	perUnit := int64(100)
+	perUnit := int64(86)
 	result := Policies{
 		Rebates: make([]map[int64]RebateHit, len(refs)),
 		Gifts:   make([][]GiftHit, len(refs)),
@@ -251,7 +252,16 @@ func storedUnmappedNotes(t *testing.T, env *shippingTestEnv, id string) []string
 
 func createUnmappedOrder(t *testing.T, env *shippingTestEnv, direct bool) string {
 	t.Helper()
-	input, err := env.preparedInput(shippingOwner(), shippingOrderInput(nil, "pickup"))
+	draft := shippingOrderInput(nil, "pickup")
+	draft.Items[0].Quantity = 4
+	env.catalog.detailOverride = func(detail Object) Object {
+		detail["Money1"] = "40.00"
+		return detail
+	}
+	env.catalog.addOverride = func(_ Object, detail Object) (Object, error) {
+		return Object{"Code": 200, "Data": env.catalog.detailOverride(detail)}, nil
+	}
+	input, err := env.preparedInput(shippingOwner(), draft)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,6 +286,40 @@ func createUnmappedOrder(t *testing.T, env *shippingTestEnv, direct bool) string
 	return id
 }
 
+func checkUnmappedDetail(t *testing.T, env *shippingTestEnv, id string, expected ...string) {
+	t.Helper()
+	for _, user := range []Identity{shippingOwner(), shippingFinance(), {Username: "sales"}, {CustomerID: 7}, {Username: "other", Token: "token"}} {
+		req := httptest.NewRequest(http.MethodGet, "/api/orders/"+id, nil)
+		req.SetPathValue("id", id)
+		writer := httptest.NewRecorder()
+		err := env.app.orderDetail(writer, req, user)
+		if user.Username == "other" {
+			if contractStatus(err) != 404 {
+				t.Fatalf("other staff access: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body struct {
+			Notes []string `json:"contract_write_notes"`
+		}
+		if err := json.Unmarshal(writer.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if user.Token == "" {
+			if body.Notes != nil || strings.Contains(writer.Body.String(), "未映射") || contractStatus(env.contract.preview(httptest.NewRecorder(), req, user)) != 403 {
+				t.Fatal("restricted viewer received contract information")
+			}
+			continue
+		}
+		if body.Notes == nil || !slices.Equal(body.Notes, expected) {
+			t.Fatalf("detail notes %v, want %v", body.Notes, expected)
+		}
+	}
+}
+
 func TestContractUnmappedWarningsPersistAndPreviewForBothEntries(t *testing.T) {
 	defaultFields := Object{"points": "Points", "business_type": contractBusiness}
 	minimalPolicy := Object{"rebate_amount": "!B__SysCusmf_1", "gift_summary": "!B__SysCusmf_2", "freight_amount": "!B__SysCusmf_3"}
@@ -285,12 +329,15 @@ func TestContractUnmappedWarningsPersistAndPreviewForBothEntries(t *testing.T) {
 	}{{"direct", true}, {"approval", false}} {
 		t.Run(entry.name+"/default", func(t *testing.T) {
 			env := wiringUnmappedEnv(t, defaultFields, Object{}, unmappedPolicy{rebate: true})
+			patches := 0
+			env.catalog.onPatch = func() { patches++ }
 			id := createUnmappedOrder(t, env, entry.direct)
+			checkUnmappedDetail(t, env, id, "智邦合同明细未映射单件返利与合计返利列")
 			var rebate, freight int64
 			if err := env.app.DB.QueryRow(`SELECT json_extract(snapshot,'$.lines[0].rebate_cents'),json_extract(snapshot,'$.lines[0].freight_cents') FROM orders WHERE id=?`, id).Scan(&rebate, &freight); err != nil {
 				t.Fatal(err)
 			}
-			if rebate == 0 || freight != 0 {
+			if rebate != 344 || freight != 0 {
 				t.Fatalf("fixture missing local policy values: rebate=%d freight=%d", rebate, freight)
 			}
 			stored := storedUnmappedNotes(t, env, id)
@@ -319,6 +366,10 @@ func TestContractUnmappedWarningsPersistAndPreviewForBothEntries(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			checkUnmappedDetail(t, env, id, "智邦合同明细未映射单件返利与合计返利列")
+			if len(shippingCatalogAdds(env)) != 1 || patches != 1 {
+				t.Fatalf("adds=%d patches=%d", len(shippingCatalogAdds(env)), patches)
+			}
 			if repeat := storedUnmappedNotes(t, env, id); len(repeat) != 1 {
 				t.Fatalf("repeat writes duplicated notes: %v", repeat)
 			}
@@ -346,6 +397,7 @@ func TestContractUnmappedWarningsPersistAndPreviewForBothEntries(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			checkUnmappedDetail(t, env, id, "智邦合同明细未映射单件返利与合计返利列", "智邦合同明细未映射单件运费与合计运费列")
 			if repeat := storedUnmappedNotes(t, env, id); len(repeat) != 2 {
 				t.Fatalf("repeat writes duplicated notes: %v", repeat)
 			}
@@ -363,6 +415,7 @@ func TestContractUnmappedWarningsMinimalPartialAndZero(t *testing.T) {
 			fields := Object{"business_type": contractBusiness, "rebate_unit": "R1", "freight_total": "F2"}
 			env := wiringUnmappedEnv(t, fields, minimalPolicy, unmappedPolicy{rebate: true, freight: true})
 			id := createUnmappedOrder(t, env, entry.direct)
+			checkUnmappedDetail(t, env, id, "智邦合同明细未映射合计返利列", "智邦合同明细未映射单件运费列")
 			stored := storedUnmappedNotes(t, env, id)
 			if len(stored) != 2 {
 				t.Fatalf("stored notes=%d %v", len(stored), stored)
@@ -381,6 +434,7 @@ func TestContractUnmappedWarningsMinimalPartialAndZero(t *testing.T) {
 		t.Run(entry.name+"/zero", func(t *testing.T) {
 			env := wiringUnmappedEnv(t, Object{"business_type": contractBusiness}, Object{}, shippingPolicyStub{})
 			id := createUnmappedOrder(t, env, entry.direct)
+			checkUnmappedDetail(t, env, id)
 			if stored := storedUnmappedNotes(t, env, id); len(stored) != 0 {
 				t.Fatalf("zero policy produced notes: %v", stored)
 			}

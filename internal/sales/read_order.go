@@ -226,6 +226,47 @@ func visibleOrderWithBusinessTypes(order Object, user Identity, normalBusinessTy
 		"returned_privilege_blocked": ReturnedPrivilegeBlocked(order, user, normalBusinessType, giftBusinessType),
 	}, nil
 }
+func (app *App) canReadContractNotes(order Object, user Identity) bool {
+	if !user.Staff() || (!user.Finance() && user.Username != order["created_by"]) {
+		return false
+	}
+	permissions := app.Public(user)
+	return permissions["can_lookup_contract"] == true || permissions["can_submit_contract"] == true
+}
+
+func (app *App) contractNotes(ctx context.Context, id string, summary bool) ([]string, error) {
+	rows, err := app.DB.QueryContext(ctx, `SELECT kind,detail FROM contract_write_notes WHERE order_id=? ORDER BY created_at,rowid`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	notes := []string{}
+	seen := map[string]bool{}
+	for rows.Next() {
+		var kind, text string
+		if err = rows.Scan(&kind, &text); err != nil {
+			return nil, err
+		}
+		if summary {
+			if kind != "detail_field" {
+				continue
+			}
+			title, _, _ := strings.Cut(text, "：")
+			switch strings.TrimPrefix(title, "智邦合同明细未映射") {
+			case "单件返利与合计返利列", "单件返利列", "合计返利列", "单件运费与合计运费列", "单件运费列", "合计运费列":
+				text = title
+			default:
+				continue
+			}
+		}
+		if !seen[text] {
+			notes = append(notes, text)
+			seen[text] = true
+		}
+	}
+	return notes, rows.Err()
+}
+
 func (app *App) orderDetail(writer http.ResponseWriter, req *http.Request, user Identity) error {
 	id := req.PathValue("id")
 	order, err := ReadOrder(req.Context(), app.DB, id, user)
@@ -254,6 +295,12 @@ func (app *App) orderDetail(writer http.ResponseWriter, req *http.Request, user 
 			return err
 		}
 		view["events"] = events
+		if order["state"] == "approved" && app.canReadContractNotes(order, user) {
+			view["contract_write_notes"], err = app.contractNotes(req.Context(), id, true)
+			if err != nil {
+				return err
+			}
+		}
 		if service, ok := app.Contract.(*contractService); ok {
 			if items := service.persistedUnwrittenItems(req.Context(), id); len(items) > 0 {
 				view["unwritten_items"] = unwrittenItemsObjects(items)

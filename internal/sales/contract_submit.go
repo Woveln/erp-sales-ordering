@@ -213,25 +213,16 @@ func (service *contractService) preview(writer http.ResponseWriter, req *http.Re
 	if err != nil {
 		return err
 	}
+	if err := Permitted(service.app.canReadContractNotes(order, user)); err != nil {
+		return err
+	}
 	snapshot := Obj(order["snapshot"])
 	payload, _, err := service.storedPayload(req.Context(), order)
 	if err != nil {
 		return err
 	}
-	rows, err := service.app.DB.QueryContext(req.Context(), "SELECT detail FROM contract_write_notes WHERE order_id=? ORDER BY created_at,rowid", order["id"])
+	notes, err := service.app.contractNotes(req.Context(), req.PathValue("id"), false)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	notes := []string{}
-	for rows.Next() {
-		var note string
-		if err = rows.Scan(&note); err != nil {
-			return err
-		}
-		notes = append(notes, note)
-	}
-	if err = rows.Err(); err != nil {
 		return err
 	}
 	if service.Enabled() && service.warning != "" && !slices.Contains(notes, service.warning) {
