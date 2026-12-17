@@ -18,9 +18,10 @@ const (
 )
 
 type contractTable struct {
-	columns []string
-	rows    [][]any
-	total   int64
+	columns  []string
+	rows     [][]any
+	total    int64
+	pageSize int
 }
 
 func contractStatus(err error) int {
@@ -218,7 +219,7 @@ func parseContractTableFromWire(wire Wire) (contractTable, error) {
 	return parseContractPage(wire, 0)
 }
 func parseContractPage(wire Wire, index int) (contractTable, error) {
-	result := contractTable{total: -1}
+	result := contractTable{total: -1, pageSize: 50}
 	doc := wire.Parsed
 	if doc == nil {
 		return result, Fail(502, "智邦合同列表响应报文无效")
@@ -331,7 +332,21 @@ func parseContractPage(wire Wire, index int) (contractTable, error) {
 			hasTotal = true
 		}
 		if index > 0 {
-			for field, want := range map[string]int64{"pageindex": int64(index), "pagesize": 50, "pagecount": (result.total + 49) / 50} {
+			// 智邦可能将请求的 50 条限制为每页 20 条。
+			size := int64(result.pageSize)
+			if raw, found := pageObj["pagesize"]; found {
+				actual, valid := contractInteger(raw)
+				if !valid || (actual != 20 && actual != 50) {
+					return result, Fail(502, "智邦合同分页大小异常")
+				}
+				size = actual
+				result.pageSize = int(size)
+			}
+			pages := result.total / size
+			if result.total%size > 0 {
+				pages++
+			}
+			for field, want := range map[string]int64{"pageindex": int64(index), "pagecount": pages} {
 				if raw, found := pageObj[field]; found {
 					actual, valid := contractInteger(raw)
 					if !valid || actual != want {
@@ -414,9 +429,9 @@ func (service *contractService) lookupContractPages(ctx context.Context, token, 
 			}
 		}
 	}
-	if table.total > 50 || len(table.rows) > 50 {
+	if table.total > int64(table.pageSize) || len(table.rows) > table.pageSize {
 		res.Status, res.Detail = LookupIncompletePagination, "智邦合同列表分页不完整"
-		if table.total > 5000 || len(table.rows) != 50 {
+		if table.total > 5000 || len(table.rows) != table.pageSize {
 			return res, wire, nil
 		}
 		digests := []string{wire.RawDigest}
@@ -427,7 +442,7 @@ func (service *contractService) lookupContractPages(ctx context.Context, token, 
 				return res, next, problem
 			}
 			part, problem := parseContractPage(next, page)
-			if problem != nil || part.total != table.total || !slices.Equal(part.columns, table.columns) || len(part.rows) != min(50, int(table.total)-len(table.rows)) {
+			if problem != nil || part.pageSize != table.pageSize || part.total != table.total || !slices.Equal(part.columns, table.columns) || len(part.rows) != min(table.pageSize, int(table.total)-len(table.rows)) {
 				return res, next, problem
 			}
 			table.rows = append(table.rows, part.rows...)

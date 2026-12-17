@@ -20,7 +20,7 @@ const PREVIEW_KEYS = ['business_type', 'rebate_unit_cents', 'rebate_total_cents'
   'freight_unit_cents', 'freight_total_cents', 'contract_unit_name', 'contract_quantity',
   'contract_price_cents', 'contract_amount_cents']
 
-// 0 元是合法输入：样品可以 0 元，样品不是赠品；正常/促销行由后端校验拒绝。
+// 0 元是合法输入：仅正常销售行要求正价。
 const parsePriceCents = text => {
   const raw = String(text).trim()
   if (raw === '') return null
@@ -133,7 +133,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
       setRuleFreightQuantity(null)
       setRuleFreightKnown(false)
       setRuleFreightSource(null)
-      // 0 元不再自动切业务类型：样品可 0 元，正常/促销 0 元由确认/后端给出可读错误。
+      // 0 元不再自动切业务类型：正常销售行在确认时校验正价。
       setPrice(cents == null ? '' : (cents / 100).toFixed(2))
     }).catch(err => { if (active) setError(err.message) })
     return () => { active = false }
@@ -305,7 +305,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
     const guard = confirmLineGuard({ product, gift, businessType, canManual, quantity: quantityValue, priceCents,
       freightState, needsTerms, reason,
       warehouse, storage_location: storageLocation, outbound_method: outboundMethod,
-      giftBusinessType: giftType })
+      normalBusinessType: normalType })
     if (!guard.ok) {
       setError(guard.error)
       if (guard.focus === 'freight') freightRef.current?.focus()
@@ -353,7 +353,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
           <small className={typeNotice.tone === 'error' ? 'field-warning' : undefined}
             role={typeNotice.tone === 'error' ? 'alert' : 'status'}>
             {typeNotice.text || (gift ? `${giftType}按 items 赠品行提交：成交价 0、不计返利，运费按赠品商品规则` :
-              `选「${giftType}」按搭赠提交；样品可为 0 元；正常/促销行成交价需大于 0`)}
+              `选「${giftType}」按搭赠提交；仅「${normalType}」成交价需大于 0`)}
           </small>
         </label>}
         <label>销售单位<select value={shownUnitId} disabled={disabled || !product || gift} onChange={event => selectUnit(event.target.value)}>
@@ -372,7 +372,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
           onChange={event => changePrice(event.target.value)} />
           <small>
             {gift ? '搭赠只计数量与运费，单价与返利不写合同'
-              : canManual ? '可手改；0 元仅样品可提交，正常/促销需大于 0；与该行试算默认价不同会作为手工调价'
+              : canManual ? '可手改；除正常销售外，成交单价可为 0 元；与该行试算默认价不同会作为手工调价'
                 : '当前账号无手工调价权限，按客户价成交'}
           </small>
         </label>

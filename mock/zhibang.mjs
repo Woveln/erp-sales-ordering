@@ -600,7 +600,11 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         (!scoped || c.customerKey > 0 && c.customerKey === integer(filters.get('ord'))) && c.title.includes(titleFilter) &&
         c.number.includes(number) && matches(search, c.number, c.customer, c.title))
         .map(c => [c.id, c.number, c.customer, c.title])
-      return reply(200, table(['ord', 'htbh', 'CompanyName', 'Title'], rows, filters))
+      // 智邦移动端限制每页 20 条，空表没有列定义。
+      const result = table(rows.length ? ['ord', 'htbh', 'CompanyName', 'Title'] : [], rows,
+        new Map(filters).set('pagesize', '20'))
+      result.body.source.table.page.pagecount = Math.ceil(rows.length / 20)
+      return reply(200, result)
     }
 
     if (!sessions.has(token)) return reply(200, { Code: 400, Msg: 'Invalid mock ZBAPI-Token' })
@@ -844,6 +848,7 @@ function serve() {
       result.body.body.source.table.rows = []
       result.body.body.source.table.cols = []
       result.body.body.source.table.page.recordcount = 0
+      result.body.body.source.table.page.pagecount = 0
     }
     if (result.raw !== undefined) {
       res.writeHead(result.status, {

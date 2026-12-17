@@ -289,6 +289,7 @@ type FrozenLineIntent struct {
 	RuleSource         string            `json:"rule_source,omitempty"`
 	LineOrigin         string            `json:"line_origin,omitempty"`
 	IsSplit            bool              `json:"is_split,omitempty"`
+	NormalBusinessType string            `json:"normal_business_type,omitempty"`
 	TargetBusinessType string            `json:"target_business_type,omitempty"`
 	TargetFields       map[string]string `json:"target_fields,omitempty"`
 }

@@ -981,16 +981,16 @@ export function freightInputState({ ruleUnitCents = null, ruleTotalCents = null,
  */
 export function confirmLineGuard({ product = null, gift = false, businessType = '', canManual = false,
   quantity = null, priceCents = null, freightState = null, needsTerms = false, reason = '',
-  warehouse = '', storage_location = '', outbound_method = '', giftBusinessType } = {}) {
-  const { giftType } = resolveBusinessTypeConfig({ giftBusinessType })
+  warehouse = '', storage_location = '', outbound_method = '', normalBusinessType } = {}) {
+  const { normalType } = resolveBusinessTypeConfig({ normalBusinessType })
   if (!product) return { ok: false, error: '请先选择商品', focus: null }
   if (!Number.isInteger(quantity) || quantity < 1) return { ok: false, error: '数量必须是大于 0 的整数', focus: 'quantity' }
   if (gift && !canManual) return { ok: false, error: '当前账号没有手工赠送权限', focus: null }
   if (canManual && !gift && priceCents == null) {
-    return { ok: false, error: '请填写成交单价；0 元仅样品可提交', focus: 'price' }
+    return { ok: false, error: '请填写成交单价', focus: 'price' }
   }
-  if (!gift && priceCents === 0 && String(businessType).trim() !== '样品') {
-    return { ok: false, error: '正常/促销行成交价需大于 0；如需 0 元请选择业务类型「样品」或「' + giftType + '」',
+  if (!gift && priceCents === 0 && (String(businessType ?? '').trim() || normalType) === normalType) {
+    return { ok: false, error: '正常销售行成交价需大于 0',
       focus: 'price' }
   }
   if (!gift && freightState?.invalid) {

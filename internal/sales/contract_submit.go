@@ -571,6 +571,7 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 			}
 		}
 		if table.BusinessTypeKey != "" {
+			lineIntent.NormalBusinessType, _ = service.BusinessTypes()
 			lineIntent.TargetBusinessType = service.business(snapLine)
 			lineIntent.TargetFields[table.BusinessTypeKey] = lineIntent.TargetBusinessType
 		}
