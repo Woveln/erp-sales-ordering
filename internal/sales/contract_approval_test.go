@@ -144,6 +144,7 @@ func TestApprovalRestart(t *testing.T) {
 	for _, entry := range []string{"direct", "finance", "approved"} {
 		for _, mode := range modes {
 			t.Run(entry+"/"+mode, func(t *testing.T) {
+				t.Parallel()
 				fields := Object{"business_type": contractBusiness, "discount_policy": contractDiscount, "logistics_company": "sysIcusIInheritIdIidI4023"}
 				var policy PolicyService = wiringSplitPolicy{}
 				selection, method := shippingSelectionFixture(), "delivery"

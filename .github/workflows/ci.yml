@@ -89,6 +89,13 @@ jobs:
           path: ~/go/pkg/mod/cache/download
           key: go-mod-linux-amd64-v1-${{ hashFiles('.go-version', 'scripts/toolchain.env', 'go.mod', 'go.sum') }}
 
+      - uses: actions/cache/restore@v4
+        id: go-cache
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('.go-version', 'scripts/toolchain.env', 'go.mod', 'go.sum') }}
+          restore-keys: go-build-${{ runner.os }}-${{ runner.arch }}-v1-
+
       - name: 安装固定 musl 工具链并校验摘要
         run: |
           set -euo pipefail
@@ -169,6 +176,12 @@ jobs:
         with:
           path: ~/.npm
           key: ${{ steps.npm.outputs.cache-primary-key }}
+
+      - uses: actions/cache/save@v4
+        if: success() && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
   image:
     name: docker image

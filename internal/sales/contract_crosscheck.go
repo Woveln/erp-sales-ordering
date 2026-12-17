@@ -50,7 +50,7 @@ func (service *contractService) canCrossCheck(customer FrozenCustomerIdentity) b
 		return false
 	}
 	catalog, ok := service.app.Catalog.(*catalogService)
-	return ok && catalog.ContractOriginOK() && catalog.bearer != "" && service.claimInstance() != "unknown"
+	return ok && catalog.ContractOriginOK() && service.claimInstance() != "unknown"
 }
 
 func explicitCreateSuccess(wire Wire, intent FrozenIntent) bool {

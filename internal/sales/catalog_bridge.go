@@ -26,6 +26,7 @@ type catalogService struct {
 	app                   *App
 	client                *http.Client
 	origin, bearer        string
+	shippingListToken     string
 	fields                map[string]string
 	ttl, timeout, backoff time.Duration
 	settings              sync.RWMutex
@@ -849,8 +850,17 @@ func (service *catalogService) ReadEnvelope(ctx context.Context, endpoint Contra
 	if endpoint.Token != "" {
 		req.Header.Set("ZBAPI-Token", endpoint.Token)
 	}
-	if service.bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+service.bearer)
+	bearer := service.bearer
+	if endpoint.Kind == ContractEndpointShippingList && service.shippingListToken != "" {
+		id, ok := strings.CutPrefix(endpoint.Path, "/v1/customers/")
+		id, suffix := strings.CutSuffix(id, "/shipping-addresses")
+		if endpoint.Method != http.MethodGet || !ok || !suffix || !shippingCanonicalUint(id) {
+			return finish(TransportOutcomeUnavailable, catalogUnavailable())
+		}
+		bearer = service.shippingListToken
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 
 	submission := strings.HasSuffix(endpoint.Path, "/detail-submissions") || strings.HasSuffix(endpoint.Path, "/completion-submissions")
