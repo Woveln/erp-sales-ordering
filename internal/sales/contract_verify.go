@@ -788,7 +788,6 @@ func verifyHeaderAgainstIntent(stage EvaluateStage, intent FrozenIntent, doc Obj
 		}
 	}
 
-	// Customer name MUST be verified on detail stages; on receipt verified if present.
 	wantCustomer := strings.TrimSpace(cmp.Or(intent.Customer.CustomerName, intent.Header.CompanyName))
 	compName, compNameSt, compNameErr := readAliasTextStrict(doc, "CompanyName")
 	ident.CompanyName = compName
@@ -800,7 +799,8 @@ func verifyHeaderAgainstIntent(stage EvaluateStage, intent FrozenIntent, doc Obj
 			addBlock("header_customer_name_mismatch", "CompanyName", "合同新增回执客户名称与订单不一致")
 		}
 	} else {
-		if compNameSt != FieldStateValid || compName != wantCustomer {
+		verifiedMissing := compNameSt == FieldStateMissing && intent.DetailProductOrd && intent.Creation == nil && intent.CrossCheck && intent.Customer.RemoteCustomerIDVerified && intent.detailProof.valid(intent) && intent.detailProof.Ord == expectedOrd && storeDigestValid(intent.AddRequestDigest) && doc["Htid"] == intent.OrderNumber
+		if !verifiedMissing && (compNameSt != FieldStateValid || compName != wantCustomer) {
 			addBlock("header_customer_name_mismatch", "CompanyName", "智邦合同客户名称与订单不一致")
 		}
 	}

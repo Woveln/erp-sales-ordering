@@ -13,6 +13,7 @@ type approvalSignals struct {
 	Digest       string
 	Absent       bool   `json:",omitempty"`
 	Malformed    bool   `json:",omitempty"`
+	Issue        string `json:",omitempty"`
 	Pending      bool   `json:",omitempty"`
 	Clear        bool   `json:",omitempty"`
 	Reviewer     bool   `json:",omitempty"`
@@ -72,11 +73,18 @@ func (signals *approvalSignals) veto() bool {
 	return signals != nil && signals.Verdict != "checked" && signals.Verdict != "absent"
 }
 
-func (signals *approvalSignals) message(value any) {
+func (signals *approvalSignals) reject(issue string) {
+	signals.Malformed = true
+	if signals.Issue == "" || issue < signals.Issue {
+		signals.Issue = issue
+	}
+}
+
+func (signals *approvalSignals) message(value any, path string) {
 	switch value {
 	case "", "ok", "OK", "操作成功", "无需审批", "审批流程说明", "Mock contract stored":
 	default:
-		signals.Malformed = true
+		signals.reject(path + "Msg:unrecognized")
 	}
 }
 func signalObject(value any) Object {
@@ -97,8 +105,12 @@ type signalWalk struct {
 
 func (walk *signalWalk) control(doc Object, path string, bit uint32) {
 	signals := walk.proof
+	prefix := "root."
+	if path != "" {
+		prefix += path + "."
+	}
 	if doc == nil || walk.remaining <= 0 {
-		signals.Malformed = true
+		signals.reject(prefix + "invalid_object")
 		return
 	}
 	walk.remaining--
@@ -130,37 +142,37 @@ func (walk *signalWalk) control(doc Object, path string, bit uint32) {
 		case "待审批":
 			signals.Pending = true
 		default:
-			signals.Malformed = true
+			signals.reject(prefix + "SpStatus:unknown")
 		}
 	}
 	if raw, ok := doc["CurSp"]; ok && raw != nil {
 		text, valid := raw.(string)
 		if !valid {
-			signals.Malformed = true
+			signals.reject(prefix + "CurSp:type")
 		} else if strings.TrimSpace(text) != "" {
 			signals.Reviewer = true
 			if doc["SpStatus"] != "待审批" {
-				signals.Malformed = true
+				signals.reject(prefix + "CurSp:conflict")
 			}
 		}
 	}
 	for key := range doc {
 		for _, reserved := range []string{"SpStatus", "CurSp", "Msg", "Code", "Data", "ok", "error", "saved", "report"} {
 			if strings.EqualFold(strings.TrimSpace(key), reserved) && key != reserved {
-				signals.Malformed = true
+				signals.reject(prefix + reserved + ":alias")
 			}
 		}
 		switch key {
 		case "error", "saved", "report", "ok":
-			signals.Malformed = true
+			signals.reject(prefix + key + ":unexpected")
 		case "Data":
 			if path != "" {
-				signals.Malformed = true
+				signals.reject(prefix + "Data:nested")
 			} else if signals.Endpoint != ContractEndpointAdd || doc[key] != nil {
 				walk.control(signalObject(doc[key]), key, 2)
 			}
 		case "Msg":
-			signals.message(doc[key])
+			signals.message(doc[key], prefix)
 		}
 	}
 }
@@ -171,20 +183,20 @@ func extractApprovalSignals(wire Wire, phase string) (Object, *approvalSignals) 
 	if len(wire.Raw) > 0 {
 		decoded, err := decodeStrictEnvelopeJSONObject(wire.Raw)
 		if err != nil || wire.RawDigest != "" && contractSHA256Hex(wire.Raw) != wire.RawDigest || root != nil && storeHash(decoded) != storeHash(root) {
-			signals.Malformed = true
+			signals.reject("envelope:decode_or_digest")
 		}
 		root = decoded
 		if wire.NestedParsed != nil {
 			nested, nestedErr := validateContractNestedJSON(wire.Endpoint, root)
 			if nestedErr != nil || storeHash(nested) != storeHash(wire.NestedParsed) {
-				signals.Malformed = true
+				signals.reject("nested:decode_or_digest")
 			}
 		}
 	} else if root == nil {
 		signals.Absent = true
 	}
 	if wire.Truncated {
-		signals.Malformed = true
+		signals.reject("envelope:truncated")
 	}
 	walk := signalWalk{signals, 4096}
 	if root != nil {
@@ -217,6 +229,10 @@ func extractApprovalSignals(wire Wire, phase string) (Object, *approvalSignals) 
 				len(wire.Raw) > 0 && wire.RawDigest != "" && !signals.Malformed && exactKeys(root, "Code", "Msg", "Data") &&
 				exactContractNumber(root["Code"], 200) && root["Data"] == nil && (root["Msg"] == "保存成功" || root["Msg"] == "成功") {
 				walk.control(Object{"Code": root["Code"], "Data": nil}, "", 1)
+			} else if _, object := root["Data"].(Object); object && phase != string(StageReceipt) && wire.Endpoint == ContractEndpointDetail && wire.Method == "POST" && wire.HTTP == 200 && wire.TransportOutcome == TransportOutcomeOK &&
+				len(wire.Raw) > 0 && wire.RawDigest != "" && !wire.Truncated && !signals.Malformed && exactKeys(root, "Code", "Msg", "Data") &&
+				exactContractNumber(root["Code"], 200) && root["Msg"] == "成功" {
+				walk.control(Object{"Code": root["Code"], "Data": root["Data"]}, "", 1)
 			} else {
 				walk.control(root, "", 1)
 			}

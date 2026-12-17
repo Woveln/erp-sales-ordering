@@ -1027,6 +1027,12 @@ func (service *contractService) CommitObservation(ctx context.Context, req Commi
 				if row.ParentOrd != 0 && row.ParentOrd != parsePositiveOrd(claim.CandidateOrd) {
 					frozen = true
 				}
+				if journal.Intent.DetailProductOrd {
+					index := row.SnapshotIndex
+					if index < 0 || index >= len(journal.Intent.Lines) || row.RemoteProductID <= 0 || row.RemoteProductID != journal.Intent.Lines[index].ProductID {
+						frozen = true
+					}
+				}
 				if claim.DetailAttempt > 0 {
 					for key, target := range Obj(claim.EffectiveSend[formatPositiveOrd(row.RowID)]) {
 						cell := row.CustomCells[key]

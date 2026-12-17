@@ -1003,7 +1003,6 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 		addBlock("row_id_missing", "Id", "智邦合同明细缺少有效正整数行 ID")
 	}
 
-	// Row parent Ord/ord.
 	expectedOrd := intent.ExpectedRemoteOrd
 	if expectedOrd <= 0 {
 		expectedOrd = intent.CandidateOrd
@@ -1012,15 +1011,23 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 		expectedOrd = headerOrd
 	}
 	parentOrd, parentSt, parentErr := readAliasPositiveID(row, "Ord", "ord")
-	obs.ParentOrd = parentOrd
-	obs.ParentOrdState = parentSt
-	obs.NativePresence["parent_ord"] = parentSt
-	if parentErr != "" {
-		addBlock("row_parent_ord_invalid", "Ord", "智邦合同明细父合同 Ord 异常："+parentErr)
-	} else if parentSt == FieldStateValid && expectedOrd > 0 && parentOrd != expectedOrd {
-		addBlock("row_parent_ord_mismatch", "Ord", fmt.Sprintf("智邦合同明细行 %d 父合同 Ord(%d) 与目标合同(%d) 不一致", obs.RowID, parentOrd, expectedOrd))
-	}
+	if stage != StageReceipt && intent.DetailProductOrd && intent.CrossCheck && intent.Creation == nil {
+		obs.NativePresence["product_ord"] = parentSt
+		obs.RemoteProductID = parentOrd
+		if parentErr != "" || parentSt != FieldStateValid {
+			addBlock("row_product_ord_invalid", "Ord", "智邦合同明细缺少有效商品 Ord 或别名冲突")
+		}
+	} else {
+		obs.ParentOrd = parentOrd
+		obs.ParentOrdState = parentSt
+		obs.NativePresence["parent_ord"] = parentSt
+		if parentErr != "" {
+			addBlock("row_parent_ord_invalid", "Ord", "智邦合同明细父合同 Ord 异常："+parentErr)
+		} else if parentSt == FieldStateValid && expectedOrd > 0 && parentOrd != expectedOrd {
+			addBlock("row_parent_ord_mismatch", "Ord", fmt.Sprintf("智邦合同明细行 %d 父合同 Ord(%d) 与目标合同(%d) 不一致", obs.RowID, parentOrd, expectedOrd))
+		}
 
+	}
 	// Product code (strict text, preserves leading zeros).
 	code, codeSt, codeErr := readAliasTextStrict(row, "Order1", "ProductCode")
 	obs.Code = code
@@ -1207,6 +1214,17 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 	}
 
 	// Row amount columns: endpoint-isolated semantics; reject unknown or cross-endpoint semantics.
+	_, hasNet := row["money1"]
+	_, hasTaxed := row["moneyAfterTax"]
+	paired := stage != StageReceipt && intent.ordinaryDetail() && hasNet && hasTaxed && intent.Header.DiscountCents == 0 && discSt == FieldStateZero && obs.PriceCents > 0 && obs.QuantityHundredths%100*(obs.PriceCents%100)%100 == 0
+	if paired {
+		if before, present := row["priceAfterTaxPre"]; present {
+			price, state := parseExactFixed(before, 2)
+			if state != FieldStateValid || price != obs.PriceCents {
+				addBlock("row_price_before_mismatch", "priceAfterTaxPre", "无优惠明细折前单价与成交单价不一致")
+			}
+		}
+	}
 	checkedAmountKeys := map[string]bool{}
 	amountKeys := make([]string, 0, len(knownDetailRowAmountKeys)+len(intent.FieldTable.RowAmountSemantics))
 	for _, k := range knownDetailRowAmountKeys {
@@ -1228,6 +1246,14 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 			continue
 		}
 		sem := intent.FieldTable.RowAmountSemantics[key]
+		if paired && sem == "" {
+			switch key {
+			case "money1":
+				sem = AmountSemanticsDetailRowNet
+			case "moneyAfterTax":
+				sem = AmountSemanticsDetailRowTaxed
+			}
+		}
 		if sem == "" || sem == AmountSemanticsUnknown {
 			obs.Amounts[key] = ObservedAmount{
 				Key:       key,
@@ -1307,6 +1333,9 @@ func rowMatchesLineStrict(obsRow ObservedRow, line FrozenLineIntent, table Endpo
 }
 
 func rowMatchesStableFields(obsRow ObservedRow, line FrozenLineIntent, table EndpointFieldTable) (bool, string) {
+	if obsRow.RemoteProductID != 0 && obsRow.RemoteProductID != line.ProductID {
+		return false, "商品 Ord 与订单商品 ID 不匹配"
+	}
 	if obsRow.Code != line.Code {
 		return false, fmt.Sprintf("商品编号不匹配（期望 %q，实际 %q）", line.Code, obsRow.Code)
 	}
@@ -1470,7 +1499,7 @@ func homogeneousSplitPair(intent FrozenIntent, a, b FrozenLineIntent) bool {
 }
 
 func observedRowsInterchangeable(a, b ObservedRow, deny WriteDeny, locked map[int64]map[string]string) bool {
-	if a.ParentOrd != b.ParentOrd ||
+	if a.RemoteProductID != b.RemoteProductID || a.ParentOrd != b.ParentOrd ||
 		a.ParentOrdState != b.ParentOrdState ||
 		a.Code != b.Code ||
 		a.Name != b.Name ||
@@ -1581,6 +1610,9 @@ func compareNativeRowAgainstBaseline(current, baseline ObservedRow) []string {
 	var drifts []string
 	addDrift := func(msg string) {
 		drifts = append(drifts, fmt.Sprintf("行 %d %s", current.RowID, msg))
+	}
+	if current.RemoteProductID != baseline.RemoteProductID {
+		addDrift("商品 Ord 漂移")
 	}
 	if current.ParentOrdState != baseline.ParentOrdState || current.ParentOrd != baseline.ParentOrd {
 		addDrift(fmt.Sprintf("父合同 Ord 漂移（%s/%d → %s/%d）", baseline.ParentOrdState, baseline.ParentOrd, current.ParentOrdState, current.ParentOrd))

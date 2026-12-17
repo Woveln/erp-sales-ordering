@@ -706,8 +706,10 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 	if attempt <= 0 {
 		attempt = 1
 	}
+	crossCheck := service.canCrossCheck(customer) && !shippingIntent.Selected
 	intent := FrozenIntent{
-		CrossCheck:            service.canCrossCheck(customer) && !shippingIntent.Selected,
+		CrossCheck:            crossCheck,
+		DetailProductOrd:      crossCheck && creation == nil,
 		Creation:              creation,
 		ProtocolVersion:       2,
 		Instance:              service.claimInstance(),
@@ -972,6 +974,30 @@ func (service *contractService) freezeClaimConflict(ctx context.Context, boundar
 	}
 }
 
+func (service *contractService) readVerifiedDetail(ctx context.Context, token string, intent FrozenIntent, stage EvaluateStage, remoteOrd int64, history *contractHistoryState) (Wire, Observation, contractHistoryState, error) {
+	wire, err := service.ReadContractDetailEnvelope(ctx, token, intent.OrderID, remoteOrd)
+	intent.detailProof = nil
+	check := intent.CrossCheck && err == nil && wire.TransportOutcome == TransportOutcomeOK
+	if check {
+		proof, problem := service.crossCheck(ctx, intent, remoteOrd)
+		doc := Obj(wire.Parsed["Data"])
+		if problem == nil && proof.valid(intent) && proof.Ord == remoteOrd && doc["Htid"] == intent.OrderNumber && creationAliases(doc, intent, remoteOrd) && creationAliases(wire.Parsed, intent, remoteOrd) && wire.Endpoint == ContractEndpointDetail && wire.RequestDigest == service.detailRequestDigest(remoteOrd) {
+			intent.detailProof = proof
+		}
+	}
+	obs, next := EvaluateContractWithVerifiedHistory(intent, stage, wire, history)
+	if check {
+		if intent.detailProof == nil {
+			obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "contract_identity_mismatch", FatalFreeze: true, Message: "合同查号与客户证据不一致"})
+		} else {
+			obs.Identity.LookupProof = intent.detailProof
+		}
+		obs.Digest = ComputeObservationDigest(obs)
+		obs, next = applyContractHistoryTransition(intent, history, obs, nil)
+	}
+	return wire, obs, next, err
+}
+
 func (service *contractService) runDetailStage(
 	ctx context.Context,
 	user Identity,
@@ -995,18 +1021,7 @@ func (service *contractService) runDetailStage(
 	}
 	*boundary = beginReceipt.Boundary
 
-	wire, wireErr := service.ReadContractDetailEnvelope(ctx, user.Token, intent.OrderID, remoteOrd)
-	obs, nextHist := EvaluateContractWithVerifiedHistory(intent, stage, wire, *hist)
-	if intent.CrossCheck && wireErr == nil && wire.TransportOutcome == TransportOutcomeOK {
-		proof, problem := service.crossCheck(ctx, intent, remoteOrd)
-		if problem != nil || Obj(wire.Parsed["Data"])["Htid"] != intent.OrderNumber || !creationAliases(Obj(wire.Parsed["Data"]), intent, remoteOrd) {
-			obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "contract_identity_mismatch", FatalFreeze: true, Message: "合同查号与客户证据不一致"})
-		} else {
-			obs.Identity.LookupProof = proof
-		}
-		obs.Digest = ComputeObservationDigest(obs)
-		obs, nextHist = applyContractHistoryTransition(intent, *hist, obs, nil)
-	}
+	wire, obs, nextHist, wireErr := service.readVerifiedDetail(ctx, user.Token, intent, stage, remoteOrd, *hist)
 	freeze := RequiresFreezeForObservation(obs)
 	conflictReason, conflictDetail := "", ""
 	for _, blocker := range obs.Blockers {
