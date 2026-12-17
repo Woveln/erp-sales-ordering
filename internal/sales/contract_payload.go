@@ -264,6 +264,9 @@ func (service *contractService) Validate(ctx context.Context, snapshot Object, r
 		return Bad("本单票据类型和税率不在智邦配置中，请重新选择")
 	}
 	for _, field := range contractHeaders {
+		if snapshot["after_add_shipping"] != nil && (field.key == "recipient" || field.key == "recipient_phone") {
+			continue
+		}
 		if contractTrim(header[field.key]) != "" && service.headers[field.key] == nil {
 			return Bad("智邦合同尚未映射" + field.label + "字段")
 		}
