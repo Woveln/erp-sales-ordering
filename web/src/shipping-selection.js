@@ -595,7 +595,7 @@ export function shippingStatusMeta(view, { staff = false, lookup = null } = {}) 
       return {
         recognized: true, status, label: '合同已创建，收货地址待核对',
         detail: staff
-          ? pendingVerificationDetail(rawReason)
+          ? (reason === 'manual_address' ? '请读取合同收货地址核对。结果未确认时不要重复提交。' : pendingVerificationDetail(rawReason))
           : '订单已创建，收货信息待核对；请保留订单号并联系业务员，无需重复下单。',
         tone: 'warning', reason, canReconcile,
       }
@@ -613,7 +613,7 @@ export function shippingStatusMeta(view, { staff = false, lookup = null } = {}) 
       return {
         recognized: true, status, label: '收货地址冲突，请人工核对',
         detail: staff
-          ? conflictDetail(rawReason)
+          ? (reason === 'manual_address' ? '请重新读取合同收货地址，核对现址后重新选择并确认。' : conflictDetail(rawReason))
           : '收货信息需人工核对；请保留订单号并联系业务员，无需重复下单。',
         tone: 'error', reason, canReconcile,
       }

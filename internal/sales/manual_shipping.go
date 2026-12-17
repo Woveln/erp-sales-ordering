@@ -103,10 +103,15 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 	if pendingID != "" && !writing {
 		view["pending"] = true
 		if digest(current.Fields) == pendingDigest {
-			if _, err = app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET state='verified' WHERE confirmation_id=? AND state='pending'`, pendingID); err != nil {
+			if _, err = app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET state='verified',verified_digest=target_digest,conflicted=0 WHERE confirmation_id=? AND state='pending'`, pendingID); err != nil {
 				return err
 			}
 			view["pending"], view["verified"] = false, true
+		}
+	}
+	if !writing && pendingID == "" {
+		if _, err := app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET conflicted=1 WHERE order_id=? AND state!='pending' AND verified_digest<>?`, id, digest(current.Fields)); err != nil {
+			return err
 		}
 	}
 	if !writable {
@@ -115,17 +120,29 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		}
 		return nil
 	}
+	changed := func(message string) error {
+		if automatic {
+			_, err = app.DB.ExecContext(ctx, `INSERT INTO manual_shipping_attempts(confirmation_id,order_id,operator,target_digest,state,conflicted) VALUES(?,?,?,?,'conflict',1) ON CONFLICT(order_id) DO NOTHING`, UUID(), id, user.Username, digest(current.Fields))
+		} else {
+			_, err = app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET state='conflict',conflicted=1 WHERE order_id=? AND confirmation_id=? AND operator=? AND state='ready'`, id, input.Confirmation, user.Username)
+		}
+		if err != nil {
+			return err
+		}
+		return Conflict(message)
+	}
 	var frozen shippingFiveFields
 	if automatic {
 		selection, fields, localID, present, err := decodeFrozenShipping(Object{"shipping_address": snapshot["after_add_shipping"]})
-		if err != nil || !present || localID != customerID || current.Fields.completed() {
-			return Conflict("合同已有收货信息或选址已失效，请核对")
+		if err != nil || !present || localID != customerID || current.Fields.completed() && !shippingFiveEqual(current.Fields, fields) {
+			return changed("合同已有收货信息或选址已失效，请核对")
 		}
 		frozen = fields
-		input = &manualShippingInput{Confirmation: UUID(), Revision: current.AddressRevision, Replace: new(bool), ContractVersion: current.ContractVersion, AddressID: selection.AddressID, AddressVersion: selection.AddressVersion}
+		existing := current.Fields.completed()
+		input = &manualShippingInput{Confirmation: UUID(), Revision: current.AddressRevision, Replace: &existing, ContractVersion: current.ContractVersion, AddressID: selection.AddressID, AddressVersion: selection.AddressVersion}
 	}
 	if writing && (input.ContractVersion != current.ContractVersion || input.Revision != current.AddressRevision || *input.Replace != current.Fields.completed()) {
-		return Conflict("合同已变化，请重新读取")
+		return changed("合同已变化，请重新读取")
 	}
 	entries, err := client.addressesRaw(ctx, customer)
 	if err != nil {
@@ -153,7 +170,7 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		}
 	}
 	if !target.completed() || automatic && !shippingFiveEqual(target, frozen) {
-		return Conflict("客户地址已变化，请重新读取")
+		return changed("客户地址已变化，请重新读取")
 	}
 	selection := shippingWriteBody(customer, current.ContractVersion, shippingSelection{input.AddressID, input.AddressVersion})
 	body := Object{"selection": selection, "expected_address_revision": current.AddressRevision, "replace_existing": *input.Replace}
@@ -174,7 +191,7 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		return Conflict("本次确认已失效，请重新读取")
 	}
 	finish := func(state string) error {
-		_, err := app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET state=? WHERE confirmation_id=? AND state='pending'`, state, input.Confirmation)
+		_, err := app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET state=?,verified_digest=CASE WHEN ?='verified' THEN target_digest END,conflicted=? WHERE confirmation_id=? AND state='pending'`, state, state, state == "conflict", input.Confirmation)
 		return err
 	}
 	if !shippingFiveEqual(current.Fields, target) {

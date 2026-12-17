@@ -35,6 +35,17 @@ func TestSelectedShippingAfterAttach(t *testing.T) {
 				}
 			}
 			env = env.restart()
+			want := "verified"
+			if mode == "unknown" {
+				want = "pending_verification"
+			} else if mode == "existing" {
+				want = "conflict"
+			}
+			for _, response := range []Object{view, shippingViewOf(t, env, owner, input.RequestID)} {
+				if got, _ := shippingOrderStatus(response); got != want {
+					t.Fatalf("status=%s want %s", got, want)
+				}
+			}
 			if _, err := env.app.verifiedAttachedOrder(t.Context(), owner, input.RequestID, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -140,6 +151,16 @@ func testManualShipping(t *testing.T, failure *shippingPutFail, status int) {
 		t.Fatalf("list/get/put=%d/%d/%d", list, get, put)
 	}
 	env = env.restart()
+	checkStatus := func(want string) {
+		t.Helper()
+		if got, _ := shippingOrderStatus(shippingViewOf(t, env, owner, id)); got != want {
+			t.Fatalf("status=%s want %s", got, want)
+		}
+	}
+	if _, err := call(owner, "GET", nil); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus(map[int]string{200: "verified", 409: "conflict", 502: "pending_verification"}[status])
 	env.bridge.setState(shippingBridgeState{})
 	if _, err := call(owner, "PUT", body); err == nil {
 		t.Fatal("replay after restart allowed")
@@ -149,6 +170,12 @@ func testManualShipping(t *testing.T, failure *shippingPutFail, status int) {
 		if err != nil || pending["pending"] != true || pending["writable"] != false {
 			t.Fatal("unknown result must remain read-only")
 		}
+		checkStatus("pending_verification")
+		env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFieldsOf(entry)})
+		if _, err := call(owner, "GET", nil); err != nil {
+			t.Fatal(err)
+		}
+		checkStatus("verified")
 	}
 	env.bridge.mu.Lock()
 	env.bridge.manualWrite = false

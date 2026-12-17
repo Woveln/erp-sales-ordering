@@ -570,3 +570,16 @@ test('地址行匹配严格按 address_id 与 address_version 原串，不猜大
   assert.equal(matchShippingSelection(rows, { address_id: 'Abc ', address_version: 'v1' }), null)
   assert.equal(normalizeShippingSelection({ address_id: 'A', address_version: '1', extra: true }).address_id, 'A')
 })
+test('合同补录和换址按最近核对结果显示，不开放旧核对操作', () => {
+  for (const [shipping_status, label] of Object.entries({
+    verified: '收货地址已核对', pending_verification: '合同已创建，收货地址待核对',
+    conflict: '收货地址冲突，请人工核对', not_selected: '未选择收货地址', not_required: '自提（无需收货地址）',
+  })) {
+    const view = { order: { state: 'approved', shipping_status, shipping_reason: 'manual_address' } }
+    const meta = shippingStatusMeta(view, { staff: true })
+    assert.equal(meta.label, label)
+    assert.equal(meta.canReconcile, false)
+    if (['conflict', 'pending_verification'].includes(shipping_status)) assert.match(meta.detail, /读取合同收货地址/)
+    assert.equal(shippingStatusMeta(view).reason, null)
+  }
+})

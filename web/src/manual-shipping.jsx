@@ -6,7 +6,7 @@ function describe(row) {
   return `收货人：${row.recipient || '无'}，手机：${row.mobile || '无'}，电话：${row.phone || '无'}，地址：${row.address || '无'}，邮编：${row.postal_code || '无'}`
 }
 
-export function ManualShipping({ order, selection, api, disabled }) {
+export function ManualShipping({ order, selection, api, disabled, onRefresh }) {
   const [view, setView] = useState(null)
   const [selected, setSelected] = useState('')
   const [busy, setBusy] = useState(false)
@@ -40,6 +40,11 @@ export function ManualShipping({ order, selection, api, disabled }) {
         } catch (readError) { setError(readError.message) }
       } else setError(write ? `${err.message} 请重新读取现址核对，不要重复提交。` : err.message)
     } finally {
+      try {
+        onRefresh(await api(`/orders/${encodeURIComponent(order.id)}`))
+      } catch {
+        setError(previous => `${previous} 地址状态未刷新，请重新打开订单核对。`)
+      }
       setBusy(false)
     }
   }

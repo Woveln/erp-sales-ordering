@@ -1839,6 +1839,10 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 		} else {
 			attachRes.Order["shipping_after_add"] = "verified"
 		}
+		var status string
+		if err := service.app.DB.QueryRowContext(ctx, `SELECT COALESCE(`+manualStatusSQL+`,'pending_verification') FROM orders o WHERE o.id=?`, id).Scan(&status); err == nil {
+			Obj(attachRes.Order["order"])["shipping_status"] = status
+		}
 	}
 	return attachRes.Order, nil
 }

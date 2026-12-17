@@ -437,6 +437,12 @@ func shippingStatusFor(snapshot Object, progress *shippingProgress, hasContract 
 	if Str(snapshot["delivery_method"]) == "pickup" {
 		return "not_required", ""
 	}
+	if snapshot["after_add_shipping"] != nil {
+		if hasContract {
+			return "pending_verification", "manual_address"
+		}
+		return "pending_contract", ""
+	}
 	_, _, _, present, err := decodeFrozenShipping(snapshot)
 	if err != nil || !present {
 		return "not_selected", ""
