@@ -115,6 +115,9 @@ func wiringHTTPWithCapabilities(t *testing.T, simulated bool, fields Object, pol
 			}
 		}
 		doc, err := catalogStub.Bridge(req.Context(), req.Method, path, req.Header.Get("ZBAPI-Token"), body)
+		if (path == contractAddPath || strings.HasSuffix(path, "/detail-fields")) && strings.Contains(jsonText(body), contractBase) {
+			t.Error("不应发送 4637")
+		}
 		if err != nil {
 			http.Error(writer, err.Error(), http.StatusInternalServerError)
 			return

@@ -385,12 +385,16 @@ func TestBinaryOrderRejections(test *testing.T) {
 		test.Logf("合法重提对照 %+v -> %+v", before, after)
 		before = state("")
 		direct := input(valid)
-		post("sales-contracts", direct, "")
-		after = state("")
-		if before.version == after.version || after.orders != before.orders+1 || after.sequence != before.sequence+1 || after.additions != before.additions+1 || after.submissions != before.submissions+1 || after.patches != before.patches+1 {
-			test.Fatalf("合法合同对照未触发计数 %+v -> %+v", before, after)
+		unbound := func(payload string) {
+			test.Helper()
+			prior := state("")
+			response, raw := send("POST", "sales-contracts", payload, media)
+			var result Object
+			if response.StatusCode != 409 || Decode([]byte(raw), &result) != nil || result["code"] != "attribution_unverifiable" || state("") != prior {
+				test.Fatalf("旧桥未绑定 %d %s", response.StatusCode, raw)
+			}
 		}
-		test.Logf("合法合同对照 %+v -> %+v", before, after)
+		unbound(direct)
 		for _, field := range []string{`,"delivery_method":""`, `,"remark":null`} {
 			post("sales-contracts", strings.TrimSuffix(direct, "}")+field+`}`, "replay/direct/"+field)
 			broken := strings.Replace(edit, `,"remark":"","delivery_method":null`, field, 1)
@@ -461,9 +465,9 @@ func TestBinaryOrderRejections(test *testing.T) {
 			if updated["number"] != placed["number"] || updated["state"] != "pending" {
 				test.Fatal("重提未沿用原单号")
 			}
-			direct := submit("sales-contracts")
+			unbound(strings.TrimSuffix(body(), "}") + `,"expected":` + jsonText(priced) + `}`)
 			after := state("")
-			if direct["state"] != "approved" || after.orders != before.orders+2 || after.sequence != before.sequence+2 || after.resubmissions != before.resubmissions+1 || after.additions != before.additions+1 || after.submissions != before.submissions+1 || after.patches != before.patches+1 {
+			if after.orders != before.orders+1 || after.sequence != before.sequence+1 || after.resubmissions != before.resubmissions+1 || after.additions != before.additions || after.submissions != before.submissions || after.patches != before.patches {
 				test.Fatalf("调价提交计数异常 %+v -> %+v", before, after)
 			}
 		}
