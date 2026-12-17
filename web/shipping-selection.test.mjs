@@ -1,5 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { canReadManualShipping } from './src/shipping-selection.js'
+
+test('手动读取现址仅限有权员工管理的已关联合同送货单', () => {
+  const user = { staff: true, can_submit_contract: true }
+  const order = { state: 'approved', zhibang_id: '71', zhibang_number: 'fixture' }
+  const view = { order, snapshot: { delivery_method: 'delivery' }, can_manage_contract: true }
+  assert.equal(canReadManualShipping(user, view), true)
+  for (const change of [{staff:false}, {can_submit_contract:false}]) {
+    assert.equal(canReadManualShipping({...user,...change}, view), false)
+  }
+  for (const change of [{can_manage_contract:false}, {snapshot:{delivery_method:'pickup'}},
+    {order:{...order,state:'pending'}}, {order:{...order,zhibang_id:null}}, {order:{...order,zhibang_number:null}}]) {
+    assert.equal(canReadManualShipping(user, {...view,...change}), false)
+  }
+})
 import {
   defaultShippingAddressStatus, defaultShippingSelection, historicalShippingAddress,
   matchShippingSelection, normalizeShippingAddresses, normalizeShippingSelection,

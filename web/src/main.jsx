@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
+import { ManualShipping } from './manual-shipping.jsx'
 import './ui.css'
 import './session-boundary.css'
 import { APP_VERSION } from './version.js'
@@ -52,7 +53,7 @@ import { isPolicySchemaConflict, isPolicyWriteRequest, policySchemaConflictMessa
 import { ShippingAddressPicker, ShippingStatusPanel, ShippingStatusText } from './shipping-address.jsx'
 import {
   historicalShippingAddress, matchShippingSelection, normalizeShippingAddresses, shippingDeadline,
-  normalizeShippingSelection, resolveInitialShippingSelection,
+  canReadManualShipping, normalizeShippingSelection, resolveInitialShippingSelection,
   shippingAddressChanged, shippingAddressLoadError, shippingAddressServiceUnavailable,
   shippingAddressServiceUnavailableText, shippingAddressesPath, shippingCustomerKey,
   shippingReconcileErrorText, shippingReconcileInput, shippingReconcilePath, shippingReconcileResultText,
@@ -2068,6 +2069,8 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
     {summaryHead}
       <ShippingStatusPanel meta={shippingMeta} orderNumber={order.number}
         busy={reconciling} disabled={busy} onReconcile={reconcileShipping} />
+      {canReadManualShipping(identity, value) &&
+        <ManualShipping key={order.id} order={order} api={api} disabled={busy || reconciling} />}
       <div className="detail-groups">
         <section className="detail-group">
           <h3 className="detail-group-title">单据信息</h3>

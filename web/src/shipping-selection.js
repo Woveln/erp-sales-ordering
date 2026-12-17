@@ -701,3 +701,8 @@ export function shippingCustomerKey(value) {
   return rawIdentity(value)
 }
 export const shippingDeadline = '收货地址仅供查询。合同生成后，请经办人在智邦核对并设置收货地址。'
+export function canReadManualShipping(identity, { order, snapshot, can_manage_contract }) {
+  return Boolean(identity.staff && identity.can_submit_contract && can_manage_contract &&
+    order.state === 'approved' && snapshot.delivery_method === 'delivery' &&
+    order.zhibang_id && order.zhibang_number)
+}
