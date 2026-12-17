@@ -235,7 +235,6 @@ func (state *quoteState) assemble(ctx context.Context, snapshot Object) error {
 	if len(state.lines) > 200 {
 		return Bad("销售和搭赠明细合计不可超过 200 行")
 	}
-	state.checkProductInvoices(ctx)
 	var freightErr error
 	freight, freightErr = state.allocateFreight()
 	if freightErr != nil {

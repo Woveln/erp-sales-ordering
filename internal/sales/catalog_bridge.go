@@ -196,11 +196,6 @@ func (service *catalogService) request(ctx context.Context, base, method, path, 
 	if path == catalogProbe {
 		return status, nil, nil
 	}
-	if method == http.MethodGet && strings.HasSuffix(path, "/invoice-types") && status == http.StatusNotFound &&
-		len(data) == 0 && response.Header.Get("Content-Length") == "0" && len(response.Header.Values("Content-Type")) == 0 &&
-		response.Request != nil && response.Request.Response == nil {
-		return status, nil, errInvoiceRouteMissing
-	}
 	var doc Object
 	parseErr := Decode(data, &doc)
 	if path != catalogRefresh && parseErr == nil && doc["ok"] == false {
