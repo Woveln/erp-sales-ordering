@@ -456,6 +456,8 @@ func claimConflictHistoryTx(ctx context.Context, tx *sql.Tx, orderID string) (st
 
 func claimConflictError(claim *contractClaim) error {
 	switch claim.ConflictReason {
+	case "contract_preexisting":
+		return Conflict("新增前无法确认智邦合同号可用，请核对同号合同和查询结果。本次未发起新增。")
 	case "unbound_receipt":
 		return FailCode(409, "unbound_receipt", "新增回执未确认合同归属，已保留原单，请人工核对，不要重新开单")
 	case "readback_mismatch":

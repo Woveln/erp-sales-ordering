@@ -433,8 +433,8 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 		if isGift && (priceCents != 0 || discCents != 0) {
 			return nil, Conflict("赠品行单价与优惠金额必须为零")
 		}
-		if !isGift && priceCents == 0 && service.business(line) != "样品" {
-			return nil, Conflict("非赠品非样品明细行单价必须为正")
+		if normal, _ := service.BusinessTypes(); !isGift && priceCents == 0 && service.business(line) == normal {
+			return nil, Conflict("正常销售行成交价需大于 0")
 		}
 		origGross := new(big.Int).Mul(big.NewInt(qty), big.NewInt(priceCents))
 		if origGross.Sign() < 0 || !origGross.IsInt64() {

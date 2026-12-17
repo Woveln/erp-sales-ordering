@@ -200,8 +200,8 @@ func (state *quoteState) saleLine(ctx context.Context, index int) (Object, error
 	if err != nil || line == nil {
 		return nil, err
 	}
-	if Int(line["price_cents"]) == 0 && !declared && business != "样品" {
-		return nil, Bad("成交价需大于 0；如需 0 元请选择业务类型「样品」或「赠送」")
+	if Int(line["price_cents"]) == 0 && !declared && (business == "" || business == state.normal) {
+		return nil, Bad("正常销售行成交价需大于 0")
 	}
 	line["row_key"] = *item.RowKey
 	line["line_origin"] = "items"

@@ -659,6 +659,11 @@ func TestContractEnvelopeLoopbackLookupStates(test *testing.T) {
 		wantErr    bool
 	}{
 		{
+			name:       "empty_mobile_table",
+			status:     http.StatusOK,
+			body:       "{\"header\":{\"status\":0},\"body\":{\"source\":{\"table\":{\"cols\":[],\"rows\":[],\"page\":{\"recordcount\":0,\"pageindex\":1,\"pagecount\":0,\"pagesize\":20}}}}}",
+			wantStatus: LookupNotFound,
+		}, {
 			name:       "not_found",
 			status:     http.StatusOK,
 			body:       `{"header":{"status":0},"body":{"source":{"table":{"cols":[{"id":"htbh"},{"id":"khmc"},{"id":"ord"}],"rows":[],"page":{"recordcount":0}}}}}`,

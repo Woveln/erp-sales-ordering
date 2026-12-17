@@ -353,7 +353,7 @@ func validateFrozenIntent(intent FrozenIntent) []ObservationBlocker {
 			if line.DiscountCents != 0 {
 				addBlock("intent_gift_nonzero_discount", i, "concessions", fmt.Sprintf("冻结意图第 %d 赠品行优惠必须为零", i+1))
 			}
-		} else if line.PriceCents == 0 && strings.TrimSpace(line.TargetBusinessType) != "样品" {
+		} else if business := strings.TrimSpace(line.TargetBusinessType); line.PriceCents == 0 && (business == "" || business == line.NormalBusinessType || (line.NormalBusinessType == "" && business == "正常")) {
 			addBlock("intent_normal_zero_price", i, "priceAfterTax", fmt.Sprintf("冻结意图第 %d 正常行单价必须为正", i+1))
 		}
 		if _, has4637 := line.TargetFields[contractBase]; has4637 {
@@ -3428,6 +3428,7 @@ func (service *contractService) buildSingleTreeFrozenIntent(remoteOrd, trustedCu
 				hasSplit = true
 			}
 			if table.BusinessTypeKey != "" {
+				lineIntent.NormalBusinessType, _ = service.BusinessTypes()
 				lineIntent.TargetBusinessType = service.business(snapLine)
 			} else {
 				lineIntent.TargetBusinessType = ""
