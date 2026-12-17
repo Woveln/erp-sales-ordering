@@ -13,13 +13,13 @@ func TestContractControlProof(t *testing.T) {
 		}
 	}
 	for _, text := range []string{"无需审批", "操作成功", "审批流程说明"} {
-		_, signals := extractApprovalSignals(Wire{Endpoint: ContractEndpointDetailPatch, Parsed: Object{"ok": true, "Msg": text, "report": Object{"saved": true}}}, "patch")
+		_, signals := extractApprovalSignals(Wire{Endpoint: ContractEndpointAdd, Parsed: Object{"Code": 200, "Msg": text, "Data": Object{}}}, "receipt")
 		if signals.veto() || signals.Clear {
 			t.Fatal(text)
 		}
 	}
 	_, proof := extractApprovalSignals(Wire{Endpoint: ContractEndpointDetail, Parsed: Object{"Code": 200, "Data": Object{"SpStatus": "无需审批", "CurSp": ""}}}, "final")
-	valid := func() bool { return proof.valid(4, ContractEndpointDetail, "final", "") }
+	valid := func() bool { return proof.valid(approvalVersion, ContractEndpointDetail, "final", "") }
 	if !valid() {
 		t.Fatal(proof)
 	}

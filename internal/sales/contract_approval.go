@@ -158,7 +158,7 @@ func (journal *storeJournal) checkApproval(obs Observation, claim *contractClaim
 		if proof == nil || !proof.Signals.valid(journal.ApprovalVersion, obs.Endpoint, string(obs.Stage), obs.RawDigest) || proof.Signals.Absent {
 			return approvalUnknown, true
 		}
-		if journal.ApprovalVersion == 4 && (proof.ReviewerState != proof.Signals.MainReviewer || proof.Status == `"无需审批"` && proof.Signals.MainStatus != "clear" || proof.Status == `"待审批"` && proof.Signals.MainStatus != "pending" || proof.Status == "" && proof.Signals.MainStatus != "missing") {
+		if journal.ApprovalVersion >= 4 && (proof.ReviewerState != proof.Signals.MainReviewer || proof.Status == `"无需审批"` && proof.Signals.MainStatus != "clear" || proof.Status == `"待审批"` && proof.Signals.MainStatus != "pending" || proof.Status == "" && proof.Signals.MainStatus != "missing") {
 			return approvalUnknown, true
 		}
 		if obs.Stage == StageReceipt {

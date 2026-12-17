@@ -296,7 +296,7 @@ func replayChainMode(ctx context.Context, tx *sql.Tx, claim *contractClaim, retu
 		}
 		switch action {
 		case "claim_started":
-			if event.Intent == nil || event.Intent.OrderID != claim.OrderID || stage != "checking" {
+			if event.ApprovalVersion < 0 || event.ApprovalVersion > approvalVersion || event.Intent == nil || event.Intent.OrderID != claim.OrderID || stage != "checking" {
 				return nil, storeInvalid()
 			}
 			journal.List = nil
@@ -596,6 +596,13 @@ func (journal *storeJournal) verifyRows(ctx context.Context, tx *sql.Tx, claim *
 			return storeInvalid()
 		}
 		event := journal.Writes[index]
+		if journal.ApprovalVersion >= 5 && kind == WriteKindDetailPost && journal.Results[kind].State == "returned" {
+			var sent map[int64]map[string]string
+			report := journal.Results[kind].Report
+			if json.Unmarshal([]byte(subset), &sent) != nil || report == nil || report.Ord != parsePositiveOrd(claim.ConfirmedOrd) || report.Rows != len(sent) || report.RowDigest != storeHash(sentBusiness(sent)) {
+				return storeInvalid()
+			}
+		}
 		if kind != event.Kind || attempt != 1 || seq != event.ObservationSeq || generation != boolInt(kind != WriteKindAdd) || request != event.Request || actor != event.Actor || state != "claimed" || prev != previous || digest != event.Ledger || digest != computeWriteLedgerDigest(claim.OrderID, kind, attempt, seq, generation, request, subset, state, prev) {
 			return storeInvalid()
 		}
@@ -733,9 +740,6 @@ func (service *contractService) recordContractListProof(ctx context.Context, bou
 }
 
 func (service *contractService) recordWriteOutcome(ctx context.Context, boundary LeaseBoundary, kind WriteKind, outcome writeOutcomeRecord) (LeaseBoundary, error) {
-	if outcome.Detail == "config_error" {
-		outcome.State = "config_error"
-	}
 	outcome.Detail = ""
 	return service.recordStoreEvent(ctx, boundary, storeEvent{Action: "outcome", Kind: kind, Outcome: &outcome})
 }
@@ -804,6 +808,9 @@ func (journal *storeJournal) finishRead(event storeEvent, claim *contractClaim) 
 	journal.Read = nil
 	journal.Shipping = proof
 	if atomicShipping(journal.Intent) {
+		if journal.ApprovalVersion >= 5 && (!storeDigestValid(proof.ObservationDigest) || proof.ObservationBinding != observationBinding(proof)) {
+			return "contract_identity_mismatch", nil
+		}
 		if !validBillDigest(proof.Baseline) || strings.TrimSpace(proof.ContractVersion) == "" || journal.Baseline != "" && proof.Baseline != journal.Baseline {
 			return "contract_identity_mismatch", nil
 		}
@@ -825,6 +832,9 @@ func (journal *storeJournal) finishRead(event storeEvent, claim *contractClaim) 
 	}
 	if journal.ApprovalVersion >= 3 && !proof.Signals.valid(journal.ApprovalVersion, ContractEndpointShippingRead, proof.Phase, proof.ResponseDigest) {
 		return "", storeInvalid()
+	}
+	if journal.ApprovalVersion >= 5 && proof.TransportOutcome == TransportOutcomeOK && (proof.Signals.BridgeShape != "address" || strings.TrimSpace(proof.ContractVersion) == "") {
+		return "shipping_invalid", nil
 	}
 	if proof.Signals.veto() && proof.TransportOutcome == TransportOutcomeOK {
 		return "approval_unconfirmed", nil
@@ -1275,6 +1285,35 @@ func outcomeReason(version int, kind WriteKind, outcome *writeOutcomeRecord) (st
 	if !outcome.Signals.valid(version, endpoint, phase, outcome.ResponseDigest) || outcome.TransportOutcome == "" {
 		return "", storeInvalid()
 	}
+	if version >= 5 && kind == WriteKindDetailPost {
+		report := outcome.Report
+		if report == nil {
+			return "", storeInvalid()
+		}
+		if outcome.State == "uncertain" && outcome.HTTPStatus == 504 && report.Shape == "timeout" && outcome.Signals.Absent && outcome.Saved == nil {
+			return "", nil
+		}
+		if outcome.Saved != nil && !*outcome.Saved {
+			return "write_unsaved", nil
+		}
+		if report.Shape != "report" || !report.RootOK || report.InvalidSaved || outcome.Saved == nil || outcome.Signals.BridgeShape != "report" || report.Ord <= 0 || report.Attempts <= 0 || report.Rows <= 0 || !storeDigestValid(report.RowDigest) || outcome.HTTPStatus != 200 || outcome.TransportOutcome != TransportOutcomeOK || !storeDigestValid(outcome.ResponseDigest) || outcome.Signals.veto() {
+			return "write_unconfirmed", nil
+		}
+		if report.Notes != "empty" && report.Notes != "missing" {
+			return "write_skipped", nil
+		}
+		if outcome.State != "returned" {
+			return "", storeInvalid()
+		}
+	}
+	if version >= 5 && kind == WriteKindShippingPut {
+		if outcome.Saved != nil {
+			return "", storeInvalid()
+		}
+		if outcome.HTTPStatus == 504 && outcome.Signals.BridgeShape != "timeout" || outcome.HTTPStatus == 200 && outcome.Signals.BridgeShape != "address" {
+			return "shipping_unconfirmed", nil
+		}
+	}
 	switch outcome.State {
 	case "returned", "uncertain", "conflict", "config_error", "rejected", "set_rejected", "approval_unconfirmed", "readback_mismatch":
 	default:
@@ -1308,15 +1347,16 @@ func outcomeReason(version int, kind WriteKind, outcome *writeOutcomeRecord) (st
 }
 
 type writeOutcomeRecord struct {
-	ContractVersion  string           `json:",omitempty"`
-	Signals          *approvalSignals `json:"signals,omitempty"`
-	State            string           `json:"state"`
-	HTTPStatus       int              `json:"http_status"`
-	TransportOutcome TransportOutcome `json:"transport_outcome"`
-	ResponseDigest   string           `json:"response_digest,omitempty"`
-	RequestDigest    string           `json:"request_digest,omitempty"`
-	Detail           string           `json:"detail,omitempty"`
-	Saved            *bool            `json:"saved,omitempty"`
+	ContractVersion  string              `json:",omitempty"`
+	Signals          *approvalSignals    `json:"signals,omitempty"`
+	State            string              `json:"state"`
+	HTTPStatus       int                 `json:"http_status"`
+	TransportOutcome TransportOutcome    `json:"transport_outcome"`
+	ResponseDigest   string              `json:"response_digest,omitempty"`
+	RequestDigest    string              `json:"request_digest,omitempty"`
+	Detail           string              `json:"detail,omitempty"`
+	Saved            *bool               `json:"saved,omitempty"`
+	Report           *detailSaveEvidence `json:",omitempty"`
 }
 
 type shippingFieldEvidence struct {
@@ -1325,21 +1365,23 @@ type shippingFieldEvidence struct {
 }
 
 type shippingReadProof struct {
-	MatchEvidence    string                           `json:",omitempty"`
-	ContractVersion  string                           `json:",omitempty"`
-	Baseline         string                           `json:",omitempty"`
-	Signals          *approvalSignals                 `json:"signals,omitempty"`
-	Phase            string                           `json:"phase"`
-	ContractOrd      int64                            `json:"contract_ord"`
-	LocalCustomerID  int64                            `json:"local_customer_id"`
-	RemoteCustomerID string                           `json:"remote_customer_id,omitempty"`
-	AddressID        string                           `json:"address_id,omitempty"`
-	AddressVersion   string                           `json:"address_version,omitempty"`
-	NullAddress      bool                             `json:"null_address,omitempty"`
-	TransportOutcome TransportOutcome                 `json:"transport_outcome"`
-	HTTPStatus       int                              `json:"http_status"`
-	ResponseDigest   string                           `json:"response_digest"`
-	Fields           map[string]shippingFieldEvidence `json:"fields,omitempty"`
-	OrderSeq         int64                            `json:"order_seq,omitempty"`
-	Detail           string                           `json:"detail,omitempty"`
+	MatchEvidence      string                           `json:",omitempty"`
+	ContractVersion    string                           `json:",omitempty"`
+	Baseline           string                           `json:",omitempty"`
+	Signals            *approvalSignals                 `json:"signals,omitempty"`
+	Phase              string                           `json:"phase"`
+	ContractOrd        int64                            `json:"contract_ord"`
+	LocalCustomerID    int64                            `json:"local_customer_id"`
+	RemoteCustomerID   string                           `json:"remote_customer_id,omitempty"`
+	AddressID          string                           `json:"address_id,omitempty"`
+	AddressVersion     string                           `json:"address_version,omitempty"`
+	NullAddress        bool                             `json:"null_address,omitempty"`
+	TransportOutcome   TransportOutcome                 `json:"transport_outcome"`
+	HTTPStatus         int                              `json:"http_status"`
+	ResponseDigest     string                           `json:"response_digest"`
+	Fields             map[string]shippingFieldEvidence `json:"fields,omitempty"`
+	OrderSeq           int64                            `json:"order_seq,omitempty"`
+	Detail             string                           `json:"detail,omitempty"`
+	ObservationDigest  string                           `json:",omitempty"`
+	ObservationBinding string                           `json:",omitempty"`
 }

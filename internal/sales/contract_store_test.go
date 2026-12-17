@@ -1,6 +1,7 @@
 package sales
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -415,7 +416,8 @@ func runStoreScenario(t *testing.T, scenario string) {
 		check(err)
 		if scenario == "unsaved" || scenario == "fullLifecycle" {
 			outcome.RequestDigest = detail.RequestDigest
-			_, outcome.Signals = extractApprovalSignals(Wire{Endpoint: ContractEndpointDetailPatch, RawDigest: outcome.ResponseDigest, Parsed: Object{}}, string(detail.Kind))
+			raw := []byte(`{"ok":true,"report":{"ord":48,"attempts":1,"saved":true,"rows":[{"row_id":101,"business_type":"正常","previous":""}]}}`)
+			outcome = detailOutcome(Wire{Endpoint: ContractEndpointDetailPatch, Method: "POST", Path: "/v1/contracts/48/detail-fields", HTTP: 200, TransportOutcome: TransportOutcomeOK, RequestDigest: detail.RequestDigest, Raw: raw, RawDigest: contractSHA256Hex(raw)}, 48, detail.EffectiveSubset)
 			boundary, err = service.recordWriteOutcome(ctx, write.Boundary, detail.Kind, outcome)
 			check(err)
 			observe(StagePostPatch)
@@ -440,11 +442,19 @@ func runStoreScenario(t *testing.T, scenario string) {
 	}
 	if selected {
 		proof := shippingReadProof{Phase: "protect", ContractOrd: 48, LocalCustomerID: intent.Customer.LocalCustomerID, RemoteCustomerID: formatPositiveOrd(intent.Customer.TrustedRemoteCustomerID), HTTPStatus: 200, TransportOutcome: TransportOutcomeOK, NullAddress: true, ResponseDigest: storeHash("empty")}
+		document := func(empty bool) Object {
+			var address any
+			if !empty {
+				address = Object{"recipient": nil, "mobile": nil, "phone": nil, "address": nil, "postal_code": nil}
+			}
+			return Object{"ok": true, "ord": json.Number("48"), "customer_id": json.Number("7"), "contract_version": "fixture", "shipping_address": address}
+		}
+		proof.ContractVersion = "fixture"
 		read := func(purpose string) error {
 			ticket, beginErr := service.BeginShippingRead(ctx, boundary, purpose, 48)
 			check(beginErr)
 			proof.Phase = purpose
-			_, proof.Signals = extractApprovalSignals(Wire{Endpoint: ContractEndpointShippingRead, RawDigest: proof.ResponseDigest, Parsed: Object{}}, purpose)
+			_, proof.Signals = extractApprovalSignals(Wire{Endpoint: ContractEndpointShippingRead, RawDigest: proof.ResponseDigest, Parsed: document(proof.NullAddress)}, purpose)
 			next, commitErr := service.CommitShippingRead(ctx, ticket, proof)
 			if commitErr == nil {
 				boundary = next
@@ -520,7 +530,11 @@ func runStoreScenario(t *testing.T, scenario string) {
 		case "outcomeAbort":
 			sqlExec("CREATE TRIGGER fail_result BEFORE INSERT ON contract_claim_history WHEN NEW.reason='outcome' BEGIN SELECT RAISE(ABORT,'fail'); END")
 		}
-		_, outcome.Signals = extractApprovalSignals(Wire{Endpoint: ContractEndpointShippingWrite, RawDigest: outcome.ResponseDigest, Parsed: Object{}}, string(put.Kind))
+		putDoc := document(false)
+		if scenario == "timeout" {
+			putDoc = Object{"ok": false, "error": Object{"code": "upstream_timeout", "message": "timeout", "hint": nil}}
+		}
+		_, outcome.Signals = extractApprovalSignals(Wire{Endpoint: ContractEndpointShippingWrite, HTTP: outcome.HTTPStatus, RawDigest: outcome.ResponseDigest, Parsed: putDoc}, string(put.Kind))
 		boundary, err = service.recordWriteOutcome(ctx, write.Boundary, put.Kind, outcome)
 		if !strings.HasPrefix(scenario, "read") && scenario != "timeout" && scenario != "selected" && scenario != "wrongCustomer" && scenario != "missingField" && scenario != "emptySuccess" && scenario != "restartFinal" && scenario != "orphanProgress" {
 			deny(err)
@@ -604,7 +618,7 @@ func runStoreScenario(t *testing.T, scenario string) {
 			ticket, beginErr := service.BeginShippingRead(ctx, boundary, "final", 48)
 			check(beginErr)
 			proof.Phase = "final"
-			_, proof.Signals = extractApprovalSignals(Wire{Endpoint: ContractEndpointShippingRead, RawDigest: proof.ResponseDigest, Parsed: Object{}}, proof.Phase)
+			_, proof.Signals = extractApprovalSignals(Wire{Endpoint: ContractEndpointShippingRead, RawDigest: proof.ResponseDigest, Parsed: document(proof.NullAddress)}, proof.Phase)
 			switch scenario {
 			case "readWrongProgress", "readWrongClaim", "readWrongBoth", "readWrongHistory", "readWrongCustomer", "readExpireWrong":
 				proof.RemoteCustomerID = "888"

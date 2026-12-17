@@ -66,7 +66,7 @@ func (service *contractService) compareShippingObservation(ctx context.Context, 
 	}
 	wire, err := service.ReadShippingEnvelope(ctx, ContractEndpoint{Kind: ContractEndpointShippingRead, Method: http.MethodPost, Path: "/v1/contracts/" + formatPositiveOrd(proof.ContractOrd) + "/shipping-observation", OrderID: intent.OrderID}, ContractEnvelopeRequest{Body: params})
 	doc := wire.Parsed
-	if err != nil || doc["ok"] != true || doc["contract_version"] != version || doc["number"] != intent.OrderNumber || !exactContractNumber(doc["reported_ord"], proof.ContractOrd) || !exactContractNumber(doc["reported_customer_id"], intent.Customer.TrustedRemoteCustomerID) {
+	if err != nil || wire.HTTP != 200 || wire.TransportOutcome != TransportOutcomeOK || len(wire.Raw) == 0 || contractSHA256Hex(wire.Raw) != wire.RawDigest || !observationMatches(doc, proof) || doc["ok"] != true || doc["contract_version"] != version || doc["number"] != intent.OrderNumber || !exactContractNumber(doc["reported_ord"], proof.ContractOrd) || !exactContractNumber(doc["reported_customer_id"], intent.Customer.TrustedRemoteCustomerID) {
 		return storeInvalid()
 	}
 	baseline, _ := doc["non_address_digest"].(string)
@@ -79,6 +79,8 @@ func (service *contractService) compareShippingObservation(ctx context.Context, 
 	if journal.Baseline != "" {
 		proof.MatchEvidence = "v1:true"
 	}
+	proof.ObservationDigest = wire.RawDigest
+	proof.ObservationBinding = observationBinding(proof)
 	return nil
 }
 
@@ -186,8 +188,8 @@ func (service *contractService) saveWriteWire(ctx context.Context, boundary *Lea
 	switch {
 	case kind == WriteKindShippingPut && wire.ErrCode == "readback_mismatch":
 		state = "readback_mismatch"
-	case kind == WriteKindShippingPut && (wire.TransportOutcome == TransportOutcomeOK || wire.HTTP == 504) && (signals.veto() || shippingReportUnconfirmed(wire.Parsed)):
-		state = "approval_unconfirmed"
+	case kind == WriteKindShippingPut && (wire.TransportOutcome == TransportOutcomeOK || wire.HTTP == 504) && signals.veto():
+		state = "uncertain"
 	case wire.HTTP == http.StatusConflict:
 		state = "conflict"
 	case wire.ErrCode == "config_error":
@@ -207,7 +209,7 @@ func (service *contractService) saveWriteWire(ctx context.Context, boundary *Lea
 	}
 	next, err := service.recordWriteOutcome(ctx, *boundary, kind, writeOutcomeRecord{
 		ContractVersion: version,
-		Signals:         signals, State: state, Saved: reportedSaved(wire.Parsed), HTTPStatus: wire.HTTP, TransportOutcome: wire.TransportOutcome,
+		Signals:         signals, State: state, HTTPStatus: wire.HTTP, TransportOutcome: wire.TransportOutcome,
 		RequestDigest: wire.RequestDigest, ResponseDigest: wire.RawDigest,
 	})
 	if err == nil {
@@ -238,12 +240,7 @@ func (service *contractService) observeAddress(ctx context.Context, intent Froze
 		TransportOutcome: wire.TransportOutcome, HTTPStatus: wire.HTTP, ResponseDigest: wire.RawDigest,
 	}
 	_, proof.Signals = extractApprovalSignals(wire, purpose)
-	if atomicShipping(intent) && readErr == nil {
-		proof.ContractVersion, _ = wire.Parsed["contract_version"].(string)
-		if readErr = service.checkShippingVersion(ctx, intent, &proof); readErr != nil {
-			proof.TransportOutcome = TransportOutcomeInvalidJSON
-		}
-	}
+	proof.ContractVersion, _ = wire.Parsed["contract_version"].(string)
 	if read.Ord != "" {
 		proof.ContractOrd = parsePositiveOrd(read.Ord)
 	}
@@ -253,6 +250,11 @@ func (service *contractService) observeAddress(ctx context.Context, intent Froze
 		proof.Fields = make(map[string]shippingFieldEvidence)
 		for _, field := range []ShippingFieldVerification{binding.Recipient, binding.Mobile, binding.Phone, binding.Address, binding.PostalCode} {
 			proof.Fields[field.Field] = shippingFieldEvidence{State: field.State, Value: field.Observed}
+		}
+	}
+	if atomicShipping(intent) && readErr == nil {
+		if readErr = service.checkShippingVersion(ctx, intent, &proof); readErr != nil {
+			proof.TransportOutcome = TransportOutcomeInvalidJSON
 		}
 	}
 	next, err := service.CommitShippingRead(ctx, ticket, proof)

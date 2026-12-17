@@ -331,8 +331,10 @@ func (fake *contractFakeCatalog) Bridge(_ context.Context, method, path, token s
 		err = Decode(data, &detail)
 		return Object{"Code": 200, "Data": detail}, err
 	case fmt.Sprintf("/v1/contracts/%d/detail-fields", fake.remote):
+		var rows []any
 		for _, patch := range Objects(body["rows"]) {
 			id := Int(patch["row_id"])
+			rows = append(rows, Object{"row_id": id, "business_type": Str(patch["business_type"]), "previous": ""})
 			for _, row := range Objects(fake.contract["contractlist"]) {
 				if Int(row["Id"]) != id {
 					continue
@@ -347,7 +349,7 @@ func (fake *contractFakeCatalog) Bridge(_ context.Context, method, path, token s
 				}
 			}
 		}
-		return Object{"ok": true, "report": Object{"saved": true, "notes": []any{}}}, nil
+		return Object{"ok": true, "report": Object{"ord": fake.remote, "attempts": 1, "rows": rows, "saved": true, "notes": []any{}}}, nil
 	}
 	return nil, fmt.Errorf("unexpected bridge %s %s", method, path)
 }

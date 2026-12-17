@@ -167,6 +167,7 @@ func (bridge *shippingFakeBridge) contractDocument(ord, customer string, state s
 	}
 	return Object{
 		"ok": true, "ord": json.Number(ord), "customer_id": json.Number(customer),
+		"contract_version": fmt.Sprintf("fixture-%t", state.Present),
 		"shipping_address": address,
 	}
 }
@@ -457,6 +458,7 @@ type shippingCatalogStub struct {
 	onAdd          func(Object)
 	onPatch        func()
 	patchReport    Object
+	changeReport   func(Object)
 	failPatch      bool
 	patchFailure   error
 	detailOverride func(Object) Object
@@ -587,8 +589,10 @@ func (catalog *shippingCatalogStub) Bridge(_ context.Context, method, path, _ st
 		if catalog.contract == nil || ord != catalog.remote {
 			return nil, fmt.Errorf("unknown contract patch %s", path)
 		}
+		rows := []Object{}
 		for _, patch := range Objects(body["rows"]) {
 			id := Int(patch["row_id"])
+			rows = append(rows, Object{"row_id": id, "business_type": Str(patch["business_type"]), "previous": "审批已被拒绝了"})
 			for _, row := range Objects(catalog.contract["contractlist"]) {
 				if Int(row["Id"]) != id {
 					continue
@@ -607,7 +611,11 @@ func (catalog *shippingCatalogStub) Bridge(_ context.Context, method, path, _ st
 		if catalog.patchReport != nil {
 			return catalog.patchReport, nil
 		}
-		return Object{"ok": true, "report": Object{"saved": true, "notes": []any{}}}, nil
+		report := Object{"ord": json.Number(ord), "attempts": 2, "rows": rows, "saved": true, "notes": []any{}}
+		if catalog.changeReport != nil {
+			catalog.changeReport(report)
+		}
+		return Object{"ok": true, "report": report}, nil
 	default:
 		return nil, fmt.Errorf("unexpected fake contract bridge call %s %s", method, path)
 	}

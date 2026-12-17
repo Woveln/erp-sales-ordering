@@ -111,7 +111,26 @@ func TestApprovalProtectedColumns(t *testing.T) {
 }
 
 func TestApprovalRestart(t *testing.T) {
+	mutations := map[string]func(Object){
+		"wrongOrd":     func(report Object) { report["ord"] = 123456 },
+		"wrongRow":     func(report Object) { Objects(report["rows"])[0]["row_id"] = 123456 },
+		"stringRow":    func(report Object) { Objects(report["rows"])[0]["row_id"] = "1" },
+		"rowSaved":     func(report Object) { Objects(report["rows"])[0]["saved"] = true },
+		"duplicateRow": func(report Object) { rows := Objects(report["rows"]); rows[1]["row_id"] = rows[0]["row_id"] },
+		"extraRow": func(report Object) {
+			report["rows"] = append(Objects(report["rows"]), Object{"row_id": 123456, "business_type": "", "previous": ""})
+		},
+		"emptyRows":    func(report Object) { report["rows"] = []any{} },
+		"noAttempts":   func(report Object) { delete(report, "attempts") },
+		"zeroAttempts": func(report Object) { report["attempts"] = 0 },
+		"unsaved":      func(report Object) { report["saved"] = false },
+		"skipped":      func(report Object) { report["notes"] = []any{"跳过"} },
+	}
 	modes := strings.Fields("receipt first pre spEarly preAddress spFinal spMatch resume control absent wrongCustomer readback readbackAbort drift ordinary pickup splitBlank resumeEmpty resumeChanged unverified wrongMapping missingAll outer")
+	modes = append(modes, "approvedFirst", "approvedPre")
+	for name := range mutations {
+		modes = append(modes, name)
+	}
 	for _, key := range append([]string{"FkDays"}, protectedColumns...) {
 		for _, phase := range []string{"1", "2", "3", "4", "5"} {
 			modes = append(modes, "lost"+phase+key)
@@ -138,6 +157,7 @@ func TestApprovalRestart(t *testing.T) {
 					selection = nil
 				}
 				env := newWiringRealHTTPEnv(t, true, fields, policy)
+				env.catalog.changeReport = mutations[mode]
 				if mode == "unverified" {
 					env.contract.simulatedCapabilities.ProtectedReadMapping = ""
 				}
@@ -235,6 +255,9 @@ func TestApprovalRestart(t *testing.T) {
 					if mode == "absent" {
 						delete(doc, "SpStatus")
 					}
+					if mode == "approvedFirst" || mode == "approvedPre" && details >= 2 {
+						doc["SpStatus"], doc["CurSp"] = "审批通过", ""
+					}
 					if mode == "wrongCustomer" && details == 5 {
 						doc["CompanyId"] = 8
 					}
@@ -297,7 +320,18 @@ func TestApprovalRestart(t *testing.T) {
 							t.Fatal("advanced beyond incomplete observation")
 						}
 					}
+					if mutations[mode] != nil {
+						put, save = 0, 0
+						if reads != 2 || gets != 1 {
+							t.Fatal("invalid report progressed")
+						}
+					}
 					switch mode {
+					case "approvedFirst", "approvedPre":
+						patch, put, save = 0, 0, 0
+						if reads != 1+int(boolInt(mode == "approvedPre")) || gets != reads-1 {
+							t.Fatal("approved contract modified")
+						}
 					case "receipt", "first", "pre", "absent", "ordinary", "pickup":
 						patch, put, save = 0, 0, 0
 						if selection == nil && (gets != 0 || reads < 2 || err == nil || !strings.Contains(err.Error(), "待审批")) {

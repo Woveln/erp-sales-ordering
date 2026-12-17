@@ -1,13 +1,10 @@
 package sales
 
 import (
-	"regexp"
 	"strings"
 )
 
-const approvalVersion = 4
-
-var approvalResult = regexp.MustCompile(`^(?:修改|已|被|正在|等待|待|未|请)?审批(?:已|被|已被|未|不|没有|无需|尚未|正在|需|待)*(?:拒绝|驳回|撤回|批准|同意|审核|通过|完成|失败|成功|结束|中|退回|取消|作废|否决|拒批|未通过|不通过)$`)
+const approvalVersion = 5
 
 type approvalSignals struct {
 	Version      int
@@ -26,6 +23,7 @@ type approvalSignals struct {
 	MainStatus   string `json:",omitempty"`
 	MainReviewer string `json:",omitempty"`
 	Negative     bool   `json:",omitempty"`
+	BridgeShape  string `json:",omitempty"`
 }
 
 func (signals approvalSignals) verdict() string {
@@ -75,27 +73,12 @@ func (signals *approvalSignals) veto() bool {
 }
 
 func (signals *approvalSignals) message(value any) {
-	text, ok := value.(string)
-	if !ok {
+	switch value {
+	case "", "ok", "OK", "操作成功", "无需审批", "审批流程说明", "Mock contract stored":
+	default:
 		signals.Malformed = true
-		return
-	}
-	for _, part := range strings.FieldsFunc(text, func(char rune) bool { return strings.ContainsRune("，,；;。！!\n", char) }) {
-		switch strings.TrimSpace(part) {
-		case "待审批", "修改待审批", "请手选审批人", "请选择审批人", "审批中", "等待审批", "等待审批中", "正在审批":
-			signals.Pending = true
-		case "无需审批":
-			continue
-		case "已通过", "已批准", "拒绝", "撤回", "审批拒绝", "审批未通过", "已审批", "审批通过", "未审核":
-			signals.Malformed = true
-		default:
-			if approvalResult.MatchString(strings.TrimSpace(part)) {
-				signals.Malformed = true
-			}
-		}
 	}
 }
-
 func signalObject(value any) Object {
 	if text, ok := value.(string); ok {
 		parsed, err := decodeStrictNestedJSON(text, true, false)
@@ -110,31 +93,6 @@ func signalObject(value any) Object {
 type signalWalk struct {
 	proof     *approvalSignals
 	remaining int
-}
-
-func (walk *signalWalk) extension(value any, depth int) {
-	walk.remaining--
-	if depth > 16 || walk.remaining < 0 {
-		walk.proof.Malformed = true
-		return
-	}
-	switch nested := value.(type) {
-	case Object:
-		for key, item := range nested {
-			if strings.EqualFold(key, "ok") && item != true || strings.EqualFold(key, "error") && item != nil {
-				walk.proof.Negative = true
-			}
-			if strings.EqualFold(key, "SpStatus") || strings.EqualFold(key, "CurSp") || strings.EqualFold(key, "saved") && item != true {
-				walk.proof.Malformed = true
-				return
-			}
-			walk.extension(item, depth+1)
-		}
-	case []any:
-		for _, item := range nested {
-			walk.extension(item, depth+1)
-		}
-	}
 }
 
 func (walk *signalWalk) control(doc Object, path string, bit uint32) {
@@ -187,89 +145,23 @@ func (walk *signalWalk) control(doc Object, path string, bit uint32) {
 		}
 	}
 	for key := range doc {
-		for _, reserved := range []string{"SpStatus", "CurSp", "Msg", "report", "detail", "notes", "saved", "rows"} {
-			if key != reserved && strings.EqualFold(key, reserved) {
+		for _, reserved := range []string{"SpStatus", "CurSp", "Msg", "Code", "Data", "ok", "error", "saved", "report"} {
+			if strings.EqualFold(strings.TrimSpace(key), reserved) && key != reserved {
 				signals.Malformed = true
 			}
 		}
-		if strings.EqualFold(key, "Data") && key != "data" && key != "Data" {
-			signals.Malformed = true
-		}
-	}
-	if path == "report.rows" {
-		return
-	}
-	if msg, ok := doc["Msg"]; ok {
-		signals.message(msg)
-	}
-	if raw, ok := doc["notes"]; ok {
-		notes, valid := raw.([]any)
-		if !valid {
-			signals.Malformed = true
-		}
-		if len(notes) > 0 {
-			signals.Notes = true
-		}
-		for _, item := range notes {
-			walk.proof.message(item)
-		}
-	}
-	if _, lower := doc["data"]; lower {
-		if _, upper := doc["Data"]; upper {
-			signals.Malformed = true
-		}
-	}
-	for key, value := range doc {
-		patch := signals.Endpoint == ContractEndpointDetailPatch
-		shipping := signals.Endpoint == ContractEndpointShippingRead || signals.Endpoint == ContractEndpointShippingWrite
-		switch {
-		case path == "" && key == "Data":
-			if signals.Endpoint == ContractEndpointAdd && value == nil {
-				continue
-			}
-			walk.control(signalObject(value), key, 2)
-			continue
-		case path == "" && (patch || shipping) && key == "data":
-			walk.control(signalObject(value), key, 4)
-			continue
-		case path == "" && (patch || shipping) && key == "report":
-			walk.control(signalObject(value), key, 8)
-			continue
-		case patch && key == "detail" && (path == "" || path == "report"):
-			mask := uint32(16)
-			if path != "" {
-				mask = 32
-			}
-			walk.control(signalObject(value), "detail", mask)
-			continue
-		case shipping && key == "report" && (path == "Data" || path == "data"):
-			walk.control(signalObject(value), "nestedReport", 64)
-			continue
-		}
 		switch key {
-		case "SpStatus", "CurSp", "Msg", "notes", "Intro", "Intro2", "Remark", "ProductName", "CompanyName", "customer", "shipping_address", "request", "request_body", "contractlist", "contractList":
-			continue
-		case "saved":
-			if (patch || shipping) && value != true {
-				signals.Notes = true
+		case "error", "saved", "report", "ok":
+			signals.Malformed = true
+		case "Data":
+			if path != "" {
+				signals.Malformed = true
+			} else if signals.Endpoint != ContractEndpointAdd || doc[key] != nil {
+				walk.control(signalObject(doc[key]), key, 2)
 			}
-			continue
-		case "rows":
-			if path == "report" && signals.Endpoint == ContractEndpointDetailPatch {
-				if text, ok := value.(string); ok {
-					value, _ = decodeStrictNestedJSON(text, false, true)
-				}
-				rows, ok := value.([]any)
-				if !ok {
-					signals.Malformed = true
-				}
-				for _, row := range rows {
-					walk.control(Obj(row), "report.rows", 128)
-				}
-				continue
-			}
+		case "Msg":
+			signals.message(doc[key])
 		}
-		walk.extension(value, 1)
 	}
 }
 
@@ -304,7 +196,19 @@ func extractApprovalSignals(wire Wire, phase string) (Object, *approvalSignals) 
 		}
 		switch wire.Endpoint {
 		case ContractEndpointList, ContractEndpointShippingHealth, ContractEndpointShippingList:
-		case ContractEndpointAdd, ContractEndpointDetail, ContractEndpointDetailPatch, ContractEndpointShippingRead, ContractEndpointShippingWrite:
+		case ContractEndpointShippingRead, ContractEndpointShippingWrite, ContractEndpointDetailPatch:
+			signals.Paths = 1
+			switch {
+			case wire.HTTP == 504 && apiTimeout(root):
+				signals.BridgeShape = "timeout"
+			case wire.Endpoint == ContractEndpointDetailPatch && exactKeys(root, "ok", "report") && root["ok"] == true:
+				signals.BridgeShape = "report"
+			case wire.Endpoint != ContractEndpointDetailPatch && validShippingDocument(root, wire.Endpoint == ContractEndpointShippingWrite):
+				signals.BridgeShape = "address"
+			default:
+				signals.Malformed = true
+			}
+		case ContractEndpointAdd, ContractEndpointDetail:
 			walk.control(root, "", 1)
 		default:
 			signals.Malformed = true

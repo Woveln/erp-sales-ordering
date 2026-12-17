@@ -148,7 +148,10 @@ func (service *contractService) inspectBoundContract(ctx context.Context, user I
 	if result.State != "returned" || result.ContractVersion != version || !journal.validAtomicOutcome(WriteKindShippingPut, &result) || !validBillDigest(journal.Baseline) {
 		return
 	}
-	proof := shippingReadProof{ContractOrd: ord, ContractVersion: version}
+	proof := shippingReadProof{ContractOrd: ord, ContractVersion: version, Fields: map[string]shippingFieldEvidence{}}
+	for key, value := range Obj(address.Parsed["shipping_address"]) {
+		proof.Fields[key] = shippingFieldEvidence{Value: Str(value)}
+	}
 	if service.compareShippingObservation(ctx, intent, journal, &proof) == nil && proof.Baseline == journal.Baseline {
 		out["shipping"] = "baseline_matches"
 	}
@@ -739,6 +742,12 @@ func (service *contractService) loadVerifiedContractState(ctx context.Context, i
 			state.HasAddLedger = true
 		case WriteKindShippingPut:
 			state.HasShippingLedger = true
+			if atomicShipping(intent) {
+				result := journal.Results[event.Kind]
+				if result.State != "returned" || !journal.validAtomicOutcome(event.Kind, &result) {
+					return nil, Conflict("收货地址保存结果待核，缺少提交版本，请核对原合同，不要重复提交")
+				}
+			}
 		case WriteKindDetailPost:
 			state.HasDetailLedger = true
 			detailSeq = event.ObservationSeq
@@ -1562,45 +1571,15 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 					OrderID: intent.OrderID,
 				}, ContractEnvelopeRequest{RawBody: patchRaw})
 
-				patchResult := InterpretDetailPatchReceipt(intent, plan, patchWire)
-				_, signals := extractApprovalSignals(patchWire, string(WriteKindDetailPost))
-				invalidNotes := slices.ContainsFunc(patchResult.Blockers, func(blocker ObservationBlocker) bool {
-					return blocker.Code == "patch_receipt_invalid_notes"
-				})
-				timeoutOnly := patchWire.HTTP == 504 && len(patchWire.Raw) == 0 && patchWire.Parsed == nil && isTransientContractTransport(patchWire)
-				if signals.veto() || invalidNotes || !timeoutOnly && (!patchResult.Saved || patchResult.Uncertain || len(patchResult.SkippedNotes) > 0) {
-					state := "rejected"
-					if signals.veto() {
-						state = "approval_unconfirmed"
-					}
-					next, recordErr := service.recordWriteOutcome(ctx, boundary, WriteKindDetailPost, writeOutcomeRecord{
-						Signals: signals,
-						State:   state, Saved: reportedSaved(patchWire.Parsed), HTTPStatus: patchWire.HTTP, TransportOutcome: patchWire.TransportOutcome,
-						RequestDigest: patchWire.RequestDigest, ResponseDigest: patchWire.RawDigest,
-					})
-					if recordErr != nil {
-						return nil, recordErr
-					}
-					boundary = next
-					return nil, Conflict("合同明细补写失败或有跳过项，已暂停设址，请核对原合同")
+				result := detailOutcome(patchWire, remoteOrd, plan.EffectiveSubset)
+				next, recordErr := service.recordWriteOutcome(ctx, boundary, WriteKindDetailPost, result)
+				if recordErr != nil {
+					return nil, recordErr
 				}
-				if err = service.saveWriteWire(ctx, &boundary, WriteKindDetailPost, patchWire); err != nil {
-					return nil, err
-				}
-				extraWarnings = append(extraWarnings, patchResult.Warnings...)
-				if patchWire.TransportOutcome == TransportOutcomeUnauthorized || patchWire.TransportOutcome == TransportOutcomeForbidden {
+				boundary = next
+				if result.State != "returned" {
 					return nil, service.transportAPIError(patchWire, patchErr)
 				}
-				for _, blocker := range patchResult.Blockers {
-					if blocker.Code == "patch_receipt_invalid_raw_json" || blocker.Code == "patch_receipt_truncated" {
-						service.freezeClaimConflict(ctx, &boundary, blocker.Code, blocker.Message, user.Username)
-						return nil, Conflict(blocker.Message)
-					}
-				}
-				if patchResult.Uncertain || patchWire.TransportOutcome != TransportOutcomeOK {
-					return nil, service.transportAPIError(patchWire, patchErr)
-				}
-
 				// Reload verified state so SentSubset from contract_write_ledger enters history replay.
 				verifiedState, err = service.loadVerifiedContractState(ctx, intent)
 				if err != nil {
