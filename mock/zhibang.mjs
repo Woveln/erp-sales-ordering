@@ -148,7 +148,8 @@ const UPGRADED_UNIT_IDS = { 箱: '358', 件: '359', 公斤: '360' }
 const upgradedUnitId = name => UPGRADED_UNIT_IDS[text(name)] ?? '399'
 
 export function createMock({ user = 'mock', password = 'mock-password', log = console.log,
-  contractListJsonText = false, addPageBroken = false, upgradeDetailShape = false } = {}) {
+  contractListJsonText = false, addPageBroken = false, upgradeDetailShape = false,
+  ignoreContractCustomer = false, nativeDetailFields = false } = {}) {
   const sessions = new Set()
   const contracts = new Map()
   const webSessions = new Set()
@@ -589,7 +590,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         return reply(200, table(['line_id', 'contract_id', 'product_code', 'product_name', 'unit', 'quantity'], rows, filters))
       }
       const number = text(filters.get('htbh'))
+      const titleFilter = text(filters.get('title'))
+      const scoped = filters.get('datatype') === 'tel' && !ignoreContractCustomer
       const rows = [...contracts.values()].filter(c =>
+        (!scoped || c.customerKey > 0 && c.customerKey === integer(filters.get('ord'))) && c.title.includes(titleFilter) &&
         c.number.includes(number) && matches(search, c.number, c.customer, c.title))
         .map(c => [c.id, c.number, c.customer, c.title])
       return reply(200, table(['ord', 'htbh', 'CompanyName', 'Title'], rows, filters))
@@ -627,7 +631,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         ...Object.fromEntries(Object.entries(line)
           .filter(([key]) => !key.startsWith('sysIcusIInheritIdIidI') && key !== 'IsGift')),
         Id: nextLineId++,
-        detail: { ...(pendingDetail ?? {}) },
+        detail: { ...(nativeDetailFields ? Object.fromEntries(Object.entries(line).filter(([key]) => /^sysIcusIInheritIdIidI\d+$/.test(key) && !key.endsWith('4637'))) : {}), ...(pendingDetail ?? {}) },
       }))
       // 实测合同头 506_0（业务类型）写入同样被静默忽略：详情不回写，mock 直接丢弃。
       const policy = Object.fromEntries(Object.keys(body)
@@ -638,7 +642,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           'contractList', 'SignDate', 'BeginDate', 'SortName', 'StatusName', 'Currency',
           'PaymentStatus', 'PaybackMode', 'CKAccModel', 'InvoiceStatus', 'InvoiceMode', 'AutoCreateType'].includes(key)
           && !key.startsWith('!B__SysCusmf_')))
-      contracts.set(number, { id: nextId++, number, customer, title, items, policy, headerFields,
+      const owners = customers.filter(entry => entry.name === customer)
+      const customerKey = owners.length === 1 ? owners[0].id : null
+      contracts.set(number, { id: nextId++, number, customer, customerKey, title, items, policy, headerFields,
         remark,
         invoiceMode: body.InvoiceMode,
         deliveryAddress: text(body.DeliveryAddress), deliveryWay: text(body.DeliveryWay) })

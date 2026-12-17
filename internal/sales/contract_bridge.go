@@ -215,17 +215,20 @@ func (service *contractService) ReadShippingEnvelope(ctx context.Context, endpoi
 }
 
 func parseContractTableFromWire(wire Wire) (contractTable, error) {
+	return parseContractPage(wire, 0)
+}
+func parseContractPage(wire Wire, index int) (contractTable, error) {
 	result := contractTable{total: -1}
 	doc := wire.Parsed
 	if doc == nil {
 		return result, Fail(502, "智邦合同列表响应报文无效")
 	}
 	code, _ := contractInteger(doc["Code"])
-	status, _ := contractInteger(Obj(doc["header"])["status"])
+	status, present := contractInteger(Obj(doc["header"])["status"])
 	if code == 400 || status == 15 {
 		return result, Fail(401, "智邦会话失效，请重新登录")
 	}
-	if status != 0 {
+	if !present || status != 0 {
 		return result, Fail(502, fmt.Sprintf("智邦档案查询失败（状态 %d）", status))
 	}
 	nestedObj := func(container Object, key, path string) Object {
@@ -327,20 +330,39 @@ func parseContractTableFromWire(wire Wire) (contractTable, error) {
 			result.total = count
 			hasTotal = true
 		}
+		if index > 0 {
+			for field, want := range map[string]int64{"pageindex": int64(index), "pagesize": 50, "pagecount": (result.total + 49) / 50} {
+				if raw, found := pageObj[field]; found {
+					actual, valid := contractInteger(raw)
+					if !valid || actual != want {
+						return result, Fail(502, "智邦合同分页信息不一致")
+					}
+				}
+			}
+		}
 	}
 	return result, nil
 }
 
 func (service *contractService) LookupContractEnvelope(ctx context.Context, token, orderID, number, customer string) (ContractLookupResult, Wire, error) {
+	return service.lookupContractPages(ctx, token, orderID, number, customer, 0)
+}
+
+func (service *contractService) lookupContractPages(ctx context.Context, token, orderID, number, customer string, customerKey int64) (ContractLookupResult, Wire, error) {
 	if service.columns == nil {
 		return ContractLookupResult{Status: LookupTransportFailed, TransportOutcome: TransportOutcomeUnavailable, Detail: "智邦合同回查尚未配置"}, Wire{Endpoint: ContractEndpointList, TransportOutcome: TransportOutcomeUnavailable}, Fail(503, "智邦合同回查尚未配置")
 	}
 	readPage := func(page int) (Wire, error) {
 		datas := []Object{{"id": "htbh", "val": number}, {"id": "pagesize", "val": 50}, {"id": "pageindex", "val": page}}
+		path := contractListPath
+		if customerKey > 0 {
+			path = "/v1/mobile/salesmanage/contract/billlist.asp"
+			datas = append(datas, Object{"id": "datatype", "val": "tel"}, Object{"id": "ord", "val": customerKey})
+		}
 		return service.ReadEnvelope(ctx, ContractEndpoint{
 			Kind:    ContractEndpointList,
 			Method:  http.MethodPost,
-			Path:    contractListPath,
+			Path:    path,
 			OrderID: orderID,
 		}, ContractEnvelopeRequest{Body: Object{"session": token, "cmdkey": "refresh", "datas": datas}})
 	}
@@ -367,7 +389,7 @@ func (service *contractService) LookupContractEnvelope(ctx context.Context, toke
 		}
 		return res, wire, err
 	}
-	table, parseErr := parseContractTableFromWire(wire)
+	table, parseErr := parseContractPage(wire, 1)
 	if parseErr != nil {
 		if contractStatus(parseErr) == 401 {
 			res.Status = LookupTransportFailed
@@ -402,7 +424,7 @@ func (service *contractService) LookupContractEnvelope(ctx context.Context, toke
 				res.TransportOutcome = next.TransportOutcome
 				return res, next, problem
 			}
-			part, problem := parseContractTableFromWire(next)
+			part, problem := parseContractPage(next, page)
 			if problem != nil || part.total != table.total || !slices.Equal(part.columns, table.columns) || len(part.rows) != min(50, int(table.total)-len(table.rows)) {
 				return res, next, problem
 			}
@@ -420,7 +442,7 @@ func (service *contractService) LookupContractEnvelope(ctx context.Context, toke
 			return res, wire, Fail(502, res.Detail)
 		}
 		seen[ord] = true
-		candidate := strings.TrimSpace(contractText(table.cell(row, Str(service.columns["number"]))))
+		candidate := contractText(table.cell(row, Str(service.columns["number"])))
 		if candidate == "" {
 			res.Status = LookupInvalidEnvelope
 			res.Detail = "智邦合同列表缺少合同编号"

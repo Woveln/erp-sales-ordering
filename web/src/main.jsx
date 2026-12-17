@@ -2149,7 +2149,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
     {lookup && <p className="inline-alert" role="status">{lookup.ownership === 'receipt_bound'
       ? `原合同 ${lookup.number} 的创建回执已核对。${lookup.approval === 'pending' ? '智邦待审批。' : ''}${lookup.shipping === 'address_matches_only' ? '地址相同，保存结果仍未确认。' : ''}请财务核对，订单尚未批准。`
       : lookup.status === 'found'
-      ? `查到同号候选合同 ${lookup.number}，尚未证明由本单创建，请财务核对。`
+      ? `查到同号候选合同 ${lookup.number}，尚未证明由本单创建，请财务核对。${lookup.requested_ord ? `查询编号 ${lookup.requested_ord}，详情返回的合同编号 ${lookup.reported_ord ?? '未核实'}，客户编号 ${lookup.reported_customer_id ?? '未核实'}。` : ''}`
       : lookup.status === 'not_found' ? '未查到同号合同，不能据此重发。' : '无法确认合同归属，请财务核对原单。'}</p>}
   </section> : order.state === 'approved' && identity.staff ? <section className={dialog ? 'order-dialog-section' : 'card'}>
     <div className="card-title spread"><h2>智邦合同</h2>

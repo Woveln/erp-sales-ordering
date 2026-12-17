@@ -65,7 +65,7 @@ func (service *contractService) lookupHandler(writer http.ResponseWriter, req *h
 		"ownership":         "unconfirmed",
 	}
 	if claim != nil {
-		out["last_checked"] = claim.UpdatedAt
+		out["claim_updated_at"] = claim.UpdatedAt
 		out["reason"] = claim.ConflictReason
 	}
 	switch lookup.Status {
@@ -77,6 +77,24 @@ func (service *contractService) lookupHandler(writer http.ResponseWriter, req *h
 			out["ownership"] = "linked"
 		} else if claim != nil && claim.ProtocolVersion == claimProtocolV2 && claim.AddEvidence == addEvidenceAcknowledged && claim.ConfirmedOrd == out["id"] {
 			service.inspectBoundContract(req.Context(), user, order, claim, lookup.RemoteOrd, out)
+		} else if user.Finance() && claim != nil && claim.ConflictReason == "unbound_receipt" && claim.ContractNumber == number && claim.ReturnRevision == Int(order["return_revision"]) && claim.CustomerID == Int(order["customer_id"]) && claim.SnapshotDigest == contractSnapshotDigest(Obj(order["snapshot"])) {
+			out["requested_ord"] = out["id"]
+			remote := parsePositiveOrd(Str(Obj(order["snapshot"])["zhibang_customer_id"]))
+			if remote > 0 {
+				scoped, _, scopeErr := service.lookupContractPages(req.Context(), "", Str(order["id"]), number, lookup.ObservedCustomer, remote)
+				if scopeErr == nil {
+					out["customer_filter_digest"] = scoped.RawDigest
+					out["customer_filter_status"] = string(scoped.Status)
+					out["customer_filter_same_candidate"] = scoped.Status == LookupUniqueMatch && scoped.RemoteOrd == lookup.RemoteOrd
+				}
+			}
+			wire, problem := service.ReadContractDetailEnvelope(req.Context(), user.Token, Str(order["id"]), lookup.RemoteOrd)
+			if problem == nil && wire.HTTP == 200 && wire.TransportOutcome == TransportOutcomeOK && !wire.Truncated && len(wire.Raw) > 0 && contractSHA256Hex(wire.Raw) == wire.RawDigest {
+				root, decodeErr := decodeStrictEnvelopeJSONObject(wire.Raw)
+				if decodeErr == nil && exactContractNumber(root["Code"], 200) {
+					showCandidateIdentity(out, Obj(root["Data"]), number, lookup.RemoteOrd)
+				}
+			}
 		}
 	case LookupNotFound:
 		out["status"] = "not_found"
@@ -92,7 +110,22 @@ func (service *contractService) lookupHandler(writer http.ResponseWriter, req *h
 			out["detail"] = lookup.Detail
 		}
 	}
+	out["last_checked"] = time.Now().UTC().Format(time.RFC3339Nano)
 	return JSON(writer, 200, out)
+}
+
+func showCandidateIdentity(out, data Object, number string, requested int64) {
+	if data["Htid"] != number {
+		return
+	}
+	reported := protocolInteger(data["ord"])
+	if reported == 0 {
+		return
+	}
+	out["reported_ord"] = formatPositiveOrd(reported)
+	if customer := protocolInteger(data["CompanyId"]); reported == requested && customer > 0 {
+		out["reported_customer_id"] = formatPositiveOrd(customer)
+	}
 }
 
 func (service *contractService) inspectBoundContract(ctx context.Context, user Identity, order Object, claim *contractClaim, ord int64, out Object) {

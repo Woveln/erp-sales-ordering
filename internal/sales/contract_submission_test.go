@@ -6,6 +6,19 @@ import (
 	"testing"
 )
 
+func TestCandidateIdentityReadOnly(test *testing.T) {
+	for _, example := range []struct {
+		ord, customer   any
+		reported, owner string
+	}{{nil, nil, "", ""}, {nil, json.Number("7"), "", ""}, {json.Number("48"), nil, "48", ""}, {json.Number("49"), json.Number("7"), "49", ""}, {json.Number("48"), json.Number("8"), "48", "8"}, {json.Number("48"), json.Number("7"), "48", "7"}} {
+		out := Object{"ownership": "unconfirmed", "requested_ord": "48"}
+		showCandidateIdentity(out, Object{"Htid": "S1", "CompanyName": "同名客户", "ord": example.ord, "CompanyId": example.customer}, "S1", 48)
+		if Str(out["reported_ord"]) != example.reported || Str(out["reported_customer_id"]) != example.owner || out["ownership"] != "unconfirmed" {
+			test.Fatal(out)
+		}
+	}
+}
+
 func TestSubmissionWireReplay(test *testing.T) {
 	intent := FrozenIntent{Instance: "fixture", OrderID: UUID(), ReturnRevision: 3, Creation: &contractProof{Instance: UUID(), Tenant: "loopback", DetailSubmissionSchema: detailSubmissionSchema}}
 	body := Object{"rows": []Object{{"row_id": 97, "business_type": "赠送"}}}
