@@ -1,5 +1,5 @@
 import { useId } from 'react'
-import { defaultShippingAddressStatus, shippingPhoneLines } from './shipping-selection.js'
+import { defaultShippingAddressStatus, shippingDeadline, shippingPhoneLines } from './shipping-selection.js'
 
 function addressSelected(selection, row) {
   return Boolean(selection && row
@@ -27,9 +27,9 @@ export function ShippingAddressPicker({
   return <fieldset className="shipping-address-field wide-field" disabled={disabled || busy}>
     <legend>客户收货地址<span className="muted">{readOnly ? '（只读）' : '（可不选）'}</span></legend>
     {readOnly ? <>
-      <p className="shipping-address-help">地址仅供查询，不随订单提交。{customerView
-        ? '可无地址提交，请向业务员确认收货信息。'
-        : '可无地址开单，系统不会自动设址。请经办人在智邦手工核对和设置收货地址。'}</p>
+      <p className="shipping-address-help">{customerView
+        ? '地址仅供查询，不随订单提交。可无地址提交，请在提交前向业务员确认收货信息。'
+        : '可无地址开单，系统不会自动设址。' + shippingDeadline}</p>
       {loading ? <p role="status">正在读取收货地址…</p> : error ? <p role="alert">{error}</p>
         : !addresses.length && <p role="status">该客户暂无收货地址。</p>}
     </> : <>

@@ -2654,7 +2654,7 @@ test('客户退回订单包含权限外手工成交条件时明确提示管理�
 test('只读地址即使可写也没有选择入口，重读和失败不显示上一客户地址', () => {
   const render = props => ui.renderShippingAddressPicker({ readOnly: true, writeEnabled: true, ...props })
   const html = render({ selection: { address_id: 'old' } })
-  assert.match(html, /经办人在智邦手工核对和设置/)
+  assert.match(html, /智邦送审前手工核对和设置地址.*可能立即送审.*审批后无法修改/)
   assert.match(html, /合成收件人甲/)
   assert.doesNotMatch(html, /radio|改用留空|本单已选/)
   assert.match(render({ addresses: [] }), /暂无收货地址/)

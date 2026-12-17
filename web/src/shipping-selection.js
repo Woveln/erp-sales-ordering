@@ -674,3 +674,4 @@ export function shippingSubmissionErrorText(error) {
 export function shippingCustomerKey(value) {
   return rawIdentity(value)
 }
+export const shippingDeadline = '收货地址仅供查询。请经办人在智邦送审前手工核对和设置地址。生成合同可能立即送审，需改址请先联系财务确认处理方式，审批后无法修改。'

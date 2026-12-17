@@ -51,7 +51,7 @@ import { attachDialogBackdropFallback } from './dialog-backdrop.js'
 import { isPolicySchemaConflict, isPolicyWriteRequest, policySchemaConflictMessage, withPolicySchemaHeader } from './policy-schema.js'
 import { ShippingAddressPicker, ShippingStatusPanel, ShippingStatusText } from './shipping-address.jsx'
 import {
-  historicalShippingAddress, matchShippingSelection, normalizeShippingAddresses,
+  historicalShippingAddress, matchShippingSelection, normalizeShippingAddresses, shippingDeadline,
   normalizeShippingSelection, resolveInitialShippingSelection, savedShippingSelectionState,
   shippingAddressChanged, shippingAddressLoadError, shippingAddressServiceUnavailable,
   shippingAddressServiceUnavailableText, shippingAddressesPath, shippingCustomerKey,
@@ -1726,6 +1726,8 @@ function OrderList({ onOpen, refreshKey, identity }) {
       role={reviewResult.error ? 'alert' : 'status'}>
       {shortNumber(reviewResult.order.number)} · {reviewResult.text}
     </p>}
+    {staff && rows?.some(row => row.can_review && row.order.state === 'pending') &&
+      <p className="inline-alert">{shippingDeadline}</p>}
     {blocked && rows?.some(row => row.can_review && row.order.state === 'pending') &&
       <p className="inline-alert">{blocked}</p>}
     {rows?.length > 0 && <div className="result-bar">
@@ -2018,6 +2020,8 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
     } finally { setBusy(false) }
   }
   const actions = <div className="detail-actions">
+    {identity.staff && order.state === 'pending' && (can_review || can_manage_contract) &&
+      <p className="inline-alert">{shippingDeadline}</p>}
     <button className="button secondary" onClick={dialog ? onClose : onBack}>返回列表</button>
     {order.state === 'pending' && can_review && <>
       <button className="button primary" disabled={busy || Boolean(approvalBlock(identity))}
