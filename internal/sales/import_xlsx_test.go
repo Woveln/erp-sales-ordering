@@ -4,7 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/csv"
+	"fmt"
 	"io"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +18,11 @@ func importExcelFixture(t *testing.T, body, styles string) []byte {
 	t.Helper()
 	book := importTemplateBook([]string{"正常返利", "特约&合作"})
 	book.Sheets[0].XML = strings.Replace(book.Sheets[0].XML, "</sheetData>", body+"</sheetData>", 1)
+	return importStyledWorkbook(t, book, styles)
+}
+
+func importStyledWorkbook(t *testing.T, book *reportBook, styles string) []byte {
+	t.Helper()
 	data, err := book.bytes()
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +55,64 @@ func importExcelFixture(t *testing.T, body, styles string) []byte {
 		t.Fatal(err)
 	}
 	return out.Bytes()
+}
+
+func TestImportExcelLegacySplitColumnStyles(test *testing.T) {
+	fixture, _ := oldPolicyFixture(test, true)
+	row := make([]string, 47)
+	copy(row, []string{"测试客户", "主品A", "包", "", "2.75", "7", "10", "箱", "", "", "", "赠品B"})
+	for index := 27; index < len(row); index += 2 {
+		row[index], row[index+1] = "1", "赠送"
+	}
+	row[30] = "促销"
+	body := importTemplateRow(4, row, false)
+	for _, ref := range []string{"AR4", "AT4"} {
+		body = strings.Replace(body, `<c r="`+ref+`" t="inlineStr" s="0"><is><t>1</t></is></c>`, `<c r="`+ref+`"><v>1</v></c>`, 1)
+	}
+	parse := func(column, format int) (Object, error) {
+		book := importTemplateBook(nil)
+		book.Sheets[0].XML = importSheetStart + fmt.Sprintf(`<cols><col min="%d" max="%d" style="1"/></cols><sheetData>`, column, column) + importTemplateRow(1, oldPolicyHeader(47), true) + body + `</sheetData></worksheet>`
+		data := importStyledWorkbook(test, book, fmt.Sprintf(`<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="%d"/></cellXfs></styleSheet>`, format))
+		request := httptest.NewRequest("POST", "/parse-xlsx", bytes.NewReader(data))
+		response := httptest.NewRecorder()
+		err := importParseXLSX(response, request, Identity{Admin: true})
+		var result Object
+		if response.Body.Len() > 0 && Decode(response.Body.Bytes(), &result) != nil {
+			test.Fatal(response.Body.String())
+		}
+		return result, err
+	}
+	for segment, column := range map[int]int{9: 44, 10: 46} {
+		result, err := parse(column, 10)
+		want := fmt.Sprintf("第 4 行第 %d 列（拆分%d数量）：本列不能填写百分比", column, segment)
+		if err == nil || !strings.Contains(err.Error(), want) || result["csv"] != nil || result["preview_token"] != nil {
+			test.Fatal(column, err, result)
+		}
+		for _, table := range []string{"gift_rules_v2", "rebate_rules", "rule_audit", "policy_import_batches"} {
+			if fixture.count(test, table) != 0 {
+				test.Fatal(column, table)
+			}
+		}
+	}
+	result, err := parse(46, 1)
+	if err != nil {
+		test.Fatal(err)
+	}
+	input := fixture.preview(test, Str(result["csv"]))
+	for range 2 {
+		if status, receipt := fixture.post(importTestRoot+"confirm", input); status != 200 || receipt["code"] != "committed" {
+			test.Fatal(status, receipt)
+		}
+		for table, expected := range map[string]int{"gift_rules_v2": 1, "rebate_rules": 1, "rule_audit": 2, "policy_import_batches": 1} {
+			if actual := fixture.count(test, table); actual != expected {
+				test.Fatal(table, actual)
+			}
+		}
+	}
+	var count int
+	if err := fixture.app.DB.QueryRow(`SELECT json_array_length(tiers_json,'$[0].split') FROM gift_rules_v2`).Scan(&count); err != nil || count != 10 {
+		test.Fatal(count, err)
+	}
 }
 
 func TestImportExcelRoundtrip(t *testing.T) {

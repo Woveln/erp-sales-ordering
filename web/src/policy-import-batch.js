@@ -187,6 +187,9 @@ function validCombinedPreview(preview, overwrite) {
     && lines.size === preview.rows.length
     && preview.rows.every(row => isPlainObject(row) && Number.isSafeInteger(row.line) && row.line >= 2
       && hasNoLegacyUnitKeys(row)
+      && (row.legacy_source === undefined || (isPlainObject(row.legacy_source)
+        && [27, 31, 47].includes(row.legacy_source.width) && typeof row.legacy_source.sale === 'string'
+        && typeof row.legacy_source.gift === 'string' && Object.keys(row.legacy_source).length === 3))
       && isPlainObject(row.fields)
       && Object.keys(row.fields).every(key => COMBINED_POLICY_COLUMN_SET.has(key) && typeof row.fields[key] === 'string'))
     && preview.impacts.every(impact => isPlainObject(impact) && hasNoLegacyUnitKeys(impact)

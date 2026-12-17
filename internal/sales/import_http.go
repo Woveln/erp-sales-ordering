@@ -249,6 +249,9 @@ func (input importRequest) build(ctx context.Context, tx *sql.Tx, rows []importC
 			if input.kind == "customer-policies" {
 				units = append(units, product["default_unit_id"], product["units"], product["gift_units"])
 			}
+			if group := directory.mainGroups[id]; group != nil {
+				units = append(units, group.targetID, group.target, group.factors)
+			}
 			plan.Units[fmt.Sprint(id)] = units
 		}
 	}
@@ -299,6 +302,7 @@ func (app *App) importBatch(confirm bool) Handler {
 		if err != nil {
 			return failOrReplay(err)
 		}
+		directory.loadLegacyGroups(ctx, app, rows)
 		lockVerified := func() (func(), error) {
 			unlock, lockErr := importLockSource(app, needed, source)
 			if lockErr != nil {

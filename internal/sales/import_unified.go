@@ -569,6 +569,9 @@ func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, ro
 			freight.key = importFreightKey{*customerID, *productID, 0}
 		}
 	}
+	if row.legacy != nil {
+		v.checkLegacyUnits(d, original, hasGift && !noAutoGift, hasFreight, rebateScope == "customer_product")
+	}
 	plan.Rows = append(plan.Rows, original)
 	if len(v.issues) > 0 {
 		plan.Issues = append(plan.Issues, v.issues...)
