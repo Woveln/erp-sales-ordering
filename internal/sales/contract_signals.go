@@ -229,6 +229,10 @@ func extractApprovalSignals(wire Wire, phase string) (Object, *approvalSignals) 
 				len(wire.Raw) > 0 && wire.RawDigest != "" && !signals.Malformed && exactKeys(root, "Code", "Msg", "Data") &&
 				exactContractNumber(root["Code"], 200) && root["Data"] == nil && (root["Msg"] == "保存成功" || root["Msg"] == "成功") {
 				walk.control(Object{"Code": root["Code"], "Data": nil}, "", 1)
+			} else if _, object := root["Data"].(Object); object && phase != string(StageReceipt) && wire.Endpoint == ContractEndpointDetail && wire.Method == "POST" && wire.HTTP == 200 && wire.TransportOutcome == TransportOutcomeOK &&
+				len(wire.Raw) > 0 && wire.RawDigest != "" && !wire.Truncated && !signals.Malformed && exactKeys(root, "Code", "Msg", "Data") &&
+				exactContractNumber(root["Code"], 200) && root["Msg"] == "成功" {
+				walk.control(Object{"Code": root["Code"], "Data": root["Data"]}, "", 1)
 			} else {
 				walk.control(root, "", 1)
 			}
