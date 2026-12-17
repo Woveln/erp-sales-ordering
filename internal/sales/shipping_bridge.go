@@ -189,7 +189,12 @@ func (client *shippingClient) endpoint() (string, string, *http.Client, error) {
 			httpClient = client.catalog.client
 		}
 	}
-	if !shippingLoopbackBase(base) {
+	// Production clients may only use the Bridge pinned at startup.
+	if client.catalog != nil {
+		if base == "" || base != client.catalog.origin || !client.catalog.ContractOriginOK() {
+			return "", "", nil, &shippingBridgeError{Kind: "unavailable", Code: "shipping_address_unavailable"}
+		}
+	} else if !shippingLoopbackBase(base) {
 		return "", "", nil, &shippingBridgeError{Kind: "unavailable", Code: "shipping_address_unavailable"}
 	}
 	if httpClient == nil {

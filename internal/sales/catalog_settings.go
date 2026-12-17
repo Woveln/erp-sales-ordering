@@ -82,6 +82,10 @@ func RegisterCatalog(app *App, routes Routes) error {
 		if !ok {
 			token = os.Getenv("ZHIBANG_BRIDGE_TOKEN")
 		}
+		service.shippingListToken = strings.TrimSpace(app.Settings["ZHIBANG_SHIPPING_LIST_TOKEN"])
+		if !catalogPrintable(service.shippingListToken) {
+			return Bad("ZHIBANG_SHIPPING_LIST_TOKEN 须为可打印 ASCII 字符")
+		}
 		service.bearer = strings.TrimSpace(token)
 		if !catalogPrintable(service.bearer) {
 			return Bad("ZHIBANG_BRIDGE_TOKEN 须为可打印 ASCII 字符")

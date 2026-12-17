@@ -163,26 +163,22 @@ node mock/e2e-stack.mjs start --sales-bin "$SALES_TEST_GO_BIN" --data-dir "$refe
 export CONTRACT_TEST_STACK_MANIFEST="$reference/manifest.json"
 bridge=$(node -p 'require(process.env.CONTRACT_TEST_STACK_MANIFEST).bridge')
 
-CGO_ENABLED=1 CC=gcc GOTOOLCHAIN=local \
-  CATALOG_TEST_BRIDGE_URL="$bridge" CATALOG_TEST_BRIDGE_TOKEN=mock-bridge-token \
-  go test -mod=readonly -race -count=1 -v ./... 2>&1 | tee "$reference/go-race.log"
-if grep -q -- '--- SKIP:' "$reference/go-race.log"; then
-  exit 1
-fi
-
-CGO_ENABLED=1 CC=musl-gcc GOTOOLCHAIN=local \
-  CATALOG_TEST_BRIDGE_URL="$bridge" CATALOG_TEST_BRIDGE_TOKEN=mock-bridge-token \
-  go test -mod=readonly -count=1 -tags netgo \
-    -ldflags "-linkmode external -extldflags -static" -v ./... 2>&1 | tee "$reference/go-musl.log"
-if grep -q -- '--- SKIP:' "$reference/go-musl.log"; then
-  exit 1
-fi
-
+export CATALOG_TEST_BRIDGE_URL="$bridge" CATALOG_TEST_BRIDGE_TOKEN=mock-bridge-token
+run_suite() {
+  local name=$1 log="$reference/$1.log" started=$SECONDS
+  shift
+  echo "开始 $name"
+  if ! "$@" >"$log" 2>&1 || grep -Eq -- '--- SKIP:|^# SKIP|^ok .* # SKIP' "$log"; then
+    grep -E -- '--- (FAIL|SKIP):|^not ok| # SKIP' "$log" | head -40 >&2 || true
+    tail -80 "$log" >&2
+    return 1
+  fi
+  echo "$name 通过，用时 $((SECONDS-started)) 秒"
+}
+run_suite race env CC=gcc go test -mod=readonly -race -count=1 -v ./...
+run_suite musl go test -mod=readonly -count=1 -tags netgo \
+  -ldflags "-linkmode external -extldflags -static" -v ./...
 unset MOCK_TEST_SALES_URL
-MOCK_TEST_SALES_BIN="$SALES_TEST_GO_BIN" MOCK_TEST_REQUIRE_BRIDGE=1 \
-  node --test --test-reporter=tap mock/contract-flow.test.mjs | tee "$reference/flow.tap"
-if grep -Eq '^# SKIP|^ok .* # SKIP' "$reference/flow.tap"; then
-  echo '三层回归不得跳过用例。' >&2
-  exit 1
-fi
+run_suite flow env MOCK_TEST_SALES_BIN="$SALES_TEST_GO_BIN" MOCK_TEST_REQUIRE_BRIDGE=1 \
+  node --test --test-reporter=tap mock/contract-flow.test.mjs
 shasum -a 256 -c target/sales-go.sha256
