@@ -442,8 +442,8 @@ func EvaluateContractWithVerifiedHistory(intent FrozenIntent, stage EvaluateStag
 		if intent.Creation != nil && stage != StageReceipt && (!creationAliases(doc, intent, intent.ExpectedRemoteOrd) || !creationAliases(wire.Parsed, intent, intent.ExpectedRemoteOrd)) {
 			evaluated.Identity.Approval.ReviewerState = "invalid"
 		}
-		if stage != StageReceipt && evaluated.Identity.Approval.incompleteCoverage(evaluated, intent) {
-			evaluated.Blockers = append(evaluated.Blockers, ObservationBlocker{Code: "partial_contract_visibility", FatalFreeze: true, SnapshotIndex: -1, Message: "智邦未返回账期或部分明细保护字段，已暂停写入和审批，请在原入口人工核对"})
+		if issue := evaluated.Identity.Approval.coverageIssue(evaluated, intent); stage != StageReceipt && issue != "" {
+			evaluated.Blockers = append(evaluated.Blockers, ObservationBlocker{Code: "partial_contract_visibility", FatalFreeze: true, SnapshotIndex: -1, Message: "智邦合同保护字段无法核实（" + issue + "），已暂停写入和审批，请在原入口人工核对"})
 			evaluated.Deny.BlockAllWrites = true
 			for index := range evaluated.Rows {
 				evaluated.Rows[index].AllowMask = map[string]bool{}

@@ -706,8 +706,10 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 	if attempt <= 0 {
 		attempt = 1
 	}
+	crossCheck := service.canCrossCheck(customer) && !shippingIntent.Selected
 	intent := FrozenIntent{
-		CrossCheck:            service.canCrossCheck(customer) && !shippingIntent.Selected,
+		CrossCheck:            crossCheck,
+		DetailProductOrd:      crossCheck && creation == nil,
 		Creation:              creation,
 		ProtocolVersion:       2,
 		Instance:              service.claimInstance(),
@@ -996,13 +998,20 @@ func (service *contractService) runDetailStage(
 	*boundary = beginReceipt.Boundary
 
 	wire, wireErr := service.ReadContractDetailEnvelope(ctx, user.Token, intent.OrderID, remoteOrd)
-	obs, nextHist := EvaluateContractWithVerifiedHistory(intent, stage, wire, *hist)
-	if intent.CrossCheck && wireErr == nil && wire.TransportOutcome == TransportOutcomeOK {
+	check := intent.CrossCheck && wireErr == nil && wire.TransportOutcome == TransportOutcomeOK
+	if check {
 		proof, problem := service.crossCheck(ctx, intent, remoteOrd)
-		if problem != nil || Obj(wire.Parsed["Data"])["Htid"] != intent.OrderNumber || !creationAliases(Obj(wire.Parsed["Data"]), intent, remoteOrd) {
+		doc := Obj(wire.Parsed["Data"])
+		if problem == nil && proof.valid(intent) && proof.Ord == remoteOrd && doc["Htid"] == intent.OrderNumber && creationAliases(doc, intent, remoteOrd) && creationAliases(wire.Parsed, intent, remoteOrd) && wire.Endpoint == ContractEndpointDetail && wire.RequestDigest == reqDigest {
+			intent.detailProof = proof
+		}
+	}
+	obs, nextHist := EvaluateContractWithVerifiedHistory(intent, stage, wire, *hist)
+	if check {
+		if intent.detailProof == nil {
 			obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "contract_identity_mismatch", FatalFreeze: true, Message: "合同查号与客户证据不一致"})
 		} else {
-			obs.Identity.LookupProof = proof
+			obs.Identity.LookupProof = intent.detailProof
 		}
 		obs.Digest = ComputeObservationDigest(obs)
 		obs, nextHist = applyContractHistoryTransition(intent, *hist, obs, nil)

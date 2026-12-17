@@ -257,24 +257,47 @@ func reportedSaved(doc Object) *bool {
 }
 
 func (proof *approvalEvidence) incompleteCoverage(obs Observation, intent FrozenIntent) bool {
-	if proof == nil || !protectedValuePresent(proof.Days) || len(proof.Cells) == 0 || len(proof.Cells) != len(obs.Rows) {
-		return true
+	return proof.coverageIssue(obs, intent) != ""
+}
+
+func protectedIssue(raw string) string {
+	switch raw {
+	case "":
+		return "缺失"
+	case "null":
+		return "为 null"
+	case `""`:
+		return "为空串"
+	default:
+		return "为空白或类型异常"
+	}
+}
+
+func (proof *approvalEvidence) coverageIssue(obs Observation, intent FrozenIntent) string {
+	if proof == nil {
+		return "审批证据缺失"
+	}
+	if !protectedValuePresent(proof.Days) {
+		return "FkDays" + protectedIssue(proof.Days)
+	}
+	if len(proof.Cells) == 0 || len(proof.Cells) != len(obs.Rows) {
+		return "明细行数或行 ID 异常"
 	}
 	for _, row := range obs.Rows {
 		cells := proof.Cells[row.RowID]
 		if row.RowID <= 0 || len(cells) != len(protectedColumns)*2 {
-			return true
+			return "明细行 ID 或保护列数异常"
 		}
 		for _, suffix := range protectedColumns {
 			key, alias := "sysIcusIInheritIdIidI"+suffix, "!B__SysCusmf_"+suffix
 			raw, exists := cells[key]
 			other, known := cells[alias]
 			if !exists || !known || raw != "" && other != "" && raw != other {
-				return true
+				return suffix + " 别名冲突或证据不完整"
 			}
 			if raw == "" {
 				if intent.Creation != nil {
-					return true
+					return key + "缺失"
 				}
 				key, raw = alias, other
 			}
@@ -282,11 +305,11 @@ func (proof *approvalEvidence) incompleteCoverage(obs Observation, intent Frozen
 				continue
 			}
 			if !protectedValuePresent(raw) {
-				return true
+				return suffix + protectedIssue(raw)
 			}
 		}
 	}
-	return false
+	return ""
 }
 
 func protectedValuePresent(raw string) bool {

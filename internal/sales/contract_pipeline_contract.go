@@ -298,6 +298,8 @@ type FrozenLineIntent struct {
 // namespace proof, typed expected lines, and endpoint field descriptors before
 // entering Evaluate or persistence operations.
 type FrozenIntent struct {
+	DetailProductOrd      bool `json:"detail_product_ord,omitempty"`
+	detailProof           *contractLookupProof
 	CrossCheck            bool                   `json:"cross_check,omitempty"`
 	Creation              *contractProof         `json:"creation,omitempty"`
 	ProtocolVersion       int64                  `json:"protocol_version"`
@@ -386,6 +388,7 @@ type ObservedRow struct {
 	RowIDState         FieldValueState            `json:"row_id_state"`
 	SnapshotIndex      int                        `json:"snapshot_index"`
 	ParentOrd          int64                      `json:"parent_ord,omitempty"`
+	RemoteProductID    int64                      `json:"remote_product_id,omitempty"`
 	ParentOrdState     FieldValueState            `json:"parent_ord_state"`
 	Code               string                     `json:"code,omitempty"`
 	Name               string                     `json:"name,omitempty"`
