@@ -65,6 +65,7 @@ type importPlan struct {
 	Counts         Object
 	Changes        []importPlanChange
 	ExplicitSplits []importExplicitSplit
+	giftIDs        map[int64]bool
 	Kind           string
 	Actor          string
 	FileDigest     string

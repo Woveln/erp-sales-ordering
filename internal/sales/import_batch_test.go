@@ -26,6 +26,9 @@ func (catalog *importTestCatalog) ImportDirectory(ctx context.Context, fresh boo
 	return []Object{{"id": 1, "name": "模拟甲", "code": "A"}, {"id": 2, "name": "模拟乙", "code": "B"}}, []Object{{"id": 9, "code": "P", "name": "模拟点心", "unit": "件", "default_unit_id": 1, "units": catalog.units, "gift_units": catalog.units}}, "demo", nil
 }
 func (catalog *importTestCatalog) LockSource(source string) (func(), error) { return func() {}, nil }
+func (catalog *importTestCatalog) Bridge(context.Context, string, string, string, Object) (Object, error) {
+	return Object{"raw": mainUnitHTML([5]string{"数量组", "件", "1", "是", "否"})}, nil
+}
 func (catalog *importTestCatalog) BusinessTypes(ctx context.Context, refresh bool) Object {
 	catalog.optionCalls.Add(1)
 	if catalog.options != nil {
@@ -39,6 +42,53 @@ func (catalog *importTestCatalog) optionCount() int { return int(catalog.optionC
 type importFixture struct {
 	app    *App
 	router *http.ServeMux
+}
+
+func TestImportActiveGiftMainUnit(test *testing.T) {
+	fixture, catalog := oldPolicyFixture(test, true)
+	first := make([]string, 45)
+	first[0], first[1], first[4], first[5] = "测试客户", "主品A", "5", "1"
+	second := append([]string(nil), first...)
+	second[importColRebateAmount], second[importColFreight] = "1", "2"
+	second[importColBuyQuantity], second[importColGiftQuantity], second[importColGiftName] = "10", "2", "赠品B"
+	file := func() string {
+		return strings.Join(importCombined, ",") + "\n" + strings.Join(first, ",") + "\n" + strings.Join(second, ",")
+	}
+	valid := catalog.rawPages[20]
+	input := fixture.preview(test, file())
+	catalog.rawPages[20] = mainUnitHTML([5]string{"数量组", "袋", "1", "否", "否"})
+	status, preview := fixture.post(importTestRoot+"preview", Object{"csv": file()})
+	issues := Objects(preview["issues"])
+	if status != 200 || preview["preview_token"] != nil || len(issues) != 1 || issues[0]["code"] != "gift_unit_invalid" || Int(issues[0]["line"]) != 3 {
+		test.Fatal(status, preview)
+	}
+	if status, result := fixture.post(importTestRoot+"confirm", input); status != 409 || result["code"] != "preview_stale" {
+		test.Fatal(status, result)
+	}
+	for _, table := range strings.Fields("rule_audit customer_product_freight_audit rebate_rules gift_rules_v2 customer_product_freight") {
+		if fixture.count(test, table) != 0 {
+			test.Fatal(table)
+		}
+	}
+	first[importColGiftEnabled] = "否"
+	fixture.preview(test, file())
+	first[importColGiftEnabled] = ""
+	catalog.rawPages[20] = valid
+	if status, result := fixture.post(importTestRoot+"confirm", fixture.preview(test, file())); status != 200 || result["code"] != "committed" {
+		test.Fatal(status, result)
+	}
+	order := orderInput{RequestID: UUID(), CustomerID: 100, Header: mainUnitHeader(), Items: []orderItem{{ProductID: 10, Quantity: 10, UnitID: mainUnitPtr(int64(1)), RowKey: mainUnitPtr("a1")}}}
+	if err := order.prepare(); err != nil {
+		test.Fatal(err)
+	}
+	snapshot, err := fixture.app.calculate(test.Context(), Identity{Username: "admin", Admin: true}, order, false, nil)
+	if err != nil {
+		test.Fatal(err)
+	}
+	lines := Objects(snapshot["lines"])
+	if len(lines) != 2 || lines[1]["line_origin"] != "rule_gift" || Int(lines[1]["product_id"]) != 20 || Int(lines[1]["unit_id"]) != 4 || Int(lines[1]["quantity"]) != 2 {
+		test.Fatal(lines)
+	}
 }
 
 func importNewFixture(t *testing.T) importFixture {

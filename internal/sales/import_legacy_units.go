@@ -5,35 +5,40 @@ import (
 	"strings"
 )
 
+func (directory *importDirectory) loadMainGroup(ctx context.Context, app *App, id int64) {
+	if _, done := directory.mainGroups[id]; done || !ValidID(id) {
+		return
+	}
+	if directory.mainGroups == nil {
+		directory.mainGroups = map[int64]*purchaseMainGroup{}
+	}
+	directory.mainGroups[id] = nil
+	product := directory.productByID[id]
+	units, ok := importProductUnits(product, false)
+	if !ok || len(units) == 0 {
+		return
+	}
+	base := Int(product["default_unit_id"])
+	if base <= 0 || strings.TrimSpace(units[base]) != strings.TrimSpace(Str(product["unit"])) {
+		return
+	}
+	options := []Object{}
+	for key, name := range units {
+		if key <= 0 || strings.TrimSpace(name) == "" {
+			return
+		}
+		options = append(options, Object{"unit_id": key, "name": name})
+	}
+	group, err := app.purchaseMainGroup(ctx, Object{"id": id, "unit_id": base, "units": options})
+	if err == nil {
+		directory.mainGroups[id] = group
+	}
+}
+
 func (directory *importDirectory) loadLegacyGroups(ctx context.Context, app *App, rows []importCSVRow) {
 	load := func(code, name string) {
-		id, problem, _ := directory.productMatch(code, name)
-		if _, done := directory.mainGroups[id]; done || problem != "" || !ValidID(id) {
-			return
-		}
-		if directory.mainGroups == nil {
-			directory.mainGroups = map[int64]*purchaseMainGroup{}
-		}
-		directory.mainGroups[id] = nil
-		product := directory.productByID[id]
-		units, ok := importProductUnits(product, false)
-		if !ok || len(units) == 0 {
-			return
-		}
-		base := Int(product["default_unit_id"])
-		if base <= 0 || strings.TrimSpace(units[base]) != strings.TrimSpace(Str(product["unit"])) {
-			return
-		}
-		options := []Object{}
-		for key, name := range units {
-			if key <= 0 || strings.TrimSpace(name) == "" {
-				return
-			}
-			options = append(options, Object{"unit_id": key, "name": name})
-		}
-		group, err := app.purchaseMainGroup(ctx, Object{"id": id, "unit_id": base, "units": options})
-		if err == nil {
-			directory.mainGroups[id] = group
+		if id, problem, _ := directory.productMatch(code, name); problem == "" {
+			directory.loadMainGroup(ctx, app, id)
 		}
 	}
 	for _, row := range rows {
