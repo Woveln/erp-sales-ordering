@@ -895,7 +895,7 @@ func verifyHeaderAgainstIntent(stage EvaluateStage, intent FrozenIntent, doc Obj
 	// Policy fields (amounts as fixed2, summary/freight_mode as strict text).
 	for _, desc := range intent.FieldTable.PolicyFields {
 		want, hasWant := intent.Header.PolicyFields[desc.LogicalKey]
-		if desc.LogicalKey == "freight_amount" && intent.Header.FreightCents == 0 {
+		if desc.LogicalKey == "freight_amount" && intent.Header.FreightCents == 0 && !hasWant {
 			evidence := readProtectedFreight(doc, desc)
 			ident.ProtectedFreight = evidence
 			ident.PolicyFieldStates[desc.LogicalKey] = evidence.State

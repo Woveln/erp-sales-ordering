@@ -1834,6 +1834,9 @@ func evaluateRowCustomCells(
 		}
 		target := lineTargetForCustomField(line, desc)
 
+		if stage != StageReceipt && target != "" && (key == freightUnitKey || key == freightTotalKey) && (cell.State != FieldStateValid && cell.State != FieldStateZero || !customValuesMatch(desc, cell.Value, target)) {
+			addBlock("freight_unconfirmed", key, "合同明细运费缺失或与订单不一致，请核对原合同")
+		}
 		if selectedAddress && desc.LogicalKey == "logistics_company" {
 			canFill := cell.State == FieldStateBlank && (stage == StageFirst || stage == StagePrePatch)
 			if target == "" || !canFill && (cell.State != FieldStateValid || cell.Value != target) {
@@ -2928,7 +2931,7 @@ func transitionWithFreightEvidence(intent FrozenIntent, history *contractHistory
 	if expectedEP := expectedEndpointForStage(obs.Stage); expectedEP == "" || obs.Endpoint != expectedEP {
 		addConflict("history_endpoint_stage_mismatch", "", fmt.Sprintf("历史转移阶段 %s 与端点 %q 不匹配", obs.Stage, obs.Endpoint))
 	}
-	if obs.TransportOutcome == TransportOutcomeOK && intent.Header.FreightCents == 0 && !(legacyAttached && obs.Identity.ProtectedFreight == nil) {
+	if obs.TransportOutcome == TransportOutcomeOK && intent.Header.FreightCents == 0 && intent.Header.PolicyFields["freight_amount"] == "" && !(legacyAttached && obs.Identity.ProtectedFreight == nil) {
 		for _, field := range intent.FieldTable.PolicyFields {
 			if field.LogicalKey != "freight_amount" {
 				continue

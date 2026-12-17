@@ -17,6 +17,7 @@ const (
 // guarantees. All write-enabling and uniqueness assumptions default to false
 // (fail-closed) and must never be enabled by default.
 type ContractCapabilityProfile struct {
+	FreightAddVerified          bool                    `json:"-"`
 	ApprovalReadVerified        bool                    `json:"approval_read_verified,omitempty"`
 	ProtectedReadMapping        string                  `json:"protected_read_mapping,omitempty"`
 	Instance                    string                  `json:"instance"`
@@ -147,7 +148,7 @@ func EvaluateContractPreflight(profile ContractCapabilityProfile, intent FrozenI
 		}
 	}
 
-	if intent.HasSplitLines {
+	if len(intent.Lines) > 1 {
 		for index, line := range intent.Lines {
 			row := ObservedRow{
 				Code: line.Code, Model: line.Model, UnitName: line.UnitName, QuantityHundredths: line.QuantityHundredths,
@@ -159,15 +160,17 @@ func EvaluateContractPreflight(profile ContractCapabilityProfile, intent FrozenI
 				row.AuxiliaryQuantity = fmt.Sprint(quantity)
 			}
 			for _, other := range intent.Lines[:index] {
-				if !line.IsSplit && !other.IsSplit || linesInterchangeable(line, other) {
+				if linesInterchangeable(line, other) {
 					continue
 				}
 				if matches, _ := rowMatchesLineStrict(row, other, intent.FieldTable); matches {
-					addBlocker("ambiguous_multi_solution", "拆分行换算后无法唯一对应智邦明细，已在新增前阻止，请核对商品、数量和价格")
+					addBlocker("ambiguous_multi_solution", "换算后无法唯一对应智邦明细，已在新增前阻止，请核对商品、数量和价格")
 					break
 				}
 			}
 		}
+	}
+	if intent.HasSplitLines {
 		if !profile.RequiredSplitMappingsReady {
 			addBlocker("split_mapping_missing", "拆分订单缺少必需的明细映射（4102 与 4089），已在新增前阻止")
 		}

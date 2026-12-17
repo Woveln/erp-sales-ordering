@@ -376,6 +376,13 @@ func (service *contractService) capabilityProfileFor(ctx context.Context, intent
 	return profile
 }
 
+func freightTarget(line Object) bool {
+	return Int(line["freight_cents"]) != 0 || line["freight_source"] == "manual" || line["freight_source"] == "rule" || line["freight_unit_cents"] != nil
+}
+
+const freightUnitKey = "sysIcusIInheritIdIidI4090"
+const freightTotalKey = "sysIcusIInheritIdIidI4091"
+
 func (service *contractService) buildFrozenIntent(ctx context.Context, order, payload Object, entryMode ContractEntryMode, attempt, candidateOrd int64) (FrozenIntent, ContractEnvelopeRequest, error) {
 	snapshot := Obj(order["snapshot"])
 	if snapshot == nil {
@@ -560,6 +567,36 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 		}
 		payload = maps.Clone(payload)
 		payload["CompanyId"] = customer.TrustedRemoteCustomerID
+	}
+	var freightSum int64
+	for index, line := range snapLines {
+		if !freightTarget(line) {
+			continue
+		}
+		total := Int(line["freight_cents"])
+		price, valid := exactUnitPrice(total, lines[index].QuantityHundredths)
+		if !valid || total > header.FreightCents-freightSum {
+			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("采购主单位运费单价无法还原行运费或订单总运费")
+		}
+		freightSum += total
+		if service.fields["freight_unit"] != freightUnitKey || service.fields["freight_total"] != freightTotalKey || service.policy["freight_amount"] == nil {
+			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("请配置运费参考、单件运费和合计运费映射")
+		}
+		if (creation == nil || creation.Tenant != "loopback") && (service.simulatedCapabilities == nil || !service.simulatedCapabilities.FreightAddVerified) {
+			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("当前实例未验证新增合同行运费写入能力，已暂停新增")
+		}
+		for key, value := range map[string]string{freightUnitKey: contractCents(price), freightTotalKey: contractCents(total)} {
+			sentItems[index][key] = value
+			lines[index].TargetFields[key] = value
+		}
+		payload["contractList"] = sentItems
+		if header.FreightCents == 0 {
+			payload[Str(service.policy["freight_amount"])] = contractYuan(0)
+			header.PolicyFields["freight_amount"] = "0.00"
+		}
+	}
+	if freightSum != header.FreightCents {
+		return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("运费明细与订单总运费不一致")
 	}
 	if creation != nil && creation.ShippingGuard != "" && snapshotHasShipping(snapshot) && Str(snapshot["delivery_method"]) != "pickup" {
 		company := contractTrim(snapshot["logistics_company"])

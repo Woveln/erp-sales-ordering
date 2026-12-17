@@ -238,6 +238,18 @@ func contractMainUnit(line Object, unit, source, target string) (Object, error) 
 	if amount.Sign() < 0 || !amount.IsInt64() {
 		return nil, Bad("商品金额无效或超出范围")
 	}
+	unitPrice, valid := exactUnitPrice(amount.Int64(), scaled)
+	if !valid {
+		return nil, Bad("采购主单位数量和单价保留两位后金额不一致")
+	}
+	return Object{"unit_name": unit, "source_factor": source, "target_factor": target, "quantity": rounded, "price_cents": unitPrice, "amount_cents": amount.Int64()}, nil
+}
+
+func exactUnitPrice(total, scaled int64) (int64, bool) {
+	if total < 0 || scaled <= 0 {
+		return 0, false
+	}
+	amount := big.NewInt(total)
 	price := new(big.Rat).SetFrac(new(big.Int).Mul(amount, big.NewInt(100)), big.NewInt(scaled))
 	priceInt := new(big.Int)
 	remain := new(big.Int)
@@ -246,14 +258,14 @@ func contractMainUnit(line Object, unit, source, target string) (Object, error) 
 		priceInt.Add(priceInt, big.NewInt(1))
 	}
 	if !priceInt.IsInt64() {
-		return nil, Bad("采购主单位单价超出范围")
+		return 0, false
 	}
 	actual := new(big.Int).Mul(priceInt, big.NewInt(scaled))
 	actual.Add(actual, big.NewInt(50)).Quo(actual, big.NewInt(100))
 	if actual.Cmp(amount) != 0 || amount.Sign() > 0 && priceInt.Sign() <= 0 {
-		return nil, Bad("采购主单位数量和单价保留两位后金额不一致")
+		return 0, false
 	}
-	return Object{"unit_name": unit, "source_factor": source, "target_factor": target, "quantity": rounded, "price_cents": priceInt.Int64(), "amount_cents": amount.Int64()}, nil
+	return priceInt.Int64(), true
 }
 
 func contractFrozenUnit(line Object) (Object, error) {

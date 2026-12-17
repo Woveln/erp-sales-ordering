@@ -67,7 +67,7 @@ func TestSplitGiftHistoryPrivacyAndManualZero(t *testing.T) {
 		}
 		service := contractTestService(t)
 		detail := service.detailValues(snapshot, staff[2])
-		if detail["freight_unit_cents"] != nil || detail["freight_total_cents"] != nil || staff[2]["freight_source"] != "manual" || staff[2]["freight_unit_cents"] != 0 {
+		if detail["freight_unit_cents"] != nil || detail["freight_total_cents"] != int64(0) || staff[2]["freight_source"] != "manual" || staff[2]["freight_unit_cents"] != 0 {
 			t.Fatal(detail)
 		}
 		if contractGiftIntro("搭赠", "搭赠", "搭赠") != "搭赠" {

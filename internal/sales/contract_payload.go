@@ -145,11 +145,16 @@ func (service *contractService) detailValues(snapshot, line Object) Object {
 			case "rebate_total":
 				detail[output] = rebate
 			case "freight_unit":
-				if freight > 0 && quantity > 0 {
-					detail[output] = contractUnitCents(freight, quantity)
+				if freightTarget(line) {
+					scaled, _ := contractScale(Obj(line["contract_unit"])["quantity"], 2)
+					if price, valid := exactUnitPrice(freight, scaled); valid {
+						detail[output] = price
+					} else {
+						detail["conversion_error"] = "采购主单位运费单价无法保留两位并还原行运费"
+					}
 				}
 			case "freight_total":
-				if freight > 0 {
+				if freightTarget(line) {
 					detail[output] = freight
 				}
 			}

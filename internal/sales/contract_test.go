@@ -392,7 +392,9 @@ func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {
 	service := contractTestService(t)
 	fake := &contractFakeCatalog{remote: 1}
 	service.app = &App{DB: db, Catalog: fake}
+	service.fields["freight_unit"], service.fields["freight_total"] = freightUnitKey, freightTotalKey
 	enableSyntheticContractBinding(service)
+	service.simulatedCapabilities.FreightAddVerified = true
 	snapshot := Object{
 		"zhibang_customer_id": "81",
 		"zhibang_name":        "客户", "address": "地址", "total_cents": 3000, "freight_cents": 101, "freight_mode": "公司承担公司自付", "logistics_company": "顺丰",
@@ -402,6 +404,11 @@ func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {
 			map[string]any{"product_id": 2, "name": "B", "code": "A", "unit": "箱", "unit_id": 2, "quantity": 1, "price_cents": 0, "discount_cents": 0, "freight_cents": 1, "gift": true, "business_type": "赠送", "line_origin": "rule_gift", "discount_policy": "满赠", "contract_unit": Object{"unit_name": "件", "source_factor": "1", "target_factor": "2", "quantity": "0.50", "price_cents": int64(0), "amount_cents": int64(0)}, "points": 5},
 		},
 	}
+	if _, valid := exactUnitPrice(100, 150); valid {
+		t.Fatal("1.50 × 0.67 cannot preserve 100 cents")
+	}
+	first := Objects(snapshot["lines"])[0]
+	first["contract_unit"] = Object{"unit_name": "件", "source_factor": "1", "target_factor": "3", "quantity": "1.00", "price_cents": int64(3000), "amount_cents": int64(3000)}
 	fake.afterAdd = func(sent Object) {
 		fake.contract = contractSyntheticDetail(sent)
 		for _, row := range Objects(fake.contract["contractlist"]) {
@@ -436,7 +443,7 @@ func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {
 	}
 	sent := fake.added[0]
 	gift := Objects(fake.contract["contractlist"])[1]
-	if gift[contractDiscount] != "满赠" || gift[contractBusiness] != "赠送" || gift["!B__SysCusmf_4023"] != "顺丰" || gift["R2"] != "0.00" || gift["F2"] != "0.01" {
+	if gift[contractDiscount] != "满赠" || gift[contractBusiness] != "赠送" || gift["!B__SysCusmf_4023"] != "顺丰" || gift["R2"] != "0.00" || gift[freightTotalKey] != "0.01" || gift[freightUnitKey] != "0.02" {
 		t.Fatal(gift)
 	}
 	if _, leaked := contractSentItems(sent)[0][contractDiscount]; leaked {
@@ -506,7 +513,7 @@ func contractSyntheticDetail(sent Object) Object {
 	rows := []any{}
 	for index, item := range contractSentItems(sent) {
 		row := Object{"Id": int64(index + 1), "Order1": item["ProductCode"], "UnitName": item["productUnitName"], "num1": item["Num"], "priceAfterTax": item["Price"], "Type1": item["ProductType"], "InvoiceType": item["InvoiceTypeName"], "Intro": item["Intro"]}
-		for _, key := range []string{"Warehouse", "Points", "Jf", "!B__SysCusmf_4023", "F1", "F2", "R1", "R2", "FM", contractBase, contractDiscount, "TaxRate", "IsTax"} {
+		for _, key := range []string{"Warehouse", "Points", "Jf", "!B__SysCusmf_4023", "F1", "F2", freightUnitKey, freightTotalKey, "R1", "R2", "FM", contractBase, contractDiscount, "TaxRate", "IsTax"} {
 			if value, ok := item[key]; ok {
 				row[key] = value
 			}
