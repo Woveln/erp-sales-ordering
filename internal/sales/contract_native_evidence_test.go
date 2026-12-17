@@ -605,6 +605,32 @@ func TestEvaluateContractCloneInterchangeabilitySCCAndWriteAuthorization(t *test
 		}
 	}
 
+	t.Run("intro_swap_cross_check", func(t *testing.T) {
+		intent := makePureTestIntent(table, []FrozenLineIntent{mkLine(0, "正常", false), mkLine(1, "促销", false)}, 3000, 0)
+		intent.CrossCheck = true
+		intent.Lines[0].Intro, intent.Lines[1].Intro = "甲", "乙"
+		for _, entry := range []ContractEntryMode{ContractEntryDirectCreate, ContractEntryFinanceApprove, ContractEntryApprovedSubmit} {
+			intent.EntryMode = entry
+			decision := EvaluateContractPreflight(DefaultContractCapabilityProfile(intent.Instance), intent)
+			if decision.Allowed || !strings.Contains(strings.Join(decision.BlockerCodes, ","), "ambiguous_multi_solution") {
+				t.Fatalf("%s: %+v", entry, decision)
+			}
+		}
+		doc := makeBaseDetailDoc([]Object{
+			{"Ord": 7, "Id": 101, "Order1": "A", "UnitName": "件", "num1": "1.00", "priceAfterTax": "15.00", "Warehouse": "01", "InvoiceType": "增值税专用发票", "Intro": "乙", contractBusiness: "促销"},
+			{"Ord": 7, "Id": 99, "Order1": "A", "UnitName": "件", "num1": "1.00", "priceAfterTax": "15.00", "Warehouse": "01", "InvoiceType": "增值税专用发票", "Intro": "甲", contractBusiness: "正常"},
+		}, "30.00")
+		obs := EvaluateContract(StageFirst, intent, makeDetailWireFromObject(t, doc), nil)
+		if obs.CanAttach || obs.CanWriteDetail || !RequiresFreezeForObservation(obs) || !hasBlockerCode(obs, "ambiguous_multi_solution") {
+			t.Fatalf("unsafe recovery: %+v", obs.Blockers)
+		}
+		second := &intent.Lines[1]
+		second.QuantityHundredths, second.GrossCents, second.NetCents = 200, 3000, 3000
+		if ambiguousContractLines(intent) {
+			t.Fatal("quantity 1+2 identifies the rows")
+		}
+	})
+
 	// 1. Different target clones -> REJECT.
 	t.Run("same_sig_different_target_rejected", func(t *testing.T) {
 		intent := makePureTestIntent(table, []FrozenLineIntent{mkLine(0, "正常", false), mkLine(1, "促销", false)}, 3000, 0)

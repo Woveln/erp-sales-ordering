@@ -1300,6 +1300,13 @@ func hasAnyKey(row Object, keys ...string) bool {
 }
 
 func rowMatchesLineStrict(obsRow ObservedRow, line FrozenLineIntent, table EndpointFieldTable) (bool, string) {
+	if obsRow.Intro != line.Intro {
+		return false, fmt.Sprintf("行备注不匹配（期望 %q，实际 %q）", line.Intro, obsRow.Intro)
+	}
+	return rowMatchesStableFields(obsRow, line, table)
+}
+
+func rowMatchesStableFields(obsRow ObservedRow, line FrozenLineIntent, table EndpointFieldTable) (bool, string) {
 	if obsRow.Code != line.Code {
 		return false, fmt.Sprintf("商品编号不匹配（期望 %q，实际 %q）", line.Code, obsRow.Code)
 	}
@@ -1361,9 +1368,6 @@ func rowMatchesLineStrict(obsRow ObservedRow, line FrozenLineIntent, table Endpo
 	}
 	if line.InvoiceType != "" && obsRow.InvoiceType != line.InvoiceType {
 		return false, fmt.Sprintf("票据类型不匹配（期望 %q，实际 %q）", line.InvoiceType, obsRow.InvoiceType)
-	}
-	if obsRow.Intro != line.Intro {
-		return false, fmt.Sprintf("行备注不匹配（期望 %q，实际 %q）", line.Intro, obsRow.Intro)
 	}
 	if line.HasTaxRate && obsRow.HasTaxRate && obsRow.TaxRate != line.TaxRate {
 		return false, fmt.Sprintf("行税率不匹配（期望 %d，实际 %d）", line.TaxRate, obsRow.TaxRate)
@@ -1452,7 +1456,11 @@ func linesInterchangeable(a, b FrozenLineIntent) bool {
 // Fresh split gifts can have identical native values. When only the blank
 // business type differs, assign segments in ascending row ID order.
 func freshSplitPair(intent FrozenIntent, a, b FrozenLineIntent, row ObservedRow) bool {
-	if !intent.CrossCheck || !a.IsSplit || !b.IsSplit || row.CustomCells[contractBusiness].State != FieldStateBlank {
+	return row.CustomCells[contractBusiness].State == FieldStateBlank && homogeneousSplitPair(intent, a, b)
+}
+
+func homogeneousSplitPair(intent FrozenIntent, a, b FrozenLineIntent) bool {
+	if !intent.CrossCheck || !a.IsSplit || !b.IsSplit || a.TargetFields == nil || b.TargetFields == nil {
 		return false
 	}
 	a.TargetBusinessType = b.TargetBusinessType
@@ -2145,6 +2153,10 @@ func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent Frozen
 
 	if intentBlockers := validateFrozenIntent(frozenIntent); len(intentBlockers) > 0 {
 		obs.Blockers = append(obs.Blockers, intentBlockers...)
+		return finalize()
+	}
+	if frozenIntent.CrossCheck && ambiguousContractLines(frozenIntent) {
+		obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "ambiguous_multi_solution", FatalFreeze: true, SnapshotIndex: -1, Message: "无法唯一对应智邦明细，已暂停写入和审批，请人工核对原合同"})
 		return finalize()
 	}
 
