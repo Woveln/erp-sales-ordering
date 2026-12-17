@@ -179,10 +179,12 @@ func (journal *storeJournal) checkApproval(obs Observation, claim *contractClaim
 		return visibilityUnknown, true
 	}
 	var prior *approvalEvidence
+	var priorStage EvaluateStage
 	for index := len(journal.Chain) - 1; index >= 0; index-- {
 		prev := journal.Chain[index]
 		if prev.Stage != StageReceipt && prev.TransportOutcome == TransportOutcomeOK {
 			prior = prev.Identity.Approval
+			priorStage = prev.Stage
 			break
 		}
 	}
@@ -206,6 +208,9 @@ func (journal *storeJournal) checkApproval(obs Observation, claim *contractClaim
 				}
 				if journal.Results[WriteKindDetailPost].State != "" {
 					if target, sent := Obj(claim.EffectiveSend[formatPositiveOrd(row.RowID)])[key]; sent {
+						if journal.Intent.ordinaryDetail() && prior != nil && stageRank(priorStage) >= stageRank(StagePostPatch) && prior.Cells[row.RowID][key] != raw {
+							return protectedChange, true
+						}
 						if !protectedEqual(raw, canonicalMarshalString(target), numericDetail(journal.Intent.FieldTable, key)) {
 							return protectedChange, true
 						}
@@ -277,7 +282,8 @@ func (proof *approvalEvidence) coverageIssue(obs Observation, intent FrozenInten
 	if proof == nil {
 		return "审批证据缺失"
 	}
-	if !protectedValuePresent(proof.Days) {
+	allowEmpty := intent.ordinaryDetail() && obs.Stage != StageReceipt
+	if !(allowEmpty && proof.Days == `""`) && !protectedValuePresent(proof.Days) {
 		return "FkDays" + protectedIssue(proof.Days)
 	}
 	if len(proof.Cells) == 0 || len(proof.Cells) != len(obs.Rows) {
@@ -301,7 +307,7 @@ func (proof *approvalEvidence) coverageIssue(obs Observation, intent FrozenInten
 				}
 				key, raw = alias, other
 			}
-			if raw == `""` && (obs.Stage == StageFirst || obs.Stage == StagePrePatch) && row.AllowMask[key] && numericDetail(intent.FieldTable, key) {
+			if raw == `""` && (allowEmpty || (obs.Stage == StageFirst || obs.Stage == StagePrePatch) && row.AllowMask[key] && numericDetail(intent.FieldTable, key)) {
 				continue
 			}
 			if !protectedValuePresent(raw) {

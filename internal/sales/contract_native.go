@@ -1214,6 +1214,17 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 	}
 
 	// Row amount columns: endpoint-isolated semantics; reject unknown or cross-endpoint semantics.
+	_, hasNet := row["money1"]
+	_, hasTaxed := row["moneyAfterTax"]
+	paired := stage != StageReceipt && intent.ordinaryDetail() && hasNet && hasTaxed && intent.Header.DiscountCents == 0 && discSt == FieldStateZero && obs.PriceCents > 0 && obs.QuantityHundredths%100*(obs.PriceCents%100)%100 == 0
+	if paired {
+		if before, present := row["priceAfterTaxPre"]; present {
+			price, state := parseExactFixed(before, 2)
+			if state != FieldStateValid || price != obs.PriceCents {
+				addBlock("row_price_before_mismatch", "priceAfterTaxPre", "无优惠明细折前单价与成交单价不一致")
+			}
+		}
+	}
 	checkedAmountKeys := map[string]bool{}
 	amountKeys := make([]string, 0, len(knownDetailRowAmountKeys)+len(intent.FieldTable.RowAmountSemantics))
 	for _, k := range knownDetailRowAmountKeys {
@@ -1235,6 +1246,14 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 			continue
 		}
 		sem := intent.FieldTable.RowAmountSemantics[key]
+		if paired && sem == "" {
+			switch key {
+			case "money1":
+				sem = AmountSemanticsDetailRowNet
+			case "moneyAfterTax":
+				sem = AmountSemanticsDetailRowTaxed
+			}
+		}
 		if sem == "" || sem == AmountSemanticsUnknown {
 			obs.Amounts[key] = ObservedAmount{
 				Key:       key,

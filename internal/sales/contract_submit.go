@@ -974,6 +974,30 @@ func (service *contractService) freezeClaimConflict(ctx context.Context, boundar
 	}
 }
 
+func (service *contractService) readVerifiedDetail(ctx context.Context, token string, intent FrozenIntent, stage EvaluateStage, remoteOrd int64, history *contractHistoryState) (Wire, Observation, contractHistoryState, error) {
+	wire, err := service.ReadContractDetailEnvelope(ctx, token, intent.OrderID, remoteOrd)
+	intent.detailProof = nil
+	check := intent.CrossCheck && err == nil && wire.TransportOutcome == TransportOutcomeOK
+	if check {
+		proof, problem := service.crossCheck(ctx, intent, remoteOrd)
+		doc := Obj(wire.Parsed["Data"])
+		if problem == nil && proof.valid(intent) && proof.Ord == remoteOrd && doc["Htid"] == intent.OrderNumber && creationAliases(doc, intent, remoteOrd) && creationAliases(wire.Parsed, intent, remoteOrd) && wire.Endpoint == ContractEndpointDetail && wire.RequestDigest == service.detailRequestDigest(remoteOrd) {
+			intent.detailProof = proof
+		}
+	}
+	obs, next := EvaluateContractWithVerifiedHistory(intent, stage, wire, history)
+	if check {
+		if intent.detailProof == nil {
+			obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "contract_identity_mismatch", FatalFreeze: true, Message: "合同查号与客户证据不一致"})
+		} else {
+			obs.Identity.LookupProof = intent.detailProof
+		}
+		obs.Digest = ComputeObservationDigest(obs)
+		obs, next = applyContractHistoryTransition(intent, history, obs, nil)
+	}
+	return wire, obs, next, err
+}
+
 func (service *contractService) runDetailStage(
 	ctx context.Context,
 	user Identity,
@@ -997,25 +1021,7 @@ func (service *contractService) runDetailStage(
 	}
 	*boundary = beginReceipt.Boundary
 
-	wire, wireErr := service.ReadContractDetailEnvelope(ctx, user.Token, intent.OrderID, remoteOrd)
-	check := intent.CrossCheck && wireErr == nil && wire.TransportOutcome == TransportOutcomeOK
-	if check {
-		proof, problem := service.crossCheck(ctx, intent, remoteOrd)
-		doc := Obj(wire.Parsed["Data"])
-		if problem == nil && proof.valid(intent) && proof.Ord == remoteOrd && doc["Htid"] == intent.OrderNumber && creationAliases(doc, intent, remoteOrd) && creationAliases(wire.Parsed, intent, remoteOrd) && wire.Endpoint == ContractEndpointDetail && wire.RequestDigest == reqDigest {
-			intent.detailProof = proof
-		}
-	}
-	obs, nextHist := EvaluateContractWithVerifiedHistory(intent, stage, wire, *hist)
-	if check {
-		if intent.detailProof == nil {
-			obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "contract_identity_mismatch", FatalFreeze: true, Message: "合同查号与客户证据不一致"})
-		} else {
-			obs.Identity.LookupProof = intent.detailProof
-		}
-		obs.Digest = ComputeObservationDigest(obs)
-		obs, nextHist = applyContractHistoryTransition(intent, *hist, obs, nil)
-	}
+	wire, obs, nextHist, wireErr := service.readVerifiedDetail(ctx, user.Token, intent, stage, remoteOrd, *hist)
 	freeze := RequiresFreezeForObservation(obs)
 	conflictReason, conflictDetail := "", ""
 	for _, blocker := range obs.Blockers {

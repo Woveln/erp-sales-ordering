@@ -1,12 +1,123 @@
 package sales
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
+func TestOrdinaryDoubleReadPatch(t *testing.T) {
+	line := FrozenLineIntent{ProductID: 2139, Code: "001", UnitName: "件", ExpectedUnitID: 368, QuantityHundredths: 100, PriceCents: 5300, GrossCents: 5300, NetCents: 5300, TargetBusinessType: "正常"}
+	intent := makePureTestIntent(makePureTestTable(nil), []FrozenLineIntent{line}, 5300, 88)
+	intent.Customer.LocalCustomerID = 88
+	intent.CrossCheck, intent.DetailProductOrd = true, true
+	intent.ExpectedRemoteOrd, intent.CandidateOrd = 111, 111
+	intent.AddRequestDigest = storeHash("request")
+	var patches, globals, scopes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		encoder := json.NewEncoder(writer)
+		switch request.URL.Path {
+		case contractDetailPath:
+			row := Object{"Id": 204, "Ord": 2139, "Order1": "001", "Unit": 368, "UnitName": "件", "num1": "1.00", "priceAfterTax": "53.00", "concessions": "0.00", "IsGift": "否", "money1": "53.000000000000", "moneyAfterTax": "53.000000000000", contractBusiness: ""}
+			if patches.Load() > 0 {
+				row[contractBusiness] = "正常"
+			}
+			for _, suffix := range protectedColumns {
+				row["sysIcusIInheritIdIidI"+suffix] = ""
+			}
+			doc := makeBaseDetailDoc([]Object{row}, "53.00")
+			delete(doc, "Ord")
+			delete(doc, "CompanyName")
+			doc["SpStatus"], doc["CurSp"], doc["FkDays"] = "无需审批", nil, ""
+			encoder.Encode(Object{"Code": 200, "Msg": "", "Data": doc})
+		case "/v1/contracts/111/detail-fields":
+			patches.Add(1)
+			encoder.Encode(Object{"ok": true, "report": Object{"saved": true, "notes": []string{}}})
+		default:
+			columns := []Object{{"id": "Htbh"}, {"id": "Khmc"}, {"id": "Id"}}
+			values := []any{"SO-1", "客户", 111}
+			if strings.HasSuffix(request.URL.Path, "/custom/list.asp") {
+				values = []any{"", "客户", 88}
+			} else if strings.HasSuffix(request.URL.Path, "/contract/billlist.asp") {
+				var body Object
+				json.NewDecoder(request.Body).Decode(&body)
+				if strings.Contains(jsonText(body), `"tel"`) {
+					scopes.Add(1)
+				} else {
+					globals.Add(1)
+				}
+			} else {
+				t.Errorf("unexpected %s", request.URL.Path)
+			}
+			encoder.Encode(Object{"Code": 200, "header": Object{"status": 0}, "body": Object{"source": Object{"table": Object{"cols": columns, "rows": []any{values}, "page": Object{"recordcount": 1}}}}})
+		}
+	}))
+	defer server.Close()
+	reader := &catalogService{origin: server.URL, client: server.Client(), fields: map[string]string{"customer_id": "Id", "customer_name": "Khmc"}}
+	reader.switchSource(server.URL)
+	app := &App{Mode: "zhibang", Catalog: reader, Settings: map[string]string{"ZHIBANG_URL": server.URL}}
+	reader.app = app
+	app.Shipping = &shippingClient{app: app, base: server.URL, client: server.Client()}
+	service := contractTestService(t)
+	service.app = app
+	intent.Instance = service.claimInstance()
+	journal := storeJournal{ApprovalVersion: approvalVersion, Intent: intent}
+	var history *contractHistoryState
+	for _, stage := range []EvaluateStage{StageFirst, StagePrePatch, StagePostPatch, StagePreAddress, StageFinal} {
+		_, obs, next, err := service.readVerifiedDetail(t.Context(), "", intent, stage, 111, history)
+		if err != nil || !obs.Identity.LookupProof.valid(intent) {
+			t.Fatal(stage, err, obs.Blockers)
+		}
+		if len(obs.Blockers) != 0 || next.Frozen {
+			t.Fatal(stage, obs.Blockers)
+		}
+		if message, fatal := journal.checkApproval(obs, &contractClaim{}); fatal || message != "" {
+			t.Fatal(stage, message)
+		}
+		if stage != StageFirst {
+			evidence := obs.Identity.Approval
+			evidence.Days = `"0"`
+			if _, fatal := journal.checkApproval(obs, &contractClaim{}); !fatal {
+				t.Fatal(stage, "days drift")
+			}
+			evidence.Days = `""`
+			for _, suffix := range protectedColumns {
+				key := "sysIcusIInheritIdIidI" + suffix
+				evidence.Cells[204][key] = "0"
+				if _, fatal := journal.checkApproval(obs, &contractClaim{}); !fatal {
+					t.Fatal(stage, key)
+				}
+				evidence.Cells[204][key] = `""`
+			}
+		}
+		journal.Chain = append(journal.Chain, obs)
+		if stage == StagePrePatch {
+			plan := BuildDetailPatchRequest(intent, obs, &history.Prior)
+			if plan.Skip || len(plan.Blockers) != 0 || plan.EffectiveSubset[204][contractBusiness] != "正常" {
+				t.Fatal(plan)
+			}
+			receipt, err := service.PatchContractDetailEnvelope(t.Context(), intent.OrderID, 111, plan.RequestBody)
+			if err != nil || !InterpretDetailPatchReceipt(intent, plan, receipt).Saved {
+				t.Fatal(err)
+			}
+			_, next = applyContractHistoryTransition(intent, history, obs, plan.EffectiveSubset)
+		}
+		if stage == StageFinal && !obs.CanAttach {
+			t.Fatal("final")
+		}
+		history = &next
+	}
+	if globals.Load() != 10 || scopes.Load() != 10 || patches.Load() != 1 {
+		t.Fatal(globals.Load(), scopes.Load(), patches.Load())
+	}
+}
+
 func TestDetailProductIdentity(t *testing.T) {
-	for _, variant := range strings.Fields("verified missingProof wrongScope wrongCustomer wrongName blankName wrongProduct wrongContract legacy wrongTotal unknownAmounts missingDays conflict reviewer message") {
+	for _, variant := range strings.Fields("verified missingProof wrongScope wrongCustomer wrongName blankName wrongProduct wrongContract legacy wrongTotal paired mobile45 wrongNet wrongTaxed subCent partial discount missingDays conflict reviewer message pending") {
 		t.Run(variant, func(t *testing.T) {
 			line := FrozenLineIntent{ProductID: 2139, Code: "001", UnitName: "件", ExpectedUnitID: 368, QuantityHundredths: 100, PriceCents: 5300, GrossCents: 5300, NetCents: 5300, InvoiceType: "增值税专用发票"}
 			intent := makePureTestIntent(makePureTestTable(nil), []FrozenLineIntent{line}, 5300, 88)
@@ -42,9 +153,31 @@ func TestDetailProductIdentity(t *testing.T) {
 				doc["CompanyName"] = "客户"
 			case "wrongTotal":
 				doc["Money1"] = "53.01"
-			case "unknownAmounts":
+			case "paired", "mobile45", "wrongNet", "wrongTaxed", "subCent", "partial", "discount":
 				row["money1"], row["moneyAfterTax"] = "53.000000000000", "53.000000000000"
 				doc["FkDays"] = ""
+				for _, suffix := range protectedColumns {
+					row["sysIcusIInheritIdIidI"+suffix] = ""
+				}
+				switch variant {
+				case "mobile45":
+					intent.Lines[0].QuantityHundredths, intent.Lines[0].PriceCents = 200, 30000
+					intent.Lines[0].GrossCents, intent.Lines[0].NetCents, intent.Header.TotalCents = 60000, 60000, 60000
+					row["priceAfterTaxPre"], row["priceAfterTax"], row["num1"] = "300", "300", "2"
+					row["money1"], row["moneyAfterTax"], doc["Money1"] = "600", "600", "600"
+				case "wrongNet":
+					row["money1"] = "52.99"
+				case "wrongTaxed":
+					row["moneyAfterTax"] = "53.01"
+				case "subCent":
+					row["moneyAfterTax"] = "53.000000000001"
+				case "partial":
+					delete(row, "money1")
+				case "discount":
+					row["concessions"] = "1"
+				}
+			case "pending":
+				doc["SpStatus"] = "待审批"
 			case "missingDays":
 				delete(doc, "FkDays")
 			case "conflict":
@@ -56,7 +189,13 @@ func TestDetailProductIdentity(t *testing.T) {
 			}
 			obs, _ := EvaluateContractWithVerifiedHistory(intent, StageFirst, makeDetailWireFromObject(t, doc), nil)
 			approval := obs.Identity.Approval
-			if variant == "verified" {
+			if variant == "pending" {
+				if message, _ := approval.decision(StageFirst); message != approvalPending || obs.CanAttach || obs.CanWriteDetail {
+					t.Fatal(approval.Signals)
+				}
+				return
+			}
+			if variant == "verified" || variant == "paired" || variant == "mobile45" {
 				if len(obs.Blockers) != 0 || obs.Binding == nil || obs.Binding.RemoteOrd != 111 || obs.Binding.IndexToRowID[0] != 204 || obs.Rows[0].RemoteProductID != 2139 || obs.Rows[0].ParentOrd != 0 || approval.Signals.Verdict != "checked" || approval.ReviewerState != "null" {
 					t.Fatalf("unexpected detail: %+v %+v", obs.Blockers, approval)
 				}
@@ -71,7 +210,7 @@ func TestDetailProductIdentity(t *testing.T) {
 			if len(obs.Blockers) == 0 || obs.CanAttach || obs.CanWriteDetail {
 				t.Fatalf("accepted %s", variant)
 			}
-			if variant == "unknownAmounts" && (!hasBlockerCode(obs, "row_amount_semantics_unknown") || !hasBlockerCode(obs, "partial_contract_visibility") || approval.coverageIssue(obs, intent) != "FkDays为空串") {
+			if (variant == "partial" || variant == "discount") && !hasBlockerCode(obs, "row_amount_semantics_unknown") {
 				t.Fatal(obs.Blockers)
 			}
 			if variant == "legacy" && !hasBlockerCode(obs, "row_parent_ord_mismatch") {
