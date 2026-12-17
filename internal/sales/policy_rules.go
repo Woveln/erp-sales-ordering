@@ -173,6 +173,7 @@ func policyCheckGiftTiers(noAutoGift bool, tiers []policyTier) ([]policyTier, er
 	if tiers == nil {
 		tiers = []policyTier{}
 	}
+	tiers = slices.Clone(tiers)
 	slices.SortStableFunc(tiers, func(left, right policyTier) int {
 		return slices.Compare([]int64{left.BuyQuantity}, []int64{right.BuyQuantity})
 	})
@@ -204,6 +205,49 @@ func policyCheckGift(rule *policyGiftSave) error {
 	}
 	rule.Tiers = tiers
 	return policyDates(&rule.StartsOn, &rule.EndsOn)
+}
+
+func (service *policyService) checkGiftProducts(ctx context.Context, rule policyGiftSave, prefix string) error {
+	if !rule.Enabled || len(rule.Tiers) == 0 {
+		return nil
+	}
+	if service.app.Catalog == nil {
+		return Bad("商品档案服务未就绪")
+	}
+	ids := make([]int64, 0, len(rule.Tiers))
+	first := map[int64]int{}
+	for index, tier := range rule.Tiers {
+		if _, exists := first[tier.GiftProductID]; !exists {
+			first[tier.GiftProductID] = index
+			ids = append(ids, tier.GiftProductID)
+		}
+	}
+	products, err := service.app.Catalog.Products(ctx, policyValue(rule.CustomerID), ids, true)
+	if err != nil {
+		return err
+	}
+	byID := map[int64]Object{}
+	for _, product := range products {
+		byID[Int(product["id"])] = product
+	}
+	for _, id := range ids {
+		index := first[id]
+		product := byID[id]
+		reason := "智邦商品档案不存在或不可见"
+		if product != nil {
+			_, err := service.app.purchaseMainGroup(ctx, product)
+			if err == nil {
+				continue
+			}
+			var api *APIError
+			if !errors.As(err, &api) || api.Status >= 500 {
+				return err
+			}
+			reason = api.Message
+		}
+		return policyAt(Bad(fmt.Sprintf("第 %d 档赠品（ID %d）无法使用：%s", index+1, id, reason)), fmt.Sprintf("%stiers[%d].gift_product_id", prefix, index))
+	}
+	return nil
 }
 
 func policyCheckOptions(ctx context.Context, app *App, rule policyGiftSave) error {

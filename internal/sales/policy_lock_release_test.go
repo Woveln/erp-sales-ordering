@@ -76,6 +76,9 @@ func TestPolicySaveReleasesSourceLockBeforeWritingResponse(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			service, routes := catalogFixture(t, func(writer http.ResponseWriter, req *http.Request) {
+				if serveGiftProduct(writer, req) {
+					return
+				}
 				if req.URL.Path == catalogBusinessPath {
 					fmt.Fprint(writer, `{"options":[{"value":"赠送"},{"value":"促销"}]}`)
 					return

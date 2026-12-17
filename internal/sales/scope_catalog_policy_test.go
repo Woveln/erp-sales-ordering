@@ -37,6 +37,9 @@ func TestScopeOptionsFailureDoesNotFreshenAndLogisticsFallbackDecodesOptions(t *
 func TestScopeManualOrdinaryAndDisabledSkipBusinessOptions(t *testing.T) {
 	var calls atomic.Int32
 	service, routes := catalogFixture(t, func(writer http.ResponseWriter, req *http.Request) {
+		if serveGiftProduct(writer, req) {
+			return
+		}
 		if req.URL.Path == catalogBusinessPath {
 			calls.Add(1)
 			fmt.Fprint(writer, `{"options":[{"value":"赠送"},{"value":"促销"}]}`)

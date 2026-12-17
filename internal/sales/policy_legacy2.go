@@ -20,6 +20,7 @@ func (service *policyService) product(writer http.ResponseWriter, req *http.Requ
 		EndsOn   *string      `json:"ends_on"`
 		Tiers    []policyTier `json:"tiers"`
 	}
+	rule := policyGiftSave{Scope: "all", ProductID: id}
 	if req.Method == "POST" {
 		if err = policyBody(req, &input, policyStrict); err != nil {
 			return err
@@ -30,6 +31,14 @@ func (service *policyService) product(writer http.ResponseWriter, req *http.Requ
 		for _, tier := range input.Tiers {
 			if tier.Split != nil {
 				return Bad("旧接口不支持拆分档位，请到「优惠与规则」中操作")
+			}
+			rule.Enabled, rule.StartsOn, rule.EndsOn, rule.Tiers = input.Enabled, input.StartsOn, input.EndsOn, input.Tiers
+			submitted := rule
+			if err := policyCheckGift(&rule); err != nil {
+				return err
+			}
+			if err := service.checkGiftProducts(ctx, submitted, ""); err != nil {
+				return err
 			}
 		}
 	}
@@ -48,7 +57,7 @@ func (service *policyService) product(writer http.ResponseWriter, req *http.Requ
 			}
 			return policyDelete(ctx, db, "gift", ruleID, user.Username)
 		}
-		_, err := policyUpsertGift(ctx, db, policyGiftSave{Scope: "all", ProductID: id, Enabled: input.Enabled, StartsOn: input.StartsOn, EndsOn: input.EndsOn, Tiers: input.Tiers}, user.Username, "legacy")
+		_, err := policyUpsertGift(ctx, db, rule, user.Username, "legacy")
 		return err
 	})
 	if err != nil {

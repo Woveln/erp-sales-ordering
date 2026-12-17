@@ -147,10 +147,19 @@ func policyCall(t *testing.T, handler Handler, method, path string, pathValues m
 	return writer.Code, result
 }
 
+func policyGiftFixture(ids ...int64) *policyCatalogStub {
+	catalog := &policyCatalogStub{customers: []Object{{"id": int64(100), "name": "模拟客户"}}, raw: map[int64]string{}}
+	for _, id := range ids {
+		catalog.products = append(catalog.products, Object{"id": id, "name": "模拟商品", "code": "P" + strconv.FormatInt(id, 10), "unit_id": int64(7), "units": []Object{{"unit_id": int64(7), "name": "箱"}}})
+		catalog.raw[id] = mainUnitHTML([5]string{"数量组", "箱", "1", "是", "否"})
+	}
+	return catalog
+}
+
 func policyRoutes(t *testing.T, db *sql.DB, catalog CatalogService) Routes {
 	t.Helper()
 	if catalog == nil {
-		catalog = &policyCatalogStub{customers: []Object{{"id": int64(100), "name": "模拟客户"}}, products: []Object{{"id": int64(10), "name": "模拟商品", "code": "P10", "units": map[int64]string{6: "件", 7: "箱"}}}}
+		catalog = policyGiftFixture(10, 9)
 	}
 	app := &App{DB: db, Catalog: catalog}
 	routes := Routes{}
@@ -354,11 +363,8 @@ func TestPolicyCustomerBundleRollbackSuccessAndPrecision(t *testing.T) {
 
 func TestPolicyRuleRoutesAuditSplitAndNames(t *testing.T) {
 	db := policyMigrations(t, "")
-	catalog := &policyCatalogStub{
-		customers: []Object{{"id": int64(100), "name": "模拟客户"}},
-		products:  []Object{{"id": int64(10), "name": "模拟商品", "code": "P10", "units": map[int64]string{7: "箱"}}},
-		business:  Object{"degraded": false, "options": []Object{{"value": "样品"}}},
-	}
+	catalog := policyGiftFixture(10, 21)
+	catalog.business = Object{"degraded": false, "options": []Object{{"value": "样品"}}}
 	routes := policyRoutes(t, db, catalog)
 	status, response := policyCall(t, routes["POST /api/admin/rebate-types"], "POST", "/api/admin/rebate-types", nil, `{"name":"陈列费"}`)
 	if status != 200 || Int(response["id"]) != 2 {
