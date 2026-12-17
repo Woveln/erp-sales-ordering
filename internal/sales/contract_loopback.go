@@ -119,6 +119,15 @@ func configureContractLoopback(service *contractService) error {
 			"shipping": Object{"version": "shipping-addresses/v1", "list": true, "read": true, "write_guard": "none", "proof_ref": ""},
 		}
 		guard := ""
+		completionSchema := ""
+		if value, exists := doc["completion"]; exists {
+			schema, valid := Obj(value)["submission_schema"].(string)
+			if !valid || schema != "" && schema != completionSubmissionSchema {
+				return contractProof{}, reject
+			}
+			completionSchema = schema
+			expected["completion"] = Object{"submission_schema": schema, "write_guard": "none"}
+		}
 		submissionSchema := ""
 		if schema, present := Obj(doc["detail"])["submission_schema"]; present {
 			if schema != "" && schema != detailSubmissionSchema {
@@ -135,7 +144,7 @@ func configureContractLoopback(service *contractService) error {
 		if storeHash(doc) != storeHash(expected) || catalog.SourceGeneration() != generation {
 			return contractProof{}, reject
 		}
-		return contractProof{DetailSubmissionSchema: submissionSchema, ShippingGuard: guard, Instance: instance, Tenant: "loopback", Namespace: "mobile.customer.ord", Reference: "loopback/receipt/v1", SemanticDigest: storeHash(doc)}, nil
+		return contractProof{CompletionSchema: completionSchema, DetailSubmissionSchema: submissionSchema, ShippingGuard: guard, Instance: instance, Tenant: "loopback", Namespace: "mobile.customer.ord", Reference: "loopback/receipt/v1", SemanticDigest: storeHash(doc)}, nil
 	}
 	return nil
 }

@@ -6,6 +6,51 @@ import (
 )
 
 const detailSubmissionSchema = "detail-submission/v1"
+const completionSubmissionSchema = "completion-submission/v1"
+
+func completionRows(lines []Object, targets map[int64]map[string]string) ([]Object, error) {
+	seen := map[int64]bool{}
+	rows := []Object{}
+	for _, line := range lines {
+		id, state := parseExactPositiveID(line["Id"])
+		if state != FieldStateValid || seen[id] {
+			return nil, storeInvalid()
+		}
+		seen[id] = true
+		changes, selected := targets[id]
+		if !selected {
+			continue
+		}
+		expected, fields := Object{}, Object{}
+		row := Object{"row_id": id, "expected_fields": expected}
+		for field, target := range changes {
+			prior, ok := line[field].(string)
+			if !ok || prior != "" || strings.TrimSpace(target) == "" {
+				return nil, storeInvalid()
+			}
+			expected[field] = prior
+			switch field {
+			case "sysIcusIInheritIdIidI4102":
+				row["business_type"] = target
+			case "sysIcusIInheritIdIidI4023", "sysIcusIInheritIdIidI4089", "sysIcusIInheritIdIidI4090", "sysIcusIInheritIdIidI4091":
+				fields[field] = target
+			default:
+				return nil, storeInvalid()
+			}
+		}
+		if len(expected) == 0 {
+			return nil, storeInvalid()
+		}
+		if len(fields) > 0 {
+			row["fields"] = fields
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 || len(rows) != len(targets) {
+		return nil, storeInvalid()
+	}
+	return rows, nil
+}
 
 func prepareDetailSubmission(intent FrozenIntent, ord int64, body Object) ([]byte, *detailSubmissionIntent, error) {
 	proof := intent.Creation

@@ -37,6 +37,7 @@ func creationAliases(doc Object, intent FrozenIntent, ord int64) bool {
 }
 
 type contractProof struct {
+	CompletionSchema       string `json:",omitempty"`
 	DetailSubmissionSchema string `json:",omitempty"`
 	ShippingGuard          string `json:",omitempty"`
 	CreateRequestID        string

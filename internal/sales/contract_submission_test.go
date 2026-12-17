@@ -6,6 +6,28 @@ import (
 	"testing"
 )
 
+func TestCompletionOriginalValues(test *testing.T) {
+	const prefix = "sysIcusIInheritIdIidI"
+	line := Object{"Id": "103", prefix + "4102": "正常", prefix + "4023": "模拟物流", prefix + "4089": "", prefix + "4090": "", prefix + "4091": "0"}
+	targets := map[int64]map[string]string{103: {prefix + "4090": "0"}}
+	rows, err := completionRows([]Object{line}, targets)
+	if err != nil || len(rows) != 1 || Obj(rows[0]["expected_fields"])[prefix+"4090"] != "" || Obj(rows[0]["fields"])[prefix+"4090"] != "0" {
+		test.Fatal(rows, err)
+	}
+	if _, err = completionRows([]Object{line, {"Id": json.Number("103")}}, targets); err == nil {
+		test.Fatal("duplicate ID")
+	}
+	for _, suffix := range []string{"4091", "4102", "4023", "4637"} {
+		if _, err = completionRows([]Object{line}, map[int64]map[string]string{103: {prefix + suffix: "1"}}); err == nil {
+			test.Fatal(suffix)
+		}
+	}
+	delete(line, prefix+"4090")
+	if _, err = completionRows([]Object{line}, targets); err == nil {
+		test.Fatal("missing original")
+	}
+}
+
 func TestCandidateIdentityReadOnly(test *testing.T) {
 	for _, example := range []struct {
 		ord, customer   any
