@@ -109,7 +109,7 @@ func TestShippingDirectSelectedAddressVerifiedAndIdempotent(t *testing.T) {
 		}
 	}
 	putBody := shippingLastPutBody(env.bridge)
-	if len(putBody) != 3 || putBody["customer_id"] != json.Number("7") ||
+	if len(putBody) != 4 || putBody["expected_contract_version"] != "fixture-false" || putBody["customer_id"] != json.Number("7") ||
 		putBody["address_id"] != entry.AddressID || putBody["expected_address_version"] != entry.AddressVersion {
 		t.Fatalf("PUT body changed raw identifiers: %#v", putBody)
 	}

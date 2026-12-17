@@ -1263,6 +1263,9 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 	if err = contractRevision(order, revision); err != nil {
 		return nil, err
 	}
+	if err = checkOrderShippingPermission(order); err != nil {
+		return nil, err
+	}
 
 	progressAudit := func(stage, outcome string) {
 		Audit("contract.progress", Object{"order_id": id, "order_number": order["number"], "stage": stage, "outcome": outcome})

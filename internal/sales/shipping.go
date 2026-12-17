@@ -8,6 +8,22 @@ import (
 	"strings"
 )
 
+func checkShippingPermission(staff bool, delivery string, selected bool) error {
+	if !staff && delivery != "pickup" && selected {
+		return Fail(403, "仅员工可选择收货地址，客户订单请留空提交")
+	}
+	return nil
+}
+
+func (input orderInput) checkShippingPermission(user Identity) error {
+	return checkShippingPermission(user.Staff(), input.Delivery, input.ShippingSelection.selection() != nil)
+}
+
+func checkOrderShippingPermission(order Object) error {
+	snapshot := Obj(order["snapshot"])
+	return checkShippingPermission(order["source"] == "staff", Str(snapshot["delivery_method"]), snapshot["shipping_address"] != nil)
+}
+
 type shippingSelectionField struct {
 	Present bool
 	Value   *shippingSelection
@@ -80,7 +96,17 @@ func (app *App) resolveShippingSelectionRaw(ctx context.Context, customerID int6
 		return nil, Fail(500, "客户智邦标识无效")
 	}
 	client := app.shippingClient()
-	addresses, err := client.addresses(ctx, rawCustomerID)
+	caps, err := client.capabilities(ctx)
+	if err != nil {
+		return nil, app.shippingAPIError(err, "暂时无法读取客户收货地址")
+	}
+	if !caps.ReadEnabled {
+		return nil, FailCode(503, "shipping_address_unavailable", "收货地址服务暂不可用或尚未启用")
+	}
+	if !caps.WriteEnabled {
+		return nil, FailCode(503, "shipping_write_unavailable", "当前仅可查看收货地址，请清除选择后留空提交")
+	}
+	addresses, err := client.addressesRaw(ctx, rawCustomerID)
 	if err != nil {
 		return nil, app.shippingAPIError(err, "暂时无法读取客户收货地址")
 	}

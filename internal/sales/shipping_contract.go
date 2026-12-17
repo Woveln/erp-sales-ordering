@@ -367,7 +367,7 @@ func (service *catalogService) shippingAddresses(writer http.ResponseWriter, req
 	if addresses == nil {
 		addresses = []shippingAddressEntry{}
 	}
-	return JSON(writer, 200, Object{"ok": true, "customer_id": customerID, "addresses": addresses, "shipping_write_enabled": caps.ReadEnabled && caps.WriteEnabled})
+	return JSON(writer, 200, Object{"ok": true, "customer_id": customerID, "addresses": addresses, "shipping_write_enabled": caps.WriteEnabled, "shipping_selection_enabled": caps.WriteEnabled && user.Staff()})
 }
 
 func shippingReconcileReadError(err error) *APIError {

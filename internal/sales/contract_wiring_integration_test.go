@@ -167,7 +167,7 @@ func wiringHTTPWithCapabilities(t *testing.T, simulated bool, fields Object, pol
 		},
 	}
 	reader.app = app
-	ship := &shippingClient{app: app, base: server.URL, bearer: "test-token", client: server.Client(), timeout: 500 * time.Millisecond}
+	ship := &shippingClient{isolatedWriteProof: simulatedShippingProof, app: app, base: server.URL, bearer: "test-token", client: server.Client(), timeout: 500 * time.Millisecond}
 	app.Shipping = ship
 	contract.app = app
 	t.Cleanup(func() { _ = db.Close() })

@@ -322,6 +322,7 @@ const PRODUCTS = {
 
 function createContractServer() {
   let role = 'customer'
+  let shippingSelectionEnabled = false
   let injectSubmit409Once = false
   let normalBusinessType = '正常'
   let giftBusinessType = '赠送'
@@ -620,6 +621,7 @@ function createContractServer() {
       const customer_id = url.pathname.split('/')[3]
       if (customer_id === '3') return send(403, { error: '无权读取' })
       return send(200, { ok: true, customer_id, shipping_write_enabled: true,
+        shipping_selection_enabled: shippingSelectionEnabled,
         addresses: customer_id === '1' ? [{ address_id: 'one', address_version: '1', is_default: true,
           recipient: '合成收件甲', address: '合成路', mobile: '13800000000', phone: null, postal_code: '000000' }] : [] })
     }
@@ -762,6 +764,7 @@ function createContractServer() {
     server,
     log,
     setRole(next) { role = next },
+    setShippingSelection(enabled) { shippingSelectionEnabled = enabled },
     setBusinessTypes({ normal = '正常', gift = '赠送', options = ['正常', '赠送', '促销', '样品'] } = {}) {
       normalBusinessType = normal
       giftBusinessType = gift
@@ -1282,6 +1285,38 @@ test('员工 A/B 指定赠品 D 后保持同行键换仓成 A/C：立即失效 D
     assert.equal(submittedDetails.find(d => d.row_key === 'gift-1-1-s1').warehouse, 'E仓')
     assert.equal(submittedDetails.find(d => d.row_key === 'gift-2-2-s0').warehouse, 'Z仓')
   } finally {
+    editor.unmount()
+  }
+})
+
+for (const direct of [true, false]) test(`员工明确选址后提交${direct ? '直开' : '财审'}订单`, async () => {
+  contractServer.setRole('staff')
+  contractServer.clearLog()
+  contractServer.setShippingSelection(true)
+  let saved = null
+  const editor = mountEditor({
+    canSubmitContract: direct, canReadStaffOptions: true, username: 'admin',
+    onSaved: value => { saved = value },
+    draftEntry: { id: '22222222-2222-4222-8222-222222222222', revision: 1, draft: {
+      customer_id: 1, customer_name: '合成客户', delivery_method: 'delivery', logistics_company: '顺丰物流',
+      header: baseHeader(), items: [{ row_key: 'r1', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10,
+        unit: '箱', quantity: 10, business_type: '正常', warehouse: 'A仓' }],
+    } },
+  })
+  try {
+    const option = () => editor.findAll(node => node.type === 'input' && node.props.value === 'one')[0]
+    await editor.waitFor(() => option())
+    assert.equal(option().props.checked, false)
+    option().props.onChange()
+    const action = direct ? /开单并生成智邦合同/ : /提交审核/
+    await editor.waitFor(() => option().props.checked && !editor.findButton(action)[0].props.disabled)
+    await editor.clickButton(action)
+    await editor.waitFor(() => saved !== null)
+    const path = direct ? '/api/sales-contracts' : '/api/orders'
+    const { body } = contractServer.log.find(entry => entry.method === 'POST' && entry.path === path)
+    assert.deepEqual(body.shipping_selection, { address_id: 'one', address_version: '1' })
+  } finally {
+    contractServer.setShippingSelection(false)
     editor.unmount()
   }
 })
