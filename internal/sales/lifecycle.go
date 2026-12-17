@@ -132,7 +132,7 @@ func (app *App) transition(ctx context.Context, user Identity, id, action string
 		if claim != nil && claim.Stage == "checking" && claim.SendAttempt == 0 && claim.ReturnRevision == Int(order["return_revision"]) {
 			intent := FrozenIntent{Instance: claim.Instance, EntryMode: ContractEntryMode(claim.EntryMode)}
 			closeCtx := contractSubmitContext(ctx, user, intent, DefaultContractCapabilityProfile(intent.Instance), ContractPreflightDecision{})
-			if err = service.closeUnsentTx(closeCtx, tx, LeaseBoundary{OrderID: id, ReturnRevision: claim.ReturnRevision}); err != nil {
+			if err = service.closeUnsentTx(closeCtx, tx, LeaseBoundary{OrderID: id, ReturnRevision: claim.ReturnRevision}, true); err != nil {
 				return nil, err
 			}
 			order, err = ReadOrder(ctx, tx, id, user)

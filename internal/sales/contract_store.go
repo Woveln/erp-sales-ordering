@@ -49,6 +49,7 @@ type storeEvent struct {
 	Request, Ledger                                                           string
 	Outcome                                                                   *writeOutcomeRecord `json:",omitempty"`
 	Shipping                                                                  *shippingReadProof  `json:",omitempty"`
+	AbandonedList                                                             bool                `json:",omitempty"`
 }
 
 type storeJournal struct {
@@ -244,6 +245,10 @@ func verifyAttachedStoreHistory(ctx context.Context, tx *sql.Tx, claim *contract
 }
 
 func replayStoreChain(ctx context.Context, tx *sql.Tx, claim *contractClaim, returned bool) (*storeJournal, error) {
+	return replayChainMode(ctx, tx, claim, returned, false)
+}
+
+func replayChainMode(ctx context.Context, tx *sql.Tx, claim *contractClaim, returned, financeReturn bool) (*storeJournal, error) {
 	sc, ok := contractStoreContextFrom(ctx)
 	if !ok || claim == nil || claim.ProtocolVersion != claimProtocolV2 || sc.VerifyObservationTransition == nil {
 		return nil, storeInvalid()
@@ -422,7 +427,12 @@ func replayStoreChain(ctx context.Context, tx *sql.Tx, claim *contractClaim, ret
 				return nil, storeInvalid()
 			}
 		case "close_unsent":
-			if journal.DirectOrigin != "" && journal.restartable() {
+			if event.AbandonedList {
+				if !journal.legacyListOnly() {
+					return nil, storeInvalid()
+				}
+				journal.ListOpen = false
+			} else if journal.DirectOrigin != "" && journal.restartable() {
 				journal.ListOpen = false
 			}
 			if stage != "rejected" || !journal.unsent() {
@@ -453,7 +463,7 @@ func replayStoreChain(ctx context.Context, tx *sql.Tx, claim *contractClaim, ret
 	if journal.MissingAtomicProof && last.Action != "attached" {
 		return nil, Conflict("合同版本或首次核对凭证不完整，请人工核对原合同，不要重复提交")
 	}
-	if journal.ApprovalVersion > approvalVersion || (journal.ReadVersion == 0 || journal.ApprovalVersion != approvalVersion) && last.Action != "attached" && !journal.unsent() {
+	if journal.ApprovalVersion > approvalVersion || (journal.ReadVersion == 0 || journal.ApprovalVersion != approvalVersion) && last.Action != "attached" && !journal.unsent() && !(financeReturn && journal.legacyListOnly()) {
 		return nil, Conflict("旧合同读取缺少完整凭证，请人工核对")
 	}
 	if journal.Read != nil && claim.InflightPhase != "shipping_"+journal.Read.Purpose || journal.Read == nil && strings.HasPrefix(claim.InflightPhase, "shipping_") {
@@ -480,7 +490,7 @@ func replayStore(ctx context.Context, tx *sql.Tx, claim *contractClaim) (*storeJ
 }
 
 func replayStoreMode(ctx context.Context, tx *sql.Tx, claim *contractClaim, closing bool) (*storeJournal, error) {
-	journal, err := replayStoreChain(ctx, tx, claim, false)
+	journal, err := replayChainMode(ctx, tx, claim, false, closing)
 	if err != nil {
 		return nil, err
 	}
@@ -883,6 +893,12 @@ func directOrigin(intent FrozenIntent, owner, body string) string {
 	return storeHash([]any{1, intent.EntryMode, intent.OrderID, intent.ReturnRevision, owner, body})
 }
 
+func (journal storeJournal) legacyListOnly() bool {
+	return journal.DirectOrigin == "" && journal.Intent.EntryMode == ContractEntryDirectCreate &&
+		(journal.ApprovalVersion == 3 || journal.ApprovalVersion == 4) && journal.ListOpen &&
+		journal.Last.Action == "list_begin" && journal.Last.Generation == 1 && journal.restartable()
+}
+
 func (journal storeJournal) restartable() bool {
 	if journal.ListOpen && journal.List != nil {
 		return false
@@ -919,6 +935,10 @@ func proveDirectUnsent(ctx context.Context, tx *sql.Tx, claim *contractClaim, jo
 	if claim.Stage != "checking" || claim.LeaseGeneration != 1 || journal.DirectOrigin == "" || !journal.restartable() || journal.ListOpen != (claim.InflightPhase == "list") {
 		return storeInvalid()
 	}
+	return verifyUnsentOrder(ctx, tx, claim, journal)
+}
+
+func verifyUnsentOrder(ctx context.Context, tx *sql.Tx, claim *contractClaim, journal *storeJournal) error {
 	copyClaim := *claim
 	if journal.ListOpen {
 		copyClaim.InflightPhase = ""
@@ -939,13 +959,13 @@ func (service *contractService) CloseUnsent(ctx context.Context, boundary LeaseB
 		return err
 	}
 	defer tx.Rollback()
-	if err = service.closeUnsentTx(ctx, tx, boundary); err != nil {
+	if err = service.closeUnsentTx(ctx, tx, boundary, false); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (service *contractService) closeUnsentTx(ctx context.Context, tx *sql.Tx, boundary LeaseBoundary) error {
+func (service *contractService) closeUnsentTx(ctx context.Context, tx *sql.Tx, boundary LeaseBoundary, returning bool) error {
 	claim, err := readContractClaimTx(ctx, tx, boundary.OrderID)
 	if err != nil {
 		return err
@@ -958,7 +978,12 @@ func (service *contractService) closeUnsentTx(ctx context.Context, tx *sql.Tx, b
 	if err != nil {
 		return err
 	}
-	if journal.DirectOrigin != "" {
+	abandon := returning && sc.User.Finance() && boundary.LeaseToken == "" && journal.legacyListOnly()
+	if abandon {
+		if err = verifyUnsentOrder(ctx, tx, claim, journal); err != nil {
+			return err
+		}
+	} else if journal.DirectOrigin != "" {
 		if err = proveDirectUnsent(ctx, tx, claim, journal); err != nil {
 			return err
 		}
@@ -991,7 +1016,7 @@ func (service *contractService) closeUnsentTx(ctx context.Context, tx *sql.Tx, b
 	if updated == nil || updated.Stage != "rejected" || updated.LeaseToken.Valid {
 		return storeInvalid()
 	}
-	if err = journal.append(ctx, tx, updated, storeEvent{Action: "close_unsent"}); err != nil {
+	if err = journal.append(ctx, tx, updated, storeEvent{Action: "close_unsent", AbandonedList: abandon}); err != nil {
 		return err
 	}
 	if err = noUnsentTraces(ctx, tx, updated); err != nil {
