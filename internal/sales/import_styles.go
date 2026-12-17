@@ -100,7 +100,7 @@ func importStyles(doc, sheet *importXMLNode) *importExcelStyles {
 			styles.invalidRange = true
 			continue
 		}
-		for index := start - 1; index < min(end, len(importCombined)); index++ {
+		for index := start - 1; index < min(end, len(importOldColumns)); index++ {
 			if previous, ok := styles.columns[index]; ok && importStyleIndex(previous) != importStyleIndex(style) {
 				styles.columns[index] = "conflict"
 			} else {
