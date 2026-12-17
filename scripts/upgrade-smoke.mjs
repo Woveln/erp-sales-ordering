@@ -71,10 +71,10 @@ if (mode === 'seed') {
   let cookie = ''
   async function call(method, route, body) {
     const response = await fetch('http://127.0.0.1:3082/api/' + route, {
-      method, headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body),
+      method, headers: { 'Content-Type': 'application/json', 'X-Policy-Schema': '28', Cookie: cookie }, body: JSON.stringify(body),
     })
     if (response.headers.has('set-cookie')) cookie = response.headers.get('set-cookie').split(';')[0]
-    assert.equal(response.status, method === 'DELETE' ? 204 : 200, route + ' HTTP ' + response.status)
+    assert.equal(response.status, method === 'DELETE' ? 204 : 200, route + " HTTP " + response.status + (response.ok ? "" : await response.text()))
     if (method !== 'DELETE') return response.json()
   }
   assert.deepEqual(await call('GET', 'health'), { status: 'ok' })
@@ -93,10 +93,10 @@ if (mode === 'seed') {
   let cookie = ''
   async function call(method, route, body) {
     const response = await fetch('http://127.0.0.1:3082/api/' + route, {
-      method, headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body),
+      method, headers: { 'Content-Type': 'application/json', 'X-Policy-Schema': '28', Cookie: cookie }, body: JSON.stringify(body),
     })
     if (response.headers.has('set-cookie')) cookie = response.headers.get('set-cookie').split(';')[0]
-    assert.equal(response.status, 200, route + ' HTTP ' + response.status)
+    assert.equal(response.status, 200, route + " HTTP " + response.status + (response.ok ? "" : await response.text()))
     return response.json()
   }
   await call('POST', 'auth/login', { username: 'mock', password: 'mock-password' })
