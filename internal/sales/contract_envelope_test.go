@@ -614,6 +614,41 @@ func TestContractEnvelopeLoopbackTruncationUTF8LimitsTimeoutsAndOrigin(test *tes
 	})
 }
 
+func TestContractLookupSecondPage(test *testing.T) {
+	for scenario, want := range map[string]ContractLookupStatus{"unique": LookupUniqueMatch, "duplicate": LookupAmbiguous, "repeat": LookupInvalidEnvelope, "drift": LookupIncompletePagination} {
+		test.Run(scenario, func(sub *testing.T) {
+			var calls atomic.Int32
+			_, contracts, _ := contractEnvelopeFixture(sub, func(writer http.ResponseWriter, req *http.Request) {
+				page := calls.Add(1)
+				raw, _ := io.ReadAll(req.Body)
+				if !strings.Contains(string(raw), fmt.Sprintf(`"pageindex","val":%d`, page)) {
+					sub.Error("page index")
+				}
+				total := 51
+				rows := [][]any{{"SO-1", "模拟客户", "51"}}
+				if page == 1 {
+					rows = nil
+					for index := 1; index <= 50; index++ {
+						rows = append(rows, []any{fmt.Sprintf("OTHER-%d", index), "模拟客户", fmt.Sprint(index)})
+					}
+					if scenario == "duplicate" {
+						rows[0][0] = "SO-1"
+					}
+				} else if scenario == "repeat" {
+					rows[0][2] = "1"
+				} else if scenario == "drift" {
+					total++
+				}
+				fmt.Fprintf(writer, `{"header":{"status":0},"body":{"source":{"table":{"cols":[{"id":"htbh"},{"id":"khmc"},{"id":"ord"}],"rows":%s,"page":{"recordcount":%d}}}}}`, jsonText(rows), total)
+			})
+			result, _, err := contracts.LookupContractEnvelope(sub.Context(), envelopeTestToken, "order-1", "SO-1", "模拟客户")
+			if calls.Load() != 2 || result.Status != want || (err != nil) != (scenario == "repeat") || scenario == "unique" && result.RemoteOrd != 51 {
+				sub.Fatal(calls.Load(), result, err)
+			}
+		})
+	}
+}
+
 func TestContractEnvelopeLoopbackLookupStates(test *testing.T) {
 	cases := []struct {
 		name       string

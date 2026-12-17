@@ -335,13 +335,16 @@ func (service *contractService) LookupContractEnvelope(ctx context.Context, toke
 	if service.columns == nil {
 		return ContractLookupResult{Status: LookupTransportFailed, TransportOutcome: TransportOutcomeUnavailable, Detail: "智邦合同回查尚未配置"}, Wire{Endpoint: ContractEndpointList, TransportOutcome: TransportOutcomeUnavailable}, Fail(503, "智邦合同回查尚未配置")
 	}
-	datas := []Object{{"id": "htbh", "val": number}, {"id": "pagesize", "val": 50}, {"id": "pageindex", "val": 1}}
-	wire, err := service.ReadEnvelope(ctx, ContractEndpoint{
-		Kind:    ContractEndpointList,
-		Method:  http.MethodPost,
-		Path:    contractListPath,
-		OrderID: orderID,
-	}, ContractEnvelopeRequest{Body: Object{"session": token, "cmdkey": "refresh", "datas": datas}})
+	readPage := func(page int) (Wire, error) {
+		datas := []Object{{"id": "htbh", "val": number}, {"id": "pagesize", "val": 50}, {"id": "pageindex", "val": page}}
+		return service.ReadEnvelope(ctx, ContractEndpoint{
+			Kind:    ContractEndpointList,
+			Method:  http.MethodPost,
+			Path:    contractListPath,
+			OrderID: orderID,
+		}, ContractEnvelopeRequest{Body: Object{"session": token, "cmdkey": "refresh", "datas": datas}})
+	}
+	wire, err := readPage(1)
 	res := ContractLookupResult{
 		ContractNumber:   number,
 		ReportedTotal:    -1,
@@ -387,8 +390,36 @@ func (service *contractService) LookupContractEnvelope(ctx context.Context, toke
 			}
 		}
 	}
+	if table.total > 50 || len(table.rows) > 50 {
+		res.Status, res.Detail = LookupIncompletePagination, "智邦合同列表分页不完整"
+		if table.total > 5000 || len(table.rows) != 50 {
+			return res, wire, nil
+		}
+		digests := []string{wire.RawDigest}
+		for page := 2; int64(len(table.rows)) < table.total; page++ {
+			next, problem := readPage(page)
+			if problem != nil {
+				res.TransportOutcome = next.TransportOutcome
+				return res, next, problem
+			}
+			part, problem := parseContractTableFromWire(next)
+			if problem != nil || part.total != table.total || !slices.Equal(part.columns, table.columns) || len(part.rows) != min(50, int(table.total)-len(table.rows)) {
+				return res, next, problem
+			}
+			table.rows = append(table.rows, part.rows...)
+			digests = append(digests, next.RawDigest)
+		}
+		res.RawDigest, res.RowCount, res.Detail = storeHash(digests), len(table.rows), ""
+	}
+	seen := map[int64]bool{}
 	var exact [][]any
 	for _, row := range table.rows {
+		ord, valid := contractInteger(table.cell(row, Str(service.columns["id"])))
+		if !valid || ord <= 0 || seen[ord] {
+			res.Status, res.Detail = LookupInvalidEnvelope, "智邦合同列表内部 ID 缺失或重复"
+			return res, wire, Fail(502, res.Detail)
+		}
+		seen[ord] = true
 		candidate := strings.TrimSpace(contractText(table.cell(row, Str(service.columns["number"]))))
 		if candidate == "" {
 			res.Status = LookupInvalidEnvelope
