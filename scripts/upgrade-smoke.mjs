@@ -59,14 +59,14 @@ if (mode === 'seed') {
   db.close()
 } else if (mode === 'pre') {
   const db = new DatabaseSync(path, { readOnly: true })
-  verifyMigrations(db, 25)
+  verifyMigrations(db, 29)
   verifyIntegrity(db)
   verifyHistorical(db)
   assert.equal(db.prepare('SELECT count(*) AS count FROM customer_product_freight').get().count, 0, '新运费表升级后应初空')
   assert.equal(db.prepare('SELECT count(*) AS count FROM customer_product_freight_audit WHERE unit_id IS NULL').get().count, 1)
   assert.equal(db.prepare('SELECT count(*) AS count FROM freight_manual_entries WHERE unit_id IS NULL').get().count, 1)
   db.close()
-  console.log('升级后初始状态：1–25 校验和一致，旧价 125 归档，新表空，旧审计与手填单位均为 NULL')
+  console.log('升级后初始状态：1–29 校验和一致，旧价 125 归档，新表空，旧审计与手填单位均为 NULL')
 } else if (mode === 'check') {
   let cookie = ''
   async function call(method, route, body) {
@@ -82,13 +82,13 @@ if (mode === 'seed') {
   const units = await call('GET', 'products/units?product_id=3')
   assert.equal(units.default_unit_id, 369)
   assert.deepEqual(units.units.map(row => [row.unit_id, row.name]), [[368, '件'], [369, '包']])
-  const base = 'admin/freight/1/3/'
-  await call('PUT', base + '368', { unit_cents: 180, expected_revision: null })
-  const pack = await call('PUT', base + '369', { unit_cents: 11, expected_revision: null })
-  await call('DELETE', base + '369?expected_revision=' + pack.revision)
+  const base = 'admin/freight/1/3'
+  const original = await call('PUT', base, { unit_cents: 11, expected_revision: null })
+  await call('DELETE', base + '?expected_revision=' + original.revision)
+  await call('PUT', base, { unit_cents: 180, expected_revision: null })
   const { rates } = await call('GET', 'admin/freight?customer_id=1&product_id=3')
-  assert.deepEqual(rates.map(row => [row.unit_id, row.unit_cents]), [[368, 180]])
-  console.log('3082 健康，默认映射识别件/包，设件 180、包 11 后单独删除包价，仅保留件价 180')
+  assert.deepEqual(rates.map(row => row.unit_cents), [180])
+  console.log('3082 健康，默认映射识别件/包，主单位运费删除后重设为 180')
 } else if (mode === 'after-restart') {
   let cookie = ''
   async function call(method, route, body) {
@@ -101,30 +101,28 @@ if (mode === 'seed') {
   }
   await call('POST', 'auth/login', { username: 'mock', password: 'mock-password' })
   const { rates } = await call('GET', 'admin/freight?customer_id=1&product_id=3')
-  assert.deepEqual(rates.map(row => [row.unit_id, row.unit_cents]), [[368, 180]])
-  console.log('升级库重启后件价 180 保留，已删除的包价未复活')
+  assert.deepEqual(rates.map(row => row.unit_cents), [180])
+  console.log('升级库重启后主单位运费 180 保留')
 } else if (mode === 'verify') {
   const db = new DatabaseSync(path, { readOnly: true })
-  verifyMigrations(db, 25)
+  verifyMigrations(db, 29)
   verifyIntegrity(db)
   verifyHistorical(db)
   assert.deepEqual(
-    db.prepare('SELECT unit_id,unit_cents FROM customer_product_freight ORDER BY unit_id').all()
-      .map(row => [row.unit_id, row.unit_cents]),
-    [[368, 180]])
-  assert.equal(db.prepare('SELECT count(*) AS count FROM customer_product_freight_audit WHERE unit_id IS NULL').get().count, 1)
-  assert.equal(db.prepare('SELECT count(*) AS count FROM customer_product_freight_audit WHERE unit_id=368 AND new_unit_cents=180').get().count, 1)
-  assert.equal(db.prepare('SELECT count(*) AS count FROM customer_product_freight_audit WHERE unit_id=369').get().count, 2)
+    db.prepare('SELECT unit_cents FROM customer_product_freight').all().map(row => row.unit_cents), [180])
+  assert.deepEqual(
+    db.prepare('SELECT new_unit_cents FROM customer_product_freight_audit WHERE unit_id IS NULL ORDER BY id').all()
+      .map(row => row.new_unit_cents), [125, 11, null, 180])
   assert.equal(db.prepare('SELECT count(*) AS count FROM freight_manual_entries WHERE unit_id IS NULL').get().count, 1)
   db.close()
-  console.log('/data/data/sales.sqlite 24 → 25 并重启：迁移校验和、完整性、外键、历史单、序号、旧运费和审计全部通过')
+  console.log('/data/data/sales.sqlite 24 → 29 并重启：迁移校验和、完整性、外键、历史单、序号、旧运费和审计全部通过')
 } else if (mode === 'empty') {
   const db = new DatabaseSync(path, { readOnly: true })
-  verifyMigrations(db, 25)
+  verifyMigrations(db, 29)
   verifyIntegrity(db)
-  assert.equal(db.prepare('SELECT count(*) AS count FROM _sqlx_migrations WHERE version=25 AND success=1').get().count, 1)
+  assert.equal(db.prepare('SELECT count(*) AS count FROM _sqlx_migrations WHERE version=29 AND success=1').get().count, 1)
   db.close()
-  console.log('空库首次启动并重启：0001–0025 全部成功、校验和及完整性通过')
+  console.log('空库首次启动并重启：0001–0029 全部成功、校验和及完整性通过')
 } else {
   throw new Error('未知验证阶段：' + mode)
 }
