@@ -425,6 +425,41 @@ func TestPolicyRuleRoutesAuditSplitAndNames(t *testing.T) {
 	}
 }
 
+func TestPolicyBulkDisableAndDeleteAreAtomicAndAudited(t *testing.T) {
+	db := policyMigrations(t, "")
+	routes := policyRoutes(t, db, nil)
+	for _, product := range []int{10, 11} {
+		if _, err := db.Exec("INSERT INTO rebate_rules(scope,customer_id,product_id,type_id,rate_bps,enabled,version,source,updated_at) VALUES('customer_product',100,?,1,500,1,1,'manual','2026-01-01')", product); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, response := policyCall(t, routes["POST /api/admin/rules/bulk"], "POST", "/api/admin/rules/bulk", nil, `{"kind":"rebate","action":"disable","ids":[1,2]}`)
+	if status != 200 || Int(response["changed"]) != 2 {
+		t.Fatalf("disable %d %#v", status, response)
+	}
+	var enabled, version, audits int
+	if err := db.QueryRow("SELECT sum(enabled),sum(version) FROM rebate_rules").Scan(&enabled, &version); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM rule_audit WHERE action='save' AND kind='rebate' AND payload LIKE '%bulk_action%'").Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 0 || version != 4 || audits != 2 {
+		t.Fatalf("state enabled=%d version=%d audits=%d", enabled, version, audits)
+	}
+	status, _ = policyCall(t, routes["POST /api/admin/rules/bulk"], "POST", "/api/admin/rules/bulk", nil, `{"kind":"rebate","action":"delete","ids":[1,999]}`)
+	if status != 404 {
+		t.Fatalf("missing row should reject batch, got %d", status)
+	}
+	var remaining int
+	if err := db.QueryRow("SELECT count(*) FROM rebate_rules").Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 2 {
+		t.Fatalf("partial delete left %d rows", remaining)
+	}
+}
+
 func TestPolicyFreightRecordTransactionAndList(t *testing.T) {
 	db := policyMigrations(t, "")
 	routes := policyRoutes(t, db, nil)
