@@ -65,8 +65,9 @@ type shippingPutFail struct {
 }
 
 type shippingFakeBridge struct {
-	t      *testing.T
-	server *httptest.Server
+	manualWrite bool
+	t           *testing.T
+	server      *httptest.Server
 
 	mu                    sync.Mutex
 	addresses             map[string][]shippingAddressEntry
@@ -96,6 +97,7 @@ type shippingFakeBridge struct {
 	getStatus             int
 	getCode               string
 	afterGet              func()
+	afterList             func()
 	beforePut             func()
 	afterPut              func()
 }
@@ -168,11 +170,19 @@ func (bridge *shippingFakeBridge) contractDocument(ord, customer string, state s
 	return Object{
 		"ok": true, "ord": json.Number(ord), "customer_id": json.Number(customer),
 		"contract_version": fmt.Sprintf("fixture-%t", state.Present),
+		"address_revision": storeHash(address),
 		"shipping_address": address,
 	}
 }
 
 func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == "/v1/contracts/capabilities" {
+		bridge.mu.Lock()
+		manual := bridge.manualWrite
+		bridge.mu.Unlock()
+		bridge.writeJSON(writer, 200, Object{"shipping": Object{"read": true, "list": true, "manual_write": manual}})
+		return
+	}
 	if req.URL.Path == "/healthz" {
 		bridge.mu.Lock()
 		bridge.healthCalls++
@@ -196,7 +206,7 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 		}
 		bridge.writeJSON(writer, 200, Object{
 			"ok": true, "service": "zhibang-bridge",
-			"features": Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write}},
+			"features": Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write, "contract_read_enabled": true}},
 		})
 		return
 	}
@@ -205,7 +215,7 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 		bridge.handleCustomerList(writer, req, parts[2])
 		return
 	}
-	if len(parts) == 4 && parts[0] == "v1" && parts[1] == "contracts" && parts[3] == "shipping-address" {
+	if (len(parts) == 4 || len(parts) == 5 && parts[4] == "manual" && req.Method == http.MethodPut) && parts[0] == "v1" && parts[1] == "contracts" && parts[3] == "shipping-address" {
 		bridge.handleContract(writer, req, parts[2])
 		return
 	}
@@ -218,6 +228,7 @@ func (bridge *shippingFakeBridge) handleCustomerList(writer http.ResponseWriter,
 	bridge.lastListPath = req.URL.Path
 	read := bridge.readEnabled
 	status, code, raw := bridge.listStatus, bridge.listCode, bridge.listRaw
+	afterList := bridge.afterList
 	customerOverride := bridge.listCustomer
 	entries := append([]shippingAddressEntry(nil), bridge.addresses[rawCustomer]...)
 	bridge.mu.Unlock()
@@ -248,6 +259,9 @@ func (bridge *shippingFakeBridge) handleCustomerList(writer http.ResponseWriter,
 		entries = []shippingAddressEntry{}
 	}
 	bridge.writeJSON(writer, 200, Object{"ok": true, "customer_id": customer, "addresses": entries})
+	if afterList != nil {
+		afterList()
+	}
 }
 
 func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req *http.Request, rawOrd string) {
@@ -301,7 +315,11 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 		if state.CustomerOverride != "" {
 			customer = state.CustomerOverride
 		}
-		bridge.writeJSON(writer, 200, bridge.contractDocument(ord, customer, state))
+		document := bridge.contractDocument(ord, customer, state)
+		if state.MissingKey == "contract_version" {
+			delete(document, state.MissingKey)
+		}
+		bridge.writeJSON(writer, 200, document)
 		if afterGet != nil {
 			afterGet()
 		}
@@ -314,8 +332,25 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 
 	body, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
 	var decoded Object
-	if err != nil || Decode(body, &decoded) != nil || len(decoded) != 3 {
-		bridge.writeError(writer, 400, "bad_request", "PUT 仅接受规范的三字段 JSON")
+	manual := strings.HasSuffix(req.URL.Path, "/manual")
+	if err != nil || Decode(body, &decoded) != nil {
+		bridge.writeError(writer, 400, "bad_request", "请求无效")
+		return
+	}
+	if manual {
+		if len(decoded) != 3 || decoded["replace_existing"] != state.Present || decoded["expected_address_revision"] != bridge.contractDocument(rawOrd, customerDefault, state)["address_revision"] {
+			bridge.writeError(writer, 409, "state_conflict", "版本变化")
+			return
+		}
+		decoded = Obj(decoded["selection"])
+		write = bridge.manualWrite
+	}
+	if len(decoded) != 4 {
+		bridge.writeError(writer, 400, "bad_request", "PUT 仅接受规范的四字段 JSON")
+		return
+	}
+	if decoded["expected_contract_version"] != fmt.Sprintf("fixture-%t", state.Present) {
+		bridge.writeError(writer, 409, "state_conflict", "合同版本变化")
 		return
 	}
 	customerID, customerOK := shippingExactUintText(decoded["customer_id"])
@@ -392,7 +427,7 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 	}
 	bridge.mu.Lock()
 	current := bridge.state
-	if current.Present {
+	if current.Present && !manual {
 		if shippingFiveEqual(current.Fields, desired) && current.MissingKey == "" && current.Raw == "" {
 			bridge.mu.Unlock()
 			bridge.writeJSON(writer, 200, bridge.contractDocument(rawOrd, customerID, current))
@@ -733,6 +768,8 @@ type shippingTestEnv struct {
 	closeOnce sync.Once
 }
 
+func simulatedShippingProof(context.Context, Object) bool { return true }
+
 func newShippingTestEnv(t *testing.T) *shippingTestEnv {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "shipping.sqlite")
@@ -756,7 +793,7 @@ func newShippingTestEnv(t *testing.T) *shippingTestEnv {
 			"SALES_CONTRACT_EXCLUSIVE_WINDOW": "exclusive",
 		},
 	}
-	ship := &shippingClient{app: app, base: bridge.server.URL, bearer: "test-token", client: bridge.server.Client(), timeout: 500 * time.Millisecond}
+	ship := &shippingClient{isolatedWriteProof: simulatedShippingProof, app: app, base: bridge.server.URL, bearer: "test-token", client: bridge.server.Client(), timeout: 500 * time.Millisecond}
 	app.Shipping = ship
 	contract.app = app
 	contract.simulatedCapabilities = &ContractCapabilityProfile{
@@ -793,7 +830,7 @@ func (env *shippingTestEnv) restart() *shippingTestEnv {
 		Mode: "zhibang", DB: db, Prefix: "SO-", Catalog: env.catalog, Contract: contract,
 		Policy: shippingPolicyStub{}, Settings: env.app.Settings,
 	}
-	ship := &shippingClient{app: app, base: env.bridge.server.URL, bearer: "test-token", client: env.bridge.server.Client(), timeout: 500 * time.Millisecond}
+	ship := &shippingClient{isolatedWriteProof: env.ship.isolatedWriteProof, app: app, base: env.bridge.server.URL, bearer: "test-token", client: env.bridge.server.Client(), timeout: 500 * time.Millisecond}
 	app.Shipping = ship
 	contract.app = app
 	return &shippingTestEnv{t: env.t, dbPath: env.dbPath, app: app, contract: contract, catalog: env.catalog, bridge: env.bridge, ship: ship}
@@ -884,6 +921,45 @@ func shippingProgressRow(t *testing.T, db *sql.DB, orderID string) *shippingProg
 		t.Fatal(err)
 	}
 	return progress
+}
+
+func TestShippingMissingVersionNeverWrites(t *testing.T) {
+	env := newShippingTestEnv(t)
+	prepared := shippingPreparedDirect(t, env, shippingSelectionFixture(), "delivery")
+	env.bridge.setState(shippingBridgeState{MissingKey: "contract_version"})
+	for range 2 {
+		if _, err := env.app.createOrder(t.Context(), shippingOwner(), prepared, true); err == nil {
+			t.Fatal("missing version accepted")
+		}
+	}
+	if _, _, get, put, submit := env.bridge.counts(); get == 0 || put != 0 || submit != 0 || len(shippingCatalogAdds(env)) != 1 {
+		t.Fatalf("missing version get=%d put=%d submit=%d adds=%d", get, put, submit, len(shippingCatalogAdds(env)))
+	}
+}
+
+func TestShippingLegacyDualFlagsReadOnly(t *testing.T) {
+	for _, isolated := range []bool{false, true} {
+		env := newShippingTestEnv(t)
+		prepared := shippingPreparedDirect(t, env, shippingSelectionFixture(), "delivery")
+		env.ship.isolatedWriteProof = nil
+		if isolated {
+			env.ship.isolatedWriteProof = func(context.Context, Object) bool { return false }
+		}
+		writer, err := shippingList(env, shippingOwner(), "7")
+		var response Object
+		if err != nil || Decode(writer.Body.Bytes(), &response) != nil || response["shipping_write_enabled"] != false || len(response["addresses"].([]any)) == 0 {
+			t.Fatalf("read-only list: %v %v", response, err)
+		}
+		if _, err := env.preparedInput(shippingOwner(), shippingOrderInput(shippingSelectionFixture(), "delivery")); err == nil {
+			t.Fatal("read-only quote accepted selection")
+		}
+		if _, err := env.app.createOrder(t.Context(), shippingOwner(), prepared, true); err == nil {
+			t.Fatal("selected address accepted without proof")
+		}
+		if _, _, get, put, submit := env.bridge.counts(); get != 0 || put != 0 || submit != 0 || len(shippingCatalogAdds(env)) != 0 {
+			t.Fatalf("unexpected contract operations %d %d %d", get, put, submit)
+		}
+	}
 }
 
 func TestShippingCapabilitiesListFailClosedAndStrictIDs(t *testing.T) {

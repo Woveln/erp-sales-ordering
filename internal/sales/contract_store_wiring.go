@@ -292,20 +292,17 @@ func (service *contractService) executeShippingV2(ctx context.Context, intent Fr
 		}
 		purpose = "post_address"
 	}
-	read, addressWire, err := service.observeAddress(ctx, intent, ord, purpose, boundary)
+	read, _, err := service.observeAddress(ctx, intent, ord, purpose, boundary)
 	if err != nil {
 		return nil, err
 	}
 	if read.Null && !attempted && boundary.LeaseGeneration == 1 && allowWrite && (atomicShipping(intent) || service.allowsShippingWrite()) {
 		caps, capErr := service.app.shippingClient().capabilities(ctx)
-		if capErr != nil || !caps.ReadEnabled || !caps.WriteEnabled {
+		if capErr != nil || !caps.ReadEnabled || !caps.WriteEnabled || read.ContractVersion == "" {
 			return nil, FailCode(503, "shipping_write_unavailable", "收货地址读写能力已停用，禁止设址和审批")
 		}
 		target := intent.Shipping
-		body := shippingWriteBody(customer, shippingSelection{AddressID: target.AddressID, AddressVersion: target.AddressVersion})
-		if atomicShipping(intent) {
-			body["expected_contract_version"] = addressWire.Parsed["contract_version"]
-		}
+		body := shippingWriteBody(customer, read.ContractVersion, shippingSelection{AddressID: target.AddressID, AddressVersion: target.AddressVersion})
 		raw, marshalErr := marshalContractRequestOnce(ContractEndpointShippingWrite, ContractEnvelopeRequest{Body: body})
 		if marshalErr != nil {
 			return nil, marshalErr

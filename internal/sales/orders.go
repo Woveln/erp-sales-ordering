@@ -224,6 +224,9 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 }
 
 func (app *App) createOrderAttempt(ctx context.Context, user Identity, input orderInput, direct bool, retries int) (Object, error) {
+	if err := input.checkShippingPermission(user); err != nil {
+		return nil, err
+	}
 	if direct && !user.Staff() {
 		return nil, Permitted(false)
 	}
@@ -270,6 +273,9 @@ func (app *App) createOrderAttempt(ctx context.Context, user Identity, input ord
 	}
 	snapshot, err := app.confirmed(ctx, user, input, nil, direct)
 	if err != nil {
+		return nil, err
+	}
+	if err = freezeShippingPermission(snapshot, user, id, input.CustomerID, 0); err != nil {
 		return nil, err
 	}
 	var prepared *preparedDirect

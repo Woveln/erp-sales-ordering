@@ -15,6 +15,9 @@ type resubmission struct {
 
 func (app *App) resubmit(ctx context.Context, user Identity, id string, edit resubmission) (Object, error) {
 	input := edit.Input
+	if err := input.checkShippingPermission(user); err != nil {
+		return nil, err
+	}
 	if input.Draft != nil {
 		return nil, Bad("退回重提请使用原订单")
 	}
@@ -73,6 +76,9 @@ func (app *App) resubmit(ctx context.Context, user Identity, id string, edit res
 	if err != nil {
 		return nil, err
 	}
+	if err = freezeShippingPermission(snapshot, user, id, input.CustomerID, edit.Revision); err != nil {
+		return nil, err
+	}
 	tx, err := app.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -127,6 +133,11 @@ func (app *App) transition(ctx context.Context, user Identity, id, action string
 	now := LocalTime()
 	stamp := now.Format(time.RFC3339Nano)
 	pending := order["state"] == "pending"
+	if action == "approve" {
+		if err = checkOrderShippingPermission(order); err != nil {
+			return nil, err
+		}
+	}
 	if service, ok := app.Contract.(*contractService); ok && pending && action == "return" && user.Finance() {
 		claim, _ := order["contract_claim"].(*contractClaim)
 		if claim != nil && claim.Stage == "checking" && claim.SendAttempt == 0 && claim.ReturnRevision == Int(order["return_revision"]) {

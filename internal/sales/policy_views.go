@@ -112,6 +112,7 @@ func (service *policyService) saveGift(writer http.ResponseWriter, req *http.Req
 	if err := policyBody(req, &rule, policyStrict); err != nil {
 		return err
 	}
+	submitted := rule
 	if err := policyCheckGift(&rule); err != nil {
 		return err
 	}
@@ -126,6 +127,9 @@ func (service *policyService) saveGift(writer http.ResponseWriter, req *http.Req
 		} else if err := policyCheckOptions(req.Context(), service.app, rule); err != nil {
 			return err
 		}
+	}
+	if err := service.checkGiftProducts(req.Context(), submitted, ""); err != nil {
+		return err
 	}
 	var unlock func()
 	if source != nil {

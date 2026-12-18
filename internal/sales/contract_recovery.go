@@ -283,6 +283,9 @@ func contractSnapshotDigest(snapshot Object) string {
 		"header":              snapshot["header"],
 		"lines":               canonicalLines,
 	}
+	if proof := snapshot["shipping_proof"]; proof != nil {
+		canonical["shipping_proof"] = proof
+	}
 	sum := sha256.Sum256([]byte(jsonText(canonical)))
 	return hex.EncodeToString(sum[:])
 }

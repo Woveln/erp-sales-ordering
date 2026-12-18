@@ -89,6 +89,29 @@ type ContractPreflightDecision struct {
 	Reason                string                  `json:"reason,omitempty"`
 }
 
+func ambiguousContractLines(intent FrozenIntent) bool {
+	for index, line := range intent.Lines {
+		row := ObservedRow{
+			Code: line.Code, Model: line.Model, UnitName: line.UnitName, QuantityHundredths: line.QuantityHundredths,
+			PriceCents: line.PriceCents, DiscountCents: line.DiscountCents, DiscountState: FieldStateValid,
+			InvoiceType: line.InvoiceType, Warehouse: line.Warehouse, StorageLocation: line.StorageLocation,
+			OutboundMethod: line.OutboundMethod, AuxiliaryUnit: line.AuxiliaryUnit, HasPoints: line.HasPoints, Points: line.Points,
+		}
+		if quantity, state := parseExactFixed(line.AuxiliaryQuantity, 6); state == FieldStateValid || state == FieldStateZero {
+			row.AuxiliaryQuantity = fmt.Sprint(quantity)
+		}
+		for _, other := range intent.Lines[:index] {
+			if linesInterchangeable(line, other) || homogeneousSplitPair(intent, line, other) {
+				continue
+			}
+			if matches, _ := rowMatchesStableFields(row, other, intent.FieldTable); matches {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func preflightHoldStatus(entry ContractEntryMode) string {
 	switch entry {
 	case ContractEntryDirectCreate:
@@ -153,27 +176,8 @@ func EvaluateContractPreflight(profile ContractCapabilityProfile, intent FrozenI
 		}
 	}
 
-	if len(intent.Lines) > 1 && !intent.CrossCheck {
-		for index, line := range intent.Lines {
-			row := ObservedRow{
-				Code: line.Code, Model: line.Model, UnitName: line.UnitName, QuantityHundredths: line.QuantityHundredths,
-				PriceCents: line.PriceCents, DiscountCents: line.DiscountCents, DiscountState: FieldStateValid,
-				InvoiceType: line.InvoiceType, Intro: line.Intro, Warehouse: line.Warehouse, StorageLocation: line.StorageLocation,
-				OutboundMethod: line.OutboundMethod, AuxiliaryUnit: line.AuxiliaryUnit, HasPoints: line.HasPoints, Points: line.Points,
-			}
-			if quantity, state := parseExactFixed(line.AuxiliaryQuantity, 6); state == FieldStateValid || state == FieldStateZero {
-				row.AuxiliaryQuantity = fmt.Sprint(quantity)
-			}
-			for _, other := range intent.Lines[:index] {
-				if linesInterchangeable(line, other) {
-					continue
-				}
-				if matches, _ := rowMatchesLineStrict(row, other, intent.FieldTable); matches {
-					addBlocker("ambiguous_multi_solution", "换算后无法唯一对应智邦明细，已在新增前阻止，请核对商品、数量和价格")
-					break
-				}
-			}
-		}
+	if ambiguousContractLines(intent) {
+		addBlocker("ambiguous_multi_solution", "换算后无法唯一对应智邦明细，不能仅靠备注区分，请核对商品、数量和价格后分单提交")
 	}
 	if intent.HasSplitLines {
 		if !profile.RequiredSplitMappingsReady {
@@ -438,8 +442,8 @@ func EvaluateContractWithVerifiedHistory(intent FrozenIntent, stage EvaluateStag
 		if intent.Creation != nil && stage != StageReceipt && (!creationAliases(doc, intent, intent.ExpectedRemoteOrd) || !creationAliases(wire.Parsed, intent, intent.ExpectedRemoteOrd)) {
 			evaluated.Identity.Approval.ReviewerState = "invalid"
 		}
-		if stage != StageReceipt && evaluated.Identity.Approval.incompleteCoverage(evaluated, intent) {
-			evaluated.Blockers = append(evaluated.Blockers, ObservationBlocker{Code: "partial_contract_visibility", FatalFreeze: true, SnapshotIndex: -1, Message: "智邦未返回账期或部分明细保护字段，已暂停写入和审批，请在原入口人工核对"})
+		if issue := evaluated.Identity.Approval.coverageIssue(evaluated, intent); stage != StageReceipt && issue != "" {
+			evaluated.Blockers = append(evaluated.Blockers, ObservationBlocker{Code: "partial_contract_visibility", FatalFreeze: true, SnapshotIndex: -1, Message: "智邦合同保护字段无法核实（" + issue + "），已暂停写入和审批，请在原入口人工核对"})
 			evaluated.Deny.BlockAllWrites = true
 			for index := range evaluated.Rows {
 				evaluated.Rows[index].AllowMask = map[string]bool{}

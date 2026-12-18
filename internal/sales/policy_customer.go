@@ -337,6 +337,13 @@ func (service *policyService) saveCustomer(writer http.ResponseWriter, req *http
 			return policyAt(err, "gift")
 		}
 	}
+	if input.Gift != nil && input.Gift.Op == "save" {
+		rule := input.Gift.rule
+		rule.Tiers = input.Gift.Value.Tiers
+		if err := service.checkGiftProducts(ctx, rule, "gift.value."); err != nil {
+			return err
+		}
+	}
 	if len(input.Freights) > 0 {
 		directory, unlock, err := loadPolicyDirectory(ctx, service.app, customerID, *input.ProductID)
 		if err != nil {

@@ -88,13 +88,16 @@ type shippingFiveFields struct {
 }
 
 type contractShippingRead struct {
-	Ord        string
-	CustomerID string
-	Null       bool
-	Fields     shippingFiveFields
+	AddressRevision string
+	ContractVersion string
+	Ord             string
+	CustomerID      string
+	Null            bool
+	Fields          shippingFiveFields
 }
 
 type shippingCapabilities struct {
+	ContractRead bool
 	ReadEnabled  bool
 	WriteEnabled bool
 }
@@ -131,12 +134,13 @@ func (failure *shippingBridgeError) Error() string {
 }
 
 type shippingClient struct {
-	app     *App
-	catalog *catalogService
-	base    string
-	bearer  string
-	client  *http.Client
-	timeout time.Duration
+	isolatedWriteProof func(context.Context, Object) bool
+	app                *App
+	catalog            *catalogService
+	base               string
+	bearer             string
+	client             *http.Client
+	timeout            time.Duration
 }
 
 func shippingLoopbackBase(base string) bool {
@@ -468,7 +472,8 @@ func (client *shippingClient) capabilities(ctx context.Context) (shippingCapabil
 	if !readOK || !writeOK || !read && write {
 		return shippingCapabilities{}, &shippingBridgeError{Kind: "unavailable", Code: "shipping_address_unavailable", HTTPStatus: status}
 	}
-	return shippingCapabilities{ReadEnabled: read, WriteEnabled: write}, nil
+	write = write && client.isolatedWriteProof != nil && shippingLoopbackBase(client.configuredBase()) && client.isolatedWriteProof(ctx, caps)
+	return shippingCapabilities{ReadEnabled: read, WriteEnabled: write, ContractRead: caps["contract_read_enabled"] == true}, nil
 }
 
 func (client *shippingClient) addresses(ctx context.Context, customerID string) ([]shippingAddressEntry, error) {
@@ -573,6 +578,8 @@ func parseContractShipping(doc Object, expectedOrd, expectedCustomer string, sta
 		return contractShippingRead{}, shippingShapeError("incomplete_snapshot", status)
 	}
 	read := contractShippingRead{Ord: ord, CustomerID: customer}
+	read.AddressRevision, _ = shippingOpaque(doc["address_revision"])
+	read.ContractVersion, _ = shippingOpaque(doc["contract_version"])
 	if raw == nil {
 		read.Null = true
 		return read, nil
@@ -641,8 +648,8 @@ func (client *shippingClient) contractShipping(ctx context.Context, ord, custome
 	return client.contractShippingRaw(ctx, ord, customerID)
 }
 
-func shippingWriteBody(customerID string, selection shippingSelection) Object {
-	return Object{"customer_id": json.Number(customerID), "address_id": selection.AddressID, "expected_address_version": selection.AddressVersion}
+func shippingWriteBody(customerID, contractVersion string, selection shippingSelection) Object {
+	return Object{"customer_id": json.Number(customerID), "address_id": selection.AddressID, "expected_address_version": selection.AddressVersion, "expected_contract_version": contractVersion}
 }
 
 func shippingWriteErrorKind(status int, code string) string {
@@ -667,12 +674,12 @@ func shippingWriteErrorKind(status int, code string) string {
 	return "rejected"
 }
 
-func (client *shippingClient) setContractShipping(ctx context.Context, ord, customerID string, selection shippingSelection, beforeSend func() error) (contractShippingRead, error) {
+func (client *shippingClient) setContractShipping(ctx context.Context, ord, customerID, contractVersion string, selection shippingSelection, beforeSend func() error) (contractShippingRead, error) {
 	caps, err := client.capabilities(ctx)
 	if err != nil {
 		return contractShippingRead{}, err
 	}
-	if !caps.ReadEnabled || !caps.WriteEnabled {
+	if !caps.ReadEnabled || !caps.WriteEnabled || contractVersion == "" {
 		return contractShippingRead{}, &shippingBridgeError{Kind: "unavailable", Code: "shipping_write_unavailable"}
 	}
 	if !shippingCanonicalUint(ord) || !shippingCanonicalUint(customerID) {
@@ -684,7 +691,7 @@ func (client *shippingClient) setContractShipping(ctx context.Context, ord, cust
 		}
 	}
 	path := "/v1/contracts/" + url.PathEscape(ord) + "/shipping-address"
-	rawBody, marshalErr := marshalContractRequestOnce(ContractEndpointShippingWrite, ContractEnvelopeRequest{Body: shippingWriteBody(customerID, selection)})
+	rawBody, marshalErr := marshalContractRequestOnce(ContractEndpointShippingWrite, ContractEnvelopeRequest{Body: shippingWriteBody(customerID, contractVersion, selection)})
 	if marshalErr != nil {
 		return contractShippingRead{}, &shippingBridgeError{Kind: "rejected", Code: "bad_request"}
 	}

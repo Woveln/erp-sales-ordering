@@ -115,6 +115,11 @@ func contractGiftIntro(prefix, policy, note string) string {
 }
 
 func (service *contractService) detailValues(snapshot, line Object) Object {
+	scaled, _ := contractScale(Obj(line["contract_unit"])["quantity"], 2)
+	return service.contractDetailValues(snapshot, line, scaled)
+}
+
+func (service *contractService) contractDetailValues(snapshot, line Object, scaled int64) Object {
 	detail := Object{"configured": false, "mapped": []string{}, "rebate_unit_cents": nil, "rebate_total_cents": nil, "freight_unit_cents": nil, "freight_total_cents": nil, "freight_pay_mode": nil, "logistics_company": nil}
 	if !service.Enabled() {
 		return detail
@@ -141,12 +146,15 @@ func (service *contractService) detailValues(snapshot, line Object) Object {
 			output += "_cents"
 			switch key {
 			case "rebate_unit":
-				detail[output] = contractUnitCents(rebate, quantity)
+				if price, valid := roundedContractUnitPrice(rebate, scaled); valid {
+					detail[output] = price
+				} else if line["contract_unit"] == nil && scaled == 0 {
+					detail[output] = contractUnitCents(rebate, quantity)
+				}
 			case "rebate_total":
 				detail[output] = rebate
 			case "freight_unit":
 				if freightTarget(line) {
-					scaled, _ := contractScale(Obj(line["contract_unit"])["quantity"], 2)
 					if price, valid := exactUnitPrice(freight, scaled); valid {
 						detail[output] = price
 					} else {
@@ -202,8 +210,8 @@ func (service *contractService) AttachDetail(snapshot Object) {
 		line["contract_detail"] = service.detailValues(snapshot, line)
 	}
 }
-func (service *contractService) bridgeValues(snapshot, line Object) map[string]string {
-	values := service.detailValues(snapshot, line)
+func (service *contractService) bridgeValues(snapshot, line Object, scaled int64) map[string]string {
+	values := service.contractDetailValues(snapshot, line, scaled)
 	fields := map[string]string{}
 	for _, field := range contractAdvisory[1:] {
 		name := Str(service.fields[field.key])
@@ -264,6 +272,9 @@ func (service *contractService) Validate(ctx context.Context, snapshot Object, r
 		return Bad("本单票据类型和税率不在智邦配置中，请重新选择")
 	}
 	for _, field := range contractHeaders {
+		if snapshot["after_add_shipping"] != nil && (field.key == "recipient" || field.key == "recipient_phone") {
+			continue
+		}
 		if contractTrim(header[field.key]) != "" && service.headers[field.key] == nil {
 			return Bad("智邦合同尚未映射" + field.label + "字段")
 		}
@@ -367,7 +378,8 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 		remark = Str(snapshot["contract_remark"])
 	}
 	payload := Object{"HTId": number, "Title": title, "CompanyName": snapshot["zhibang_name"], "DeliveryAddress": Str(snapshot["address"]), "Remark": remark}
-	if snapshotShippingSelected(snapshot) {
+	deferShipping := snapshotShippingSelected(snapshot) || snapshot["after_add_shipping"] != nil
+	if deferShipping {
 		delete(payload, "DeliveryAddress")
 	}
 	if method := snapshot["delivery_method"]; method != nil {
@@ -399,7 +411,7 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 			date = approved.Format(time.DateOnly)
 		}
 		for _, field := range contractHeaders {
-			if snapshotShippingSelected(snapshot) && (field.key == "recipient" || field.key == "recipient_phone") {
+			if deferShipping && (field.key == "recipient" || field.key == "recipient_phone") {
 				continue
 			}
 			if value := contractTrim(header[field.key]); value != "" {
@@ -525,7 +537,8 @@ func (service *contractService) detailStatus(snapshot, payload Object) []Object 
 		}
 		fields := []Object{}
 		if service.Enabled() {
-			bridged := service.bridgeValues(snapshot, line)
+			scaled, _ := contractScale(sent[index]["Num"], 2)
+			bridged := service.bridgeValues(snapshot, line, scaled)
 			for _, field := range contractAdvisory {
 				name := Str(service.fields[field.key])
 				if name == "" {

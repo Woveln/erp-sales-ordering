@@ -103,8 +103,59 @@ func TestContractPayloadUnitsGiftsAndHeaders(t *testing.T) {
 	}
 	service.AttachDetail(snapshot)
 	detail := Obj(Objects(snapshot["lines"])[0]["contract_detail"])
-	if Int(detail["rebate_unit_cents"]) != 20 || detail["logistics_company"] != "顺丰" || detail["contract_unit_name"] != "件" || detail["contract_quantity"] != "0.50" || Int(detail["contract_price_cents"]) != 2000 || Int(detail["contract_amount_cents"]) != 1000 || detail["base_quantity"] != nil {
+	if Int(detail["rebate_unit_cents"]) != 400 || Int(detail["rebate_total_cents"]) != 200 || Int(detail["freight_unit_cents"]) != 200 || Int(detail["freight_total_cents"]) != 100 {
 		t.Fatal(detail)
+	}
+	if detail["logistics_company"] != "顺丰" || detail["contract_unit_name"] != "件" || detail["contract_quantity"] != "0.50" || Int(detail["contract_price_cents"]) != 2000 || Int(detail["contract_amount_cents"]) != 1000 || detail["base_quantity"] != nil {
+		t.Fatal(detail)
+	}
+}
+
+func TestContractMainUnitPolicyColumns(test *testing.T) {
+	service := contractTestService(test)
+	service.fields["freight_unit"], service.fields["freight_total"] = freightUnitKey, freightTotalKey
+	service.fields["rebate_unit"], service.fields["rebate_total"] = rebateUnitKey, rebateTotalKey
+	for _, sample := range []struct {
+		unit, factor                             string
+		rebate, freight, unitRebate, unitFreight int64
+		gift                                     bool
+	}{
+		{"箱", "10", 50, 150, 50, 150, false},
+		{"件", "20", 50, 150, 100, 300, false},
+		{"件", "20", 0, 0, 0, 0, true},
+		{"箱", "5", 51, 150, 26, 75, false},
+		{"箱", "3", 50, 0, 15, 0, false},
+	} {
+		line := Object{"quantity": 10, "price_cents": 0, "gift": sample.gift, "rebate_cents": sample.rebate, "freight_cents": sample.freight, "freight_source": "rule"}
+		unit, err := contractMainUnit(line, sample.unit, "1", sample.factor)
+		if err != nil {
+			test.Fatal(err)
+		}
+		line["contract_unit"] = unit
+		before := jsonText(line)
+		preview := service.detailValues(Object{}, line)
+		scaled, _ := contractScale(unit["quantity"], 2)
+		targets := service.bridgeValues(Object{}, line, scaled)
+		for _, field := range []struct {
+			name, key string
+			want      int64
+		}{
+			{"rebate_unit_cents", rebateUnitKey, sample.unitRebate},
+			{"rebate_total_cents", rebateTotalKey, sample.rebate},
+			{"freight_unit_cents", freightUnitKey, sample.unitFreight},
+			{"freight_total_cents", freightTotalKey, sample.freight},
+		} {
+			if preview[field.name] != field.want || targets[field.key] != contractCents(field.want) {
+				test.Fatalf("%+v: %s preview=%v target=%v", sample, field.name, preview[field.name], targets[field.key])
+			}
+		}
+		if jsonText(line) != before {
+			test.Fatal("local amounts changed")
+		}
+	}
+	legacy := Object{"quantity": 10, "rebate_cents": 50}
+	if service.detailValues(Object{}, legacy)["rebate_unit_cents"] != int64(5) || service.bridgeValues(Object{}, legacy, 100)[rebateUnitKey] != "0.50" {
+		test.Fatal("historical sales quantity or sent quantity lost")
 	}
 }
 

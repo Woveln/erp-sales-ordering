@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
+import { ManualShipping } from './manual-shipping.jsx'
 import './ui.css'
 import './session-boundary.css'
 import { APP_VERSION } from './version.js'
@@ -52,7 +53,7 @@ import { isPolicySchemaConflict, isPolicyWriteRequest, policySchemaConflictMessa
 import { ShippingAddressPicker, ShippingStatusPanel, ShippingStatusText } from './shipping-address.jsx'
 import {
   historicalShippingAddress, matchShippingSelection, normalizeShippingAddresses, shippingDeadline,
-  normalizeShippingSelection, resolveInitialShippingSelection, savedShippingSelectionState,
+  canReadManualShipping, normalizeShippingSelection, resolveInitialShippingSelection,
   shippingAddressChanged, shippingAddressLoadError, shippingAddressServiceUnavailable,
   shippingAddressServiceUnavailableText, shippingAddressesPath, shippingCustomerKey,
   shippingReconcileErrorText, shippingReconcileInput, shippingReconcilePath, shippingReconcileResultText,
@@ -244,8 +245,6 @@ function useResource(path, refreshKey = 0, timeoutMs = 0, options = {}) {
   return { value: resolvedKey === requestKey ? value : null, error, refresh: () => setVersion(v => v + 1) }
 }
 
-const shippingReadOnly = true
-
 function emptyShippingState(historical = null) {
   return {
     customerId: '', phase: 'idle', addresses: [], selection: null, invalidSelection: false,
@@ -263,12 +262,9 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const rebateTypes = useResource(customerId ? null : '/rebate-types').value ?? []
   const copyFrom = returned ?? repeated
   const draft = draftEntry?.draft
-  const initialShippingSaved = shippingReadOnly ? { selection: null, invalid: false, explicitBlank: true } : savedShippingSelectionState(
-    draft ? { shipping_selection: draft.shipping_selection, shipping_address: draft.shipping_address } : null,
-    copyFrom?.snapshot,
-  )
+  const initialShippingSaved = { selection: null, invalid: false, explicitBlank: true }
   const initialShippingHistorical = historicalShippingAddress(copyFrom?.snapshot, draft)
-  const [oldDraftAddress, setOldDraftAddress] = useState(() => Boolean(shippingReadOnly && draft &&
+  const [oldDraftAddress, setOldDraftAddress] = useState(() => Boolean(draft &&
     (draft.shipping_selection || draft.shipping_address || initialShippingHistorical)))
   const draftAddressWarning = '旧草稿含收货信息。重新保存会清除这些信息，提交也不会带入。请先记录并交由经办人在智邦手工核对和设置。'
   const initialShippingMode = draft || returned ? 'restore' : repeated ? 'repeated' : 'new'
@@ -538,7 +534,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         return
       }
       const latest = shippingRef.current
-      const clickedBlank = shippingReadOnly || latest.explicitBlank
+      const selectable = !customerId && (normalized.writeEnabled || raw.shipping_after_add === true) && raw.shipping_selection_enabled === true
+      const clickedBlank = !selectable || latest.explicitBlank
       let resolved
       if (clickedBlank) {
         resolved = { selection: null, invalid: false, conflict: false, notice: '', tone: '' }
@@ -573,7 +570,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       } else {
         resolved = resolveInitialShippingSelection({
           mode, addresses: normalized.addresses, saved, invalidSelection: invalidSaved,
-          allowAutoSelect: normalized.writeEnabled,
+          allowAutoSelect: false,
         })
       }
       commitShipping({
@@ -588,7 +585,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         notice: resolved.notice ?? '',
         tone: resolved.tone ?? '',
         loaded: true,
-        writeEnabled: normalized.writeEnabled,
+        writeEnabled: selectable,
       })
       shippingContext.current = {
         mode: 'refresh', saved: null, invalidSaved: false,
@@ -725,6 +722,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     shippingAbort.current?.abort()
   }, [])
 
+  const shippingReadOnly = Boolean(customerId) || shipping.writeEnabled !== true || shipping.customerId !== shippingCustomerKey(selectedId)
   const shippingRow = delivery ? matchShippingSelection(shipping.addresses, shipping.selection) : null
   const shippingUiState = shippingSelectionState({
     delivery,
@@ -1302,7 +1300,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
               change(() => {
                 lastTrustedQuoteLinesRef.current = null
                 giftContextsRef.current = new Map()
-                setCustomer(selected); setItems([]); setAddressEdit(null); setManual(blankTerms); setGiftDetails([])
+                setCustomer(selected); setItems([]); setManual(blankTerms); setGiftDetails([])
               })
               setShippingReload(value => value + 1)
             }} />}
@@ -1621,7 +1619,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
         setReviewResult({ order, text: '订单已删除。' })
       } else {
         const result = await api('/orders/' + order.id + '/actions', 'approve')
-        const meta = shippingStatusMeta(result, { staff: true })
+        const meta = shippingStatusMeta(result, { staff: identity.staff, identity })
         const contractNumber = result?.order?.zhibang_number
         const shippingText = meta.recognized && ['pending_verification', 'conflict', 'verified'].includes(meta.status)
           ? meta.label + '。' : ''
@@ -1752,7 +1750,7 @@ function OrderList({ onOpen, refreshKey, identity }) {
           <th scope="col">操作</th></tr></thead>
           <tbody>{rows.map(row => {
             const { order, snapshot, can_review, can_delete } = row
-            const shippingMeta = shippingStatusMeta(row, { staff })
+            const shippingMeta = shippingStatusMeta(row, { staff, identity })
             const shippingContractCreated = ['pending_verification', 'conflict'].includes(shippingMeta.status)
             const reconcilePayload = shippingReconcileInput(row)
             return <Fragment key={order.id}>
@@ -1909,7 +1907,7 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd, retryRevision
   </section>
 }
 
-export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = false, onClose }) {
+export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, dialog = false, onClose, onShippingSettled }) {
   const rebateTypes = useResource(identity.staff ? '/rebate-types' : null).value ?? []
   const { value: loadedValue, error, refresh } = useResource('/orders/' + id)
   const [shippingView, setShippingView] = useState(null)
@@ -1917,11 +1915,12 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
   const [errorAction, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [preview, setPreview] = useState(null)
-  const [lookup, setLookup] = useState(null)
+  const [lookupResult, setLookup] = useState(null)
+  const lookup = lookupResult?.orderId === id ? lookupResult.result : null
   const [contract, setContract] = useState('')
   const [notice, setNotice] = useState('')
   const [fulfillmentRefresh, setFulfillmentRefresh] = useState(0)
-  const value = shippingView ?? loadedValue
+  const value = shippingView?.order?.id === id ? shippingView : loadedValue
   useEffect(() => {
     setShippingView(null)
     setReconciling(false)
@@ -1935,7 +1934,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
     try {
       const result = await api('/orders/' + id + '/' + suffix, body)
       if (suffix === 'contract-preview') setPreview(result)
-      else if (suffix === 'contract-lookup') setLookup(result)
+      else if (suffix === 'contract-lookup') setLookup({ orderId: id, result })
       else {
         if (['contract-link', 'contract-submit'].includes(suffix)) {
           setLookup(null)
@@ -1971,13 +1970,14 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
     </>
   }
   const { order, snapshot, can_edit, can_review, can_manage_contract, can_delete } = value
+  const canPreview = identity.staff && can_manage_contract && (identity.can_lookup_contract || identity.can_submit_contract)
   const businessTypeConfig = resolveBusinessTypeConfig(identity)
   const returnedBlocked = order.state === 'returned' && can_edit && isReturnedPrivilegeBlocked(value, {
     canReadStaffOptions: Boolean(identity.staff),
     canManual: Boolean(identity.can_use_manual_terms),
     ...businessTypeConfig,
   })
-  const shippingMeta = shippingStatusMeta(value, { staff: identity.staff })
+  const shippingMeta = shippingStatusMeta(value, { staff: identity.staff, identity, lookup })
   const shippingContractCreated = ['pending_verification', 'conflict'].includes(shippingMeta.status)
   const canDeleteOrder = can_delete && !shippingContractCreated
   async function reconcileShipping() {
@@ -2069,6 +2069,10 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
     {summaryHead}
       <ShippingStatusPanel meta={shippingMeta} orderNumber={order.number}
         busy={reconciling} disabled={busy} onReconcile={reconcileShipping} />
+      {canReadManualShipping(identity, value) &&
+        <ManualShipping key={order.id} order={order} selection={snapshot.shipping_selection} api={api} onSettled={onShippingSettled}
+          onRefresh={updated => setShippingView(updated ?? { ...value, order: { ...order, shipping_status: '', shipping_actions: [] } })}
+          disabled={busy || reconciling} />}
       <div className="detail-groups">
         <section className="detail-group">
           <h3 className="detail-group-title">单据信息</h3>
@@ -2173,8 +2177,11 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
         <p className="inline-alert">{approvalBlock(identity)}</p>}
       {shippingContractCreated && !order.zhibang_number &&
         <p className="inline-alert">收货地址状态显示智邦合同已创建，请先回查或人工关联原合同，不要重复提交新增。</p>}
-      <div className="detail-actions"><button className="button secondary" disabled={busy}
-        onClick={() => preview ? setPreview(null) : perform('contract-preview')}>{preview ? '收起字段预览' : '查看字段预览'}</button>
+      {canPreview && !preview && value.contract_write_notes?.length > 0 && <p className="inline-alert" role="status">
+        {[...new Set(value.contract_write_notes)].join('。')}。金额已在本系统记录，可展开字段预览查看说明。
+      </p>}
+      <div className="detail-actions">{canPreview && <button className="button secondary" disabled={busy}
+        onClick={() => preview ? setPreview(null) : perform('contract-preview')}>{preview ? '收起字段预览' : '查看字段预览'}</button>}
         {identity.can_lookup_contract && <button className="button secondary" disabled={busy}
           onClick={() => perform('contract-lookup')}>回查智邦合同</button>}
         {identity.can_submit_contract && can_manage_contract && !order.zhibang_number && !(shippingContractCreated && !order.contract_submitted) && <button className="button primary" disabled={busy}
@@ -2197,7 +2204,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
         customer_mismatch: '合同客户名称与订单快照不同，请到智邦人工核对。',
         incomplete: '当前结果无法确认是否完整，请到智邦人工核对。',
       }[lookup.status]}</p>}
-      {preview && <div className="preview">
+      {canPreview && preview && <div className="preview">
         <p>订单确认返利 {yuan(preview.local_policy_summary.order_rebate_cents)} · {preview.local_policy_summary.gift_summary}</p>
         {preview.contract_write_notes?.length > 0 && <div className="inline-alert">
           {preview.contract_write_notes.map((note, index) => <p key={index}>{note}</p>)}
@@ -2229,7 +2236,7 @@ export function OrderDetail({ id, onBack, onEditReturned, onRepeat, identity, di
   </div>
 }
 
-export function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat }) {
+export function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat, onShippingSettled }) {
   const ref = useRef(null)
   const closeRef = useRef(onClose)
   const finished = useRef(false)
@@ -2260,7 +2267,7 @@ export function OrderDialog({ id, identity, onClose, onEditReturned, onRepeat })
     }
   }
   return <dialog className="order-dialog" ref={ref} aria-labelledby="order-dialog-title" closedby="any">
-    <OrderDetail id={id} identity={identity} dialog onClose={requestClose} onBack={requestClose}
+    <OrderDetail id={id} identity={identity} dialog onClose={requestClose} onBack={requestClose} onShippingSettled={onShippingSettled}
       onEditReturned={onEditReturned && (order => {
         if (!canOpenReturnedEditor(order, identity)) return
         requestClose()
@@ -2609,6 +2616,7 @@ export function Workspace({ identity, signOut, notice, initialPage = null, initi
               setOrderDirty(false); leaveOrderContext(); setPage('orders'); setOrderId(saved.order.id)
             }} />}
           {orderId && !returned && !repeated && !draft && <OrderDialog key={orderId} id={orderId} identity={identity}
+            onShippingSettled={() => setReportRefresh(value => value + 1)}
             onEditReturned={identity.can_open_order ? order => {
               if (!canOpenReturnedEditor(order, identity)) {
                 setNotice(RETURNED_PRIVILEGE_BLOCKED_MESSAGE)

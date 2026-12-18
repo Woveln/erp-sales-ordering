@@ -460,8 +460,14 @@ func (app *App) calculate(ctx context.Context, user Identity, input orderInput, 
 		}
 	}
 	if frozenShipping != nil {
+		afterAdd := frozenShipping["after_add"] == true
+		delete(frozenShipping, "after_add")
 		if err = applyFrozenShipping(snapshot, frozenShipping); err != nil {
 			return nil, err
+		}
+		if afterAdd {
+			snapshot["after_add_shipping"] = frozenShipping
+			delete(snapshot, "shipping_address")
 		}
 	}
 	if customer["category"] == nil {

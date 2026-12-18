@@ -119,6 +119,9 @@ func configureContractLoopback(service *contractService) error {
 			"shipping": Object{"version": "shipping-addresses/v1", "list": true, "read": true, "write_guard": "none", "proof_ref": ""},
 		}
 		guard := ""
+		if _, present := Obj(doc["approval"])["required"]; present {
+			Obj(expected["approval"])["required"] = false
+		}
 		completionSchema := ""
 		if value, exists := doc["completion"]; exists {
 			schema, valid := Obj(value)["submission_schema"].(string)
@@ -145,6 +148,17 @@ func configureContractLoopback(service *contractService) error {
 			return contractProof{}, reject
 		}
 		return contractProof{CompletionSchema: completionSchema, DetailSubmissionSchema: submissionSchema, ShippingGuard: guard, Instance: instance, Tenant: "loopback", Namespace: "mobile.customer.ord", Reference: "loopback/receipt/v1", SemanticDigest: storeHash(doc)}, nil
+	}
+	shipping := service.app.shippingClient()
+	shipping.isolatedWriteProof = func(ctx context.Context, caps Object) bool {
+		if shipping.configuredBase() != base || caps["simulator"] != true || caps["contract_version"] != "shipping-addresses/v1" || caps["trusted_creation_enabled"] != false || caps["observation_enabled"] != true {
+			return false
+		}
+		if read, present := caps["contract_read_enabled"]; present && read != true {
+			return false
+		}
+		proof, err := service.negotiate(ctx)
+		return err == nil && proof.ShippingGuard == "loopback/shipping/atomic/v1"
 	}
 	return nil
 }

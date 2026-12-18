@@ -473,7 +473,16 @@ func observationWarningToNote(w ObservationWarning) contractNote {
 func contractWarning(message string) contractNote { return contractNote{"detail_field", message} }
 
 func (service *contractService) unmapped(snapshot Object) []contractNote {
-	var notes []contractNote
+	warnings := service.unmappedWarnings(snapshot)
+	notes := make([]contractNote, 0, len(warnings))
+	for _, warning := range warnings {
+		notes = append(notes, observationWarningToNote(warning))
+	}
+	return notes
+}
+
+func (service *contractService) unmappedWarnings(snapshot Object) []ObservationWarning {
+	var warnings []ObservationWarning
 	lines := Objects(snapshot["lines"])
 	for _, kind := range []string{"rebate", "freight"} {
 		label := "返利"
@@ -494,7 +503,7 @@ func (service *contractService) unmapped(snapshot Object) []contractNote {
 		unit, total := kind+"_unit", kind+"_total"
 		first, second := "单件"+label, "合计"+label
 		if service.fields[unit] == nil && service.fields[total] == nil {
-			notes = append(notes, contractWarning(fmt.Sprintf("智邦合同明细未映射%s与%s列：该明细列不会写入智邦明细，本单%s%s；如需写入明细请配置 %s/%s", first, second, label, recorded, unit, total)))
+			warnings = append(warnings, ObservationWarning{Code: "detail_field", SnapshotIndex: -1, Message: fmt.Sprintf("智邦合同明细未映射%s与%s列：该明细列不会写入智邦明细，本单%s%s；如需写入明细请配置 %s/%s", first, second, label, recorded, unit, total)})
 			continue
 		}
 		if service.fields[unit] != nil {
@@ -502,8 +511,8 @@ func (service *contractService) unmapped(snapshot Object) []contractNote {
 			first, second = second, first
 		}
 		if service.fields[unit] == nil {
-			notes = append(notes, contractWarning(fmt.Sprintf("智邦合同明细未映射%s列：该列不会写入智邦明细；本单%s%s，%s列已映射但补写/落库结果以订单回读告警为准；如需写入该列请配置 %s", first, label, recorded, second, unit)))
+			warnings = append(warnings, ObservationWarning{Code: "detail_field", SnapshotIndex: -1, Message: fmt.Sprintf("智邦合同明细未映射%s列：该列不会写入智邦明细；本单%s%s，%s列已映射但补写/落库结果以订单回读告警为准；如需写入该列请配置 %s", first, label, recorded, second, unit)})
 		}
 	}
-	return notes
+	return warnings
 }

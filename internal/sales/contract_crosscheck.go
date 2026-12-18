@@ -10,6 +10,10 @@ type contractLookupProof struct {
 	Number, Global, Scoped, Request string
 }
 
+func (intent FrozenIntent) ordinaryDetail() bool {
+	return intent.CrossCheck && intent.DetailProductOrd && intent.Creation == nil && !intent.Shipping.Selected && intent.Customer.RemoteCustomerIDVerified && intent.Customer.TrustedRemoteCustomerID > 0
+}
+
 func rowTargetsConfirmed(row ObservedRow, line FrozenLineIntent, table EndpointFieldTable) bool {
 	for _, field := range table.RowCustomFields {
 		target := lineTargetForCustomField(line, field)

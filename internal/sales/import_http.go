@@ -249,6 +249,9 @@ func (input importRequest) build(ctx context.Context, tx *sql.Tx, rows []importC
 			if input.kind == "customer-policies" {
 				units = append(units, product["default_unit_id"], product["units"], product["gift_units"])
 			}
+			if group := directory.mainGroups[id]; group != nil {
+				units = append(units, group.targetID, group.target, group.factors)
+			}
 			plan.Units[fmt.Sprint(id)] = units
 		}
 	}
@@ -299,6 +302,7 @@ func (app *App) importBatch(confirm bool) Handler {
 		if err != nil {
 			return failOrReplay(err)
 		}
+		directory.loadLegacyGroups(ctx, app, rows)
 		lockVerified := func() (func(), error) {
 			unlock, lockErr := importLockSource(app, needed, source)
 			if lockErr != nil {
@@ -347,8 +351,7 @@ func (app *App) importBatch(confirm bool) Handler {
 			return importRespond(writer, input.actor, receipt, true)
 		}
 
-		// Phase 1: lock source and build plan without touching the business-type
-		// endpoint. Ordinary, disabled, and unchanged-split imports commit here.
+		// Identify active gifts and explicit splits before fetching remote data.
 		unlock, err := lockVerified()
 		if err != nil {
 			return failOrReplay(err)
@@ -380,15 +383,21 @@ func (app *App) importBatch(confirm bool) Handler {
 			unlock()
 			return err
 		}
-		if input.kind != "customer-policies" || len(plan.ExplicitSplits) == 0 {
+		if input.kind != "customer-policies" || len(plan.ExplicitSplits) == 0 && len(plan.giftIDs) == 0 {
 			return finalize(tx, unlock, plan)
 		}
 		_ = tx.Rollback()
 		unlock()
 
-		// Phase 2: fetch fresh read-only business-type options outside locks and
-		// transactions, then re-lock and rebuild against the same directory.
-		options, optErr := importBusinessTypes(ctx, app.Catalog)
+		// Fetch outside locks and transactions, then recheck the final tiers.
+		for id := range plan.giftIDs {
+			directory.loadMainGroup(ctx, app, id)
+		}
+		var options Object
+		var optErr error
+		if len(plan.ExplicitSplits) > 0 {
+			options, optErr = importBusinessTypes(ctx, app.Catalog)
+		}
 		if hasGen {
 			if catalog, ok := app.Catalog.(interface{ SourceGeneration() uint64 }); ok && catalog.SourceGeneration() != generation {
 				return failOrReplay(Fail(409, "智邦连接已变更，请重新预检"))

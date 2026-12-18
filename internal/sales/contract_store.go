@@ -98,6 +98,11 @@ func verifyStoreOrder(ctx context.Context, tx *sql.Tx, intent FrozenIntent, orde
 }
 
 func verifyStoreOrderMode(ctx context.Context, tx *sql.Tx, intent FrozenIntent, order Object, closing bool) error {
+	if !closing {
+		if err := checkOrderShippingPermission(order); err != nil {
+			return err
+		}
+	}
 	sc, ok := contractStoreContextFrom(ctx)
 	if !ok || sc.User.Username == "" || sc.User.Token == "" || !sc.User.Staff() || sc.EntryMode != intent.EntryMode || sc.ValidateIntent == nil || sc.VerifyObservationTransition == nil || sc.VerifyRequestDigest == nil {
 		return Fail(403, "缺少合同操作权限或服务端校验证据")

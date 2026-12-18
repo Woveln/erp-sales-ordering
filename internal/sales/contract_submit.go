@@ -174,7 +174,11 @@ func (service *contractService) inspectBoundContract(ctx context.Context, user I
 	out["shipping"] = "unconfirmed"
 	read, address, err := service.readContractShippingViaEnvelope(ctx, intent.OrderID, ord, formatPositiveOrd(intent.Customer.TrustedRemoteCustomerID))
 	version, _ := data["contract_version"].(string)
-	if err != nil || strings.TrimSpace(version) == "" || address.Parsed["contract_version"] != version || buildShippingVerificationBinding(intent, ord, read, address.RawDigest).HasConflict {
+	if err != nil || strings.TrimSpace(version) == "" || address.Parsed["contract_version"] != version {
+		return
+	}
+	if buildShippingVerificationBinding(intent, ord, read, address.RawDigest).HasConflict {
+		out["shipping"] = "readback_mismatch"
 		return
 	}
 	out["shipping"] = "address_matches_only"
@@ -213,25 +217,16 @@ func (service *contractService) preview(writer http.ResponseWriter, req *http.Re
 	if err != nil {
 		return err
 	}
+	if err := Permitted(service.app.canReadContractNotes(order, user)); err != nil {
+		return err
+	}
 	snapshot := Obj(order["snapshot"])
 	payload, _, err := service.storedPayload(req.Context(), order)
 	if err != nil {
 		return err
 	}
-	rows, err := service.app.DB.QueryContext(req.Context(), "SELECT detail FROM contract_write_notes WHERE order_id=? ORDER BY created_at,rowid", order["id"])
+	notes, err := service.app.contractNotes(req.Context(), req.PathValue("id"), false)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	notes := []string{}
-	for rows.Next() {
-		var note string
-		if err = rows.Scan(&note); err != nil {
-			return err
-		}
-		notes = append(notes, note)
-	}
-	if err = rows.Err(); err != nil {
 		return err
 	}
 	if service.Enabled() && service.warning != "" && !slices.Contains(notes, service.warning) {
@@ -575,7 +570,7 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 			lineIntent.TargetBusinessType = service.business(snapLine)
 			lineIntent.TargetFields[table.BusinessTypeKey] = lineIntent.TargetBusinessType
 		}
-		for k, v := range service.bridgeValues(snapshot, snapLine) {
+		for k, v := range service.bridgeValues(snapshot, snapLine, qty) {
 			if k != "" && k != contractBase && v != "" {
 				lineIntent.TargetFields[k] = v
 			}
@@ -631,20 +626,27 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("采购主单位运费单价无法还原行运费或订单总运费")
 		}
 		freightSum += total
-		if service.fields["freight_unit"] != freightUnitKey || service.fields["freight_total"] != freightTotalKey || service.policy["freight_amount"] == nil {
-			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("请配置运费参考、单件运费和合计运费映射")
+		if total != 0 && service.policy["freight_amount"] == nil {
+			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("智邦合同尚未映射运费自定义字段")
 		}
-		if !service.canCrossCheck(customer) && (creation == nil || creation.Tenant != "loopback") && (service.simulatedCapabilities == nil || !service.simulatedCapabilities.FreightAddVerified) {
+		targets := map[string]string{}
+		if service.fields["freight_unit"] == freightUnitKey {
+			targets[freightUnitKey] = contractCents(price)
+		}
+		if service.fields["freight_total"] == freightTotalKey {
+			targets[freightTotalKey] = contractCents(total)
+		}
+		if len(targets) > 0 && !service.canCrossCheck(customer) && (creation == nil || creation.Tenant != "loopback") && (service.simulatedCapabilities == nil || !service.simulatedCapabilities.FreightAddVerified) {
 			return FrozenIntent{}, ContractEnvelopeRequest{}, Conflict("当前实例未验证新增合同行运费写入能力，已暂停新增")
 		}
-		for key, value := range map[string]string{freightUnitKey: contractCents(price), freightTotalKey: contractCents(total)} {
+		for key, value := range targets {
 			if !service.canCrossCheck(customer) {
 				sentItems[index][key] = value
 			}
 			lines[index].TargetFields[key] = value
 		}
 		payload["contractList"] = sentItems
-		if header.FreightCents == 0 {
+		if header.FreightCents == 0 && service.policy["freight_amount"] != nil {
 			payload[Str(service.policy["freight_amount"])] = contractYuan(0)
 			header.PolicyFields["freight_amount"] = "0.00"
 		}
@@ -704,8 +706,10 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 	if attempt <= 0 {
 		attempt = 1
 	}
+	crossCheck := service.canCrossCheck(customer) && !shippingIntent.Selected
 	intent := FrozenIntent{
-		CrossCheck:            service.canCrossCheck(customer) && !shippingIntent.Selected,
+		CrossCheck:            crossCheck,
+		DetailProductOrd:      crossCheck && creation == nil,
 		Creation:              creation,
 		ProtocolVersion:       2,
 		Instance:              service.claimInstance(),
@@ -970,6 +974,30 @@ func (service *contractService) freezeClaimConflict(ctx context.Context, boundar
 	}
 }
 
+func (service *contractService) readVerifiedDetail(ctx context.Context, token string, intent FrozenIntent, stage EvaluateStage, remoteOrd int64, history *contractHistoryState) (Wire, Observation, contractHistoryState, error) {
+	wire, err := service.ReadContractDetailEnvelope(ctx, token, intent.OrderID, remoteOrd)
+	intent.detailProof = nil
+	check := intent.CrossCheck && err == nil && wire.TransportOutcome == TransportOutcomeOK
+	if check {
+		proof, problem := service.crossCheck(ctx, intent, remoteOrd)
+		doc := Obj(wire.Parsed["Data"])
+		if problem == nil && proof.valid(intent) && proof.Ord == remoteOrd && doc["Htid"] == intent.OrderNumber && creationAliases(doc, intent, remoteOrd) && creationAliases(wire.Parsed, intent, remoteOrd) && wire.Endpoint == ContractEndpointDetail && wire.RequestDigest == service.detailRequestDigest(remoteOrd) {
+			intent.detailProof = proof
+		}
+	}
+	obs, next := EvaluateContractWithVerifiedHistory(intent, stage, wire, history)
+	if check {
+		if intent.detailProof == nil {
+			obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "contract_identity_mismatch", FatalFreeze: true, Message: "合同查号与客户证据不一致"})
+		} else {
+			obs.Identity.LookupProof = intent.detailProof
+		}
+		obs.Digest = ComputeObservationDigest(obs)
+		obs, next = applyContractHistoryTransition(intent, history, obs, nil)
+	}
+	return wire, obs, next, err
+}
+
 func (service *contractService) runDetailStage(
 	ctx context.Context,
 	user Identity,
@@ -993,18 +1021,7 @@ func (service *contractService) runDetailStage(
 	}
 	*boundary = beginReceipt.Boundary
 
-	wire, wireErr := service.ReadContractDetailEnvelope(ctx, user.Token, intent.OrderID, remoteOrd)
-	obs, nextHist := EvaluateContractWithVerifiedHistory(intent, stage, wire, *hist)
-	if intent.CrossCheck && wireErr == nil && wire.TransportOutcome == TransportOutcomeOK {
-		proof, problem := service.crossCheck(ctx, intent, remoteOrd)
-		if problem != nil || Obj(wire.Parsed["Data"])["Htid"] != intent.OrderNumber || !creationAliases(Obj(wire.Parsed["Data"]), intent, remoteOrd) {
-			obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "contract_identity_mismatch", FatalFreeze: true, Message: "合同查号与客户证据不一致"})
-		} else {
-			obs.Identity.LookupProof = proof
-		}
-		obs.Digest = ComputeObservationDigest(obs)
-		obs, nextHist = applyContractHistoryTransition(intent, *hist, obs, nil)
-	}
+	wire, obs, nextHist, wireErr := service.readVerifiedDetail(ctx, user.Token, intent, stage, remoteOrd, *hist)
 	freeze := RequiresFreezeForObservation(obs)
 	conflictReason, conflictDetail := "", ""
 	for _, blocker := range obs.Blockers {
@@ -1263,6 +1280,9 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 		}
 	}
 	if err = contractRevision(order, revision); err != nil {
+		return nil, err
+	}
+	if err = checkOrderShippingPermission(order); err != nil {
 		return nil, err
 	}
 
@@ -1635,6 +1655,7 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 			Message:       service.warning,
 		})
 	}
+	extraWarnings = append(extraWarnings, service.unmappedWarnings(snapshot)...)
 
 	if claim.DetailAttempt == 0 && !verifiedState.HasDetailLedger {
 		shouldAttemptDetailWrite := boundary.LeaseGeneration == 1 && preflight.AllowDetailWrite && (service.allowsDetailWrite() || completionEnabled(intent) || intent.CrossCheck) && service.warning == "" &&
@@ -1827,6 +1848,21 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 		attachRes.Order["unwritten_items"] = unwrittenItemsObjects(unwritten)
 	}
 	progressAudit("attach", "verified")
+	if snapshot["after_add_shipping"] != nil {
+		if err := service.updateAttachedShipping(ctx, user, id, nil, true, Object{}); err != nil {
+			attachRes.Order["shipping_after_add"] = "check_required"
+		} else {
+			attachRes.Order["shipping_after_add"] = "verified"
+		}
+		var status string
+		if err := service.app.DB.QueryRowContext(ctx, `SELECT COALESCE(`+manualStatusSQL+`,'pending_verification') FROM orders o WHERE o.id=?`, id).Scan(&status); err == nil {
+			if status == "drifted" {
+				status = "conflict"
+				Obj(attachRes.Order["order"])["shipping_reason"] = "manual_drift"
+			}
+			Obj(attachRes.Order["order"])["shipping_status"] = status
+		}
+	}
 	return attachRes.Order, nil
 }
 

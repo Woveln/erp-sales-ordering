@@ -39,11 +39,8 @@ func TestPolicyGiftHandlersSkipOptionsForOrdinaryAndDisabled(t *testing.T) {
 
 func TestPolicyGiftHandlersUseRecentSameSourceFallback(t *testing.T) {
 	db := policyMigrations(t, "")
-	catalog := &countingPolicyCatalog{policyCatalogStub: &policyCatalogStub{
-		customers: []Object{{"id": int64(100), "name": "模拟客户"}},
-		products:  []Object{{"id": int64(10), "name": "模拟商品", "code": "P10", "units": map[int64]string{7: "箱"}}},
-		business:  Object{"options": []Object{{"value": "赠送"}, {"value": "促销"}}},
-	}}
+	catalog := &countingPolicyCatalog{policyCatalogStub: policyGiftFixture(10)}
+	catalog.business = Object{"options": []Object{{"value": "赠送"}, {"value": "促销"}}}
 	routes := policyRoutes(t, db, catalog)
 	save := routes["PUT /api/admin/customer-policies/{customer_id}"]
 	body := `{"product_id":10,"gift":{"op":"save","expected":null,"value":{"no_auto_gift":false,"enabled":true,"tiers":[{"buy_quantity":10,"gift_product_id":10,"gift_quantity":2,"label":"拆分","repeat":false,"split":[{"quantity":1,"business_type":"赠送"},{"quantity":1,"business_type":"促销"}] } ]}}}`

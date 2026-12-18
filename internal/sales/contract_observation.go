@@ -1027,6 +1027,12 @@ func (service *contractService) CommitObservation(ctx context.Context, req Commi
 				if row.ParentOrd != 0 && row.ParentOrd != parsePositiveOrd(claim.CandidateOrd) {
 					frozen = true
 				}
+				if journal.Intent.DetailProductOrd {
+					index := row.SnapshotIndex
+					if index < 0 || index >= len(journal.Intent.Lines) || row.RemoteProductID <= 0 || row.RemoteProductID != journal.Intent.Lines[index].ProductID {
+						frozen = true
+					}
+				}
 				if claim.DetailAttempt > 0 {
 					for key, target := range Obj(claim.EffectiveSend[formatPositiveOrd(row.RowID)]) {
 						cell := row.CustomCells[key]
@@ -1790,6 +1796,23 @@ func (service *contractService) AttachVerified(ctx context.Context, req AttachVe
 		return AttachVerifiedResult{}, Conflict("合同关联事务提交时租约已失效，请刷新后核对")
 	}
 	seenNotes := map[string]bool{}
+	noteRows, noteErr := tx.QueryContext(ctx, "SELECT kind,detail FROM contract_write_notes WHERE order_id=?", claim.OrderID)
+	if noteErr != nil {
+		return AttachVerifiedResult{}, noteErr
+	}
+	for noteRows.Next() {
+		var kind, detail string
+		if noteErr = noteRows.Scan(&kind, &detail); noteErr != nil {
+			noteRows.Close()
+			return AttachVerifiedResult{}, noteErr
+		}
+		seenNotes[kind+"\x00"+detail] = true
+	}
+	if noteErr = noteRows.Err(); noteErr != nil {
+		noteRows.Close()
+		return AttachVerifiedResult{}, noteErr
+	}
+	noteRows.Close()
 	for _, note := range req.Notes {
 		kind := note.Code
 		if kind == "" {

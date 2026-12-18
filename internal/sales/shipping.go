@@ -8,6 +8,49 @@ import (
 	"strings"
 )
 
+func checkShippingPermission(staff bool, delivery string, selected bool) error {
+	if !staff && delivery != "pickup" && selected {
+		return Fail(403, "仅员工可选择收货地址，客户订单请留空提交")
+	}
+	return nil
+}
+
+func (input orderInput) checkShippingPermission(user Identity) error {
+	return checkShippingPermission(user.Staff(), input.Delivery, input.ShippingSelection.selection() != nil)
+}
+
+func shippingProof(actor, id string, customer, revision int64, snapshot Object) Object {
+	return Object{"actor": actor, "binding": storeHash([]any{"staff-shipping/v1", actor, id, customer, revision, snapshot["zhibang_customer_id"], snapshot["shipping_address"]})}
+}
+
+func freezeShippingPermission(snapshot Object, user Identity, id string, customer, revision int64) error {
+	delete(snapshot, "shipping_proof")
+	if snapshot["shipping_address"] == nil {
+		return nil
+	}
+	if !user.Staff() || strings.TrimSpace(user.Username) == "" || snapshot["delivery_method"] == "pickup" {
+		return Permitted(false)
+	}
+	snapshot["shipping_proof"] = shippingProof(user.Username, id, customer, revision, snapshot)
+	return nil
+}
+
+func checkOrderShippingPermission(order Object) error {
+	snapshot := Obj(order["snapshot"])
+	proof := Obj(snapshot["shipping_proof"])
+	if snapshot["shipping_address"] == nil && snapshot["shipping_proof"] == nil {
+		return nil
+	}
+	actor, _ := proof["actor"].(string)
+	revision := Int(order["return_revision"])
+	if snapshotHasShipping(snapshot) && snapshot["delivery_method"] != "pickup" && strings.TrimSpace(actor) != "" &&
+		(revision > 0 || order["source"] == "staff" && order["created_by"] == actor) &&
+		storeHash(proof) == storeHash(shippingProof(actor, Str(order["id"]), Int(order["customer_id"]), revision, snapshot)) {
+		return nil
+	}
+	return Fail(403, "无法核实本次员工选址。若合同未发送，请退回重新选址。若可能已发送，请只核对原合同。")
+}
+
 type shippingSelectionField struct {
 	Present bool
 	Value   *shippingSelection
@@ -80,7 +123,18 @@ func (app *App) resolveShippingSelectionRaw(ctx context.Context, customerID int6
 		return nil, Fail(500, "客户智邦标识无效")
 	}
 	client := app.shippingClient()
-	addresses, err := client.addresses(ctx, rawCustomerID)
+	caps, err := client.capabilities(ctx)
+	if err != nil {
+		return nil, app.shippingAPIError(err, "暂时无法读取客户收货地址")
+	}
+	if !caps.ReadEnabled {
+		return nil, FailCode(503, "shipping_address_unavailable", "收货地址服务暂不可用或尚未启用")
+	}
+	_, manual := client.manualCapabilities(ctx, caps)
+	if !caps.WriteEnabled && !manual {
+		return nil, FailCode(503, "shipping_write_unavailable", "当前仅可查看收货地址，请清除选择后留空提交")
+	}
+	addresses, err := client.addressesRaw(ctx, rawCustomerID)
 	if err != nil {
 		return nil, app.shippingAPIError(err, "暂时无法读取客户收货地址")
 	}
@@ -106,7 +160,11 @@ func (app *App) resolveShippingSelectionRaw(ctx context.Context, customerID int6
 	); message != "" {
 		return nil, Bad("收货地址簿字段过长或包含控制字符，请到智邦地址簿维护后重试")
 	}
-	return shippingAddressSnapshotRaw(customerID, rawCustomerID, entry), nil
+	frozen := shippingAddressSnapshotRaw(customerID, rawCustomerID, entry)
+	if manual {
+		frozen["after_add"] = true
+	}
+	return frozen, nil
 }
 
 func optionalShippingText(value *string) string {

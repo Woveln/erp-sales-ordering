@@ -10,7 +10,7 @@ function addressSelected(selection, row) {
 export function ShippingAddressPicker({
   addresses = [], selection = null, status = {}, loading = false, error = '',
   disabled = false, busy = false, historical = null, writeEnabled = null, readOnly = false, customerView = false,
-  onSelect = () => {}, onClear = () => {}, onRetry = () => {},
+  manual = false, onSelect = () => {}, onClear = () => {}, onRetry = () => {},
 }) {
   const name = useId()
   const Option = readOnly ? 'div' : 'label'
@@ -25,14 +25,14 @@ export function ShippingAddressPicker({
   const canRetry = !loading
   const canClearAction = Boolean(selection) && !loading && status.state !== 'loading'
   return <fieldset className="shipping-address-field wide-field" disabled={disabled || busy}>
-    <legend>客户收货地址<span className="muted">{readOnly ? '（只读）' : '（可不选）'}</span></legend>
+    <legend>客户收货地址<span className="muted">{readOnly ? '（只读）' : manual ? '' : '（可不选）'}</span></legend>
     {readOnly ? <>
       <p className="shipping-address-help">{customerView
         ? '地址仅供查询，不随订单提交。可无地址提交，请在提交前向业务员确认收货信息。'
         : '可无地址开单，系统不会自动设址。' + shippingDeadline}</p>
       {loading ? <p role="status">正在读取收货地址…</p> : error ? <p role="alert">{error}</p>
         : !addresses.length && <p role="status">该客户暂无收货地址。</p>}
-    </> : <>
+    </> : manual ? <p>请选择本客户的地址。修改合同不会改变原订单快照。</p> : <>
     <p className="shipping-address-help">选择后将随本单保存为收货信息；是否自动写入并回读以当前能力和订单核对状态为准。留空不会写入或清除智邦合同地址，请经办人在智邦手工核对和设置。</p>
     {writeDisabled && !(status.notice && status.notice.includes('暂不能自动写入')) &&
       <p className="shipping-address-capability" role="status">当前仅可读取客户地址，暂不能自动写入智邦合同；可留空开单，请经办人在智邦手工核对和设置收货地址。</p>}
@@ -48,7 +48,7 @@ export function ShippingAddressPicker({
       {status.notice}
     </p>}
     <div className="shipping-address-list">
-      {!readOnly && <label className={'shipping-address-option' + (blankChecked ? ' is-selected' : '')}>
+      {!readOnly && !manual && <label className={'shipping-address-option' + (blankChecked ? ' is-selected' : '')}>
         <input type="radio" name={name} value="" checked={blankChecked}
           onChange={onClear} />
         <span className="shipping-address-body">
@@ -88,7 +88,7 @@ export function ShippingAddressPicker({
       {canRetry && <button type="button" className="button secondary" disabled={disabled || busy}
         onClick={onRetry}>重新读取地址</button>}
       {!readOnly && canClearAction && <button type="button" className="button secondary" disabled={disabled || busy}
-        onClick={onClear}>改用留空</button>}
+        onClick={onClear}>{manual ? '取消选择' : '改用留空'}</button>}
     </div>}
   </fieldset>
 }

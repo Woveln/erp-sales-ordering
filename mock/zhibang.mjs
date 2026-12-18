@@ -319,7 +319,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         .map(({ InvoiceTypeName, ProductType, Points, Concessions, ...line }) => {
         const row = {
           ...line,
-          Id: line.Id, Ord: contract.id,
+          Id: line.Id, Ord: products.find(product => product.code === line.ProductCode)?.id,
           InvoiceType: InvoiceTypeName, Type1: ProductType,
           Title: line.ProductName, Order1: line.ProductCode,
           // 智邦升级后 Unit 是单位 ID，单位名称在 UnitName。默认模式让 Unit 也保留名称，
@@ -327,6 +327,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           Unit: upgradeDetailIsOn ? upgradedUnitId(line.productUnitName) : line.productUnitName,
           UnitName: line.productUnitName, num1: line.Num,
           priceAfterTax: line.Price, concessions: String(Concessions),
+          ...(line.Price === 0 && Concessions === 0 ? { money1: '0.00', moneyAfterTax: '0.00' } : {}),
           ...(Points === undefined ? {} : { Jf: String(Points) }),
           taxRate: line.TaxRate, isTax: line.IsTax,
           IsGift: [true, 1, '1', '是'].includes(line.IsGift) ? '是' : '否', Intro: line.Intro ?? '',

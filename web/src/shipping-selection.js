@@ -533,7 +533,7 @@ function conflictDetail(reason) {
   return '智邦合同收货地址存在差异，需人工核对，不会自动覆盖。请到智邦核对合同及收货地址；本单已创建，请勿重复建单。'
 }
 
-export function shippingStatusMeta(view, { staff = false } = {}) {
+export function shippingStatusMeta(view, { staff = false, lookup = null, identity } = {}) {
   const status = shippingField(view, 'shipping_status')
   const rawActions = shippingField(view, 'shipping_actions')
   const actions = Array.isArray(rawActions) ? rawActions : []
@@ -545,6 +545,26 @@ export function shippingStatusMeta(view, { staff = false } = {}) {
   const rawReasonValue = shippingField(view, 'shipping_reason')
   const rawReason = typeof rawReasonValue === 'string' ? rawReasonValue : null
   const reason = staff ? rawReason : null
+  const manual = ['manual_address', 'manual_drift'].includes(reason)
+  const manualDetail = canReadManualShipping(identity, view)
+    ? (reason === 'manual_drift' ? '现址与上次核对结果不同。' : '') + '请读取合同收货地址核对，不要重复提交。'
+    : '请联系有权限的经办人核对收货地址。'
+  const checkedShipping = staff && view?.order?.state === 'pending' && ['conflict', 'pending_verification'].includes(status)
+    && lookup?.read_only === true && lookup.ownership === 'receipt_bound' ? lookup.shipping : null
+  if (checkedShipping === 'readback_mismatch') {
+    return {
+      recognized: true, status, label: '收货地址冲突，请人工核对', detail: conflictDetail('content_mismatch'),
+      tone: 'error', reason: checkedShipping, canReconcile: false,
+    }
+  }
+  if (['address_matches_only', 'baseline_matches'].includes(checkedShipping)) {
+    return {
+      recognized: true, status, label: '回查地址一致，订单待审核',
+      detail: (lookup.shipping === 'address_matches_only' ? '保存结果仍未确认。' : '')
+        + '请财务核对原合同，不要重复建单或写入地址。',
+      tone: 'warning', reason, canReconcile: false,
+    }
+  }
   const canReconcile = Boolean(staff && ['pending_verification', 'conflict'].includes(status)
     && actions.includes('reconcile') && Number.isInteger(shippingField(view, 'shipping_revision')))
   switch (status) {
@@ -579,15 +599,25 @@ export function shippingStatusMeta(view, { staff = false } = {}) {
       return {
         recognized: true, status, label: '合同已创建，收货地址待核对',
         detail: staff
-          ? pendingVerificationDetail(rawReason)
+          ? (manual ? manualDetail : pendingVerificationDetail(rawReason))
           : '订单已创建，收货信息待核对；请保留订单号并联系业务员，无需重复下单。',
         tone: 'warning', reason, canReconcile,
       }
     case 'conflict':
+      if (view?.order?.state === 'pending' && !['readback_mismatch', 'content_mismatch', 'address_id_mismatch', 'contract_modified',
+        'contract_identity_mismatch', 'shipping_conflict', 'write_conflict', 'address_changed', 'set_rejected',
+        'set_failed', 'contract_locked'].includes(rawReason)) {
+        return {
+          recognized: true, status, label: '收货地址待核实',
+          detail: staff ? '保存结果尚未确认，请核对原合同，不要重复建单或写入地址。'
+            : '请保留订单号并联系业务员，无需重复下单。',
+          tone: 'warning', reason, canReconcile,
+        }
+      }
       return {
         recognized: true, status, label: '收货地址冲突，请人工核对',
         detail: staff
-          ? conflictDetail(rawReason)
+          ? (manual ? manualDetail : conflictDetail(rawReason))
           : '收货信息需人工核对；请保留订单号并联系业务员，无需重复下单。',
         tone: 'error', reason, canReconcile,
       }
@@ -675,3 +705,16 @@ export function shippingCustomerKey(value) {
   return rawIdentity(value)
 }
 export const shippingDeadline = '收货地址仅供查询。合同生成后，请经办人在智邦核对并设置收货地址。'
+export function canReadManualShipping(identity, { order, snapshot, can_manage_contract } = {}) {
+  return Boolean(identity?.staff && identity.can_submit_contract && can_manage_contract &&
+    order?.state === 'approved' && snapshot?.delivery_method === 'delivery' &&
+    order.zhibang_id && order.zhibang_number)
+}
+
+export function manualConflictMessage(result) {
+  if (result.pending) return '修改结果待核对，请勿重复提交。'
+  if (result.verified) return '已核对现址，无需重复提交。'
+  if (!result.writable) return '合同现址只读，请联系有权限的经办人。'
+  if (!result.addresses?.length) return '该客户暂无可选地址。'
+  return '合同或地址已变化，请核对现址并重新选择。'
+}

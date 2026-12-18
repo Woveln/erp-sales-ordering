@@ -569,6 +569,9 @@ func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, ro
 			freight.key = importFreightKey{*customerID, *productID, 0}
 		}
 	}
+	if row.legacy != nil {
+		v.checkLegacyUnits(d, original, hasGift && !noAutoGift, hasFreight, rebateScope == "customer_product")
+	}
 	plan.Rows = append(plan.Rows, original)
 	if len(v.issues) > 0 {
 		plan.Issues = append(plan.Issues, v.issues...)
@@ -953,6 +956,26 @@ func importBuildUnifiedPlan(ctx context.Context, tx *sql.Tx, rows []importCSVRow
 		}
 		var explicit []importExplicitSplit
 		if rule.Enabled {
+			for index, tier := range rule.Tiers {
+				if plan.giftIDs == nil {
+					plan.giftIDs = make(map[int64]bool)
+				}
+				id := tier.GiftProductID
+				plan.giftIDs[id] = true
+				if !validateOptions {
+					continue
+				}
+				groupInfo := d.mainGroups[id]
+				if groupInfo == nil {
+					line := group.changeLine[importTierKey{policyValue(tier.BuyUnitID), tier.BuyQuantity}]
+					if line == 0 {
+						line = lines[0]
+					}
+					plan.addIssue(&line, importPointer(importColumnName(importColGiftName)), "gift_unit_invalid", fmt.Sprintf("第 %d 档赠品（ID %d）无法使用，请核对商品档案、数量组和唯一的采购主单位", index+1, id))
+					continue
+				}
+				plan.Units[fmt.Sprintf("gift:%d", id)] = []any{groupInfo.targetID, groupInfo.target, groupInfo.factors}
+			}
 			for _, draft := range list {
 				if draft.tier == nil || !draft.tier.splitSet {
 					continue

@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-const orderFields = `SELECT o.return_revision,o.id,o.number,o.customer_id,o.state,o.created_at,o.approved_at,o.snapshot,o.total_cents,o.remark,e.zhibang_number,e.zhibang_id,e.submitted_payload IS NOT NULL,o.created_by,o.source,` + orderShippingProgressColumns + `,` + orderContractClaimColumns + ` FROM orders o LEFT JOIN contract_exports e ON e.order_id=o.id LEFT JOIN contract_shipping_progress p ON p.order_id=o.id LEFT JOIN contract_claims c ON c.order_id=o.id WHERE o.deleted_at IS NULL AND (? OR CASE WHEN ?<>0 THEN o.customer_id=? ELSE o.created_by=? END)`
+const manualStatusSQL = `(SELECT CASE WHEN state='pending' THEN 'pending_verification' WHEN conflicted THEN 'conflict' WHEN drifted THEN 'drifted' WHEN verified_digest IS NOT NULL THEN 'verified' END FROM manual_shipping_attempts WHERE order_id=o.id)`
+const orderFields = `SELECT o.return_revision,o.id,o.number,o.customer_id,o.state,o.created_at,o.approved_at,o.snapshot,o.total_cents,o.remark,e.zhibang_number,e.zhibang_id,e.submitted_payload IS NOT NULL,o.created_by,o.source,` + manualStatusSQL + `,` + orderShippingProgressColumns + `,` + orderContractClaimColumns + ` FROM orders o LEFT JOIN contract_exports e ON e.order_id=o.id LEFT JOIN contract_shipping_progress p ON p.order_id=o.id LEFT JOIN contract_claims c ON c.order_id=o.id WHERE o.deleted_at IS NULL AND (? OR CASE WHEN ?<>0 THEN o.customer_id=? ELSE o.created_by=? END)`
 
 func scanOrder(row scanner) (Object, error) {
 	fields := strings.Fields("return_revision id number customer_id state created_at approved_at snapshot total_cents remark zhibang_number zhibang_id contract_submitted created_by source")
@@ -20,6 +21,8 @@ func scanOrder(row scanner) (Object, error) {
 	for index := range values {
 		refs = append(refs, &values[index])
 	}
+	var manualStatus sql.NullString
+	refs = append(refs, &manualStatus)
 	var progressScan shippingProgressScan
 	refs = append(refs, progressScan.dest()...)
 	var claimScan contractClaimScan
@@ -31,6 +34,9 @@ func scanOrder(row scanner) (Object, error) {
 		return nil, err
 	}
 	order := Object{}
+	if manualStatus.Valid {
+		order["manual_status"] = manualStatus.String
+	}
 	for index, key := range fields {
 		order[key] = values[index]
 	}
@@ -116,6 +122,8 @@ func viewerSnapshot(snapshot Object, user Identity) Object {
 	view := maps.Clone(snapshot)
 	delete(view, "contract_remark")
 	delete(view, "shipping_address")
+	delete(view, "after_add_shipping")
+	delete(view, "shipping_proof")
 	delete(view, "zhibang_customer_id")
 	delete(view, "contract_customer_source")
 	if !user.Staff() {
@@ -179,6 +187,7 @@ func visibleOrderWithBusinessTypes(order Object, user Identity, normalBusinessTy
 	visible := maps.Clone(order)
 	delete(visible, "snapshot")
 	delete(visible, "shipping_progress")
+	delete(visible, "manual_status")
 	delete(visible, "contract_claim")
 	if !user.Staff() {
 		for _, key := range strings.Fields("created_by source zhibang_number zhibang_id contract_submitted") {
@@ -189,6 +198,12 @@ func visibleOrderWithBusinessTypes(order Object, user Identity, normalBusinessTy
 	progress, _ := order["shipping_progress"].(*shippingProgress)
 	hasContract := order["zhibang_id"] != nil || order["zhibang_number"] != nil
 	shippingStatus, shippingReason := shippingStatusFor(snapshot, progress, hasContract)
+	if status := Str(order["manual_status"]); status != "" && hasContract && snapshot["delivery_method"] == "delivery" {
+		shippingStatus, shippingReason = status, "manual_address"
+		if status == "drifted" {
+			shippingStatus, shippingReason = "conflict", "manual_drift"
+		}
+	}
 	shippingActions := []string{}
 	staff := user.Staff()
 	claim, _ := order["contract_claim"].(*contractClaim)
@@ -210,6 +225,9 @@ func visibleOrderWithBusinessTypes(order Object, user Identity, normalBusinessTy
 	}
 	snapshotView := viewerSnapshot(snapshot, user)
 	if staff {
+		if frozen := Obj(snapshot["after_add_shipping"]); frozen != nil {
+			snapshotView["shipping_selection"] = Object{"address_id": frozen["address_id"], "address_version": frozen["address_version"]}
+		}
 		if selection, _, _, present, err := decodeFrozenShipping(snapshot); err == nil && present {
 			snapshotView["shipping_selection"] = Object{"address_id": selection.AddressID, "address_version": selection.AddressVersion}
 		}
@@ -226,6 +244,47 @@ func visibleOrderWithBusinessTypes(order Object, user Identity, normalBusinessTy
 		"returned_privilege_blocked": ReturnedPrivilegeBlocked(order, user, normalBusinessType, giftBusinessType),
 	}, nil
 }
+func (app *App) canReadContractNotes(order Object, user Identity) bool {
+	if !user.Staff() || (!user.Finance() && user.Username != order["created_by"]) {
+		return false
+	}
+	permissions := app.Public(user)
+	return permissions["can_lookup_contract"] == true || permissions["can_submit_contract"] == true
+}
+
+func (app *App) contractNotes(ctx context.Context, id string, summary bool) ([]string, error) {
+	rows, err := app.DB.QueryContext(ctx, `SELECT kind,detail FROM contract_write_notes WHERE order_id=? ORDER BY created_at,rowid`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	notes := []string{}
+	seen := map[string]bool{}
+	for rows.Next() {
+		var kind, text string
+		if err = rows.Scan(&kind, &text); err != nil {
+			return nil, err
+		}
+		if summary {
+			if kind != "detail_field" {
+				continue
+			}
+			title, _, _ := strings.Cut(text, "：")
+			switch strings.TrimPrefix(title, "智邦合同明细未映射") {
+			case "单件返利与合计返利列", "单件返利列", "合计返利列", "单件运费与合计运费列", "单件运费列", "合计运费列":
+				text = title
+			default:
+				continue
+			}
+		}
+		if !seen[text] {
+			notes = append(notes, text)
+			seen[text] = true
+		}
+	}
+	return notes, rows.Err()
+}
+
 func (app *App) orderDetail(writer http.ResponseWriter, req *http.Request, user Identity) error {
 	id := req.PathValue("id")
 	order, err := ReadOrder(req.Context(), app.DB, id, user)
@@ -254,6 +313,12 @@ func (app *App) orderDetail(writer http.ResponseWriter, req *http.Request, user 
 			return err
 		}
 		view["events"] = events
+		if order["state"] == "approved" && app.canReadContractNotes(order, user) {
+			view["contract_write_notes"], err = app.contractNotes(req.Context(), id, true)
+			if err != nil {
+				return err
+			}
+		}
 		if service, ok := app.Contract.(*contractService); ok {
 			if items := service.persistedUnwrittenItems(req.Context(), id); len(items) > 0 {
 				view["unwritten_items"] = unwrittenItemsObjects(items)

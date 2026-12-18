@@ -2772,7 +2772,8 @@ test('收货地址状态面板保留单号与只读核对，客户视角不暴�
 
 test('订单列表和详情接入收货状态、只读核对及防重复新增入口', () => {
   const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
-  assert.match(source, /shippingStatusMeta\(row, \{ staff \}\)/)
+  assert.match(source, /shippingStatusMeta\(row, \{ staff, identity \}\)/)
+  assert.match(source, /shippingStatusMeta\(value, \{ staff: identity.staff, identity, lookup \}\)/)
   assert.match(source, /shippingReconcilePath\(order\.id\)/)
   assert.match(source, /colSpan=\{staff \? 10 : 8\}/)
   assert.match(source, /<ShippingStatusPanel meta=\{shippingMeta\}/)
