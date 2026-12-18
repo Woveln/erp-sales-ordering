@@ -122,6 +122,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 |C|DELETE|`/api/admin/rebate-rules/{id}`|
 |C|GET,POST|`/api/admin/gift-rules`|
 |C|DELETE|`/api/admin/gift-rules/{id}`|
+|C|POST|`/api/admin/rules/bulk`|
 |C|GET|`/api/admin/customer-policy-overview`|
 |C|GET,PUT|`/api/admin/customer-policies/{customer_id}`|
 |C|GET|`/api/admin/rebate-policies`|
