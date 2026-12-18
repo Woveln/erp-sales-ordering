@@ -10,6 +10,7 @@ Go 后端与 React 前端。销售人员在同一张开单中填写客户、配�
 - [智邦模拟联调](docs/zhibang-mock.md)
 - [一期完成目标与验收清单](docs/acceptance.md)
 - [容器镜像发布与运维交接](docs/container-release.md)
+- [与智邦 Bridge 的接口契约、版本兼容与联调协议](docs/bridge-integration-protocol.md)
 - [参与开发](CONTRIBUTING.md)
 - [开发与自动化代理约定](AGENTS.md)
 
