@@ -603,7 +603,9 @@ function CustomerPolicyGrid({ customer, initialProduct, api, sessionFetch, useRe
   const sourceKey = refreshKey + sourceRevision
   const rebateCategory = useResource('/admin/rebate-rules?scope=category', sourceKey)
   const rebateAll = useResource('/admin/rebate-rules?scope=customer_all', sourceKey)
-  const giftAll = useResource('/admin/gift-rules?scope=all', sourceKey)
+  // Bulk management reads complete rule collections, not the paged product grid.
+  const allRebateRules = useResource('/admin/rebate-rules', sourceKey)
+  const allGiftRules = useResource('/admin/gift-rules', sourceKey)
   const categories = useResource('/catalog?kind=categories', sourceKey)
   const profile = useResource('/customers?customer_id=' + customer.id, sourceKey)
   function publish() { setRevision(value => value + 1); guard?.changed() }
@@ -654,8 +656,8 @@ function CustomerPolicyGrid({ customer, initialProduct, api, sessionFetch, useRe
   useEffect(() => { void readGrid.current(false) }, [editorRefreshKey])
 
   const items = [...rows.current.values()]
-  const rebateRows = items.flatMap(({ controller }) => controller.getSnapshot().baseline.rebates)
-  const giftRows = items.map(({ controller }) => controller.getSnapshot().baseline.gift).filter(Boolean)
+  const rebateRows = (allRebateRules.value ?? []).filter(rule => String(rule.customer_id) === String(customer.id))
+  const giftRows = (allGiftRules.value ?? []).filter(rule => String(rule.customer_id) === String(customer.id))
   const count = Math.max(1, Math.ceil(items.length / POLICY_PAGE_SIZE))
   const visiblePage = Math.min(page, count - 1)
   const visible = items.slice(visiblePage * POLICY_PAGE_SIZE, (visiblePage + 1) * POLICY_PAGE_SIZE)

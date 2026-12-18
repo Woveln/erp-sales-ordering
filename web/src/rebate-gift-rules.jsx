@@ -628,8 +628,18 @@ export function BulkRules({ kind, rows, filtered, sessionFetch, refresh }) {
   const [selected, setSelected] = useState([])
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState('')
-  useEffect(() => { setSelected([]) }, [kind, filtered.map(row => row.id).join(',')])
-  const visible = filtered.map(row => row.id)
+  const [status, setStatus] = useState('all')
+  const [query, setQuery] = useState('')
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+  const candidates = (rows ?? []).filter(rule => status === 'all' || Boolean(rule.enabled) === (status === 'enabled'))
+    .filter(rule => !from || !rule.ends_on || rule.ends_on >= from)
+    .filter(rule => !to || !rule.starts_on || rule.starts_on <= to)
+    .filter(rule => !query || JSON.stringify(rule).toLowerCase().includes(query.toLowerCase()))
+  const visibleRows = candidates
+  const rowIds = (rows ?? []).map(row => row.id).join(',')
+  useEffect(() => { setSelected(current => current.filter(id => (rows ?? []).some(row => row.id === id))) }, [kind, rowIds])
+  const visible = visibleRows.map(row => row.id)
   const overLimit = selected.length > 500
   const toggleAll = checked => setSelected(checked ? visible : [])
   async function run(action) {
@@ -650,14 +660,19 @@ export function BulkRules({ kind, rows, filtered, sessionFetch, refresh }) {
     } catch (error) { setResult(`操作失败：${error.message}`) } finally { setBusy(false) }
   }
   return <div className="rg-bulk-tools">
-    <label><input type="checkbox" checked={visible.length > 0 && selected.length === visible.length}
+    <label>状态 <select value={status} onChange={event => setStatus(event.target.value)}><option value="all">全部</option><option value="enabled">已启用</option><option value="disabled">已停用</option></select></label>
+    <label>有效期从 <input type="date" value={from} onChange={event => setFrom(event.target.value)} /></label>
+    <label>至 <input type="date" value={to} onChange={event => setTo(event.target.value)} /></label>
+    <label>关键词 <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="名称、条件、规则内容" /></label>
+    <p>预览：{visibleRows.length} 条{kind === 'gift' ? '搭赠' : '返利'}规则符合筛选条件（客户范围完整规则）；逐条勾选后可批量操作。</p>
+    <label><input type="checkbox" checked={visible.length > 0 && visible.every(id => selected.includes(id))}
       onChange={event => toggleAll(event.target.checked)} />选择当前筛选结果（{visible.length} 条）</label>
     <span>已选 {selected.length} 条</span>
     {overLimit && <span className="inline-alert error" role="alert">一次最多批量操作 500 条规则，请缩小筛选范围。</span>}
     <button type="button" className="button secondary" disabled={!selected.length || overLimit || busy} onClick={() => run('disable')}>批量停用</button>
     <button type="button" className="button danger" disabled={!selected.length || overLimit || busy} onClick={() => run('delete')}>批量删除</button>
     {result && <span role="status">{result}</span>}
-    <details><summary>逐条选择</summary><div className="rg-bulk-selection">{filtered.map(rule => <label key={rule.id}>
+    <details><summary>逐条选择</summary><div className="rg-bulk-selection">{visibleRows.map(rule => <label key={rule.id}>
       <input type="checkbox" checked={selected.includes(rule.id)} onChange={event => setSelected(current => event.target.checked
         ? [...current, rule.id] : current.filter(id => id !== rule.id))} />
       {rule.customer_name ?? rule.product_name ?? rule.category ?? ('规则 ' + rule.id)} · ID {rule.id}
