@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: '17 18 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -13,7 +15,7 @@ on:
         default: false
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -27,6 +29,7 @@ env:
   # 该包已公开，可匿名拉取；镜像本身是 scratch，没有 shell/curl，只能 docker cp 出来跑。
   BRIDGE_IMAGE: ghcr.io/woveln/zhibang-bridge@sha256:b74a2fda9fc072fc6f83dd1db4b1b8c929610107cc3cd810d8347e23b8e202f4
   CATALOG_TEST_BRIDGE_MODE: legacy
+  CI_SCOPE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'full' || 'core' }}
 
 jobs:
   check:
@@ -100,12 +103,12 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/toolchain.env
-          sudo apt-get update
+          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends binutils \
             "musl=$MUSL_VERSION" "musl-dev=$MUSL_VERSION" "musl-tools=$MUSL_VERSION"
           bash scripts/check-toolchain.sh
 
-      - name: 前端、Go vet 和竞态、旧库升级与三层回归
+      - name: 前端、Go vet、合同回归与三层联调 (${{ env.CI_SCOPE }})
         run: bash scripts/ci.sh
 
       - name: 同一静态 Go 二进制的镜像、升级与归档烟测
