@@ -233,8 +233,17 @@ func (service *policyService) RecordFreight(ctx context.Context, tx *sql.Tx, ord
 		if line["freight_source"] != "manual" {
 			continue
 		}
+		amount := Int(line["freight_unit_cents"])
+		evidence := Object{}
+		for key, value := range Obj(line["policy_quantity"]) {
+			evidence[key] = value
+		}
+		if line["freight_total_cents"] != nil {
+			amount = Int(line["freight_total_cents"])
+			evidence["freight_basis"] = "line_total"
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO freight_manual_entries(order_id,order_number,customer_id,product_id,unit_id,unit_cents,quantity,created_at,created_by,policy_quantity,unit_name)
-  VALUES(?,?,?,?,NULLIF(?,0),?,?,?,?,?,?)`, orderID, number, customerID, Int(line["product_id"]), Int(line["unit_id"]), Int(line["freight_unit_cents"]), Int(line["quantity"]), created, actor, jsonText(line["policy_quantity"]), Str(line["unit"]))
+  VALUES(?,?,?,?,NULLIF(?,0),?,?,?,?,?,?)`, orderID, number, customerID, Int(line["product_id"]), Int(line["unit_id"]), amount, Int(line["quantity"]), created, actor, jsonText(evidence), Str(line["unit"]))
 		if err != nil {
 			return err
 		}

@@ -69,7 +69,8 @@ func (draft draftBody) validate() error {
 	}
 	for _, item := range draft.Items {
 		_, problem := freightCents(item.Freight)
-		if !ValidID(item.ProductID) || item.Quantity < 1 || item.Quantity > 100000 || item.UnitID != nil && !ValidID(*item.UnitID) || problem != "" || chars(item.Name) > 200 || chars(item.Code) > 100 || chars(item.Unit) > 50 || chars(item.Auxiliary) > 20 || chars(item.Warehouse) > 100 || chars(item.Storage) > 100 || chars(item.Outbound) > 100 || chars(item.Note) > 200 || !validText(strings.TrimSpace(textOf(item.BusinessType)), 50) {
+		_, totalProblem := freightCents(item.FreightTotal)
+		if !ValidID(item.ProductID) || item.Quantity < 1 || item.Quantity > 100000 || item.UnitID != nil && !ValidID(*item.UnitID) || problem != "" || totalProblem != "" || item.Freight != nil && item.FreightTotal != nil || chars(item.Name) > 200 || chars(item.Code) > 100 || chars(item.Unit) > 50 || chars(item.Auxiliary) > 20 || chars(item.Warehouse) > 100 || chars(item.Storage) > 100 || chars(item.Outbound) > 100 || chars(item.Note) > 200 || !validText(strings.TrimSpace(textOf(item.BusinessType)), 50) {
 			return Bad("商品或订购数量无效")
 		}
 	}

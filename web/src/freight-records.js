@@ -100,6 +100,7 @@ export function manualRecordRow(record) {
     customer: customerDisplayName(record),
     product: productDisplayName(record),
     unitCents: firstFinite(record?.freight_unit_cents, record?.unit_cents),
+    totalCents: firstFinite(record?.freight_total_cents),
     quantity: firstFinite(record?.quantity, record?.units),
   }
 }
@@ -109,5 +110,5 @@ export function adoptConfirmText(record, moneyText) {
   const row = manualRecordRow(record)
   const validCents = Number.isSafeInteger(record.adoption_unit_cents) && record.adoption_unit_cents >= 0 && record.adoption_unit_cents <= 1_000_000
   const amount = validCents ? moneyText(record.adoption_unit_cents) : '待人工确认金额'
-  return `把 ${row.customer} 的 ${row.product} 每${record.main_unit_name || '商品主单位'}运费设为 ${amount}？此金额依据订单冻结换算或本次人工输入确认，将覆盖该客户此商品的运费规则。手填原值按销售单位保留。`
+  return `把 ${row.customer} 的 ${row.product} 每${record.main_unit_name || '商品主单位'}运费设为 ${amount}？此金额依据订单冻结换算或本次人工输入确认，将覆盖该客户此商品的运费规则。手填原值随订单保留。`
 }

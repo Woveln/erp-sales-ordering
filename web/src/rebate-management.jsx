@@ -57,7 +57,7 @@ export function RebateManagement({ useResource, api, sessionFetch }) {
       await api(path, { rate_bps: form.method === 'rate' ? value : 0,
         per_unit_cents: form.method === 'unit' ? value : null })
       policies.refresh()
-    }, '返利政策已保存')
+    }, '设置已保存')
   }
 
   function remove() {
@@ -67,7 +67,7 @@ export function RebateManagement({ useResource, api, sessionFetch }) {
       if (!response.ok) throw await readPolicyDeleteError(response, '无法移除返利政策')
       policies.refresh()
       change('value', '')
-    }, '返利政策已移除')
+    }, '设置已保存')
   }
 
   function edit(row, kind, rate) {

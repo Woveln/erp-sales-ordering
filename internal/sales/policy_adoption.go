@@ -11,10 +11,18 @@ func policyAdoption(row Object) {
 		return
 	}
 	delete(row, "policy_quantity")
+	count := int64(1)
+	if evidence["freight_basis"] == "line_total" {
+		row["freight_total_cents"] = row["unit_cents"]
+		count = Int(row["quantity"])
+		if count <= 0 {
+			return
+		}
+	}
 	if !ValidID(Int(evidence["unit_id"])) || Str(evidence["unit_name"]) == "" {
 		return
 	}
-	quantity, err := PurchaseMainQuantity(1, Str(evidence["source_factor"]), Str(evidence["target_factor"]))
+	quantity, err := PurchaseMainQuantity(count, Str(evidence["source_factor"]), Str(evidence["target_factor"]))
 	if err != nil {
 		return
 	}

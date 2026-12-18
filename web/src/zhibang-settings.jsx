@@ -39,7 +39,7 @@ export function ZhibangSettings({ useResource, api }) {
       const saved = await api('/admin/zhibang-settings', { url }, 'PUT')
       setConnection(saved)
       setUrl(saved.url ?? '')
-      setMessage('智邦地址已保存，之后的档案、价格和合同请求会使用新地址。')
+      setMessage('设置已保存')
     } catch (err) { setError(err.message) }
     finally { setBusy(false) }
   }
@@ -129,7 +129,7 @@ function AdvancedSettings({ useResource, api }) {
     try {
       const saved = await api(advancedPath, overrides, 'PUT')
       setOverrides(saved.overrides)
-      setMessage('高级设置已保存，重启开单服务后生效。')
+      setMessage('设置已保存')
     } catch (err) { setError(err.message) }
     finally { setBusy(false) }
   }

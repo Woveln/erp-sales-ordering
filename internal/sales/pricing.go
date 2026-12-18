@@ -245,6 +245,12 @@ func (state *quoteState) saleLine(ctx context.Context, index int) (Object, error
 		line["freight_source"] = "manual"
 		line["freight_cents"] = rate * item.Quantity
 	}
+	if item.FreightTotal != nil {
+		total, _ := freightCents(item.FreightTotal)
+		line["freight_source"] = "manual"
+		line["freight_total_cents"] = total
+		line["freight_cents"] = total
+	}
 	return line, nil
 }
 

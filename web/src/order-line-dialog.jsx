@@ -258,7 +258,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
         const line = await previewLine({
           product, quantity: quantityValue, unit_id: shownUnitId === '' ? null : Number(shownUnitId),
           gift, business_type: gift ? giftType : businessType,
-          price_cents: sentPrice, freight_unit_cents: sentFreight, reason: reason.trim(),
+          price_cents: sentPrice, freight_total_cents: sentFreight, reason: reason.trim(),
           warehouse: warehouse.trim(), storage_location: storageLocation.trim(),
           outbound_method: outboundMethod.trim(),
         })
@@ -278,7 +278,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
         // 没手填运费时，这一次试算用的就是规则值，留着给「命中规则」提示与清空回落用。
         if (!gift && sentFreight == null) {
           const detail = line?.contract_detail ?? null
-          const known = line?.freight_source !== undefined || line?.freight_unit_cents !== undefined
+          const known = line?.freight_source !== undefined || line?.freight_total_cents !== undefined
             || (detail != null && ('freight_unit_cents' in detail || 'freight_total_cents' in detail))
           const applied = lineFreightOf(line, quantityValue)
           setRuleFreightKnown(known)
@@ -315,7 +315,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
       product, quantity: quantityValue, unit_id: shownUnitId === '' ? null : Number(shownUnitId),
       gift, business_type: gift ? giftType : businessType,
       price_cents: decision.cents, baseline_cents: gift ? null : baselineCents,
-      freight_unit_cents: sentFreight, reason: reason.trim(),
+      freight_total_cents: sentFreight, reason: reason.trim(),
       warehouse: warehouse.trim(), storage_location: storageLocation.trim(),
       outbound_method: outboundMethod.trim(),
     })
@@ -376,7 +376,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
                 : '当前账号无手工调价权限，按客户价成交'}
           </small>
         </label>
-        {canReadStaffOptions && <label>{`运费（元/${unitName}）`}<input ref={freightRef} inputMode="decimal" maxLength={12} value={gift ? '' : freight}
+        {canReadStaffOptions && <label>{'本行总运费（元）'}<input ref={freightRef} inputMode="decimal" maxLength={12} value={gift ? '' : freight}
           className={[freightState.conflict ? 'is-conflict' : '', freightState.invalid ? 'is-invalid' : '']
             .filter(Boolean).join(' ') || undefined}
           aria-invalid={freightState.invalid || undefined}
@@ -388,7 +388,7 @@ export function AddLineDialog({ open, onClose, onConfirm, previewLine, api, useR
             {gift ? '搭赠行运费按客户商品运费规则计算，不能单行手填'
               : <>{freightState.overridden && '手填 · '}{freightState.hint || '留空按规则，填 0 免运费'}
                 {freightState.overridden && '。清空或换单位恢复规则'}</>}
-            {!gift && freightState.overridden && Number(freight) === 0 && '。本行按 0 元计费，合同预览显示“无值”，不会写入零运费'}
+            {!gift && freightState.overridden && Number(freight) === 0 && '。本行免运费，合同运费参考留空'}
           </small>
         </label>}
         {(canReadStaffOptions || canManual) && <label>审批原因<input maxLength={200} value={reason} disabled={disabled || !canManual}

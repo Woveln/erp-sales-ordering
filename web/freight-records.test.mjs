@@ -72,7 +72,7 @@ test('#25 手动录入记录：时间只到分钟，金额与数量缺字段不�
     customer_id: 1, customer_name: '禾川商贸（模拟）', product_id: 2, product_name: '红糖馒头', product_code: 'DEMO-002',
     freight_unit_cents: 120, quantity: 2 })
   assert.deepEqual(row, { id: 9, time: '2026-12-07 06:30', orderNumber: 'SO-20261207-0001',
-    customer: '禾川商贸（模拟）', product: '红糖馒头（DEMO-002）', unitCents: 120, quantity: 2 })
+    customer: '禾川商贸（模拟）', product: '红糖馒头（DEMO-002）', unitCents: 120, totalCents: null, quantity: 2 })
   // 缺价格时显示「—」，不能把缺失当成 0.00。
   const missing = manualRecordRow({ id: 10, product_id: 3 })
   assert.equal(missing.unitCents, null)

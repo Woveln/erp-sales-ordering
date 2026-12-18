@@ -55,7 +55,7 @@ var (
 		defaulted("product_id", wireInt), defaulted("quantity", wireInt), defaulted("name", wireString), defaulted("code", wireString),
 		defaulted("unit", wireString), defaultNullable("unit_id", wireInt), defaulted("auxiliary_quantity", wireString),
 		defaulted("warehouse", wireString), defaulted("storage_location", wireString), defaulted("outbound_method", wireString),
-		defaulted("note", wireString), defaulted("points", wireInt), defaultNullable("business_type", wireString), defaultNullable("freight_unit_cents", wireCents),
+		defaulted("note", wireString), defaulted("points", wireInt), defaultNullable("business_type", wireString), defaultNullable("freight_unit_cents", wireCents), defaultNullable("freight_total_cents", wireCents),
 		defaultNullable("row_key", wireString), defaulted("legacy_gift", wireBool), defaultNullable("policy", wireString), defaultNullable("source_product_id", wireInt))
 	wirePrice = structure("Price", true, required("product_id", wireInt), required("price_cents", wireInt), defaultNullable("row_key", wireString))
 	wireGift  = structure("Gift", true, required("product_id", wireInt), required("quantity", wireInt), nullableField("source_product_id", wireInt),
@@ -78,7 +78,7 @@ var (
 		defaultNullable("refreshed_at", wireString), defaultNullable("model", wireString), defaultNullable("stock", wireString), defaultNullable("auxiliary_unit", wireString),
 		defaulted("auxiliary_quantity", wireString), defaulted("warehouse", wireString), defaulted("storage_location", wireString),
 		defaulted("outbound_method", wireString), defaulted("note", wireString), defaulted("points", wireInt), defaultNullable("business_type", wireString),
-		defaultNullable("business_type_verified", wireString), defaulted("freight_cents", wireInt), defaultNullable("freight_unit_cents", wireInt),
+		defaultNullable("business_type_verified", wireString), defaulted("freight_cents", wireInt), defaultNullable("freight_unit_cents", wireInt), defaultNullable("freight_total_cents", wireInt),
 		defaulted("freight_source", wireString), defaultNullable("rebate_cents", wireInt), defaultNullable("row_key", wireString), defaultNullable("line_origin", wireString),
 		defaultNullable("policy_quantity", wirePolicyQuantity), defaulted("source_row_keys", sequence(wireString)), defaulted("requires_gift_assignment", wireBool))
 	wireLineError = structure("LineError", false, required("index", wireSize), required("product_id", wireInt), required("code", wireString), required("message", wireString))

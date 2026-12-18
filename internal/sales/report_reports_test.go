@@ -25,7 +25,7 @@ func TestReportSnapshot(t *testing.T) {
 	}
 	for index, actor := range []string{"甲", "乙"} {
 		id := fmt.Sprint(index)
-		snapshot := `{"customer_name":"客户","lines":[{"product_id":1,"name":"正品"},{"gift":true,"product_id":2,"quantity":3,"source_product_id":1,"unit":"箱","rule_source":"manual"}]`
+		snapshot := `{"customer_name":"客户","lines":[{"product_id":1,"name":"正品"},{"gift":true,"product_id":2,"quantity":3,"source_product_id":1,"unit":"箱","rule_source":"manual","business_type":"赠送"}]`
 		if index == 0 {
 			snapshot += `,"rebate_by_type":{"1":9007199254740993}}`
 		} else {
@@ -51,6 +51,9 @@ func TestReportSnapshot(t *testing.T) {
 	gifts, err := reportGifts(t.Context(), db, url.Values{"gift_origin": {"manual"}}, user, "")
 	if err != nil || len(gifts) != 1 || gifts[0]["source_name"] != "正品" {
 		t.Fatal(gifts, err)
+	}
+	if line := Obj(gifts[0]["line"]); line["business_type"] != "赠送" {
+		t.Fatal(gifts[0])
 	}
 	for _, path := range []string{"/api/rebates", "/api/month-end/export"} {
 		if err := routes["GET "+path](httptest.NewRecorder(), httptest.NewRequest("GET", path, nil), user); err == nil {

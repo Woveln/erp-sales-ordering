@@ -355,7 +355,7 @@ function createContractServer() {
       if (body.manual_terms != null) {
         return { status: 403, body: { error: '当前账号无权执行此操作' } }
       }
-      if (items.some(item => item.freight_unit_cents != null)) {
+      if (items.some(item => item.freight_total_cents != null)) {
         return { status: 403, body: { error: '客户账号不能手填运费' } }
       }
     }
@@ -377,9 +377,9 @@ function createContractServer() {
       let lineFreight = 0
       let freightSource = 'none'
       let freightUnitCents = null
-      if (item.freight_unit_cents != null) {
-        freightUnitCents = Number(item.freight_unit_cents)
-        lineFreight = freightUnitCents * qty
+      if (item.freight_total_cents != null) {
+        freightUnitCents = Number(item.freight_total_cents)
+        lineFreight = freightUnitCents
         freightSource = 'manual'
       } else if (product.id === 1) {
         lineFreight = 400 * qty
@@ -406,7 +406,7 @@ function createContractServer() {
         gift: isGift,
         freight_cents: lineFreight,
         freight_source: freightSource,
-        ...(freightUnitCents != null ? { freight_unit_cents: freightUnitCents } : {}),
+        ...(freightUnitCents != null ? { freight_total_cents: freightUnitCents } : {}),
         warehouse: String(item.warehouse ?? '').trim(),
         storage_location: String(item.storage_location ?? '').trim(),
         outbound_method: String(item.outbound_method ?? '').trim(),
@@ -420,7 +420,7 @@ function createContractServer() {
           business_type: businessType,
           rebate_unit_cents: 0,
           rebate_total_cents: 0,
-          freight_unit_cents: freightUnitCents,
+          freight_unit_cents: null,
           freight_total_cents: lineFreight,
           mapped: ['business_type', 'freight_total_cents'],
         }
@@ -927,8 +927,8 @@ test('客户混仓 5+5 A/B 试算即提示、取消保留原出库、确认仅�
         gift_details: [{ row_key: 'gift-1-1-s0', warehouse: 'D仓' }],
       },
       lines: [
-        { row_key: 'r1', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10, unit: '箱', quantity: 5, price_cents: 800, business_type: '促销', freight_source: 'manual', freight_unit_cents: 0, warehouse: 'A仓', storage_location: 'A1', outbound_method: '配送' },
-        { row_key: 'r2', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10, unit: '箱', quantity: 5, price_cents: 1000, business_type: '正常', freight_source: 'manual', freight_unit_cents: 150, warehouse: 'B仓', storage_location: 'A1', outbound_method: '配送' },
+        { row_key: 'r1', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10, unit: '箱', quantity: 5, price_cents: 800, business_type: '促销', freight_source: 'manual', freight_total_cents: 0, warehouse: 'A仓', storage_location: 'A1', outbound_method: '配送' },
+        { row_key: 'r2', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10, unit: '箱', quantity: 5, price_cents: 1000, business_type: '正常', freight_source: 'manual', freight_total_cents: 150, warehouse: 'B仓', storage_location: 'A1', outbound_method: '配送' },
         { row_key: 'r3', product_id: 2, code: 'DEMO-002', name: '餐盒 B', unit_id: 20, unit: '箱', quantity: 2, price_cents: 2000, business_type: '正常', freight_source: 'none', warehouse: 'C仓', storage_location: 'C1', outbound_method: '冷链' },
         { row_key: 'gift-1-1-s0', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10, unit: '箱', quantity: 1, price_cents: 0, gift: true, line_origin: 'rule_gift', business_type: '赠送', rule_source: 'customer_gift_rule' },
         { row_key: 'gift-1-1-s1', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10, unit: '箱', quantity: 1, price_cents: 0, gift: true, line_origin: 'rule_gift', business_type: '促销', rule_source: 'customer_gift_rule' },
@@ -954,7 +954,7 @@ test('客户混仓 5+5 A/B 试算即提示、取消保留原出库、确认仅�
     assert.equal(firstQuote.body.logistics_company, undefined, 'customer must not send staff logistics_company')
     assert.equal(firstQuote.body.items.length, 3, 'customer repeat restores only 3 purchased lines, excluding all gifts')
     assert.ok(firstQuote.body.items.every(item => item.business_type === '正常'), 'customer strips staff business_type override')
-    assert.ok(firstQuote.body.items.every(item => item.freight_unit_cents === undefined), 'customer strips staff manual freight including 0')
+    assert.ok(firstQuote.body.items.every(item => item.freight_total_cents === undefined), 'customer strips staff manual freight including 0')
     assert.deepEqual(firstQuote.body.items.map(item => item.warehouse), ['A仓', 'B仓', 'C仓'], 'historical outbound preserved on first quote')
 
     assert.match(editor.text(), /餐盒 A（第 1、2 行）/)
@@ -1130,7 +1130,7 @@ test('客户退回单含权限外手工成交条件时提示管理员并阻断�
           address: '杭州模拟地址 1 号',
           delivery_method: 'delivery',
           lines: [
-            { row_key: 'r1', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10, unit: '箱', quantity: 5, price_cents: 1000, business_type: '正常', freight_source: 'manual', freight_unit_cents: 0 },
+            { row_key: 'r1', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10, unit: '箱', quantity: 5, price_cents: 1000, business_type: '正常', freight_source: 'manual', freight_total_cents: 0 },
           ],
         },
       },
@@ -1663,18 +1663,18 @@ test('正控：员工 20 包/件每件 3 元开 10 包自动 1.50 元，手填 0
   try {
     await editor.waitFor(() => editor.text().includes('¥1.50'))
 
-    await editor.changeInput(/纸杯 C运费/, '0')
-    await editor.waitFor(() => contractServer.log.some(e => e.path === '/api/quote' && e.body.items[0]?.freight_unit_cents === 0))
+    await editor.changeInput(/纸杯 C本行总运费/, '0')
+    await editor.waitFor(() => contractServer.log.some(e => e.path === '/api/quote' && e.body.items[0]?.freight_total_cents === 0))
     await editor.changeInput(/纸杯 C数量/, '12')
-    await editor.waitFor(() => contractServer.log.some(e => e.path === '/api/quote' && e.body.items[0]?.quantity === 12 && e.body.items[0]?.freight_unit_cents === 0))
+    await editor.waitFor(() => contractServer.log.some(e => e.path === '/api/quote' && e.body.items[0]?.quantity === 12 && e.body.items[0]?.freight_total_cents === 0))
     assert.match(editor.text(), /¥0\.00/)
 
     await editor.changeInput(/纸杯 C数量/, '10')
-    await editor.changeInput(/纸杯 C运费/, '')
+    await editor.changeInput(/纸杯 C本行总运费/, '')
     await editor.waitFor(() => {
       const quotes = contractServer.log.filter(e => e.path === '/api/quote')
       const last = quotes[quotes.length - 1]
-      return last && last.body.items[0]?.quantity === 10 && last.body.items[0]?.freight_unit_cents === undefined && editor.text().includes('¥1.50')
+      return last && last.body.items[0]?.quantity === 10 && last.body.items[0]?.freight_total_cents === undefined && editor.text().includes('¥1.50')
     })
   } finally {
     editor.unmount()

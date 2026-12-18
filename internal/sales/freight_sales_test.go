@@ -225,3 +225,42 @@ func TestFreightUnitBundleRollbackConcurrencyAndExactReceipt(t *testing.T) {
 		t.Fatal(status)
 	}
 }
+
+func TestManualFreightLineTotalAndLegacyCompatibility(t *testing.T) {
+	app := &App{DB: policyMigrations(t, ""), Catalog: freightCatalog(), Contract: coreContract{}}
+	app.Policy = &policyService{app}
+	unit := int64(6)
+	for _, quantity := range []int64{2, 10} {
+		input := orderInput{RequestID: UUID(), CustomerID: 100, Header: mainUnitHeader(), Items: []orderItem{{ProductID: 10, Quantity: quantity, UnitID: &unit, FreightTotal: int64(125)}}}
+		snapshot, err := app.calculate(t.Context(), policyAdmin(), input, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line := Objects(snapshot["lines"])[0]
+		if Int(line["freight_cents"]) != 125 || Int(snapshot["freight_cents"]) != 125 || line["freight_unit_cents"] != nil {
+			t.Fatalf("total changed with quantity: %#v", snapshot)
+		}
+		input.Items[0].FreightTotal = nil
+		input.Items[0].Freight = int64(125)
+		legacy, err := app.calculate(t.Context(), policyAdmin(), input, false, nil)
+		if err != nil || Int(legacy["freight_cents"]) != 125*quantity {
+			t.Fatalf("legacy: %#v %v", legacy, err)
+		}
+	}
+	item := orderItem{Quantity: 2, Freight: int64(1), FreightTotal: int64(2)}
+	if code, _ := item.problem(); code != "freight_conflict" {
+		t.Fatal(code)
+	}
+	for _, amount := range []any{int64(0), int64(125)} {
+		item.Freight = nil
+		item.FreightTotal = amount
+		if code, _ := item.problem(); code != "" {
+			t.Fatal(code)
+		}
+	}
+	row := Object{"unit_cents": int64(125), "quantity": int64(10), "policy_quantity": jsonText(Object{"unit_id": 7, "unit_name": "件", "source_factor": "1", "target_factor": "20", "freight_basis": "line_total"})}
+	policyAdoption(row)
+	if Int(row["adoption_unit_cents"]) != 250 || Int(row["freight_total_cents"]) != 125 {
+		t.Fatalf("adoption: %#v", row)
+	}
+}
