@@ -5,7 +5,7 @@ import { FreightManagement } from './freight-management.jsx'
 import { PolicyImport } from './policy-import.jsx'
 import { combinedPolicyKind } from './policy-import-batch.js'
 import { giftSplitEnabledSubmitError, CategoryRebatePanel, EmptyState,
-  GiftAllPanel, LoadError, Modal, RebateTypesPanel, Tabs, TierFields,
+  GiftAllPanel, LoadError, Modal, RebateTypesPanel, Tabs, TierFields, BulkRules,
   toggleSplit, typeNameFor, useGiftSplitTypes, validateGiftForm, validityText, sortedTiers,
 } from './rebate-gift-rules.jsx'
 import { Field } from './ui.jsx'
@@ -584,7 +584,7 @@ export function PolicyGridRow({ product, model, state, busy, expanded,
   </>
 }
 
-function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard, pageBusy, refreshKey, editorRefreshKey, types,
+function CustomerPolicyGrid({ customer, initialProduct, api, sessionFetch, useResource, guard, pageBusy, refreshKey, editorRefreshKey, types,
   allOpen, onCloseAll, onOpenFreightTab }) {
   const rows = useRef(new Map())
   const loading = useRef(null)
@@ -654,6 +654,8 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
   useEffect(() => { void readGrid.current(false) }, [editorRefreshKey])
 
   const items = [...rows.current.values()]
+  const rebateRows = items.flatMap(({ controller }) => controller.getSnapshot().baseline.rebates)
+  const giftRows = items.map(({ controller }) => controller.getSnapshot().baseline.gift).filter(Boolean)
   const count = Math.max(1, Math.ceil(items.length / POLICY_PAGE_SIZE))
   const visiblePage = Math.min(page, count - 1)
   const visible = items.slice(visiblePage * POLICY_PAGE_SIZE, (visiblePage + 1) * POLICY_PAGE_SIZE)
@@ -701,6 +703,9 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
     try { await operation() } finally { release?.() }
   }
   const retry = () => withLock('reloading', reload)
+  const refreshAfterBulk = async () => {
+    if (!guard || await guard.guardPolicyAction('批量操作后刷新', { reload: true })) retry()
+  }
   const categoryId = profile.value?.[0]?.category
   const categoryRule = rebateCategory.value?.find(rule => String(rule.category) === String(categoryId))
   const categoryLabel = categories.value?.find(row => String(row.id) === String(categoryId))?.label ?? String(categoryId ?? '—')
@@ -714,7 +719,10 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
     <section className="card policy-grid-card" aria-labelledby="policy-grid-title">
       <div className="policy-grid-toolbar">
         <div><h2 id="policy-grid-title">商品明细</h2><p className="muted">全部商品返利：{allRebateLabel}　·　{items.length} 项商品</p>
+          <BulkRules kind="rebate" rows={rebateRows} filtered={rebateRows} sessionFetch={sessionFetch} refresh={refreshAfterBulk} />
+          <BulkRules kind="gift" rows={giftRows} filtered={giftRows} sessionFetch={sessionFetch} refresh={refreshAfterBulk} />
           {visible.length > 0 && <p className="muted">每商品一行，定额与数量按商品主单位。「保存本商品」一次提交返利、搭赠、运费和备注。</p>}
+
           {visible.length > 0 && <p id={remarkHintId} className="muted">命中返利或搭赠时，商品备注随开单备注上传至智邦合同表头。清空后保存可移除备注。</p>}
         </div>
         <CatalogSelect useResource={useResource} kind="products" label="添加或定位商品" disabled={blocked} onChange={addProduct} />
@@ -778,7 +786,7 @@ function CustomerPolicyGrid({ customer, initialProduct, api, useResource, guard,
   </>
 }
 
-export function CustomerPolicyPanel({ useResource, api, initialTarget, refreshKey, editorRefreshKey, types,
+export function CustomerPolicyPanel({ useResource, api, sessionFetch, initialTarget, refreshKey, editorRefreshKey, types,
   onOpenFreightTab, onReloadTypes, guard, pageBusy }) {
   const [customer, setCustomer] = useState(initialTarget?.customer ?? null)
   const [allOpen, setAllOpen] = useState(false)
@@ -802,7 +810,7 @@ export function CustomerPolicyPanel({ useResource, api, initialTarget, refreshKe
       </div>
     </section>
     {customer ? <CustomerPolicyGrid key={customer.id} customer={customer} initialProduct={seed}
-      api={api} useResource={useResource} guard={guard} refreshKey={refreshKey} editorRefreshKey={editorRefreshKey} types={types}
+      api={api} sessionFetch={sessionFetch} useResource={useResource} guard={guard} refreshKey={refreshKey} editorRefreshKey={editorRefreshKey} types={types}
       pageBusy={pageBusy} allOpen={allOpen} onCloseAll={() => setAllOpen(false)} onOpenFreightTab={onOpenFreightTab} />
       : <section className="card"><EmptyState title="请先选择客户" hint="选择客户后可逐行设置商品优惠。" /></section>}
   </div>
@@ -917,7 +925,7 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
     <div role="tabpanel" id={'policies-panel-' + tab} aria-labelledby={'policies-tab-' + tab}>
       {tab === 'overview' && <CustomerPolicyOverview useResource={useResource} refreshKey={refreshKey}
         onOpenCustomerConfig={() => go('customer')} />}
-      {tab === 'customer' && <CustomerPolicyPanel key={target.nonce} useResource={useResource} api={api} guard={guard} pageBusy={editingBlocked} refreshKey={refreshKey}
+      {tab === 'customer' && <CustomerPolicyPanel key={target.nonce} useResource={useResource} api={api} sessionFetch={sessionFetch} guard={guard} pageBusy={editingBlocked} refreshKey={refreshKey}
         initialTarget={target} editorRefreshKey={editorRefreshKey} types={typesResource.value ?? []} onReloadTypes={typesResource.refresh}
         onOpenFreightTab={async seed => { if (await guard.guardPolicyAction('打开客户商品运费')) { setFreightSeed(seed); setTab('freight') } }} />}
       {tab === 'general' && <GeneralRegion {...(GeneralRegion === 'fieldset'

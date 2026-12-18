@@ -120,11 +120,15 @@ func (service *policyService) bulkRules(writer http.ResponseWriter, req *http.Re
 				continue
 			}
 			var version int64
-			if err := db.QueryRowContext(req.Context(), "SELECT version FROM "+table+" WHERE id=?", id).Scan(&version); err != nil {
+			var enabled bool
+			if err := db.QueryRowContext(req.Context(), "SELECT version,enabled FROM "+table+" WHERE id=?", id).Scan(&version, &enabled); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return Missing("所选规则已不存在，未执行批量操作")
 				}
 				return err
+			}
+			if !enabled {
+				continue
 			}
 			if _, err := db.ExecContext(req.Context(), "UPDATE "+table+" SET enabled=0,version=version+1,updated_by=?,updated_at=? WHERE id=?", user.Username, Timestamp(), id); err != nil {
 				return err

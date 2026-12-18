@@ -624,24 +624,28 @@ export function ListFilters({
   </section>
 }
 
-function BulkRules({ kind, rows, filtered, sessionFetch, refresh }) {
+export function BulkRules({ kind, rows, filtered, sessionFetch, refresh }) {
   const [selected, setSelected] = useState([])
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState('')
   useEffect(() => { setSelected([]) }, [kind, filtered.map(row => row.id).join(',')])
   const visible = filtered.map(row => row.id)
+  const overLimit = selected.length > 500
   const toggleAll = checked => setSelected(checked ? visible : [])
   async function run(action) {
     if (!selected.length) return
+    const maxBatch = 500
+    if (selected.length > maxBatch) { setResult('一次最多选择 500 条规则，请缩小筛选范围后重试。'); return }
     const label = action === 'disable' ? '停用' : '永久删除'
-    if (!window.confirm(`将${label}已选的 ${selected.length} 条${kind === 'gift' ? '搭赠' : '返利'}规则，是否继续？`)) return
+    const labelKind = kind === 'mixed' ? '返利/搭赠' : kind === 'gift' ? '搭赠' : '返利'
+    if (!window.confirm(`将${label}${action === 'delete' ? '（删除不可撤销）' : ''}已选的 ${selected.length} 条${labelKind}规则，是否继续？`)) return
     setBusy(true); setResult('')
     try {
       const response = await sessionFetch('/admin/rules/bulk', { method: 'POST', ...POLICY_ACCESS,
-        headers: { 'Content-Type': 'application/json', 'X-Policy-Schema': '28' },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kind, action, ids: selected }) })
       const data = await response.json()
-      if (!response.ok) throw new Error(data.message || '批量操作失败')
+      if (!response.ok) throw new Error(data.error || data.message || '批量操作失败')
       setResult(`已${label} ${data.changed} 条规则。`); setSelected([]); refresh()
     } catch (error) { setResult(`操作失败：${error.message}`) } finally { setBusy(false) }
   }
@@ -649,8 +653,9 @@ function BulkRules({ kind, rows, filtered, sessionFetch, refresh }) {
     <label><input type="checkbox" checked={visible.length > 0 && selected.length === visible.length}
       onChange={event => toggleAll(event.target.checked)} />选择当前筛选结果（{visible.length} 条）</label>
     <span>已选 {selected.length} 条</span>
-    <button type="button" className="button secondary" disabled={!selected.length || busy} onClick={() => run('disable')}>批量停用</button>
-    <button type="button" className="button danger" disabled={!selected.length || busy} onClick={() => run('delete')}>批量删除</button>
+    {overLimit && <span className="inline-alert error" role="alert">一次最多批量操作 500 条规则，请缩小筛选范围。</span>}
+    <button type="button" className="button secondary" disabled={!selected.length || overLimit || busy} onClick={() => run('disable')}>批量停用</button>
+    <button type="button" className="button danger" disabled={!selected.length || overLimit || busy} onClick={() => run('delete')}>批量删除</button>
     {result && <span role="status">{result}</span>}
     <details><summary>逐条选择</summary><div className="rg-bulk-selection">{filtered.map(rule => <label key={rule.id}>
       <input type="checkbox" checked={selected.includes(rule.id)} onChange={event => setSelected(current => event.target.checked
@@ -880,7 +885,7 @@ export function CategoryRebatePanel({ useResource, api, sessionFetch, categoryOp
       status={filters.status} onStatus={filters.setStatus}
       total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering} unavailable={resource.value === null}
       chips={filters.chips} onClear={filters.clear}
-      actions={<><BulkRules kind="rebate" rows={rows} filtered={filters.filtered} sessionFetch={sessionFetch} refresh={resource.refresh} /><button type="button" className="button primary" disabled={resource.value === null}
+      actions={<><button type="button" className="button primary" disabled={resource.value === null}
         onClick={() => setEditing({ rule: null })}><PlusIcon />新增客户类别返利</button></>} />
 
     {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} importReadBlocked={resource.importReadBlocked} />}
@@ -1206,8 +1211,7 @@ export function CustomerRebatePanel({ useResource, api, sessionFetch, types, set
       status={filters.status} onStatus={filters.setStatus}
       total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering}
       chips={filters.chips} onClear={filters.clear}
-      actions={<><BulkRules kind="rebate" rows={rows} filtered={filters.filtered} sessionFetch={sessionFetch} refresh={refresh} />
-        <button type="button" className="button primary" onClick={() => setEditing({ rule: null })}><PlusIcon />新增客户返利</button></>} />
+      actions={<><button type="button" className="button primary" onClick={() => setEditing({ rule: null })}><PlusIcon />新增客户返利</button></>} />
 
     {loadError && <LoadError message={loadError} onRetry={refresh} />}
     {loading && !loadError && <section className="card"><p className="rg-loading" role="status">正在读取客户返利…</p></section>}
@@ -1871,9 +1875,8 @@ export function GiftAllPanel({ useResource, api, sessionFetch, setNotice, onShow
       status={filters.status} onStatus={filters.setStatus}
       total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering} unavailable={resource.value === null}
       chips={filters.chips} onClear={filters.clear}
-      actions={<><BulkRules kind="gift" rows={rows} filtered={filters.filtered} sessionFetch={sessionFetch} refresh={resource.refresh} />
-        <button type="button" className="button primary" disabled={resource.value === null}
-        onClick={() => setEditing({ rule: null })}><PlusIcon />新增商品搭赠规则</button></>} />
+      actions={<button type="button" className="button primary" disabled={resource.value === null}
+        onClick={() => setEditing({ rule: null })}><PlusIcon />新增商品搭赠规则</button>} />
 
     {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} importReadBlocked={resource.importReadBlocked} />}
     {loading && <section className="card"><p className="rg-loading" role="status">正在读取商品搭赠规则…</p></section>}
@@ -2157,8 +2160,7 @@ function GiftCustomerPanel({ useResource, api, sessionFetch, setNotice }) {
       status={filters.status} onStatus={filters.setStatus}
       total={rows.length} filtered={filters.filtered.length} filtering={filters.filtering}
       chips={filters.chips} onClear={filters.clear}
-      actions={<><BulkRules kind="gift" rows={rows} filtered={filters.filtered} sessionFetch={sessionFetch} refresh={resource.refresh} />
-        <button type="button" className="button primary" onClick={() => setEditing({ rule: null })}><PlusIcon />新增客户商品搭赠</button></>} />
+      actions={<><button type="button" className="button primary" onClick={() => setEditing({ rule: null })}><PlusIcon />新增客户商品搭赠</button></>} />
 
     {resource.error && <LoadError message={resource.error} onRetry={resource.refresh} />}
     {loading && <section className="card"><p className="rg-loading" role="status">正在读取客户商品搭赠…</p></section>}

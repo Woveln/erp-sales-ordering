@@ -447,6 +447,16 @@ func TestPolicyBulkDisableAndDeleteAreAtomicAndAudited(t *testing.T) {
 	if enabled != 0 || version != 4 || audits != 2 {
 		t.Fatalf("state enabled=%d version=%d audits=%d", enabled, version, audits)
 	}
+	status, response = policyCall(t, routes["POST /api/admin/rules/bulk"], "POST", "/api/admin/rules/bulk", nil, `{"kind":"rebate","action":"disable","ids":[1,2]}`)
+	if status != 200 || Int(response["changed"]) != 0 {
+		t.Fatalf("repeated disable should not count changes: %d %#v", status, response)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM rule_audit WHERE action='save' AND kind='rebate' AND payload LIKE '%bulk_action%'").Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if audits != 2 {
+		t.Fatalf("repeated disable added audit rows: %d", audits)
+	}
 	status, _ = policyCall(t, routes["POST /api/admin/rules/bulk"], "POST", "/api/admin/rules/bulk", nil, `{"kind":"rebate","action":"delete","ids":[1,999]}`)
 	if status != 404 {
 		t.Fatalf("missing row should reject batch, got %d", status)
