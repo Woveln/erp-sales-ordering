@@ -44,6 +44,7 @@ func RegisterPolicy(app *App, routes Routes) error {
 		"GET /api/admin/gift-rules":                                           service.listGifts,
 		"POST /api/admin/gift-rules":                                          service.saveGift,
 		"DELETE /api/admin/gift-rules/{id}":                                   service.removeRule("gift"),
+		"POST /api/admin/rules/bulk":                                          service.bulkRules,
 		"GET /api/admin/customer-policy-overview":                             service.customerPolicyOverview,
 		"GET /api/admin/customer-policies/{customer_id}":                      service.remarks,
 		"PUT /api/admin/customer-policies/{customer_id}":                      service.saveCustomer,
@@ -77,6 +78,72 @@ func RegisterPolicy(app *App, routes Routes) error {
 		}
 	}
 	return nil
+}
+
+func (service *policyService) bulkRules(writer http.ResponseWriter, req *http.Request, user Identity) error {
+	var input struct {
+		Kind   string  `json:"kind"`
+		Action string  `json:"action"`
+		IDs    []int64 `json:"ids"`
+	}
+	if err := policyBody(req, &input, policyStrict); err != nil {
+		return err
+	}
+	if input.Kind != "rebate" && input.Kind != "gift" {
+		return Bad("规则类型无效")
+	}
+	if input.Action != "disable" && input.Action != "delete" {
+		return Bad("批量操作无效")
+	}
+	if len(input.IDs) == 0 || len(input.IDs) > 500 {
+		return Bad("请选择 1 至 500 条规则")
+	}
+	seen := map[int64]bool{}
+	for _, id := range input.IDs {
+		if !ValidID(id) || seen[id] {
+			return Bad("规则 ID 无效或重复")
+		}
+		seen[id] = true
+	}
+	changed := 0
+	err := service.write(req.Context(), func(db policyDB) error {
+		table, kind := "rebate_rules", "rebate"
+		if input.Kind == "gift" {
+			table, kind = "gift_rules_v2", "gift"
+		}
+		for _, id := range input.IDs {
+			if input.Action == "delete" {
+				if err := policyDelete(req.Context(), db, kind, id, user.Username); err != nil {
+					return err
+				}
+				changed++
+				continue
+			}
+			var version int64
+			var enabled bool
+			if err := db.QueryRowContext(req.Context(), "SELECT version,enabled FROM "+table+" WHERE id=?", id).Scan(&version, &enabled); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Missing("所选规则已不存在，未执行批量操作")
+				}
+				return err
+			}
+			if !enabled {
+				continue
+			}
+			if _, err := db.ExecContext(req.Context(), "UPDATE "+table+" SET enabled=0,version=version+1,updated_by=?,updated_at=? WHERE id=?", user.Username, Timestamp(), id); err != nil {
+				return err
+			}
+			if err := policyAudit(req.Context(), db, kind, id, version+1, "save", Object{"enabled": false, "bulk_action": "disable"}, user.Username); err != nil {
+				return err
+			}
+			changed++
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return JSON(writer, 200, Object{"action": input.Action, "kind": input.Kind, "requested": len(input.IDs), "changed": changed})
 }
 
 func (service *policyService) write(ctx context.Context, apply func(policyDB) error) error {

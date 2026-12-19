@@ -5,6 +5,7 @@ const SEGMENT = '[^/]+'
 const FREIGHT_COORDINATE_CUSTOMER = '(?!import/|manual/)[^/]+'
 const POLICY_WRITE_ROUTES = [
   ['POST', /^\/admin\/rebate-rules$/],
+  ['POST', /^\/admin\/rules\/bulk$/],
   ['DELETE', new RegExp(`^/admin/rebate-rules/${SEGMENT}$`)],
   ['POST', /^\/admin\/gift-rules$/],
   ['DELETE', new RegExp(`^/admin/gift-rules/${SEGMENT}$`)],
