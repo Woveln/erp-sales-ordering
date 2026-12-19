@@ -118,11 +118,19 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 				next = old.confirmed()
 			}
 		} else {
+			if old.state == "conflict" && !current.Null && current.Fields.completed() && digest(current.Fields) == old.target {
+				next = old.confirmed()
+				next.drift = false
+				next.conflict = false
+			}
+			if next.state == "conflict" && !current.Null && digest(current.Fields) == old.target {
+				next = old.confirmed()
+			}
 			next.drift = old.verified.Valid && old.verified.String != digest(current.Fields)
 			if next.drift {
 				next.state, next.conflict = "conflict", true
 			}
-			if writable {
+			if writable && old.state != "conflict" {
 				entries, err = client.addressesRaw(ctx, customer)
 				if err == nil {
 					next.state, next.operator, next.confirmation, next.target = "ready", user.Username, UUID(), binding
