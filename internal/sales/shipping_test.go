@@ -422,6 +422,9 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 				}
 				bridge.submissions[id] = shippingSubmissionFixture(rawOrd, id, customerID, true)
 				bridge.submissionLedgerState = "confirmed"
+				if fail.ReadbackBad {
+					bridge.submissionLedgerState = "unknown"
+				}
 				bridge.submissions[id]["confirmed"] = true
 			} else {
 				bridge.submissions[id] = Object{"schema": "contract-address-modify/v1", "ord": json.Number(rawOrd), "request_id": id, "state": "unknown", "attempted": true, "confirmed": false, "retry_allowed": false, "error_code": code, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
