@@ -109,7 +109,9 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
     "rebate_unit": "sysIcusIInheritIdIidI4092",
     "rebate_total": "sysIcusIInheritIdIidI4093",
     "freight_pay_mode": "sysIcusIInheritIdIidI4088",
-    "logistics_company": "sysIcusIInheritIdIidI4023"
+    "logistics_company": "sysIcusIInheritIdIidI4023",
+    "discounted_unit_price": "sysIcusIInheritIdIidI4955",
+    "discounted_total": "sysIcusIInheritIdIidI4962"
   }
 }
 ```
@@ -127,6 +129,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 - **配置 Bridge 补写列的前置条件**：只要 `detail_fields` 里出现 `discount_policy`、`freight_unit`、`freight_total`、`rebate_unit`、`rebate_total`、`freight_pay_mode` 中任意一个，`business_type` 就必须映射到 `sysIcusIInheritIdIidI4102`（映射到别的键也算未映射）。**只有「智邦高级设置」保存接口**才严格校验并拒绝缺前置条件的新配置，错误文案会指出需要补 `detail_fields.business_type`；**环境变量 `ZHIBANG_CONTRACT_WRITE` 与数据库里已有的旧覆盖值都走启动加载路径**，即使缺前置条件也允许服务先启动，打印中文告警并跳过 Bridge 明细补写（合同头与原生列照常写入），合同预览/订单会落降级告警、桥接列显示「未补写」，管理员可从设置页补配后重启，避免旧部署升级后连设置入口都进不去。这是有意收紧：Bridge 合同修改页要求每行业务类型非空，缺它时整批补写会被拒绝，六列一列都写不进去。两者都不配置则仍然允许（只写报文原生列）。
 - 明细映射的值必须是 `sysIcusIInheritIdIidI<id>` 形态；合同头形态的 `!B__SysCusmf_…` 键属于 `header_fields` 与 `ZHIBANG_CONTRACT_POLICY_FIELDS`，不要混用。旧配置里的 `gift_flag` 仍可加载，但已停用，不再映射、不再写报文、也不再告警。
 - 内置默认配置（`zhibang-contract-defaults.json`）只配置 `points` 与业务类型（4102）。优惠政策（4089）、单件/合计返利（4092/4093）、单件/合计运费（4090/4091）、运费支付方式（4088）和物流公司（4023）要写必须显式配置：出厂默认不开，升级不会自动开始往客户 ERP 写。返利两列（4092/4093）一旦映射就每行都写：无返利规则的行、赠品行写 `0.00`，不拿空值占位；单件返利 = 行返利 ÷ 数量，数量为 0 时写 `0.00`。运费两列无运费的行仍不写 4090/4091，未选承担方式不写 4088（都不拿 `0.00` 占位）。
+- `discounted_unit_price`（4955）和 `discounted_total`（4962）按采购主单位合同数量计算：优惠后总价 = 行成交毛额 - 行优惠分摊，4955 写优惠后总价/采购主单位数量，保留 6 位小数以避免循环小数被提前舍入，4962 写分整数金额格式。赠送、促销零价和样品零价行按同一公式得到零值；数量无效时不写值。两列与其它 Bridge 补写列一样通过合同详情行 ID 回读，缺键、空值或不一致必须留告警，不能当作同步成功。
 - 内置默认配置的 `header_fields` 只映射销售人员（`SeleManName`）。合同头业务类型已从产品口径移除：旧配置里的 `header_fields.business_type` 仍可加载，但不再写入、不再校验、也不再告警。
 
 ## 写入语义与回查告警

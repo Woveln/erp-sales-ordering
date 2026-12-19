@@ -38,6 +38,32 @@ func contractUnitCents(amount, quantity int64) int64 {
 	}
 	return (amount + quantity/2) / quantity
 }
+
+// contractDiscountedUnit is the post-discount amount divided by the frozen
+// purchase-main-unit quantity.  Keep six decimal places here: unlike a money
+// value this is an intermediate formula input, and rounding it to cents can
+// make the ERP's quantity*unit formula differ from the line total.
+func contractDiscountedTotal(price, quantity, discount int64) (int64, bool) {
+	if price < 0 || quantity <= 0 || discount < 0 {
+		return 0, false
+	}
+	gross := new(big.Int).Mul(big.NewInt(price), big.NewInt(quantity))
+	net := gross.Sub(gross, big.NewInt(discount))
+	if net.Sign() < 0 || !net.IsInt64() {
+		return 0, false
+	}
+	return net.Int64(), true
+}
+
+func contractDiscountedUnit(total, quantity int64) (string, bool) {
+	if total < 0 || quantity <= 0 {
+		return "", false
+	}
+	// total is cents and quantity is hundredths of the purchase-main unit;
+	// the scale factors cancel, so the quotient is already yuan/unit.
+	ratio := new(big.Rat).SetFrac(big.NewInt(total), big.NewInt(quantity))
+	return ratio.FloatString(6), true
+}
 func contractRebate(snapshot Object) int64 {
 	if snapshot["rebate_cents"] != nil {
 		return Int(snapshot["rebate_cents"])
@@ -120,13 +146,13 @@ func (service *contractService) detailValues(snapshot, line Object) Object {
 }
 
 func (service *contractService) contractDetailValues(snapshot, line Object, scaled int64) Object {
-	detail := Object{"configured": false, "mapped": []string{}, "rebate_unit_cents": nil, "rebate_total_cents": nil, "freight_unit_cents": nil, "freight_total_cents": nil, "freight_pay_mode": nil, "logistics_company": nil}
+	detail := Object{"configured": false, "mapped": []string{}, "rebate_unit_cents": nil, "rebate_total_cents": nil, "freight_unit_cents": nil, "freight_total_cents": nil, "discounted_unit_price": nil, "discounted_total_cents": nil, "freight_pay_mode": nil, "logistics_company": nil}
 	if !service.Enabled() {
 		return detail
 	}
 	mapped := []string{}
 	rebate, freight, quantity := Int(contractLineRebate(snapshot, line)), Int(line["freight_cents"]), Int(line["quantity"])
-	for _, key := range []string{"business_type", "rebate_unit", "rebate_total", "freight_unit", "freight_total", "freight_pay_mode", "logistics_company"} {
+	for _, key := range []string{"business_type", "rebate_unit", "rebate_total", "freight_unit", "freight_total", "discounted_unit_price", "discounted_total", "freight_pay_mode", "logistics_company"} {
 		if service.fields[key] == nil {
 			continue
 		}
@@ -164,6 +190,17 @@ func (service *contractService) contractDetailValues(snapshot, line Object, scal
 			case "freight_total":
 				if freightTarget(line) {
 					detail[output] = freight
+				}
+			case "discounted_unit_price":
+				output = key
+				if total, valid := contractDiscountedTotal(Int(line["price_cents"]), quantity, Int(line["discount_cents"])); valid {
+					if price, valid := contractDiscountedUnit(total, scaled); valid {
+						detail[key] = price
+					}
+				}
+			case "discounted_total":
+				if total, valid := contractDiscountedTotal(Int(line["price_cents"]), quantity, Int(line["discount_cents"])); valid {
+					detail[output] = total
 				}
 			}
 		}
@@ -219,7 +256,9 @@ func (service *contractService) bridgeValues(snapshot, line Object, scaled int64
 			continue
 		}
 		value := Str(values[field.key])
-		if cents := values[field.key+"_cents"]; cents != nil {
+		if field.key == "discounted_unit_price" {
+			value = Str(values[field.key])
+		} else if cents := values[field.key+"_cents"]; cents != nil {
 			value = contractCents(Int(cents))
 		}
 		if field.key == "discount_policy" {
