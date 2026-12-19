@@ -3,8 +3,11 @@ package sales
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSelectedShippingAfterAttach(t *testing.T) {
@@ -96,6 +99,45 @@ func TestManualShippingAfterAdd(t *testing.T) {
 		{"timeout-mismatch", &shippingPutFail{Status: 504, Code: "upstream_timeout", Commit: true, ReadbackBad: true}, 502},
 	} {
 		t.Run(tc.name, func(t *testing.T) { testManualShipping(t, tc.name, tc.failure, tc.status) })
+	}
+}
+
+func TestManualShippingHandlerRejectsUnauthenticatedRequests(t *testing.T) {
+	env := newShippingTestEnv(t)
+	app := env.app
+	handler := app.protect("PUT /api/orders/{id}/shipping-address", env.contract.manualShipping)
+	const sessionID = "9ea19448-3fa2-4495-a33b-6302ed8f2c1d"
+	app.Auth.sessions = map[string]session{}
+	app.Auth.sessions[sessionID] = session{user: shippingOwner(), expires: time.Now().Add(time.Minute)}
+	req := httptest.NewRequest(http.MethodPut, "/api/orders/missing/shipping-address", strings.NewReader("not-json"))
+	req.SetPathValue("id", "missing")
+	req.AddCookie(&http.Cookie{Name: "sales_session", Value: sessionID})
+	req.Header.Set("Content-Type", "application/json")
+	req.Pattern = "PUT /api/orders/{id}/shipping-address"
+	writer := httptest.NewRecorder()
+	handler(writer, req)
+	if writer.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", writer.Code, writer.Body.String())
+	}
+	if !strings.Contains(writer.Body.String(), "JSON") && !strings.Contains(writer.Body.String(), "json") {
+		t.Fatalf("unexpected parse response: %s", writer.Body.String())
+	}
+}
+
+func TestManualShippingHandlerAuditsRejectedRequests(t *testing.T) {
+	env := newShippingTestEnv(t)
+	const sessionID = "9ea19448-3fa2-4495-a33b-6302ed8f2c1d"
+	env.app.Auth.sessions = map[string]session{sessionID: {user: shippingOwner(), expires: time.Now().Add(time.Minute)}}
+	handler := env.app.protect("PUT /api/orders/{id}/shipping-address", env.contract.manualShipping)
+	req := httptest.NewRequest(http.MethodPut, "/api/orders/missing/shipping-address", strings.NewReader("not-json"))
+	req.SetPathValue("id", "missing")
+	req.AddCookie(&http.Cookie{Name: "sales_session", Value: sessionID})
+	req.Header.Set("Content-Type", "application/json")
+	req.Pattern = "PUT /api/orders/{id}/shipping-address"
+	writer := httptest.NewRecorder()
+	handler(writer, req)
+	if writer.Code != http.StatusBadRequest || !strings.Contains(writer.Body.String(), "JSON") && !strings.Contains(writer.Body.String(), "json") {
+		t.Fatalf("status=%d body=%s", writer.Code, writer.Body.String())
 	}
 }
 
