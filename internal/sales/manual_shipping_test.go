@@ -61,7 +61,11 @@ func TestSelectedShippingAfterAttach(t *testing.T) {
 				}
 				return
 			}
-			if get != 2 || put != 0 {
+			wantGets := 3 // Includes the address verification after the POST receipt.
+			if mode == "unknown" {
+				wantGets = 2
+			}
+			if get != wantGets || put != 0 {
 				t.Fatalf("unexpected address attempts get=%d put=%d", get, put)
 			}
 			if mode == "unknown" {
@@ -178,6 +182,12 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 	_, list, get, put, _ := env.bridge.counts()
 	if list != 2 || put != 0 || env.bridge.postCount() != 1 {
 		t.Fatalf("list/get/put/post=%d/%d/%d/%d", list, get, put, env.bridge.postCount())
+	}
+	if status == 502 {
+		// A confirmed ledger must not verify a missing or mismatched address.
+		env.bridge.mu.Lock()
+		env.bridge.submissionLedgerState = "confirmed"
+		env.bridge.mu.Unlock()
 	}
 	env = env.restart()
 	checkStatus := func(want string) {

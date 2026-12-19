@@ -108,32 +108,23 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 			lock := manualWriter(id)
 			lock.Lock()
 			defer lock.Unlock()
-			if old.requestID != "" {
-				if receipt, ledgerErr := client.shippingSubmission(ctx, ord, old.requestID); ledgerErr == nil {
-					_ = receipt
-					next = old.confirmed()
-				}
-			}
-			if old.state == "pending" && !current.Null && current.Fields.completed() && digest(current.Fields) == old.target {
+			if !current.Null && current.Fields.completed() && digest(current.Fields) == old.target {
 				next = old.confirmed()
 			}
 		} else {
-			if old.state == "conflict" && !current.Null && current.Fields.completed() && digest(current.Fields) == old.target {
-				next = old.confirmed()
-				next.drift = false
+			// Ready tokens bind versions and fields. Recovery uses the last
+			// verified address, which survives confirmation token refreshes.
+			next.drift = old.verified.Valid && (current.Null || old.verified.String != digest(current.Fields))
+			if next.drift {
+				next.conflict = true
+			} else if old.drift {
 				next.conflict = false
 			}
-			if next.state == "conflict" && !current.Null && digest(current.Fields) == old.target {
-				next = old.confirmed()
-			}
-			next.drift = old.verified.Valid && old.verified.String != digest(current.Fields)
-			if next.drift {
-				next.state, next.conflict = "conflict", true
-			}
-			if writable && old.state != "conflict" {
+			if writable {
 				entries, err = client.addressesRaw(ctx, customer)
 				if err == nil {
 					next.state, next.operator, next.confirmation, next.target = "ready", user.Username, UUID(), binding
+					next.requestID = ""
 				}
 			}
 			if old.state == "ready" && next.confirmation == old.confirmation {
@@ -229,33 +220,16 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		}
 		if writeErr != nil {
 			if _, receiptErr := client.shippingSubmission(ctx, ord, requestID); receiptErr != nil {
-				if writeWire.HTTP == http.StatusConflict {
-					return Conflict("合同或地址已变化，请重新读取")
-				}
 				return FailCode(502, "shipping_unverified", "收货地址提交结果待核，请只读取提交记录，不要重复提交")
 			}
-			writeErr = nil
-			after, readErr := client.contractShippingRaw(ctx, ord, customer)
-			if readErr != nil || after.Null || !shippingFiveEqual(after.Fields, target) {
-				if readErr == nil && !after.Null {
-					current = after
-				}
-				return FailCode(502, "shipping_unverified", "未能确认修改结果，请只读取现址，不要重复提交")
-			}
-			current = after
-		} else {
-			receipt := writeWire.Parsed
-			current = contractShippingRead{Ord: ord, CustomerID: customer, ContractVersion: Str(receipt["contract_version"]), AddressRevision: Str(receipt["address_revision"])}
-			if current.ContractVersion == "" || current.AddressRevision == "" {
-				return FailCode(502, "shipping_unverified", "提交回执缺少版本信息，请只读取提交记录，不要重复提交")
-			}
 		}
-		if writeWire.HTTP == http.StatusOK && writeErr != nil {
-			return FailCode(502, "shipping_unverified", "收货地址提交结果待核，请只读取提交记录，不要重复提交")
+		// A save receipt confirms the ledger. Only a fresh address read
+		// verifies that the contract currently contains the target.
+		after, readErr := client.contractShippingRaw(ctx, ord, customer)
+		if readErr != nil || after.Null || !shippingFiveEqual(after.Fields, target) {
+			return FailCode(502, "shipping_unverified", "未能确认修改结果，请只读取现址，不要重复提交")
 		}
-		if writeErr == nil {
-			current.Fields = target
-		}
+		current = after
 	}
 	if err := app.advanceManual(ctx, id, next, next.confirmed()); err != nil {
 		return err

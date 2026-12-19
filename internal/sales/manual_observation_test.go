@@ -109,7 +109,10 @@ func TestManualShippingReverseOrder(t *testing.T) {
 	status := func(want string) {
 		t.Helper()
 		if got, _ := shippingOrderStatus(shippingViewOf(t, env, owner, id)); got != want {
-			t.Fatalf("%s != %s", got, want)
+			row, rowErr := env.app.manualAttempt(t.Context(), id)
+			current, readErr := env.ship.contractShippingRaw(t.Context(), "48", "7")
+			input := []any{"48", "7", current.Fields.object()}
+			t.Fatalf("%s != %s: attempt=%+v attemptErr=%v readErr=%v null=%t fields=%s digestInput=%s digest=%s", got, want, row, rowErr, readErr, current.Null, canonicalMarshalString(current.Fields.object()), canonicalMarshalString(input), storeHash(input))
 		}
 	}
 	entry := shippingAddressFixture()
