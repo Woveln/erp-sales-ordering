@@ -12,6 +12,7 @@ var shippingWriters [256]sync.Mutex
 
 type manualAttempt struct {
 	confirmation, operator, target, state string
+	requestID                             string
 	verified                              sql.NullString
 	conflict, drift                       bool
 	rev                                   int64
@@ -27,7 +28,7 @@ func staleObservation() error {
 
 func (app *App) manualAttempt(ctx context.Context, id string) (manualAttempt, error) {
 	var row manualAttempt
-	err := app.DB.QueryRowContext(ctx, `SELECT confirmation_id,operator,target_digest,state,verified_digest,conflicted,drifted,rev FROM manual_shipping_attempts WHERE order_id=?`, id).Scan(&row.confirmation, &row.operator, &row.target, &row.state, &row.verified, &row.conflict, &row.drift, &row.rev)
+	err := app.DB.QueryRowContext(ctx, `SELECT confirmation_id,operator,target_digest,state,verified_digest,conflicted,drifted,rev,request_id FROM manual_shipping_attempts WHERE order_id=?`, id).Scan(&row.confirmation, &row.operator, &row.target, &row.state, &row.verified, &row.conflict, &row.drift, &row.rev, &row.requestID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return manualAttempt{}, nil
 	}
@@ -48,9 +49,9 @@ func (app *App) advanceManual(ctx context.Context, id string, old, next manualAt
 			}
 			return nil
 		}
-		result, err = app.DB.ExecContext(ctx, `INSERT INTO manual_shipping_attempts(order_id,confirmation_id,operator,target_digest,state,verified_digest,conflicted,drifted,rev) VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(order_id) DO NOTHING`, id, next.confirmation, next.operator, next.target, next.state, next.verified, next.conflict, next.drift)
+		result, err = app.DB.ExecContext(ctx, `INSERT INTO manual_shipping_attempts(order_id,confirmation_id,operator,target_digest,state,verified_digest,conflicted,drifted,rev,request_id) VALUES(?,?,?,?,?,?,?,?,1,?) ON CONFLICT(order_id) DO NOTHING`, id, next.confirmation, next.operator, next.target, next.state, next.verified, next.conflict, next.drift, next.requestID)
 	} else {
-		result, err = app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET confirmation_id=?,operator=?,target_digest=?,state=?,verified_digest=?,conflicted=?,drifted=?,rev=rev+1,created_at=CURRENT_TIMESTAMP WHERE order_id=? AND rev=? AND confirmation_id=? AND state=? AND target_digest=? AND operator=?`, next.confirmation, next.operator, next.target, next.state, next.verified, next.conflict, next.drift, id, old.rev, old.confirmation, old.state, old.target, old.operator)
+		result, err = app.DB.ExecContext(ctx, `UPDATE manual_shipping_attempts SET confirmation_id=?,operator=?,target_digest=?,state=?,verified_digest=?,conflicted=?,drifted=?,rev=rev+1,created_at=CURRENT_TIMESTAMP,request_id=? WHERE order_id=? AND rev=? AND confirmation_id=? AND state=? AND target_digest=? AND operator=?`, next.confirmation, next.operator, next.target, next.state, next.verified, next.conflict, next.drift, next.requestID, id, old.rev, old.confirmation, old.state, old.target, old.operator)
 	}
 	if err != nil {
 		return err

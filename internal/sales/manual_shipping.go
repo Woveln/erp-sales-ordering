@@ -3,6 +3,7 @@ package sales
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -82,7 +83,7 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 	if err != nil {
 		return err
 	}
-	if writing && (old.state == "pending" || automatic && old.state != "" || input != nil && (old.state != "ready" || old.confirmation != input.Confirmation || old.operator != user.Username)) {
+	if writing && (old.state == "pending" || old.requestID != "" || automatic && old.state != "" || input != nil && (old.state != "ready" || old.confirmation != input.Confirmation || old.operator != user.Username)) {
 		return staleObservation()
 	}
 	client := app.shippingClient()
@@ -108,8 +109,18 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 			lock := manualWriter(id)
 			lock.Lock()
 			defer lock.Unlock()
+			if old.requestID != "" {
+				if receipt, ledgerErr := client.shippingSubmission(ctx, ord, old.requestID); ledgerErr == nil {
+					if Str(receipt["customer_id"]) != customer || Str(receipt["contract_version"]) == "" || Str(receipt["address_revision"]) == "" {
+						return FailCode(502, "shipping_unverified", "提交账本身份不匹配，请继续只读核验")
+					}
+					next = old.confirmed()
+				}
+			}
 			if !current.Null && current.Fields.completed() && digest(current.Fields) == old.target {
 				next = old.confirmed()
+			} else if next.state == "pending" && !current.Null && current.Fields.completed() {
+				next.state, next.conflict, next.drift = "conflict", true, true
 			}
 		} else {
 			next.drift = old.verified.Valid && old.verified.String != digest(current.Fields)
@@ -138,7 +149,7 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		}
 		return nil
 	}
-	if !writable {
+	if !writable || !caps.ModifyEnabled {
 		return Conflict("当前合同收货地址仅可查看")
 	}
 	if automatic {
@@ -178,7 +189,8 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 	if !target.completed() || automatic && !shippingFiveEqual(target, frozen) {
 		return changed("客户地址已变化，请重新读取")
 	}
-	body := shippingSubmissionBody(UUID(), customer, current.ContractVersion, current.AddressRevision, *input.Replace, shippingSelection{input.AddressID, input.AddressVersion})
+	requestID := UUID()
+	body := shippingSubmissionBody(requestID, customer, current.ContractVersion, current.AddressRevision, *input.Replace, shippingSelection{input.AddressID, input.AddressVersion})
 	raw, err := marshalContractRequestOnce(ContractEndpointShippingWrite, ContractEnvelopeRequest{Body: body})
 	if err != nil {
 		return err
@@ -186,15 +198,23 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 	lock := manualWriter(id)
 	lock.Lock()
 	defer lock.Unlock()
-	next.state, next.target, next.rev = "pending", digest(target), old.rev+1
+	next.state, next.target, next.rev, next.requestID = "pending", digest(target), old.rev+1, requestID
 	if err := app.advanceManual(ctx, id, old, next); err != nil {
 		return err
 	}
 	if !shippingFiveEqual(current.Fields, target) {
 		writeWire, sendErr := client.shippingEnvelope(ctx, ContractEndpointShippingWrite, http.MethodPost, "/v1/contracts/"+ord+"/shipping-address-submissions", ContractEnvelopeRequest{RawBody: raw})
-		_, writeErr := interpretShippingWrite(writeWire, sendErr, ord, customer)
+		var writeErr error
+		if sendErr != nil || writeWire.HTTP != http.StatusOK || writeWire.Parsed == nil {
+			writeErr = &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: writeWire.HTTP}
+		} else {
+			receipt := writeWire.Parsed
+			if receipt["schema"] != "contract-address-modify/v1" || fmt.Sprint(receipt["ord"]) != ord || receipt["request_id"] != requestID || receipt["customer_id"] == nil || fmt.Sprint(receipt["customer_id"]) != customer || receipt["state"] != "confirmed" || receipt["ok"] != true || receipt["attempted"] != true || receipt["replayed"] != false || receipt["evidence"] != "upstream_save_receipt" || receipt["shipping_address"] != nil {
+				writeErr = &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: writeWire.HTTP}
+			}
+		}
 		var failure *shippingBridgeError
-		if errors.As(writeErr, &failure) && failure.Kind == "conflict" {
+		if writeErr != nil && (writeWire.HTTP == http.StatusConflict || errors.As(writeErr, &failure) && failure.Kind == "conflict") {
 			failed := next
 			failed.state, failed.conflict = "conflict", true
 			if err := app.advanceManual(ctx, id, next, failed); err != nil {
@@ -202,19 +222,20 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 			}
 			return Conflict("合同或地址已变化，请重新读取")
 		}
-		if _, receiptErr := client.shippingSubmission(ctx, ord, Str(body["request_id"])); receiptErr != nil {
-			failed := next
-			failed.state, failed.conflict = "pending", true
-			if err := app.advanceManual(ctx, id, next, failed); err != nil {
-				return err
+		if writeErr != nil {
+			if _, receiptErr := client.shippingSubmission(ctx, ord, requestID); receiptErr != nil {
+				if writeWire.HTTP == http.StatusConflict {
+					return Conflict("合同或地址已变化，请重新读取")
+				}
+				return FailCode(502, "shipping_unverified", "收货地址提交结果待核，请只读取提交记录，不要重复提交")
 			}
-			return FailCode(502, "shipping_unverified", "收货地址提交结果待核，请只读取提交记录，不要重复提交")
+		} else {
+			receipt := writeWire.Parsed
+			current = contractShippingRead{Ord: ord, CustomerID: customer, ContractVersion: Str(receipt["contract_version"]), AddressRevision: Str(receipt["address_revision"])}
+			if current.ContractVersion == "" || current.AddressRevision == "" {
+				return FailCode(502, "shipping_unverified", "提交回执缺少版本信息，请只读取提交记录，不要重复提交")
+			}
 		}
-		after, readErr := client.contractShippingRaw(ctx, ord, customer)
-		if readErr != nil || after.Null || !shippingFiveEqual(after.Fields, target) {
-			return FailCode(502, "shipping_unverified", "未能确认修改结果，请只读取现址，不要重复提交")
-		}
-		current = after
 	}
 	if err := app.advanceManual(ctx, id, next, next.confirmed()); err != nil {
 		return err

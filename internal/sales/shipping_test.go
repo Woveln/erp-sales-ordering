@@ -65,9 +65,8 @@ type shippingPutFail struct {
 }
 
 type shippingFakeBridge struct {
-	manualWrite bool
-	t           *testing.T
-	server      *httptest.Server
+	t      *testing.T
+	server *httptest.Server
 
 	mu                    sync.Mutex
 	addresses             map[string][]shippingAddressEntry
@@ -89,6 +88,8 @@ type shippingFakeBridge struct {
 	getCalls              int
 	putCalls              int
 	postCalls             int
+	manualWrite           bool
+	submissionLedgerState string
 	upstreamSubmits       int
 	lastListPath          string
 	lastGetPath           string
@@ -210,12 +211,18 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 		}
 		bridge.writeJSON(writer, 200, Object{
 			"ok": true, "service": "zhibang-bridge",
-			"features": Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write, "contract_read_enabled": true}},
+			"features":     Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write, "contract_read_enabled": true, "address_modify_enabled": true}},
+			"capabilities": Object{"shipping": Object{"modify_write": true}},
 		})
 		return
 	}
 	parts := strings.Split(strings.Trim(req.URL.Path, "/"), "/")
-	if (len(parts) == 4 || len(parts) == 5) && parts[0] == "v1" && parts[1] == "contracts" && parts[3] == "shipping-address-submissions" {
+	if len(parts) == 4 && parts[0] == "v1" && parts[1] == "contracts" && parts[3] == "shipping-address-submissions" && req.Method == http.MethodPost {
+		bridge.handleSubmissionPost(writer, req, parts[2])
+		return
+	}
+	if len(parts) == 5 && parts[0] == "v1" && parts[1] == "contracts" && parts[3] == "shipping-address-submissions" && req.Method == http.MethodGet {
+		bridge.handleSubmission(writer, req, parts[2], parts[4])
 		requestID := ""
 		if len(parts) == 5 {
 			requestID = parts[4]
@@ -235,22 +242,25 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 }
 
 func (bridge *shippingFakeBridge) handleSubmission(w http.ResponseWriter, req *http.Request, ord, requestID string) {
-	if req.Method == http.MethodPost && requestID == "" {
-		bridge.handleContract(w, req, ord)
-		return
-	}
-	if req.Method != http.MethodGet {
-		bridge.handleContract(w, req, ord)
-		return
-	}
 	bridge.mu.Lock()
 	doc, ok := bridge.submissions[requestID]
+	ledgerState := bridge.submissionLedgerState
 	bridge.mu.Unlock()
 	if !ok {
 		bridge.writeError(w, 404, "not_found", "提交记录不存在")
 		return
 	}
+	if ledgerState != "" {
+		doc = Object{"schema": "contract-address-modify/v1", "ord": json.Number(ord), "request_id": requestID, "state": ledgerState, "attempted": true, "confirmed": ledgerState == "confirmed", "retry_allowed": false, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
+	}
+	if doc["confirmed"] == nil {
+		doc = Object{"schema": "contract-address-modify/v1", "ord": json.Number(ord), "request_id": requestID, "state": "confirmed", "attempted": true, "confirmed": true, "retry_allowed": false, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
+	}
 	bridge.writeJSON(w, 200, doc)
+}
+
+func (bridge *shippingFakeBridge) handleSubmissionPost(writer http.ResponseWriter, req *http.Request, ord string) {
+	bridge.handleContract(writer, req, ord)
 }
 
 func (bridge *shippingFakeBridge) handleCustomerList(writer http.ResponseWriter, req *http.Request, rawCustomer string) {
@@ -303,9 +313,6 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 		putCalls = bridge.putCalls
 		bridge.lastPutPath = req.URL.Path
 	} else {
-		if req.Method == http.MethodPost {
-			bridge.postCalls++
-		}
 		bridge.getCalls++
 		bridge.lastGetPath = req.URL.Path
 	}
@@ -360,6 +367,9 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 		return
 	}
 	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/shipping-address-submissions") {
+		bridge.mu.Lock()
+		bridge.postCalls++
+		bridge.mu.Unlock()
 		body, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
 		var decoded Object
 		if err != nil || Decode(body, &decoded) != nil {
@@ -412,9 +422,10 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 				if fail.ReadbackBad {
 					bridge.state.Fields.Recipient = shippingText("回读不一致")
 				}
-				bridge.submissions[id] = Object{"request_id": id, "ok": true, "state": "confirmed"}
+				bridge.submissions[id] = shippingSubmissionFixture(rawOrd, id, customerID, true)
+				bridge.submissionLedgerState = "confirmed"
 			} else {
-				bridge.submissions[id] = Object{"request_id": id, "ok": false, "state": "rejected", "error": Object{"code": code, "message": fail.Message}}
+				bridge.submissions[id] = Object{"schema": "contract-address-modify/v1", "ord": json.Number(rawOrd), "request_id": id, "state": "unknown", "attempted": true, "confirmed": false, "retry_allowed": false, "error_code": code, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
 			}
 			bridge.mu.Unlock()
 			if !fail.Commit {
@@ -426,7 +437,7 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 		}
 		if status == "pending" || status == "unknown" {
 			bridge.mu.Lock()
-			bridge.submissions[id] = Object{"request_id": id, "ok": false, "state": status}
+			bridge.submissions[id] = Object{"schema": "contract-address-modify/v1", "ord": json.Number(rawOrd), "request_id": id, "state": status, "attempted": true, "confirmed": false, "retry_allowed": false, "error_code": "upstream_uncertain", "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
 			bridge.mu.Unlock()
 			bridge.writeJSON(writer, 202, bridge.submissions[id])
 			return
@@ -434,9 +445,9 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 		desired := shippingFieldsFromAddress(entry)
 		bridge.mu.Lock()
 		bridge.state = shippingBridgeState{Present: true, Fields: desired}
-		bridge.submissions[id] = Object{"request_id": id, "ok": true, "state": "confirmed"}
+		bridge.submissions[id] = shippingSubmissionFixture(rawOrd, id, customerID, false)
 		bridge.mu.Unlock()
-		bridge.writeJSON(writer, 200, bridge.contractDocument(rawOrd, customerID, shippingBridgeState{Present: true, Fields: desired}))
+		bridge.writeJSON(writer, 200, bridge.submissions[id])
 		return
 	}
 	if req.Method != http.MethodPut {
@@ -560,6 +571,10 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 	_ = bridge.wait(req.Context(), delay)
 	_ = putCalls
 	bridge.writeJSON(writer, 200, bridge.contractDocument(rawOrd, customerID, shippingBridgeState{Present: true, Fields: desired}))
+}
+
+func shippingSubmissionFixture(ord, requestID, customerID string, replayed bool) Object {
+	return Object{"ok": true, "schema": "contract-address-modify/v1", "ord": json.Number(ord), "request_id": requestID, "customer_id": json.Number(customerID), "contract_version": "fixture-true", "address_revision": "fixture-revision", "state": "confirmed", "evidence": "upstream_save_receipt", "attempted": true, "replayed": replayed}
 }
 
 func (bridge *shippingFakeBridge) setState(state shippingBridgeState) {

@@ -61,8 +61,8 @@ func TestSelectedShippingAfterAttach(t *testing.T) {
 				}
 				return
 			}
-			if get != 2 || put != 1 {
-				t.Fatal("unexpected address attempts")
+			if get != 2 || put != 0 {
+				t.Fatalf("unexpected address attempts get=%d put=%d", get, put)
 			}
 			if mode == "unknown" {
 				if saves != 0 || view["shipping_after_add"] != "check_required" {
@@ -154,6 +154,9 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 	if name == "replace" || name == "replace-mixed-zero" {
 		env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFiveFields{Address: shippingText("旧地址")}})
 	}
+	if name == "timeout-committed" {
+		env.bridge.submissionLedgerState = "confirmed"
+	}
 	initial, err := call(owner, "GET", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -173,7 +176,7 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 		t.Fatalf("manual update: %v", err)
 	}
 	_, list, get, put, _ := env.bridge.counts()
-	if list != 2 || get < 3 || env.bridge.postCount() != 1 {
+	if list != 2 || put != 0 || env.bridge.postCount() != 1 {
 		t.Fatalf("list/get/put/post=%d/%d/%d/%d", list, get, put, env.bridge.postCount())
 	}
 	env = env.restart()

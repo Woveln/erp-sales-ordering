@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -97,9 +98,10 @@ type contractShippingRead struct {
 }
 
 type shippingCapabilities struct {
-	ContractRead bool
-	ReadEnabled  bool
-	WriteEnabled bool
+	ContractRead  bool
+	ReadEnabled   bool
+	WriteEnabled  bool
+	ModifyEnabled bool
 }
 
 type shippingBridgeError struct {
@@ -473,7 +475,10 @@ func (client *shippingClient) capabilities(ctx context.Context) (shippingCapabil
 		return shippingCapabilities{}, &shippingBridgeError{Kind: "unavailable", Code: "shipping_address_unavailable", HTTPStatus: status}
 	}
 	write = write && client.isolatedWriteProof != nil && shippingLoopbackBase(client.configuredBase()) && client.isolatedWriteProof(ctx, caps)
-	return shippingCapabilities{ReadEnabled: read, WriteEnabled: write, ContractRead: caps["contract_read_enabled"] == true}, nil
+	shipping := Obj(Obj(doc["capabilities"])["shipping"])
+	modifyWrite := shipping["modify_write"] == true
+	addressFeature := caps["address_modify_enabled"] == true
+	return shippingCapabilities{ReadEnabled: read, WriteEnabled: write, ContractRead: caps["contract_read_enabled"] == true, ModifyEnabled: modifyWrite && addressFeature}, nil
 }
 
 func (client *shippingClient) addresses(ctx context.Context, customerID string) ([]shippingAddressEntry, error) {
@@ -663,18 +668,19 @@ func (client *shippingClient) shippingSubmission(ctx context.Context, ord, reque
 		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
 	}
 	doc := wire.Parsed
-	if doc["request_id"] != requestID {
+	if doc["schema"] != "contract-address-modify/v1" || doc["ord"] == nil || fmt.Sprint(doc["ord"]) != ord || doc["request_id"] != requestID || doc["retry_allowed"] != false {
 		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
 	}
 	state, _ := doc["state"].(string)
 	switch state {
 	case "confirmed":
-		if doc["ok"] != true {
+		if doc["ok"] != true || doc["confirmed"] != true || doc["attempted"] != true && doc["attempted"] != false {
 			return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
 		}
-	case "rejected":
-		return nil, &shippingBridgeError{Kind: "rejected", Code: shippingErrorCode(wire.HTTP, doc), HTTPStatus: wire.HTTP}
-	case "pending", "unknown", "":
+	case "sending", "unknown":
+		if doc["confirmed"] != false {
+			return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+		}
 		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
 	default:
 		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
