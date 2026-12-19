@@ -83,7 +83,7 @@ v1.0.23 的动态 glibc 程序在旧 Podman/libseccomp 默认过滤下，未知�
 
 - 平台固定 `linux/amd64`；运行镜像基于固定 digest 的 Ubuntu 24.04，内含启用 CGO 的静态 musl Go 二进制（无动态解释器与动态库依赖，`-tags netgo`）、前端构建产物、静态根外的受控手册产物、`curl`、CA 证书和时区数据；Node、Go 工具链、musl 工具链、源码和构建缓存不进入运行镜像。正文/授权/原图位于 `/app/web/private/manual`，只按会话分发，详见[手册交付与缓存检查](help-manual-resources.md)。
 - 检查任务用固定 digest 的公开 Bridge 镜像提取 e2e 二进制，`scripts/ci.sh` 全门禁缺 Bridge 时失败，不跳过。
-- 检查任务依次运行 `container-smoke.sh` 与 `upgrade-smoke.sh`：验证 curl/CA、静态资源、`/api/health`、匿名访问 401、非 root（uid 10001）、数据卷可写且重启保留、缺必需配置时报错顺序；升级烟测逐条核对 1–25 迁移 SHA-384 与成功标记、`integrity_check`、`foreign_key_check`、序号 17、历史金额 2000 与快照运费 125、旧运费 125 归档到 `legacy_customer_product_freight`、新表初空、旧审计/手工记录 `unit_id IS NULL`、件 368 设 180 与包 369 设 11 后删除包价只保留件价 180、升级库重启回读，以及空库首次建表与重启（确认未误建 `/data/sales.sqlite`，实际文件为 `/data/data/sales.sqlite`）。`TestBundledSQLiteRuntimeContract` 另行核对 SQLite 3.55.0、`THREADSAFE=1`、JSON、外键、5000ms `busy_timeout`、事务回滚和锁竞争恢复。
+- 检查任务依次运行 `container-smoke.sh` 与 `upgrade-smoke.sh`：验证 curl/CA、静态资源、`/api/health`、匿名访问 401、非 root（uid 10001）、数据卷可写且重启保留、缺必需配置时报错顺序；升级烟测逐条核对 1–33 迁移 SHA-384 与成功标记、`integrity_check`、`foreign_key_check`、序号 17、历史金额 2000 与快照运费 125、旧运费 125 归档到 `legacy_customer_product_freight`、新表初空、旧审计/手工记录 `unit_id IS NULL`、件 368 设 180 与包 369 设 11 后删除包价只保留件价 180、升级库重启回读，以及空库首次建表与重启（确认未误建 `/data/sales.sqlite`，实际文件为 `/data/data/sales.sqlite`）。`TestBundledSQLiteRuntimeContract` 另行核对 SQLite 3.55.0、`THREADSAFE=1`、JSON、外键、5000ms `busy_timeout`、事务回滚和锁竞争恢复。
 - 推送前 `image` 任务校验检查任务上传的同一 `verified-image` 归档：先核对归档、镜像配置 ID、revision/version/base 标签、平台、用户、入口、镜像内外二进制 SHA-256、静态 ELF、buildinfo 与缺失构建工具链，再按原样推送，不重新构建。推送后核对 manifest digest 与 media type，按 digest 拉回并运行 `container-smoke.sh`；`mirror` 复用同一 digest 与 media type 复制到 ACR，任一仓库漂移即失败。
 - 镜像关闭 provenance 与 SBOM 附加清单：buildx 会额外挂 `application/vnd.oci.empty.v1+json` 引用清单，ACR 会拒收导致同步失败。
 - 镜像同步用 manifest 复制（`docker buildx imagetools create --prefer-index=false`）。不加 `--prefer-index=false` 时，单平台源 manifest 会被包成新 index，digest 随之改变；只有尝试按原格式复制并与源 digest 严格相等，交接的 digest 才可用。工作流内逐一比对 ACR 与 GHCR 的 digest，不一致即失败。
@@ -131,7 +131,7 @@ ENGINE=podman OLD_IMAGE=<已加载的旧正式镜像> \
 | 健康检查 | `GET /api/health` | 返回 `{"status":"ok"}`；容器 `HEALTHCHECK` 用自带 curl 读取 `/tmp/sales-port` 后请求本机实际端口 |
 | 运行用户 | 非 root，uid/gid 10001 | Ubuntu 内已创建 `app` 用户；数据卷需可写 |
 | 网络依赖 | `curl`、CA 与 Go `netgo` 解析器 | 访问 zhibang-bridge 的 HTTP/HTTPS 地址，镜像已内置 CA 与 curl 供探活/连接测试；业务进程为静态 musl ELF，不依赖 glibc 或动态加载器，DNS 走 Go 解析器 |
-| 数据库迁移 | 启动时自动执行 | 0001–0025 迁移与校验值内嵌在 Go 二进制中，无需挂载 `migrations/`；成功后在 `_sqlx_migrations` 记录版本与 SHA-384 |
+| 数据库迁移 | 启动时自动执行 | 0001–0033 迁移与校验值内嵌在 Go 二进制中，无需挂载 `migrations/`；成功后在 `_sqlx_migrations` 记录版本与 SHA-384 |
 | 字段映射 | 内嵌默认 `catalog-fields.json` | 需要覆盖时通过 `--catalog-fields` 或环境变量另行提供 |
 
 其余 `SALES_*`、`ZHIBANG_*` 变量见 [README.md](../README.md) 的环境变量表。生产必须提供 `SALES_ADMIN_PASSWORD_HASH`；智邦模式必须提供 `ZHIBANG_URL`，否则启动失败。

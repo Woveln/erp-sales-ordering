@@ -40,6 +40,13 @@ func TestManualShippingUpgrade(t *testing.T) {
 		if err != nil || row.rev != 0 || row.verified.Valid != (id == "verified" || id == "ambiguous") {
 			t.Fatalf("invalid migration %s: %v", id, err)
 		}
+		wantRequestID := ""
+		if id == "pending" {
+			wantRequestID = id
+		}
+		if row.requestID != wantRequestID {
+			t.Fatalf("%s request_id=%q, want %q", id, row.requestID, wantRequestID)
+		}
 	}
 }
 
