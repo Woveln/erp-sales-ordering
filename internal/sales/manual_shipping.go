@@ -146,7 +146,11 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		}
 		return nil
 	}
-	if !writable || !caps.ModifyEnabled {
+	// Automatic and manual submissions use the v2 submission ledger. The
+	// capability contract for this path is shipping.manual_write, which is
+	// already reflected in writable. ModifyEnabled describes the legacy
+	// direct PUT path and is absent on production Bridge v2.0.23.
+	if !writable {
 		return Conflict("当前合同收货地址仅可查看")
 	}
 	if automatic {

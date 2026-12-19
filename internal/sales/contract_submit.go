@@ -369,6 +369,11 @@ func (service *contractService) splitMappingsReady() bool {
 }
 
 func (service *contractService) capabilityProfileFor(ctx context.Context, intent FrozenIntent) ContractCapabilityProfile {
+	profile, _ := service.capabilityProfileAndShippingCapabilities(ctx, intent)
+	return profile
+}
+
+func (service *contractService) capabilityProfileAndShippingCapabilities(ctx context.Context, intent FrozenIntent) (ContractCapabilityProfile, *shippingCapabilities) {
 	profile := DefaultContractCapabilityProfile(intent.Instance)
 	profile.Legacy4637Present = service.legacy4637Ignored
 	profile.RequiredSplitMappingsReady = service.splitMappingsReady()
@@ -383,7 +388,7 @@ func (service *contractService) capabilityProfileFor(ctx context.Context, intent
 		}
 		profile.ProtectedReadMapping = intent.MappingVersion
 		profile.ShippingProtocolAvailable = true
-		return profile
+		return profile, nil
 	}
 	if service.simulatedCapabilities != nil {
 		sim := *service.simulatedCapabilities
@@ -391,7 +396,7 @@ func (service *contractService) capabilityProfileFor(ctx context.Context, intent
 		sim.ProtocolVersion = 2
 		sim.Legacy4637Present = service.legacy4637Ignored
 		sim.RequiredSplitMappingsReady = sim.RequiredSplitMappingsReady && service.splitMappingsReady()
-		return sim
+		return sim, nil
 	}
 	profile.AttributionMode = AttributionNone
 	if intent.CrossCheck {
@@ -404,12 +409,16 @@ func (service *contractService) capabilityProfileFor(ctx context.Context, intent
 	profile.UpstreamUniqueHTIDProof = service.allowsUpstreamUniqueHTID()
 	profile.ExclusiveDetailWriteProof = service.allowsDetailWrite()
 	profile.ExclusiveShippingWriteProof = service.allowsShippingWrite()
+	var shippingCaps *shippingCapabilities
 	if intent.Shipping.Selected && service.app != nil {
-		if caps, err := service.app.shippingClient().capabilities(ctx); err == nil && caps.ReadEnabled && caps.WriteEnabled {
+		if caps, err := service.app.shippingClient().capabilities(ctx); err == nil {
+			shippingCaps = &caps
+		}
+		if shippingCaps != nil && shippingCaps.ReadEnabled && shippingCaps.WriteEnabled {
 			profile.ShippingProtocolAvailable = true
 		}
 	}
-	return profile
+	return profile, shippingCaps
 }
 
 func freightTarget(line Object) bool {
@@ -783,7 +792,8 @@ func (service *contractService) preflightDirectCreate(ctx context.Context, user 
 		return err
 	}
 	if intent.Shipping.Selected {
-		if err = service.revalidateShippingBeforeAdd(ctx, snapshot, intent); err != nil {
+		_, caps := service.capabilityProfileAndShippingCapabilities(ctx, intent)
+		if err = service.revalidateShippingBeforeAdd(ctx, snapshot, intent, caps); err != nil {
 			return err
 		}
 	}
@@ -1385,6 +1395,12 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 	}
 
 	capProfile := service.capabilityProfileFor(ctx, intent)
+	var shippingCaps *shippingCapabilities
+	if prepared != nil {
+		capProfile, shippingCaps = prepared.profile, prepared.caps
+	} else {
+		capProfile, shippingCaps = service.capabilityProfileAndShippingCapabilities(ctx, intent)
+	}
 	preflight := EvaluateContractPreflight(capProfile, intent)
 	if !preflight.Allowed && (existingClaim == nil || existingClaim.SendAttempt == 0) {
 		return nil, FailCode(409, preflightErrorCode(preflight), preflight.Reason)
@@ -1394,7 +1410,7 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 			return nil, err
 		}
 		if intent.Shipping.Selected {
-			if err = service.revalidateShippingBeforeAdd(ctx, snapshot, intent); err != nil {
+			if err = service.revalidateShippingBeforeAdd(ctx, snapshot, intent, shippingCaps); err != nil {
 				return nil, err
 			}
 		}
@@ -1865,8 +1881,18 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 	progressAudit("attach", "verified")
 	if snapshot["after_add_shipping"] != nil {
 		if err := service.updateAttachedShipping(ctx, user, id, nil, true, Object{}); err != nil {
+			shippingFailure := Object{"order_id": id, "ord": remoteOrd, "stage": "after_add_shipping", "result": "check_required"}
+			var apiErr *APIError
+			if errors.As(err, &apiErr) {
+				shippingFailure["http_status"] = apiErr.Status
+				shippingFailure["error_code"] = apiErr.Code
+			} else {
+				shippingFailure["error_code"] = "internal_error"
+			}
+			Audit("contract.shipping_after_add", shippingFailure)
 			attachRes.Order["shipping_after_add"] = "check_required"
 		} else {
+			Audit("contract.shipping_after_add", Object{"order_id": id, "ord": remoteOrd, "stage": "after_add_shipping", "result": "verified"})
 			attachRes.Order["shipping_after_add"] = "verified"
 		}
 		var status string

@@ -145,6 +145,9 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 	env := newShippingTestEnv(t)
 	env.ship.isolatedWriteProof = nil
 	env.bridge.manualWrite = true
+	// Production Bridge v2 exposes the submission-ledger capability as
+	// manual_write and may omit the legacy modify_write flag.
+	env.bridge.modifyWrite = false
 	owner := shippingOwner()
 	input := shippingOrderInput(nil, "delivery")
 	if name == "replace-mixed-zero" {

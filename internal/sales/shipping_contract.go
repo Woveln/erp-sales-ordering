@@ -38,7 +38,7 @@ func shippingCapabilityError(err error) *APIError {
 	return FailCode(503, "shipping_address_unavailable", "暂时无法确认收货地址服务能力，请稍后重试或留空提交")
 }
 
-func (service *contractService) revalidateShippingBeforeAdd(ctx context.Context, snapshot Object, intent FrozenIntent) error {
+func (service *contractService) revalidateShippingBeforeAdd(ctx context.Context, snapshot Object, intent FrozenIntent, verifiedCaps *shippingCapabilities) error {
 	_, frozen, _, present, err := decodeFrozenShipping(snapshot)
 	if err != nil {
 		return err
@@ -54,9 +54,14 @@ func (service *contractService) revalidateShippingBeforeAdd(ctx context.Context,
 		return err
 	}
 	client := service.app.shippingClient()
-	caps, err := client.capabilities(ctx)
-	if err != nil {
-		return shippingCapabilityError(err)
+	caps := shippingCapabilities{}
+	if verifiedCaps == nil {
+		caps, err = client.capabilities(ctx)
+		if err != nil {
+			return shippingCapabilityError(err)
+		}
+	} else {
+		caps = *verifiedCaps
 	}
 	if !caps.ReadEnabled {
 		return FailCode(503, "shipping_address_unavailable", "收货地址服务暂不可用或尚未启用")
