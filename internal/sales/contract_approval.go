@@ -256,7 +256,8 @@ func shippingReportUnconfirmed(doc Object) bool {
 	if report == nil {
 		return true
 	}
-	if saved, present := report["saved"]; present && saved != true {
+	saved, present := report["saved"]
+	if !present || saved != true {
 		return true
 	}
 	raw, present := report["notes"]

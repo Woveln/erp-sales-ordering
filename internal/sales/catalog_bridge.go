@@ -240,7 +240,12 @@ func (source *catalogSource) call(ctx context.Context, method, path, token strin
 		data["http_status"] = status
 	}
 	if err != nil {
-		data["result"] = err.Error()
+		// Error text can contain upstream paths or response fragments; logs keep
+		// only a stable category and never echo the message/token/business data.
+		data["result"] = "error"
+		if ctx.Err() != nil || strings.Contains(strings.ToLower(err.Error()), "timeout") || strings.Contains(strings.ToLower(err.Error()), "超时") {
+			data["result"] = "timeout"
+		}
 	} else if code, ok := catalogInteger(doc["Code"]); ok {
 		data["erp_code"] = code
 	} else if code, ok := catalogInteger(Obj(doc["header"])["status"]); ok {

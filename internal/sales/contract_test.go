@@ -61,6 +61,9 @@ func TestContractDiscountedFormulaValues(t *testing.T) {
 		{"fraction", "3.333333", 100, 30},
 		{"half-cent", "0.005000", 1, 200},
 		{"zero", "0.000000", 0, 10},
+		// The six-decimal quotient alone can round the ERP's 4962 formula
+		// to the adjacent cent; choose a neighboring micro-unit when possible.
+		{"4962-boundary", "0.000500", 1, 2000},
 	}
 	for _, tc := range cases {
 		got, ok := contractDiscountedUnit(tc.total, tc.quantity)
@@ -79,6 +82,13 @@ func TestContractDiscountedFormulaValues(t *testing.T) {
 	}
 	if _, ok := contractDiscountedTotal(1, 1, 2); ok {
 		t.Fatal("negative net accepted")
+	}
+	if _, ok := contractDiscountedUnit(1, 2_000_000); ok {
+		t.Fatal("unrepresentable six-decimal unit amount accepted")
+	}
+	// Huge multiplication must not wrap around int64.
+	if _, ok := contractDiscountedTotal(int64(^uint64(0)>>1), 2, 0); ok {
+		t.Fatal("overflowed discounted total accepted")
 	}
 }
 
