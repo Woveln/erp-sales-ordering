@@ -114,10 +114,8 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 					next = old.confirmed()
 				}
 			}
-			if !current.Null && current.Fields.completed() && digest(current.Fields) == old.target {
+			if old.state == "pending" && !current.Null && current.Fields.completed() && digest(current.Fields) == old.target {
 				next = old.confirmed()
-			} else if next.state == "pending" && !current.Null && current.Fields.completed() {
-				next.state, next.conflict, next.drift = "conflict", true, true
 			}
 		} else {
 			next.drift = old.verified.Valid && old.verified.String != digest(current.Fields)
