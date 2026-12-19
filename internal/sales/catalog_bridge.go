@@ -229,21 +229,33 @@ func (source *catalogSource) call(ctx context.Context, method, path, token strin
 	}
 	started := time.Now()
 	status, doc, err := source.request(ctx, source.base, method, path, token, body)
-	if method == http.MethodPost && path != catalogRefresh && !strings.HasSuffix(path, "/detail-fields") {
-		endpoint, _, _ := strings.Cut(path, "?")
-		data := Object{"order_id": ctx.Value(auditOrderKey{}), "endpoint": endpoint, "http_status": nil, "erp_code": nil, "result": "received", "elapsed_ms": time.Since(started).Milliseconds()}
-		if status != 0 {
-			data["http_status"] = status
-		}
-		if err != nil {
-			data["result"] = err.Error()
-		} else if code, ok := catalogInteger(doc["Code"]); ok {
-			data["erp_code"] = code
-		} else if code, ok := catalogInteger(Obj(doc["header"])["status"]); ok {
-			data["erp_code"] = code
-		}
-		Audit("zhibang.response", data)
+	// Record every Bridge call, including GETs and detail-field writes.  The
+	// endpoint is reduced to its path (never query parameters or credentials),
+	// and the response body is deliberately excluded to avoid leaking business
+	// data.  This is the single instrumentation point for success, HTTP/business
+	// errors, timeouts, and transport failures.
+	endpoint, _, _ := strings.Cut(path, "?")
+	data := Object{"order_id": ctx.Value(auditOrderKey{}), "request_id": ctx.Value(auditRequestKey{}), "method": method, "endpoint": endpoint, "http_status": nil, "erp_code": nil, "result": "received", "elapsed_ms": time.Since(started).Milliseconds()}
+	if status != 0 {
+		data["http_status"] = status
 	}
+	if err != nil {
+		// Error text can contain upstream paths or response fragments; logs keep
+		// only a stable category and never echo the message/token/business data.
+		data["result"] = "error"
+		if ctx.Err() != nil || strings.Contains(strings.ToLower(err.Error()), "timeout") || strings.Contains(strings.ToLower(err.Error()), "超时") {
+			data["result"] = "timeout"
+		}
+	} else if code, ok := catalogInteger(doc["Code"]); ok {
+		data["erp_code"] = code
+	} else if code, ok := catalogInteger(Obj(doc["header"])["status"]); ok {
+		data["erp_code"] = code
+	} else if doc != nil && doc["ok"] == false {
+		data["result"] = "bridge_error"
+	} else {
+		data["result"] = "ok"
+	}
+	Audit("zhibang.response", data)
 	if source.current.Load() != source {
 		return status, nil, catalogChanged()
 	}

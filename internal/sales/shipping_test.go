@@ -65,9 +65,8 @@ type shippingPutFail struct {
 }
 
 type shippingFakeBridge struct {
-	manualWrite bool
-	t           *testing.T
-	server      *httptest.Server
+	t      *testing.T
+	server *httptest.Server
 
 	mu                    sync.Mutex
 	addresses             map[string][]shippingAddressEntry
@@ -88,12 +87,17 @@ type shippingFakeBridge struct {
 	listCalls             int
 	getCalls              int
 	putCalls              int
+	postCalls             int
+	manualWrite           bool
+	submissionLedgerState string
 	upstreamSubmits       int
 	lastListPath          string
 	lastGetPath           string
 	lastPutPath           string
 	lastPutBody           Object
 	lastContractReadCount int
+	submissions           map[string]Object
+	submissionState       string
 	getStatus             int
 	getCode               string
 	afterGet              func()
@@ -108,6 +112,7 @@ func newShippingFakeBridge(t *testing.T) *shippingFakeBridge {
 		t:                t,
 		addresses:        map[string][]shippingAddressEntry{"7": {shippingAddressFixture()}},
 		contractCustomer: "7",
+		submissions:      map[string]Object{},
 		readEnabled:      true,
 		writeEnabled:     true,
 	}
@@ -206,11 +211,20 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 		}
 		bridge.writeJSON(writer, 200, Object{
 			"ok": true, "service": "zhibang-bridge",
-			"features": Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write, "contract_read_enabled": true}},
+			"features":     Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write, "contract_read_enabled": true, "address_modify_enabled": true}},
+			"capabilities": Object{"shipping": Object{"modify_write": true}},
 		})
 		return
 	}
 	parts := strings.Split(strings.Trim(req.URL.Path, "/"), "/")
+	if len(parts) == 4 && parts[0] == "v1" && parts[1] == "contracts" && parts[3] == "shipping-address-submissions" && req.Method == http.MethodPost {
+		bridge.handleSubmissionPost(writer, req, parts[2])
+		return
+	}
+	if len(parts) == 5 && parts[0] == "v1" && parts[1] == "contracts" && parts[3] == "shipping-address-submissions" && req.Method == http.MethodGet {
+		bridge.handleSubmission(writer, req, parts[2], parts[4])
+		return
+	}
 	if len(parts) == 4 && parts[0] == "v1" && parts[1] == "customers" && parts[3] == "shipping-addresses" && req.Method == http.MethodGet {
 		bridge.handleCustomerList(writer, req, parts[2])
 		return
@@ -220,6 +234,31 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 		return
 	}
 	bridge.writeError(writer, 404, "not_found", "未知本地模拟路由")
+}
+
+func (bridge *shippingFakeBridge) handleSubmission(w http.ResponseWriter, req *http.Request, ord, requestID string) {
+	bridge.mu.Lock()
+	doc, ok := bridge.submissions[requestID]
+	ledgerState := bridge.submissionLedgerState
+	bridge.mu.Unlock()
+	if !ok {
+		bridge.writeError(w, 404, "not_found", "提交记录不存在")
+		return
+	}
+	if doc["state"] == "confirmed" && doc["confirmed"] == nil {
+		doc = Object{"ok": true, "schema": "contract-address-modify/v1", "ord": json.Number(ord), "request_id": requestID, "state": "confirmed", "attempted": true, "confirmed": true, "retry_allowed": false, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
+	}
+	if ledgerState != "" {
+		doc = Object{"schema": "contract-address-modify/v1", "ord": json.Number(ord), "request_id": requestID, "state": ledgerState, "attempted": true, "confirmed": ledgerState == "confirmed", "retry_allowed": false, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
+	}
+	if doc["confirmed"] == nil {
+		doc = Object{"schema": "contract-address-modify/v1", "ord": json.Number(ord), "request_id": requestID, "state": "confirmed", "attempted": true, "confirmed": true, "retry_allowed": false, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
+	}
+	bridge.writeJSON(w, 200, doc)
+}
+
+func (bridge *shippingFakeBridge) handleSubmissionPost(writer http.ResponseWriter, req *http.Request, ord string) {
+	bridge.handleContract(writer, req, ord)
 }
 
 func (bridge *shippingFakeBridge) handleCustomerList(writer http.ResponseWriter, req *http.Request, rawCustomer string) {
@@ -323,6 +362,95 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 		if afterGet != nil {
 			afterGet()
 		}
+		return
+	}
+	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/shipping-address-submissions") {
+		bridge.mu.Lock()
+		bridge.postCalls++
+		bridge.mu.Unlock()
+		body, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
+		var decoded Object
+		if err != nil || Decode(body, &decoded) != nil {
+			bridge.writeError(writer, 400, "bad_request", "请求无效")
+			return
+		}
+		id, _ := decoded["request_id"].(string)
+		selection := Obj(decoded["selection"])
+		if id == "" || len(decoded) != 6 || len(selection) != 2 {
+			bridge.writeError(writer, 400, "bad_request", "提交字段无效")
+			return
+		}
+		customerID, ok1 := shippingExactUintText(decoded["customer_id"])
+		addressID, ok2 := shippingOpaque(selection["address_id"])
+		version, ok3 := shippingOpaque(selection["expected_address_version"])
+		if !ok1 || !ok2 || !ok3 {
+			bridge.writeError(writer, 400, "bad_request", "提交字段无效")
+			return
+		}
+		bridge.mu.Lock()
+		entry, found := shippingAddressEntry{}, false
+		for _, candidate := range bridge.addresses[customerID] {
+			if candidate.AddressID == addressID {
+				entry, found = candidate, true
+				break
+			}
+		}
+		status := bridge.submissionState
+		if _, duplicate := bridge.submissions[id]; duplicate {
+			bridge.mu.Unlock()
+			bridge.writeError(writer, 409, "upstream_duplicate", "重复提交")
+			return
+		}
+		bridge.mu.Unlock()
+		if !found || entry.AddressVersion != version {
+			bridge.writeError(writer, 409, "address_changed", "来源地址版本已变化")
+			return
+		}
+		bridge.mu.Lock()
+		fail := bridge.putFail
+		bridge.mu.Unlock()
+		if fail != nil {
+			code := fail.Code
+			if code == "" {
+				code = "upstream_uncertain"
+			}
+			bridge.mu.Lock()
+			if fail.Commit {
+				bridge.state = shippingBridgeState{Present: true, Fields: shippingFieldsFromAddress(entry)}
+				if fail.ReadbackBad {
+					bridge.state.Fields.Recipient = shippingText("回读不一致")
+				}
+				bridge.submissions[id] = shippingSubmissionFixture(rawOrd, id, customerID, true)
+				bridge.submissionLedgerState = "confirmed"
+				if fail.ReadbackBad {
+					bridge.submissionLedgerState = "unknown"
+				}
+				bridge.submissions[id]["confirmed"] = true
+			} else {
+				bridge.submissions[id] = Object{"schema": "contract-address-modify/v1", "ord": json.Number(rawOrd), "request_id": id, "state": "unknown", "attempted": true, "confirmed": false, "retry_allowed": false, "error_code": code, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
+			}
+			bridge.mu.Unlock()
+			if !fail.Commit {
+				bridge.writeError(writer, fail.Status, code, fail.Message)
+				return
+			}
+			bridge.writeError(writer, fail.Status, code, fail.Message)
+			return
+		}
+		if status == "pending" || status == "unknown" {
+			bridge.mu.Lock()
+			bridge.submissions[id] = Object{"schema": "contract-address-modify/v1", "ord": json.Number(rawOrd), "request_id": id, "state": status, "attempted": true, "confirmed": false, "retry_allowed": false, "error_code": "upstream_uncertain", "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
+			bridge.mu.Unlock()
+			bridge.writeJSON(writer, 202, bridge.submissions[id])
+			return
+		}
+		desired := shippingFieldsFromAddress(entry)
+		bridge.mu.Lock()
+		bridge.state = shippingBridgeState{Present: true, Fields: desired}
+		bridge.upstreamSubmits++
+		bridge.submissions[id] = shippingSubmissionFixture(rawOrd, id, customerID, false)
+		bridge.mu.Unlock()
+		bridge.writeJSON(writer, 200, bridge.submissions[id])
 		return
 	}
 	if req.Method != http.MethodPut {
@@ -448,6 +576,10 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 	bridge.writeJSON(writer, 200, bridge.contractDocument(rawOrd, customerID, shippingBridgeState{Present: true, Fields: desired}))
 }
 
+func shippingSubmissionFixture(ord, requestID, customerID string, replayed bool) Object {
+	return Object{"ok": true, "schema": "contract-address-modify/v1", "ord": json.Number(ord), "request_id": requestID, "customer_id": json.Number(customerID), "contract_version": "fixture-true", "address_revision": "fixture-revision", "state": "confirmed", "evidence": "upstream_save_receipt", "attempted": true, "replayed": replayed}
+}
+
 func (bridge *shippingFakeBridge) setState(state shippingBridgeState) {
 	bridge.mu.Lock()
 	bridge.state = state
@@ -476,9 +608,15 @@ func (bridge *shippingFakeBridge) counts() (health, list, get, put, submits int)
 	return bridge.healthCalls, bridge.listCalls, bridge.getCalls, bridge.putCalls, bridge.upstreamSubmits
 }
 
+func (bridge *shippingFakeBridge) postCount() int {
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	return bridge.postCalls
+}
+
 func (bridge *shippingFakeBridge) resetCounts() {
 	bridge.mu.Lock()
-	bridge.healthCalls, bridge.listCalls, bridge.getCalls, bridge.putCalls, bridge.upstreamSubmits = 0, 0, 0, 0, 0
+	bridge.healthCalls, bridge.listCalls, bridge.getCalls, bridge.putCalls, bridge.postCalls, bridge.upstreamSubmits = 0, 0, 0, 0, 0, 0
 	bridge.lastPutBody = nil
 	bridge.mu.Unlock()
 }

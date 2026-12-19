@@ -44,7 +44,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 - CSV 与联合模板：独立运费 CSV 固定六列，单位必须唯一匹配具体销售单位；同客户、商品、单位重复报错。预检凭证绑定操作者、文件、覆盖选项、档案与当前规则版本，确认时重新解析并核对，任一变化整批拒绝。联合导入的运费坐标包含单位，同坐标同金额合并、不同金额报错，预检 `new_state` 含 `unit_id` 与 `unit_cents`。
 - 计价：试算按行实际 `unit_id` 精确查规则；无规则按 0，手填含显式 0 优先，不按换算率折算。正常行、自动搭赠和手工赠送使用各自实际单位；修改规则不回写旧快照，合同金额只含商品应收，快照 `freight_cents` 与合同运费参考一致。
 
-对应回归位于 `internal/sales/freight_sales_test.go`，并在 `policy_test.go`、`import_batch_test.go`、`integration_test.go` 中覆盖单条版本/同价回执、采纳、列表筛选、组合保存整批回滚、并发保存、直接 CSV 预检改动与旧库升级；`TestBundledSQLiteRuntimeContract` 核对静态 SQLite 版本、`THREADSAFE=1`、JSON、外键、`busy_timeout`、事务回滚与锁竞争恢复，`scripts/upgrade-smoke.mjs` 核对 1–25 迁移 SHA-384、完整性、历史单、旧运费归档、删包保件与重启。日常先跑 `go vet ./...`、`go test -race ./...`；完整静态 musl 非竞态、三层、镜像与运行时门禁使用 `scripts/ci.sh`、`scripts/go-image.sh`、`scripts/runtime-network-check.sh`、`scripts/runtime-compat.sh`。旧 Rust 冻结套件仅作离线对照；它不能覆盖 0025，也不能作为回退到 Rust 的依据。
+对应回归位于 `internal/sales/freight_sales_test.go`，并在 `policy_test.go`、`import_batch_test.go`、`integration_test.go` 中覆盖单条版本/同价回执、采纳、列表筛选、组合保存整批回滚、并发保存、直接 CSV 预检改动与旧库升级；`TestBundledSQLiteRuntimeContract` 核对静态 SQLite 版本、`THREADSAFE=1`、JSON、外键、`busy_timeout`、事务回滚与锁竞争恢复，`scripts/upgrade-smoke.mjs` 核对 1–33 迁移 SHA-384、完整性、历史单、旧运费归档、删包保件与重启。日常先跑 `go vet ./...`、`go test -race ./...`；完整静态 musl 非竞态、三层、镜像与运行时门禁使用 `scripts/ci.sh`、`scripts/go-image.sh`、`scripts/runtime-network-check.sh`、`scripts/runtime-compat.sh`。旧 Rust 冻结套件仅作离线对照；它不能覆盖 0025，也不能作为回退到 Rust 的依据。
 
 ## 对接约定
 
@@ -59,7 +59,7 @@ Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust �
 |E `report_`|RegisterReport，提供 (*App).Static(next http.Handler) http.Handler|报表、订单导出、月结、手册、静态 fallback 及其缓存。验证别名、日期和角色。手册路由由主干传入已登录身份，静态由主干转发原 URI。|
 |主干|RegisterCore|账号会话与 admin/members、试算、草稿、订单、sales-contracts、动作与退回重提、流水与事件、行错误和报价过期、权限裁剪、审计。|
 
-主干优先执行 CLI `hash-admin-password`、`-h`、`--help`。其余 CLI `--mode`、`--port`、`--bind`、`--db-path` 或 `--data-root`、`--web-dist`、`--catalog-fields`、`--zhibang-url`、`--admin-password-file`、`--insecure-http` 按 `src/launch.rs` 验证。复用 `migrations/0001` 至 `0025`、`_sqlx_migrations` SHA-384 和 `demo/seed.sql`，验证新建、旧库、重复启动、回退、异常历史。独立库、独立端口，禁止直连生产。
+主干优先执行 CLI `hash-admin-password`、`-h`、`--help`。其余 CLI `--mode`、`--port`、`--bind`、`--db-path` 或 `--data-root`、`--web-dist`、`--catalog-fields`、`--zhibang-url`、`--admin-password-file`、`--insecure-http` 按 `src/launch.rs` 验证。复用 `migrations/0001` 至 `0033`、`_sqlx_migrations` SHA-384 和 `demo/seed.sql`，验证新建、旧库、重复启动、回退、异常历史。独立库、独立端口，禁止直连生产。
 
 环境变量按组核对：主干 `SALES_CATALOG`、`SALES_DB_PATH`、`SALES_WEB_DIST`、`SALES_BIND`、`SALES_PORT`、`SALES_ADMIN_PASSWORD_HASH`、`SALES_COOKIE_SECURE`、`SALES_ORDER_NUMBER_PREFIX`。A `SALES_CATALOG_REBUILD_TIMEOUT_SECS`、`SALES_CATALOG_REFRESH_BACKOFF_SECS`、`ZHIBANG_URL`、`ZHIBANG_CATALOG_FIELDS`、`ZHIBANG_BRIDGE_TOKEN`。B `ZHIBANG_CONTRACT_LIST_FIELDS`、`ZHIBANG_CONTRACT_POLICY_FIELDS`、`ZHIBANG_CONTRACT_WRITE`、`ZHIBANG_SHIPMENT_FIELDS`、`ZHIBANG_SHIPMENT_SYNC_SECONDS`。E `SALES_MANUAL_ROOT`。
 

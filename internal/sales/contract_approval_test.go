@@ -143,6 +143,26 @@ func TestProtectedDaysEqual(t *testing.T) {
 	}
 }
 
+func TestShippingReportUnconfirmedNotes(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		doc  Object
+		want bool
+	}{
+		{"no report", Object{}, false},
+		{"empty notes", Object{"report": Object{"saved": true, "notes": []any{}}}, false},
+		{"missing saved", Object{"report": Object{"notes": []any{}}}, true},
+		{"notes present", Object{"report": Object{"saved": true, "notes": []any{"字段跳过"}}}, true},
+		{"invalid notes", Object{"report": Object{"saved": true, "notes": "bad"}}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := shippingReportUnconfirmed(test.doc); got != test.want {
+				t.Fatalf("shippingReportUnconfirmed() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestApprovalRestart(t *testing.T) {
 	mutations := map[string]func(Object){
 		"wrongOrd":     func(report Object) { report["ord"] = 123456 },

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 使用已验证镜像验证：合成 0024 升级到 0029、重启保留、历史数据、旧运费归档、
+# 使用已验证镜像验证：合成 0024 升级到 0033、重启保留、历史数据、旧运费归档、
 # 件价 180 / 包价 11 删除包价保留件价，以及空库首次迁移与重启。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -81,7 +81,7 @@ docker exec "$name-mock" test ! -e /data/sales.sqlite
 docker cp "$name:/data/data/sales.sqlite" "$dir/upgraded.sqlite"
 node scripts/upgrade-smoke.mjs verify "$dir/upgraded.sqlite"
 
-# 空库首次建表，再重启已升级到 0029 的同一数据卷。
+# 空库首次建表，再重启已升级到 0033 的同一数据卷。
 docker volume create "$name-empty" >/dev/null
 docker run -d --name "$empty_name" --network none -v "$name-empty:/data" \
   -e SALES_PORT=3083 -e TZ=Asia/Shanghai \

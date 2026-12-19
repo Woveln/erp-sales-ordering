@@ -30,7 +30,7 @@ func contractTestService(t *testing.T) *contractService {
 	if err := json.Unmarshal(raw, &write); err != nil {
 		t.Fatal(err)
 	}
-	write["detail_fields"] = map[string]any{"business_type": contractBusiness, "base_quantity": contractBase, "discount_policy": contractDiscount, "logistics_company": "!B__SysCusmf_4023", "warehouse": "Warehouse", "points": "Points", "freight_unit": "F1", "freight_total": "F2", "rebate_unit": "R1", "rebate_total": "R2", "freight_pay_mode": "FM"}
+	write["detail_fields"] = map[string]any{"business_type": contractBusiness, "base_quantity": contractBase, "discount_policy": contractDiscount, "logistics_company": "!B__SysCusmf_4023", "warehouse": "Warehouse", "points": "Points", "freight_unit": "F1", "freight_total": "F2", "rebate_unit": "R1", "rebate_total": "R2", "freight_pay_mode": "FM", "discounted_unit_price": "DUP", "discounted_total": "DT"}
 	encoded, _ := json.Marshal(write)
 	values["ZHIBANG_CONTRACT_WRITE"] = string(encoded)
 	service, err := contractConfigure(values, false)
@@ -50,6 +50,45 @@ func TestContractConfigureRejectsInvalidMappings(t *testing.T) {
 	}
 	if err := service.ValidateConfig(map[string]string{"ZHIBANG_SHIPMENT_SYNC_SECONDS": "59"}); err == nil {
 		t.Fatal("bad interval accepted")
+	}
+}
+
+func TestContractDiscountedFormulaValues(t *testing.T) {
+	cases := []struct {
+		name, want      string
+		total, quantity int64
+	}{
+		{"fraction", "3.333333", 100, 30},
+		{"half-cent", "0.005000", 1, 200},
+		{"zero", "0.000000", 0, 10},
+		// The six-decimal quotient alone can round the ERP's 4962 formula
+		// to the adjacent cent; choose a neighboring micro-unit when possible.
+		{"4962-boundary", "0.000500", 1, 2000},
+	}
+	for _, tc := range cases {
+		got, ok := contractDiscountedUnit(tc.total, tc.quantity)
+		if tc.quantity == 0 {
+			if ok {
+				t.Fatalf("%s accepted zero quantity", tc.name)
+			}
+			continue
+		}
+		if !ok || got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	if got, ok := contractDiscountedTotal(999, 3, 1); !ok || got != 2996 {
+		t.Fatalf("net total: %d %v", got, ok)
+	}
+	if _, ok := contractDiscountedTotal(1, 1, 2); ok {
+		t.Fatal("negative net accepted")
+	}
+	if _, ok := contractDiscountedUnit(1, 2_000_000); ok {
+		t.Fatal("unrepresentable six-decimal unit amount accepted")
+	}
+	// Huge multiplication must not wrap around int64.
+	if _, ok := contractDiscountedTotal(int64(^uint64(0)>>1), 2, 0); ok {
+		t.Fatal("overflowed discounted total accepted")
 	}
 }
 
@@ -93,7 +132,7 @@ func TestContractPayloadUnitsGiftsAndHeaders(t *testing.T) {
 	if items[1]["ProductCode"] != items[2]["ProductCode"] || items[2][contractBusiness] != "促销" {
 		t.Fatal("same-code lines collapsed")
 	}
-	for _, forbidden := range []string{contractDiscount, contractBase, "F1", "F2", "R1", "R2", "FM", "!B__SysCusmf_4023"} {
+	for _, forbidden := range []string{contractDiscount, contractBase, "F1", "F2", "R1", "R2", "FM", "DUP", "DT", "!B__SysCusmf_4023"} {
 		if _, ok := items[0][forbidden]; ok {
 			t.Fatalf("bridge key leaked into add: %s", forbidden)
 		}

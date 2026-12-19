@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -97,9 +98,10 @@ type contractShippingRead struct {
 }
 
 type shippingCapabilities struct {
-	ContractRead bool
-	ReadEnabled  bool
-	WriteEnabled bool
+	ContractRead  bool
+	ReadEnabled   bool
+	WriteEnabled  bool
+	ModifyEnabled bool
 }
 
 type shippingBridgeError struct {
@@ -473,7 +475,10 @@ func (client *shippingClient) capabilities(ctx context.Context) (shippingCapabil
 		return shippingCapabilities{}, &shippingBridgeError{Kind: "unavailable", Code: "shipping_address_unavailable", HTTPStatus: status}
 	}
 	write = write && client.isolatedWriteProof != nil && shippingLoopbackBase(client.configuredBase()) && client.isolatedWriteProof(ctx, caps)
-	return shippingCapabilities{ReadEnabled: read, WriteEnabled: write, ContractRead: caps["contract_read_enabled"] == true}, nil
+	shipping := Obj(Obj(doc["capabilities"])["shipping"])
+	modifyWrite := shipping["modify_write"] == true
+	addressFeature := caps["address_modify_enabled"] == true
+	return shippingCapabilities{ReadEnabled: read, WriteEnabled: write, ContractRead: caps["contract_read_enabled"] == true, ModifyEnabled: modifyWrite && addressFeature}, nil
 }
 
 func (client *shippingClient) addresses(ctx context.Context, customerID string) ([]shippingAddressEntry, error) {
@@ -650,6 +655,37 @@ func (client *shippingClient) contractShipping(ctx context.Context, ord, custome
 
 func shippingWriteBody(customerID, contractVersion string, selection shippingSelection) Object {
 	return Object{"customer_id": json.Number(customerID), "address_id": selection.AddressID, "expected_address_version": selection.AddressVersion, "expected_contract_version": contractVersion}
+}
+
+func shippingSubmissionBody(requestID, customerID, contractVersion, addressRevision string, replace bool, selection shippingSelection) Object {
+	return Object{"request_id": requestID, "customer_id": json.Number(customerID), "expected_contract_version": contractVersion, "expected_address_revision": addressRevision, "replace_existing": replace, "selection": Object{"address_id": selection.AddressID, "expected_address_version": selection.AddressVersion}}
+}
+
+func (client *shippingClient) shippingSubmission(ctx context.Context, ord, requestID string) (Object, error) {
+	path := "/v1/contracts/" + url.PathEscape(ord) + "/shipping-address-submissions/" + url.PathEscape(requestID)
+	wire, err := client.shippingEnvelope(ctx, ContractEndpointShippingWrite, http.MethodGet, path, ContractEnvelopeRequest{})
+	if err != nil || wire.HTTP != http.StatusOK || wire.Parsed == nil {
+		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+	}
+	doc := wire.Parsed
+	if doc["schema"] != "contract-address-modify/v1" || doc["ord"] == nil || fmt.Sprint(doc["ord"]) != ord || doc["request_id"] != requestID || doc["retry_allowed"] != false {
+		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+	}
+	state, _ := doc["state"].(string)
+	switch state {
+	case "confirmed":
+		if doc["ok"] != true && doc["ok"] != nil || doc["confirmed"] != true || doc["attempted"] != true && doc["attempted"] != false {
+			return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+		}
+	case "sending", "unknown":
+		if doc["confirmed"] != false {
+			return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+		}
+		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+	default:
+		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+	}
+	return doc, nil
 }
 
 func shippingWriteErrorKind(status int, code string) string {

@@ -61,8 +61,12 @@ func TestSelectedShippingAfterAttach(t *testing.T) {
 				}
 				return
 			}
-			if get != 2 || put != 1 {
-				t.Fatal("unexpected address attempts")
+			wantGets := 3 // Includes the address verification after the POST receipt.
+			if mode == "unknown" {
+				wantGets = 2
+			}
+			if get != wantGets || put != 0 {
+				t.Fatalf("unexpected address attempts get=%d put=%d", get, put)
 			}
 			if mode == "unknown" {
 				if saves != 0 || view["shipping_after_add"] != "check_required" {
@@ -154,6 +158,9 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 	if name == "replace" || name == "replace-mixed-zero" {
 		env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFiveFields{Address: shippingText("旧地址")}})
 	}
+	if name == "timeout-committed" {
+		env.bridge.submissionLedgerState = "confirmed"
+	}
 	initial, err := call(owner, "GET", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -173,8 +180,14 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 		t.Fatalf("manual update: %v", err)
 	}
 	_, list, get, put, _ := env.bridge.counts()
-	if list != 2 || get != 3 || put != 1 {
-		t.Fatalf("list/get/put=%d/%d/%d", list, get, put)
+	if list != 2 || put != 0 || env.bridge.postCount() != 1 {
+		t.Fatalf("list/get/put/post=%d/%d/%d/%d", list, get, put, env.bridge.postCount())
+	}
+	if status == 502 {
+		// A confirmed ledger must not verify a missing or mismatched address.
+		env.bridge.mu.Lock()
+		env.bridge.submissionLedgerState = "confirmed"
+		env.bridge.mu.Unlock()
 	}
 	env = env.restart()
 	checkStatus := func(want string) {
@@ -215,7 +228,7 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 	}
 	after, entries := shippingContractEvents(t, env, id)
 	_, _, _, writes, _ := env.bridge.counts()
-	if writes != 1 || len(shippingCatalogAdds(env)) != 1 || after != approvals || entries != rebates {
+	if writes != 0 || env.bridge.postCount() != 1 || len(shippingCatalogAdds(env)) != 1 || after != approvals || entries != rebates {
 		t.Fatal("unexpected repeated side effects")
 	}
 }
