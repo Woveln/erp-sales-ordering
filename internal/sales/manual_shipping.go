@@ -178,8 +178,7 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 	if !target.completed() || automatic && !shippingFiveEqual(target, frozen) {
 		return changed("客户地址已变化，请重新读取")
 	}
-	selection := shippingWriteBody(customer, current.ContractVersion, shippingSelection{input.AddressID, input.AddressVersion})
-	body := Object{"selection": selection, "expected_address_revision": current.AddressRevision, "replace_existing": *input.Replace}
+	body := shippingSubmissionBody(UUID(), customer, current.ContractVersion, current.AddressRevision, *input.Replace, shippingSelection{input.AddressID, input.AddressVersion})
 	raw, err := marshalContractRequestOnce(ContractEndpointShippingWrite, ContractEnvelopeRequest{Body: body})
 	if err != nil {
 		return err
@@ -192,9 +191,8 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		return err
 	}
 	if !shippingFiveEqual(current.Fields, target) {
-		writeWire, sendErr := client.shippingEnvelope(ctx, ContractEndpointShippingWrite, http.MethodPut, "/v1/contracts/"+ord+"/shipping-address/manual", ContractEnvelopeRequest{RawBody: raw})
+		writeWire, sendErr := client.shippingEnvelope(ctx, ContractEndpointShippingWrite, http.MethodPost, "/v1/contracts/"+ord+"/shipping-address-submissions", ContractEnvelopeRequest{RawBody: raw})
 		_, writeErr := interpretShippingWrite(writeWire, sendErr, ord, customer)
-		after, readErr := client.contractShippingRaw(ctx, ord, customer)
 		var failure *shippingBridgeError
 		if errors.As(writeErr, &failure) && failure.Kind == "conflict" {
 			failed := next
@@ -204,6 +202,15 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 			}
 			return Conflict("合同或地址已变化，请重新读取")
 		}
+		if _, receiptErr := client.shippingSubmission(ctx, ord, Str(body["request_id"])); receiptErr != nil {
+			failed := next
+			failed.state, failed.conflict = "pending", true
+			if err := app.advanceManual(ctx, id, next, failed); err != nil {
+				return err
+			}
+			return FailCode(502, "shipping_unverified", "收货地址提交结果待核，请只读取提交记录，不要重复提交")
+		}
+		after, readErr := client.contractShippingRaw(ctx, ord, customer)
 		if readErr != nil || after.Null || !shippingFiveEqual(after.Fields, target) {
 			return FailCode(502, "shipping_unverified", "未能确认修改结果，请只读取现址，不要重复提交")
 		}

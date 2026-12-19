@@ -652,6 +652,36 @@ func shippingWriteBody(customerID, contractVersion string, selection shippingSel
 	return Object{"customer_id": json.Number(customerID), "address_id": selection.AddressID, "expected_address_version": selection.AddressVersion, "expected_contract_version": contractVersion}
 }
 
+func shippingSubmissionBody(requestID, customerID, contractVersion, addressRevision string, replace bool, selection shippingSelection) Object {
+	return Object{"request_id": requestID, "customer_id": json.Number(customerID), "expected_contract_version": contractVersion, "expected_address_revision": addressRevision, "replace_existing": replace, "selection": Object{"address_id": selection.AddressID, "expected_address_version": selection.AddressVersion}}
+}
+
+func (client *shippingClient) shippingSubmission(ctx context.Context, ord, requestID string) (Object, error) {
+	path := "/v1/contracts/" + url.PathEscape(ord) + "/shipping-address-submissions/" + url.PathEscape(requestID)
+	wire, err := client.shippingEnvelope(ctx, ContractEndpointShippingWrite, http.MethodGet, path, ContractEnvelopeRequest{})
+	if err != nil || wire.HTTP != http.StatusOK || wire.Parsed == nil {
+		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+	}
+	doc := wire.Parsed
+	if doc["request_id"] != requestID {
+		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+	}
+	state, _ := doc["state"].(string)
+	switch state {
+	case "confirmed":
+		if doc["ok"] != true {
+			return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+		}
+	case "rejected":
+		return nil, &shippingBridgeError{Kind: "rejected", Code: shippingErrorCode(wire.HTTP, doc), HTTPStatus: wire.HTTP}
+	case "pending", "unknown", "":
+		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+	default:
+		return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+	}
+	return doc, nil
+}
+
 func shippingWriteErrorKind(status int, code string) string {
 	switch code {
 	case "address_changed":

@@ -6,6 +6,8 @@
 
 ## 1. 部署前准备
 
+合同收货地址写入使用 Bridge v2.0.19 的 `POST /v1/contracts/{ord}/shipping-address-submissions`。销售端为每次提交生成唯一 `request_id`，提交后通过 `GET /v1/contracts/{ord}/shipping-address-submissions/{request_id}` 对账。成功、明确拒绝和待核状态分别处理，未知结果保持待核并禁止自动重试。
+
 - 使用 GitHub 私有仓库指定的交付提交，在原生 Linux x86_64 构建机准备固定版本 Go（`.go-version`，当前 1.26.11）、musl 开发工具链（`scripts/toolchain.env`，当前 musl 1.2.4-2）、GCC（竞态测试用）、binutils（`readelf`）、Node.js（`.node-version`，当前 22.24.0）、npm、curl 及 SQLite 命令行；`go-sqlite3` 需要 CGO。生产容器使用固定 digest 的 Ubuntu 24.04 用户空间（CA、时区、curl 与 shell 运维能力），业务程序是静态 musl ELF，运行时不依赖 glibc；Node.js 和编译工具只装在构建机，不进入运行镜像。构建前运行 `scripts/check-toolchain.sh` 核对版本与 `libc.a` 摘要。
 - 确认部署主机能访问真实智邦实例。使用获授权的智邦账号验证每个岗位的客户和商品可见范围。智邦链路优先使用 HTTPS。智邦只提供 HTTP 时，将该链路留在受控内网。开单入口使用 HTTPS。
 - 向智邦管理员取得真实客户和产品列表响应中的 `source.table.cols[].id` 样本。需要核实商品实际成交价和单位，并确认合同明细如何接收单据票据类型。商品税率不从商品档案读取。模拟服务字段 ID 仅适用于模拟联调。
