@@ -89,6 +89,7 @@ type shippingFakeBridge struct {
 	putCalls              int
 	postCalls             int
 	manualWrite           bool
+	modifyWrite           bool
 	submissionLedgerState string
 	upstreamSubmits       int
 	lastListPath          string
@@ -115,6 +116,7 @@ func newShippingFakeBridge(t *testing.T) *shippingFakeBridge {
 		submissions:      map[string]Object{},
 		readEnabled:      true,
 		writeEnabled:     true,
+		modifyWrite:      true,
 	}
 	bridge.server = httptest.NewServer(http.HandlerFunc(bridge.serveHTTP))
 	t.Cleanup(bridge.server.Close)
@@ -192,7 +194,7 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 		bridge.mu.Lock()
 		bridge.healthCalls++
 		status, raw, delay := bridge.healthStatus, bridge.healthRaw, bridge.healthDelay
-		read, write := bridge.readEnabled, bridge.writeEnabled
+		read, write, modifyWrite := bridge.readEnabled, bridge.writeEnabled, bridge.modifyWrite
 		bridge.mu.Unlock()
 		if !bridge.wait(req.Context(), delay) {
 			return
@@ -212,7 +214,7 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 		bridge.writeJSON(writer, 200, Object{
 			"ok": true, "service": "zhibang-bridge",
 			"features":     Object{"shipping_addresses": Object{"read_enabled": read, "write_enabled": write, "contract_read_enabled": true, "address_modify_enabled": true}},
-			"capabilities": Object{"shipping": Object{"modify_write": true}},
+			"capabilities": Object{"shipping": Object{"modify_write": modifyWrite}},
 		})
 		return
 	}
@@ -1097,6 +1099,34 @@ func TestShippingLegacyDualFlagsReadOnly(t *testing.T) {
 		if _, _, get, put, submit := env.bridge.counts(); get != 0 || put != 0 || submit != 0 || len(shippingCatalogAdds(env)) != 0 {
 			t.Fatalf("unexpected contract operations %d %d %d", get, put, submit)
 		}
+	}
+}
+
+func TestShippingCapabilitySnapshotIsReusedDuringPreflight(t *testing.T) {
+	env := newShippingTestEnv(t)
+	env.contract.simulatedCapabilities = nil
+	input := shippingOrderInput(shippingSelectionFixture(), "delivery")
+	snapshot, err := env.app.calculate(t.Context(), shippingOwner(), input, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := Obj(snapshot["shipping_address"])
+	intent := FrozenIntent{Instance: "test", Shipping: ShippingTargetIntent{Selected: true, AddressID: Str(selection["address_id"]), AddressVersion: Str(selection["address_version"])}}
+	before, _, _, _, _ := env.bridge.counts()
+	profile, caps := env.contract.capabilityProfileAndShippingCapabilities(t.Context(), intent)
+	if !profile.ShippingProtocolAvailable || caps == nil || !caps.ReadEnabled || !caps.WriteEnabled {
+		t.Fatalf("fresh capability check was not preserved: profile=%+v caps=%+v", profile, caps)
+	}
+	afterCheck, _, _, _, _ := env.bridge.counts()
+	if afterCheck != before+1 {
+		t.Fatalf("expected one capability request, before=%d after=%d", before, afterCheck)
+	}
+	if err = env.contract.revalidateShippingBeforeAdd(t.Context(), snapshot, intent, caps); err != nil {
+		t.Fatal(err)
+	}
+	afterRevalidation, _, _, _, _ := env.bridge.counts()
+	if afterRevalidation != afterCheck {
+		t.Fatalf("shipping revalidation repeated the capability request, after_check=%d after_revalidation=%d", afterCheck, afterRevalidation)
 	}
 }
 

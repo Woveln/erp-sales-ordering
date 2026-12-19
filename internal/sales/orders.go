@@ -166,6 +166,8 @@ func existingOrder(ctx context.Context, db orderReader, id, body string, user Id
 type preparedDirect struct {
 	intent   FrozenIntent
 	request  ContractEnvelopeRequest
+	profile  ContractCapabilityProfile
+	caps     *shippingCapabilities
 	boundary LeaseBoundary
 }
 
@@ -216,7 +218,8 @@ func (app *App) prepareDirect(ctx context.Context, service *contractService, use
 		if err = verifyContractOrderAmountConsistency(order, snapshot, &intent); err != nil {
 			return nil, err
 		}
-		decision := EvaluateContractPreflight(service.capabilityProfileFor(ctx, intent), intent)
+		profile, caps := service.capabilityProfileAndShippingCapabilities(ctx, intent)
+		decision := EvaluateContractPreflight(profile, intent)
 		if !decision.Allowed {
 			return nil, FailCode(409, preflightErrorCode(decision), decision.Reason)
 		}
@@ -224,11 +227,11 @@ func (app *App) prepareDirect(ctx context.Context, service *contractService, use
 			return nil, err
 		}
 		if intent.Shipping.Selected {
-			if err = service.revalidateShippingBeforeAdd(ctx, snapshot, intent); err != nil {
+			if err = service.revalidateShippingBeforeAdd(ctx, snapshot, intent, caps); err != nil {
 				return nil, err
 			}
 		}
-		return &preparedDirect{intent: intent, request: request}, nil
+		return &preparedDirect{intent: intent, request: request, profile: profile, caps: caps}, nil
 	}
 	return nil, Conflict("今日订单编号已全部占用，请次日再试")
 }
@@ -367,7 +370,7 @@ func (app *App) createOrderAttempt(ctx context.Context, user Identity, input ord
 		if !service.originOK() {
 			return nil, Conflict("订单号或来源已变化，请重新提交")
 		}
-		profile := service.capabilityProfileFor(ctx, intent)
+		profile := prepared.profile
 		storeCtx := contractSubmitContext(ctx, user, intent, profile, EvaluateContractPreflight(profile, intent))
 		prepared.boundary, err = service.beginClaimTx(context.WithValue(storeCtx, preparedDirectKey{}, prepared), tx, user, intent, &intent.ReturnRevision)
 		if err != nil {
