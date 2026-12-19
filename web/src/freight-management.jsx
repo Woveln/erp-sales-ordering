@@ -138,7 +138,7 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
       setRevision(saved.revision); setAmount(formBaseline.current)
       guard?.changed()
       setRefresh(value => value + 1)
-      setNotice('运费规则已保存。')
+      setNotice('设置已保存')
     })
   }
 
@@ -245,10 +245,10 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
     </section>
     <section className="card">
       <div className="card-title"><h2>手动录入记录</h2>
-        <p className="muted">开单时按销售单位手填的每单位运费会记在这里，保留订单原值；设为正式规则时须按订单冻结换算确认折算后的每主单位金额，缺少冻结依据或折算非整分时由人工确认输入。每个订单只保留最近一次成功提交的手填值：退回重提会替换成最新值，取消手填会清空该订单的记录。</p></div>
+        <p className="muted">开单时手填的本行总运费会记在这里，保留订单原值；设为正式规则时须按订单冻结换算确认折算后的每主单位金额，缺少冻结依据或折算非整分时由人工确认输入。每个订单只保留最近一次成功提交的手填值：退回重提会替换成最新值，取消手填会清空该订单的记录。</p></div>
       <div className="table-scroll" role="region" aria-label="手动录入的运费记录" tabIndex={0}>
         <table><thead><tr><th scope="col">时间</th><th scope="col">订单号</th><th scope="col">客户</th>
-          <th scope="col">商品</th><th scope="col">下单销售单位</th><th scope="col" className="numeric">手填单价（元/销售单位）</th>
+          <th scope="col">商品</th><th scope="col">下单销售单位</th><th scope="col" className="numeric">手填运费（元）</th>
           <th scope="col">折算主单位运费</th>
           <th scope="col" className="numeric">数量</th><th scope="col">操作</th></tr></thead>
         <tbody>{!manualRecords.length && <tr><td colSpan={9} className="report-empty">
@@ -264,7 +264,7 @@ export function FreightManagement({ api, useResource, sessionFetch, initialFilte
             <td>{row.customer}</td>
             <td>{row.product}</td>
             <td>{freightUnitLabel(record)}</td>
-            <td className="numeric">{row.unitCents == null ? '—' : price(row.unitCents)}</td>
+            <td className="numeric">{row.totalCents != null ? <>{price(row.totalCents)}<small>本行合计</small></> : row.unitCents == null ? '—' : <>{price(row.unitCents)}<small>每销售单位</small></>}</td>
             <td>{adoptionText}</td>
             <td className="numeric">{row.quantity == null ? '—' : row.quantity}</td>
             <td><button className="text-button" type="button" disabled={busy || !canAdoptFreight(record)} onClick={() => adopt(record)}>设为规则</button></td>

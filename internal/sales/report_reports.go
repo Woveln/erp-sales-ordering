@@ -356,14 +356,14 @@ func reportMoney(cents int64) string {
 	return fmt.Sprintf("%d.%02d", cents/100, cents%100)
 }
 func reportWriteGifts(book *reportBook, rows []Object, month, dateLabel string) {
-	sheet := reportSheet{Name: "赠送明细", Caption: fmt.Sprintf("%s  |  当前筛选共 %d 条赠送明细", month, len(rows)), Headers: []string{dateLabel, "客户", "订单编号", "智邦合同号", "订单状态", "赠品编码", "赠品名称", "赠送数量", "单位", "正品编码", "关联正品", "赠送政策", "来源"}, Widths: []float64{15, 24, 45, 23, 14, 17, 24, 13, 10, 17, 24, 28, 14}, Filter: true}
+	sheet := reportSheet{Name: "赠送明细", Caption: fmt.Sprintf("%s  |  当前筛选共 %d 条赠送明细", month, len(rows)), Headers: []string{dateLabel, "客户", "订单编号", "智邦合同号", "订单状态", "赠品编码", "赠品名称", "赠送数量", "单位", "正品编码", "关联正品", "赠送政策", "来源", "业务类型"}, Widths: []float64{15, 24, 45, 23, 14, 17, 24, 13, 10, 17, 24, 28, 14, 16}, Filter: true}
 	for _, item := range rows {
 		line := Obj(item["line"])
 		day := Str(item["date"])
 		if len(day) > 10 {
 			day = day[:10]
 		}
-		sheet.text(day, Str(item["customer"]), Str(item["number"]), Str(item["zhibang_number"]), reportStateLabel(Str(item["state"])), Str(line["code"]), Str(line["name"]), "", Str(line["unit"]), Str(item["source_code"]), Str(item["source_name"]), Str(line["policy"]), reportGiftOrigin(line))
+		sheet.text(day, Str(item["customer"]), Str(item["number"]), Str(item["zhibang_number"]), reportStateLabel(Str(item["state"])), Str(line["code"]), Str(line["name"]), "", Str(line["unit"]), Str(item["source_code"]), Str(item["source_name"]), Str(line["policy"]), reportGiftOrigin(line), Str(line["business_type"]))
 		sheet.number(7, Int(line["quantity"]), false)
 		if date, err := time.Parse(time.DateOnly, day); err == nil && date.Year() >= 1900 {
 			serial := date.Unix()/86400 + 25569

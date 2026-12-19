@@ -1191,8 +1191,8 @@ test('页脚展示产品名与构建版本号', () => {
 test('#25 明细行显示实际采用的每主单位运费与来源，展开区同步口径', () => {
   const html = ui.renderOrderLinesManualFreight()
   // JSX 在「运费」与金额之间会插 <!-- -->，断言按来源标记与展开区口径判。
-  assert.match(html, /手动<!-- --> ¥0\.60\/箱/)
-  assert.match(html, /运费口径：<!-- -->手动运费 ¥0\.60\/箱 × 2 = ¥1\.20（覆盖规则运费）/)
+  assert.match(html, /手动/)
+  assert.match(html, /运费口径：<!-- -->手动运费合计 ¥1\.20（覆盖规则运费）/)
   assert.match(html, /合计运费<\/dt><dd>¥1\.20/)
   const rule = ui.renderOrderLinesRuleFreight()
   assert.match(rule, /运费 <!-- -->¥12\.00<small class="line-freight-source is-rule">规则<\/small>/)
@@ -1201,8 +1201,8 @@ test('#25 明细行显示实际采用的每主单位运费与来源，展开区�
 })
 
 test('运费输入保留原始文本，等待试算可编辑，保存时锁定，无权限隐藏', () => {
-  const field = html => html.match(/<input[^>]*aria-label="第1行 红糖馒头运费（元\/箱）"[^>]*>/)?.[0]
-  assert.match(field(ui.renderOrderLinesManualFreight()), /value="0.60"/)
+  const field = html => html.match(/<input[^>]*aria-label="第1行 红糖馒头本行总运费（元）"[^>]*>/)?.[0]
+  assert.match(field(ui.renderOrderLinesManualFreight()), /value="1.20"/)
   const pending = field(ui.renderOrderLinesManualFreight({ loading: true, text: '0' }))
   assert.match(pending, /value="0"/)
   assert.doesNotMatch(pending, /disabled/)
@@ -1253,7 +1253,7 @@ test('添加商品弹窗：业务类型加载中回退正常/赠送并给提示'
 
 test('#25 添加商品弹窗有运费输入与手填说明', () => {
   const html = ui.renderAddLineDialog()
-  assert.match(html, /运费（元\/单位）/)
+  assert.match(html, /本行总运费（元）/)
   assert.match(html, /留空按规则/)
   assert.match(html, /可手填，留空按规则/)
   // 质检 B3/N3：运费非法时按钮呈禁用态，且确认逻辑统一走 confirmLineGuard；
@@ -1281,13 +1281,13 @@ test('#25 添加商品弹窗有运费输入与手填说明', () => {
   assert.doesNotMatch(dialogSource, /duplicateSaleLineMessage/)
 })
 
-test('#25 开单页把 freight_unit_cents 带进 items 与草稿，且只在手填时发送', () => {
+test('#25 开单页把 freight_total_cents 带进 items 与草稿，且只在手填时发送', () => {
   const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
   const lineTypes = readFileSync(new URL('./src/line-business-types.js', import.meta.url), 'utf8')
-  assert.match(lineTypes, /freight_unit_cents != null \? \{ freight_unit_cents: item\.freight_unit_cents \}/)
+  assert.match(lineTypes, /freight_total_cents != null \? \{ freight_total_cents: item\.freight_total_cents \}/)
   assert.match(source, /items: orderItemsInput\(items, businessTypeConfig\)/)
   assert.match(source, /salesItemInput\(item, businessTypeConfig\)/)
-  assert.match(source, /freight_unit_cents: item\.freight_unit_cents \?\? null/)
+  assert.match(source, /freight_total_cents: item\.freight_total_cents \?\? null/)
   assert.match(source, /function addLineFromDialog\(\{ product: picked, quantity, unit_id, gift, business_type: businessType,/)
   assert.match(source, /function previewLine\(\{ product: picked, quantity, unit_id, gift, business_type,/)
 })

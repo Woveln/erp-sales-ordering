@@ -736,7 +736,7 @@ export function RebateCategoryDialog({
         starts_on: form.starts_on || null,
         ends_on: form.ends_on || null,
       })
-      onSaved(editingId ? '客户类别返利已更新' : '客户类别返利已保存')
+      onSaved('设置已保存')
     } catch (err) {
       setServerError(isPolicySchemaConflict(err) ? policySchemaConflictMessage(err) : err.message)
       setBusy(false)
@@ -1014,9 +1014,7 @@ export function RebateCustomerDialog({
     }
     try {
       await api('/admin/rebate-rules', body)
-      onSaved(editingId
-        ? '客户返利已更新'
-        : '客户返利已保存')
+      onSaved('设置已保存')
     } catch (err) {
       setServerError(isPolicySchemaConflict(err) ? policySchemaConflictMessage(err) : err.message)
       setBusy(false)
@@ -1741,7 +1739,7 @@ export function GiftAllDialog({
         ends_on: form.ends_on || null,
         tiers: giftSubmitTiers(form),
       })
-      onSaved(editingId ? '商品搭赠规则已更新' : '商品搭赠规则已保存')
+      onSaved('设置已保存')
     } catch (err) {
       setServerError(isPolicySchemaConflict(err) ? policySchemaConflictMessage(err) : err.message)
       setBusy(false)
@@ -2000,7 +1998,7 @@ export function GiftCustomerDialog({
         ends_on: form.ends_on || null,
         tiers: giftSubmitTiers(form),
       })
-      onSaved(editingId ? '客户商品搭赠已更新' : '客户商品搭赠已保存')
+      onSaved('设置已保存')
     } catch (err) {
       setServerError(isPolicySchemaConflict(err) ? policySchemaConflictMessage(err) : err.message)
       setBusy(false)

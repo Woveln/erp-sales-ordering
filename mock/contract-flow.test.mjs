@@ -1917,12 +1917,12 @@ test('existing manual gift and new item gift stay independent through copy', {
   assert.deepEqual(restored.items.map(item => item.row_key), ['item-gift', 'sale-3', 'legacy-gift-0'])
   assert.equal(restored.manual_terms, undefined)
   const restoredItem = restored.items.find(item => item.row_key === 'item-gift')
-  assert.equal(restoredItem.freight_unit_cents, 125)
+  assert.equal(restoredItem.freight_total_cents, 250)
   assert.equal(restoredItem.note, '赠品备注')
   const restoredLegacy = restored.items.find(item => item.row_key === 'legacy-gift-0')
   assert.equal(restoredLegacy.business_type, '促销')
   assert.equal(restoredLegacy.legacy_gift, true)
-  assert.equal(restoredLegacy.freight_unit_cents, undefined)
+  assert.equal(restoredLegacy.freight_total_cents, undefined)
   assert.equal(restoredLegacy.note, '')
 
   // 草稿保存同样收敛：旧 gifts 已展开成 items，manual_terms 不再带 gifts。
@@ -1952,7 +1952,7 @@ test('existing manual gift and new item gift stay independent through copy', {
   const restoredQuote = await api('/quote', restored)
   assert.deepEqual(restoredQuote.lines.filter(line => line.gift).map(line => line.quantity).sort(), [2, 2])
   const restoredItemGift = restoredQuote.lines.find(line => line.row_key === 'item-gift')
-  assert.equal(restoredItemGift.freight_unit_cents, 125)
+  assert.equal(restoredItemGift.freight_total_cents, 250)
   assert.equal(restoredItemGift.freight_cents, 250)
   assert.equal(restoredItemGift.note, '赠品备注')
   const restoredLegacyGift = restoredQuote.lines.find(line => line.row_key === 'legacy-gift-0')
@@ -1991,7 +1991,8 @@ test('existing manual gift and new item gift stay independent through copy', {
   assert.deepEqual(resubmittedSnapshot.lines.filter(line => line.gift).map(line => line.row_key).sort(),
     ['item-gift', 'legacy-gift-0'])
   const resubmittedItem = resubmittedSnapshot.lines.find(line => line.row_key === 'item-gift')
-  assert.equal(resubmittedItem.freight_unit_cents, 125)
+  assert.equal(resubmittedItem.freight_total_cents, 250)
+  assert.equal(resubmittedItem.freight_cents, 250)
   assert.equal(resubmittedItem.note, '赠品备注')
   assert.equal(resubmittedSnapshot.lines.find(line => line.row_key === 'legacy-gift-0')
     .business_type, '促销')

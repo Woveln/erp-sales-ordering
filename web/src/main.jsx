@@ -72,7 +72,7 @@ const findInvoiceOption = (options, name, rate) => {
   const matchingRate = options?.filter(option => option.rate === rate)
   const exact = matchingRate?.find(option => option.name === name.trim())
   if (exact) return exact
-  const normalized = name.trim().replaceAll('(', '（').replaceAll(')', '）').replaceAll('％', '%')
+  const normalized = name.trim().replace(/\(/g, '（').replace(/\)/g, '）').replace(/％/g, '%')
   const legacyName = ['增值税普通发票', '增值税专用发票'].includes(normalized)
     ? normalized + '（' + rate + '%）' : normalized
   const matches = matchingRate?.filter(option =>
@@ -794,7 +794,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       ...(normalizedDetails.length ? { gift_details: normalizedDetails } : {}),
     }
   }
-  // items[] 只在用户真的手填了每单位运费时才带 freight_unit_cents，留空按规则计算。
+  // items[] 只在用户真的手填了本行总运费时才带 freight_total_cents，留空按规则计算。
   // business_type 始终带上：正常行缺省「正常」，与试算/提交共用同一份入参。
   // 必须定义在 input() 之前：input() 在渲染期就会被调用，晚于它的 const 会触发 TDZ。
   const discount = parseOrderDiscount(header.discount_value, header.discount_mode)
@@ -967,14 +967,14 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   // 弹窗预览：把「当前明细 + 待加入的一行」按同一套入参试算，右侧只读展示后端返回的合同明细字段。
   // 新产生的赠品也留在 items[]（business_type=赠送），manual_terms 只保留旧手工搭赠与手改价。
   async function previewLine({ product: picked, quantity, unit_id, gift, business_type, price_cents,
-    freight_unit_cents, reason, warehouse = '', storage_location = '', outbound_method = '' }) {
+    freight_total_cents, reason, warehouse = '', storage_location = '', outbound_method = '' }) {
     if (!currentCustomer) throw new Error('请先选择订货客户')
     if (discount.error) throw new Error(discount.error)
     if (shippingBlockReason) throw new Error(shippingBlockReason)
     const id = Number(picked.id)
     const previewKey = newRowKey()
     const candidate = buildSalesLineCandidate({
-      product: picked, quantity, unit_id, gift, business_type, freight_unit_cents,
+      product: picked, quantity, unit_id, gift, business_type, freight_total_cents,
       warehouse, storage_location, outbound_method, row_key: previewKey,
     }, { canReadStaffOptions, ...businessTypeConfig })
     const nextItems = [...items, candidate]
@@ -1034,7 +1034,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     return preview
   }
   function addLineFromDialog({ product: picked, quantity, unit_id, gift, business_type: businessType,
-    price_cents, freight_unit_cents: freightUnitCents, baseline_cents: baselineCents, reason,
+    price_cents, freight_total_cents: freightTotalCents, baseline_cents: baselineCents, reason,
     warehouse = '', storage_location = '', outbound_method = '' }) {
     const id = Number(picked.id)
     // 手改价按弹窗给的「该行试算默认价」基准判定（方案命中即方案价），不再拿所选单位档案价当基准：
@@ -1043,7 +1043,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     const rowKey = newRowKey()
     const candidate = buildSalesLineCandidate({
       product: picked, quantity, unit_id, gift, business_type: businessType,
-      freight_unit_cents: freightUnitCents, warehouse, storage_location, outbound_method,
+      freight_total_cents: freightTotalCents, warehouse, storage_location, outbound_method,
       row_key: rowKey,
     }, { canReadStaffOptions, ...businessTypeConfig })
     const nextItems = [...items, candidate]
@@ -1235,7 +1235,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         freight_mode: freightMode || null,
         logistics_company: delivery ? logisticsCompany.trim() || null : null, remark,
           items: items.map(item => ({ ...salesItemInput(item, businessTypeConfig),
-            freight_unit_cents: item.freight_unit_cents ?? null,
+            freight_total_cents: item.freight_total_cents ?? null,
             name: item.product.name, code: item.product.code, unit: salesUnitName(item.product, item.unit_id) })),
         manual_terms: manualInput(),
       } }, 'PUT')
@@ -1256,7 +1256,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     // 同一商品可以同时有正常行和赠品行；按 row_key 定位，不能按 product_id 一次改多行。
     const patch = canReadStaffOptions
       ? rawPatch
-      : Object.fromEntries(Object.entries(rawPatch).filter(([key]) => !['freightText', 'freight_unit_cents', 'business_type', 'warehouse', 'storage_location', 'outbound_method'].includes(key)))
+      : Object.fromEntries(Object.entries(rawPatch).filter(([key]) => !['freightText', 'freight_total_cents', 'business_type', 'warehouse', 'storage_location', 'outbound_method'].includes(key)))
     if (Object.keys(patch).length === 0) return
     const target = items.find(item => item.row_key === rowKey)
     const nextItems = items.map(item => item.row_key === rowKey ? editSalesLine(item, patch, businessTypeConfig) : item)
@@ -1840,6 +1840,7 @@ function ReportPage({ page, onOpen, refreshKey, canExportMonthEnd, retryRevision
     { key: 'date', label: '下单日期', sortable: true, render: row => date(row.date) },
     { key: 'customer', label: '客户', sortable: true, render: row => row.customer },
     { key: 'product', label: '赠品', sortable: true, render: row => <><strong>{row.line.name}</strong><small>{row.line.code} · {giftOriginLabel(row.line)}</small></> },
+    { key: 'business_type', label: '业务类型', render: row => row.line.business_type || '—' },
     { key: 'quantity', label: '赠送数量', numeric: true, sortable: true, render: row => <>{row.line.quantity} {row.line.unit}</> },
     { key: 'source', label: '关联正品', sortable: true, render: row => <>{row.source_name || '—'}{row.source_code && <small>{row.source_code}</small>}</> },
     { key: 'policy', label: '赠送政策', sortable: true, render: row => row.line.policy ?? '—' },

@@ -56,7 +56,7 @@ function SpecificRules({ useResource, api, sessionFetch }) {
             max_uses: form.repeat && form.maxUses ? Number(form.maxUses) : null } : null,
         })
       }
-      setMessage(remove ? '已移除专属规则，使用默认规则。' : '规则已保存。')
+      setMessage(remove ? '已移除专属规则，使用默认规则。' : '设置已保存')
       rules.refresh()
     } catch (err) { setError(isPolicySchemaConflict(err) ? policySchemaConflictMessage(err) : err.message) }
     finally { setBusy(false) }

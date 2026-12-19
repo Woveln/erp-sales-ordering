@@ -558,20 +558,20 @@ test('#25 运费输入：两位小数校验，非负，超精度直接判无效'
   assert.equal(parseFreightInput('10000.01').invalid, true)
 })
 
-test('普通行按销售单位手填运费，显式零、清空、换单位和转赠送分别构造请求', () => {
+test('普通行手填本行总运费，显式零、清空、换单位和转赠送分别构造请求', () => {
   const product = { unit: '件', units: [{ unit_id: 368, name: '件' }, { unit_id: 369, name: '包' }] }
   const item = { product_id: 3, product, unit_id: 369, row_key: 'package', quantity: 2 }
-  const duplicate = { ...item, row_key: 'other', freight_unit_cents: 180 }
+  const duplicate = { ...item, row_key: 'other', freight_total_cents: 180 }
   assert.equal(salesUnitName(product, '369'), '包')
   const edited = editSalesLine(item, { freightText: '0.09' })
-  assert.deepEqual(orderItemsInput([edited, duplicate]).map(line => line.freight_unit_cents), [9, 180])
+  assert.deepEqual(orderItemsInput([edited, duplicate]).map(line => line.freight_total_cents), [9, 180])
   const zero = editSalesLine(edited, { freightText: '0' })
-  assert.equal(salesItemInput(zero).freight_unit_cents, 0)
-  assert.equal(editSalesLine(zero, { quantity: 4 }).freight_unit_cents, 0)
+  assert.equal(salesItemInput(zero).freight_total_cents, 0)
+  assert.equal(editSalesLine(zero, { quantity: 4 }).freight_total_cents, 0)
   for (const patch of [{ freightText: '' }, { unit_id: 368 }, { business_type: '赠送' }]) {
     const cleared = editSalesLine(edited, patch)
     assert.equal(cleared.freightText, '')
-    assert.equal('freight_unit_cents' in salesItemInput(cleared), false)
+    assert.equal('freight_total_cents' in salesItemInput(cleared), false)
     assert.equal('freightText' in salesItemInput(cleared), false)
   }
   assert.match(freightInputState({ ruleKnown: true, ruleSource: 'rule', ruleUnitCents: 180, unit: '包' }).hint, /¥1\.80\/包/)
@@ -597,7 +597,7 @@ test('#25 未命中规则给可手填提示，清空回落到规则值与 0', ()
   assert.equal(miss.overridden, false)
   assert.equal(miss.cents, 0)
   assert.equal(freightRequestValue(miss), undefined)
-  // 有规则时清空 = 回落到规则值，且不带 freight_unit_cents（没手填就不进请求）。
+  // 有规则时清空 = 回落到规则值，且不带 freight_total_cents（没手填就不进请求）。
   const empty = freightInputState({ ruleUnitCents: 120, ruleKnown: true, text: '' })
   assert.equal(empty.cents, 120)
   assert.equal(empty.overridden, false)
@@ -618,19 +618,19 @@ test('无规则的包行可手填 0.09 或 0，清空恢复 0；切到件不沿�
   assert.equal(nine.hasRule, false)
   assert.equal(nine.overridden, true)
   assert.equal(freightRequestValue(nine), 9)
-  assert.match(nine.hint, /没有运费规则.*¥0\.09\/包/)
-  assert.equal(salesItemInput(editSalesLine(item, { freightText: '0.09' })).freight_unit_cents, 9)
+  assert.match(nine.hint, /没有运费规则.*¥0\.09（本行合计）/)
+  assert.equal(salesItemInput(editSalesLine(item, { freightText: '0.09' })).freight_total_cents, 9)
   const zero = freightInputState({ ...noRule, text: '0' })
   assert.equal(zero.overridden, true)
   assert.equal(freightRequestValue(zero), 0)
-  assert.equal(salesItemInput(editSalesLine(item, { freightText: '0' })).freight_unit_cents, 0)
+  assert.equal(salesItemInput(editSalesLine(item, { freightText: '0' })).freight_total_cents, 0)
   const blank = freightInputState({ ...noRule, text: '' })
   assert.equal(blank.cents, 0)
   assert.equal(blank.overridden, false)
   assert.equal(freightRequestValue(blank), undefined)
   const switched = editSalesLine(editSalesLine(item, { freightText: '0.09' }), { unit_id: 368 })
   assert.equal(switched.freightText, '')
-  assert.equal('freight_unit_cents' in salesItemInput(switched), false)
+  assert.equal('freight_total_cents' in salesItemInput(switched), false)
   assert.equal(salesItemInput(switched).unit_id, 368)
 })
 
@@ -695,7 +695,7 @@ test('#25 N2 0 元规则算命中：提示按规则 ¥0.00，手填非 0 仍爆�
   // 手填 0 与规则一致，不报覆盖。
   const same = freightInputState({ ruleUnitCents: 0, ruleKnown: true, ruleSource: 'rule', text: '0' })
   assert.equal(same.conflict, false)
-  assert.equal(same.hint, '与规则一致 ¥0.00/单位')
+  assert.equal(same.hint, '与规则合计一致 ¥0.00')
   // 后端明确说没规则（source none）时，即使单价是 0 也还是「没有规则」。
   const none = freightInputState({ ruleUnitCents: 0, ruleKnown: true, ruleSource: 'none', text: '' })
   assert.equal(none.hasRule, false)
@@ -703,7 +703,7 @@ test('#25 N2 0 元规则算命中：提示按规则 ¥0.00，手填非 0 仍爆�
   assert.equal(none.hint, '该客户此商品没有运费规则，可手动填写')
 })
 
-test('#25 主单位规则行不虚构每销售单位单价，手填仍按销售单位覆盖', () => {
+test('#25 主单位规则行不虚构每销售单位单价，手填总额覆盖', () => {
   const blank = freightInputState({ ruleUnitCents: null, ruleTotalCents: 150,
     ruleKnown: true, ruleSource: 'rule', text: '', unit: '包' })
   assert.equal(blank.hasRule, true)
@@ -716,7 +716,7 @@ test('#25 主单位规则行不虚构每销售单位单价，手填仍按销售�
   assert.equal(override.hasRule, true)
   assert.equal(override.conflict, true)
   assert.equal(override.cents, 50)
-  assert.equal(override.hint, '已命中主单位运费规则（规则合计 ¥1.50），手动值 ¥0.50/包 将覆盖')
+  assert.equal(override.hint, '已命中主单位运费规则（规则合计 ¥1.50），手动值 ¥0.50（本行合计）将覆盖')
   assert.equal(freightRequestValue(override), 50)
   const zero = freightInputState({ ruleUnitCents: null, ruleTotalCents: 0,
     ruleKnown: true, ruleSource: 'rule', text: '0', unit: '包' })
@@ -727,36 +727,36 @@ test('#25 主单位规则行不虚构每销售单位单价，手填仍按销售�
   assert.equal(none.tone, 'none')
 })
 
-test('#25 行运费：手填保留每单位金额，规则行不把合同单价当手填单价', () => {
-  const manual = lineFreightOf({ freight_unit_cents: 60, freight_cents: 120, freight_source: 'manual' })
-  assert.deepEqual(manual, { unitCents: 60, totalCents: 120, source: 'manual' })
+test('#25 行运费：手填显示本行总额，规则行不把合同单价当手填单价', () => {
+  const manual = lineFreightOf({ freight_total_cents: 60, freight_cents: 120, freight_source: 'manual' })
+  assert.deepEqual(manual, { unitCents: null, totalCents: 120, source: 'manual' })
   assert.equal(freightSourceLabel(manual.source), '手动')
-  const rule = lineFreightOf({ freight_unit_cents: 120, freight_cents: 1200, freight_source: 'rule' })
+  const rule = lineFreightOf({ freight_total_cents: 120, freight_cents: 1200, freight_source: 'rule' })
   assert.deepEqual(rule, { unitCents: null, totalCents: 1200, source: 'rule' })
   assert.equal(freightSourceLabel(rule.source), '规则')
   const legacy = lineFreightOf({ contract_detail: { configured: true, freight_unit_cents: 120, freight_total_cents: 240 } })
   assert.deepEqual(legacy, { unitCents: null, totalCents: 240, source: 'rule' })
   assert.deepEqual(lineFreightOf(null), { unitCents: null, totalCents: null, source: 'none' })
-  assert.equal(freightLineText(manual, 2), '手动运费 ¥0.60/单位 × 2 = ¥1.20（覆盖规则运费）')
+  assert.equal(freightLineText(manual, 2), '手动运费合计 ¥1.20（覆盖规则运费）')
   assert.equal(freightLineText(rule, 10), '规则运费合计 ¥12.00（按商品主单位精确换算数量）')
   assert.equal(freightLineText(null, 10), '')
   const restored = restoredSalesItems([
-    { product_id: 1, quantity: 10, unit_id: 369, freight_source: 'rule', freight_unit_cents: 15, row_key: 'r-1' },
-    { product_id: 2, quantity: 10, unit_id: 369, freight_source: 'manual', freight_unit_cents: 5, row_key: 'r-2' },
+    { product_id: 1, quantity: 10, unit_id: 369, freight_source: 'rule', freight_total_cents: 15, row_key: 'r-1' },
+    { product_id: 2, quantity: 10, unit_id: 369, freight_source: 'manual', freight_total_cents: 5, row_key: 'r-2' },
     { product_id: 1, quantity: 1, unit_id: 368, gift: true, business_type: '促销', line_origin: 'rule_gift', row_key: 'gift-1-s2' },
   ])
   assert.equal(restored.length, 2)
-  assert.equal(restored[0].freight_unit_cents, null)
-  assert.equal(restored[1].freight_unit_cents, 5)
+  assert.equal(restored[0].freight_total_cents, null)
+  assert.equal(restored[1].freight_total_cents, 5)
   // 规则命中或返利命中的普通销售行要保留；自动搭赠（含拆分促销段）不回到 items。
   const mixed = restoredSalesItems([
-    { product_id: 1, quantity: 10, unit_id: 369, freight_source: 'rule', freight_unit_cents: 15,
+    { product_id: 1, quantity: 10, unit_id: 369, freight_source: 'rule', freight_total_cents: 15,
       rule_source: 'customer_product', row_key: 'sale-1' },
     { product_id: 1, quantity: 1, unit_id: 368, gift: true, business_type: '促销',
       line_origin: 'rule_gift', rule_source: 'customer_product', row_key: 'gift-1-s1' },
   ])
   assert.deepEqual(mixed.map(item => item.row_key), ['sale-1'])
-  assert.equal(mixed[0].freight_unit_cents, null)
+  assert.equal(mixed[0].freight_total_cents, null)
 })
 
 test('混仓/混货位合量赠品归属：规整、至少一项、覆盖与提交阻断', () => {
@@ -885,13 +885,13 @@ test('切换到「促销」后请求体 items[] 带 business_type:促销', () =>
   assert.equal(input.unit_id, 9)
   assert.equal(input.note, '备注')
   assert.equal(input.points, 3)
-  assert.equal('freight_unit_cents' in input, false)
+  assert.equal('freight_total_cents' in input, false)
   // 已选业务类型随 JSON 请求体一起发送（报价与提交共用同一份入参）。
   assert.equal(JSON.parse(JSON.stringify(input)).business_type, '促销')
   // 没有显式选择时正常行按「正常」提交。
   assert.equal(salesItemInput({ product_id: 7, quantity: 1 }).business_type, '正常')
   // 手填运费只在有值时出现。
-  assert.equal(salesItemInput({ product_id: 7, quantity: 1, freight_unit_cents: 60 }).freight_unit_cents, 60)
+  assert.equal(salesItemInput({ product_id: 7, quantity: 1, freight_total_cents: 60 }).freight_total_cents, 60)
 })
 
 test('草稿/复制订单恢复的行值随试算与提交入参带上', () => {
@@ -929,7 +929,7 @@ test('草稿恢复与退回重提的行值进入试算/提交 items[]', () => {
   assert.equal(legacyExpanded[1].row_key, 'legacy-gift-0')
   // 旧快照没有 row_key 的 items 赠品仍要恢复；旧 manual_terms.gifts 对应的行不重复恢复。
   const legacyItemGift = { product_id: 2, quantity: 3, gift: true, rule_source: 'manual',
-    business_type: '赠送', unit_id: 7, freight_unit_cents: 125, policy: '0 元搭赠' }
+    business_type: '赠送', unit_id: 7, freight_total_cents: 125, policy: '0 元搭赠' }
   const savedManualGift = { product_id: 3, quantity: 1, gift: true, rule_source: 'manual',
     business_type: '赠送' }
   const expandedLegacy = restoredSalesItems([legacyItemGift, savedManualGift],
@@ -957,7 +957,7 @@ test('草稿恢复与退回重提的行值进入试算/提交 items[]', () => {
 test('旧 gifts 单向展开：同商品同数量的 items 赠品运费和备注不丢', () => {
   // 复审完整快照：items 赠品 2 箱（手填运费 125、备注）与同商品同数量旧 gift 并存。
   const itemGift = { product_id: 1, quantity: 2, gift: true, row_key: 'item-gift',
-    business_type: '赠送', unit_id: 7, freight_unit_cents: 125, freight_cents: 250,
+    business_type: '赠送', unit_id: 7, freight_total_cents: 125, freight_cents: 250,
     note: '赠品备注', rule_source: 'manual', policy: '0 元搭赠' }
   // 旧快照里 manual_terms.gifts 同时序列化出的行：没有 row_key、没有运费和备注。
   const serializedGift = { product_id: 1, quantity: 2, gift: true, business_type: '赠送',
@@ -967,12 +967,12 @@ test('旧 gifts 单向展开：同商品同数量的 items 赠品运费和备注
   assert.equal(restored.length, 2)
   const kept = restored.find(item => item.row_key === 'item-gift')
   const expanded = restored.find(item => item.row_key === 'legacy-gift-0')
-  assert.equal(kept.freight_unit_cents, 125)
+  assert.equal(kept.freight_total_cents, 125)
   assert.equal(kept.note, '赠品备注')
   assert.equal(expanded.from_legacy_gift, true)
   assert.equal(expanded.legacy_gift, true)
   assert.equal(expanded.policy, '手工搭赠')
-  assert.equal(expanded.freight_unit_cents, null)
+  assert.equal(expanded.freight_total_cents, null)
   assert.equal(expanded.note, '')
   const submitted = salesItemInput(expanded)
   assert.equal(submitted.business_type, '赠送')
@@ -984,7 +984,7 @@ test('旧 gifts 单向展开：同商品同数量的 items 赠品运费和备注
     { ...serializedGift, line_origin: 'manual_gift' },
   ], manual)
   assert.deepEqual(withOrigin.map(item => item.row_key), ['item-gift', 'legacy-gift-0'])
-  assert.equal(withOrigin[0].freight_unit_cents, 125)
+  assert.equal(withOrigin[0].freight_total_cents, 125)
   assert.equal(withOrigin[0].note, '赠品备注')
 })
 
@@ -1215,9 +1215,9 @@ test('物流公司：自提不提交，送货提交去空白后的名称', () =>
 test('双仓原行 warehouse/storage_location/outbound_method 在草稿/复制/退回、报价与提交全程保留，且不复制系统赠品', () => {
   const snapshotLines = [
     { product_id: 12, quantity: 5, unit_id: 7, row_key: 'A', warehouse: ' 成品仓 ', storage_location: ' A-01 ',
-      outbound_method: ' 整箱 ', business_type: '正常', freight_source: 'manual', freight_unit_cents: 85 },
+      outbound_method: ' 整箱 ', business_type: '正常', freight_source: 'manual', freight_total_cents: 85 },
     { product_id: 12, quantity: 5, unit_id: 8, row_key: 'B', warehouse: '原料仓', storage_location: 'B-02',
-      outbound_method: '拆零', business_type: '正常', freight_source: 'manual', freight_unit_cents: 0 },
+      outbound_method: '拆零', business_type: '正常', freight_source: 'manual', freight_total_cents: 0 },
     { product_id: 12, quantity: 2, unit_id: 7, row_key: 'explicit-gift', gift: true, line_origin: 'items',
       rule_source: 'manual', business_type: '赠送', warehouse: '赠品仓', storage_location: 'G-1', outbound_method: '自提' },
     // 系统自动赠品（含拆分段与仅带 source_row_keys/requires_gift_assignment 的快照）绝不复制到 items。
@@ -1332,8 +1332,8 @@ test('手填运费后改数量不显示旧规则合计，覆盖 0、清空与切
   assert.equal(qty2Manual0.hasRule, true)
   assert.equal(freightRequestValue(qty2Manual0), 0)
   assert.doesNotMatch(qty2Manual0.hint, /1\.80/)
-  assert.match(qty2Manual0.hint, /已命中主单位运费规则，手动值 ¥0\.00\/包 将覆盖/)
-  // 改数量后清空手填：在最新试算回来前也不展示旧合计，且请求不再发送 freight_unit_cents。
+  assert.match(qty2Manual0.hint, /已命中主单位运费规则，手动值 ¥0\.00（本行合计）将覆盖/)
+  // 改数量后清空手填：在最新试算回来前也不展示旧合计，且请求不再发送 freight_total_cents。
   const qty2Cleared = freightInputState({
     ruleUnitCents: null, ruleTotalCents: 180, ruleTotalQuantity: 1, quantity: 2,
     ruleKnown: true, ruleSource: 'rule', text: '', unit: '包',
@@ -1348,11 +1348,11 @@ test('手填运费后改数量不显示旧规则合计，覆盖 0、清空与切
     ruleKnown: true, ruleSource: 'rule', text: '', unit: '包',
   })
   assert.match(qty2Fresh.hint, /本行合计 ¥3\.60/)
-  // 切单位清空手填并省略 freight_unit_cents。
-  const switched = editSalesLine({ product_id: 12, unit_id: 7, freightText: '0', freight_unit_cents: 0 }, { unit_id: 8 })
+  // 切单位清空手填并省略 freight_total_cents。
+  const switched = editSalesLine({ product_id: 12, unit_id: 7, freightText: '0', freight_total_cents: 0 }, { unit_id: 8 })
   assert.equal(switched.freightText, '')
-  assert.equal(switched.freight_unit_cents, null)
-  assert.equal('freight_unit_cents' in salesItemInput(switched), false)
+  assert.equal(switched.freight_total_cents, null)
+  assert.equal('freight_total_cents' in salesItemInput(switched), false)
 })
 
 test('gift_details 与出库字段统一按 100 Unicode 码点校验，覆盖 100/101、中文、控制字符与恢复旧值，不静默截断', () => {
@@ -1425,9 +1425,9 @@ test('gift_details 与出库字段统一按 100 Unicode 码点校验，覆盖 10
 test('客户模式恢复仅保留实购行与原出库信息，排除各类赠品并清除员工手填运费与业务覆盖', () => {
   const lines = [
     { product_id: 1, name: '餐盒 A', quantity: 5, unit_id: 1, row_key: 'r1', business_type: '促销',
-      freight_source: 'manual', freight_unit_cents: 0, warehouse: 'A仓', storage_location: 'A1', outbound_method: '整箱', note: '急发', points: 3 },
+      freight_source: 'manual', freight_total_cents: 0, warehouse: 'A仓', storage_location: 'A1', outbound_method: '整箱', note: '急发', points: 3 },
     { product_id: 1, name: '餐盒 A', quantity: 5, unit_id: 1, row_key: 'r2', business_type: '正常',
-      freight_source: 'manual', freight_unit_cents: 150, warehouse: 'B仓', storage_location: '', outbound_method: '', note: '', points: 0 },
+      freight_source: 'manual', freight_total_cents: 150, warehouse: 'B仓', storage_location: '', outbound_method: '', note: '', points: 0 },
     { product_id: 2, name: '纸杯 B', quantity: 1, unit_id: 2, row_key: 'auto-gift-1', gift: true,
       line_origin: 'rule_gift', business_type: '促销', price_cents: 0, note: '搭赠', warehouse: 'D仓' },
     { product_id: 3, name: '手工赠品', quantity: 1, unit_id: 3, row_key: 'g-manual', gift: true,
@@ -1446,19 +1446,19 @@ test('客户模式恢复仅保留实购行与原出库信息，排除各类赠�
     product_id: item.product_id,
     row_key: item.row_key,
     business_type: item.business_type,
-    freight_unit_cents: item.freight_unit_cents,
+    freight_total_cents: item.freight_total_cents,
     warehouse: item.warehouse,
     storage_location: item.storage_location,
     outbound_method: item.outbound_method,
     note: item.note,
     points: item.points,
   })), [
-    { product_id: 1, row_key: 'r1', business_type: '正常', freight_unit_cents: null, warehouse: 'A仓', storage_location: 'A1', outbound_method: '整箱', note: '急发', points: 3 },
-    { product_id: 1, row_key: 'r2', business_type: '正常', freight_unit_cents: null, warehouse: 'B仓', storage_location: '', outbound_method: '', note: '', points: 0 },
+    { product_id: 1, row_key: 'r1', business_type: '正常', freight_total_cents: null, warehouse: 'A仓', storage_location: 'A1', outbound_method: '整箱', note: '急发', points: 3 },
+    { product_id: 1, row_key: 'r2', business_type: '正常', freight_total_cents: null, warehouse: 'B仓', storage_location: '', outbound_method: '', note: '', points: 0 },
   ])
-  // 请求序列化绝不携带 freight_unit_cents（含 0）。
+  // 请求序列化绝不携带 freight_total_cents（含 0）。
   const payload = orderItemsInput(restored)
-  assert.equal(payload.every(item => !('freight_unit_cents' in item)), true)
+  assert.equal(payload.every(item => !('freight_total_cents' in item)), true)
   assert.equal(hasPreservedOutboundInfo(restored), true)
   assert.equal(formatLineOutboundSummary(restored[0]), '仓库 A仓 · 库位 A1 · 出库方式 整箱')
 })
@@ -1507,7 +1507,7 @@ test('退回订单权限外手工成交条件检测覆盖手工价、手填运�
     lines: [{ product_id: 1, price_source: 'manual', freight_source: 'rule', gift: false }],
   }, { canReadStaffOptions: false, canManual: false }), true)
   assert.equal(hasOutOfPrivilegeReturnedConditions({
-    lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'manual', freight_unit_cents: 0, gift: false }],
+    lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'manual', freight_total_cents: 0, gift: false }],
   }, { canReadStaffOptions: false, canManual: false }), true)
   assert.equal(hasOutOfPrivilegeReturnedConditions({
     lines: [{ product_id: 2, gift: true, line_origin: 'items', price_cents: 0 }],
@@ -1664,8 +1664,8 @@ test('P1 表驱动：isReturnedPrivilegeBlocked 优先认顶层布尔，缺失�
     ['manual_terms.prices 行键', { manual_terms: { prices: [{ row_key: 'r1', product_id: 1, price_cents: 800 }], gifts: [] }, lines: [] }, {}, true],
     ['manual_terms.prices 旧商品键', { manual_terms: { prices: [{ product_id: 1, price_cents: 800 }], gifts: [] }, lines: [] }, {}, true],
     ['manual_terms.gifts 旧手赠', { manual_terms: { prices: [], gifts: [{ product_id: 2, quantity: 1 }] }, lines: [] }, {}, true],
-    ['手填运费 0', { lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'manual', freight_unit_cents: 0, gift: false }] }, {}, true],
-    ['手填正运费', { lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'manual', freight_unit_cents: 150, gift: false }] }, {}, true],
+    ['手填运费 0', { lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'manual', freight_total_cents: 0, gift: false }] }, {}, true],
+    ['手填正运费', { lines: [{ product_id: 1, price_source: 'scheme', freight_source: 'manual', freight_total_cents: 150, gift: false }] }, {}, true],
     ['items 新手赠', { lines: [{ product_id: 2, gift: true, line_origin: 'items', price_cents: 0 }] }, {}, true],
     ['manual_gift 标记', { lines: [{ product_id: 2, gift: true, line_origin: 'manual_gift', price_cents: 0 }] }, {}, true],
     ['legacy_gift 标记', { lines: [{ product_id: 2, gift: true, legacy_gift: true, price_cents: 0 }] }, {}, true],
@@ -1798,10 +1798,19 @@ test('P2 表驱动：默认与自定义 normal_business_type / gift_business_typ
   }
 
   // 自定义 giftBusinessType 下 editSalesLine 和 manualPriceForGiftSwitch 也识别「赠品」。
-  const edited = editSalesLine({ product_id: 12, row_key: 'r1', unit_id: 10, freightText: '2.00', freight_unit_cents: 200 }, { business_type: '赠品' }, custom)
+  const edited = editSalesLine({ product_id: 12, row_key: 'r1', unit_id: 10, freightText: '2.00', freight_total_cents: 200 }, { business_type: '赠品' }, custom)
   assert.equal(edited.freightText, '')
-  assert.equal(edited.freight_unit_cents, null)
+  assert.equal(edited.freight_total_cents, null)
   const targetItem = { product_id: 12, row_key: 'r1', business_type: '常规销售' }
   const switchedManual = manualPriceForGiftSwitch({ prices: { 'row:r1': '9.00', 'product:12': '8.00' } }, [targetItem], targetItem, custom)
   assert.deepEqual(switchedManual.prices, {})
+})
+
+test('旧草稿和订单的每单位手填运费恢复为本行总额，改数量保持总额', () => {
+ const [item] = restoredSalesItems([{ product_id: 1, quantity: 3, freight_unit_cents: 125, freight_source: 'manual' }])
+ assert.equal(item.freight_total_cents, 375)
+ assert.equal(salesItemInput(editSalesLine(item, { quantity: 7 })).freight_total_cents, 375)
+ assert.equal('freight_unit_cents' in salesItemInput(item), false)
+ const [zero] = restoredSalesItems([{ product_id: 1, quantity: 3, freight_total_cents: 0, freight_source: 'manual' }])
+ assert.equal(salesItemInput(zero).freight_total_cents, 0)
 })

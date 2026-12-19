@@ -535,11 +535,11 @@ export function renderManualTermsSummaryEmpty() {
 // ---------- Issue #25：手动行运费 + 运费清单名称化 ----------
 export function renderOrderLinesManualFreight({ canManual = true, busy = false, text, loading = false } = {}) {
   const items = [{ product_id: 2, product: { id: 2, name: '红糖馒头', code: 'DEMO-002', unit: '箱' },
-    quantity: 2, unit_id: 8, freight_unit_cents: 60, freightText: text, note: '', points: 0 }]
+    quantity: 2, unit_id: 8, freight_total_cents: 120, freightText: text ?? '1.20', note: '', points: 0 }]
   const quote = { lines: [
     { product_id: 2, gift: false, name: '红糖馒头', code: 'DEMO-002', unit: '箱', quantity: 2,
       price_cents: 8600, price_source: 'catalog', policy: null,
-      freight_unit_cents: 60, freight_cents: 120, freight_source: 'manual',
+      freight_total_cents: 120, freight_cents: 120, freight_source: 'manual',
       contract_detail: { ...lineDetail, business_type: '正常', gift_flag: '否', rebate_unit_cents: 172,
         rebate_total_cents: 344, freight_unit_cents: 60, freight_total_cents: 120 } },
   ] }

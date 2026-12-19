@@ -102,7 +102,7 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
           gift_quantity:Number(tier.gift_quantity),repeat:tier.repeat,max_uses:tier.repeat && tier.max_uses ? Number(tier.max_uses) : null,
         }))})
       }
-      setResult({message:'默认规则已保存。'})
+      setResult({message:'设置已保存'})
       data.refresh()
       if (!category) setDialogOpen(false)
     } catch (err) { setResult({message:isPolicySchemaConflict(err) ? policySchemaConflictMessage(err) : err.message,error:true}) }

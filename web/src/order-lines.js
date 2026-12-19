@@ -601,8 +601,7 @@ export function manualPriceForGiftSwitch(manual = null, items = [], target = nul
 }
 
 /**
- * 手动行运费（Issue #25）：`items[].freight_unit_cents` 是「每单位多少分」，
- * 与客户商品运费规则的 `unit_cents` 同一口径；合计金额一律以 /api/quote 的
+ * 手动行运费：`items[].freight_total_cents` 是「本行总运费（分）」；合计金额一律以 /api/quote 的
  * `freight_cents` 为准，前端只做输入校验与「有没有手填」的判定。
  */
 export function parseFreightInput(text) {
@@ -622,10 +621,10 @@ export function salesUnitName(product, unitId) {
 export function editSalesLine(item, patch, config = {}) {
   const { giftType } = resolveBusinessTypeConfig(config)
   if (patch.business_type === giftType || ('unit_id' in patch && patch.unit_id !== item.unit_id)) {
-    return { ...item, ...patch, freightText: '', freight_unit_cents: null }
+    return { ...item, ...patch, freightText: '', freight_total_cents: null }
   }
   if ('freightText' in patch) {
-    return { ...item, ...patch, freight_unit_cents: parseFreightInput(patch.freightText).cents }
+    return { ...item, ...patch, freight_total_cents: parseFreightInput(patch.freightText).cents }
   }
   return { ...item, ...patch }
 }
@@ -954,22 +953,22 @@ export function freightInputState({ ruleUnitCents = null, ruleTotalCents = null,
   }
   if (!ruleKnown) {
     return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: false, tone: 'manual',
-      hint: '按手动值 ' + moneyText(parsed.cents) + '/' + unit + '计算' }
+      hint: '按手动值 ' + moneyText(parsed.cents) + '（本行合计）计算' }
   }
   if (!hasRule) {
     return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: false, tone: 'manual',
-      hint: '该客户此商品没有运费规则，将按手动值 ' + moneyText(parsed.cents) + '/' + unit + '计算' }
+      hint: '该客户此商品没有运费规则，将按手动值 ' + moneyText(parsed.cents) + '（本行合计）计算' }
   }
   if (ruleUnitCents == null) {
     return { cents: parsed.cents, overridden: true, conflict: true, invalid: false, hasRule: true, tone: 'conflict',
       hint: effectiveRuleTotalCents != null
-        ? '已命中主单位运费规则（规则合计 ' + moneyText(effectiveRuleTotalCents) + '），手动值 ' + moneyText(parsed.cents) + '/' + unit + ' 将覆盖'
-        : '已命中主单位运费规则，手动值 ' + moneyText(parsed.cents) + '/' + unit + ' 将覆盖' }
+        ? '已命中主单位运费规则（规则合计 ' + moneyText(effectiveRuleTotalCents) + '），手动值 ' + moneyText(parsed.cents) + '（本行合计）将覆盖'
+        : '已命中主单位运费规则，手动值 ' + moneyText(parsed.cents) + '（本行合计）将覆盖' }
   }
-  const conflict = parsed.cents !== ruleUnitCents
+  const conflict = parsed.cents !== (effectiveRuleTotalCents ?? ruleUnitCents * Number(quantity || 1))
   if (!conflict) {
     return { cents: parsed.cents, overridden: true, conflict: false, invalid: false, hasRule: true, tone: 'rule',
-      hint: '与规则一致 ' + moneyText(ruleUnitCents) + '/' + unit }
+      hint: '与规则合计一致 ' + moneyText(parsed.cents) }
   }
   return { cents: parsed.cents, overridden: true, conflict: true, invalid: false, hasRule: true, tone: 'conflict',
     hint: '已命中规则 ' + moneyText(ruleUnitCents) + '/' + unit + '，手动值将覆盖' }
@@ -1048,6 +1047,7 @@ export function freightLineText(freight, quantity = null, unit = '单位') {
   if (totalCents == null) return ''
   const label = freightSourceLabel(source)
   if (source !== 'manual') return (label || '规则') + '运费合计 ' + moneyText(totalCents) + '（按商品主单位精确换算数量）'
+  if (unitCents == null) return '手动运费合计 ' + moneyText(totalCents) + '（覆盖规则运费）'
   const pieces = []
   if (unitCents != null) pieces.push((label && source !== 'none' ? label + '运费 ' : '运费 ') + moneyText(unitCents) + '/' + unit)
   if (quantity != null && Number(quantity) > 0) pieces.push('× ' + Number(quantity))

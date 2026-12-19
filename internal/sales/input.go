@@ -52,6 +52,7 @@ type orderItem struct {
 	Points       int64   `json:"points"`
 	BusinessType *string `json:"business_type,omitempty"`
 	Freight      any     `json:"freight_unit_cents,omitempty"`
+	FreightTotal any     `json:"freight_total_cents,omitempty"`
 	RowKey       *string `json:"row_key,omitempty"`
 	Legacy       bool    `json:"legacy_gift,omitempty"`
 	Policy       *string `json:"policy,omitempty"`
@@ -174,25 +175,25 @@ func freightCents(value any) (int64, string) {
 	case string:
 		number, err := strconv.ParseInt(strings.TrimSpace(cents), 10, 64)
 		if err != nil {
-			return 0, "每单位运费须为整数分"
+			return 0, "手填运费须为整数分"
 		}
 		amount = number
 	case json.Number:
 		number, ok := new(big.Rat).SetString(string(cents))
 		if !ok || !number.IsInt() || !number.Num().IsInt64() {
-			return 0, "每单位运费须为整数分"
+			return 0, "手填运费须为整数分"
 		}
 		amount = number.Num().Int64()
 	case int64:
 		amount = cents
 	default:
-		return 0, "每单位运费须为整数分"
+		return 0, "手填运费须为整数分"
 	}
 	if amount < 0 {
-		return 0, "每单位运费不可为负数"
+		return 0, "手填运费不可为负数"
 	}
 	if amount > 1000000 {
-		return 0, "每单位运费不可超过 10000 元"
+		return 0, "手填运费不可超过 10000 元"
 	}
 	return amount, ""
 }
@@ -279,7 +280,7 @@ func (input orderInput) validate(user Identity) error {
 	}
 	if !user.Staff() {
 		for _, item := range input.Items {
-			if item.Freight != nil {
+			if item.Freight != nil || item.FreightTotal != nil {
 				return Fail(403, "客户账号不能手填运费")
 			}
 		}
@@ -298,6 +299,12 @@ func (item orderItem) problem() (string, string) {
 	}
 	if item.Points < 0 || item.Points > 1000000000 {
 		return "points_invalid", "积分数量超出范围"
+	}
+	if item.Freight != nil && item.FreightTotal != nil {
+		return "freight_conflict", "本行总运费与每单位运费不能同时填写"
+	}
+	if _, message := freightCents(item.FreightTotal); message != "" {
+		return "freight_total_invalid", message
 	}
 	if _, message := freightCents(item.Freight); message != "" {
 		return "freight_unit_invalid", message

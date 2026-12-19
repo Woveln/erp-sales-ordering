@@ -37,12 +37,12 @@ export function LineContractTotals({ totals, freight = null, gift = false, unit 
 }
 
 function LineFreightInput({ item, unit, index, busy, onChange }) {
-  const value = item.freightText ?? (item.freight_unit_cents == null ? '' : (item.freight_unit_cents / 100).toFixed(2))
+  const value = item.freightText ?? (item.freight_total_cents == null ? '' : (item.freight_total_cents / 100).toFixed(2))
   const { invalid, empty } = parseFreightInput(value)
   return <label className="line-freight-input">
-    <span>运费（元/{unit}）</span>
+    <span>本行总运费（元）</span>
     <input inputMode="decimal" maxLength={12} value={value} disabled={busy}
-      aria-label={`第${index + 1}行 ${item.product.name}运费（元/${unit}）`}
+      aria-label={`第${index + 1}行 ${item.product.name}本行总运费（元）`}
       aria-invalid={invalid || undefined} className={invalid ? 'is-invalid' : undefined}
       placeholder="可手填" title="填 0 免运费，清空或换单位恢复规则"
       onChange={event => onChange({ freightText: event.target.value })} />
