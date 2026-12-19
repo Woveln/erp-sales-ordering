@@ -119,6 +119,9 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 			}
 		} else {
 			next.drift = old.verified.Valid && old.verified.String != digest(current.Fields)
+			if next.drift {
+				next.state, next.conflict = "conflict", true
+			}
 			if writable {
 				entries, err = client.addressesRaw(ctx, customer)
 				if err == nil {
