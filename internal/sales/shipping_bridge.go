@@ -726,13 +726,47 @@ func (client *shippingClient) setContractShipping(ctx context.Context, ord, cust
 			return contractShippingRead{}, err
 		}
 	}
-	path := "/v1/contracts/" + url.PathEscape(ord) + "/shipping-address"
-	rawBody, marshalErr := marshalContractRequestOnce(ContractEndpointShippingWrite, ContractEnvelopeRequest{Body: shippingWriteBody(customerID, contractVersion, selection)})
+	// All production writes use the v2.0.19+ submission ledger. The old PUT
+	// endpoint is retained by Bridge only for compatibility and rejects the
+	// automatic path with state_conflict.
+	current, readErr := client.contractShippingRaw(ctx, ord, customerID)
+	if readErr != nil || current.ContractVersion == "" || current.AddressRevision == "" {
+		if readErr != nil {
+			return contractShippingRead{}, readErr
+		}
+		return contractShippingRead{}, &shippingBridgeError{Kind: "conflict", Code: "state_conflict"}
+	}
+	requestID := UUID()
+	path := "/v1/contracts/" + url.PathEscape(ord) + "/shipping-address-submissions"
+	body := shippingSubmissionBody(requestID, customerID, current.ContractVersion, current.AddressRevision, current.Fields.completed(), selection)
+	rawBody, marshalErr := marshalContractRequestOnce(ContractEndpointShippingWrite, ContractEnvelopeRequest{Body: body})
 	if marshalErr != nil {
 		return contractShippingRead{}, &shippingBridgeError{Kind: "rejected", Code: "bad_request"}
 	}
-	wire, err := client.shippingEnvelope(ctx, ContractEndpointShippingWrite, http.MethodPut, path, ContractEnvelopeRequest{RawBody: rawBody})
-	return interpretShippingWrite(wire, err, ord, customerID)
+	wire, err := client.shippingEnvelope(ctx, ContractEndpointShippingWrite, http.MethodPost, path, ContractEnvelopeRequest{RawBody: rawBody})
+	if err != nil || wire.HTTP != http.StatusOK || wire.Parsed == nil {
+		return contractShippingRead{}, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+	}
+	receipt := wire.Parsed
+	if receipt["schema"] != "contract-address-modify/v1" || fmt.Sprint(receipt["ord"]) != ord || receipt["request_id"] != requestID || receipt["state"] != "confirmed" || receipt["ok"] != true || receipt["attempted"] != true || receipt["retry_allowed"] != false {
+		return contractShippingRead{}, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
+	}
+	if _, ledgerErr := client.shippingSubmission(ctx, ord, requestID); ledgerErr != nil {
+		return contractShippingRead{}, ledgerErr
+	}
+	after, readErr := client.contractShippingRaw(ctx, ord, customerID)
+	entries, entriesErr := client.addressesRaw(ctx, customerID)
+	var target shippingFiveFields
+	for _, entry := range entries {
+		if entry.AddressID == selection.AddressID && entry.AddressVersion == selection.AddressVersion {
+			target = shippingFieldsOf(entry)
+			break
+		}
+	}
+	if readErr != nil || entriesErr != nil || after.Null || !target.completed() || !shippingFiveEqual(after.Fields, target) {
+		return contractShippingRead{}, &shippingBridgeError{Kind: "attempted", Code: "readback_mismatch", HTTPStatus: http.StatusBadGateway}
+	}
+	return after, nil
 }
 
 func interpretShippingWrite(wire Wire, err error, ord, customerID string) (contractShippingRead, error) {
