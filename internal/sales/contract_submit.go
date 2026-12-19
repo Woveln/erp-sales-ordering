@@ -989,7 +989,15 @@ func (service *contractService) readVerifiedDetail(ctx context.Context, token st
 	intent.detailProof = nil
 	check := intent.CrossCheck && err == nil && wire.TransportOutcome == TransportOutcomeOK
 	if check {
-		proof, problem := service.crossCheck(ctx, intent, remoteOrd)
+		crossCheckCtx := ctx
+		if stage == StageFinal {
+			// The final attachment gate must observe the current contract list.
+			// Earlier detail stages may reuse the request-scoped proof, but a
+			// duplicate or ownership drift introduced during the write must not
+			// be hidden by that cache.
+			crossCheckCtx = context.WithValue(ctx, bypassCrossCheckCacheKey{}, true)
+		}
+		proof, problem := service.crossCheck(crossCheckCtx, intent, remoteOrd)
 		doc := Obj(wire.Parsed["Data"])
 		if problem == nil && proof.valid(intent) && proof.Ord == remoteOrd && doc["Htid"] == intent.OrderNumber && creationAliases(doc, intent, remoteOrd) && creationAliases(wire.Parsed, intent, remoteOrd) && wire.Endpoint == ContractEndpointDetail && wire.RequestDigest == service.detailRequestDigest(remoteOrd) {
 			intent.detailProof = proof
@@ -1417,6 +1425,10 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 	}
 
 	ctx = contractSubmitContext(ctx, user, intent, capProfile, preflight)
+	// Contract list proofs are scoped to this submit request. Detail reads still
+	// run at every observation stage, while repeated global/scoped list checks
+	// reuse the proof for the same frozen intent and expected Ord.
+	ctx = withCrossCheckCache(ctx)
 	var boundary LeaseBoundary
 	if prepared != nil {
 		boundary = prepared.boundary

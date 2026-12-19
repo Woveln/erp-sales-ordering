@@ -2,8 +2,37 @@ package sales
 
 import (
 	"context"
+	"fmt"
 	"strings"
 )
+
+// crossCheckCache is scoped to one submit request. The contract list proof is
+// immutable for the request digest and remote order being checked, while the
+// detail endpoint is still read at every observation stage. Reusing the proof
+// avoids repeating the same global/scoped contract-list reads during the
+// pre-patch, post-patch and final detail observations.
+type crossCheckCache struct {
+	proofs map[string]*contractLookupProof
+}
+
+type crossCheckCacheKey struct{}
+type bypassCrossCheckCacheKey struct{}
+
+func withCrossCheckCache(ctx context.Context) context.Context {
+	return context.WithValue(ctx, crossCheckCacheKey{}, &crossCheckCache{proofs: make(map[string]*contractLookupProof)})
+}
+
+func crossCheckCacheFor(ctx context.Context) *crossCheckCache {
+	if bypass, _ := ctx.Value(bypassCrossCheckCacheKey{}).(bool); bypass {
+		return nil
+	}
+	cache, _ := ctx.Value(crossCheckCacheKey{}).(*crossCheckCache)
+	return cache
+}
+
+func crossCheckCacheKeyFor(intent FrozenIntent, want int64) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%d", intent.OrderID, intent.OrderNumber, intent.Customer.CustomerName, intent.AddRequestDigest, want)
+}
 
 type contractLookupProof struct {
 	Ord, Customer                   int64
@@ -69,6 +98,12 @@ func (service *contractService) crossCheck(ctx context.Context, intent FrozenInt
 	if !service.canCrossCheck(customer) || intent.Instance != service.claimInstance() {
 		return nil, reject
 	}
+	if cache := crossCheckCacheFor(ctx); cache != nil {
+		if proof, ok := cache.proofs[crossCheckCacheKeyFor(intent, want)]; ok {
+			copy := *proof
+			return &copy, nil
+		}
+	}
 	record, err := service.app.Catalog.Customer(ctx, customer.LocalCustomerID, true)
 	if err != nil || record["name"] != customer.CustomerName || record["zhibang_customer_id"] != formatPositiveOrd(customer.TrustedRemoteCustomerID) {
 		return nil, reject
@@ -95,6 +130,10 @@ func (service *contractService) crossCheck(ctx context.Context, intent FrozenInt
 			return nil, reject
 		}
 		verified = &proof
+	}
+	if cache := crossCheckCacheFor(ctx); cache != nil && verified != nil {
+		copy := *verified
+		cache.proofs[crossCheckCacheKeyFor(intent, want)] = &copy
 	}
 	return verified, nil
 }
