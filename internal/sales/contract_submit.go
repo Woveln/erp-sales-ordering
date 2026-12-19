@@ -1286,8 +1286,23 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 		return nil, err
 	}
 
+	progressAt := time.Now()
+	progressIndex := 0
+	previousProgress := "handler"
 	progressAudit := func(stage, outcome string) {
-		Audit("contract.progress", Object{"order_id": id, "order_number": order["number"], "stage": stage, "outcome": outcome})
+		now := time.Now()
+		Audit("contract.progress", Object{
+			"order_id":         id,
+			"order_number":     order["number"],
+			"stage":            stage,
+			"outcome":          outcome,
+			"sequence":         progressIndex,
+			"previous_stage":   previousProgress,
+			"stage_elapsed_ms": now.Sub(progressAt).Milliseconds(),
+		})
+		progressAt = now
+		previousProgress = stage
+		progressIndex++
 	}
 	progressAudit("submit", "started")
 
