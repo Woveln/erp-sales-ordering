@@ -228,7 +228,7 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 				return FailCode(502, "shipping_unverified", "收货地址提交结果待核，请只读取提交记录，不要重复提交")
 			}
 			writeErr = nil
-			if current.Fields != nil && !shippingFiveEqual(current.Fields, target) {
+			if !shippingFiveEqual(current.Fields, target) {
 				return FailCode(502, "shipping_unverified", "未能确认修改结果，请只读取现址，不要重复提交")
 			}
 		} else {
