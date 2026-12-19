@@ -587,7 +587,13 @@ func (bridge *shippingFakeBridge) mutateAddress(customerID string, mutate func(*
 func (bridge *shippingFakeBridge) counts() (health, list, get, put, submits int) {
 	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
-	return bridge.healthCalls, bridge.listCalls, bridge.getCalls, bridge.postCalls, bridge.upstreamSubmits
+	return bridge.healthCalls, bridge.listCalls, bridge.getCalls, bridge.putCalls, bridge.upstreamSubmits
+}
+
+func (bridge *shippingFakeBridge) postCount() int {
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	return bridge.postCalls
 }
 
 func (bridge *shippingFakeBridge) resetCounts() {

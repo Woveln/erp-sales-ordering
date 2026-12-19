@@ -173,8 +173,8 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 		t.Fatalf("manual update: %v", err)
 	}
 	_, list, get, put, _ := env.bridge.counts()
-	if list != 2 || get < 3 || put != 1 {
-		t.Fatalf("list/get/post=%d/%d/%d", list, get, put)
+	if list != 2 || get < 3 || env.bridge.postCount() != 1 {
+		t.Fatalf("list/get/put/post=%d/%d/%d/%d", list, get, put, env.bridge.postCount())
 	}
 	env = env.restart()
 	checkStatus := func(want string) {
@@ -215,7 +215,7 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 	}
 	after, entries := shippingContractEvents(t, env, id)
 	_, _, _, writes, _ := env.bridge.counts()
-	if writes != 1 || len(shippingCatalogAdds(env)) != 1 || after != approvals || entries != rebates {
+	if writes != 0 || env.bridge.postCount() != 1 || len(shippingCatalogAdds(env)) != 1 || after != approvals || entries != rebates {
 		t.Fatal("unexpected repeated side effects")
 	}
 }
