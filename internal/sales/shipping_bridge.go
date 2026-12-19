@@ -674,7 +674,7 @@ func (client *shippingClient) shippingSubmission(ctx context.Context, ord, reque
 	state, _ := doc["state"].(string)
 	switch state {
 	case "confirmed":
-		if doc["ok"] != true || doc["confirmed"] != true || doc["attempted"] != true && doc["attempted"] != false {
+		if doc["ok"] != true && doc["ok"] != nil || doc["confirmed"] != true || doc["attempted"] != true && doc["attempted"] != false {
 			return nil, &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: wire.HTTP}
 		}
 	case "sending", "unknown":

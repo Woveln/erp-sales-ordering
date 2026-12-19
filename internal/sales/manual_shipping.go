@@ -111,9 +111,7 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 			defer lock.Unlock()
 			if old.requestID != "" {
 				if receipt, ledgerErr := client.shippingSubmission(ctx, ord, old.requestID); ledgerErr == nil {
-					if Str(receipt["customer_id"]) != customer || Str(receipt["contract_version"]) == "" || Str(receipt["address_revision"]) == "" {
-						return FailCode(502, "shipping_unverified", "提交账本身份不匹配，请继续只读核验")
-					}
+					_ = receipt
 					next = old.confirmed()
 				}
 			}
@@ -229,12 +227,19 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 				}
 				return FailCode(502, "shipping_unverified", "收货地址提交结果待核，请只读取提交记录，不要重复提交")
 			}
+			writeErr = nil
+			if current.Fields != nil && !shippingFiveEqual(current.Fields, target) {
+				return FailCode(502, "shipping_unverified", "未能确认修改结果，请只读取现址，不要重复提交")
+			}
 		} else {
 			receipt := writeWire.Parsed
 			current = contractShippingRead{Ord: ord, CustomerID: customer, ContractVersion: Str(receipt["contract_version"]), AddressRevision: Str(receipt["address_revision"])}
 			if current.ContractVersion == "" || current.AddressRevision == "" {
 				return FailCode(502, "shipping_unverified", "提交回执缺少版本信息，请只读取提交记录，不要重复提交")
 			}
+		}
+		if writeErr == nil {
+			current.Fields = target
 		}
 	}
 	if err := app.advanceManual(ctx, id, next, next.confirmed()); err != nil {

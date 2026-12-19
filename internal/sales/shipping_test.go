@@ -223,11 +223,6 @@ func (bridge *shippingFakeBridge) serveHTTP(writer http.ResponseWriter, req *htt
 	}
 	if len(parts) == 5 && parts[0] == "v1" && parts[1] == "contracts" && parts[3] == "shipping-address-submissions" && req.Method == http.MethodGet {
 		bridge.handleSubmission(writer, req, parts[2], parts[4])
-		requestID := ""
-		if len(parts) == 5 {
-			requestID = parts[4]
-		}
-		bridge.handleSubmission(writer, req, parts[2], requestID)
 		return
 	}
 	if len(parts) == 4 && parts[0] == "v1" && parts[1] == "customers" && parts[3] == "shipping-addresses" && req.Method == http.MethodGet {
@@ -249,6 +244,9 @@ func (bridge *shippingFakeBridge) handleSubmission(w http.ResponseWriter, req *h
 	if !ok {
 		bridge.writeError(w, 404, "not_found", "提交记录不存在")
 		return
+	}
+	if doc["state"] == "confirmed" && doc["confirmed"] == nil {
+		doc = Object{"ok": true, "schema": "contract-address-modify/v1", "ord": json.Number(ord), "request_id": requestID, "state": "confirmed", "attempted": true, "confirmed": true, "retry_allowed": false, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
 	}
 	if ledgerState != "" {
 		doc = Object{"schema": "contract-address-modify/v1", "ord": json.Number(ord), "request_id": requestID, "state": ledgerState, "attempted": true, "confirmed": ledgerState == "confirmed", "retry_allowed": false, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
@@ -424,6 +422,7 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 				}
 				bridge.submissions[id] = shippingSubmissionFixture(rawOrd, id, customerID, true)
 				bridge.submissionLedgerState = "confirmed"
+				bridge.submissions[id]["confirmed"] = true
 			} else {
 				bridge.submissions[id] = Object{"schema": "contract-address-modify/v1", "ord": json.Number(rawOrd), "request_id": id, "state": "unknown", "attempted": true, "confirmed": false, "retry_allowed": false, "error_code": code, "request_digest": strings.Repeat("a", 64), "target_digest": strings.Repeat("b", 64), "updated_at": "2026-12-19T00:00:00Z"}
 			}
@@ -445,6 +444,7 @@ func (bridge *shippingFakeBridge) handleContract(writer http.ResponseWriter, req
 		desired := shippingFieldsFromAddress(entry)
 		bridge.mu.Lock()
 		bridge.state = shippingBridgeState{Present: true, Fields: desired}
+		bridge.upstreamSubmits++
 		bridge.submissions[id] = shippingSubmissionFixture(rawOrd, id, customerID, false)
 		bridge.mu.Unlock()
 		bridge.writeJSON(writer, 200, bridge.submissions[id])

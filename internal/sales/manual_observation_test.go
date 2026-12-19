@@ -150,7 +150,7 @@ func TestManualShippingReverseOrder(t *testing.T) {
 	read()
 	release()
 	status("verified")
-	env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFiveFields{Address: shippingText("别的地址")}, MissingKey: ""})
+	env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFiveFields{Address: shippingText("别的地址")}})
 	read()
 	status("conflict")
 	env.bridge.setState(target)
