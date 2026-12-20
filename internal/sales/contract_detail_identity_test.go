@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestOrdinaryDoubleReadPatch(t *testing.T) {
@@ -63,11 +64,19 @@ func testOrdinaryDoubleReadPatch(t *testing.T, mode string) {
 	intent.ExpectedRemoteOrd, intent.CandidateOrd = 111, 111
 	intent.AddRequestDigest = storeHash("request")
 	var patches, globals, scopes, customers, details atomic.Int32
+	var activeLists, maxActiveLists atomic.Int32
 	var duplicate atomic.Bool
 	var customerDrift atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		encoder := json.NewEncoder(writer)
+		if strings.HasSuffix(request.URL.Path, "/contract/billlist.asp") {
+			active := activeLists.Add(1)
+			defer activeLists.Add(-1)
+			for prior := maxActiveLists.Load(); active > prior && !maxActiveLists.CompareAndSwap(prior, active); prior = maxActiveLists.Load() {
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 		switch request.URL.Path {
 		case contractDetailPath:
 			details.Add(1)
@@ -203,6 +212,9 @@ func testOrdinaryDoubleReadPatch(t *testing.T, mode string) {
 	}
 	if globals.Load() != wantLists || scopes.Load() != wantLists || customers.Load() != wantCustomers || details.Load() != 5 || patches.Load() != 1 {
 		t.Fatalf("global=%d scoped=%d customers=%d details=%d patches=%d", globals.Load(), scopes.Load(), customers.Load(), details.Load(), patches.Load())
+	}
+	if mode != "receipt_cached" && maxActiveLists.Load() < 2 {
+		t.Fatalf("global and customer-scoped reads did not overlap: max_active=%d", maxActiveLists.Load())
 	}
 }
 

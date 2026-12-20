@@ -118,14 +118,26 @@ func (service *contractService) crossCheck(ctx context.Context, intent FrozenInt
 	}
 	var verified *contractLookupProof
 	for round := 0; round < 2; round++ {
-		global, _, problem := service.lookupContractPages(ctx, "", intent.OrderID, intent.OrderNumber, customer.CustomerName, -1)
-		if problem != nil {
-			return nil, problem
+		// Both scopes query the same frozen number independently. Wait for both
+		// before starting the next round so the second pair still detects drift.
+		type lookupResult struct {
+			lookup ContractLookupResult
+			err    error
 		}
-		scoped, _, problem := service.lookupContractPages(ctx, "", intent.OrderID, intent.OrderNumber, customer.CustomerName, customer.TrustedRemoteCustomerID)
-		if problem != nil {
-			return nil, problem
+		globalResult := make(chan lookupResult, 1)
+		go func() {
+			lookup, _, err := service.lookupContractPages(ctx, "", intent.OrderID, intent.OrderNumber, customer.CustomerName, -1)
+			globalResult <- lookupResult{lookup: lookup, err: err}
+		}()
+		scoped, _, scopedErr := service.lookupContractPages(ctx, "", intent.OrderID, intent.OrderNumber, customer.CustomerName, customer.TrustedRemoteCustomerID)
+		result := <-globalResult
+		if result.err != nil {
+			return nil, result.err
 		}
+		if scopedErr != nil {
+			return nil, scopedErr
+		}
+		global := result.lookup
 		if want == 0 {
 			if global.Status != LookupNotFound || scoped.Status != LookupNotFound {
 				return nil, reject
