@@ -139,7 +139,7 @@ export function sortedTiers(rule) {
 export function blankTier() {
   return {
     buy_quantity: '', gift_product: null,
-    gift_quantity: '1', label: '', repeat: 'once', max_uses: '', split: null,
+    gift_quantity: '', label: '', repeat: 'once', max_uses: '', split: [blankSplitSegment()],
   }
 }
 
@@ -204,16 +204,17 @@ export function giftSplitTypesState(payload = null, fetchError = '') {
 }
 
 export function tierToForm(tier) {
+  const legacySegment = tier?.gift_quantity ? [{ quantity: String(tier.gift_quantity), business_type: '赠送' }] : []
   return {
     buy_quantity: tier?.buy_quantity === null || tier?.buy_quantity === undefined ? '' : String(tier.buy_quantity),
     gift_product: tier?.gift_product_id
       ? { id: String(tier.gift_product_id), label: tier.gift_product_name ?? String(tier.gift_product_id) }
       : null,
-    gift_quantity: tier?.gift_quantity === null || tier?.gift_quantity === undefined ? '' : String(tier.gift_quantity),
+    gift_quantity: tier?.split?.length ? giftSplitTotal(tier.split) : (tier?.gift_quantity === null || tier?.gift_quantity === undefined ? '' : String(tier.gift_quantity)),
     label: tier?.label ?? '',
     repeat: tier?.repeat ? 'repeat' : 'once',
     max_uses: tier?.max_uses === null || tier?.max_uses === undefined ? '' : String(tier.max_uses),
-    split: tier?.split?.length ? splitToForm(tier.split) : null,
+    split: tier?.split?.length ? splitToForm(tier.split) : (legacySegment.length ? legacySegment : [blankSplitSegment()]),
   }
 }
 
@@ -223,14 +224,14 @@ export function tierPayload(tier) {
   const payload = {
     buy_quantity: parseInteger(tier.buy_quantity),
     gift_product_id: idValue(tier.gift_product?.id),
-    gift_quantity: parseInteger(tier.gift_quantity),
+    gift_quantity: giftSplitTotal(tier.split),
     label: String(tier.label ?? '').trim(),
     repeat,
     max_uses: maxUses,
   }
   // 取消拆分（或未启用拆分）时直接省略 split，不传空数组或 null。
   const split = splitPayload(tier.split)
-  if (split) payload.split = split
+  if (split?.length) payload.split = split
   return payload
 }
 
@@ -361,9 +362,8 @@ export function validateGiftForm(form) {
     else if (seen.has(buyKey)) errors[prefix + 'buy_quantity'] = '买入门槛与档位 ' + (seen.get(buyKey) + 1) + ' 重复。'
     else seen.set(buyKey, index)
     if (!tier.gift_product?.id) errors[prefix + 'gift_product'] = '请选择赠品商品。'
-    const gift = parseInteger(tier.gift_quantity)
-    if (!String(tier.gift_quantity ?? '').trim()) errors[prefix + 'gift_quantity'] = '请填写每档赠送数量。'
-    else if (!Number.isInteger(gift) || gift < 1 || gift > 100000) errors[prefix + 'gift_quantity'] = '赠送数量需为 1 到 100000 的整数。'
+    const gift = giftSplitTotal(tier.split)
+    if (gift < 1 || gift > 100000) errors[prefix + 'split'] = '段数量合计须为 1 到 100000。'
     if (!String(tier.label ?? '').trim()) errors[prefix + 'label'] = '请填写规则名称。'
     else if (String(tier.label).trim().length > MAX_LABEL) errors[prefix + 'label'] = '规则名称最多 ' + MAX_LABEL + ' 个字符。'
     if (!['once', 'repeat'].includes(tier.repeat)) errors[prefix + 'repeat'] = '请选择赠送方式。'
@@ -378,9 +378,7 @@ export function validateGiftForm(form) {
     // 选项里只作警示，不在这里拦截——历史失效值允许保留原值停用保存。
     const split = Array.isArray(tier.split) ? tier.split : []
     if (split.length) {
-      if (split.length < MIN_GIFT_SPLIT_SEGMENTS) {
-        errors[prefix + 'split'] = '拆分赠品行至少需要 ' + MIN_GIFT_SPLIT_SEGMENTS + ' 段；不拆分请点「取消拆分」。'
-      } else if (split.length > MAX_GIFT_SPLIT_SEGMENTS) {
+      if (split.length > MAX_GIFT_SPLIT_SEGMENTS) {
         errors[prefix + 'split'] = '拆分赠品行最多 ' + MAX_GIFT_SPLIT_SEGMENTS + ' 段。'
       }
       split.forEach((segment, segmentIndex) => {
@@ -391,13 +389,6 @@ export function validateGiftForm(form) {
         else if (!Number.isInteger(quantity) || quantity < 1) errors[segmentPrefix + 'quantity'] = '每段数量需为正整数。'
         if (!String(segment?.business_type ?? '').trim()) errors[segmentPrefix + 'business_type'] = '请选择该段业务类型。'
       })
-      const giftOfTier = parseInteger(tier.gift_quantity)
-      if (Number.isInteger(giftOfTier) && giftOfTier >= 1) {
-        const total = giftSplitTotal(split)
-        if (total !== giftOfTier) {
-          errors[prefix + 'split'] = '拆分数量合计 ' + total + ' 须等于每档赠送数量 ' + giftOfTier + '。'
-        }
-      }
     }
   })
   return errors
@@ -1375,7 +1366,8 @@ export function GiftSplitFields({ split = [], total = 0, errors = {}, options = 
     onSplitChange(split.map((segment, position) => position === index ? { ...segment, [key]: value } : segment))
   }
   function removeSegment(index) {
-    onSplitChange(split.filter((segment, position) => position !== index))
+    const next = split.filter((segment, position) => position !== index)
+    onSplitChange(next.length ? next : [blankSplitSegment()])
   }
   const segmentError = errors.split
   const totalMismatch = segmentError && /合计/.test(segmentError)
@@ -1384,8 +1376,8 @@ export function GiftSplitFields({ split = [], total = 0, errors = {}, options = 
   const status = typesStatus ?? {}
   return <div className="rg-split" data-testid="gift-split-editor">
     <div className="rg-tier-head">
-      <h4>拆分赠品行</h4>
-      <span className="rg-note">2–10 段，各段数量合计须等于每档赠送数量</span>
+      <h4>赠品段明细</h4>
+      <span className="rg-note">单段为原赠送，多段按业务类型分别生成赠品行</span>
     </div>
     {status.loading && <p className="rg-note" role="status">正在读取业务类型选项…</p>}
     {status.stale && <p className="rg-note" role="status">使用的是最近一次成功获取的业务类型选项。</p>}
@@ -1440,11 +1432,11 @@ export function GiftSplitFields({ split = [], total = 0, errors = {}, options = 
         onClick={() => onSplitChange([...split, blankSplitSegment(options[0]?.value ?? '')])}>
         <PlusIcon />添加拆分段
       </button>
-      <span className="rg-note" aria-live="polite">当前合计 {giftSplitTotal(split)} / 每档赠送 {total}</span>
+      <span className="rg-note" aria-live="polite">总赠送数量 {giftSplitTotal(split)}</span>
       {split.length >= MAX_GIFT_SPLIT_SEGMENTS && <span className="rg-note">已达 {MAX_GIFT_SPLIT_SEGMENTS} 段上限。</span>}
     </div>
     {totalMismatch && <p className="field-error" role="alert">{segmentError}</p>}
-    <p className="rg-note">拆分后同一档位按各段生成多行赠品，仍不参与金额与返利；4089 优惠政策沿本档位规则名。</p>
+    <p className="rg-note">多段时按各段生成赠品行，仍不参与金额与返利；4089 优惠政策沿本档位规则名。</p>
   </div>
 }
 
@@ -1480,7 +1472,6 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
       const prefix = 'tier-' + index + '-'
       const buyError = errors[prefix + 'buy_quantity']
       const giftError = errors[prefix + 'gift_product']
-      const quantityError = errors[prefix + 'gift_quantity']
       const labelError = errors[prefix + 'label']
       const repeatError = errors[prefix + 'repeat']
       const maxUsesError = errors[prefix + 'max_uses']
@@ -1488,15 +1479,6 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
         <div className="rg-tier-head">
           <h3>档位 {index + 1}</h3>
           <span className="rg-tier-head-actions">
-            {onToggleSplit && <span className="rg-split-toggle-block">
-              <label className="check-field rg-split-toggle" title={splitToggleBlocked ? splitToggleReason : undefined}>
-                <input type="checkbox" checked={Array.isArray(tier.split)}
-                  disabled={splitToggleBlocked && !Array.isArray(tier.split) || undefined}
-                  aria-label={'档位 ' + (index + 1) + '拆分赠品行'}
-                  onChange={event => onToggleSplit(index)(event)} />
-                拆分赠品行
-              </label>
-            </span>}
             <button type="button" className="text-button danger-text" onClick={() => remove(index)}>
               删除档位 {index + 1}
             </button>
@@ -1515,13 +1497,6 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
               value={tier.gift_product?.id ?? ''} onChange={choice => updateGift(index, choice)} />
             {giftError && <FieldError>{giftError}</FieldError>}
           </div>
-          <Field label="每档赠送数量" htmlFor={base + '-' + index + '-quantity'}
-            hint="1 到 100000 的整数。">
-            <input id={base + '-' + index + '-quantity'} type="number" inputMode="numeric" min="1" max="100000"
-              step="1" value={tier.gift_quantity} aria-invalid={quantityError ? 'true' : undefined}
-              onChange={event => update(index, 'gift_quantity', event.target.value)} />
-            {quantityError && <FieldError>{quantityError}</FieldError>}
-          </Field>
           <Field label="规则名称" htmlFor={base + '-' + index + '-label'}
             hint="例如“买十赠一”，最多 120 个字符。">
             <input id={base + '-' + index + '-label'} type="text" maxLength={MAX_LABEL}
@@ -1547,7 +1522,7 @@ export function TierFields({ useResource, api, productId, tiers, errors = {}, on
           </Field>}
         </div>
         {tier.split && effectiveSplitTypes && <GiftSplitFields split={tier.split}
-          total={Number.isInteger(parseInteger(tier.gift_quantity)) ? parseInteger(tier.gift_quantity) : 0}
+          total={giftSplitTotal(tier.split)}
           errors={Object.fromEntries(Object.entries(errors)
             .filter(([key]) => key.startsWith(prefix + 'split'))
             .map(([key, value]) => [key.slice(prefix.length), value]))}

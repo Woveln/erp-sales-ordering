@@ -61,7 +61,7 @@ func (validation *importRowValidation) checkLegacyUnits(directory *importDirecto
 	original["legacy_source"] = Object{"width": len(row.legacy), "sale": sale, "gift": gift}
 	reject := func(column int, reason string) {
 		field := importOldColumns[column]
-		validation.issues = append(validation.issues, importIssue{Line: &row.Line, Field: &field, Code: "legacy_unit", Message: reason + "，请下载 45 列模板按主单位重填"})
+		validation.issues = append(validation.issues, importIssue{Line: &row.Line, Field: &field, Code: "legacy_unit", Message: reason + "，请下载 44 列模板按主单位重填"})
 	}
 	id := Int(Obj(original["product"])["id"])
 	group := directory.mainGroups[id]

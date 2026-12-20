@@ -5,7 +5,7 @@ const countFields = ['count', 'created', 'overwritten', 'unchanged']
 const rejectedCodes = ['preview_stale', 'batch_closed']
 export const combinedPolicyKind = 'customer-policies'
 export const COMBINED_POLICY_COLUMNS = [
-  '客户名称', '销售商品名称', '定额返利（元）', '返利比例（%）', '搭赠买入量', '搭赠赠送量',
+  '客户名称', '销售商品名称', '定额返利（元）', '返利比例（%）', '搭赠买入量',
   '每单位运费（元）', '客户编号', '销售商品编号', '赠品商品名称', '赠品商品编号', '返利种类', '返利适用范围',
   '客户类别', '返利启用', '返利生效日', '返利截止日', '搭赠适用范围', '自动搭赠安排', '搭赠规则名称', '赠送方式',
   '单订单最多触发次数', '搭赠启用', '搭赠生效日', '搭赠截止日',
@@ -206,7 +206,7 @@ function validCombinedPreview(preview, overwrite) {
 export async function readCombinedPolicyTemplate(api, account) {
   const template = await api(combinedTemplatePath, undefined, 'GET', batchOptions(account))
   if (typeof template !== 'string' || !template.trim()) throw new Error('服务未返回可用的 CSV 模板。')
-  if (!isValidCombinedPolicyHeader(template)) throw new Error('服务返回的 CSV 模板表头不是当前 45 列格式，请确认页面与服务版本一致后重试。')
+  if (!isValidCombinedPolicyHeader(template)) throw new Error('服务返回的 CSV 模板表头不是当前 44 列格式，请确认页面与服务版本一致后重试。')
   return template.startsWith('\uFEFF') ? template : '\uFEFF' + template
 }
 

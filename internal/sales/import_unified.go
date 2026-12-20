@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,7 +20,6 @@ const (
 	importColRebateAmount
 	importColRebatePercent
 	importColBuyQuantity
-	importColGiftQuantity
 	importColFreight
 	importColCustomerCode
 	importColProductCode
@@ -61,13 +61,27 @@ const (
 	importColSplit10Business
 )
 
+const importColGiftQuantity = 5
+
 var (
 	importRebateColumns = []int{importColRebateAmount, importColRebatePercent, importColRebateType, importColRebateScope, importColCategory, importColRebateEnabled, importColRebateStart, importColRebateEnd}
-	importTierColumns   = []int{importColBuyQuantity, importColGiftQuantity, importColGiftName, importColGiftCode, importColGiftLabel, importColGiftRepeat, importColGiftMaxUses, importColSplit1Quantity, importColSplit1Business, importColSplit2Quantity, importColSplit2Business, importColSplit3Quantity, importColSplit3Business, importColSplit4Quantity, importColSplit4Business, importColSplit5Quantity, importColSplit5Business, importColSplit6Quantity, importColSplit6Business, importColSplit7Quantity, importColSplit7Business, importColSplit8Quantity, importColSplit8Business, importColSplit9Quantity, importColSplit9Business, importColSplit10Quantity, importColSplit10Business}
+	importTierColumns   = []int{importColBuyQuantity, importColGiftName, importColGiftCode, importColGiftLabel, importColGiftRepeat, importColGiftMaxUses, importColSplit1Quantity, importColSplit1Business, importColSplit2Quantity, importColSplit2Business, importColSplit3Quantity, importColSplit3Business, importColSplit4Quantity, importColSplit4Business, importColSplit5Quantity, importColSplit5Business, importColSplit6Quantity, importColSplit6Business, importColSplit7Quantity, importColSplit7Business, importColSplit8Quantity, importColSplit8Business, importColSplit9Quantity, importColSplit9Business, importColSplit10Quantity, importColSplit10Business}
 	importGiftColumns   = []int{importColGiftScope, importColGiftArrangement, importColGiftEnabled, importColGiftStart, importColGiftEnd}
 )
 
 var importSplitColumns = [][2]int{{importColSplit1Quantity, importColSplit1Business}, {importColSplit2Quantity, importColSplit2Business}, {importColSplit3Quantity, importColSplit3Business}, {importColSplit4Quantity, importColSplit4Business}, {importColSplit5Quantity, importColSplit5Business}, {importColSplit6Quantity, importColSplit6Business}, {importColSplit7Quantity, importColSplit7Business}, {importColSplit8Quantity, importColSplit8Business}, {importColSplit9Quantity, importColSplit9Business}, {importColSplit10Quantity, importColSplit10Business}}
+
+func importRowGiftQuantity(row importCSVRow) int64 {
+	index := 5
+	if row.legacyUnits {
+		index = 6
+	}
+	if row.newCombined || len(row.legacy) <= index {
+		return 0
+	}
+	value, _ := strconv.ParseInt(row.legacy[index], 10, 64)
+	return value
+}
 
 func importCombinedTemplateCSV() string {
 	var builder strings.Builder
@@ -75,8 +89,8 @@ func importCombinedTemplateCSV() string {
 	builder.WriteString(strings.Join(importCombined, ","))
 	builder.WriteString("\r\n")
 	examples := [][]string{
-		{"模拟甲", "模拟点心", "1.25", "", "10", "1", "1.50"},
-		{"模拟乙", "模拟点心", "", "2.5", "", "", "0"},
+		{"模拟甲", "模拟点心", "1.25", "", "10", "1.50"},
+		{"模拟乙", "模拟点心", "", "2.5", "", "0"},
 	}
 	for _, example := range examples {
 		builder.WriteString(strings.Join(example, ","))
@@ -333,7 +347,6 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 		original["gift_product"] = d.productMatched(*giftProductID)
 	}
 	buyQuantity, okBuy := v.quantity(importColBuyQuantity, importColumnName(importColBuyQuantity))
-	giftQuantity, okGift := v.quantity(importColGiftQuantity, importColumnName(importColGiftQuantity))
 	var label *string
 	if importRowText(row, importColGiftLabel) != "" {
 		value := importRowText(row, importColGiftLabel)
@@ -368,9 +381,10 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 			maxUsesSet = true
 		}
 	}
-	if !okBuy || !okGift || giftProductID == nil {
+	if !okBuy || giftProductID == nil {
 		return importTierDraft{}, false
 	}
+	giftQuantity := int64(0)
 	var split []policyGiftSplit
 	splitSet := false
 	for _, pair := range importSplitColumns {
@@ -381,17 +395,16 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 		}
 	}
 	if splitSet {
+		legacyGiftQuantity := int64(0)
+		if !row.newCombined {
+			legacyGiftQuantity = importRowGiftQuantity(row)
+		}
 		gap := false
 		splitError := false
-		for index, pair := range importSplitColumns {
+		for _, pair := range importSplitColumns {
 			quantityText, businessText := importRowText(row, pair[0]), importRowText(row, pair[1])
 			if quantityText == "" && businessText == "" {
 				gap = true
-				if index == 0 {
-					column := pair[0]
-					v.issue(&column, "split_pair_required", "填写拆分档位时，拆分1数量和拆分1业务类型必须成对填写")
-					splitError = true
-				}
 				continue
 			}
 			if gap {
@@ -425,19 +438,34 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 			}
 			split = append(split, policyGiftSplit{Quantity: quantity, BusinessType: business})
 		}
-		if !splitError && len(split) < 2 {
-			column := importSplitColumns[1][0]
-			v.issue(&column, "split_min_segments", "拆分档位至少须填写 2 段，请补充拆分2数量和拆分2业务类型")
-		} else if !splitError && len(split) >= 2 {
+		if !splitError && len(split) > 0 {
 			total := int64(0)
 			for _, segment := range split {
 				total += segment.Quantity
 			}
-			if total != giftQuantity {
-				column := importColGiftQuantity
-				v.issue(&column, "split_sum", "拆分数量合计须等于本行搭赠赠送量")
+			if total > 100000 {
+				column := importSplitColumns[0][0]
+				v.issue(&column, "gift_quantity", "段数量合计须为 1 到 100000 的整数")
+			} else if legacyGiftQuantity > 0 && total != legacyGiftQuantity {
+				column := importSplitColumns[0][0]
+				v.issue(&column, "split_sum", "旧模板赠送数量与段合计不一致，请修正后重试")
 			}
+			giftQuantity = total
+		} else if !splitError {
+			column := importSplitColumns[0][0]
+			v.issue(&column, "split_pair_required", "填写搭赠档位时，拆分1数量和拆分1业务类型必须成对填写")
 		}
+	} else if !row.newCombined {
+		giftQuantity = importRowGiftQuantity(row)
+		if giftQuantity < 1 || giftQuantity > 100000 {
+			column := importColBuyQuantity
+			v.issue(&column, "gift_quantity", "旧模板赠送数量须为 1 到 100000 的整数")
+		}
+	}
+	if !splitSet && row.newCombined {
+		giftQuantity = 1
+		split = []policyGiftSplit{{Quantity: 1, BusinessType: "赠送"}}
+		splitSet = true
 	}
 	draft := importTierDraft{buyQuantity: buyQuantity, giftProductID: *giftProductID, giftQuantity: giftQuantity, label: label, repeat: repeatPtr, maxUses: maxUses, maxUsesSet: maxUsesSet, split: split, splitSet: splitSet}
 	return draft, true
@@ -569,7 +597,7 @@ func importAddUnifiedRow(ctx context.Context, tx *sql.Tx, d *importDirectory, ro
 			freight.key = importFreightKey{*customerID, *productID, 0}
 		}
 	}
-	if row.legacy != nil {
+	if row.legacyUnits {
 		v.checkLegacyUnits(d, original, hasGift && !noAutoGift, hasFreight, rebateScope == "customer_product")
 	}
 	plan.Rows = append(plan.Rows, original)
@@ -706,7 +734,7 @@ func importTierDraftApply(draft importTierDraft, current *policyTier, line uint6
 		name := importColumnName(column)
 		*issues = append(*issues, importIssue{Line: &line, Field: &name, Code: code, Message: message})
 	}
-	if current != nil && importTierHasSplit(*current) && !draft.splitSet {
+	if current != nil && len(current.Split) > 0 && !draft.splitSet {
 		addIssue(importColBuyQuantity, "split_protected", "该档位已有拆分搭赠，请到「优惠与规则」修改此档位")
 		return nil
 	}
@@ -790,6 +818,7 @@ func (group *importGiftGroupBuild) apply(customerID *int64, productID int64, cur
 			return nil, nil, nil
 		}
 	}
+	// 保留本批未涉及的档位和整组状态保护。
 	patch := group.window.patch()
 	window, problem := patch.apply(current)
 	if problem != nil {
@@ -876,7 +905,14 @@ func (group *importGiftGroupBuild) apply(customerID *int64, productID int64, cur
 	for _, key := range keys {
 		rule.Tiers = append(rule.Tiers, tiers[key])
 	}
-	original, _ := json.Marshal(rule.Tiers)
+	expected := slices.Clone(rule.Tiers)
+	for index := range expected {
+		tier := &expected[index]
+		if len(tier.Split) == 1 && tier.Split[0].BusinessType == "赠送" && tier.GiftQuantity == tier.Split[0].Quantity {
+			tier.Split = nil
+		}
+	}
+	original, _ := json.Marshal(expected)
 	if err := policyCheckGift(rule); err != nil {
 		message := err.Error()
 		if api, ok := err.(*APIError); ok {

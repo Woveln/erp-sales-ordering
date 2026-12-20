@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { PolicyImport } from './policy-import.jsx'
 import { isPolicySchemaConflict, policySchemaConflictMessage } from './policy-schema.js'
+import { GiftSplitFields, giftSplitTotal, splitToForm, splitPayload, useGiftSplitTypes } from './rebate-gift-rules.jsx'
 
 const windowDefaults = { enabled: true, starts_on: '', ends_on: '' }
 const newTier = {
   buy_quantity: '', gift_product_id: '',
-  gift_quantity: '', label: '', repeat: false, max_uses: '',
+  gift_quantity: '', split: [{ quantity: '1', business_type: '' }], label: '', repeat: false, max_uses: '',
 }
 const emptyCategory = { category: '', rate: '0', ...windowDefaults }
 const emptyProduct = { product_id: '', tiers: [newTier], ...windowDefaults }
@@ -32,6 +33,8 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
   const category = mode === 'category'
   const initial = category ? emptyCategory : emptyProduct
   const data = useResource('/admin/default-rules')
+  const giftData = useResource('/admin/gift-rules?scope=all')
+  const splitTypes = useGiftSplitTypes(api)
   const [form, setForm] = useState(initial)
   const [search, setSearch] = useState('')
   const [busy, setBusy] = useState(false)
@@ -63,14 +66,17 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
   }))
   const addTier = () => setForm(previous => ({...previous, tiers:[...previous.tiers,newTier]}))
   const removeTier = index => setForm(previous => ({...previous, tiers:previous.tiers.filter((_,i) => i !== index)}))
-  const rows = (category ? data.value?.categories : data.value?.products) ?? []
+  const defaultGiftRows = (giftData.value ?? []).filter(row => row.scope === 'all')
+    .map(row => ({ ...row, product_id: row.product_id }))
+  const rows = (category ? data.value?.categories : defaultGiftRows) ?? []
   const visible = rows.filter(row => String(category ? row.category : row.product_id)
     .toLowerCase().includes(search.trim().toLowerCase()))
   function edit(row) {
     setResult(null)
     setForm(category ? {...row,rate:String(row.rate_bps / 100),starts_on:row.starts_on ?? '',ends_on:row.ends_on ?? ''}
       : {...row,product_id:String(row.product_id),starts_on:row.starts_on ?? '',ends_on:row.ends_on ?? '',
-        tiers:row.tiers.map(tier => ({...tier,
+        tiers:row.tiers.map(tier => ({...tier, gift_product_id:String(tier.gift_product_id),
+          gift_quantity:String(tier.gift_quantity), split:tier.split?.length ? splitToForm(tier.split) : [{quantity:String(tier.gift_quantity),business_type:'赠送'}],
           max_uses:tier.max_uses ?? ''}))})
     if (!category) {
       setEditingProductId(row.product_id)
@@ -96,14 +102,16 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
       if (category) {
         await api('/admin/default-rules/category', {...window,category:form.category,rate_bps:Math.round(Number(form.rate)*100)})
       } else {
-        await api('/admin/default-rules/product/' + form.product_id, {...window,tiers:form.tiers.map(tier => ({
+        await api('/admin/gift-rules', {scope:'all',product_id:Number(form.product_id),no_auto_gift:false,...window,tiers:form.tiers.map(tier => ({
           label:tier.label, buy_quantity:Number(tier.buy_quantity),
           gift_product_id:Number(tier.gift_product_id),
-          gift_quantity:Number(tier.gift_quantity),repeat:tier.repeat,max_uses:tier.repeat && tier.max_uses ? Number(tier.max_uses) : null,
+          gift_quantity:giftSplitTotal(tier.split),split:splitPayload(tier.split)?.length > 1 ? splitPayload(tier.split) : undefined,
+          repeat:tier.repeat,max_uses:tier.repeat && tier.max_uses ? Number(tier.max_uses) : null,
         }))})
       }
       setResult({message:'默认规则已保存。'})
-      data.refresh()
+      if (category) data.refresh()
+      else giftData.refresh()
       if (!category) setDialogOpen(false)
     } catch (err) { setResult({message:isPolicySchemaConflict(err) ? policySchemaConflictMessage(err) : err.message,error:true}) }
     finally { setBusy(false) }
@@ -113,9 +121,10 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
     setBusy(true)
     setResult(null)
     try {
-      await api('/admin/default-rules/product/' + row.product_id, undefined, 'DELETE')
+      const rule = defaultGiftRows.find(item => item.product_id === row.product_id)
+      await api('/admin/gift-rules/' + rule.id, undefined, 'DELETE')
       setResult({message:`已删除销售商品 ID ${row.product_id} 的默认搭赠规则。`})
-      data.refresh()
+      giftData.refresh()
     } catch (err) { setResult({message:isPolicySchemaConflict(err) ? policySchemaConflictMessage(err) : err.message,error:true}) }
     finally { setBusy(false) }
   }
@@ -184,7 +193,6 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
                 <CatalogSelect useResource={useResource} kind="products" label={`第 ${index + 1} 档赠品`}
                   value={String(tier.gift_product_id ?? '')}
                   onChange={choice => changeGift(index, choice)} />
-                {numberField('每档赠送数量',tier.gift_quantity,v=>changeTier(index,'gift_quantity',v),100000)}
                 <label>规则名称<input required maxLength={120} value={tier.label}
                   onChange={e => changeTier(index,'label',e.target.value)} /></label>
                 <label>赠送方式<select value={tier.repeat ? 'repeat' : 'once'}
@@ -194,6 +202,10 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
                 {tier.repeat && numberField('单订单最多触发次数（选填）',tier.max_uses,
                   v=>changeTier(index,'max_uses',v),100000,true)}
               </div>
+              <GiftSplitFields split={tier.split} total={giftSplitTotal(tier.split)}
+                options={splitTypes.options} typesReady={splitTypes.ready} typesStatus={splitTypes}
+                onRetryTypes={splitTypes.retry} inputPrefix={'default-tier-' + index + '-split'}
+                onSplitChange={split => changeTier(index, 'split', split)} />
             </div>)}
           </div>
           <div className="rule-actions"><button className="button secondary" type="button"

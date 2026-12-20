@@ -23,7 +23,7 @@ var (
 	importRebate   = []string{"customer_code", "customer_name", "product_code", "product_name", "rebate_type", "method", "value"}
 	importRebates  = []string{"适用范围", "客户类别", "客户编号", "客户名称", "销售商品编号", "销售商品名称", "返利种类", "返利方式", "返利值", "启用规则", "生效日", "截止日"}
 	importGifts    = []string{"适用范围", "客户编号", "客户名称", "销售商品编号", "销售商品名称", "自动搭赠安排", "买入门槛", "赠品商品编号", "赠品商品名称", "每档赠送数量", "规则名称", "赠送方式", "单订单最多触发次数", "启用规则", "生效日", "截止日"}
-	importCombined = append([]string{"客户名称", "销售商品名称", "定额返利（元）", "返利比例（%）", "搭赠买入量", "搭赠赠送量", "每单位运费（元）", "客户编号", "销售商品编号", "赠品商品名称", "赠品商品编号", "返利种类", "返利适用范围", "客户类别", "返利启用", "返利生效日", "返利截止日", "搭赠适用范围", "自动搭赠安排", "搭赠规则名称", "赠送方式", "单订单最多触发次数", "搭赠启用", "搭赠生效日", "搭赠截止日"}, []string{"拆分1数量", "拆分1业务类型", "拆分2数量", "拆分2业务类型", "拆分3数量", "拆分3业务类型", "拆分4数量", "拆分4业务类型", "拆分5数量", "拆分5业务类型", "拆分6数量", "拆分6业务类型", "拆分7数量", "拆分7业务类型", "拆分8数量", "拆分8业务类型", "拆分9数量", "拆分9业务类型", "拆分10数量", "拆分10业务类型"}...)
+	importCombined = append([]string{"客户名称", "销售商品名称", "定额返利（元）", "返利比例（%）", "搭赠买入量", "每单位运费（元）", "客户编号", "销售商品编号", "赠品商品名称", "赠品商品编号", "返利种类", "返利适用范围", "客户类别", "返利启用", "返利生效日", "返利截止日", "搭赠适用范围", "自动搭赠安排", "搭赠规则名称", "赠送方式", "单订单最多触发次数", "搭赠启用", "搭赠生效日", "搭赠截止日"}, []string{"拆分1数量", "拆分1业务类型", "拆分2数量", "拆分2业务类型", "拆分3数量", "拆分3业务类型", "拆分4数量", "拆分4业务类型", "拆分5数量", "拆分5业务类型", "拆分6数量", "拆分6业务类型", "拆分7数量", "拆分7业务类型", "拆分8数量", "拆分8业务类型", "拆分9数量", "拆分9业务类型", "拆分10数量", "拆分10业务类型"}...)
 )
 
 type importIssue struct {
@@ -33,19 +33,22 @@ type importIssue struct {
 	Message string  `json:"message"`
 }
 type importCSVRow struct {
-	Line   uint64
-	Fields []string
-	legacy []string
+	Line        uint64
+	Fields      []string
+	legacy      []string
+	newCombined bool
+	legacyUnits bool
 }
 
-var importOldColumns = slices.Concat(importCombined[:2], []string{"销售单位"}, importCombined[2:6], []string{"赠品单位"}, importCombined[6:])
+var importLegacy45Columns = append(append([]string{}, importCombined[:5]...), append([]string{"搭赠赠送量"}, importCombined[5:]...)...)
+var importOldColumns = slices.Concat(importCombined[:2], []string{"销售单位"}, importLegacy45Columns[2:6], []string{"赠品单位"}, importLegacy45Columns[6:])
 
 func importPolicyColumns(width int) []string {
 	switch width {
+	case 44:
+		return importCombined
 	case 27, 31, 47:
 		return importOldColumns[:width]
-	case 45:
-		return importCombined
 	}
 	return nil
 }
@@ -118,8 +121,14 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 		header[i] = strings.TrimSpace(header[i])
 	}
 	combined := slices.Equal(columns, importCombined)
+	legacyCombined := false
 	if combined {
-		columns = importPolicyColumns(len(header))
+		if slices.Equal(header, importLegacy45Columns) {
+			columns = importLegacy45Columns
+			legacyCombined = true
+		} else {
+			columns = importPolicyColumns(len(header))
+		}
 	}
 	width := len(columns)
 	if width == 0 || !slices.Equal(header, columns) {
@@ -170,9 +179,17 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 			continue
 		}
 		row := importCSVRow{Line: line, Fields: fields}
-		if combined && width != len(importCombined) {
+		row.newCombined = combined && !legacyCombined && width == len(importCombined)
+		if combined {
 			row.legacy = fields
-			row.Fields = slices.Concat(fields[:2], fields[3:7], fields[8:])
+			if legacyCombined {
+				row.Fields = slices.Concat(fields[:5], fields[6:])
+			} else if width != len(importCombined) {
+				row.legacyUnits = true
+				row.Fields = slices.Concat(fields[:2], fields[3:6], fields[8:])
+			} else {
+				row.Fields = fields
+			}
 		}
 		rows = append(rows, row)
 	}

@@ -24,7 +24,8 @@ func importNewValidation(row importCSVRow, kind string) *importRowValidation {
 func (v *importRowValidation) issue(index *int, code, message string) {
 	var field *string
 	if index != nil && *index >= 0 && *index < len(v.columns) {
-		name := v.columns[*index]
+		column := *index
+		name := v.columns[column]
 		field = &name
 	}
 	line := v.row.Line

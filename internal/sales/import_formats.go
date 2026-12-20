@@ -273,7 +273,7 @@ func importNumeric(raw string, column int, formats []importNumberFormat, date190
 			return "", "编号补零格式最多100位，请改用文本填写"
 		}
 		number = strings.Repeat("0", max(0, format.width-len(number))) + number
-	case importColBuyQuantity, importColGiftQuantity, importColGiftMaxUses:
+	case importColBuyQuantity, importColGiftMaxUses:
 		if strings.Contains(number, ".") {
 			return "", "数量或次数须为整数，请按整数填写"
 		}

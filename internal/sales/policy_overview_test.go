@@ -1439,7 +1439,7 @@ func TestPolicyOverviewTierValidationBoundaries(t *testing.T) {
 		{"duplicate_diff_product", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"甲"},{"buy_quantity":2,"gift_product_id":2,"gift_quantity":1,"label":"乙"}]`, true, 0},
 		{"unknown_field", `[{"buy_quantity":2,"gift_product_id":1,"gift_quantity":1,"label":"历史","legacy_note":"keep","meta":{"x":1}}]`, false, 1},
 		{"split_two", splitTier(2, segment(1, "赠送"), segment(1, "促销")), false, 1},
-		{"split_one", splitTier(1, segment(1, "赠送")), true, 0},
+		{"split_one", splitTier(1, segment(1, "赠送")), false, 1},
 		{"split_ten", splitTier(10, tenSegments...), false, 1},
 		{"split_eleven", splitTier(11, elevenSegments...), true, 0},
 		{"split_zero_quantity", splitTier(2, segment(0, "赠送"), segment(2, "促销")), true, 0},

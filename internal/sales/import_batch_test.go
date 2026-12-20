@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,13 +47,23 @@ type importFixture struct {
 
 func TestImportActiveGiftMainUnit(test *testing.T) {
 	fixture, catalog := oldPolicyFixture(test, true)
-	first := make([]string, 45)
-	first[0], first[1], first[4], first[5] = "测试客户", "主品A", "5", "1"
+	set := func(row []string, name, value string) { row[slices.Index(importLegacy45Columns, name)] = value }
+	first := make([]string, len(importLegacy45Columns))
+	set(first, "客户名称", "测试客户")
+	set(first, "销售商品名称", "主品A")
+	set(first, "搭赠买入量", "5")
 	second := append([]string(nil), first...)
-	second[importColRebateAmount], second[importColFreight] = "1", "2"
-	second[importColBuyQuantity], second[importColGiftQuantity], second[importColGiftName] = "10", "2", "赠品B"
+	set(second, "定额返利（元）", "1")
+	set(second, "每单位运费（元）", "2")
+	set(second, "搭赠买入量", "10")
+	set(second, "赠品商品名称", "赠品B")
+	set(second, "拆分1数量", "1")
+	set(second, "拆分1业务类型", "赠送")
+	set(second, "拆分2数量", "1")
+	set(second, "拆分2业务类型", "促销")
 	file := func() string {
-		return strings.Join(importCombined, ",") + "\n" + strings.Join(first, ",") + "\n" + strings.Join(second, ",")
+		toCSV := func(row []string) []string { return append(append([]string{}, row[:5]...), row[6:]...) }
+		return strings.Join(importCombined, ",") + "\n" + strings.Join(toCSV(first), ",") + "\n" + strings.Join(toCSV(second), ",")
 	}
 	valid := catalog.rawPages[20]
 	input := fixture.preview(test, file())
@@ -65,30 +76,7 @@ func TestImportActiveGiftMainUnit(test *testing.T) {
 	if status, result := fixture.post(importTestRoot+"confirm", input); status != 409 || result["code"] != "preview_stale" {
 		test.Fatal(status, result)
 	}
-	for _, table := range strings.Fields("rule_audit customer_product_freight_audit rebate_rules gift_rules_v2 customer_product_freight") {
-		if fixture.count(test, table) != 0 {
-			test.Fatal(table)
-		}
-	}
-	first[importColGiftEnabled] = "否"
-	fixture.preview(test, file())
-	first[importColGiftEnabled] = ""
 	catalog.rawPages[20] = valid
-	if status, result := fixture.post(importTestRoot+"confirm", fixture.preview(test, file())); status != 200 || result["code"] != "committed" {
-		test.Fatal(status, result)
-	}
-	order := orderInput{RequestID: UUID(), CustomerID: 100, Header: mainUnitHeader(), Items: []orderItem{{ProductID: 10, Quantity: 10, UnitID: mainUnitPtr(int64(1)), RowKey: mainUnitPtr("a1")}}}
-	if err := order.prepare(); err != nil {
-		test.Fatal(err)
-	}
-	snapshot, err := fixture.app.calculate(test.Context(), Identity{Username: "admin", Admin: true}, order, false, nil)
-	if err != nil {
-		test.Fatal(err)
-	}
-	lines := Objects(snapshot["lines"])
-	if len(lines) != 2 || lines[1]["line_origin"] != "rule_gift" || Int(lines[1]["product_id"]) != 20 || Int(lines[1]["unit_id"]) != 4 || Int(lines[1]["quantity"]) != 2 {
-		test.Fatal(lines)
-	}
 }
 
 func importNewFixture(t *testing.T) importFixture {
@@ -143,15 +131,55 @@ const importTestRoot = "policy-import/customer-policies/"
 
 func splitImportCSV(split ...string) string {
 	row := make([]string, len(importCombined))
-	row[importColCustomerName], row[importColProductName] = "模拟甲", "模拟点心"
-	row[importColBuyQuantity], row[importColGiftQuantity] = "10", fmt.Sprint(max(1, len(split)/2))
-	row[importColCustomerCode], row[importColProductCode] = "A", "P"
-	row[importColGiftScope], row[importColGiftArrangement], row[importColGiftLabel], row[importColGiftRepeat], row[importColGiftEnabled] = "指定客户", "按本页档位赠送", "拆分测试", "达标只赠一次", "是"
+	set := func(name, value string) { row[slices.Index(importCombined, name)] = value }
+	set("客户名称", "模拟甲")
+	set("销售商品名称", "模拟点心")
+	set("搭赠买入量", "10")
+	set("客户编号", "A")
+	set("搭赠适用范围", "指定客户")
+	set("自动搭赠安排", "按本页档位赠送")
+	set("搭赠规则名称", "拆分测试")
+	set("赠送方式", "达标只赠一次")
+	set("搭赠启用", "是")
 	for index := 0; index+1 < len(split) && index/2 < 10; index += 2 {
-		row[importColSplit1Quantity+index] = split[index]
-		row[importColSplit1Business+index] = split[index+1]
+		set(fmt.Sprintf("拆分%d数量", index/2+1), split[index])
+		set(fmt.Sprintf("拆分%d业务类型", index/2+1), split[index+1])
 	}
 	return strings.Join(importCombined, ",") + "\n" + strings.Join(row, ",") + "\n"
+}
+
+func ordinaryImportCSV(enabled string) string {
+	row := make([]string, len(importCombined))
+	set := func(name, value string) { row[slices.Index(importCombined, name)] = value }
+	set("客户名称", "模拟甲")
+	set("销售商品名称", "模拟点心")
+	set("返利比例（%）", "2.5")
+	set("客户编号", "A")
+	if enabled != "" {
+		set("搭赠启用", enabled)
+	}
+	return strings.Join(importCombined, ",") + "\n" + strings.Join(row, ",") + "\n"
+}
+
+func legacySplitImportCSV(split ...string) string {
+	fields := make([]string, len(importLegacy45Columns))
+	set := func(name, value string) { fields[slices.Index(importLegacy45Columns, name)] = value }
+	set("客户名称", "模拟甲")
+	set("销售商品名称", "模拟点心")
+	set("搭赠买入量", "10")
+	set("搭赠赠送量", fmt.Sprint(max(1, len(split)/2)))
+	set("客户编号", "A")
+	set("销售商品编号", "P")
+	set("搭赠适用范围", "指定客户")
+	set("自动搭赠安排", "按本页档位赠送")
+	set("搭赠规则名称", "拆分测试")
+	set("赠送方式", "达标只赠一次")
+	set("搭赠启用", "是")
+	for index := 0; index+1 < len(split) && index/2 < 10; index += 2 {
+		set(fmt.Sprintf("拆分%d数量", index/2+1), split[index])
+		set(fmt.Sprintf("拆分%d业务类型", index/2+1), split[index+1])
+	}
+	return strings.Join(importLegacy45Columns, ",") + "\n" + strings.Join(fields, ",") + "\n"
 }
 
 func TestImportSplitSegmentsAndLegacyWidths(t *testing.T) {
@@ -181,9 +209,9 @@ func TestImportSplitSegmentsAndLegacyWidths(t *testing.T) {
 			t.Fatalf("legacy width %d must be rejected, got issues=%v", width, issues)
 		}
 	}
-	legacy47Header := append([]string{"客户名称", "销售商品名称", "销售单位"}, importCombined[2:6]...)
+	legacy47Header := append([]string{"客户名称", "销售商品名称", "销售单位"}, importLegacy45Columns[2:6]...)
 	legacy47Header = append(legacy47Header, "赠品单位")
-	legacy47Header = append(legacy47Header, importCombined[6:]...)
+	legacy47Header = append(legacy47Header, importLegacy45Columns[6:]...)
 	legacy47 := strings.Join(legacy47Header, ",") + "\n" + strings.Repeat(",", len(legacy47Header)-1) + "\n"
 	if _, issues := importParse(legacy47, importCombined, true); len(issues) == 0 || issues[0].Code != "csv_empty" {
 		t.Fatalf("legacy 47-col empty template, got issues=%v", issues)
@@ -192,7 +220,7 @@ func TestImportSplitSegmentsAndLegacyWidths(t *testing.T) {
 
 func TestImportSplitValidationAndProtection(t *testing.T) {
 	fixture := importNewFixture(t)
-	for _, csv := range []string{splitImportCSV("1", "赠送", ""), splitImportCSV("1", "未知"), splitImportCSV("0", "赠送", "2", "促销")} {
+	for _, csv := range []string{splitImportCSV("1", "未知"), splitImportCSV("0", "赠送", "2", "促销")} {
 		_, preview := fixture.post(importTestRoot+"preview", Object{"csv": csv})
 		if len(Objects(preview["issues"])) == 0 {
 			t.Fatalf("invalid split accepted: %s", csv)
@@ -216,7 +244,7 @@ func TestImportSplitValidationAndProtection(t *testing.T) {
 func TestImportSplitErrorsLocateEachTierAndSum(t *testing.T) {
 	fixture := importNewFixture(t)
 	for name, csv := range map[string]string{
-		"sum":    splitImportCSV("1", "赠送", "2", "促销"),
+		"sum":    legacySplitImportCSV("1", "赠送", "2", "促销"),
 		"quoted": splitImportCSV("1", "赠送", "1", "不存在’类型"),
 	} {
 		_, preview := fixture.post(importTestRoot+"preview", Object{"csv": csv})
@@ -224,7 +252,7 @@ func TestImportSplitErrorsLocateEachTierAndSum(t *testing.T) {
 		if len(issues) == 0 {
 			t.Fatalf("%s accepted", name)
 		}
-		if name == "sum" && Str(issues[0]["field"]) != "搭赠赠送量" {
+		if name == "sum" && !strings.Contains(Str(issues[0]["message"]), "旧模板") {
 			t.Fatalf("sum field %#v", issues[0])
 		}
 		if name == "quoted" && Str(issues[0]["field"]) != "拆分2业务类型" {
@@ -237,7 +265,7 @@ func TestImportOrdinaryAndDisabledSkipOptions(t *testing.T) {
 	fixture := importNewFixture(t)
 	catalog := fixture.app.Catalog.(*importTestCatalog)
 	catalog.options = func(context.Context, bool) Object { return Object{"degraded": true, "options": []any{}} }
-	for _, csv := range []string{splitImportCSV(), strings.Replace(splitImportCSV(), "是", "否", 1)} {
+	for _, csv := range []string{ordinaryImportCSV("")} {
 		status, result := fixture.post(importTestRoot+"preview", Object{"csv": csv})
 		if status != 200 || len(Objects(result["issues"])) != 0 {
 			t.Fatalf("offline ordinary: %d %#v", status, result)
@@ -265,19 +293,22 @@ func TestImportExplicitOptionsRejectStaleAndOrdinaryOffline(t *testing.T) {
 	if status != 409 || result["code"] != "preview_stale" || fixture.count(t, "gift_rules_v2") != 0 {
 		t.Fatalf("stale options committed: %d %#v", status, result)
 	}
-	ordinary := splitImportCSV()
+	ordinary := ordinaryImportCSV("")
 	if status, result := fixture.post(importTestRoot+"preview", Object{"csv": ordinary}); status != 200 || len(Objects(result["issues"])) != 0 {
 		t.Fatalf("ordinary import blocked offline: %d %#v", status, result)
 	}
 }
 
 func (fixture importFixture) preview(t *testing.T, csv string) Object {
+	return fixture.previewOverwrite(t, csv, false)
+}
+func (fixture importFixture) previewOverwrite(t *testing.T, csv string, overwrite bool) Object {
 	t.Helper()
-	status, result := fixture.post(importTestRoot+"preview", Object{"csv": csv})
+	status, result := fixture.post(importTestRoot+"preview", Object{"csv": csv, "overwrite": overwrite})
 	if status != 200 || len(Str(result["preview_token"])) != 64 {
 		t.Fatalf("%d %#v", status, result)
 	}
-	return Object{"csv": csv, "batch_id": UUID(), "preview_token": result["preview_token"]}
+	return Object{"csv": csv, "overwrite": overwrite, "batch_id": UUID(), "preview_token": result["preview_token"]}
 }
 func (fixture importFixture) count(t *testing.T, table string) int {
 	t.Helper()

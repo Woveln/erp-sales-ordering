@@ -128,35 +128,47 @@ func policyCheckRebate(rule *policyRebateSave) error {
 func policyCheckTier(tier *policyTier) error {
 	tier.Label = strings.TrimSpace(tier.Label)
 	validQuantity := func(value int64) bool { return value > 0 && value <= 100000 }
-	if !ValidID(tier.GiftProductID) || !validQuantity(tier.BuyQuantity) || !validQuantity(tier.GiftQuantity) ||
+	if !ValidID(tier.GiftProductID) || !validQuantity(tier.BuyQuantity) || tier.GiftQuantity < 0 || tier.GiftQuantity > 100000 ||
 		tier.MaxUses != nil && (!tier.Repeat || !validQuantity(*tier.MaxUses)) || !policyText(tier.Label, 120) ||
 		tier.BuyUnitID != nil || tier.GiftUnitID != nil {
 		return Bad("档位数量、赠品、名称或上限无效")
 	}
 	if tier.Split == nil {
+		if !validQuantity(tier.GiftQuantity) {
+			return Bad("赠送数量须为 1 到 100000 的整数")
+		}
 		return nil
 	}
-	if len(tier.Split) < 2 || len(tier.Split) > 10 {
-		return Bad("拆分档位须为 2 至 10 段")
+	if len(tier.Split) < 1 || len(tier.Split) > 10 {
+		return Bad("赠品段明细须为 1 至 10 段")
 	}
-	remaining := tier.GiftQuantity
+	var total int64
 	for index := range tier.Split {
 		segment := &tier.Split[index]
 		if strings.IndexFunc(segment.BusinessType, unicode.IsControl) >= 0 {
 			return Bad("拆分档位每段业务类型不含控制字符，请重新选择")
 		}
 		segment.BusinessType = strings.TrimSpace(segment.BusinessType)
-		if segment.Quantity < 1 || !policyText(segment.BusinessType, 50) {
+		if !validQuantity(segment.Quantity) || !policyText(segment.BusinessType, 50) {
 			return Bad("拆分档位每段数量须为正整数，业务类型须为 1 至 50 字且不含控制字符")
 		}
-		if remaining < segment.Quantity {
-			return Bad("拆分档位数量合计须等于赠送数量")
+		total += segment.Quantity
+	}
+	if !validQuantity(total) {
+		return Bad("赠送段数量合计须为 1 到 100000 的整数")
+	}
+	if len(tier.Split) == 1 && tier.Split[0].BusinessType == "赠送" {
+		if tier.GiftQuantity > 0 && tier.GiftQuantity != total {
+			return Bad("旧赠送数量与段明细数量不一致，请核对后保存")
 		}
-		remaining -= segment.Quantity
+		tier.GiftQuantity = total
+		tier.Split = nil
+		return nil
 	}
-	if remaining != 0 {
-		return Bad("拆分档位数量合计须等于赠送数量")
+	if tier.GiftQuantity > 0 && tier.GiftQuantity != total {
+		return Bad("旧赠送数量与段明细数量不一致，请核对后保存")
 	}
+	tier.GiftQuantity = total
 	return nil
 }
 

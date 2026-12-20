@@ -341,6 +341,9 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 			logical := column
 			if !header && column < len(columns) {
 				logical = slices.Index(importCombined, columns[column])
+				if columns[column] == "搭赠赠送量" {
+					logical = importColSplit1Quantity
+				}
 			}
 			value, problem := importCellValue(cell, logical, column, formats, shared, date1904)
 			if problem == "invalid" {
@@ -384,19 +387,23 @@ func importExcelRows(sheet *importXMLNode, formats *importExcelStyles, shared []
 			}
 		}
 		columns = importPolicyColumns(width)
+		if columns == nil && width == len(importLegacy45Columns) && slices.Equal(rows[0][:width], importLegacy45Columns) {
+			columns = importLegacy45Columns
+		}
 		if columns == nil {
-			return "", cellError(1, max(width, 45)-1, "表头必须是45列或完整的旧版27、31、47列")
+			return "", cellError(1, max(width, 44)-1, "表头必须是44列或完整的旧版27、31、45、47列")
 		}
 		for column, title := range columns {
 			if rows[0][column] != title {
-				return "", cellError(1, column, "列名或顺序与模板不一致，表头必须是45列或完整的旧版27、31、47列")
+				return "", cellError(1, column, "列名或顺序与模板不一致，表头必须是44列或完整的旧版27、31、45、47列")
 			}
 		}
 	}
 	width := len(columns)
 	var output strings.Builder
 	for _, row := range rows[:last] {
-		for index, value := range row[:width] {
+		for index := 0; index < width; index++ {
+			value := row[index]
 			if index != 0 {
 				output.WriteByte(',')
 			}

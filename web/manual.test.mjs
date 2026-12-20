@@ -96,7 +96,7 @@ test('gift split moves once to its allowed group with exact step subsets', async
     assert.deepEqual(topic.steps.map(item => item.key), keys)
     assert.equal(topic.page, page)
     const tips = topic.tips ?? []
-    const management = ['选项同步', '维护入口', '恢复单行']
+    const management = ['选项同步', '维护入口']
     const submission = tips.filter(tip => tip.gate === 'submit-contract' || tip.gate === 'submit-review')
     // 规则变体保留原三条管理提示；提交入口提示各自按当前提交权分流，内容不会同时出现。
     assert.deepEqual(tips.filter(tip => management.includes(tip.title)).map(tip => tip.title),
@@ -176,15 +176,15 @@ test('导入手册说明同一模板、整批确认和原批次恢复', async ()
   const topic = manualTopicsFor(admin, registry.topics).find(({ id }) => id === 'imports')
   const copy = JSON.stringify(topic)
   assert.match(copy, /首选 Excel 模板.*一份表可同时维护返利、搭赠与运费/)
-  assert.match(copy, /下载 Excel 模板.*「导入表」填写.*45 列/)
+  assert.match(copy, /下载 Excel 模板.*「导入表」填写.*44 列/)
   assert.match(copy, /旧版 .xls 请先另存为 .xlsx/)
-  assert.match(copy, /旧版 27 列、31 列或 47 列须保留完整表头和单位/)
+  assert.match(copy, /旧版 27 列、31 列、45 列或 47 列须保留完整表头和单位/)
   assert.match(copy, /只读取「导入表」，示例页不写入/)
   assert.match(copy, /原始行号、列名和原因/)
   assert.match(copy, /「虚构示例（不导入）」/)
   assert.match(copy, /返利种类.*下载时.*配置.*重新下载/)
   assert.match(copy, /客户、商品和客户类别.*不提供档案下拉/)
-  assert.match(copy, /固定 45 列.*移除原销售单位与赠品单位列/)
+  assert.match(copy, /固定 44 列.*移除原销售单位与赠品单位列/)
   assert.match(copy, /普通数值 2.5 或百分比 2.5%，都表示 2.5% 返利/)
   assert.match(copy, /运费按元填写数字.*不要填时间或百分比/)
   assert.match(copy, /日期填 YYYY-MM-DD，不带时间/)
@@ -194,7 +194,7 @@ test('导入手册说明同一模板、整批确认和原批次恢复', async ()
   assert.match(copy, /单个客户全部商品比例行.*填客户与比例，商品留空/)
   assert.match(copy, /只导入所有客户搭赠.*客户留空.*填写销售商品与主单位档位/)
   assert.match(copy, /只设「不自动搭赠」时.*档位列留空/)
-  assert.match(copy, /Z 至 AS 列.*2–10 段/)
+  assert.match(copy, /Y 至 AR 列.*拆分1为空表示单段原赠送/)
   assert.match(copy, /空白拆分列不清除已有拆分/)
   assert.match(copy, /任一错误都阻止整批确认/)
   assert.match(copy, /修改已有规则需勾选允许覆盖并重新预检/)
@@ -212,7 +212,7 @@ test('关联专题与用户指南同步 Excel 入口，保留 CSV 兼容说明',
   const topics = manualTopicsFor(admin, registry.topics)
   for (const id of ['freight', 'gift-split']) {
     const copy = JSON.stringify(topics.find(topic => topic.id === id))
-    assert.match(copy, /批量导入.*45 列/)
+    assert.match(copy, /批量导入.*44 列/)
     assert.doesNotMatch(copy, /统一 CSV/)
   }
   const guide = await readFile(new URL('../docs/user-guide.md', import.meta.url), 'utf8')
@@ -341,7 +341,7 @@ test('商品单位配置说明和镜头保留独立授权，员工仍可查看�
     assert.doesNotMatch(step.text, /保存本行|该行「保存」/)
   }
   assert.match(stepsFor('gift-split', 'entry').image.alt, /商品列表展示主单位策略入口/)
-  assert.match(stepsFor('gift-split', 'config').image.alt, /分为赠送与促销两段/)
+  assert.match(stepsFor('gift-split', 'config').image.alt, /赠送与促销业务类型/)
   assert.match(stepsFor('freight', 'set').text, /运费与来源/)
 })
 
