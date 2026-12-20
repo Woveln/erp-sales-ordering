@@ -1,6 +1,7 @@
 package sales
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -128,5 +129,37 @@ func TestLegacy47GiftQuantityPreviewFieldMapping(t *testing.T) {
 				t.Fatalf("old 47-column total field mapping: %#v", preview)
 			}
 		})
+	}
+}
+
+func TestLegacyGiftImportFieldsRemainDistinct(t *testing.T) {
+	for _, width := range []int{45, 47} {
+		for _, excel := range []bool{false, true} {
+			for _, field := range []string{"搭赠买入量", "搭赠赠送量"} {
+				name := fmt.Sprintf("width=%d/excel=%t/field=%s", width, excel, field)
+				t.Run(name, func(t *testing.T) {
+					columns := oldPolicyHeader(width)
+					if width == 45 {
+						columns = importLegacy45Columns
+					}
+					row := make([]string, len(columns))
+					values := map[string]string{"客户名称": "模拟甲", "销售商品名称": "模拟点心", "搭赠买入量": "10", "搭赠赠送量": "2", "搭赠规则名称": "字段映射", "拆分1数量": "3", "拆分1业务类型": "赠送"}
+					values[field] = "错误数量"
+					for index, column := range columns {
+						row[index] = values[column]
+					}
+					text, err := oldPolicyFile(t, excel, columns, row)
+					if err != nil {
+						t.Fatal(err)
+					}
+					fixture := importNewFixture(t)
+					_, preview := fixture.post(importTestRoot+"preview", Object{"csv": text, "overwrite": true})
+					issues := Objects(preview["issues"])
+					if len(issues) == 0 || issues[0]["field"] != field {
+						t.Fatalf("width=%d field=%s issues=%#v", width, field, issues)
+					}
+				})
+			}
+		}
 	}
 }

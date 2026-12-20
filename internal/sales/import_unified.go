@@ -416,6 +416,12 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 			legacyValidation := *v
 			legacyValidation.row = legacyRow
 			parsed, ok := legacyValidation.quantity(importColBuyQuantity, "旧模板赠送数量")
+			for index := range legacyValidation.issues {
+				if legacyValidation.issues[index].Field != nil {
+					field := "搭赠赠送量"
+					legacyValidation.issues[index].Field = &field
+				}
+			}
 			v.issues = append(v.issues, legacyValidation.issues...)
 			if ok {
 				legacyGiftQuantity = parsed
