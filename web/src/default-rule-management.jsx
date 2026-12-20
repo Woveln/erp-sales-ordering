@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { PolicyImport } from './policy-import.jsx'
 import { isPolicySchemaConflict, policySchemaConflictMessage } from './policy-schema.js'
-import { GiftSplitFields, giftSplitTotal, splitToForm, useGiftSplitTypes } from './rebate-gift-rules.jsx'
-import { defaultGiftTierPayload } from './default-rule-tiers.js'
+import { GiftSplitFields, giftSplitTotal, useGiftSplitTypes } from './rebate-gift-rules.jsx'
+import { defaultGiftTierForm, defaultGiftTierPayload } from './default-rule-tiers.js'
 
 const windowDefaults = { enabled: true, starts_on: '', ends_on: '' }
 const newTier = {
@@ -76,9 +76,7 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
     setResult(null)
     setForm(category ? {...row,rate:String(row.rate_bps / 100),starts_on:row.starts_on ?? '',ends_on:row.ends_on ?? ''}
       : {...row,product_id:String(row.product_id),starts_on:row.starts_on ?? '',ends_on:row.ends_on ?? '',
-        tiers:row.tiers.map(tier => ({...tier, gift_product_id:String(tier.gift_product_id),
-          gift_quantity:String(tier.gift_quantity), split:tier.split?.length ? splitToForm(tier.split) : [{quantity:String(tier.gift_quantity),business_type:'赠送'}],
-          max_uses:tier.max_uses ?? ''}))})
+        tiers:row.tiers.map(defaultGiftTierForm)})
     if (!category) {
       setEditingProductId(row.product_id)
       setDialogOpen(true)

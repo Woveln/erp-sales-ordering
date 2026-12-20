@@ -33,11 +33,12 @@ type importIssue struct {
 	Message string  `json:"message"`
 }
 type importCSVRow struct {
-	Line        uint64
-	Fields      []string
-	legacy      []string
-	newCombined bool
-	legacyUnits bool
+	Line           uint64
+	Fields         []string
+	legacy         []string
+	newCombined    bool
+	legacyCombined bool
+	legacyUnits    bool
 }
 
 var importLegacy45Columns = append(append([]string{}, importCombined[:5]...), append([]string{"搭赠赠送量"}, importCombined[5:]...)...)
@@ -180,6 +181,7 @@ func importParse(input string, columns []string, strict bool) ([]importCSVRow, [
 		}
 		row := importCSVRow{Line: line, Fields: fields}
 		row.newCombined = combined && !legacyCombined && width == len(importCombined)
+		row.legacyCombined = combined && legacyCombined
 		if combined {
 			row.legacy = fields
 			if legacyCombined {

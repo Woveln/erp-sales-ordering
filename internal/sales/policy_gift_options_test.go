@@ -2,6 +2,7 @@ package sales
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 )
 
@@ -49,5 +50,59 @@ func TestPolicyGiftHandlersUseRecentSameSourceFallback(t *testing.T) {
 	}
 	if catalog.calls != 1 {
 		t.Fatalf("expected one option read, got %d", catalog.calls)
+	}
+}
+
+func TestDefaultGiftSingleSegmentTypePersistsListsAndQuotes(t *testing.T) {
+	for _, businessType := range []string{"促销", "样品"} {
+		t.Run(businessType, func(t *testing.T) {
+			app, catalog := newMainUnitApp(t)
+			catalog.business = Object{"degraded": false, "options": []Object{{"value": "正常"}, {"value": "赠送"}, {"value": "促销"}, {"value": "样品"}}}
+			routes := policyRoutes(t, app.DB, catalog)
+			body, err := json.Marshal(Object{"scope": "all", "product_id": int64(20), "no_auto_gift": false, "enabled": true, "tiers": []Object{{
+				"buy_quantity": 1, "gift_product_id": 20, "gift_quantity": 2, "label": "单段业务类型",
+				"repeat": false, "split": []Object{{"quantity": 2, "business_type": businessType}},
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status, result := policyCall(t, routes["POST /api/admin/gift-rules"], "POST", "/api/admin/gift-rules", nil, string(body)); status != 200 {
+				t.Fatalf("save default %d %#v", status, result)
+			}
+			status, listed := policyCall(t, routes["GET /api/admin/gift-rules"], "GET", "/api/admin/gift-rules?scope=all", nil, "")
+			if status != 200 {
+				t.Fatalf("list defaults %d %#v", status, listed)
+			}
+			var storedType string
+			for _, rule := range Objects(listed["list"]) {
+				if Int(rule["product_id"]) != 20 {
+					continue
+				}
+				tiers := Objects(rule["tiers"])
+				if len(tiers) == 1 {
+					segments := Objects(tiers[0]["split"])
+					if len(segments) == 1 {
+						storedType = Str(segments[0]["business_type"])
+					}
+				}
+			}
+			if storedType != businessType {
+				t.Fatalf("list lost business type %q: %#v", businessType, listed)
+			}
+			input := orderInput{RequestID: UUID(), CustomerID: 100, Header: mainUnitHeader(), Items: []orderItem{{
+				ProductID: 20, Quantity: 1, UnitID: mainUnitPtr(int64(3)), BusinessType: mainUnitPtr("正常"), RowKey: mainUnitPtr("default-gift"),
+			}}}
+			if err := input.prepare(); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := app.calculate(t.Context(), policyAdmin(), input, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := Objects(snapshot["lines"])
+			if len(lines) != 1 {
+				t.Fatalf("quote line count changed: %#v", lines)
+			}
+		})
 	}
 }

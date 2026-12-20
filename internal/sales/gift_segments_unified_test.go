@@ -45,48 +45,61 @@ func TestUnifiedGiftSegmentsLegacy45And44(t *testing.T) {
 	}
 }
 
-func TestLegacy45GiftQuantityValidationWithSegments(t *testing.T) {
+func TestLegacyGiftQuantityValidationAndFieldMappingWithSegments(t *testing.T) {
 	for _, excel := range []bool{false, true} {
-		for _, test := range []struct {
-			name, total string
-			valid       bool
-		}{
-			{name: "blank", total: "", valid: true},
-			{name: "matching", total: "3", valid: true},
-			{name: "zero", total: "0"},
-			{name: "negative", total: "-1"},
-			{name: "invalid", total: "abc"},
-			{name: "fraction", total: "3.5"},
-			{name: "mismatch", total: "2"},
-		} {
-			t.Run(strings.Join([]string{map[bool]string{true: "xlsx", false: "csv"}[excel], test.name}, "/"), func(t *testing.T) {
-				columns := importLegacy45Columns
-				row := make([]string, len(columns))
-				values := map[string]string{
-					"客户名称": "模拟甲", "客户编号": "A", "销售商品名称": "模拟点心", "销售商品编号": "P",
-					"搭赠买入量": "10", "搭赠赠送量": test.total, "搭赠规则名称": "旧总量校验",
-					"拆分1数量": "3", "拆分1业务类型": "赠送",
-				}
-				for index, name := range columns {
-					row[index] = values[name]
-				}
-				text, err := oldPolicyFile(t, excel, columns, row)
-				if err != nil {
-					t.Fatal(err)
-				}
-				fixture := importNewFixture(t)
-				status, preview := fixture.post(importTestRoot+"preview", Object{"csv": text, "overwrite": true})
-				if status != 200 {
-					t.Fatalf("preview status %d: %#v", status, preview)
-				}
-				issues := Objects(preview["issues"])
-				if test.valid != (len(issues) == 0) {
-					t.Fatalf("valid=%v total=%q issues=%#v", test.valid, test.total, issues)
-				}
-				if test.name == "mismatch" && (len(issues) != 1 || issues[0]["code"] != "split_sum") {
-					t.Fatalf("mismatch issue %#v", issues)
-				}
-			})
+		for _, legacy := range []bool{false, true} {
+			for _, test := range []struct {
+				name, total string
+				valid       bool
+			}{
+				{name: "blank", total: "", valid: true},
+				{name: "matching", total: "3", valid: true},
+				{name: "zero", total: "0"},
+				{name: "negative", total: "-1"},
+				{name: "invalid", total: "abc"},
+				{name: "fraction", total: "3.5"},
+				{name: "mismatch", total: "2"},
+			} {
+				t.Run(strings.Join([]string{map[bool]string{true: "xlsx", false: "csv"}[excel], map[bool]string{true: "legacy45", false: "current44"}[legacy], test.name}, "/"), func(t *testing.T) {
+					columns := importCombined
+					if legacy {
+						columns = importLegacy45Columns
+					}
+					row := make([]string, len(columns))
+					values := map[string]string{
+						"客户名称": "模拟甲", "客户编号": "A", "销售商品名称": "模拟点心", "销售商品编号": "P",
+						"搭赠买入量": "10", "搭赠规则名称": "旧总量校验", "拆分1数量": "3", "拆分1业务类型": "赠送",
+					}
+					if legacy {
+						values["搭赠赠送量"] = test.total
+					}
+					for index, name := range columns {
+						row[index] = values[name]
+					}
+					text, err := oldPolicyFile(t, excel, columns, row)
+					if err != nil {
+						t.Fatal(err)
+					}
+					fixture := importNewFixture(t)
+					status, preview := fixture.post(importTestRoot+"preview", Object{"csv": text, "overwrite": true})
+					if status != 200 {
+						t.Fatalf("preview status %d: %#v", status, preview)
+					}
+					issues := Objects(preview["issues"])
+					valid := !legacy || test.valid
+					if valid != (len(issues) == 0) {
+						t.Fatalf("valid=%v legacy=%v total=%q issues=%#v", valid, legacy, test.total, issues)
+					}
+					if legacy && test.name == "mismatch" && (len(issues) != 1 || issues[0]["code"] != "split_sum") {
+						t.Fatalf("mismatch issue %#v", issues)
+					}
+					if legacy && (test.name == "zero" || test.name == "negative" || test.name == "invalid" || test.name == "fraction") {
+						if len(issues) == 0 || issues[0]["field"] != "搭赠赠送量" {
+							t.Fatalf("legacy total field %#v", issues)
+						}
+					}
+				})
+			}
 		}
 	}
 }
