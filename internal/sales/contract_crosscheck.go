@@ -2,24 +2,22 @@ package sales
 
 import (
 	"context"
-	"fmt"
 	"strings"
 )
 
 // crossCheckCache is scoped to one submit request. The contract list proof is
-// immutable for the request digest and remote order being checked, while the
-// detail endpoint is still read at every observation stage. Reusing the proof
-// avoids repeating the same global/scoped contract-list reads during the
-// pre-patch, post-patch and final detail observations.
+// bound to the source, frozen customer, request digest and remote order.
+// Detail reads still run at every observation stage. The final stage bypasses
+// this cache and refreshes customer and contract-list evidence.
 type crossCheckCache struct {
-	proofs map[string]*contractLookupProof
+	proofs map[crossCheckProofKey]*contractLookupProof
 }
 
 type crossCheckCacheKey struct{}
 type bypassCrossCheckCacheKey struct{}
 
 func withCrossCheckCache(ctx context.Context) context.Context {
-	return context.WithValue(ctx, crossCheckCacheKey{}, &crossCheckCache{proofs: make(map[string]*contractLookupProof)})
+	return context.WithValue(ctx, crossCheckCacheKey{}, &crossCheckCache{proofs: make(map[crossCheckProofKey]*contractLookupProof)})
 }
 
 func crossCheckCacheFor(ctx context.Context) *crossCheckCache {
@@ -30,8 +28,14 @@ func crossCheckCacheFor(ctx context.Context) *crossCheckCache {
 	return cache
 }
 
-func crossCheckCacheKeyFor(intent FrozenIntent, want int64) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%d", intent.OrderID, intent.OrderNumber, intent.Customer.CustomerName, intent.AddRequestDigest, want)
+type crossCheckProofKey struct {
+	instance, orderID, number, request string
+	customer                           FrozenCustomerIdentity
+	want                               int64
+}
+
+func crossCheckCacheKeyFor(intent FrozenIntent, want int64) crossCheckProofKey {
+	return crossCheckProofKey{instance: intent.Instance, orderID: intent.OrderID, number: intent.OrderNumber, request: intent.AddRequestDigest, customer: intent.Customer, want: want}
 }
 
 type contractLookupProof struct {
@@ -104,8 +108,12 @@ func (service *contractService) crossCheck(ctx context.Context, intent FrozenInt
 			return &copy, nil
 		}
 	}
-	record, err := service.app.Catalog.Customer(ctx, customer.LocalCustomerID, true)
-	if err != nil || record["name"] != customer.CustomerName || record["zhibang_customer_id"] != formatPositiveOrd(customer.TrustedRemoteCustomerID) {
+	catalog := service.app.Catalog.(*catalogService)
+	source := catalog.current.Load()
+	// Attribution needs identity only. Full Customer also downloads address and
+	// code fields from the customer edit page.
+	records, err := source.customerList(ctx, formatPositiveOrd(customer.LocalCustomerID), "", true)
+	if err != nil || catalog.current.Load() != source || len(records) != 1 || records[0]["name"] != customer.CustomerName || records[0]["zhibang_customer_id"] != formatPositiveOrd(customer.TrustedRemoteCustomerID) {
 		return nil, reject
 	}
 	var verified *contractLookupProof
@@ -134,6 +142,11 @@ func (service *contractService) crossCheck(ctx context.Context, intent FrozenInt
 	if cache := crossCheckCacheFor(ctx); cache != nil && verified != nil {
 		copy := *verified
 		cache.proofs[crossCheckCacheKeyFor(intent, want)] = &copy
+		// The create receipt lookup resolves an initially unknown Ord. Reuse
+		// that proof in the following detail observations for the resolved Ord.
+		if want == -1 && copy.valid(intent) {
+			cache.proofs[crossCheckCacheKeyFor(intent, copy.Ord)] = &copy
+		}
 	}
 	return verified, nil
 }

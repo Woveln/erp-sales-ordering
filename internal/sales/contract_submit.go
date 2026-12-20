@@ -1402,7 +1402,7 @@ func (service *contractService) submitWithEntry(ctx context.Context, user Identi
 		return nil, err
 	}
 
-	capProfile := service.capabilityProfileFor(ctx, intent)
+	var capProfile ContractCapabilityProfile
 	var shippingCaps *shippingCapabilities
 	if prepared != nil {
 		capProfile, shippingCaps = prepared.profile, prepared.caps
