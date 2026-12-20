@@ -11,7 +11,7 @@ import (
 )
 
 func TestOrdinaryDoubleReadPatch(t *testing.T) {
-	for _, mode := range []string{"uncached", "cached", "receipt_cached", "final_duplicate"} {
+	for _, mode := range []string{"uncached", "cached", "receipt_cached", "final_duplicate", "final_customer_drift"} {
 		t.Run(mode, func(t *testing.T) { testOrdinaryDoubleReadPatch(t, mode) })
 	}
 }
@@ -64,6 +64,7 @@ func testOrdinaryDoubleReadPatch(t *testing.T, mode string) {
 	intent.AddRequestDigest = storeHash("request")
 	var patches, globals, scopes, customers, details atomic.Int32
 	var duplicate atomic.Bool
+	var customerDrift atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		encoder := json.NewEncoder(writer)
@@ -97,7 +98,11 @@ func testOrdinaryDoubleReadPatch(t *testing.T, mode string) {
 			values := []any{"SO-1", "客户", 111}
 			if strings.HasSuffix(request.URL.Path, "/custom/list.asp") {
 				customers.Add(1)
-				values = []any{"", "客户", 88}
+				remoteCustomerID := any(88)
+				if customerDrift.Load() {
+					remoteCustomerID = 89
+				}
+				values = []any{"", "客户", remoteCustomerID}
 			} else if strings.HasSuffix(request.URL.Path, "/contract/billlist.asp") {
 				var body Object
 				json.NewDecoder(request.Body).Decode(&body)
@@ -140,10 +145,13 @@ func testOrdinaryDoubleReadPatch(t *testing.T, mode string) {
 		if mode == "final_duplicate" && stage == StageFinal {
 			duplicate.Store(true)
 		}
+		if mode == "final_customer_drift" && stage == StageFinal {
+			customerDrift.Store(true)
+		}
 		_, obs, next, err := service.readVerifiedDetail(ctx, "", intent, stage, 111, history)
-		if duplicate.Load() {
+		if duplicate.Load() || customerDrift.Load() {
 			if err != nil || !hasBlockerCode(obs, "contract_identity_mismatch") || obs.CanAttach {
-				t.Fatalf("final duplicate accepted: %v %+v", err, obs)
+				t.Fatalf("final ownership drift accepted: %v %+v", err, obs)
 			}
 			return
 		}
