@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { CatalogSelect } from './catalog-select.jsx'
 import { PolicyImport } from './policy-import.jsx'
 import { isPolicySchemaConflict, policySchemaConflictMessage } from './policy-schema.js'
-import { GiftSplitFields, giftSplitTotal, splitToForm, splitPayload, useGiftSplitTypes } from './rebate-gift-rules.jsx'
+import { GiftSplitFields, giftSplitTotal, splitToForm, useGiftSplitTypes } from './rebate-gift-rules.jsx'
+import { defaultGiftTierPayload } from './default-rule-tiers.js'
 
 const windowDefaults = { enabled: true, starts_on: '', ends_on: '' }
 const newTier = {
@@ -102,12 +103,7 @@ export function DefaultRuleManagement({ mode, useResource, api }) {
       if (category) {
         await api('/admin/default-rules/category', {...window,category:form.category,rate_bps:Math.round(Number(form.rate)*100)})
       } else {
-        await api('/admin/gift-rules', {scope:'all',product_id:Number(form.product_id),no_auto_gift:false,...window,tiers:form.tiers.map(tier => ({
-          label:tier.label, buy_quantity:Number(tier.buy_quantity),
-          gift_product_id:Number(tier.gift_product_id),
-          gift_quantity:giftSplitTotal(tier.split),split:splitPayload(tier.split)?.length > 1 ? splitPayload(tier.split) : undefined,
-          repeat:tier.repeat,max_uses:tier.repeat && tier.max_uses ? Number(tier.max_uses) : null,
-        }))})
+        await api('/admin/gift-rules', {scope:'all',product_id:Number(form.product_id),no_auto_gift:false,...window,tiers:form.tiers.map(defaultGiftTierPayload)})
       }
       setResult({message:'默认规则已保存。'})
       if (category) data.refresh()

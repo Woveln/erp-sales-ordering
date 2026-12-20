@@ -83,6 +83,17 @@ func importRowGiftQuantity(row importCSVRow) int64 {
 	return value
 }
 
+func importRowGiftQuantityText(row importCSVRow) string {
+	index := 5
+	if row.legacyUnits {
+		index = 6
+	}
+	if row.newCombined || len(row.legacy) <= index {
+		return ""
+	}
+	return row.legacy[index]
+}
+
 func importCombinedTemplateCSV() string {
 	var builder strings.Builder
 	builder.WriteString("\ufeff")
@@ -396,8 +407,19 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 	}
 	if splitSet {
 		legacyGiftQuantity := int64(0)
-		if !row.newCombined {
-			legacyGiftQuantity = importRowGiftQuantity(row)
+		legacyGiftQuantitySet := false
+		if !row.newCombined && importRowGiftQuantityText(row) != "" {
+			legacyGiftQuantitySet = true
+			legacyRow := row
+			legacyRow.Fields = slices.Clone(row.Fields)
+			legacyRow.Fields[importColBuyQuantity] = importRowGiftQuantityText(row)
+			legacyValidation := *v
+			legacyValidation.row = legacyRow
+			parsed, ok := legacyValidation.quantity(importColBuyQuantity, "旧模板赠送数量")
+			v.issues = append(v.issues, legacyValidation.issues...)
+			if ok {
+				legacyGiftQuantity = parsed
+			}
 		}
 		gap := false
 		splitError := false
@@ -446,7 +468,7 @@ func importTierDraftOf(v *importRowValidation, d *importDirectory, original Obje
 			if total > 100000 {
 				column := importSplitColumns[0][0]
 				v.issue(&column, "gift_quantity", "段数量合计须为 1 到 100000 的整数")
-			} else if legacyGiftQuantity > 0 && total != legacyGiftQuantity {
+			} else if legacyGiftQuantitySet && total != legacyGiftQuantity {
 				column := importSplitColumns[0][0]
 				v.issue(&column, "split_sum", "旧模板赠送数量与段合计不一致，请修正后重试")
 			}
