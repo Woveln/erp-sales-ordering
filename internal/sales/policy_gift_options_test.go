@@ -3,6 +3,7 @@ package sales
 import (
 	"context"
 	"encoding/json"
+	"math/big"
 	"testing"
 )
 
@@ -59,8 +60,8 @@ func TestDefaultGiftSingleSegmentTypePersistsListsAndQuotes(t *testing.T) {
 			app, catalog := newMainUnitApp(t)
 			catalog.business = Object{"degraded": false, "options": []Object{{"value": "正常"}, {"value": "赠送"}, {"value": "促销"}, {"value": "样品"}}}
 			routes := policyRoutes(t, app.DB, catalog)
-			body, err := json.Marshal(Object{"scope": "all", "product_id": int64(20), "no_auto_gift": false, "enabled": true, "tiers": []Object{{
-				"buy_quantity": 1, "gift_product_id": 20, "gift_quantity": 2, "label": "单段业务类型",
+			body, err := json.Marshal(Object{"scope": "all", "product_id": int64(10), "no_auto_gift": false, "enabled": true, "tiers": []Object{{
+				"buy_quantity": 20, "gift_product_id": 20, "gift_quantity": 2, "label": "单段业务类型",
 				"repeat": false, "split": []Object{{"quantity": 2, "business_type": businessType}},
 			}}})
 			if err != nil {
@@ -75,7 +76,7 @@ func TestDefaultGiftSingleSegmentTypePersistsListsAndQuotes(t *testing.T) {
 			}
 			var storedType string
 			for _, rule := range Objects(listed["list"]) {
-				if Int(rule["product_id"]) != 20 {
+				if Int(rule["product_id"]) != 10 {
 					continue
 				}
 				tiers := Objects(rule["tiers"])
@@ -89,19 +90,39 @@ func TestDefaultGiftSingleSegmentTypePersistsListsAndQuotes(t *testing.T) {
 			if storedType != businessType {
 				t.Fatalf("list lost business type %q: %#v", businessType, listed)
 			}
+			tx, err := app.DB.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := app.Policy.Resolve(t.Context(), tx, 100, "A类", []PolicyRef{{ProductID: 10, Quantity: 20, MainQuantity: new(big.Rat).SetInt64(20), Eligible: true}}, "2026-12-20")
+			if rollbackErr := tx.Rollback(); rollbackErr != nil {
+				t.Fatal(rollbackErr)
+			}
+			if err != nil || len(resolved.Gifts) != 1 || len(resolved.Gifts[0]) != 1 {
+				t.Fatalf("saved rule did not resolve at its threshold: %v %#v", err, resolved)
+			}
 			input := orderInput{RequestID: UUID(), CustomerID: 100, Header: mainUnitHeader(), Items: []orderItem{{
-				ProductID: 20, Quantity: 1, UnitID: mainUnitPtr(int64(3)), BusinessType: mainUnitPtr("正常"), RowKey: mainUnitPtr("default-gift"),
+				ProductID: 10, Quantity: 20, UnitID: mainUnitPtr(int64(1)), BusinessType: mainUnitPtr("正常"), RowKey: mainUnitPtr("default-gift"),
 			}}}
 			if err := input.prepare(); err != nil {
 				t.Fatal(err)
 			}
-			snapshot, err := app.calculate(t.Context(), policyAdmin(), input, false, nil)
-			if err != nil {
+			state := &quoteState{
+				app: app, user: policyAdmin(), input: input,
+				products: map[int64]Object{20: catalog.products[20]},
+				refs:     []PolicyRef{{ProductID: 10, UnitID: 1, Quantity: 20, Eligible: true}},
+				policies: resolved, usedKeys: map[string]bool{}, failed: map[int]Object{}, mainGroups: map[int64]*purchaseMainGroup{},
+			}
+			if _, err := state.mainGroup(t.Context(), catalog.products[20]); err != nil {
 				t.Fatal(err)
 			}
-			lines := Objects(snapshot["lines"])
+			lines := state.giftLines(0)
 			if len(lines) != 1 {
-				t.Fatalf("quote line count changed: %#v", lines)
+				t.Fatalf("single-segment gift quote should emit one segment: %#v", lines)
+			}
+			generated := lines[0]
+			if generated == nil || generated["business_type"] != businessType || Int(generated["quantity"]) != 2 || generated["gift"] != true {
+				t.Fatalf("quote lost generated single-segment type or quantity: %#v", lines)
 			}
 		})
 	}

@@ -14,7 +14,7 @@ async function loadDefaultRuleTierFlow() {
   return { module: await import(pathToFileURL(output).href), cleanup: () => rm(directory, { recursive: true, force: true }) }
 }
 
-test('default gift single-segment type survives edit, request, save, list and edit again', async () => {
+test('default gift single-segment type survives form editing, mock API round-trip, save and list echo', async () => {
   const { module: flow, cleanup } = await loadDefaultRuleTierFlow()
   try {
     for (const business_type of ['促销', '样品']) {

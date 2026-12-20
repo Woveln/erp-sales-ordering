@@ -32,7 +32,7 @@ func (v *importRowValidation) issue(index *int, code, message string) {
 	v.issues = append(v.issues, importIssue{Line: &line, Field: field, Code: code, Message: message})
 }
 func importValidationFieldName(row importCSVRow, columns []string, index int) string {
-	if row.legacyCombined && index == importColBuyQuantity {
+	if (row.legacyCombined || row.legacyUnits) && index == importColBuyQuantity {
 		return "搭赠赠送量"
 	}
 	if index >= 0 && index < len(columns) {

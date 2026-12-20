@@ -103,3 +103,30 @@ func TestLegacyGiftQuantityValidationAndFieldMappingWithSegments(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacy47GiftQuantityPreviewFieldMapping(t *testing.T) {
+	for _, excel := range []bool{false, true} {
+		name := "csv"
+		if excel {
+			name = "xlsx"
+		}
+		t.Run(name, func(t *testing.T) {
+			columns := oldPolicyHeader(47)
+			row := make([]string, len(columns))
+			values := map[string]string{"客户名称": "模拟甲", "销售商品名称": "模拟点心", "搭赠买入量": "10", "搭赠赠送量": "无效数量", "搭赠规则名称": "旧单位模板", "拆分1数量": "3", "拆分1业务类型": "赠送"}
+			for index, column := range columns {
+				row[index] = values[column]
+			}
+			text, err := oldPolicyFile(t, excel, columns, row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture := importNewFixture(t)
+			_, preview := fixture.post(importTestRoot+"preview", Object{"csv": text, "overwrite": true})
+			issues := Objects(preview["issues"])
+			if len(issues) == 0 || issues[0]["field"] != "搭赠赠送量" {
+				t.Fatalf("old 47-column total field mapping: %#v", preview)
+			}
+		})
+	}
+}
