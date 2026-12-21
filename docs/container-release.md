@@ -39,6 +39,10 @@ v1.0.23 的动态 glibc 程序在旧 Podman/libseccomp 默认过滤下，未知�
 - 真实旧 Podman 1.6.4 准入必须另行获得授权，在隔离的同环境（相同旧内核、Podman/libseccomp、真实旧默认过滤、SELinux、原 UID、拟用卷属主与权限、原资源限制、专用临时卷、独立端口、禁外联）上验证同一发布制品，并记录现场内核/引擎版本、双版本身份、实际 errno、命令与输出。官方原生 amd64 CI 对同一制品的完整注入矩阵（四个 errno 探针格、默认双成功、旧版 EPERM 负控与 ENOSYS 对照、候选两组 CLI 及 `oldkernel.json` 组合限制全链）是必须的旧版因果对照；它只证明同一程序在注入条件下的因果行为，不替代现场真实旧环境实测。候选的 `commit`、`version`、`archive_sha256`、`image_id`、`binary_sha256` 必须与官方 CI 的 `verified-image` 及 `verified-provenance.txt` 逐项一致，旧 v1.0.23 的摘要/配置 ID/程序 SHA-256 必须与固定值一致，任何重新编译或漂移都使既有证据失效。真实旧 Podman 默认过滤下旧 v1.0.23 会失败并报 `pthread_create failed`/`Operation not permitted`，且旧 libseccomp 无法注入 `ENOSYS`，现场实际 errno 仍为 `EPERM`；必须保留失败与实际 errno 记录，不得记为 ENOSYS 注入成功，现场也不重复强制注入或直接套用现代 `scripts/runtime-compat.sh`。现场必须在原隔离不放宽（不切 unconfined、不增加能力、不改只读根/网络/默认 seccomp）的前提下，核对双版本身份与实际 errno，复现旧版 `pthread_create` EPERM 负控，并按拟用 UID、卷属主/权限与资源限制实测候选（与官方 CI 的镜像默认 UID 10001 和脚本临时卷结果分开记录），验证 CLI、健康（含按同镜像原 `HEALTHCHECK` 命令在容器内实际执行并核对退出码与顶层健康；旧引擎 `inspect` 无 `Healthcheck` 元数据或不能证明自动调度时，记录自动调度未证实并使用外部探活，不得宣称自动调度已验）、手册权限、模拟开单重试、并发写入与重启读取、升级恢复及上一可启动回滚版本；证据缺失、身份/摘要漂移、负控未复现、候选失败或无法确认原隔离时一律暂缓准入，不得放宽限制或静默跳过。
 - 局限：现代 CI 门禁在较新内核上用 Docker 默认 seccomp 仅注入目标 errno，不等于真实 Podman 1.6.4、旧内核、SELinux、原 UID 与资源限制的完整现场环境；也不替代对其它未知 syscall 缺项的实测。静态链接后 musl/Go 的安全更新必须重新构建并重新发布镜像，不能替换动态库；源码当前不加载 SQLite 外部扩展，静态 musl 下也不支持 `dlopen` 扩展。`netgo` 不覆盖 `nsswitch` 的特殊 NSS 模块；现场若依赖非标准 NSS，需另行验证。真实旧机准入仍须按后续“验收制品与现场复核”另行授权执行。
 
+## 版本说明（v1.0.33）
+
+- 客户总览支持批量删除返利与搭赠规则，操作前可预览删除数量，并需明确确认后执行。
+
 ## 历史版本说明（v1.0.0）
 
 - 本次目标版本为 `v1.0.0`，与 `Cargo.toml` 的本包版本 `1.0.0` 一致；用户已明确要求本次发布并构建 `v1.0.0`，因此本次 Tag、GHCR/ACR 双仓发布及发布所需 PR 合入不再逐项索要授权。
