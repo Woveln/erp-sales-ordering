@@ -2370,6 +2370,21 @@ test('通用规则并列客户类别返利与通用商品搭赠，并提供客�
   assert.match(renderManual(manualAdmin, 'gift-split'), /优惠与规则/)
 })
 
+test('批量停用删除只在按客户配置页暴露，超限有提示且失败显示真实原因', () => {
+  const customerSource = readFileSync(new URL('./src/customer-policies.jsx', import.meta.url), 'utf8')
+  const rulesSource = readFileSync(new URL('./src/rebate-gift-rules.jsx', import.meta.url), 'utf8')
+  assert.match(customerSource, /<BulkRules kind="rebate"/)
+  assert.match(customerSource, /<BulkRules kind="gift"/)
+  assert.doesNotMatch(rulesSource, /<BulkRules/)
+  assert.match(rulesSource, /一次最多批量操作 500 条规则/)
+  assert.match(rulesSource, /data\.error \|\| data\.message/)
+  const manualSource = readFileSync(new URL('./src/manual/topics/rebate-rules.js', import.meta.url), 'utf8')
+  assert.match(manualSource, /入口在「按客户配置」/)
+  assert.match(manualSource, /最多 500 条/)
+  assert.match(manualSource, /批量删除有单独二次确认/)
+  assert.match(manualSource, /不含运费、默认赠品或已提交订单快照/)
+})
+
 test('普通页零 Tab 是正常状态，不会被合并页失权逻辑踢回默认页', () => {
   // 只有声明 Tab 的合并页才需要「零可用 Tab → 退出父页」。
   assert.equal(ui.pageDeclaresTabs('orders'), false)

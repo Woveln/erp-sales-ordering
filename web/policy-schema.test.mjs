@@ -23,6 +23,7 @@ let importModule = null
 
 const POLICY_WRITE_CASES = [
   ['POST', '/admin/rebate-rules'],
+  ['POST', '/admin/rules/bulk'],
   ['DELETE', '/admin/rebate-rules/12'],
   ['POST', '/admin/gift-rules'],
   ['DELETE', '/admin/gift-rules/34'],
