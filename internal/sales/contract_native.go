@@ -670,7 +670,7 @@ func BuildEndpointFieldTable(writeCfg, headersCfg, fieldsCfg, policyCfg Object) 
 			kind = FieldKindText
 			advisory = true
 			splitRequired = true
-		case "freight_unit", "freight_total", "rebate_unit", "rebate_total":
+		case "freight_unit", "freight_total", "rebate_unit", "rebate_total", "discounted_unit_price", "discounted_total":
 			kind = FieldKindNumericCol
 			advisory = true
 		}

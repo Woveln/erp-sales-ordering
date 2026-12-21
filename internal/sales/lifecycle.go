@@ -212,6 +212,7 @@ func (app *App) transition(ctx context.Context, user Identity, id, action string
 }
 
 type auditOrderKey struct{}
+type auditRequestKey struct{}
 
 func (app *App) mutate(operation string) Handler {
 	return func(writer http.ResponseWriter, req *http.Request, user Identity) error {
@@ -242,6 +243,11 @@ func (app *App) mutate(operation string) Handler {
 		started := time.Now()
 		Audit("order.start", Object{"operation": action, "order_id": id})
 		ctx := context.WithValue(req.Context(), auditOrderKey{}, id)
+		requestID := id
+		if input.RequestID != "" {
+			requestID = input.RequestID
+		}
+		ctx = context.WithValue(ctx, auditRequestKey{}, requestID)
 		var view Object
 		var err error
 		switch operation {

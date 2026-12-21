@@ -2,7 +2,7 @@ package sales
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -82,7 +82,7 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 	if err != nil {
 		return err
 	}
-	if writing && (old.state == "pending" || automatic && old.state != "" || input != nil && (old.state != "ready" || old.confirmation != input.Confirmation || old.operator != user.Username)) {
+	if writing && (old.state == "pending" || old.requestID != "" || automatic && old.state != "" || input != nil && (old.state != "ready" || old.confirmation != input.Confirmation || old.operator != user.Username)) {
 		return staleObservation()
 	}
 	client := app.shippingClient()
@@ -112,11 +112,19 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 				next = old.confirmed()
 			}
 		} else {
-			next.drift = old.verified.Valid && old.verified.String != digest(current.Fields)
+			// Ready tokens bind versions and fields. Recovery uses the last
+			// verified address, which survives confirmation token refreshes.
+			next.drift = old.verified.Valid && (current.Null || old.verified.String != digest(current.Fields))
+			if next.drift {
+				next.conflict = true
+			} else if old.drift {
+				next.conflict = false
+			}
 			if writable {
 				entries, err = client.addressesRaw(ctx, customer)
 				if err == nil {
 					next.state, next.operator, next.confirmation, next.target = "ready", user.Username, UUID(), binding
+					next.requestID = ""
 				}
 			}
 			if old.state == "ready" && next.confirmation == old.confirmation {
@@ -138,6 +146,10 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 		}
 		return nil
 	}
+	// Automatic and manual submissions use the v2 submission ledger. The
+	// capability contract for this path is shipping.manual_write, which is
+	// already reflected in writable. ModifyEnabled describes the legacy
+	// direct PUT path and is absent on production Bridge v2.0.23.
 	if !writable {
 		return Conflict("当前合同收货地址仅可查看")
 	}
@@ -178,8 +190,8 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 	if !target.completed() || automatic && !shippingFiveEqual(target, frozen) {
 		return changed("客户地址已变化，请重新读取")
 	}
-	selection := shippingWriteBody(customer, current.ContractVersion, shippingSelection{input.AddressID, input.AddressVersion})
-	body := Object{"selection": selection, "expected_address_revision": current.AddressRevision, "replace_existing": *input.Replace}
+	requestID := UUID()
+	body := shippingSubmissionBody(requestID, customer, current.ContractVersion, current.AddressRevision, *input.Replace, shippingSelection{input.AddressID, input.AddressVersion})
 	raw, err := marshalContractRequestOnce(ContractEndpointShippingWrite, ContractEnvelopeRequest{Body: body})
 	if err != nil {
 		return err
@@ -187,16 +199,22 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 	lock := manualWriter(id)
 	lock.Lock()
 	defer lock.Unlock()
-	next.state, next.target, next.rev = "pending", digest(target), old.rev+1
+	next.state, next.target, next.rev, next.requestID = "pending", digest(target), old.rev+1, requestID
 	if err := app.advanceManual(ctx, id, old, next); err != nil {
 		return err
 	}
 	if !shippingFiveEqual(current.Fields, target) {
-		writeWire, sendErr := client.shippingEnvelope(ctx, ContractEndpointShippingWrite, http.MethodPut, "/v1/contracts/"+ord+"/shipping-address/manual", ContractEnvelopeRequest{RawBody: raw})
-		_, writeErr := interpretShippingWrite(writeWire, sendErr, ord, customer)
-		after, readErr := client.contractShippingRaw(ctx, ord, customer)
-		var failure *shippingBridgeError
-		if errors.As(writeErr, &failure) && failure.Kind == "conflict" {
+		writeWire, sendErr := client.shippingEnvelope(ctx, ContractEndpointShippingWrite, http.MethodPost, "/v1/contracts/"+ord+"/shipping-address-submissions", ContractEnvelopeRequest{RawBody: raw})
+		var writeErr error
+		if sendErr != nil || writeWire.HTTP != http.StatusOK || writeWire.Parsed == nil {
+			writeErr = &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: writeWire.HTTP}
+		} else {
+			receipt := writeWire.Parsed
+			if receipt["schema"] != "contract-address-modify/v1" || fmt.Sprint(receipt["ord"]) != ord || receipt["request_id"] != requestID || receipt["customer_id"] == nil || fmt.Sprint(receipt["customer_id"]) != customer || receipt["state"] != "confirmed" || receipt["ok"] != true || receipt["attempted"] != true || receipt["replayed"] != false || receipt["evidence"] != "upstream_save_receipt" || receipt["shipping_address"] != nil {
+				writeErr = &shippingBridgeError{Kind: "attempted", Code: "upstream_uncertain", HTTPStatus: writeWire.HTTP}
+			}
+		}
+		if writeErr != nil && writeWire.HTTP == http.StatusConflict {
 			failed := next
 			failed.state, failed.conflict = "conflict", true
 			if err := app.advanceManual(ctx, id, next, failed); err != nil {
@@ -204,6 +222,14 @@ func (service *contractService) updateAttachedShipping(ctx context.Context, user
 			}
 			return Conflict("合同或地址已变化，请重新读取")
 		}
+		if writeErr != nil {
+			if _, receiptErr := client.shippingSubmission(ctx, ord, requestID); receiptErr != nil {
+				return FailCode(502, "shipping_unverified", "收货地址提交结果待核，请只读取提交记录，不要重复提交")
+			}
+		}
+		// A save receipt confirms the ledger. Only a fresh address read
+		// verifies that the contract currently contains the target.
+		after, readErr := client.contractShippingRaw(ctx, ord, customer)
 		if readErr != nil || after.Null || !shippingFiveEqual(after.Fields, target) {
 			return FailCode(502, "shipping_unverified", "未能确认修改结果，请只读取现址，不要重复提交")
 		}

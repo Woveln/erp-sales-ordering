@@ -6,6 +6,8 @@
 
 ## 1. 部署前准备
 
+合同收货地址写入使用 Bridge v2.0.19 的 `POST /v1/contracts/{ord}/shipping-address-submissions`。销售端为每次提交生成唯一 `request_id`，提交后通过 `GET /v1/contracts/{ord}/shipping-address-submissions/{request_id}` 对账。成功、明确拒绝和待核状态分别处理，未知结果保持待核并禁止自动重试。
+
 - 使用 GitHub 私有仓库指定的交付提交，在原生 Linux x86_64 构建机准备固定版本 Go（`.go-version`，当前 1.26.11）、musl 开发工具链（`scripts/toolchain.env`，当前 musl 1.2.4-2）、GCC（竞态测试用）、binutils（`readelf`）、Node.js（`.node-version`，当前 22.24.0）、npm、curl 及 SQLite 命令行；`go-sqlite3` 需要 CGO。生产容器使用固定 digest 的 Ubuntu 24.04 用户空间（CA、时区、curl 与 shell 运维能力），业务程序是静态 musl ELF，运行时不依赖 glibc；Node.js 和编译工具只装在构建机，不进入运行镜像。构建前运行 `scripts/check-toolchain.sh` 核对版本与 `libc.a` 摘要。
 - 确认部署主机能访问真实智邦实例。使用获授权的智邦账号验证每个岗位的客户和商品可见范围。智邦链路优先使用 HTTPS。智邦只提供 HTTP 时，将该链路留在受控内网。开单入口使用 HTTPS。
 - 向智邦管理员取得真实客户和产品列表响应中的 `source.table.cols[].id` 样本。需要核实商品实际成交价和单位，并确认合同明细如何接收单据票据类型。商品税率不从商品档案读取。模拟服务字段 ID 仅适用于模拟联调。
@@ -288,7 +290,7 @@ ZHIBANG_CONTRACT_POLICY_FIELDS='{"rebate_amount":"!B__SysCusmf_0_11001_3972_0","
 
 这些合同字段键必须从目标智邦实例的新增接口帮助或实际详情列中核实。开单中有值却未映射的字段会在写入前被拒绝，避免静默遗漏。原点实例已实测明细须以 JSON 文本传入，详情单位名称字段为 `UnitName`（`Unit` 已变为单位 ID）、价格为 `priceAfterTax`、总额为 `Money1`。合同备注使用智邦原生 `Remark` 字段。客户商品运费按商品行、自动搭赠行和手工赠送行的数量与对应单位运费合计；运费大于零时写入智邦「运费参考」自定义字段（`ZHIBANG_CONTRACT_POLICY_FIELDS.freight_amount`，原点实例键 `!B__SysCusmf_0_11001_510_0`），不写原生 `Extras`，也不计入合同金额。开单选择的「运费承担方式」随订单快照保存；未配置策略字段映射时仅在本系统保存和显示，配置后才写入智邦「运费承担方式」自定义字段（`freight_mode`，原点实例键 `!B__SysCusmf_0_11001_3974_0`）。该字段只作信息留痕，不改变合同金额口径。物流公司在开单页选择（仅送货），来自智邦物流公司档案；自提单不写。合同关联前会核对总额、商品、整单优惠及已映射的返利、搭赠、运费和运费承担方式字段；旧合同若曾在 `Extras` 中携带运费，仍按原口径兼容核对。
 
-`ZHIBANG_CONTRACT_POLICY_FIELDS` 可选，用于映射本系统算出的订单确认返利合计、赠送摘要、运费参考和运费承担方式。默认保留在本系统，搭赠商品以独立零价明细写入合同。两个必填键为 `rebate_amount`、`gift_summary`，两个可选键为 `freight_amount`、`freight_mode`，四个键必须互不相同；订单有运费但未配置 `freight_amount` 时提交会被拒绝。已配置本映射但缺少 `freight_mode`，且选择了运费承担方式时也拒绝；整个映射未配置时，承担方式仅保存在本系统，不因此拒绝。旧「政策」和「单件返利金额」字段不用配置。
+`ZHIBANG_CONTRACT_POLICY_FIELDS` 可选，用于映射本系统算出的订单确认返利合计、赠送摘要、运费参考和运费承担方式。默认保留在本系统，搭赠商品以独立零价明细写入合同。合同明细 `detail_fields` 另支持 `discounted_unit_price`（4955，优惠后总价除采购主单位数量，保留 6 位小数）与 `discounted_total`（4962，优惠后行总价，按分写入）；两列按行优惠分摊计算并经 Bridge 明细回读核对，缺键或不一致只读告警，不能视为已同步。两个必填键为 `rebate_amount`、`gift_summary`，两个可选键为 `freight_amount`、`freight_mode`，四个键必须互不相同；订单有运费但未配置 `freight_amount` 时提交会被拒绝。已配置本映射但缺少 `freight_mode`，且选择了运费承担方式时也拒绝；整个映射未配置时，承担方式仅保存在本系统，不因此拒绝。旧「政策」和「单件返利金额」字段不用配置。
 
 ### 合同主单位与开单前提
 

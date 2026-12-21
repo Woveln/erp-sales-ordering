@@ -166,12 +166,28 @@ func existingOrder(ctx context.Context, db orderReader, id, body string, user Id
 type preparedDirect struct {
 	intent   FrozenIntent
 	request  ContractEnvelopeRequest
+	profile  ContractCapabilityProfile
+	caps     *shippingCapabilities
 	boundary LeaseBoundary
 }
 
 type preparedDirectKey struct{}
 
 func (app *App) prepareDirect(ctx context.Context, service *contractService, user Identity, input orderInput, snapshot Object) (*preparedDirect, error) {
+	if err := Permitted(user.Staff()); err != nil {
+		return nil, err
+	}
+	if !service.Enabled() {
+		return nil, Fail(503, "智邦合同写入尚未启用")
+	}
+	if user.Token == "" {
+		return nil, Fail(403, "请用有合同写入权限的智邦账号登录")
+	}
+	for _, line := range Objects(snapshot["lines"]) {
+		if line["base_quantity"] != nil && line["purchase_main_quantity"] != true {
+			return nil, Conflict("旧订单按基本单位计算，已暂停提交，请核对原单及智邦合同明细 4637")
+		}
+	}
 	day := LocalTime().Format("20060102")
 	var sequence int64
 	if err := app.DB.QueryRowContext(ctx, "SELECT COALESCE((SELECT last_seq FROM order_number_counters WHERE day=?),0)", day).Scan(&sequence); err != nil {
@@ -202,7 +218,8 @@ func (app *App) prepareDirect(ctx context.Context, service *contractService, use
 		if err = verifyContractOrderAmountConsistency(order, snapshot, &intent); err != nil {
 			return nil, err
 		}
-		decision := EvaluateContractPreflight(service.capabilityProfileFor(ctx, intent), intent)
+		profile, caps := service.capabilityProfileAndShippingCapabilities(ctx, intent)
+		decision := EvaluateContractPreflight(profile, intent)
 		if !decision.Allowed {
 			return nil, FailCode(409, preflightErrorCode(decision), decision.Reason)
 		}
@@ -210,11 +227,11 @@ func (app *App) prepareDirect(ctx context.Context, service *contractService, use
 			return nil, err
 		}
 		if intent.Shipping.Selected {
-			if err = service.revalidateShippingBeforeAdd(ctx, snapshot, intent); err != nil {
+			if err = service.revalidateShippingBeforeAdd(ctx, snapshot, intent, caps); err != nil {
 				return nil, err
 			}
 		}
-		return &preparedDirect{intent: intent, request: request}, nil
+		return &preparedDirect{intent: intent, request: request, profile: profile, caps: caps}, nil
 	}
 	return nil, Conflict("今日订单编号已全部占用，请次日再试")
 }
@@ -224,6 +241,12 @@ func (app *App) createOrder(ctx context.Context, user Identity, input orderInput
 }
 
 func (app *App) createOrderAttempt(ctx context.Context, user Identity, input orderInput, direct bool, retries int) (Object, error) {
+	stageStarted := time.Now()
+	orderStage := func(stage string) {
+		now := time.Now()
+		Audit("order.phase", Object{"operation": map[bool]string{true: "create_contract", false: "create"}[direct], "stage": stage, "elapsed_ms": now.Sub(stageStarted).Milliseconds()})
+		stageStarted = now
+	}
 	if err := input.checkShippingPermission(user); err != nil {
 		return nil, err
 	}
@@ -271,6 +294,7 @@ func (app *App) createOrderAttempt(ctx context.Context, user Identity, input ord
 	if order != nil {
 		return finish(order)
 	}
+	orderStage("calculate_snapshot")
 	snapshot, err := app.confirmed(ctx, user, input, nil, direct)
 	if err != nil {
 		return nil, err
@@ -282,13 +306,11 @@ func (app *App) createOrderAttempt(ctx context.Context, user Identity, input ord
 	if direct {
 		if service, ok := app.Contract.(*contractService); ok {
 			ctx = context.WithValue(ctx, creationPreviewKey{}, new(contractProof))
-			if err = service.preflightDirectCreate(ctx, user, input.CustomerID, snapshot); err != nil {
-				return nil, err
-			}
 			prepared, err = app.prepareDirect(ctx, service, user, input, snapshot)
 			if err != nil {
 				return nil, err
 			}
+			orderStage("prepare_contract")
 		}
 	}
 	tx, err := app.DB.BeginTx(ctx, nil)
@@ -348,7 +370,7 @@ func (app *App) createOrderAttempt(ctx context.Context, user Identity, input ord
 		if !service.originOK() {
 			return nil, Conflict("订单号或来源已变化，请重新提交")
 		}
-		profile := service.capabilityProfileFor(ctx, intent)
+		profile := prepared.profile
 		storeCtx := contractSubmitContext(ctx, user, intent, profile, EvaluateContractPreflight(profile, intent))
 		prepared.boundary, err = service.beginClaimTx(context.WithValue(storeCtx, preparedDirectKey{}, prepared), tx, user, intent, &intent.ReturnRevision)
 		if err != nil {
@@ -359,6 +381,7 @@ func (app *App) createOrderAttempt(ctx context.Context, user Identity, input ord
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
+	orderStage("persist_order")
 	if prepared != nil {
 		return app.Contract.(*contractService).submitWithEntry(ctx, user, id, &prepared.intent.ReturnRevision, ContractEntryDirectCreate)
 	}

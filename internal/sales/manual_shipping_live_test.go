@@ -81,7 +81,7 @@ func TestManualShippingDefaultBridge(t *testing.T) {
 					adds.Add(1)
 				case strings.HasSuffix(req.URL.Path, "/shipping-address"):
 					reads.Add(1)
-				case strings.HasSuffix(req.URL.Path, "/shipping-address/manual"):
+				case strings.HasSuffix(req.URL.Path, "/shipping-address-submissions"):
 					writes.Add(1)
 				case strings.HasSuffix(req.URL.Path, "/detail-fields"):
 					details.Add(1)

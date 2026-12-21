@@ -38,6 +38,51 @@ func contractUnitCents(amount, quantity int64) int64 {
 	}
 	return (amount + quantity/2) / quantity
 }
+
+// contractDiscountedUnit is the post-discount amount divided by the frozen
+// purchase-main-unit quantity.  Keep six decimal places here: unlike a money
+// value this is an intermediate formula input, and rounding it to cents can
+// make the ERP's quantity*unit formula differ from the line total.
+func contractDiscountedTotal(price, quantity, discount int64) (int64, bool) {
+	if price < 0 || quantity <= 0 || discount < 0 {
+		return 0, false
+	}
+	gross := new(big.Int).Mul(big.NewInt(price), big.NewInt(quantity))
+	net := gross.Sub(gross, big.NewInt(discount))
+	if net.Sign() < 0 || !net.IsInt64() {
+		return 0, false
+	}
+	return net.Int64(), true
+}
+
+func contractDiscountedUnit(total, quantity int64) (string, bool) {
+	if total < 0 || quantity <= 0 {
+		return "", false
+	}
+	// Store the formula input as integer millionths of yuan.  Pick the nearest
+	// representable value, then require the ERP's 2-decimal result (quantity ×
+	// 4955) to round back to the exact line amount.  Never silently drift cents.
+	numerator := new(big.Int).Mul(big.NewInt(total), big.NewInt(1_000_000))
+	denominator := big.NewInt(quantity)
+	micro := new(big.Int).Quo(new(big.Int).Add(numerator, new(big.Int).Div(denominator, big.NewInt(2))), denominator)
+	target := big.NewInt(total)
+	for _, delta := range []int64{0, -1, 1, -2, 2} {
+		candidate := new(big.Int).Add(micro, big.NewInt(delta))
+		if candidate.Sign() < 0 {
+			continue
+		}
+		product := new(big.Int).Mul(candidate, denominator)
+		product.Add(product, big.NewInt(500_000)).Quo(product, big.NewInt(1_000_000))
+		if product.Cmp(target) == 0 {
+			text := candidate.String()
+			if len(text) <= 6 {
+				text = strings.Repeat("0", 7-len(text)) + text
+			}
+			return text[:len(text)-6] + "." + text[len(text)-6:], true
+		}
+	}
+	return "", false
+}
 func contractRebate(snapshot Object) int64 {
 	if snapshot["rebate_cents"] != nil {
 		return Int(snapshot["rebate_cents"])
@@ -120,13 +165,13 @@ func (service *contractService) detailValues(snapshot, line Object) Object {
 }
 
 func (service *contractService) contractDetailValues(snapshot, line Object, scaled int64) Object {
-	detail := Object{"configured": false, "mapped": []string{}, "rebate_unit_cents": nil, "rebate_total_cents": nil, "freight_unit_cents": nil, "freight_total_cents": nil, "freight_pay_mode": nil, "logistics_company": nil}
+	detail := Object{"configured": false, "mapped": []string{}, "rebate_unit_cents": nil, "rebate_total_cents": nil, "freight_unit_cents": nil, "freight_total_cents": nil, "discounted_unit_price": nil, "discounted_total_cents": nil, "freight_pay_mode": nil, "logistics_company": nil}
 	if !service.Enabled() {
 		return detail
 	}
 	mapped := []string{}
 	rebate, freight, quantity := Int(contractLineRebate(snapshot, line)), Int(line["freight_cents"]), Int(line["quantity"])
-	for _, key := range []string{"business_type", "rebate_unit", "rebate_total", "freight_unit", "freight_total", "freight_pay_mode", "logistics_company"} {
+	for _, key := range []string{"business_type", "rebate_unit", "rebate_total", "freight_unit", "freight_total", "discounted_unit_price", "discounted_total", "freight_pay_mode", "logistics_company"} {
 		if service.fields[key] == nil {
 			continue
 		}
@@ -164,6 +209,23 @@ func (service *contractService) contractDetailValues(snapshot, line Object, scal
 			case "freight_total":
 				if freightTarget(line) {
 					detail[output] = freight
+				}
+			case "discounted_unit_price":
+				output = key
+				// The formula quantity is the frozen purchase-main-unit quantity,
+				// not the order-line quantity (which may use another unit).
+				if unit, err := contractFrozenUnit(line); err == nil {
+					if total, valid := contractDiscountedTotal(Int(unit["amount_cents"]), 1, Int(line["discount_cents"])); valid {
+						if price, valid := contractDiscountedUnit(total, scaled); valid {
+							detail[key] = price
+						}
+					}
+				}
+			case "discounted_total":
+				if unit, err := contractFrozenUnit(line); err == nil {
+					if total, valid := contractDiscountedTotal(Int(unit["amount_cents"]), 1, Int(line["discount_cents"])); valid {
+						detail[output] = total
+					}
 				}
 			}
 		}
@@ -219,7 +281,9 @@ func (service *contractService) bridgeValues(snapshot, line Object, scaled int64
 			continue
 		}
 		value := Str(values[field.key])
-		if cents := values[field.key+"_cents"]; cents != nil {
+		if field.key == "discounted_unit_price" {
+			value = Str(values[field.key])
+		} else if cents := values[field.key+"_cents"]; cents != nil {
 			value = contractCents(Int(cents))
 		}
 		if field.key == "discount_policy" {
@@ -243,6 +307,27 @@ func (service *contractService) Validate(ctx context.Context, snapshot Object, r
 		return nil
 	}
 	lines := Objects(snapshot["lines"])
+	if service.fields["discounted_unit_price"] != nil || service.fields["discounted_total"] != nil {
+		for index, line := range lines {
+			unit, err := contractFrozenUnit(line)
+			if err != nil {
+				return err
+			}
+			quantity, quantityOK := contractScale(unit["quantity"], 2)
+			if !quantityOK {
+				return Bad(fmt.Sprintf("合同第 %d 行采购主单位数量无效，无法计算优惠后金额", index+1))
+			}
+			net, valid := contractDiscountedTotal(Int(unit["amount_cents"]), 1, Int(line["discount_cents"]))
+			if !valid {
+				return Bad(fmt.Sprintf("合同第 %d 行优惠后金额无效，无法写入 4955/4962", index+1))
+			}
+			if service.fields["discounted_unit_price"] != nil {
+				if _, valid := contractDiscountedUnit(net, quantity); !valid {
+					return Bad(fmt.Sprintf("合同第 %d 行优惠后单价超过 6 位精度，无法按分还原 4962，请调整数量或优惠", index+1))
+				}
+			}
+		}
+	}
 	if slices.ContainsFunc(lines, contractSplit) {
 		if service.fields["business_type"] != contractBusiness {
 			return Bad("拆分搭赠订单需要在智邦合同明细中写入各自的业务类型，但明细业务类型未映射到 " + contractBusiness + "（4102）；请配置 detail_fields.business_type 后重试")

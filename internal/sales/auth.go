@@ -225,6 +225,26 @@ func (app *App) login(writer http.ResponseWriter, req *http.Request, _ Identity)
 
 func (app *App) protect(pattern string, handler Handler) http.HandlerFunc {
 	return func(writer http.ResponseWriter, req *http.Request) {
+		manualShippingRequest := pattern == "GET /api/orders/{id}/shipping-address" || pattern == "PUT /api/orders/{id}/shipping-address"
+		started := time.Now()
+		responseStatus := http.StatusOK
+		result := "ok"
+		errorCode := ""
+		if manualShippingRequest {
+			defer func() {
+				data := Object{
+					"order_id":   req.PathValue("id"),
+					"method":     req.Method,
+					"status":     responseStatus,
+					"result":     result,
+					"elapsed_ms": time.Since(started).Milliseconds(),
+				}
+				if errorCode != "" {
+					data["error_code"] = errorCode
+				}
+				Audit("shipping.manual_request", data)
+			}()
+		}
 		writer.Header().Set("Cache-Control", "no-store")
 		var user Identity
 		var err error
@@ -248,8 +268,10 @@ func (app *App) protect(pattern string, handler Handler) http.HandlerFunc {
 		if err == nil {
 			return
 		}
+		result = "rejected"
 		var rejected *extractionError
 		if errors.As(err, &rejected) {
+			responseStatus, errorCode = rejected.Status, "invalid_request"
 			writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			writer.WriteHeader(rejected.Status)
 			writer.Write([]byte(rejected.Message))
@@ -258,7 +280,30 @@ func (app *App) protect(pattern string, handler Handler) http.HandlerFunc {
 		var failure *APIError
 		if !errors.As(err, &failure) {
 			failure = Fail(500, "数据库操作失败")
+			errorCode = "internal_error"
+		} else if failure.Code != "" {
+			errorCode = failure.Code
+		} else {
+			switch failure.Status {
+			case http.StatusUnauthorized:
+				errorCode = "unauthenticated"
+			case http.StatusForbidden:
+				errorCode = "permission_denied"
+			case http.StatusBadRequest, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+				errorCode = "invalid_request"
+			case http.StatusNotFound:
+				errorCode = "order_not_found"
+			case http.StatusConflict:
+				errorCode = "state_conflict"
+			case http.StatusBadGateway:
+				errorCode = "bridge_error"
+			case http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				errorCode = "bridge_unavailable"
+			default:
+				errorCode = fmt.Sprintf("http_%d", failure.Status)
+			}
 		}
+		responseStatus = failure.Status
 		if failure.Status == 401 && pattern != "POST /api/auth/login" {
 			app.Auth.mu.Lock()
 			delete(app.Auth.sessions, sessionID(req))

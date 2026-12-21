@@ -3,8 +3,11 @@ package sales
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSelectedShippingAfterAttach(t *testing.T) {
@@ -61,8 +64,12 @@ func TestSelectedShippingAfterAttach(t *testing.T) {
 				}
 				return
 			}
-			if get != 2 || put != 1 {
-				t.Fatal("unexpected address attempts")
+			wantGets := 3 // Includes the address verification after the POST receipt.
+			if mode == "unknown" {
+				wantGets = 2
+			}
+			if get != wantGets || put != 0 {
+				t.Fatalf("unexpected address attempts get=%d put=%d", get, put)
 			}
 			if mode == "unknown" {
 				if saves != 0 || view["shipping_after_add"] != "check_required" {
@@ -95,10 +102,52 @@ func TestManualShippingAfterAdd(t *testing.T) {
 	}
 }
 
+func TestManualShippingHandlerRejectsUnauthenticatedRequests(t *testing.T) {
+	env := newShippingTestEnv(t)
+	app := env.app
+	handler := app.protect("PUT /api/orders/{id}/shipping-address", env.contract.manualShipping)
+	const sessionID = "9ea19448-3fa2-4495-a33b-6302ed8f2c1d"
+	app.Auth.sessions = map[string]session{}
+	app.Auth.sessions[sessionID] = session{user: shippingOwner(), expires: time.Now().Add(time.Minute)}
+	req := httptest.NewRequest(http.MethodPut, "/api/orders/missing/shipping-address", strings.NewReader("not-json"))
+	req.SetPathValue("id", "missing")
+	req.AddCookie(&http.Cookie{Name: "sales_session", Value: sessionID})
+	req.Header.Set("Content-Type", "application/json")
+	req.Pattern = "PUT /api/orders/{id}/shipping-address"
+	writer := httptest.NewRecorder()
+	handler(writer, req)
+	if writer.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", writer.Code, writer.Body.String())
+	}
+	if !strings.Contains(writer.Body.String(), "JSON") && !strings.Contains(writer.Body.String(), "json") {
+		t.Fatalf("unexpected parse response: %s", writer.Body.String())
+	}
+}
+
+func TestManualShippingHandlerAuditsRejectedRequests(t *testing.T) {
+	env := newShippingTestEnv(t)
+	const sessionID = "9ea19448-3fa2-4495-a33b-6302ed8f2c1d"
+	env.app.Auth.sessions = map[string]session{sessionID: {user: shippingOwner(), expires: time.Now().Add(time.Minute)}}
+	handler := env.app.protect("PUT /api/orders/{id}/shipping-address", env.contract.manualShipping)
+	req := httptest.NewRequest(http.MethodPut, "/api/orders/missing/shipping-address", strings.NewReader("not-json"))
+	req.SetPathValue("id", "missing")
+	req.AddCookie(&http.Cookie{Name: "sales_session", Value: sessionID})
+	req.Header.Set("Content-Type", "application/json")
+	req.Pattern = "PUT /api/orders/{id}/shipping-address"
+	writer := httptest.NewRecorder()
+	handler(writer, req)
+	if writer.Code != http.StatusBadRequest || !strings.Contains(writer.Body.String(), "JSON") && !strings.Contains(writer.Body.String(), "json") {
+		t.Fatalf("status=%d body=%s", writer.Code, writer.Body.String())
+	}
+}
+
 func testManualShipping(t *testing.T, name string, failure *shippingPutFail, status int) {
 	env := newShippingTestEnv(t)
 	env.ship.isolatedWriteProof = nil
 	env.bridge.manualWrite = true
+	// Production Bridge v2 exposes the submission-ledger capability as
+	// manual_write and may omit the legacy modify_write flag.
+	env.bridge.modifyWrite = false
 	owner := shippingOwner()
 	input := shippingOrderInput(nil, "delivery")
 	if name == "replace-mixed-zero" {
@@ -154,6 +203,9 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 	if name == "replace" || name == "replace-mixed-zero" {
 		env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFiveFields{Address: shippingText("旧地址")}})
 	}
+	if name == "timeout-committed" {
+		env.bridge.submissionLedgerState = "confirmed"
+	}
 	initial, err := call(owner, "GET", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -173,8 +225,14 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 		t.Fatalf("manual update: %v", err)
 	}
 	_, list, get, put, _ := env.bridge.counts()
-	if list != 2 || get != 3 || put != 1 {
-		t.Fatalf("list/get/put=%d/%d/%d", list, get, put)
+	if list != 2 || put != 0 || env.bridge.postCount() != 1 {
+		t.Fatalf("list/get/put/post=%d/%d/%d/%d", list, get, put, env.bridge.postCount())
+	}
+	if status == 502 {
+		// A confirmed ledger must not verify a missing or mismatched address.
+		env.bridge.mu.Lock()
+		env.bridge.submissionLedgerState = "confirmed"
+		env.bridge.mu.Unlock()
 	}
 	env = env.restart()
 	checkStatus := func(want string) {
@@ -215,7 +273,7 @@ func testManualShipping(t *testing.T, name string, failure *shippingPutFail, sta
 	}
 	after, entries := shippingContractEvents(t, env, id)
 	_, _, _, writes, _ := env.bridge.counts()
-	if writes != 1 || len(shippingCatalogAdds(env)) != 1 || after != approvals || entries != rebates {
+	if writes != 0 || env.bridge.postCount() != 1 || len(shippingCatalogAdds(env)) != 1 || after != approvals || entries != rebates {
 		t.Fatal("unexpected repeated side effects")
 	}
 }

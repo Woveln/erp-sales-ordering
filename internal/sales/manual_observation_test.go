@@ -27,7 +27,7 @@ func TestManualShippingUpgrade(t *testing.T) {
 	if _, err = db.Exec(`UPDATE manual_shipping_attempts SET conflicted=1 WHERE state='verified'; INSERT INTO manual_shipping_attempts(confirmation_id,order_id,operator,target_digest,state,conflicted,verified_digest) VALUES('ambiguous','ambiguous','owner','binding','ready',1,'digest')`); err != nil {
 		t.Fatal(err)
 	}
-	if err = migrate(db, 32); err != nil {
+	if err = migrate(db, 33); err != nil {
 		t.Fatal(err)
 	}
 	app := App{DB: db}
@@ -39,6 +39,13 @@ func TestManualShippingUpgrade(t *testing.T) {
 		row, err := app.manualAttempt(t.Context(), id)
 		if err != nil || row.rev != 0 || row.verified.Valid != (id == "verified" || id == "ambiguous") {
 			t.Fatalf("invalid migration %s: %v", id, err)
+		}
+		wantRequestID := ""
+		if id == "pending" {
+			wantRequestID = id
+		}
+		if row.requestID != wantRequestID {
+			t.Fatalf("%s request_id=%q, want %q", id, row.requestID, wantRequestID)
 		}
 	}
 }
@@ -109,7 +116,10 @@ func TestManualShippingReverseOrder(t *testing.T) {
 	status := func(want string) {
 		t.Helper()
 		if got, _ := shippingOrderStatus(shippingViewOf(t, env, owner, id)); got != want {
-			t.Fatalf("%s != %s", got, want)
+			row, rowErr := env.app.manualAttempt(t.Context(), id)
+			current, readErr := env.ship.contractShippingRaw(t.Context(), "48", "7")
+			input := []any{"48", "7", current.Fields.object()}
+			t.Fatalf("%s != %s: attempt=%+v attemptErr=%v readErr=%v null=%t fields=%s digestInput=%s digest=%s", got, want, row, rowErr, readErr, current.Null, canonicalMarshalString(current.Fields.object()), canonicalMarshalString(input), storeHash(input))
 		}
 	}
 	entry := shippingAddressFixture()
@@ -150,7 +160,7 @@ func TestManualShippingReverseOrder(t *testing.T) {
 	read()
 	release()
 	status("verified")
-	env.bridge.setState(shippingBridgeState{})
+	env.bridge.setState(shippingBridgeState{Present: true, Fields: shippingFiveFields{Address: shippingText("别的地址")}})
 	read()
 	status("conflict")
 	env.bridge.setState(target)
@@ -200,7 +210,7 @@ func TestManualShippingReverseOrder(t *testing.T) {
 	status("verified")
 	_, _, _, puts, saves := env.bridge.counts()
 	approvals, rebates := shippingContractEvents(t, env, id)
-	if puts != 2 || saves != 1 || approvals != 1 || rebates != 1 || len(shippingCatalogAdds(env)) != 1 {
+	if puts != 0 || saves != 1 || approvals != 1 || rebates != 1 || len(shippingCatalogAdds(env)) != 1 {
 		t.Fatalf("puts=%d saves=%d approvals=%d rebates=%d", puts, saves, approvals, rebates)
 	}
 }

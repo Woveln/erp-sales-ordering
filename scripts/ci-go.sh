@@ -175,9 +175,19 @@ run_suite() {
   fi
   echo "$name 通过，用时 $((SECONDS-started)) 秒"
 }
-run_suite race env CC=gcc go test -mod=readonly -race -count=1 -v ./...
-run_suite musl go test -mod=readonly -count=1 -tags netgo \
-  -ldflags "-linkmode external -extldflags -static" -v ./...
+# Daily and manual runs exercise the entire suite with both toolchains.
+if [[ ${CI_SCOPE:-full} == core ]]; then
+  cases='^Test(ConfiguredLANBridge|ContractMockParity|VerifiedContractDirectReplay|ShippingSimulatedBridgeReadWriteUnavailable|ShippingCapabilitiesListFailClosedAndStrictIDs|ApprovalEvidence|WiringApprovalOverlap|SplitGiftHistoryPrivacyAndManualZero)$'
+  run_suite core go test -mod=readonly -count=1 -tags netgo -trimpath \
+    -ldflags "-linkmode external -extldflags -static" -v -run "$cases" ./internal/sales
+  for required in ConfiguredLANBridge VerifiedContractDirectReplay ContractMockParity WiringApprovalOverlap; do
+    grep -q "^--- PASS: Test$required " "$reference/core.log" || { echo "缺少关键回归 $required" >&2; exit 1; }
+  done
+else
+  run_suite race env CC=gcc go test -mod=readonly -race -count=1 -v ./...
+  run_suite musl go test -mod=readonly -count=1 -tags netgo \
+    -ldflags "-linkmode external -extldflags -static" -v ./...
+fi
 unset MOCK_TEST_SALES_URL
 run_suite flow env MOCK_TEST_SALES_BIN="$SALES_TEST_GO_BIN" MOCK_TEST_REQUIRE_BRIDGE=1 \
   node --test --test-reporter=tap mock/contract-flow.test.mjs
