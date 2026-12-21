@@ -1,5 +1,5 @@
 export const columns = [
-  '客户名称', '销售商品名称', '定额返利（元）', '返利比例（%）', '搭赠买入量', '搭赠赠送量',
+  '客户名称', '销售商品名称', '定额返利（元）', '返利比例（%）', '搭赠买入量',
   '每单位运费（元）', '客户编号', '销售商品编号', '赠品商品名称', '赠品商品编号', '返利种类', '返利适用范围',
   '客户类别', '返利启用', '返利生效日', '返利截止日', '搭赠适用范围', '自动搭赠安排', '搭赠规则名称', '赠送方式',
   '单订单最多触发次数', '搭赠启用', '搭赠生效日', '搭赠截止日',
@@ -19,18 +19,18 @@ const otherTier = { ...packTier, label: '保留原拆分档位', buy_quantity: 2
 export const exampleCsv = '\uFEFF' + [
   columns.join(','),
   ...[
-    [customer.name, product.name, '1.25', '', '10', '1', '1.80'],
-    [customer.name, product.name, '', '2.5', '15', '2', '1.80', '', '', '', '', '陈列费'],
-    [],
-    [otherCustomer.name, product.name, '', '', '', '', '0'],
-  ].map(values => values.length ? columns.map((_, index) => values[index] ?? '').join(',') : ''),
+    { 客户名称: customer.name, 销售商品名称: product.name, '定额返利（元）': '1.25', 搭赠买入量: '10', 拆分1数量: '1', 拆分1业务类型: '赠送', '每单位运费（元）': '1.80' },
+    { 客户名称: customer.name, 销售商品名称: product.name, '返利比例（%）': '2.5', 搭赠买入量: '15', 拆分1数量: '2', 拆分1业务类型: '赠送', '每单位运费（元）': '1.80', 返利种类: '陈列费' },
+    null,
+    { 客户名称: otherCustomer.name, 销售商品名称: product.name, '每单位运费（元）': '0' },
+  ].map(values => values ? columns.map(name => values[name] ?? '').join(',') : ''),
 ].join('\r\n')
 
 export function examplePreview({ actor = 'mock-admin', overwrite = true, invalid = false } = {}) {
   const rows = [
-    { line: 2, fields: { '定额返利（元）': '1.25', 搭赠买入量: '10', 搭赠赠送量: '1', '每单位运费（元）': '1.80' },
+    { line: 2, fields: { '定额返利（元）': '1.25', 搭赠买入量: '10', 拆分1数量: '1', 拆分1业务类型: '赠送', '每单位运费（元）': '1.80' },
       customer, product, gift_product: product },
-    { line: 3, fields: { '返利比例（%）': '2.5', 搭赠买入量: '15', 搭赠赠送量: '2', '每单位运费（元）': '1.80' },
+    { line: 3, fields: { '返利比例（%）': '2.5', 搭赠买入量: '15', 拆分1数量: '2', 拆分1业务类型: '赠送', '每单位运费（元）': '1.80' },
       customer, product, gift_product: product },
     { line: 5, fields: { '每单位运费（元）': '0', ...(invalid ? { 客户名称: otherCustomer.name } : {}) },
       customer: invalid ? null : otherCustomer, product, gift_product: null },

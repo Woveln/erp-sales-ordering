@@ -147,7 +147,7 @@ func TestImportExcelRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, expected := range map[string][]string{"xl/workbook.xml": {"导入表", "返利选项", "hidden", "填写说明", "虚构示例（不导入）"}, "xl/worksheets/sheet1.xml": {"D2", "L2:L1001", "$A$2", "AA2:AA1001", "AS2:AS1001"}} {
+	for name, expected := range map[string][]string{"xl/workbook.xml": {"导入表", "返利选项", "hidden", "填写说明", "虚构示例（不导入）"}, "xl/worksheets/sheet1.xml": {"D2", "L2:L1001", "$A$2", "Z2:Z1001", "AR2:AR1001"}} {
 		file, err := archive.Open(name)
 		if err != nil {
 			t.Fatal(err)
@@ -164,7 +164,7 @@ func TestImportExcelRoundtrip(t *testing.T) {
 		}
 	}
 	styles := `<styleSheet><numFmts><numFmt numFmtId="165" formatCode="00000"/></numFmts><cellStyleXfs><xf numFmtId="9"/></cellStyleXfs><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="165"/><xf xfId="0" applyNumberFormat="false"/></cellXfs></styleSheet>`
-	data = importExcelFixture(t, `<row r="5" customFormat="1" s="3"><c r="A5" t="inlineStr"><is><t>示例,客户</t></is></c><c r="D5"><v>2.50E-2</v></c><c r="H5" s="2"><v>7</v></c><c r="P5" s="1"><v>61</v></c></row>`, styles)
+	data = importExcelFixture(t, fmt.Sprintf(`<row r="5" customFormat="1" s="3"><c r="A5" t="inlineStr"><is><t>示例,客户</t></is></c><c r="%s5"><v>2.50E-2</v></c><c r="%s5" s="2"><v>7</v></c><c r="%s5" s="1"><v>61</v></c></row>`, reportLetter(importColRebatePercent), reportLetter(importColCustomerCode), reportLetter(importColRebateStart)), styles)
 	text, err = importConvert(data)
 	if err != nil {
 		t.Fatal(err)
@@ -185,7 +185,7 @@ func TestImportExcelInvalid(t *testing.T) {
 		`<row r="2"><c r="B2"/><c r="B2"/></row>`:                   "重复的单元格",
 		`<row r="2"><c r="A3"/></row>`:                              "行号与所在行不一致",
 		`<row r="1002"><c r="D1002"><v>0</v></c></row>`:             "1000数据行",
-		`<row r="2"><c r="AT2" t="str"><v>1</v></c></row>`:          "超出模板45列",
+		`<row r="2"><c r="AT2" t="str"><v>1</v></c></row>`:          "超出模板44列",
 		`<row r="2"><c r="A2" t="str"><v>abc&#10;def</v></c></row>`: "控制字符",
 		`<row r="2"><c r="E2" s="999"><v>1</v></c></row>`:           "样式引用不存在",
 		`<mergeCell ref="A2:B2"/>`:                                  "合并单元格",

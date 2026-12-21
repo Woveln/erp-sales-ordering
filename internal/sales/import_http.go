@@ -383,7 +383,7 @@ func (app *App) importBatch(confirm bool) Handler {
 			unlock()
 			return err
 		}
-		if input.kind != "customer-policies" || len(plan.ExplicitSplits) == 0 && len(plan.giftIDs) == 0 {
+		if len(plan.Issues) > 0 || input.kind != "customer-policies" || len(plan.ExplicitSplits) == 0 && len(plan.giftIDs) == 0 {
 			return finalize(tx, unlock, plan)
 		}
 		_ = tx.Rollback()

@@ -32,13 +32,13 @@ func TestImportExcelRejectsNonEmptyCellsOutsideHeaderWidth(t *testing.T) {
 			name:  "legacy 25 columns rejected",
 			width: 25,
 			body:  `<row r="2"><c r="A2" t="inlineStr"><is><t>客户</t></is></c></row>`,
-			want:  "表头必须是45列",
+			want:  "表头必须是44列",
 		},
 		{
 			name:  "legacy 31 columns rejected",
 			width: 31,
 			body:  `<row r="2"><c r="A2" t="inlineStr"><is><t>客户</t></is></c></row>`,
-			want:  "表头必须是45列",
+			want:  "表头必须是44列",
 		},
 		{
 			name:  "45 columns outside width rejected",
@@ -57,7 +57,7 @@ func TestImportExcelRejectsNonEmptyCellsOutsideHeaderWidth(t *testing.T) {
 }
 
 func TestImportExcelKeepsSparseCellsAndFormulaRejection(t *testing.T) {
-	data := importExcelWidthFixture(t, 45, `<row r="5"><c r="A5" t="inlineStr"><is><t>客户</t></is></c><c r="AS5" t="inlineStr"><is><t>促销</t></is></c></row>`)
+	data := importExcelWidthFixture(t, 44, `<row r="5"><c r="A5" t="inlineStr"><is><t>客户</t></is></c><c r="AR5" t="inlineStr"><is><t>促销</t></is></c></row>`)
 	text, err := importConvert(data)
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +66,7 @@ func TestImportExcelKeepsSparseCellsAndFormulaRejection(t *testing.T) {
 	if len(lines) != 5 || !strings.HasSuffix(lines[4], ",促销") {
 		t.Fatalf("sparse row was not preserved: %q", lines)
 	}
-	formula := importExcelWidthFixture(t, 45, `<row r="2"><c r="C2"><f>1+1</f><v>2</v></c></row>`)
+	formula := importExcelWidthFixture(t, 44, `<row r="2"><c r="C2"><f>1+1</f><v>2</v></c></row>`)
 	if _, err := importConvert(formula); err == nil || !strings.Contains(err.Error(), "不支持公式") {
 		t.Fatalf("expected formula rejection, got %v", err)
 	}

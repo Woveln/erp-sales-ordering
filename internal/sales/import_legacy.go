@@ -24,12 +24,20 @@ func importNewValidation(row importCSVRow, kind string) *importRowValidation {
 func (v *importRowValidation) issue(index *int, code, message string) {
 	var field *string
 	if index != nil && *index >= 0 && *index < len(v.columns) {
-		name := v.columns[*index]
+		column := *index
+		name := importValidationFieldName(v.row, v.columns, column)
 		field = &name
 	}
 	line := v.row.Line
 	v.issues = append(v.issues, importIssue{Line: &line, Field: field, Code: code, Message: message})
 }
+func importValidationFieldName(row importCSVRow, columns []string, index int) string {
+	if index >= 0 && index < len(columns) {
+		return columns[index]
+	}
+	return "模板之外"
+}
+
 func (v *importRowValidation) check(index int, value any, err error) (any, bool) {
 	if err != nil {
 		message := err.Error()

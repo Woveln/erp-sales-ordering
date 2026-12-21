@@ -45,7 +45,7 @@ test('保存错误优先打开对应分区，字段标注与错误说明关联',
   const giftError = renderDetails({ baseline: { rebates: [rebate], gift }, errors: { gift: '截止日不能早于生效日。' } })
   assert.equal(activePanel(giftError), 'gift')
   assert.match(giftError, /id="policy-gift-ends_on"[^>]*aria-invalid="true" aria-describedby="policy-gift-error"/)
-  assert.match(giftError, /拆分赠品行/)
+  assert.match(giftError, /赠品段明细/)
   assert.match(giftError, /单订单最多触发次数/)
   const freightError = renderDetails({ baseline: { gift, freight: { product: { unit_cents: 0, revision: 1 } } }, errors: { 'freight:product': '模拟金额错误' } })
   assert.equal(activePanel(freightError), 'freight')

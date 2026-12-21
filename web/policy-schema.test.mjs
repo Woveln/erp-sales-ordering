@@ -438,7 +438,7 @@ test('升级说明与手册明确重置三类规则且不承诺迁移保留，�
   assert.match(section0028, /清空全部返利规则、搭赠规则及客户商品运费.*停用、过期及通用规则/)
   assert.match(section0028, /不承诺迁移保留/)
   assert.match(section0028, /返利种类、审计记录和已提交订单快照保留/)
-  assert.match(section0028, /45 列政策、5 列运费模板/)
+  assert.match(section0028, /44 列政策、5 列运费模板/)
   assert.match(section0028, /刷新/)
   const section1023 = guide.slice(idx1023, guide.indexOf('## 新建销售订单'))
   assert.doesNotMatch(section1023, /自本版起/)

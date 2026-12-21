@@ -126,7 +126,7 @@ func TestImportScopeDisabledInheritedAndStructuralErrorsSkipOptionsAndLocateSing
 	}
 
 	// 3. Single-segment split on line 3 beside a valid ordinary tier on line 2:
-	// must report at line 3 column 拆分2数量 and make 0 option reads.
+	// An incomplete pair reports its business type column before reading options.
 	line2 := make([]string, len(importCombined))
 	line2[importColCustomerName], line2[importColProductName] = "模拟乙", "模拟点心"
 	line2[importColBuyQuantity], line2[importColGiftQuantity] = "30", "2"
@@ -137,14 +137,14 @@ func TestImportScopeDisabledInheritedAndStructuralErrorsSkipOptionsAndLocateSing
 	line3[importColBuyQuantity], line3[importColGiftQuantity] = "40", "2"
 	line3[importColCustomerCode], line3[importColProductCode] = "B", "P"
 	line3[importColGiftScope], line3[importColGiftArrangement], line3[importColGiftLabel], line3[importColGiftRepeat], line3[importColGiftEnabled] = "指定客户", "按本页档位赠送", "单段错", "达标只赠一次", "是"
-	line3[importColSplit1Quantity], line3[importColSplit1Business] = "2", "赠送"
+	line3[importColSplit1Quantity] = "2"
 	singleSegCSV := strings.Join(importCombined, ",") + "\n" + strings.Join(line2, ",") + "\n" + strings.Join(line3, ",") + "\n"
 	status, preview := fixture.post(importTestRoot+"preview", Object{"csv": singleSegCSV, "overwrite": true})
 	if status != 200 {
 		t.Fatalf("single seg status=%d %#v", status, preview)
 	}
 	issues := Objects(preview["issues"])
-	if len(issues) != 1 || Int(issues[0]["line"]) != 3 || Str(issues[0]["field"]) != "拆分2数量" {
+	if len(issues) != 1 || Int(issues[0]["line"]) != 3 || Str(issues[0]["field"]) != "拆分1业务类型" {
 		t.Fatalf("单段拆分定位错误: %#v", issues)
 	}
 	if got := catalog.optionCount(); got != 0 {
