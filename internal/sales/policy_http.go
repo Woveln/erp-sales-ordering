@@ -82,12 +82,18 @@ func RegisterPolicy(app *App, routes Routes) error {
 
 func (service *policyService) bulkRules(writer http.ResponseWriter, req *http.Request, user Identity) error {
 	var input struct {
-		Kind   string  `json:"kind"`
-		Action string  `json:"action"`
-		IDs    []int64 `json:"ids"`
+		Kind        string                 `json:"kind" policy:"optional"`
+		Action      string                 `json:"action"`
+		IDs         []int64                `json:"ids" policy:"optional"`
+		CustomerIDs []int64                `json:"customer_ids" policy:"optional"`
+		Kinds       []string               `json:"kinds" policy:"optional"`
+		Expected    []customerRuleRevision `json:"expected" policy:"optional"`
 	}
 	if err := policyBody(req, &input, policyStrict); err != nil {
 		return err
+	}
+	if input.CustomerIDs != nil {
+		return service.customerBulkRules(writer, req, user, input.CustomerIDs, input.Kinds, input.Action, input.Expected)
 	}
 	if input.Kind != "rebate" && input.Kind != "gift" {
 		return Bad("规则类型无效")
@@ -206,7 +212,11 @@ func policyBody(req *http.Request, dest any, mode policyBodyMode) error {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	if utf8.Valid(data) && policyShape(decoder, reflect.TypeOf(dest).Elem(), false, mode == policyCombined) && Decode(data, dest) == nil {
+	strict := mode == policyCombined
+	if req.URL.Path == "/api/admin/rules/bulk" {
+		strict = false
+	}
+	if utf8.Valid(data) && policyShape(decoder, reflect.TypeOf(dest).Elem(), false, strict) && Decode(data, dest) == nil {
 		return nil
 	}
 	switch mode {

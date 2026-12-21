@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { EmptyState, LoadError, Modal } from './rebate-gift-rules.jsx'
 import { SearchField } from './ui.jsx'
 import {
@@ -8,6 +8,7 @@ import {
   policyState, productCode, quantityText, rebateProductLabel, rebateTypeLabel, rebateUnitLabel,
   rebateValueLabel, ruleDateRange, shanghaiToday, sortGiftTiers, summarizeGifts, summarizeRebates,
 } from './customer-policy-overview.js'
+import { POLICY_ACCESS } from './session-refresh.js'
 import './customer-policy-overview.css'
 
 const STATE_CLASS = {
@@ -199,10 +200,39 @@ export function PolicyOverviewDetailDialog({ customer, today = shanghaiToday(), 
   </Modal>
 }
 
-export function CustomerPolicyOverview({ useResource, refreshKey = 0, initialQuery = '', onOpenCustomerConfig = null }) {
+export function CustomerPolicyOverview({ useResource, refreshKey = 0, sessionFetch, initialQuery = '', onOpenCustomerConfig = null }) {
   const resource = useResource(POLICY_OVERVIEW_PATH, refreshKey)
   const [query, setQuery] = useState(initialQuery)
   const [selectedKey, setSelectedKey] = useState(null)
+  const [checked, setChecked] = useState([])
+  const [deleting, setDeleting] = useState(false)
+  const [kinds, setKinds] = useState(['rebate', 'gift'])
+  const [preview, setPreview] = useState(null)
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+  const lock = useRef(false)
+  async function run(action) {
+    if (lock.current) return
+    lock.current = true
+    setBusy(true)
+    setMessage('')
+    try {
+      const response = await sessionFetch('/admin/rules/bulk', { method: 'POST', ...POLICY_ACCESS,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, customer_ids: checked, kinds, ...(action === 'delete' ? { expected: preview.rules } : {}) }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || data.message || '操作失败')
+      if (action === 'preview') setPreview(data)
+      else {
+        setMessage('已删除 ' + data.changed + ' 条客户专属规则。')
+        setChecked([])
+        setDeleting(false)
+        setPreview(null)
+        resource.refresh()
+      }
+    } catch (error) { setMessage(error.message); setPreview(null) }
+    finally { lock.current = false; setBusy(false) }
+  }
   const today = shanghaiToday()
   const parsed = useMemo(() => normalizePolicyOverview(resource.value), [resource.value])
   const customers = parsed.error ? [] : parsed.customers
@@ -230,9 +260,16 @@ export function CustomerPolicyOverview({ useResource, refreshKey = 0, initialQue
           <h2>客户政策总览</h2>
           <p>按客户汇总已设置的返利与搭赠；仅运费不列入，规则状态按北京时间判断。</p>
         </div>
-        <button type="button" className="button secondary" onClick={resource.refresh}>刷新</button>
+        <div className="rg-form-action">
+          <span role="status">已选 {checked.length} 个客户（含筛选外选择）</span>
+          <button type="button" className="button secondary" disabled={!checked.length || busy} onClick={() => setChecked([])}>清空选择</button>
+          <button type="button" className="button danger" disabled={!sessionFetch || !checked.length || checked.length > 500 || busy}
+            onClick={() => { setDeleting(true); setPreview(null); setMessage('') }}>批量删除</button>
+          <button type="button" className="button secondary" onClick={resource.refresh}>刷新</button>
+        </div>
       </div>
     </section>
+    {message && !deleting && <p role="status">{message}</p>}
     <section className="card filter-card">
       <div className="filter-panel">
         <div className="policy-overview-search-row">
@@ -264,7 +301,9 @@ export function CustomerPolicyOverview({ useResource, refreshKey = 0, initialQue
             <table className="rg-table policy-overview-table">
               <thead>
                 <tr>
-                  <th scope="col">客户</th>
+                  <th scope="col"><input type="checkbox" aria-label="选择当前筛选结果" disabled={busy || filtered.length > 500}
+                    checked={filtered.length > 0 && filtered.every(c => checked.includes(Number(c.customer_id ?? c.id)))}
+                    onChange={event => setChecked(event.target.checked ? filtered.map(c => Number(c.customer_id ?? c.id)) : [])} /> 客户</th>
                   <th scope="col">返利摘要</th>
                   <th scope="col">搭赠摘要</th>
                   <th scope="col">详情</th>
@@ -274,6 +313,10 @@ export function CustomerPolicyOverview({ useResource, refreshKey = 0, initialQue
                 {filtered.map(customer => <tr key={customer.key} className="policy-overview-row"
                   onClick={() => setSelectedKey(customer.key)}>
                   <td>
+                    <input type="checkbox" aria-label={'选择客户' + customer.label} disabled={busy}
+                      checked={checked.includes(Number(customer.customer_id ?? customer.id))}
+                      onClick={event => event.stopPropagation()}
+                      onChange={event => { const id = Number(customer.customer_id ?? customer.id); setChecked(current => event.target.checked ? [...current, id] : current.filter(value => value !== id)) }} />
                     <button type="button" className="policy-overview-customer"
                       aria-label={'查看' + customer.label + '的返利与搭赠详情'}
                       onClick={event => open(event, customer.key)}>{customer.label}</button>
@@ -287,6 +330,20 @@ export function CustomerPolicyOverview({ useResource, refreshKey = 0, initialQue
             </table>
           </div>
         </section>}
+    {checked.length > 500 && <p role="alert">一次最多选择 500 个客户，请减少选择。</p>}
+    {deleting && <Modal title="批量删除客户规则" onClose={() => { if (!busy) setDeleting(false) }}
+      footer={<><button type="button" className="button secondary" disabled={busy} onClick={() => setDeleting(false)}>取消</button>
+        <button type="button" className="button danger" disabled={busy || !kinds.length || (preview && !preview.changed)}
+          onClick={() => run(preview ? 'delete' : 'preview')}>{busy ? '正在处理…' : preview ? '确认永久删除' : '预览删除条数'}</button></>}>
+      <p>已选 {checked.length} 个客户，将删除其全部对应类型的客户专属规则，包含启用、停用与过期规则。</p>
+      {[['rebate', '删除返利'], ['gift', '删除搭赠']].map(([kind, label]) => <label className="check-field" key={kind}>
+        <input type="checkbox" checked={kinds.includes(kind)} disabled={busy}
+          onChange={event => { setKinds(current => event.target.checked ? [...current, kind] : current.filter(value => value !== kind)); setPreview(null) }} />{label}</label>)}
+      {!kinds.length && <p role="alert">请至少选择一类规则。</p>}
+      {preview && <p role="status">实际匹配返利 {preview.counts.rebate} 条、搭赠 {preview.counts.gift} 条，共 {preview.changed} 条。{!preview.changed && '无匹配规则，请调整客户或类型。'}</p>}
+      <p>删除不可撤销，后续试算按剩余规则及通用、类别设置计算。历史订单快照保留。默认赠品、运费和其他客户数据各自按原设置使用。</p>
+      {message && <p className="inline-alert error" role="alert">{message}</p>}
+    </Modal>}
     {selected && <PolicyOverviewDetailDialog customer={selected} today={today}
       onClose={() => setSelectedKey(null)} />}
   </div>

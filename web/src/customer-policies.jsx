@@ -925,7 +925,7 @@ export function CustomerPoliciesPage({ useResource, api, importApi = api, sessio
         try { await imported() } catch {} finally { release() }
       }}>重试读取规则</button></p>}
     <div role="tabpanel" id={'policies-panel-' + tab} aria-labelledby={'policies-tab-' + tab}>
-      {tab === 'overview' && <CustomerPolicyOverview useResource={useResource} refreshKey={refreshKey}
+      {tab === 'overview' && <CustomerPolicyOverview useResource={useResource} sessionFetch={sessionFetch} refreshKey={refreshKey}
         onOpenCustomerConfig={() => go('customer')} />}
       {tab === 'customer' && <CustomerPolicyPanel key={target.nonce} useResource={useResource} api={api} sessionFetch={sessionFetch} guard={guard} pageBusy={editingBlocked} refreshKey={refreshKey}
         initialTarget={target} editorRefreshKey={editorRefreshKey} types={typesResource.value ?? []} onReloadTypes={typesResource.refresh}
