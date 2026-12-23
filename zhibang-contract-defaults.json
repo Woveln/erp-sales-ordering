@@ -120,7 +120,9 @@
   },
   "detail_fields": {
     "points": "Points",
-    "business_type": "sysIcusIInheritIdIidI4102"
+    "business_type": "sysIcusIInheritIdIidI4102",
+    "discounted_unit_price": "sysIcusIInheritIdIidI4955",
+    "discounted_total": "sysIcusIInheritIdIidI4962"
   },
   "contract_list_json_text": true
 }

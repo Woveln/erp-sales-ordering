@@ -196,6 +196,15 @@ func wiringUnmappedEnv(t *testing.T, detailFields, policyFields Object, policy P
 	service.headers["recipient_phone"] = "DeliveryPhone"
 	service.simulatedCapabilities = env.contract.simulatedCapabilities
 	service.app = env.app
+	env.catalog.onAdd = func(Object) {
+		for _, row := range Objects(env.catalog.contract["contractlist"]) {
+			for _, key := range []string{"discounted_unit_price", "discounted_total"} {
+				if name := Str(service.fields[key]); name != "" {
+					row[name] = ""
+				}
+			}
+		}
+	}
 	env.app.Contract = service
 	service.simulatedCapabilities.ProtectedReadMapping = simulatedReadMapping(service)
 	env.app.Policy = policy

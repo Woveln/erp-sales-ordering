@@ -302,6 +302,11 @@ async function start(options) {
     const headerTypeDb = join(runDir, 'header-type.sqlite')
     const headerTypeWrite = {
       ...CONTRACT_WRITE,
+      detail_fields: {
+        ...CONTRACT_WRITE.detail_fields,
+        discounted_unit_price: 'sysIcusIInheritIdIidI4955',
+        discounted_total: 'sysIcusIInheritIdIidI4962',
+      },
       header_fields: {
         ...CONTRACT_WRITE.header_fields,
         business_type: '!B__SysCusmf_0_11001_506_0',

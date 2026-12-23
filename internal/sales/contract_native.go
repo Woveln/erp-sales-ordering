@@ -1907,6 +1907,13 @@ func evaluateRowCustomCells(
 		if stage != StageReceipt && target != "" && (key == freightUnitKey || key == freightTotalKey) && !canCompleteBlank && (cell.State != FieldStateValid && cell.State != FieldStateZero || !customValuesMatch(desc, cell.Value, target)) {
 			addBlock("freight_unconfirmed", key, "合同明细运费缺失或与订单不一致，请核对原合同")
 		}
+		if stage != StageReceipt && target != "" && (desc.LogicalKey == "discounted_unit_price" || desc.LogicalKey == "discounted_total") {
+			canFill := desc.Patchable && cell.State == FieldStateBlank && (stage == StageFirst || stage == StagePrePatch)
+			confirmed := (cell.State == FieldStateValid || cell.State == FieldStateZero) && customValuesMatch(desc, cell.Value, target)
+			if !canFill && !confirmed {
+				addBlock("discount_unconfirmed", key, fmt.Sprintf("行 %d %s（%s）缺失或与订单不一致，请核对原合同", row.RowID, desc.Label, key))
+			}
+		}
 		if selectedAddress && desc.LogicalKey == "logistics_company" {
 			canFill := cell.State == FieldStateBlank && (stage == StageFirst || stage == StagePrePatch)
 			if target == "" || !canFill && (cell.State != FieldStateValid || cell.Value != target) {

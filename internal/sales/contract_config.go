@@ -330,6 +330,21 @@ func (service *contractService) checkWrite(startup bool) error {
 			return invalid
 		}
 	}
+	defaults, err := assets.Files.ReadFile("zhibang-contract-defaults.json")
+	var origin Object
+	if err != nil || Decode(defaults, &origin) != nil || len(Objects(origin["invoice_options"])) == 0 {
+		return Bad("内置合同默认配置无效：请检查 zhibang-contract-defaults.json 的必需字段与票种表")
+	}
+	// Older environment and database overrides replace the entire defaults document.
+	// Fill absent keys before checking collisions, preserving explicit instance mappings.
+	if service.fields["business_type"] == contractBusiness {
+		defaultFields := Obj(origin["detail_fields"])
+		for _, key := range []string{"discounted_unit_price", "discounted_total"} {
+			if _, configured := service.fields[key]; !configured {
+				service.fields[key] = defaultFields[key]
+			}
+		}
+	}
 	details := []string{"gift_flag", "number_fields"}
 	seen := map[string]string{}
 	bridge := false
@@ -370,11 +385,6 @@ func (service *contractService) checkWrite(startup bool) error {
 			return Bad("配置了返利/运费等 Bridge 补写明细列，但明细业务类型未映射到 sysIcusIInheritIdIidI4102；请同时配置 detail_fields.business_type，否则 Bridge 会拒绝整批明细补写")
 		}
 		service.warning = contractBridgeWarning
-	}
-	defaults, err := assets.Files.ReadFile("zhibang-contract-defaults.json")
-	var origin Object
-	if err != nil || Decode(defaults, &origin) != nil || len(Objects(origin["invoice_options"])) == 0 {
-		return Bad("内置合同默认配置无效：请检查 zhibang-contract-defaults.json 的必需字段与票种表")
 	}
 	for _, key := range []string{"invoice_mode", "deferred_invoice_mode"} {
 		if Int(write[key]) == 1 {

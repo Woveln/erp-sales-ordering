@@ -731,6 +731,11 @@ func TestV2CumulativeFaultBreakpoints(t *testing.T) {
 
 	t.Run("plan_committed_crash_then_retry_attaches_once", func(t *testing.T) {
 		env := newShippingTestEnv(t)
+		// The takeover may attach only when required formula values are already present.
+		env.catalog.onAdd = func(Object) {
+			row := Objects(env.catalog.contract["contractlist"])[0]
+			row["DUP"], row["DT"] = "10.000000", "30.00"
+		}
 		patches := 0
 		env.catalog.onPatch = func() { patches++ }
 		prepared, err := env.preparedInput(shippingOwner(), shippingOrderInput(nil, "delivery"))
