@@ -1275,7 +1275,7 @@ test('contract add payload drops bridge-only detail columns while bridge keeps w
     'sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
     'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093',
     'sysIcusIInheritIdIidI4088', 'sysIcusIInheritIdIidI4089',
-    'sysIcusIInheritIdIidI4023',
+    'sysIcusIInheritIdIidI4023', 'sysIcusIInheritIdIidI4955', 'sysIcusIInheritIdIidI4962',
   ]
   // 自动搭赠会让报文明细同时出现正常行和赠送行；4102（业务类型）是安全键，
   // 可以进 add（智邦静默忽略），既有行为保留。
@@ -3093,4 +3093,99 @@ test('customer product policy remarks stay private and write once from the order
   assert.match(rejected.body.error, /200/)
   assert.equal((await counters()).addCount, countAtLimit)
   assert.equal((await call(`/orders/${over.request_id}`)).status, 404)
+})
+
+for (const [mapping, base] of [['legacy', sales], ['explicit', headerTypeSales]]) {
+  test('discount detail through Bridge with ' + mapping + ' mapping', { skip: skipFullRun }, async () => {
+    const login = await ok(base, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+    const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+    const api = (path, data) => ok(base, '/api' + path, data, browser).then(result => result.body)
+    const auth = (await ok(mock, paths.login, { datas: [
+      { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
+      { id: 'serialnum', val: 'txt:discount' },
+    ] })).body.header.session
+    const rule = { rebate_bps: 0, gift: null, enabled: true }
+    try {
+      await api('/admin/rules/1/2', { ...rule, rebate_per_unit_cents: 500 })
+      await api('/admin/rules/1/3', rule)
+      const results = []
+      for (const discount of [0, 20800]) {
+        const input = {
+          request_id: randomUUID(), customer_id: 1,
+          header: { invoice_type: '模拟票据', invoice_tax_rate: 13, discount_mode: 'amount', discount_value: discount },
+          items: [
+            { product_id: 2, quantity: 100 },
+            { product_id: 1, quantity: 1, business_type: '赠送' },
+            { product_id: 1, quantity: 2, business_type: '赠送' },
+            { product_id: 3, quantity: 100 },
+          ],
+          manual_terms: { reason: '模拟优惠后金额', gifts: [], prices: [
+            { product_id: 2, price_cents: 5300 }, { product_id: 3, price_cents: 15500 },
+          ] },
+        }
+        const quote = await api('/quote', input)
+        assert.equal(quote.rebate_cents, 50000)
+        assert.equal(quote.total_cents, 2080000 - discount)
+        const { order } = await api('/orders', { ...input, expected: quote })
+        const path = '/orders/' + order.id + '/actions'
+        const first = await http(base, '/api' + path, 'approve', browser)
+        const linked = first.status === 409 ? (await api(path, 'approve')).order : first.body.order
+        assert.ok(linked?.zhibang_id, JSON.stringify(first.body))
+        const detail = (await ok(mock, paths.contractDetail,
+          { ord: Number(linked.zhibang_id) }, detailAuthHeader(auth))).body.Data
+        assert.equal(Number(detail[mockContractFields.rebateAmount]), 500)
+        const saved = (await ok(mock, '/__test/last-detail-save')).body.rows
+        const byId = new Map(saved.map(row => [String(row.id), row]))
+        const pair = row => [row.sysIcusIInheritIdIidI4955, row.sysIcusIInheritIdIidI4962]
+        const expected = [
+          discount ? ['52.470000', '5247.00'] : ['53.000000', '5300.00'],
+          ['0.000000', '0.00'], ['0.000000', '0.00'],
+          discount ? ['153.450000', '15345.00'] : ['155.000000', '15500.00'],
+        ]
+        results.push({
+          discount, expected, saved: detail.contractlist.map(row => pair(byId.get(String(row.Id)))),
+          read: detail.contractlist.map(pair),
+        })
+      }
+      assert.deepEqual(results.map(({ saved, read }) => [saved, read]), results.map(({ expected }) => [expected, expected]))
+    } finally {
+      for (const id of [2, 3]) await http(base, '/api/admin/rules/1/' + id, undefined, browser, 'DELETE')
+    }
+  })
+}
+
+test('discount detail rejects skipped, missing, overwritten and blank zero fields without resending', {
+  skip: skipFullRun,
+}, async () => {
+  const login = await ok(sales, '/api/auth/login', { username: 'mock', password: 'mock-password' })
+  const browser = { Cookie: login.headers['set-cookie'][0].split(';')[0] }
+  const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
+  const db = new DatabaseSync(join(dirname(log), 'sales.sqlite'), { readOnly: true })
+  try {
+    for (const remark of ['MOCK-DROP-4962', 'MOCK-SKIP-4955', 'MOCK-RESET-4962', 'MOCK-BLANK-GIFT-4955']) {
+      const input = {
+        request_id: randomUUID(), customer_id: 1, remark,
+        header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
+        items: [{ product_id: 1, quantity: 3 }, { product_id: 2, quantity: 2, business_type: '赠送' }],
+      }
+      const expected = await api('/quote', input)
+      const { order } = await api('/orders', { ...input, expected })
+      const before = (await ok(mock, '/__test/counters')).body
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await http(sales, '/api/orders/' + order.id + '/actions', 'approve', browser)
+        assert.notEqual(response.status, 200, remark)
+        assert.ok(response.body.error, remark)
+      }
+      const after = (await ok(mock, '/__test/counters')).body
+      assert.equal(after.addCount - before.addCount, 1, remark)
+      assert.equal(after.detailFieldsWriteCount - before.detailFieldsWriteCount, remark === 'MOCK-DROP-4962' ? 0 : 1, remark)
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM contract_exports WHERE order_id=? AND zhibang_id IS NOT NULL').get(order.id).n, 0)
+      if (remark === 'MOCK-SKIP-4955') {
+        const claim = db.prepare('SELECT conflict_reason FROM contract_claims WHERE order_id=?').get(order.id)
+        assert.equal(claim.conflict_reason, 'write_skipped')
+      }
+    }
+  } finally {
+    db.close()
+  }
 })

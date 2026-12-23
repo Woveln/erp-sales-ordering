@@ -118,6 +118,7 @@ const LEGACY_ROW_SEP = '\u0002\u0004'
 // 合同明细自定义列（单件/合计返利、单件/合计运费、物流公司、运费支付方式）与业务类型：
 // 只能经老版「合同修改」页按 dbname 保存，OpenAPI 的 contract/add 会静默忽略。
 const BRIDGED_DETAIL_COLUMNS = [
+  'sysIcusIInheritIdIidI4955', 'sysIcusIInheritIdIidI4962',
   'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093',
   'sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
   'sysIcusIInheritIdIidI4023', 'sysIcusIInheritIdIidI4088',
@@ -271,7 +272,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       ],
       contractlist: {
         id: 'contractlist',
-        headers: columns.map(dbname => ({ dbname, cansave: true })),
+        headers: columns.map(dbname => ({
+          dbname,
+          cansave: !(dbname === 'sysIcusIInheritIdIidI4955' && contract.remark?.includes('MOCK-SKIP-4955')),
+        })),
         rows: items.map(line => [
           line.Id, contract.id, line.ProductName, line.ProductCode,
           line.productUnitName, line.Num, line.Price, '否', line.businessType ?? '',
@@ -342,10 +346,11 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           sysIcusIInheritIdIidI4090: '', sysIcusIInheritIdIidI4091: '0',
           sysIcusIInheritIdIidI4092: '', sysIcusIInheritIdIidI4093: '0',
           sysIcusIInheritIdIidI4023: '', sysIcusIInheritIdIidI4103: '0',
-          sysIcusIInheritIdIidI4955: '0', sysIcusIInheritIdIidI4962: '0',
+          sysIcusIInheritIdIidI4955: '', sysIcusIInheritIdIidI4962: '',
           ...(line.detail ?? {}),
           [BUSINESS_TYPE_COLUMN]: line.businessType ?? line.detail?.[BUSINESS_TYPE_COLUMN] ?? '',
           IsGift: '否' }
+        if (contract.remark?.includes('MOCK-DROP-4962')) delete row.sysIcusIInheritIdIidI4962
         // 测试钩子：实例不接受该明细列时，详情里整个键都不出现。
         if ((contract.remark ?? '').includes(DROP_MARKER)) delete row[DROPPED_COLUMN]
         return row
@@ -501,6 +506,12 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
             line.detail = { ...line.detail, [dbname]: row[dbname] }
           }
         }
+      }
+      if (contract.remark?.includes('MOCK-RESET-4962')) {
+        contract.items[0].detail.sysIcusIInheritIdIidI4962 = '0.01'
+      }
+      if (contract.remark?.includes('MOCK-BLANK-GIFT-4955')) {
+        contract.items.find(item => item.Price === 0).detail.sysIcusIInheritIdIidI4955 = ''
       }
       return rawReply('<ajaxscript>(app||parent.app).PopMessage("保存成功");window.location.href=' +
         '"../../../../SYSN/view/sales/contract/ContractSimpleList.ashx";Bill.HandleCallback();</ajaxscript>')

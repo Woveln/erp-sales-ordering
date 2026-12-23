@@ -210,8 +210,8 @@ func TestContractPairReversedSameCodeLinesAndSparseConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	detail := Object{"contractlist": []any{
-		map[string]any{"Id": 22, "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "原料", "Points": 5, "!B__SysCusmf_4023": "顺丰"},
-		map[string]any{"Id": 11, "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "成品", "Points": 10, "F2": "1.00", "!B__SysCusmf_4023": "顺丰"},
+		map[string]any{"Id": 22, "DUP": "", "DT": "", "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "原料", "Points": 5, "!B__SysCusmf_4023": "顺丰"},
+		map[string]any{"Id": 11, "DUP": "", "DT": "", "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "成品", "Points": 10, "F2": "1.00", "!B__SysCusmf_4023": "顺丰"},
 	}}
 	detail["Htid"], detail["CompanyName"], detail["Money1"], detail["InvoiceMode"] = sent["HTId"], sent["CompanyName"], "40.00", sent["InvoiceMode"]
 	detail["!B__SysCusmf_1"], detail["!B__SysCusmf_2"], detail["!B__SysCusmf_3"], detail["!B__SysCusmf_4"] = sent["!B__SysCusmf_1"], sent["!B__SysCusmf_2"], sent["!B__SysCusmf_3"], sent["!B__SysCusmf_4"]
@@ -602,7 +602,7 @@ func TestContractSubmitAddsOnceAttachesAndRechecksUnknownResult(t *testing.T) {
 func contractSyntheticDetail(sent Object) Object {
 	rows := []any{}
 	for index, item := range contractSentItems(sent) {
-		row := Object{"Id": int64(index + 1), "Order1": item["ProductCode"], "UnitName": item["productUnitName"], "num1": item["Num"], "priceAfterTax": item["Price"], "Type1": item["ProductType"], "InvoiceType": item["InvoiceTypeName"], "Intro": item["Intro"]}
+		row := Object{"DUP": "", "DT": "", "Id": int64(index + 1), "Order1": item["ProductCode"], "UnitName": item["productUnitName"], "num1": item["Num"], "priceAfterTax": item["Price"], "Type1": item["ProductType"], "InvoiceType": item["InvoiceTypeName"], "Intro": item["Intro"]}
 		for _, key := range []string{"Warehouse", "Points", "Jf", "!B__SysCusmf_4023", "F1", "F2", freightUnitKey, freightTotalKey, "R1", "R2", "FM", contractBase, contractDiscount, "TaxRate", "IsTax"} {
 			if value, ok := item[key]; ok {
 				row[key] = value
@@ -776,5 +776,35 @@ func TestContractHistoricalSnapshotAndSparseReplay(t *testing.T) {
 		if value != test.want || (err == nil) != (test.want > 0) {
 			t.Fatal(test, value, err)
 		}
+	}
+}
+
+func TestDiscountDetailLegacyMapping(t *testing.T) {
+	const unit = "sysIcusIInheritIdIidI4955"
+	const total = "sysIcusIInheritIdIidI4962"
+	service := contractUnmappedTestService(t, Object{"business_type": contractBusiness}, nil)
+	for _, tc := range []struct {
+		price, quantity, discount int64
+		wantUnit, wantTotal       string
+	}{
+		{5300, 100, 0, "53.000000", "5300.00"},
+		{0, 10, 0, "0.000000", "0.00"},
+		{15500, 100, 0, "155.000000", "15500.00"},
+		{100, 3, 200, "0.333333", "1.00"},
+	} {
+		line := Object{"price_cents": tc.price, "quantity": tc.quantity, "discount_cents": tc.discount, "rebate_cents": 50000}
+		frozen, err := contractMainUnit(line, "件", "1", "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		line["contract_unit"] = frozen
+		fields := service.bridgeValues(Object{}, line, tc.quantity*100)
+		if fields[unit] != tc.wantUnit || fields[total] != tc.wantTotal {
+			t.Errorf("price %d: got %v, want %s/%s", tc.price, fields, tc.wantUnit, tc.wantTotal)
+		}
+	}
+	custom := contractUnmappedTestService(t, Object{"business_type": contractBusiness, "discounted_unit_price": "CustomPrice"}, nil)
+	if custom.fields["discounted_unit_price"] != "CustomPrice" || custom.fields["discounted_total"] != total {
+		t.Fatal(custom.fields)
 	}
 }
