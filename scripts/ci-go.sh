@@ -170,6 +170,10 @@ run_suite() {
   echo "开始 $name"
   if ! "$@" >"$log" 2>&1 || grep -Eq -- '--- SKIP:|^# SKIP|^ok .* # SKIP' "$log"; then
     grep -E -- '--- (FAIL|SKIP):|^not ok| # SKIP' "$log" | head -40 >&2 || true
+    if grep -q -- '--- FAIL: TestContractMockParity' "$log"; then
+      echo "TestContractMockParity failure context:" >&2
+      awk '/--- FAIL: TestContractMockParity/{start=NR-20} NR>=start && NR<=start+120{print}' "$log" >&2 || true
+    fi
     tail -80 "$log" >&2
     return 1
   fi
