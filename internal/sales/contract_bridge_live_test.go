@@ -72,11 +72,11 @@ func TestContractMockParity(t *testing.T) {
 			"invoice_options":[{"name":"模拟业务票据","label":"模拟业务票据 13.00%","api_name":"模拟业务票据","rate":13}],
 			"header_fields":{"department":"DepartmentName","salesperson":"SalesPersonName","recipient":"DeliveryRecipient","recipient_phone":"DeliveryPhone"},
 			"detail_fields":{
-				"auxiliary_unit":"AssistUnitName","auxiliary_quantity":"AssistNum","warehouse":"WarehouseName",
+				"auxiliary_unit":"AssistUnit","auxiliary_quantity":"AssistNum","warehouse":"WarehouseName",
 				"storage_location":"LocationName","outbound_method":"DeliveryMethod","points":"Points",
 				"business_type":"sysIcusIInheritIdIidI4102","discount_policy":"sysIcusIInheritIdIidI4089","base_quantity":"sysIcusIInheritIdIidI4637",
 				"freight_unit":"sysIcusIInheritIdIidI4090","freight_total":"sysIcusIInheritIdIidI4091","rebate_unit":"sysIcusIInheritIdIidI4092",
-				"rebate_total":"sysIcusIInheritIdIidI4093","freight_pay_mode":"sysIcusIInheritIdIidI4088","logistics_company":"sysIcusIInheritIdIidI4023"
+				"rebate_total":"sysIcusIInheritIdIidI4093","receipt_amount":"sysIcusIInheritIdIidI4103","freight_pay_mode":"sysIcusIInheritIdIidI4088","logistics_company":"sysIcusIInheritIdIidI4023"
 			}
 		}`,
 		"ZHIBANG_SHIPMENT_FIELDS": `{"id":"shipment_id","number":"shipment_number","actual_date":"actual_date","line_id":"line_id","line_contract_id":"contract_id","product_code":"product_code","product_name":"product_name","unit":"unit","quantity":"quantity"}`,

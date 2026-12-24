@@ -25,6 +25,7 @@ func makePureTestTable(withRowAmounts map[string]EndpointAmountSemantics) Endpoi
 			"freight_total":   "F2",
 			"rebate_unit":     "R1",
 			"rebate_total":    "R2",
+			"receipt_amount":  "sysIcusIInheritIdIidI4103",
 		},
 		Object{
 			"rebate_amount": "!B__SysCusmf_1",

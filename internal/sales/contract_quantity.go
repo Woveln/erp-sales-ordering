@@ -221,6 +221,46 @@ func (service *contractService) FillBase(ctx context.Context, products map[int64
 		}
 		line["contract_unit"] = converted
 	}
+	for _, line := range lines {
+		product := products[Int(line["product_id"])]
+		line["contract_auxiliary_unit_id"], line["contract_auxiliary_unit"], line["contract_auxiliary_quantity"] = nil, "", ""
+		if product == nil {
+			continue
+		}
+		auxiliaryName := strings.TrimSpace(Str(product["auxiliary_unit"]))
+		if auxiliaryName == "" {
+			continue
+		}
+		auxiliaryID, matches := int64(0), 0
+		for _, candidate := range Objects(product["units"]) {
+			if strings.TrimSpace(Str(candidate["name"])) == auxiliaryName {
+				auxiliaryID, matches = Int(candidate["unit_id"]), matches+1
+			}
+		}
+		if matches != 1 || auxiliaryID <= 0 {
+			return Bad(fmt.Sprintf("商品「%s」档案辅助单位未能唯一匹配单位 ID", Str(line["name"])))
+		}
+		if len(Objects(product["units"])) < 2 {
+			return Bad(fmt.Sprintf("商品「%s」存在档案辅助单位但销售单位字典不完整", Str(line["name"])))
+		}
+		if auxiliaryID == Int(product["unit_id"]) {
+			continue
+		}
+		group := groups[Int(line["product_id"])]
+		selectedName := contractUnit(product, Int(line["unit_id"]))
+		if selectedName == "" || group.factors[selectedName] == "" || group.factors[auxiliaryName] == "" {
+			return Bad(fmt.Sprintf("商品「%s」辅助单位换算缺少销售单位证据", Str(line["name"])))
+		}
+		quantity, err := PurchaseMainQuantity(Int(line["quantity"]), group.factors[selectedName], group.factors[auxiliaryName])
+		if err != nil || quantity.Sign() <= 0 || quantity.Cmp(big.NewRat(100000, 1)) > 0 {
+			return Bad(fmt.Sprintf("商品「%s」辅助单位数量超出范围或换算比例无效", Str(line["name"])))
+		}
+		quantityText := quantity.FloatString(6)
+		if scaled, state := parseExactFixed(quantityText, 6); state != FieldStateValid || scaled <= 0 {
+			return Bad(fmt.Sprintf("商品「%s」辅助单位数量超出六位精度范围", Str(line["name"])))
+		}
+		line["contract_auxiliary_unit_id"], line["contract_auxiliary_unit"], line["contract_auxiliary_quantity"] = auxiliaryID, auxiliaryName, quantityText
+	}
 	return nil
 }
 

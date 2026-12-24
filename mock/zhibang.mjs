@@ -36,9 +36,9 @@ const customers = [
 ]
 
 const products = [
-  { id: 1, code: 'DEMO-001', name: '荞麦窝窝头', model: '原味', price: 98, freight: 1.25, stock: 120, auxiliary_unit: '袋', unit_id: 7 },
+  { id: 1, code: 'DEMO-001', name: '荞麦窝窝头', model: '原味', price: 98, freight: 1.25, stock: 120, auxiliary_unit: '件', unit_id: 7 },
   { id: 2, code: 'DEMO-002', name: '红糖馒头', model: '红糖', price: 86, freight: 5, stock: 80, auxiliary_unit: '袋', unit_id: 8 },
-  { id: 3, code: 'DEMO-003', name: '杂粮发糕', model: '杂粮', price: 112, freight: 1.01, stock: 45, auxiliary_unit: '块', unit_id: 9 },
+  { id: 3, code: 'DEMO-003', name: '杂粮发糕', model: '杂粮', price: 112, freight: 1.01, stock: 45, auxiliary_unit: '包', unit_id: 9 },
 ]
 
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -123,7 +123,7 @@ const BRIDGED_DETAIL_COLUMNS = [
   'sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
   'sysIcusIInheritIdIidI4023', 'sysIcusIInheritIdIidI4088',
   // 优惠政策 4089 已改为单行文本，与其它自定义明细列一样只能经老版修改页补写。
-  'sysIcusIInheritIdIidI4089',
+  'sysIcusIInheritIdIidI4089', 'sysIcusIInheritIdIidI4103',
   mockContractFields.baseQuantity,
 ]
 const BUSINESS_TYPE_COLUMN = 'sysIcusIInheritIdIidI4102'
@@ -345,8 +345,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           sysIcusIInheritIdIidI4088: '', sysIcusIInheritIdIidI4089: '',
           sysIcusIInheritIdIidI4090: '', sysIcusIInheritIdIidI4091: '0',
           sysIcusIInheritIdIidI4092: '', sysIcusIInheritIdIidI4093: '0',
-          sysIcusIInheritIdIidI4023: '', sysIcusIInheritIdIidI4103: '0',
+          sysIcusIInheritIdIidI4023: '', sysIcusIInheritIdIidI4103: '',
           sysIcusIInheritIdIidI4955: '', sysIcusIInheritIdIidI4962: '',
+          AssistUnit: line.AssistUnit ?? 0, AssistNum: line.AssistNum ?? 0,
           ...(line.detail ?? {}),
           [BUSINESS_TYPE_COLUMN]: line.businessType ?? line.detail?.[BUSINESS_TYPE_COLUMN] ?? '',
           IsGift: '否' }
@@ -431,7 +432,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     if (path.toLowerCase() === '/sysa/product/content.asp' && method === 'GET') {
       const units = new Map([
         ['1', [['箱', '1.000000', '是'], ['件', '<div>0.707818929707666667<font> 箱</font></div>', '']]],
-        ['2', [['箱', '1.000000', '是']]],
+        ['2', [['箱', '1.000000', '是'], ['袋', '2箱', '']]],
         ['3', [['箱', '1.000000', ''], ['包', '0.050000 箱', ''], ['件', '1.000000 箱', '是']]],
       ]).get(query.get('ord'))
       if (!units) return rawReply('<script>alert("商品不存在")</script>')
@@ -507,6 +508,15 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           }
         }
       }
+      if (contract.remark?.includes('MOCK-EXISTING-4103')) {
+        contract.items[0].detail.sysIcusIInheritIdIidI4103 = '99.99'
+      }
+      if (contract.remark?.includes('MOCK-ZERO-4103')) {
+        contract.items[0].detail.sysIcusIInheritIdIidI4103 = '0.00'
+      }
+      if (contract.remark?.includes('MOCK-RESET-4103')) {
+        contract.items[0].detail.sysIcusIInheritIdIidI4103 = ''
+      }
       if (contract.remark?.includes('MOCK-RESET-4962')) {
         contract.items[0].detail.sysIcusIInheritIdIidI4962 = '0.01'
       }
@@ -561,8 +571,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
             // 这三列让 Bridge 取价镜像与销售单位字典映射可以在联调中真实命中。
             const unitId = p.unit_id
             // 商品 1 提供箱/件两个销售单位，价格分别为橣档价与按件价，供单位下拉与单位计价用例使用。
-            const unitNames = p.id === 1 ? { [unitId]: '箱', 6: '件' } : { [unitId]: '箱' }
+          const unitNames = p.id === 1 ? { [unitId]: '箱', 6: '件' } : p.id === 2 ? { [unitId]: '箱', 10: '袋' } : { [unitId]: '箱' }
             const unitPriceMap = p.id === 1 ? { [unitId]: price, 6: 9.2 } : { [unitId]: price }
+          if (p.id === 2) Object.assign(unitPriceMap, { 10: price / 2 })
             if (p.id === 3) {
               Object.assign(unitNames, { 368: '件', 369: '包' })
               Object.assign(unitPriceMap, { 368: price, 369: 1 })
@@ -574,9 +585,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
             const archiveUnitPrices = Object.fromEntries(
               Object.entries(unitPriceMap).map(([key, value]) => [Number(key) + 100, value]),
             )
+            const auxiliaryUnitId = Object.entries(unitNames).find(([, name]) => name === p.auxiliary_unit)?.[0] ?? ''
             return [p.id, p.code, p.name, p.model, '箱', price,
               p.id === 2 ? 2 : 1, p.id === 2 ? 2 : 1, p.stock, p.auxiliary_unit, p.freight,
-              unitId, JSON.stringify(unitNames), JSON.stringify(unitPriceMap), p.id,
+              unitId, JSON.stringify(unitNames), JSON.stringify(unitPriceMap), auxiliaryUnitId,
               archiveUnitId, JSON.stringify(archiveUnitNames), JSON.stringify(archiveUnitPrices)]
           })
         return reply(200, table(['product_id', 'product_code', 'product_name', 'product_model', 'unit', 'price',
@@ -651,7 +663,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         ...Object.fromEntries(Object.entries(line)
           .filter(([key]) => !key.startsWith('sysIcusIInheritIdIidI') && key !== 'IsGift')),
         Id: nextLineId++,
-        detail: { ...(nativeDetailFields ? Object.fromEntries(Object.entries(line).filter(([key]) => /^sysIcusIInheritIdIidI\d+$/.test(key) && !key.endsWith('4637'))) : {}), ...(pendingDetail ?? {}) },
+        detail: { ...(nativeDetailFields ? Object.fromEntries(Object.entries(line).filter(([key]) => /^sysIcusIInheritIdIidI\d+$/.test(key) && !key.endsWith('4637'))) : {}), ...(pendingDetail ?? {}),
+          ...(remark.includes('MOCK-EXISTING-4103') ? { sysIcusIInheritIdIidI4103: '99.99' } : {}),
+          ...(remark.includes('MOCK-ZERO-4103') ? { sysIcusIInheritIdIidI4103: '0.00' } : {}) },
       }))
       // 实测合同头 506_0（业务类型）写入同样被静默忽略：详情不回写，mock 直接丢弃。
       const policy = Object.fromEntries(Object.keys(body)

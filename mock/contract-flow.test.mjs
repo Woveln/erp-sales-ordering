@@ -394,7 +394,13 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert.equal(fullDetail.contractlist[0].taxRate, 13)
   assert.equal(fullDetail.contractlist[0].isTax, 1)
   assert.equal(fullDetail.contractlist[0].concessions, '10')
-  assert.equal(fullDetail.contractlist[0].AssistNum, 20)
+  assert.equal(fullDetail.contractlist[0].AssistUnit, 6)
+  assert.equal(fullDetail.contractlist[0].AssistNum, 14.127907)
+  const fullAdd = (await ok(mock, '/__test/last-contract-add')).body
+  const fullSentLine = JSON.parse(fullAdd.contractList)[0]
+  assert.equal(fullSentLine.AssistUnit, 6)
+  assert.equal(fullSentLine.AssistNum, 14.127907)
+  assert.equal(typeof fullSentLine.AssistNum, 'number')
   assert.equal(fullDetail.contractlist[0].WarehouseName, '一号仓')
   assert.equal(fullDetail.contractlist[0].LocationName, 'A-01')
   assert.equal(fullDetail.contractlist[0].DeliveryMethod, '正常出库')
@@ -1275,7 +1281,7 @@ test('contract add payload drops bridge-only detail columns while bridge keeps w
     'sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
     'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093',
     'sysIcusIInheritIdIidI4088', 'sysIcusIInheritIdIidI4089',
-    'sysIcusIInheritIdIidI4023', 'sysIcusIInheritIdIidI4955', 'sysIcusIInheritIdIidI4962',
+    'sysIcusIInheritIdIidI4023', 'sysIcusIInheritIdIidI4103', 'sysIcusIInheritIdIidI4955', 'sysIcusIInheritIdIidI4962',
   ]
   // 自动搭赠会让报文明细同时出现正常行和赠送行；4102（业务类型）是安全键，
   // 可以进 add（智邦静默忽略），既有行为保留。
@@ -3136,6 +3142,11 @@ for (const [mapping, base] of [['legacy', sales], ['explicit', headerTypeSales]]
         assert.equal(Number(detail[mockContractFields.rebateAmount]), 500)
         const saved = (await ok(mock, '/__test/last-detail-save')).body.rows
         const byId = new Map(saved.map(row => [String(row.id), row]))
+        const receipts = [discount ? '4747.00' : '4800.00', '0.00', '0.00', discount ? '15345.00' : '15500.00']
+        assert.deepEqual(detail.contractlist.map(row => row.sysIcusIInheritIdIidI4103), receipts)
+        assert.deepEqual(detail.contractlist.map(row => byId.get(String(row.Id)).sysIcusIInheritIdIidI4103), receipts)
+        assert.deepEqual(quote.lines.map(line => line.contract_detail.receipt_amount_cents),
+          receipts.map(text => Number(text.replace('.', ''))))
         const pair = row => [row.sysIcusIInheritIdIidI4955, row.sysIcusIInheritIdIidI4962]
         const expected = [
           discount ? ['52.470000', '5247.00'] : ['53.000000', '5300.00'],
@@ -3162,7 +3173,7 @@ test('discount detail rejects skipped, missing, overwritten and blank zero field
   const api = (path, data) => ok(sales, '/api' + path, data, browser).then(result => result.body)
   const db = new DatabaseSync(join(dirname(log), 'sales.sqlite'), { readOnly: true })
   try {
-    for (const remark of ['MOCK-DROP-4962', 'MOCK-SKIP-4955', 'MOCK-RESET-4962', 'MOCK-BLANK-GIFT-4955']) {
+    for (const remark of ['MOCK-EXISTING-4103', 'MOCK-ZERO-4103', 'MOCK-RESET-4103', 'MOCK-DROP-4962', 'MOCK-SKIP-4955', 'MOCK-RESET-4962', 'MOCK-BLANK-GIFT-4955']) {
       const input = {
         request_id: randomUUID(), customer_id: 1, remark,
         header: { invoice_type: '模拟票据', invoice_tax_rate: 13 },
@@ -3178,7 +3189,7 @@ test('discount detail rejects skipped, missing, overwritten and blank zero field
       }
       const after = (await ok(mock, '/__test/counters')).body
       assert.equal(after.addCount - before.addCount, 1, remark)
-      assert.equal(after.detailFieldsWriteCount - before.detailFieldsWriteCount, remark === 'MOCK-DROP-4962' ? 0 : 1, remark)
+      assert.equal(after.detailFieldsWriteCount - before.detailFieldsWriteCount, ['MOCK-DROP-4962', 'MOCK-EXISTING-4103', 'MOCK-ZERO-4103'].includes(remark) ? 0 : 1, remark)
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM contract_exports WHERE order_id=? AND zhibang_id IS NOT NULL').get(order.id).n, 0)
       if (remark === 'MOCK-SKIP-4955') {
         const claim = db.prepare('SELECT conflict_reason FROM contract_claims WHERE order_id=?').get(order.id)

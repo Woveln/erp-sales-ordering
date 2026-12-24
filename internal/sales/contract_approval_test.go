@@ -101,7 +101,7 @@ func TestApprovalProtectedColumns(t *testing.T) {
 						delete(target, key)
 					}
 					obs.Identity.Approval = observeApproval(doc, stage)
-					if _, fatal := journal.checkApproval(obs, &contractClaim{}); fatal != (before != after) {
+					if _, fatal := journal.checkApproval(obs, &contractClaim{}); fatal != (before != after && suffix != "4103") {
 						t.Fatalf("%s %s %#v -> %#v", suffix, stage, before, after)
 					}
 				}
@@ -185,6 +185,9 @@ func TestApprovalRestart(t *testing.T) {
 		modes = append(modes, name)
 	}
 	for _, key := range append([]string{"FkDays"}, protectedColumns...) {
+		if key == "4103" {
+			continue
+		}
 		for _, phase := range []string{"1", "2", "3", "4", "5"} {
 			modes = append(modes, "lost"+phase+key)
 		}

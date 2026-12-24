@@ -420,6 +420,8 @@ export function contractDetailValue(detail, key) {
 /** 展开区与弹窗共用的一行字段表；搭赠行返利按「不计返利」表达。 */
 export function contractDetailFields(detail, { gift = false } = {}) {
   const uploadFields = [
+    ['auxiliary_unit', '辅助单位'], ['auxiliary_quantity', '辅助数量'],
+    ['discounted_total_cents', '优惠后总价计算'], ['receipt_amount_cents', '实收金额'],
     ['contract_unit_name', '上报单位'], ['contract_quantity', '上报数量'],
     ['contract_price_cents', '上报单价'], ['contract_amount_cents', '上报金额'],
   ].filter(([key]) => detail && Object.prototype.hasOwnProperty.call(detail, key))

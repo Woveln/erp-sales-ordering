@@ -142,6 +142,9 @@ func TestContractPayloadUnitsGiftsAndHeaders(t *testing.T) {
 	}
 	service.AttachDetail(snapshot)
 	detail := Obj(Objects(snapshot["lines"])[0]["contract_detail"])
+	if Int(detail["receipt_amount_cents"]) != 0 {
+		t.Errorf("unexpected legacy receipt %v", detail)
+	}
 	if Int(detail["rebate_unit_cents"]) != 400 || Int(detail["rebate_total_cents"]) != 200 || Int(detail["freight_unit_cents"]) != 200 || Int(detail["freight_total_cents"]) != 100 {
 		t.Fatal(detail)
 	}
@@ -171,6 +174,7 @@ func TestContractMainUnitPolicyColumns(test *testing.T) {
 			test.Fatal(err)
 		}
 		line["contract_unit"] = unit
+		line["discount_cents"] = int64(0)
 		before := jsonText(line)
 		preview := service.detailValues(Object{}, line)
 		scaled, _ := contractScale(unit["quantity"], 2)
@@ -196,6 +200,17 @@ func TestContractMainUnitPolicyColumns(test *testing.T) {
 	if service.detailValues(Object{}, legacy)["rebate_unit_cents"] != int64(5) || service.bridgeValues(Object{}, legacy, 100)[rebateUnitKey] != "0.50" {
 		test.Fatal("historical sales quantity or sent quantity lost")
 	}
+	service.fields["discounted_total"], service.fields["receipt_amount"] = "DT", "RC"
+	line := Object{"price_cents": int64(1000), "quantity": int64(2), "discount_cents": int64(50), "rebate_cents": int64(100), "gift": false}
+	line["contract_unit"], _ = contractMainUnit(line, "件", "1", "1")
+	if got := service.contractDetailValues(Object{}, line, 200)["receipt_amount_cents"]; got != int64(1850) {
+		test.Fatalf("receipt=%v, want 1850 cents", got)
+	}
+	line["gift"], line["price_cents"], line["rebate_cents"] = true, int64(0), nil
+	line["contract_unit"], _ = contractMainUnit(line, "件", "1", "1")
+	if got := service.contractDetailValues(Object{}, line, 200)["receipt_amount_cents"]; got != int64(0) {
+		test.Fatalf("gift receipt=%v, want 0 cents", got)
+	}
 }
 
 func TestContractPairReversedSameCodeLinesAndSparseConflict(t *testing.T) {
@@ -210,7 +225,7 @@ func TestContractPairReversedSameCodeLinesAndSparseConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	detail := Object{"contractlist": []any{
-		map[string]any{"Id": 22, "DUP": "", "DT": "", "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "原料", "Points": 5, "!B__SysCusmf_4023": "顺丰"},
+		map[string]any{"Id": 22, "DUP": "", "DT": "", "sysIcusIInheritIdIidI4103": "", "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "原料", "Points": 5, "!B__SysCusmf_4023": "顺丰"},
 		map[string]any{"Id": 11, "DUP": "", "DT": "", "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "成品", "Points": 10, "F2": "1.00", "!B__SysCusmf_4023": "顺丰"},
 	}}
 	detail["Htid"], detail["CompanyName"], detail["Money1"], detail["InvoiceMode"] = sent["HTId"], sent["CompanyName"], "40.00", sent["InvoiceMode"]
@@ -632,7 +647,11 @@ func syntheticProtectedFields(doc Object) {
 		for _, suffix := range protectedColumns {
 			key := "sysIcusIInheritIdIidI" + suffix
 			if _, exists := row[key]; !exists {
-				row[key] = json.Number("12")
+				if suffix == "4103" {
+					row[key] = ""
+				} else {
+					row[key] = json.Number("12")
+				}
 			}
 		}
 	}

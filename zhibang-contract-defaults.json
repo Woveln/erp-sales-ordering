@@ -121,8 +121,11 @@
   "detail_fields": {
     "points": "Points",
     "business_type": "sysIcusIInheritIdIidI4102",
+    "auxiliary_unit": "AssistUnit",
+    "auxiliary_quantity": "AssistNum",
     "discounted_unit_price": "sysIcusIInheritIdIidI4955",
-    "discounted_total": "sysIcusIInheritIdIidI4962"
+    "discounted_total": "sysIcusIInheritIdIidI4962",
+    "receipt_amount": "sysIcusIInheritIdIidI4103"
   },
   "contract_list_json_text": true
 }

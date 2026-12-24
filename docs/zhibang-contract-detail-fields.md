@@ -26,7 +26,7 @@
 | `rebate_total` | 合计返利 | `sysIcusIInheritIdIidI4093` | 数值（**不是公式列**，由本系统按快照写全） | — |
 | `freight_pay_mode` | 运费支付方式 | `sysIcusIInheritIdIidI4088` | 下拉 | 公司承担公司自付、公司承担客户代付、客户承担公司代付、客户承担客户自付（与合同头 `freight_mode`（键 `…3974_0`）一致） |
 | `logistics_company` | 物流公司 | `sysIcusIInheritIdIidI4023` | 单行文本（max 50，无选项） | 整单一个值，取开单页所选智邦物流公司档案名称；送货单才写，每行同值；自提清空 |
-| （无映射，本系统不写） | 实收金额 | `sysIcusIInheritIdIidI4103` | 数值 | 由智邦按收款回填，写入会覆盖；不在配置项内 |
+| `receipt_amount` | 实收金额 | `sysIcusIInheritIdIidI4103` | 数值 | `4962` 优惠后总价计算减 `4093` 合计返利，按分相减，零价赠品写 `0.00` |
 
 ## 每行业务类型：选项实时取智邦，写入/回读按行值
 
@@ -51,11 +51,11 @@
 2. 用中文别名键（如「业务类型」）上传时报 `Code 500`。
 3. 旧版 mobile 合同新增接口同样写不进明细自定义字段；`/webapi/v3/sales/contract/detail/edit` 与 `detail/add` 在生产实例返回 `Code 500`，不可用。
 4. `approve`/`edit` 类 OpenAPI 只能审批或编辑既有字段，不能补写明细自定义字段。
-5. 合同详情对 `4088–4103` 与 `IsGift` 的返回为固定空字符串/「否」，即使该行是零价赠品行。
+5. 历史观测中合同详情对 4088、4089、4090–4093、4102 与 `IsGift` 返回固定空字符串/「否」，即使该行是零价赠品行；4103 后续通过 Bridge 独立写入并回读，本节历史结果不代表当前 4103 行为。
 6. 合同头 `…506_0`（业务类型）同样不可写：`contract/add` 顶层携带时返回 `Code 200`，但 `contract/detail` 的 `Data` 顶层不回写该键——写入被静默忽略。合同头业务类型已从本系统产品口径移除，不再展示、校验或写入。
 7. **生产事故复现（2026-12）**：把 `detail_fields` 配成 `freight_unit=sysIcusIInheritIdIidI4090`、`freight_total=4091`、`rebate_unit=4092`、`rebate_total=4093`、`freight_pay_mode=4088` 后，含返利/运费的订单在 `contract/add` 被智邦**当场拒绝**：响应 78 字节、耗时 23ms，正文 `{"Code":500,"Msg":"未将对象引用设置到对象的实例。","Data":null}`（NRE）。同一 payload 去掉这五个明细键、保留合同头 `3974`（运费承担方式）后返回 `{"Code":200,"Msg":"保存成功"}`，合同正常创建。4102 留在 add 里仍被静默忽略，安全；`IsGift` 已不再上传。
 
-结论：**这五个金额/方式列绝不能出现在 `contract/add`**。它们不是“被忽略”，而是会让智邦抛 NRE；主系统在 `fill_detail_fields` 末尾按 `BRIDGE_ONLY_DETAIL_KEYS` 统一剔除，add 报文只保留 4102、`Points` 等既有键；`IsGift` 不再上传。4089 虽然会被静默忽略而不会 NRE，但同样只能经 Bridge 落库，因此与五列一并从 add 报文剔除。唯一可行补写通道是老版 WebForms「合同修改」页保存（见下一节），Bridge 2.0.2 起支持一次按 dbname 批量 patch：业务类型（4102）、单件/合计返利（4092/4093）、单件/合计运费（4090/4091）、运费支付方式（4088）、优惠政策（4089）；物流公司（4023）由支持 `/v1/logistics-companies` 的 Bridge 版本一并补写。
+结论：**历史现场实测五个金额/方式列（4088、4090–4093）不能出现在 `contract/add`**，它们会让智邦抛 NRE；主系统按 `BRIDGE_ONLY_DETAIL_KEYS` 剔除。4103 现通过 Bridge 合同详情明细写入并按行 ID 回读确认，不属于本段已实测的 NRE 字段范围。`IsGift` 不再上传。4089、4102 和 4023 同样由 Bridge 补写。Bridge 2.0.2 起支持一次按 dbname 批量 patch：业务类型（4102）、单件/合计返利（4092/4093）、单件/合计运费（4090/4091）、运费支付方式（4088）、优惠政策（4089）；物流公司（4023）由支持 `/v1/logistics-companies` 的 Bridge 版本一并补写。
 
 合计列（4091/4093）在原点实例**不是公式列**：生产实测故意写 999/777，回读仍是 999/777，智邦不会按「数量 × 单件」重算。因此主系统必须按快照算好再经 Bridge 写入：4091 = 数量 × 单件运费，4093 = 行返利合计；不能只写单件值等智邦自己算。返利两列（4092/4093）只要映射就**每行都写**：无返利规则的行和赠品行写 `0.00`，单件返利 = 行返利 ÷ 数量（数量为 0 时写 `0.00`，不做除零），不拿空值占位。写入后回读三态（缺键/回读为空/值不一致）只告警，不阻断开单链路；桥接列（4102、4089、4090–4093、4088、4023）按合同详情行 `Id` 对照 Bridge 请求核对（它们已不在 add 报文里）。
 
@@ -96,7 +96,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 ```json
 {
   "detail_fields": {
-    "auxiliary_unit": "AssistUnitName",
+    "auxiliary_unit": "AssistUnit",
     "auxiliary_quantity": "AssistNum",
     "warehouse": "WarehouseName",
     "storage_location": "LocationName",
@@ -111,7 +111,8 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
     "freight_pay_mode": "sysIcusIInheritIdIidI4088",
     "logistics_company": "sysIcusIInheritIdIidI4023",
     "discounted_unit_price": "sysIcusIInheritIdIidI4955",
-    "discounted_total": "sysIcusIInheritIdIidI4962"
+    "discounted_total": "sysIcusIInheritIdIidI4962",
+    "receipt_amount": "sysIcusIInheritIdIidI4103"
   }
 }
 ```
@@ -162,7 +163,7 @@ OpenAPI 帮助里 4102 标记 `canimport=false`，因此 `contract/add` 永远�
 | 合同头 | 运费承担方式 | `!B__SysCusmf_0_11001_3974_0` |
 | 合同头 | 备注（整单备注） | 原生 `Remark` |
 
-**实收金额（`sysIcusIInheritIdIidI4103`）不在配置项内**：其口径（按合同金额、含税或财务调整）尚未确认，默认由智邦计算/财务回填，本系统不写。**建议售价（`suggestsaleprice`）与建议总价（`tpricejy`）是智邦原生只读列**，也不写入。
+实收金额（`sysIcusIInheritIdIidI4103`）使用 `4962 - 4093` 的整数分结果，优惠只从 `4962` 的优惠后总价计算中扣除一次，返利只从 `4093` 中扣除一次。默认配置和启用 4102 的旧配置会映射 `receipt_amount` 到该键，显式映射优先。写入保护以合同详情首读为基线，首读已有非空值时保留原值，首读为空且本次授权写入后回读相同目标值时确认，重试不会再次发送。已有零值对非零目标同样视为已有值并冻结。建议售价（`suggestsaleprice`）与建议总价（`tpricejy`）是智邦原生只读列，不写入。
 
 `contract/add` 的接口帮助中 `contractList` 只列出原生列，未列出上述自定义明细键。**生产实测已经确认：4090/4091/4092/4093/4088 这五列写进 add 会让智邦抛 NRE，必须只走 Bridge；4102 与 4089 可以进 add 但会被静默忽略（4089 现已同样只走 Bridge），IsGift 已不再上传。物流公司（4023）同样只经 Bridge 补写，`fill_detail_fields` 会把它从 add 报文剔除。** 其它建议性键能否真正写进智邦，以目标实例的实际探测结果为准（生产标记测试合同的回读矩阵）。**探测显示不被接受的键不要配置**；已配置但未被接受的键只会产生 `detail_field_missing` 告警，不会影响合同关联。
 

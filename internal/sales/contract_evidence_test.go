@@ -60,7 +60,7 @@ func TestContractFillRequiresUnitEvidence(t *testing.T) {
 			if line["contract_unit"] != nil {
 				t.Fatal("fabricated conversion evidence")
 			}
-			product := Object{"id": 1, "unit_id": 1, "units": []Object{{"unit_id": 1, "name": "包"}, {"unit_id": 2, "name": "件"}}}
+			product := Object{"id": 1, "unit_id": 1, "auxiliary_unit": "件", "units": []Object{{"unit_id": 1, "name": "包"}, {"unit_id": 2, "name": "件"}}}
 			validLine := Object{"product_id": 1, "name": "A", "code": "A", "unit_id": 1, "unit": "包", "quantity": 3, "price_cents": 1000}
 			if err := service.FillBase(t.Context(), map[int64]Object{1: product}, []Object{validLine}); err != nil {
 				t.Fatalf("valid evidence with non-standard mapping failed: %v", err)

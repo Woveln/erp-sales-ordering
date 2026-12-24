@@ -171,12 +171,18 @@ func (service *contractService) contractDetailValues(snapshot, line Object, scal
 	}
 	mapped := []string{}
 	rebate, freight, quantity := Int(contractLineRebate(snapshot, line)), Int(line["freight_cents"]), Int(line["quantity"])
-	for _, key := range []string{"business_type", "rebate_unit", "rebate_total", "freight_unit", "freight_total", "discounted_unit_price", "discounted_total", "freight_pay_mode", "logistics_company"} {
+	for _, key := range []string{"business_type", "rebate_unit", "rebate_total", "freight_unit", "freight_total", "discounted_unit_price", "discounted_total", "receipt_amount", "auxiliary_unit", "auxiliary_quantity", "freight_pay_mode", "logistics_company"} {
 		if service.fields[key] == nil {
 			continue
 		}
 		output := key
 		switch key {
+		case "auxiliary_unit":
+			if id := Int(line["contract_auxiliary_unit_id"]); id > 0 {
+				detail[key] = id
+			}
+		case "auxiliary_quantity":
+			detail[key] = line["contract_auxiliary_quantity"]
 		case "business_type":
 			detail[key] = service.business(line)
 		case "freight_pay_mode", "logistics_company":
@@ -225,6 +231,12 @@ func (service *contractService) contractDetailValues(snapshot, line Object, scal
 				if unit, err := contractFrozenUnit(line); err == nil {
 					if total, valid := contractDiscountedTotal(Int(unit["amount_cents"]), 1, Int(line["discount_cents"])); valid {
 						detail[output] = total
+					}
+				}
+			case "receipt_amount":
+				if unit, err := contractFrozenUnit(line); err == nil {
+					if total, valid := contractDiscountedTotal(Int(unit["amount_cents"]), 1, Int(line["discount_cents"])); valid {
+						detail[output] = total - rebate
 					}
 				}
 			}
@@ -307,7 +319,7 @@ func (service *contractService) Validate(ctx context.Context, snapshot Object, r
 		return nil
 	}
 	lines := Objects(snapshot["lines"])
-	if service.fields["discounted_unit_price"] != nil || service.fields["discounted_total"] != nil {
+	if service.fields["discounted_unit_price"] != nil || service.fields["discounted_total"] != nil || service.fields["receipt_amount"] != nil {
 		for index, line := range lines {
 			unit, err := contractFrozenUnit(line)
 			if err != nil {
@@ -379,7 +391,7 @@ func (service *contractService) Validate(ctx context.Context, snapshot Object, r
 				return Bad("智邦合同尚未映射明细" + field.label + "字段")
 			}
 		}
-		if Str(line["auxiliary_quantity"]) != "" && (service.fields["auxiliary_quantity"] == nil || service.fields["auxiliary_unit"] == nil) {
+		if Str(line["contract_auxiliary_quantity"]) != "" && (service.fields["auxiliary_quantity"] == nil || service.fields["auxiliary_unit"] == nil) {
 			return Bad("智邦合同尚未映射辅助单位和辅助数量字段")
 		}
 		if Int(line["points"]) > 0 && service.fields["points"] == nil {
@@ -578,13 +590,25 @@ func (service *contractService) payload(ctx context.Context, order Object) (Obje
 					continue
 				}
 				value := contractTrim(line[field.key])
+				if field.key == "auxiliary_unit" {
+					if unitID := Int(line["contract_auxiliary_unit_id"]); unitID > 0 {
+						value = strconv.FormatInt(unitID, 10)
+					} else {
+						continue
+					}
+				}
+				if field.key == "auxiliary_quantity" {
+					value = Str(line["contract_auxiliary_quantity"])
+				}
 				switch field.key {
 				case "points":
 					item[name] = Int(line[field.key])
 				case "auxiliary_quantity":
 					if value != "" {
-						item[name], _ = strconv.ParseFloat(value, 64)
+						item[name] = json.Number(value)
 					}
+				case "auxiliary_unit":
+					item[name] = json.Number(value)
 				default:
 					if value != "" {
 						item[name] = value
@@ -652,6 +676,10 @@ func (service *contractService) detailStatus(snapshot, payload Object) []Object 
 			}
 		}
 		entry := Object{"product": line["name"], "code": line["code"], "business_type": service.business(line), "quantity": line["quantity"], "price_cents": line["price_cents"], "amount_cents": Int(line["price_cents"]) * Int(line["quantity"]), "freight_cents": Int(line["freight_cents"]), "rebate_cents": contractLineRebate(snapshot, line), "gift": line["gift"] == true, "gift_origin": origin, "fields": fields}
+		detail := service.detailValues(snapshot, line)
+		for _, key := range []string{"discounted_total_cents", "receipt_amount_cents", "auxiliary_unit", "auxiliary_quantity"} {
+			entry[key] = detail[key]
+		}
 		contractUnitPreview(entry, line, sent[index])
 		result = append(result, entry)
 	}

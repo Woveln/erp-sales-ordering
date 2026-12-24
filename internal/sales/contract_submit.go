@@ -564,7 +564,9 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 			case "outbound_method":
 				lineIntent.OutboundMethod = strings.TrimSpace(Str(raw))
 			case "auxiliary_unit":
-				lineIntent.AuxiliaryUnit = strings.TrimSpace(Str(raw))
+				if unitID, state := parseExactFixed(raw, 0); state == FieldStateValid {
+					lineIntent.AuxiliaryUnit = strconv.FormatInt(unitID, 10)
+				}
 			case "auxiliary_quantity":
 				lineIntent.AuxiliaryQuantity = strings.TrimSpace(contractText(raw))
 			case "points":

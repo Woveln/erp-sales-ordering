@@ -631,6 +631,8 @@ func BuildEndpointFieldTable(writeCfg, headersCfg, fieldsCfg, policyCfg Object) 
 		switch field.key {
 		case "points":
 			kind = FieldKindInt
+		case "auxiliary_unit":
+			kind = FieldKindInt
 		case "auxiliary_quantity":
 			kind = FieldKindFixed6
 		}
@@ -670,7 +672,7 @@ func BuildEndpointFieldTable(writeCfg, headersCfg, fieldsCfg, policyCfg Object) 
 			kind = FieldKindText
 			advisory = true
 			splitRequired = true
-		case "freight_unit", "freight_total", "rebate_unit", "rebate_total", "discounted_unit_price", "discounted_total":
+		case "freight_unit", "freight_total", "rebate_unit", "rebate_total", "discounted_unit_price", "discounted_total", "receipt_amount":
 			kind = FieldKindNumericCol
 			advisory = true
 		}
@@ -1187,8 +1189,10 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 				addBlock("row_outbound_method_invalid", desc.LogicalKey, "智邦合同明细出库方式异常："+errMsg)
 			}
 		case "auxiliary_unit":
-			val, st, errMsg := readOptionalAliasText(row, aliases...)
-			obs.AuxiliaryUnit = val
+			val, st, errMsg := readAliasAuxiliaryID(row, aliases...)
+			if st == FieldStateValid {
+				obs.AuxiliaryUnit = strconv.FormatInt(val, 10)
+			}
 			obs.NativePresence["auxiliary_unit"] = st
 			if errMsg != "" {
 				addBlock("row_auxiliary_unit_invalid", desc.LogicalKey, "智邦合同明细辅助单位异常："+errMsg)
@@ -1427,12 +1431,18 @@ func rowMatchesStableFields(obsRow ObservedRow, line FrozenLineIntent, table End
 			return false, fmt.Sprintf("出库方式不匹配（期望 %q，实际 %q）", line.OutboundMethod, obsRow.OutboundMethod)
 		}
 	}
-	if _, mapped := tableStrictDescriptor(table, "auxiliary_unit"); mapped || line.AuxiliaryUnit != "" || obsRow.AuxiliaryUnit != "" {
+	if line.AuxiliaryUnit != "" || obsRow.AuxiliaryUnit != "" {
 		if obsRow.AuxiliaryUnit != line.AuxiliaryUnit {
 			return false, fmt.Sprintf("辅助单位不匹配（期望 %q，实际 %q）", line.AuxiliaryUnit, obsRow.AuxiliaryUnit)
 		}
 	}
-	if _, mapped := tableStrictDescriptor(table, "auxiliary_quantity"); mapped || line.AuxiliaryQuantity != "" || obsRow.AuxiliaryQuantity != "" {
+	if line.AuxiliaryUnit == "" {
+		if state := obsRow.NativePresence["auxiliary_quantity"]; state == FieldStateValid {
+			if quantity, parseState := strconv.ParseInt(obsRow.AuxiliaryQuantity, 10, 64); parseState != nil || quantity > 0 {
+				return false, fmt.Sprintf("无辅助单位商品回读到非零辅助数量 %q", obsRow.AuxiliaryQuantity)
+			}
+		}
+	} else if _, mapped := tableStrictDescriptor(table, "auxiliary_quantity"); mapped || line.AuxiliaryQuantity != "" || obsRow.AuxiliaryQuantity != "" {
 		wantAux, wantSt := parseExactFixed(line.AuxiliaryQuantity, 6)
 		wantScaled := ""
 		if wantSt == FieldStateValid || wantSt == FieldStateZero {
@@ -1854,6 +1864,17 @@ func customValuesMatch(desc EndpointFieldDescriptor, observed, target string) bo
 	return strings.TrimSpace(observed) == strings.TrimSpace(target)
 }
 
+func receiptAmountWriteAuthorized(key, observed, target string, stage EvaluateStage, firstRow *ObservedRow, sentFields map[string]string) bool {
+	if stage != StagePostPatch && stage != StagePreAddress && stage != StageFinal {
+		return false
+	}
+	if firstRow == nil || firstRow.CustomCells[key].State != FieldStateBlank {
+		return false
+	}
+	desc := EndpointFieldDescriptor{Kind: FieldKindNumericCol}
+	return customValuesMatch(desc, sentFields[key], target) && customValuesMatch(desc, observed, target)
+}
+
 func evaluateRowCustomCells(
 	stage EvaluateStage,
 	selectedAddress bool,
@@ -1864,6 +1885,7 @@ func evaluateRowCustomCells(
 	firstRow *ObservedRow,
 	prevRow *ObservedRow,
 	lockedRow map[string]string,
+	sentFields map[string]string,
 	deny *WriteDeny,
 	delta *ObservationDelta,
 	warnings *[]ObservationWarning,
@@ -1907,11 +1929,42 @@ func evaluateRowCustomCells(
 		if stage != StageReceipt && target != "" && (key == freightUnitKey || key == freightTotalKey) && !canCompleteBlank && (cell.State != FieldStateValid && cell.State != FieldStateZero || !customValuesMatch(desc, cell.Value, target)) {
 			addBlock("freight_unconfirmed", key, "合同明细运费缺失或与订单不一致，请核对原合同")
 		}
-		if stage != StageReceipt && target != "" && (desc.LogicalKey == "discounted_unit_price" || desc.LogicalKey == "discounted_total") {
-			canFill := desc.Patchable && cell.State == FieldStateBlank && (stage == StageFirst || stage == StagePrePatch)
+		strictAmount := desc.LogicalKey == "discounted_unit_price" || desc.LogicalKey == "discounted_total" || desc.LogicalKey == "receipt_amount"
+		if stage != StageReceipt && desc.LogicalKey == "receipt_amount" {
+			canFill := desc.Patchable && cell.State == FieldStateBlank && (stage == StageFirst || stage == StagePrePatch) && !deny.isDenied(row.RowID, key)
+			confirmed := (cell.State == FieldStateValid || cell.State == FieldStateZero) && customValuesMatch(desc, cell.Value, target)
+			if cell.State == FieldStateBlank {
+				if canFill {
+					row.AllowMask[key] = true
+				} else if stage != StageFirst && stage != StagePrePatch {
+					addBlock("receipt_amount_unconfirmed", key, fmt.Sprintf("行 %d 实收金额（%s）写入后仍为空", row.RowID, key))
+				}
+			} else if cell.State == FieldStateValid || cell.State == FieldStateZero {
+				if confirmed || receiptAmountWriteAuthorized(key, cell.Value, target, stage, firstRow, sentFields) {
+					cell.Locked = true
+				} else {
+					deny.denyCell(row.RowID, key, "实收金额在本次授权写入前已有值或与目标不一致")
+					addBlock("receipt_amount_existing_conflict", key, "实收金额已有非空回款值或与订单计算值不一致，已保留原值并阻止覆盖")
+				}
+			} else {
+				addBlock("receipt_amount_unconfirmed", key, fmt.Sprintf("行 %d 实收金额（%s）缺失、为空或格式无效", row.RowID, key))
+			}
+			row.CustomCells[key] = cell
+			continue
+		}
+		if desc.LogicalKey == "receipt_amount" {
+			row.CustomCells[key] = cell
+			continue
+		}
+		if stage != StageReceipt && target != "" && strictAmount {
+			canFill := desc.Patchable && cell.State == FieldStateBlank && (stage == StageFirst || stage == StagePrePatch) && !deny.isDenied(row.RowID, key)
 			confirmed := (cell.State == FieldStateValid || cell.State == FieldStateZero) && customValuesMatch(desc, cell.Value, target)
 			if !canFill && !confirmed {
-				addBlock("discount_unconfirmed", key, fmt.Sprintf("行 %d %s（%s）缺失或与订单不一致，请核对原合同", row.RowID, desc.Label, key))
+				code := "discount_unconfirmed"
+				if desc.LogicalKey == "receipt_amount" {
+					code = "receipt_amount_unconfirmed"
+				}
+				addBlock(code, key, fmt.Sprintf("行 %d %s（%s）缺失或与订单不一致，请核对原合同", row.RowID, desc.Label, key))
 			}
 		}
 		if selectedAddress && desc.LogicalKey == "logistics_company" {
@@ -1991,7 +2044,6 @@ func evaluateRowCustomCells(
 				continue
 			}
 		}
-
 		isSplit4102 := line.IsSplit && desc.LogicalKey == "business_type"
 		isSplit4089 := line.IsSplit && desc.LogicalKey == "discount_policy" && target != ""
 
@@ -2033,6 +2085,12 @@ func evaluateRowCustomCells(
 			case FieldStateInvalid:
 				addBlock("numeric_col_invalid", key, fmt.Sprintf("行 %d 数值列 %s（%s）格式非法（%q）", row.RowID, desc.Label, key, cell.Value))
 			case FieldStateZero:
+				if desc.LogicalKey == "receipt_amount" {
+					if target != "0.00" || deny.isDenied(row.RowID, key) {
+						addBlock("receipt_amount_existing_conflict", key, "实收金额已有非空或曾有值，已保留原值并阻止覆盖")
+					}
+					break
+				}
 				if systemZero && firstWasBlank && desc.Patchable && target != "" && !deny.isDenied(row.RowID, key) && (stage == StageFirst || stage == StagePrePatch) {
 					row.AllowMask[key] = true
 				}
@@ -2044,6 +2102,12 @@ func evaluateRowCustomCells(
 					}
 				}
 			case FieldStateValid:
+				if desc.LogicalKey == "receipt_amount" {
+					if !customValuesMatch(desc, cell.Value, target) || deny.isDenied(row.RowID, key) {
+						addBlock("receipt_amount_existing_conflict", key, "实收金额已有非空回款值，已保留原值并阻止覆盖")
+					}
+					break
+				}
 				if target != "" {
 					if customValuesMatch(desc, cell.Value, target) {
 						cell.Locked = true
@@ -2341,7 +2405,19 @@ func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent Frozen
 						continue
 					}
 					cell := parsed.CustomCells[key]
-					if cell.State != FieldStateMissing && cell.State != FieldStateBlank {
+					if desc.LogicalKey == "receipt_amount" {
+						if cell.State == FieldStateValid || cell.State == FieldStateZero {
+							target := lineTargetForCustomField(line, desc)
+							if customValuesMatch(desc, cell.Value, target) {
+								cell.Locked = true
+							} else {
+								obs.Deny.denyCell(parsed.RowID, key, "add receipt already contained non-target receipt amount")
+								obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "receipt_amount_existing_conflict", FatalFreeze: true, RowID: parsed.RowID, SnapshotIndex: parsed.SnapshotIndex, FieldKey: key, Message: "新增回执实收金额已有非空值并与订单不一致，保留现值并冻结"})
+							}
+						} else if cell.State == FieldStateMissing || cell.State == FieldStateNull || cell.State == FieldStateInvalid {
+							obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "receipt_amount_unconfirmed", FatalFreeze: true, RowID: parsed.RowID, SnapshotIndex: parsed.SnapshotIndex, FieldKey: key, Message: fmt.Sprintf("新增回执实收金额字段 %s 状态异常（%s），已冻结", key, cell.State)})
+						}
+					} else if cell.State != FieldStateMissing && cell.State != FieldStateBlank {
 						if parsed.RowID > 0 {
 							obs.Deny.denyCell(parsed.RowID, key, "receipt observed "+string(cell.State))
 						} else {
@@ -2866,6 +2942,10 @@ func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent Frozen
 				lockedRow = lm
 			}
 		}
+		var sentFields map[string]string
+		if prior != nil {
+			sentFields = prior.SentSubset[row.RowID]
+		}
 		evaluateRowCustomCells(
 			stage,
 			frozenIntent.Shipping.Selected,
@@ -2876,6 +2956,7 @@ func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent Frozen
 			firstRow,
 			prevRow,
 			lockedRow,
+			sentFields,
 			&obs.Deny,
 			&obs.Delta,
 			&obs.Warnings,
@@ -3461,7 +3542,9 @@ func (service *contractService) buildSingleTreeFrozenIntent(remoteOrd, trustedCu
 			case "outbound_method":
 				lineIntent.OutboundMethod = strings.TrimSpace(Str(raw))
 			case "auxiliary_unit":
-				lineIntent.AuxiliaryUnit = strings.TrimSpace(Str(raw))
+				if unitID, state := parseExactFixed(raw, 0); state == FieldStateValid {
+					lineIntent.AuxiliaryUnit = strconv.FormatInt(unitID, 10)
+				}
 			case "auxiliary_quantity":
 				lineIntent.AuxiliaryQuantity = strings.TrimSpace(contractText(raw))
 			case "points":
@@ -3478,6 +3561,9 @@ func (service *contractService) buildSingleTreeFrozenIntent(remoteOrd, trustedCu
 				lineIntent.Name = strings.TrimSpace(Str(snapLine["name"]))
 			}
 			lineIntent.LocalIsGift = snapLine["gift"] == true
+			if lineIntent.LocalIsGift {
+				lineIntent.NetCents = 0
+			}
 			lineIntent.RuleSource = strings.TrimSpace(Str(snapLine["rule_source"]))
 			lineIntent.LineOrigin = strings.TrimSpace(Str(snapLine["line_origin"]))
 			lineIntent.IsSplit = contractSplit(snapLine)
@@ -3494,6 +3580,16 @@ func (service *contractService) buildSingleTreeFrozenIntent(remoteOrd, trustedCu
 				if k != "" && k != contractBase && v != "" {
 					lineIntent.TargetFields[k] = v
 				}
+			}
+			if _, mapped := tableStrictDescriptor(table, "auxiliary_unit"); mapped {
+				if unitID := Int(snapLine["contract_auxiliary_unit_id"]); unitID > 0 {
+					lineIntent.AuxiliaryUnit = strconv.FormatInt(unitID, 10)
+				} else {
+					lineIntent.AuxiliaryUnit = ""
+				}
+			}
+			if _, mapped := tableStrictDescriptor(table, "auxiliary_quantity"); mapped {
+				lineIntent.AuxiliaryQuantity = Str(snapLine["contract_auxiliary_quantity"])
 			}
 		}
 		lines = append(lines, lineIntent)
