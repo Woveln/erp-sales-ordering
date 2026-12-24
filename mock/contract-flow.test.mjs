@@ -394,11 +394,13 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert.equal(fullDetail.contractlist[0].taxRate, 13)
   assert.equal(fullDetail.contractlist[0].isTax, 1)
   assert.equal(fullDetail.contractlist[0].concessions, '10')
-  assert.equal(fullDetail.contractlist[0].AssistUnit, 6)
+  // 主销售服务使用 archive_units（单位键 +100），件为106；取价镜像的 units 才是6。
+  assert.equal(fullDetail.contractlist[0].AssistUnit, 106)
   assert.equal(fullDetail.contractlist[0].AssistNum, 14.127907)
-  const fullAdd = (await ok(mock, '/__test/last-contract-add')).body
+  const fullAdd = (await ok(mock, '/__test/last-contract-add')).body.body
   const fullSentLine = JSON.parse(fullAdd.contractList)[0]
-  assert.equal(fullSentLine.AssistUnit, 6)
+  // 新增载荷沿用主销售服务的档案单位 ID，与详情回读保持一致。
+  assert.equal(fullSentLine.AssistUnit, 106)
   assert.equal(fullSentLine.AssistNum, 14.127907)
   assert.equal(typeof fullSentLine.AssistNum, 'number')
   assert.equal(fullDetail.contractlist[0].WarehouseName, '一号仓')
