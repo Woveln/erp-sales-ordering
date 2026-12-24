@@ -126,6 +126,11 @@ func viewerSnapshot(snapshot Object, user Identity) Object {
 	delete(view, "shipping_proof")
 	delete(view, "zhibang_customer_id")
 	delete(view, "contract_customer_source")
+	for _, line := range Objects(view["lines"]) {
+		if line["contract_auxiliary_unit_id"] == nil {
+			delete(line, "contract_auxiliary_unit_id")
+		}
+	}
 	if !user.Staff() {
 		for _, key := range strings.Fields("manual_terms rebate_by_type product_rebate_bps product_rebate_per_unit_cents customer_category") {
 			delete(view, key)

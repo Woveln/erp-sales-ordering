@@ -734,7 +734,7 @@ func TestV2CumulativeFaultBreakpoints(t *testing.T) {
 		// The takeover may attach only when required formula values are already present.
 		env.catalog.onAdd = func(Object) {
 			row := Objects(env.catalog.contract["contractlist"])[0]
-			row["DUP"], row["DT"], row["sysIcusIInheritIdIidI4103"] = "10.000000", "10.00", "10.00"
+			row["DUP"], row["DT"], row["sysIcusIInheritIdIidI4103"] = "10.000000", "30.00", "30.00"
 		}
 		patches := 0
 		env.catalog.onPatch = func() { patches++ }

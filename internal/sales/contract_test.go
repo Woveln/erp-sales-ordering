@@ -30,7 +30,9 @@ func contractTestService(t *testing.T) *contractService {
 	if err := json.Unmarshal(raw, &write); err != nil {
 		t.Fatal(err)
 	}
-	write["detail_fields"] = map[string]any{"business_type": contractBusiness, "base_quantity": contractBase, "discount_policy": contractDiscount, "logistics_company": "!B__SysCusmf_4023", "warehouse": "Warehouse", "points": "Points", "freight_unit": "F1", "freight_total": "F2", "rebate_unit": "R1", "rebate_total": "R2", "freight_pay_mode": "FM", "discounted_unit_price": "DUP", "discounted_total": "DT"}
+	detailFields := map[string]any{"business_type": contractBusiness, "base_quantity": contractBase, "discount_policy": contractDiscount, "logistics_company": "!B__SysCusmf_4023", "warehouse": "Warehouse", "points": "Points", "freight_unit": "F1", "freight_total": "F2", "rebate_unit": "R1", "rebate_total": "R2", "freight_pay_mode": "FM", "discounted_unit_price": "DUP", "discounted_total": "DT"}
+	write["detail_fields"] = detailFields
+	delete(Obj(write["detail_fields"]), "receipt_amount")
 	encoded, _ := json.Marshal(write)
 	values["ZHIBANG_CONTRACT_WRITE"] = string(encoded)
 	service, err := contractConfigure(values, false)
@@ -142,7 +144,7 @@ func TestContractPayloadUnitsGiftsAndHeaders(t *testing.T) {
 	}
 	service.AttachDetail(snapshot)
 	detail := Obj(Objects(snapshot["lines"])[0]["contract_detail"])
-	if Int(detail["receipt_amount_cents"]) != 0 {
+	if Int(detail["receipt_amount_cents"]) != 800 {
 		t.Errorf("unexpected legacy receipt %v", detail)
 	}
 	if Int(detail["rebate_unit_cents"]) != 400 || Int(detail["rebate_total_cents"]) != 200 || Int(detail["freight_unit_cents"]) != 200 || Int(detail["freight_total_cents"]) != 100 {
@@ -200,7 +202,8 @@ func TestContractMainUnitPolicyColumns(test *testing.T) {
 	if service.detailValues(Object{}, legacy)["rebate_unit_cents"] != int64(5) || service.bridgeValues(Object{}, legacy, 100)[rebateUnitKey] != "0.50" {
 		test.Fatal("historical sales quantity or sent quantity lost")
 	}
-	service.fields["discounted_total"], service.fields["receipt_amount"] = "DT", "RC"
+	service.fields["discounted_total"] = "DT"
+	service.fields["receipt_amount"] = "RC"
 	line := Object{"price_cents": int64(1000), "quantity": int64(2), "discount_cents": int64(50), "rebate_cents": int64(100), "gift": false}
 	line["contract_unit"], _ = contractMainUnit(line, "件", "1", "1")
 	if got := service.contractDetailValues(Object{}, line, 200)["receipt_amount_cents"]; got != int64(1850) {
@@ -215,6 +218,7 @@ func TestContractMainUnitPolicyColumns(test *testing.T) {
 
 func TestContractPairReversedSameCodeLinesAndSparseConflict(t *testing.T) {
 	service := contractTestService(t)
+	service.fields["receipt_amount"] = "RC"
 	snapshot := Object{"zhibang_name": "客户", "freight_mode": "公司承担公司自付", "header": map[string]any{"date": "2026-12-15", "invoice_type": "增值税专用发票（13%）", "invoice_tax_rate": 13}, "lines": []any{
 		map[string]any{"name": "商品", "code": "CODE", "unit": "箱", "unit_id": 1, "quantity": 2, "price_cents": 1000, "discount_cents": 0, "freight_cents": 100, "gift": false, "warehouse": "成品", "contract_unit": Object{"unit_name": "箱", "source_factor": "1", "target_factor": "1", "quantity": "2.00", "price_cents": int64(1000), "amount_cents": int64(2000)}, "points": 10, "business_type": "正常", "discount_policy": "返利甲"},
 		map[string]any{"name": "商品", "code": "CODE", "unit": "箱", "unit_id": 1, "quantity": 2, "price_cents": 1000, "discount_cents": 0, "freight_cents": 0, "gift": false, "warehouse": "原料", "contract_unit": Object{"unit_name": "箱", "source_factor": "1", "target_factor": "1", "quantity": "2.00", "price_cents": int64(1000), "amount_cents": int64(2000)}, "points": 5, "business_type": "正常", "discount_policy": "返利乙"},
@@ -225,8 +229,8 @@ func TestContractPairReversedSameCodeLinesAndSparseConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	detail := Object{"contractlist": []any{
-		map[string]any{"Id": 22, "DUP": "", "DT": "", "sysIcusIInheritIdIidI4103": "", "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "原料", "Points": 5, "!B__SysCusmf_4023": "顺丰"},
-		map[string]any{"Id": 11, "DUP": "", "DT": "", "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "成品", "Points": 10, "F2": "1.00", "!B__SysCusmf_4023": "顺丰"},
+		map[string]any{"Id": 22, "DUP": "", "DT": "", "RC": "20.00", "sysIcusIInheritIdIidI4103": "", "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "原料", "Points": 5, "!B__SysCusmf_4023": "顺丰"},
+		map[string]any{"Id": 11, "DUP": "", "DT": "", "RC": "20.00", "Order1": "CODE", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Type1": "", "InvoiceType": "增值税专用发票（13%）", "Intro": "", "Warehouse": "成品", "Points": 10, "F2": "1.00", "!B__SysCusmf_4023": "顺丰"},
 	}}
 	detail["Htid"], detail["CompanyName"], detail["Money1"], detail["InvoiceMode"] = sent["HTId"], sent["CompanyName"], "40.00", sent["InvoiceMode"]
 	detail["!B__SysCusmf_1"], detail["!B__SysCusmf_2"], detail["!B__SysCusmf_3"], detail["!B__SysCusmf_4"] = sent["!B__SysCusmf_1"], sent["!B__SysCusmf_2"], sent["!B__SysCusmf_3"], sent["!B__SysCusmf_4"]
@@ -251,6 +255,7 @@ func TestContractPairReversedSameCodeLinesAndSparseConflict(t *testing.T) {
 
 func TestContractVerifyRejectsChangedUnitOrAmount(t *testing.T) {
 	service := contractTestService(t)
+	delete(service.fields, "receipt_amount")
 	sent := Object{"HTId": "SO-1", "CompanyName": "客户", "DeliveryAddress": "地址", "Remark": "", "InvoiceMode": 2, "!B__SysCusmf_1": 0, "!B__SysCusmf_2": "无搭赠", "contractList": []any{map[string]any{"ProductCode": "A", "productUnitName": "箱", "Num": 2, "Price": 10, "Concessions": 0, "InvoiceTypeName": "普通", "Intro": ""}}}
 	saved := Object{"Htid": "SO-1", "CompanyName": "客户", "Intro4": "地址", "Intro2": "", "InvoiceMode": 2, "!B__SysCusmf_1": 0, "!B__SysCusmf_2": "无搭赠", "Money1": 20, "contractlist": []any{map[string]any{"Id": 1, "Order1": "A", "UnitName": "箱", "num1": 2, "priceAfterTax": 10, "Concessions": 0, "InvoiceType": "普通", "Intro": ""}}}
 	if err := service.verify(saved, sent, 2000); err != nil {

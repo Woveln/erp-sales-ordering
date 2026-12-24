@@ -166,6 +166,9 @@ func (service *contractService) detailValues(snapshot, line Object) Object {
 
 func (service *contractService) contractDetailValues(snapshot, line Object, scaled int64) Object {
 	detail := Object{"configured": false, "mapped": []string{}, "rebate_unit_cents": nil, "rebate_total_cents": nil, "freight_unit_cents": nil, "freight_total_cents": nil, "discounted_unit_price": nil, "discounted_total_cents": nil, "freight_pay_mode": nil, "logistics_company": nil}
+	if service.fields["receipt_amount"] == nil {
+		detail["receipt_amount_cents"] = nil
+	}
 	if !service.Enabled() {
 		return detail
 	}
@@ -234,6 +237,10 @@ func (service *contractService) contractDetailValues(snapshot, line Object, scal
 					}
 				}
 			case "receipt_amount":
+				if line["gift"] == true {
+					detail[output] = int64(0)
+					break
+				}
 				if unit, err := contractFrozenUnit(line); err == nil {
 					if total, valid := contractDiscountedTotal(Int(unit["amount_cents"]), 1, Int(line["discount_cents"])); valid {
 						detail[output] = total - rebate

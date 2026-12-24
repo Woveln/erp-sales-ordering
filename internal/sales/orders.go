@@ -35,6 +35,9 @@ func (input *orderInput) prepare() error {
 	}
 	for _, line := range Objects(input.Expected["lines"]) {
 		delete(line, "contract_detail")
+		if line["contract_auxiliary_unit_id"] == nil {
+			delete(line, "contract_auxiliary_unit_id")
+		}
 	}
 	return nil
 }
