@@ -585,10 +585,9 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
             const archiveUnitPrices = Object.fromEntries(
               Object.entries(unitPriceMap).map(([key, value]) => [Number(key) + 100, value]),
             )
-            const auxiliaryUnitId = Object.entries(unitNames).find(([, name]) => name === p.auxiliary_unit)?.[0] ?? ''
             return [p.id, p.code, p.name, p.model, '箱', price,
               p.id === 2 ? 2 : 1, p.id === 2 ? 2 : 1, p.stock, p.auxiliary_unit, p.freight,
-              unitId, JSON.stringify(unitNames), JSON.stringify(unitPriceMap), auxiliaryUnitId,
+              unitId, JSON.stringify(unitNames), JSON.stringify(unitPriceMap), p.id,
               archiveUnitId, JSON.stringify(archiveUnitNames), JSON.stringify(archiveUnitPrices)]
           })
         return reply(200, table(['product_id', 'product_code', 'product_name', 'product_model', 'unit', 'price',
