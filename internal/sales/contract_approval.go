@@ -36,6 +36,21 @@ func protectedColumnMapped(intent FrozenIntent, suffix string) bool {
 	return false
 }
 
+// protectedColumnObserved keeps legacy configurations safe when the receipt
+// mapping is absent but the upstream contract already contains a 4103 value.
+func protectedColumnObserved(intent FrozenIntent, suffix string, cells map[string]string) bool {
+	if protectedColumnMapped(intent, suffix) {
+		return true
+	}
+	if suffix != "4103" {
+		return false
+	}
+	isPresent := func(raw string) bool {
+		return raw != "" && raw != "null" && raw != `""`
+	}
+	return isPresent(cells["sysIcusIInheritIdIidI"+suffix]) || isPresent(cells["!B__SysCusmf_"+suffix])
+}
+
 func protectedRaw(doc Object, key string) string {
 	value, exists := doc[key]
 	if !exists {
@@ -219,7 +234,11 @@ func (journal *storeJournal) checkApproval(obs Observation, claim *contractClaim
 			return protectedChange, true
 		}
 		for _, suffix := range protectedColumns {
-			if !protectedColumnMapped(journal.Intent, suffix) {
+			observedCells := cells
+			if prior != nil {
+				observedCells = prior.Cells[row.RowID]
+			}
+			if !protectedColumnObserved(journal.Intent, suffix, observedCells) {
 				continue
 			}
 			primary, alias := "sysIcusIInheritIdIidI"+suffix, "!B__SysCusmf_"+suffix
@@ -321,7 +340,7 @@ func (proof *approvalEvidence) coverageIssue(obs Observation, intent FrozenInten
 			return "明细行 ID 或保护列数异常"
 		}
 		for _, suffix := range protectedColumns {
-			if !protectedColumnMapped(intent, suffix) {
+			if !protectedColumnObserved(intent, suffix, cells) {
 				continue
 			}
 			key, alias := "sysIcusIInheritIdIidI"+suffix, "!B__SysCusmf_"+suffix

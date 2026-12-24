@@ -2415,7 +2415,14 @@ func evaluateContractWithInitialFreight(stage EvaluateStage, frozenIntent Frozen
 								obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "receipt_amount_existing_conflict", FatalFreeze: true, RowID: parsed.RowID, SnapshotIndex: parsed.SnapshotIndex, FieldKey: key, Message: "新增回执实收金额已有非空值并与订单不一致，保留现值并冻结"})
 							}
 						} else if cell.State == FieldStateMissing || cell.State == FieldStateNull || cell.State == FieldStateInvalid {
-							obs.Blockers = append(obs.Blockers, ObservationBlocker{Code: "receipt_amount_unconfirmed", FatalFreeze: true, RowID: parsed.RowID, SnapshotIndex: parsed.SnapshotIndex, FieldKey: key, Message: fmt.Sprintf("新增回执实收金额字段 %s 状态异常（%s），已冻结", key, cell.State)})
+							// An add response may omit or serialize this auxiliary field. Keep
+							// the receipt unbound and deny writes until a later detail read
+							// confirms the target. Existing values remain frozen above.
+							if parsed.RowID > 0 {
+								obs.Deny.denyCell(parsed.RowID, key, "add receipt receipt amount is unbound")
+							} else {
+								obs.Deny.denyGlobalKey(key, "add receipt receipt amount is unbound")
+							}
 						}
 					} else if cell.State != FieldStateMissing && cell.State != FieldStateBlank {
 						if parsed.RowID > 0 {

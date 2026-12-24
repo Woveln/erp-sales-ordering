@@ -101,7 +101,8 @@ func TestApprovalProtectedColumns(t *testing.T) {
 						delete(target, key)
 					}
 					obs.Identity.Approval = observeApproval(doc, stage)
-					if _, fatal := journal.checkApproval(obs, &contractClaim{}); fatal != (before != after && suffix != "4103") {
+					wantFatal := before != after && (suffix != "4103" || before != "missing" && before != nil && before != "")
+					if _, fatal := journal.checkApproval(obs, &contractClaim{}); fatal != wantFatal {
 						t.Fatalf("%s %s %#v -> %#v", suffix, stage, before, after)
 					}
 				}

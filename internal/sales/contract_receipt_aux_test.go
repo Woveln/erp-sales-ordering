@@ -207,9 +207,9 @@ func TestReceiptAmountAddReceiptRequiresPresentValidValue(t *testing.T) {
 		value any
 		state string
 	}{
-		{name: "missing", state: "receipt_amount_unconfirmed"},
-		{name: "null", value: nil, state: "receipt_amount_unconfirmed"},
-		{name: "invalid", value: "not-money", state: "receipt_amount_unconfirmed"},
+		{name: "missing"},
+		{name: "null", value: nil},
+		{name: "invalid", value: "not-money"},
 		{name: "blank", value: "", state: ""},
 		{name: "existing-conflict", value: "19.00", state: "receipt_amount_existing_conflict"},
 	} {
