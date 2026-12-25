@@ -100,6 +100,38 @@ func TestContractFillRequiresUnitEvidence(t *testing.T) {
 	}
 }
 
+func TestContractAuxiliaryUnitInfersUniqueUnmappedAndRejectsAmbiguity(t *testing.T) {
+	page := `<table><tr><th>单位分组</th><th>单位</th><th>换算比例</th><th>采购主单位</th><th>停用</th></tr>` +
+		`<tr><td>数量组</td><td>件</td><td>1</td><td>是</td><td></td></tr>` +
+		`<tr><td>数量组</td><td>包</td><td>0.5件</td><td></td><td></td></tr></table>`
+	service := contractTestService(t)
+	service.app = &App{Catalog: &contractEvidenceCatalog{contractFakeCatalog: &contractFakeCatalog{}, page: page}}
+	unique := Object{"id": int64(1), "unit_id": int64(2), "units": []Object{{"unit_id": int64(1), "name": "包"}, {"unit_id": int64(2), "name": "件"}}}
+	line := Object{"product_id": int64(1), "name": "A", "unit_id": int64(1), "unit": "包", "quantity": int64(10), "price_cents": int64(1000)}
+	if err := service.FillBase(t.Context(), map[int64]Object{1: unique}, []Object{line}); err != nil {
+		t.Fatal(err)
+	}
+	if Int(line["contract_auxiliary_unit_id"]) != 1 || Str(line["contract_auxiliary_unit"]) != "包" || Str(line["contract_auxiliary_quantity"]) != "10.000000" {
+		t.Fatalf("unique inferred auxiliary mismatch: id=%v name=%q qty=%q line=%+v", line["contract_auxiliary_unit_id"], line["contract_auxiliary_unit"], line["contract_auxiliary_quantity"], line)
+	}
+	// The catalog default unit is 件 here, while the line is sold in 包. The
+	// purchase-main evidence still makes 件 the main unit; 包 is the sole other unit.
+	selectedAsAuxiliary := unique
+	service.app.Catalog = &contractEvidenceCatalog{contractFakeCatalog: &contractFakeCatalog{}, page: page}
+	selectedLine := Object{"product_id": int64(1), "name": "A", "unit_id": int64(1), "unit": "包", "quantity": int64(10), "price_cents": int64(1000)}
+	if err := service.FillBase(t.Context(), map[int64]Object{1: selectedAsAuxiliary}, []Object{selectedLine}); err != nil {
+		t.Fatal(err)
+	}
+	if Int(selectedLine["contract_auxiliary_unit_id"]) != 1 || Str(selectedLine["contract_auxiliary_unit"]) != "包" || Str(selectedLine["contract_auxiliary_quantity"]) != "10.000000" {
+		t.Fatalf("selected non-main unit was not inferred as auxiliary: %+v", selectedLine)
+	}
+	ambiguous := Object{"id": int64(1), "unit_id": int64(1), "units": []Object{{"unit_id": int64(1), "name": "包"}, {"unit_id": int64(2), "name": "件"}, {"unit_id": int64(3), "name": "袋"}}}
+	line = Object{"product_id": int64(1), "name": "A", "unit_id": int64(1), "unit": "包", "quantity": int64(10), "price_cents": int64(1000)}
+	if err := service.FillBase(t.Context(), map[int64]Object{1: ambiguous}, []Object{line}); err == nil || line["contract_auxiliary_unit_id"] != nil {
+		t.Fatalf("ambiguous unmapped auxiliary accepted: err=%v line=%+v", err, line)
+	}
+}
+
 func TestContractMainUnitCentPreservationBlocks450(t *testing.T) {
 	page := `<table><tr><th>单位分组</th><th>单位</th><th>换算比例</th><th>采购主单位</th><th>停用</th></tr>` +
 		`<tr><td>数量组</td><td>箱</td><td>1.000000</td><td>是</td><td></td></tr>` +

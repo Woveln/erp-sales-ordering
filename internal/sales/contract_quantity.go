@@ -143,8 +143,8 @@ func contractParseGroup(page, base string) *contractQuantityGroup {
 				continue
 			}
 			number, target := row[cols["换算比例"]].ratio()
-			factor, err := PurchaseMainQuantity(1, number, "1")
-			if err != nil || name == base && (target != "" || factor.Cmp(big.NewRat(1, 1)) != 0) || name != base && target != base {
+			_, err := PurchaseMainQuantity(1, number, "1")
+			if err != nil || name != base && target != base {
 				return nil
 			}
 			result.factors[name] = number
@@ -227,27 +227,38 @@ func (service *contractService) FillBase(ctx context.Context, products map[int64
 		if product == nil {
 			continue
 		}
+		group := groups[Int(line["product_id"])]
 		auxiliaryName := strings.TrimSpace(Str(product["auxiliary_unit"]))
-		if auxiliaryName == "" {
+		if auxiliaryName != "" && group.target == auxiliaryName {
 			continue
 		}
-		auxiliaryID, matches := int64(0), 0
+		selectedName := contractUnit(product, Int(line["unit_id"]))
+		var candidates []Object
 		for _, candidate := range Objects(product["units"]) {
-			if strings.TrimSpace(Str(candidate["name"])) == auxiliaryName {
-				auxiliaryID, matches = Int(candidate["unit_id"]), matches+1
+			name := strings.TrimSpace(Str(candidate["name"]))
+			id := Int(candidate["unit_id"])
+			if name == "" || id <= 0 {
+				continue
 			}
+			if auxiliaryName != "" && name != auxiliaryName {
+				continue
+			}
+			if id == group.targetID || name == group.target {
+				continue
+			}
+			candidates = append(candidates, candidate)
 		}
-		if matches != 1 || auxiliaryID <= 0 {
+		if auxiliaryName != "" && len(candidates) != 1 {
 			return Bad(fmt.Sprintf("商品「%s」档案辅助单位未能唯一匹配单位 ID", Str(line["name"])))
 		}
-		if len(Objects(product["units"])) < 2 {
-			return Bad(fmt.Sprintf("商品「%s」存在档案辅助单位但销售单位字典不完整", Str(line["name"])))
+		if auxiliaryName == "" && len(candidates) > 1 {
+			return Bad(fmt.Sprintf("商品「%s」未映射辅助单位且销售单位候选不唯一", Str(line["name"])))
 		}
-		if auxiliaryID == Int(product["unit_id"]) {
+		if len(candidates) == 0 {
 			continue
 		}
-		group := groups[Int(line["product_id"])]
-		selectedName := contractUnit(product, Int(line["unit_id"]))
+		auxiliaryID := Int(candidates[0]["unit_id"])
+		auxiliaryName = strings.TrimSpace(Str(candidates[0]["name"]))
 		if selectedName == "" || group.factors[selectedName] == "" || group.factors[auxiliaryName] == "" {
 			return Bad(fmt.Sprintf("商品「%s」辅助单位换算缺少销售单位证据", Str(line["name"])))
 		}

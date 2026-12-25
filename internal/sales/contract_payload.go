@@ -398,7 +398,7 @@ func (service *contractService) Validate(ctx context.Context, snapshot Object, r
 				return Bad("智邦合同尚未映射明细" + field.label + "字段")
 			}
 		}
-		if Str(line["contract_auxiliary_quantity"]) != "" && (service.fields["auxiliary_quantity"] == nil || service.fields["auxiliary_unit"] == nil) {
+		if Str(line["contract_auxiliary_quantity"]) != "" && ((service.fields["auxiliary_quantity"] == nil) != (service.fields["auxiliary_unit"] == nil)) {
 			return Bad("智邦合同尚未映射辅助单位和辅助数量字段")
 		}
 		if Int(line["points"]) > 0 && service.fields["points"] == nil {
