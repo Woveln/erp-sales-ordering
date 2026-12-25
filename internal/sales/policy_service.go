@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"strings"
 )
@@ -232,6 +233,35 @@ func (service *policyService) RecordFreight(ctx context.Context, tx *sql.Tx, ord
 	for _, line := range Objects(snapshot["lines"]) {
 		if line["freight_source"] != "manual" {
 			continue
+		}
+		if line["gift"] != true && line["line_origin"] == "items" {
+			businessType := strings.TrimSpace(Str(line["business_type"]))
+			normalType := "正常"
+			if service.app.Contract != nil {
+				normalType, _ = service.app.Contract.BusinessTypes()
+			}
+			if businessType == "" || businessType == normalType {
+				rate, err := manualFreightMainUnitRate(line)
+				if err != nil {
+					return err
+				}
+				productID := Int(line["product_id"])
+				var previous int64
+				readErr := tx.QueryRowContext(ctx, `SELECT unit_cents FROM customer_product_freight WHERE customer_id=? AND product_id=?`, customerID, productID).Scan(&previous)
+				if readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
+					return readErr
+				}
+				if errors.Is(readErr, sql.ErrNoRows) || previous != rate {
+					if _, err = tx.ExecContext(ctx, `INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(?,?,?)
+ON CONFLICT(customer_id,product_id) DO UPDATE SET unit_cents=excluded.unit_cents`, customerID, productID, rate); err != nil {
+						return err
+					}
+					if _, err = tx.ExecContext(ctx, `UPDATE customer_product_freight_audit SET actor=?
+WHERE id=(SELECT MAX(id) FROM customer_product_freight_audit WHERE customer_id=? AND product_id=? AND unit_id IS NULL)`, actor, customerID, productID); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO freight_manual_entries(order_id,order_number,customer_id,product_id,unit_id,unit_cents,quantity,created_at,created_by,policy_quantity,unit_name)
   VALUES(?,?,?,?,NULLIF(?,0),?,?,?,?,?,?)`, orderID, number, customerID, Int(line["product_id"]), Int(line["unit_id"]), Int(line["freight_unit_cents"]), Int(line["quantity"]), created, actor, jsonText(line["policy_quantity"]), Str(line["unit"]))

@@ -181,8 +181,8 @@ func TestPolicyMainUnitExactRationalAndPooling(test *testing.T) {
 		Items: []orderItem{
 			{ProductID: 10, Quantity: 10, UnitID: mainUnitPtr(int64(1)), RowKey: mainUnitPtr("a1")},
 			{ProductID: 10, Quantity: 10, UnitID: mainUnitPtr(int64(1)), RowKey: mainUnitPtr("a2")},
-			{ProductID: 10, Quantity: 1, UnitID: mainUnitPtr(int64(2)), RowKey: mainUnitPtr("a3"), Freight: int64(0)},
-			{ProductID: 30, Quantity: 1, UnitID: mainUnitPtr(int64(5)), RowKey: mainUnitPtr("c1")},
+			{ProductID: 10, Quantity: 1, UnitID: mainUnitPtr(int64(2)), RowKey: mainUnitPtr("a3")},
+			{ProductID: 30, Quantity: 1, UnitID: mainUnitPtr(int64(5)), RowKey: mainUnitPtr("c1"), Freight: int64(0)},
 			{ProductID: 30, Quantity: 1, UnitID: mainUnitPtr(int64(5)), RowKey: mainUnitPtr("c2")},
 			{ProductID: 30, Quantity: 1, UnitID: mainUnitPtr(int64(5)), RowKey: mainUnitPtr("c3")},
 			{ProductID: 20, Quantity: 2, UnitID: mainUnitPtr(int64(3)), RowKey: mainUnitPtr("b1")},
@@ -210,8 +210,8 @@ func TestPolicyMainUnitExactRationalAndPooling(test *testing.T) {
 	if Int(byKey["a1"]["freight_cents"]) != 51 || Int(byKey["a2"]["freight_cents"]) != 50 || byKey["a1"]["freight_source"] != "rule" || byKey["a1"]["freight_unit_cents"] != nil {
 		test.Fatalf("auto freight pooling + largest remainder mismatch: a1=%#v a2=%#v", byKey["a1"], byKey["a2"])
 	}
-	if Int(byKey["a3"]["freight_cents"]) != 0 || byKey["a3"]["freight_source"] != "manual" || Int(byKey["a3"]["freight_unit_cents"]) != 0 {
-		test.Fatalf("manual 0 freight must be valid and excluded from auto pooling: %#v", byKey["a3"])
+	if Int(byKey["c1"]["freight_cents"]) != 0 || byKey["c1"]["freight_source"] != "manual" || Int(byKey["c1"]["freight_unit_cents"]) != 0 {
+		test.Fatalf("manual 0 freight must be valid and excluded from auto pooling: %#v", byKey["c1"])
 	}
 	if Int(byKey["b1"]["rebate_cents"]) != 0 {
 		test.Fatalf("explicit 0 rebate must block category fallback: %#v", byKey["b1"])
@@ -248,8 +248,8 @@ func TestPolicyMainUnitExactRationalAndPooling(test *testing.T) {
 	if Int(giftLines[2]["quantity"]) != 1 || Int(giftLines[2]["source_product_id"]) != 30 {
 		test.Fatalf("exact 3*(1/3)=1 threshold gift mismatch: %#v", giftLines[2])
 	}
-	if Int(snapshot["freight_cents"]) != 101+50+1000+250 {
-		test.Fatalf("expected total freight 1401 (P10:101 + P20 normal 0.2箱=50 + P20 gifts 5箱=1250), got %v", snapshot["freight_cents"])
+	if Int(snapshot["freight_cents"]) != 656 {
+		test.Fatalf("expected total freight 656 (P10 normal 101 + two split gifts 404 + P30 normal 101 + P30 gift 0 + P20 normal 50), got %v", snapshot["freight_cents"])
 	}
 }
 
@@ -586,7 +586,7 @@ func TestPolicyMainUnitManualFreightAdoptionAndDirectImport(test *testing.T) {
 	}
 
 	adoptID := strconv.FormatInt(Int(exactEntry["id"]), 10)
-	status, receipt := policyCall(test, routes["POST /api/admin/freight/manual/{id}/adopt"], http.MethodPost, "/api/admin/freight/manual/"+adoptID+"/adopt", map[string]string{"id": adoptID}, `{"expected_revision":null,"unit_cents":200}`)
+	status, receipt := policyCall(test, routes["POST /api/admin/freight/manual/{id}/adopt"], http.MethodPost, "/api/admin/freight/manual/"+adoptID+"/adopt", map[string]string{"id": adoptID}, jsonText(Object{"expected_revision": exactEntry["current_revision"], "unit_cents": int64(200)}))
 	if status != 200 || Int(receipt["unit_cents"]) != 200 || receipt["unit_id"] != nil || Int(receipt["revision"]) <= 0 {
 		test.Fatalf("adopt receipt mismatch: %d %#v", status, receipt)
 	}

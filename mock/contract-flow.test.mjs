@@ -796,13 +796,13 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.equal(rates[0].product_name, '杂粮发糕')
     assert.equal(rates[0].product_code, 'DEMO-003')
     const quote = await api('/quote', input)
-    // 125×10（正品）+101×2（正品）+500（客户档搭赠 1 件）+250（通用档搭赠 2 件）。
-    assert.equal(quote.freight_cents, 2202)
+    // 125×10（正常销售 1）+101×2（正常销售 3）+125×1 和 125×2（自动搭赠继承来源行费率）。
+    assert.equal(quote.freight_cents, 1827)
     assert.equal(quote.freight_mode, '公司承担客户代付')
     assert.equal(quote.total_cents, originalQuote.total_cents)
     assert.equal(quote.rebate_cents, originalQuote.rebate_cents)
     assert(quote.lines.some(line => line.gift && line.product_id === 2))
-    assert.equal(quote.lines.find(line => line.gift).freight_cents, 500)
+    assert.equal(quote.lines.find(line => line.gift).freight_cents, 125)
     const other = await api('/quote', { ...input, customer_id: 2 })
     assert.equal(other.freight_cents, 0)
 
@@ -813,7 +813,7 @@ test('customer-product freight is frozen at order creation and written to the co
     const { order: linked } = await api(`/orders/${order.id}/actions`, 'approve')
     const preview = await api(`/orders/${order.id}/contract-preview`)
     assert.equal(preview.contract.Extras, undefined)
-    assert.equal(preview.contract[mockContractFields.freightAmount], 22.02)
+    assert.equal(preview.contract[mockContractFields.freightAmount], 18.27)
     assert.equal(preview.contract[mockContractFields.freightMode], '公司承担客户代付')
     const auth = (await ok(mock, paths.login, { datas: [
       { id: 'user', val: 'txt:mock' }, { id: 'password', val: 'txt:mock-password' },
@@ -821,7 +821,7 @@ test('customer-product freight is frozen at order creation and written to the co
     ] })).body.header.session
     const detail = (await ok(mock, paths.contractDetail, { ord: Number(linked.zhibang_id) }, { 'ZBAPI-Token': auth })).body.Data
     assert.equal(detail.Extras, undefined)
-    assert.equal(detail[mockContractFields.freightAmount], 22.02)
+    assert.equal(detail[mockContractFields.freightAmount], 18.27)
     assert.equal(detail[mockContractFields.freightMode], '公司承担客户代付')
     assert.equal(Math.round(detail.Money1 * 100), quote.total_cents)
 
@@ -836,8 +836,10 @@ test('customer-product freight is frozen at order creation and written to the co
     assert.deepEqual(checked.rows.map(row => row.status), ['unchanged'])
     const imported = await api('/admin/freight/import/confirm', { ...batch, preview_token: checked.preview_token })
     assert.deepEqual(imported, { created: 0, updated: 0, skipped: 1, errors: [] })
-    const overridden = await api('/quote', { ...mixed, items: [pieces, { ...packs, freight_unit_cents: 0 }] })
-    assert.deepEqual(overridden.lines.map(line => line.freight_cents), [360, 0])
+    const overridden = await http(mirrorSales, '/api/quote',
+      { ...mixed, items: [pieces, { ...packs, freight_unit_cents: 0 }] }, staff)
+    assert.equal(overridden.status, 400)
+    assert.match(overridden.body.error, /多条正常销售行运费不同/)
     const expected = await api('/quote', mixed)
     assert.deepEqual(expected.lines.map(line => line.freight_cents), [360, 180])
     assert.equal(expected.freight_cents, 540)
@@ -1242,7 +1244,7 @@ test('upgraded contract detail shape keeps discount linking and bridged rows per
     assert.equal(saleRow.sysIcusIInheritIdIidI4093, cents(saleQuote.contract_detail.rebate_total_cents))
     assert.equal(giftRow.sysIcusIInheritIdIidI4092, '0.00')
     assert.equal(giftRow.sysIcusIInheritIdIidI4093, '0.00')
-    // 运费列只落在有运费的行：正常行 1.25/件 × 9 = 11.25，赠品行不占位。
+    // 手工赠品使用赠品商品默认费率；此夹具未给商品 2 配运费，所以赠品值为 0。
     assert.equal(saleRow.sysIcusIInheritIdIidI4090, '1.25')
     assert.equal(saleRow.sysIcusIInheritIdIidI4091, '11.25')
     assert.equal(giftRow.sysIcusIInheritIdIidI4090 ?? '', '')
@@ -1250,7 +1252,7 @@ test('upgraded contract detail shape keeps discount linking and bridged rows per
     // 运费支付方式两行同一值。
     assert.equal(saleRow.sysIcusIInheritIdIidI4088, '公司承担客户代付')
     assert.equal(giftRow.sysIcusIInheritIdIidI4088, '公司承担客户代付')
-    // 赠品行没有运费规则：报价与回读都是 0。
+    // 手工赠送按赠品商品默认运费计算；此夹具中的商品 1 默认运费为 0。
     assert.equal(giftQuote.quantity, 2)
     assert.equal(giftQuote.freight_cents, 0)
   } finally {
@@ -1522,9 +1524,9 @@ test('gift tier split writes per-segment 4102/4089 through shuffled detail rows'
       assert.equal(row.sysIcusIInheritIdIidI4089, '买10送2拆分', JSON.stringify(row))
       assert.equal(row.sysIcusIInheritIdIidI4092, '0.00', JSON.stringify(row))
       assert.equal(row.sysIcusIInheritIdIidI4093, '0.00', JSON.stringify(row))
-      // 赠品行无客户运费规则：4090/4091 不占位；4088/4023 整单值仍逐行写。
-      assert.equal(row.sysIcusIInheritIdIidI4090 ?? '', '', JSON.stringify(row))
-      assert.equal(row.sysIcusIInheritIdIidI4091, '0', JSON.stringify(row))
+      // 自动搭赠继承来源正常销售行的费率，数量为 1 时 4090/4091 均为 1.25。
+      assert.equal(row.sysIcusIInheritIdIidI4090, '1.25', JSON.stringify(row))
+      assert.equal(row.sysIcusIInheritIdIidI4091, '1.25', JSON.stringify(row))
       assert.equal(row.sysIcusIInheritIdIidI4088, '公司承担客户代付', JSON.stringify(row))
       assert.equal(row.sysIcusIInheritIdIidI4023, '顺丰速运', JSON.stringify(row))
     }
@@ -1979,7 +1981,8 @@ test('existing manual gift and new item gift stay independent through copy', {
   const restoredLegacyGift = restoredQuote.lines.find(line => line.row_key === 'legacy-gift-0')
   assert.equal(restoredLegacyGift.gift, true)
   assert.equal(restoredLegacyGift.business_type, '促销')
-  assert.equal(restoredLegacyGift.freight_cents, 0)
+  assert.equal(restoredLegacyGift.freight_unit_cents, undefined)
+  assert.equal(restoredLegacyGift.freight_cents, 250)
   const copied = await api('/orders', { ...restored, request_id: randomUUID(), expected: restoredQuote })
   const copiedSnapshot = (await api(`/orders/${copied.order.id}`)).snapshot
   assert.deepEqual(copiedSnapshot.lines.filter(line => line.gift).map(line => line.quantity).sort(), [2, 2])
@@ -2773,7 +2776,7 @@ test('unified customer policy writes rebate, split gift and freight in one trans
       assert.equal(Number(row.priceAfterTax), 0, JSON.stringify(row))
       assert.equal(row.sysIcusIInheritIdIidI4092, '0.00', JSON.stringify(row))
       assert.equal(row.sysIcusIInheritIdIidI4093, '0.00', JSON.stringify(row))
-      // 赠品同样按赠品商品 ID 计运费：每行 1.25 分/箱，通用档 2 箱合计 2.50。
+      // 自动搭赠继承来源正常销售行 1.25 元/箱，通用档 2 箱合计 2.50 元。
       assert.equal(row.sysIcusIInheritIdIidI4090, '1.25', JSON.stringify(row))
       assert.equal(row.sysIcusIInheritIdIidI4091,
         Number(row.num1) === 2 ? '2.50' : '1.25', JSON.stringify(row))
@@ -2794,11 +2797,11 @@ test('unified customer policy writes rebate, split gift and freight in one trans
     })
     assert.equal(restored.body.freights[0].unit_cents, 125)
 
-    // 行手填运费覆盖规则：正品行 300 分/件，赠品行仍按客户商品运费 125。
+    // 行手填运费覆盖来源行费率：正常销售与自动搭赠均按 300 分/件计费。
     const manual = await api('/quote', orderInput(10,
       [{ product_id: 1, quantity: 10, freight_unit_cents: 300 }]))
     assert.equal(manual.lines.find(line => !line.gift).freight_source, 'manual')
-    assert.equal(manual.freight_cents, 3000 + 125 * 4, JSON.stringify(manual.lines))
+    assert.equal(manual.freight_cents, 3000 + 300 * 4, JSON.stringify(manual.lines))
 
     // 门槛未达仍走通用档：客户档门槛调到 20 后，买 10 只剩通用档 1 行赠品。
     const raised = await putPolicy({

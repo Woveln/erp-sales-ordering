@@ -739,6 +739,9 @@ test('#25 行运费：手填保留每单位金额，规则行不把合同单价�
   const rule = lineFreightOf({ freight_unit_cents: 120, freight_cents: 1200, freight_source: 'rule' })
   assert.deepEqual(rule, { unitCents: null, totalCents: 1200, source: 'rule' })
   assert.equal(freightSourceLabel(rule.source), '规则')
+  const inherited = lineFreightOf({ freight_unit_cents: 0, freight_cents: 0, freight_source: 'inherited' })
+  assert.deepEqual(inherited, { unitCents: null, totalCents: 0, source: 'inherited' })
+  assert.equal(freightSourceLabel(inherited.source), '随来源商品')
   const legacy = lineFreightOf({ contract_detail: { configured: true, freight_unit_cents: 120, freight_total_cents: 240 } })
   assert.deepEqual(legacy, { unitCents: null, totalCents: 240, source: 'rule' })
   assert.deepEqual(lineFreightOf(null), { unitCents: null, totalCents: null, source: 'none' })
@@ -747,12 +750,14 @@ test('#25 行运费：手填保留每单位金额，规则行不把合同单价�
   assert.equal(freightLineText(null, 10), '')
   const restored = restoredSalesItems([
     { product_id: 1, quantity: 10, unit_id: 369, freight_source: 'rule', freight_unit_cents: 15, row_key: 'r-1' },
+    { product_id: 3, quantity: 1, unit_id: 368, freight_source: 'inherited', freight_unit_cents: 0, row_key: 'r-inherited' },
     { product_id: 2, quantity: 10, unit_id: 369, freight_source: 'manual', freight_unit_cents: 5, row_key: 'r-2' },
     { product_id: 1, quantity: 1, unit_id: 368, gift: true, business_type: '促销', line_origin: 'rule_gift', row_key: 'gift-1-s2' },
   ])
-  assert.equal(restored.length, 2)
+  assert.equal(restored.length, 3)
   assert.equal(restored[0].freight_unit_cents, null)
-  assert.equal(restored[1].freight_unit_cents, 5)
+  assert.equal(restored[1].freight_unit_cents, null)
+  assert.equal(restored[2].freight_unit_cents, 5)
   // 规则命中或返利命中的普通销售行要保留；自动搭赠（含拆分促销段）不回到 items。
   const mixed = restoredSalesItems([
     { product_id: 1, quantity: 10, unit_id: 369, freight_source: 'rule', freight_unit_cents: 15,
