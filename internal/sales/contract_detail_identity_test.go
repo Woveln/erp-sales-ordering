@@ -95,6 +95,9 @@ func TestOrdinaryDoubleReadPatch(t *testing.T) {
 			}
 			evidence.Days = `""`
 			for _, suffix := range protectedColumns {
+				if suffix == "4103" && !protectedColumnMapped(intent, suffix) {
+					continue
+				}
 				key := "sysIcusIInheritIdIidI" + suffix
 				evidence.Cells[204][key] = "0"
 				if _, fatal := journal.checkApproval(obs, &contractClaim{}); !fatal {

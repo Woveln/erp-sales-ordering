@@ -48,6 +48,21 @@ func TestApprovalEvidence(t *testing.T) {
 	}
 }
 
+func TestNumericDetailIncludesNativeAuxiliaryQuantity(t *testing.T) {
+	table := EndpointFieldTable{
+		RowNativeFields: []EndpointFieldDescriptor{{LogicalKey: "auxiliary_quantity", SendKey: "AssistNum", Kind: FieldKindNumericCol}},
+	}
+	if !numericDetail(table, "AssistNum") {
+		t.Fatal("AssistNum must use numeric readback comparison")
+	}
+	if !detailValueEqual(table, "AssistNum", "1.000000000000", "1.000000") {
+		t.Fatal("equivalent auxiliary quantities must compare equal")
+	}
+	if detailValueEqual(table, "AssistNum", "1.000001", "1.000000") {
+		t.Fatal("different auxiliary quantities must remain unequal")
+	}
+}
+
 func TestSplitGiftHistoryPrivacyAndManualZero(t *testing.T) {
 	for _, quantity := range []int{1, 2} {
 		snapshot := Object{"lines": []Object{
@@ -101,7 +116,8 @@ func TestApprovalProtectedColumns(t *testing.T) {
 						delete(target, key)
 					}
 					obs.Identity.Approval = observeApproval(doc, stage)
-					if _, fatal := journal.checkApproval(obs, &contractClaim{}); fatal != (before != after) {
+					wantFatal := before != after && (suffix != "4103" || before != "missing" && before != nil && before != "")
+					if _, fatal := journal.checkApproval(obs, &contractClaim{}); fatal != wantFatal {
 						t.Fatalf("%s %s %#v -> %#v", suffix, stage, before, after)
 					}
 				}
@@ -185,6 +201,9 @@ func TestApprovalRestart(t *testing.T) {
 		modes = append(modes, name)
 	}
 	for _, key := range append([]string{"FkDays"}, protectedColumns...) {
+		if key == "4103" {
+			continue
+		}
 		for _, phase := range []string{"1", "2", "3", "4", "5"} {
 			modes = append(modes, "lost"+phase+key)
 		}

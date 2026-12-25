@@ -564,7 +564,9 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 			case "outbound_method":
 				lineIntent.OutboundMethod = strings.TrimSpace(Str(raw))
 			case "auxiliary_unit":
-				lineIntent.AuxiliaryUnit = strings.TrimSpace(Str(raw))
+				if unitID, state := parseExactFixed(raw, 0); state == FieldStateValid {
+					lineIntent.AuxiliaryUnit = strconv.FormatInt(unitID, 10)
+				}
 			case "auxiliary_quantity":
 				lineIntent.AuxiliaryQuantity = strings.TrimSpace(contractText(raw))
 			case "points":
@@ -578,6 +580,9 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 			lineIntent.NormalBusinessType, _ = service.BusinessTypes()
 			lineIntent.TargetBusinessType = service.business(snapLine)
 			lineIntent.TargetFields[table.BusinessTypeKey] = lineIntent.TargetBusinessType
+		}
+		if _, mapped := tableStrictDescriptor(table, "auxiliary_unit"); mapped {
+			lineIntent.AuxiliaryUnitName = strings.TrimSpace(Str(snapLine["contract_auxiliary_unit"]))
 		}
 		for k, v := range service.bridgeValues(snapshot, snapLine, qty) {
 			if k != "" && k != contractBase && v != "" {
@@ -740,7 +745,7 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 		Lines:                 lines,
 		FieldTable:            table,
 		HasSplitLines:         hasSplit,
-		HasMappedDetailFields: len(table.RowCustomFields) > 0,
+		HasMappedDetailFields: hasPatchableDetailFields(table),
 		Shipping:              shippingIntent,
 	}
 	return intent, addReq, nil

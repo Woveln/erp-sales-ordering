@@ -16,7 +16,8 @@ import { businessTypeChoices, businessTypeNotice, DEFAULT_GIFT_BUSINESS_TYPE,
 // 业务类型决定这一行是不是赠品（不再有独立的「赠送标记」）：选「赠送」仍作为
 // items 行提交（服务端标 gift=true、成交价 0、不计返利）；选其它类型按正常销售行，
 // 成交价必须大于 0；用户把成交价填成 0 时自动切到「赠送」并提示。
-const PREVIEW_KEYS = ['business_type', 'rebate_unit_cents', 'rebate_total_cents',
+const PREVIEW_KEYS = ['auxiliary_unit', 'auxiliary_quantity', 'discounted_total_cents', 'receipt_amount_cents',
+  'business_type', 'rebate_unit_cents', 'rebate_total_cents',
   'freight_unit_cents', 'freight_total_cents', 'contract_unit_name', 'contract_quantity',
   'contract_price_cents', 'contract_amount_cents']
 

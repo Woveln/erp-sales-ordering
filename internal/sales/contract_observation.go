@@ -1194,7 +1194,7 @@ func (service *contractService) CommitObservation(ctx context.Context, req Commi
 					initialAllow := map[string]bool{}
 					if !denyMerged.BlockAllWrites {
 						for key, allowed := range row.AllowMask {
-							if allowed && key != "" && !rowDeny[key] && fillableFreightCell(row, key) && journal.Intent.Lines[row.SnapshotIndex].TargetFields[key] != "" {
+							if allowed && key != "" && !rowDeny[key] && fillablePlanTarget(journal.Intent, row, key) != "" {
 								initialAllow[key] = true
 							}
 						}

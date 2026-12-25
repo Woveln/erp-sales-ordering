@@ -259,6 +259,7 @@ func contractSnapshotDigest(snapshot Object) string {
 			"gift", "business_type", "rule_source", "line_origin", "discount_policy",
 			"policy", "base_quantity", "base_unit_name", "purchase_main_quantity",
 			"contract_unit", "points", "auxiliary_unit", "auxiliary_quantity",
+			"contract_auxiliary_unit_id", "contract_auxiliary_unit", "contract_auxiliary_quantity",
 			"warehouse", "storage_location", "outbound_method", "note",
 		} {
 			if value, ok := line[key]; ok {

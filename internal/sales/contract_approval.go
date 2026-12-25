@@ -24,6 +24,33 @@ type approvalEvidence struct {
 
 var protectedColumns = []string{"4093", "4103", "4091", "4955", "4962"}
 
+func protectedColumnMapped(intent FrozenIntent, suffix string) bool {
+	if suffix != "4103" {
+		return true
+	}
+	for _, desc := range intent.FieldTable.RowCustomFields {
+		if desc.LogicalKey == "receipt_amount" {
+			return true
+		}
+	}
+	return false
+}
+
+// protectedColumnObserved keeps legacy configurations safe when the receipt
+// mapping is absent but the upstream contract already contains a 4103 value.
+func protectedColumnObserved(intent FrozenIntent, suffix string, cells map[string]string) bool {
+	if protectedColumnMapped(intent, suffix) {
+		return true
+	}
+	if suffix != "4103" {
+		return false
+	}
+	isPresent := func(raw string) bool {
+		return raw != "" && raw != "null" && raw != `""`
+	}
+	return isPresent(cells["sysIcusIInheritIdIidI"+suffix]) || isPresent(cells["!B__SysCusmf_"+suffix])
+}
+
 func protectedRaw(doc Object, key string) string {
 	value, exists := doc[key]
 	if !exists {
@@ -100,6 +127,11 @@ func (proof *approvalEvidence) decision(stage EvaluateStage) (string, bool) {
 }
 
 func numericDetail(table EndpointFieldTable, key string) bool {
+	for _, desc := range table.RowNativeFields {
+		if customFieldWireKey(desc) == key {
+			return desc.Kind == FieldKindNumericCol
+		}
+	}
 	for _, desc := range table.RowCustomFields {
 		if customFieldWireKey(desc) == key {
 			return desc.Kind == FieldKindNumericCol
@@ -207,6 +239,13 @@ func (journal *storeJournal) checkApproval(obs Observation, claim *contractClaim
 			return protectedChange, true
 		}
 		for _, suffix := range protectedColumns {
+			observedCells := cells
+			if prior != nil {
+				observedCells = prior.Cells[row.RowID]
+			}
+			if !protectedColumnObserved(journal.Intent, suffix, observedCells) {
+				continue
+			}
 			primary, alias := "sysIcusIInheritIdIidI"+suffix, "!B__SysCusmf_"+suffix
 			if cells[primary] != "" && cells[alias] != "" && !protectedEqual(cells[primary], cells[alias], numericDetail(journal.Intent.FieldTable, primary) || numericDetail(journal.Intent.FieldTable, alias)) {
 				return protectedChange, true
@@ -306,6 +345,9 @@ func (proof *approvalEvidence) coverageIssue(obs Observation, intent FrozenInten
 			return "明细行 ID 或保护列数异常"
 		}
 		for _, suffix := range protectedColumns {
+			if !protectedColumnObserved(intent, suffix, cells) {
+				continue
+			}
 			key, alias := "sysIcusIInheritIdIidI"+suffix, "!B__SysCusmf_"+suffix
 			raw, exists := cells[key]
 			other, known := cells[alias]

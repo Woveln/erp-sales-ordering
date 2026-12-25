@@ -282,6 +282,7 @@ type FrozenLineIntent struct {
 	InvoiceType        string            `json:"invoice_type"`
 	Intro              string            `json:"intro,omitempty"`
 	AuxiliaryUnit      string            `json:"auxiliary_unit,omitempty"`
+	AuxiliaryUnitName  string            `json:"auxiliary_unit_name,omitempty"`
 	AuxiliaryQuantity  string            `json:"auxiliary_quantity,omitempty"`
 	HasPoints          bool              `json:"has_points,omitempty"`
 	Points             int64             `json:"points,omitempty"`

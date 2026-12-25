@@ -143,8 +143,8 @@ func contractParseGroup(page, base string) *contractQuantityGroup {
 				continue
 			}
 			number, target := row[cols["换算比例"]].ratio()
-			factor, err := PurchaseMainQuantity(1, number, "1")
-			if err != nil || name == base && (target != "" || factor.Cmp(big.NewRat(1, 1)) != 0) || name != base && target != base {
+			_, err := PurchaseMainQuantity(1, number, "1")
+			if err != nil || name != base && target != base {
 				return nil
 			}
 			result.factors[name] = number
@@ -220,6 +220,57 @@ func (service *contractService) FillBase(ctx context.Context, products map[int64
 			return problem(err.Error())
 		}
 		line["contract_unit"] = converted
+	}
+	for _, line := range lines {
+		product := products[Int(line["product_id"])]
+		line["contract_auxiliary_unit_id"], line["contract_auxiliary_unit"], line["contract_auxiliary_quantity"] = nil, "", ""
+		if product == nil {
+			continue
+		}
+		group := groups[Int(line["product_id"])]
+		auxiliaryName := strings.TrimSpace(Str(product["auxiliary_unit"]))
+		if auxiliaryName != "" && group.target == auxiliaryName {
+			continue
+		}
+		selectedName := contractUnit(product, Int(line["unit_id"]))
+		var candidates []Object
+		for _, candidate := range Objects(product["units"]) {
+			name := strings.TrimSpace(Str(candidate["name"]))
+			id := Int(candidate["unit_id"])
+			if name == "" || id <= 0 {
+				continue
+			}
+			if auxiliaryName != "" && name != auxiliaryName {
+				continue
+			}
+			if id == group.targetID || name == group.target {
+				continue
+			}
+			candidates = append(candidates, candidate)
+		}
+		if auxiliaryName != "" && len(candidates) != 1 {
+			return Bad(fmt.Sprintf("商品「%s」档案辅助单位未能唯一匹配单位 ID", Str(line["name"])))
+		}
+		if auxiliaryName == "" && len(candidates) > 1 {
+			return Bad(fmt.Sprintf("商品「%s」未映射辅助单位且销售单位候选不唯一", Str(line["name"])))
+		}
+		if len(candidates) == 0 {
+			continue
+		}
+		auxiliaryID := Int(candidates[0]["unit_id"])
+		auxiliaryName = strings.TrimSpace(Str(candidates[0]["name"]))
+		if selectedName == "" || group.factors[selectedName] == "" || group.factors[auxiliaryName] == "" {
+			return Bad(fmt.Sprintf("商品「%s」辅助单位换算缺少销售单位证据", Str(line["name"])))
+		}
+		quantity, err := PurchaseMainQuantity(Int(line["quantity"]), group.factors[selectedName], group.factors[auxiliaryName])
+		if err != nil || quantity.Sign() <= 0 || quantity.Cmp(big.NewRat(100000, 1)) > 0 {
+			return Bad(fmt.Sprintf("商品「%s」辅助单位数量超出范围或换算比例无效", Str(line["name"])))
+		}
+		quantityText := quantity.FloatString(6)
+		if scaled, state := parseExactFixed(quantityText, 6); state != FieldStateValid || scaled <= 0 {
+			return Bad(fmt.Sprintf("商品「%s」辅助单位数量超出六位精度范围", Str(line["name"])))
+		}
+		line["contract_auxiliary_unit_id"], line["contract_auxiliary_unit"], line["contract_auxiliary_quantity"] = auxiliaryID, auxiliaryName, quantityText
 	}
 	return nil
 }

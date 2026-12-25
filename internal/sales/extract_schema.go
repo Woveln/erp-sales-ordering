@@ -80,6 +80,7 @@ var (
 		defaulted("outbound_method", wireString), defaulted("note", wireString), defaulted("points", wireInt), defaultNullable("business_type", wireString),
 		defaultNullable("business_type_verified", wireString), defaulted("freight_cents", wireInt), defaultNullable("freight_unit_cents", wireInt),
 		defaulted("freight_source", wireString), defaultNullable("rebate_cents", wireInt), defaultNullable("row_key", wireString), defaultNullable("line_origin", wireString),
+		defaultNullable("contract_auxiliary_unit_id", wireInt), defaultNullable("contract_auxiliary_unit", wireString), defaulted("contract_auxiliary_quantity", wireString),
 		defaultNullable("policy_quantity", wirePolicyQuantity), defaulted("source_row_keys", sequence(wireString)), defaulted("requires_gift_assignment", wireBool))
 	wireLineError = structure("LineError", false, required("index", wireSize), required("product_id", wireInt), required("code", wireString), required("message", wireString))
 	wireSnapshot  = structure("Snapshot", false,

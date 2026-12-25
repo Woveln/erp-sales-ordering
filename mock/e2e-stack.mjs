@@ -86,7 +86,7 @@ const CONTRACT_WRITE = {
     recipient_phone: 'DeliveryPhone',
   },
   detail_fields: {
-    auxiliary_unit: 'AssistUnitName', auxiliary_quantity: 'AssistNum',
+    auxiliary_unit: 'AssistUnit', auxiliary_quantity: 'AssistNum',
     warehouse: 'WarehouseName', storage_location: 'LocationName',
     outbound_method: 'DeliveryMethod', points: 'Points',
     // 建议性（advisory）键：模拟原点实例真实明细键名 sysIcusIInheritIdIidI<id>，
@@ -97,6 +97,9 @@ const CONTRACT_WRITE = {
     discount_policy: 'sysIcusIInheritIdIidI4089',
     freight_pay_mode: 'sysIcusIInheritIdIidI4088',
     logistics_company: 'sysIcusIInheritIdIidI4023',
+    discounted_unit_price: 'sysIcusIInheritIdIidI4955',
+    discounted_total: 'sysIcusIInheritIdIidI4962',
+    receipt_amount: 'sysIcusIInheritIdIidI4103',
   },
   contract_list_json_text: true,
 }
@@ -304,8 +307,6 @@ async function start(options) {
       ...CONTRACT_WRITE,
       detail_fields: {
         ...CONTRACT_WRITE.detail_fields,
-        discounted_unit_price: 'sysIcusIInheritIdIidI4955',
-        discounted_total: 'sysIcusIInheritIdIidI4962',
       },
       header_fields: {
         ...CONTRACT_WRITE.header_fields,

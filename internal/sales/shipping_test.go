@@ -719,7 +719,9 @@ func (catalog *shippingCatalogStub) Bridge(_ context.Context, method, path, _ st
 		detail := contractSyntheticDetail(body)
 		for _, row := range Objects(detail["contractlist"]) {
 			for _, suffix := range protectedColumns {
-				delete(row, "sysIcusIInheritIdIidI"+suffix)
+				if suffix != "4103" {
+					delete(row, "sysIcusIInheritIdIidI"+suffix)
+				}
 			}
 			for _, key := range []string{contractBusiness, contractDiscount, "!B__SysCusmf_4023", "F1", "F2", "R1", "R2", "FM"} {
 				if _, exists := row[key]; !exists {

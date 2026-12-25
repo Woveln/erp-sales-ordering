@@ -382,6 +382,35 @@ func readAliasPositiveID(row Object, keys ...string) (int64, FieldValueState, st
 	return result, state, ""
 }
 
+func readAliasAuxiliaryID(row Object, keys ...string) (int64, FieldValueState, string) {
+	var found bool
+	var result int64
+	for _, key := range keys {
+		raw, exists := row[key]
+		if !exists || raw == nil {
+			continue
+		}
+		value, state := parseExactFixed(raw, 0)
+		if state == FieldStateBlank || state == FieldStateZero {
+			value = 0
+		} else if state != FieldStateValid || value <= 0 {
+			return 0, FieldStateInvalid, fmt.Sprintf("字段 %s 的辅助单位 ID 值非法", key)
+		}
+		if !found {
+			found, result = true, value
+		} else if value != result {
+			return 0, FieldStateInvalid, fmt.Sprintf("字段别名 %s 存在冲突值", strings.Join(keys, "/"))
+		}
+	}
+	if !found {
+		return 0, FieldStateMissing, ""
+	}
+	if result == 0 {
+		return 0, FieldStateZero, ""
+	}
+	return result, FieldStateValid, ""
+}
+
 func readAliasFixed(row Object, places int, keys ...string) (int64, FieldValueState, string) {
 	var found bool
 	var result int64

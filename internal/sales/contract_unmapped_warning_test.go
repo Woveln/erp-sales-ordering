@@ -198,7 +198,7 @@ func wiringUnmappedEnv(t *testing.T, detailFields, policyFields Object, policy P
 	service.app = env.app
 	env.catalog.onAdd = func(Object) {
 		for _, row := range Objects(env.catalog.contract["contractlist"]) {
-			for _, key := range []string{"discounted_unit_price", "discounted_total"} {
+			for _, key := range []string{"discounted_unit_price", "discounted_total", "receipt_amount"} {
 				if name := Str(service.fields[key]); name != "" {
 					row[name] = ""
 				}

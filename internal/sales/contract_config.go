@@ -26,7 +26,7 @@ type contractField struct{ key, label string }
 
 var contractHeaders = []contractField{{"department", "所属部门"}, {"salesperson", "销售人员"}, {"recipient", "收货人"}, {"recipient_phone", "收货电话"}}
 var contractStrict = []contractField{{"auxiliary_unit", "辅助单位"}, {"auxiliary_quantity", "辅助数量"}, {"warehouse", "仓库"}, {"storage_location", "库位"}, {"outbound_method", "出库方式"}, {"points", "积分"}}
-var contractAdvisory = []contractField{{"business_type", "业务类型"}, {"freight_unit", "单件运费"}, {"freight_total", "合计运费"}, {"rebate_unit", "单件返利"}, {"rebate_total", "合计返利"}, {"discount_policy", "优惠政策"}, {"freight_pay_mode", "运费支付方式"}, {"logistics_company", "物流公司"}, {"discounted_unit_price", "优惠后单价计算用"}, {"discounted_total", "优惠后总价计算"}}
+var contractAdvisory = []contractField{{"business_type", "业务类型"}, {"freight_unit", "单件运费"}, {"freight_total", "合计运费"}, {"rebate_unit", "单件返利"}, {"rebate_total", "合计返利"}, {"discount_policy", "优惠政策"}, {"freight_pay_mode", "运费支付方式"}, {"logistics_company", "物流公司"}, {"discounted_unit_price", "优惠后单价计算用"}, {"discounted_total", "优惠后总价计算"}, {"receipt_amount", "实收金额"}}
 var contractCustomKey = regexp.MustCompile(`^!B__SysCusmf_[0-9_]{1,80}$`)
 var contractNativeKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -339,7 +339,7 @@ func (service *contractService) checkWrite(startup bool) error {
 	// Fill absent keys before checking collisions, preserving explicit instance mappings.
 	if service.fields["business_type"] == contractBusiness {
 		defaultFields := Obj(origin["detail_fields"])
-		for _, key := range []string{"discounted_unit_price", "discounted_total"} {
+		for _, key := range []string{"auxiliary_unit", "auxiliary_quantity", "discounted_unit_price", "discounted_total", "receipt_amount"} {
 			if _, configured := service.fields[key]; !configured {
 				service.fields[key] = defaultFields[key]
 			}

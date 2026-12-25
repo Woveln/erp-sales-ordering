@@ -298,7 +298,8 @@ test('topLevelErrorText 不重复行级提示，但保留不同原因的订单�
 
 const configuredDetail = {
   configured: true, business_type: '正常',
-  rebate_unit_cents: 1840, rebate_total_cents: 18400,
+  rebate_unit_cents: 1840, rebate_total_cents: 18400, auxiliary_unit: '件', auxiliary_quantity: '20',
+  discounted_total_cents: 16700, receipt_amount_cents: 14900,
   freight_unit_cents: 120, freight_total_cents: 1200,
   freight_pay_mode: '公司承担公司自付', logistics_company: '顺丰',
 }
@@ -306,6 +307,10 @@ const configuredDetail = {
 test('#14 合同明细：1840 分/10 件显示 ¥18.40 与 ¥184.00', () => {
   const fields = Object.fromEntries(contractDetailFields(configuredDetail).map(({ key, value }) => [key, value]))
   assert.equal(fields.rebate_unit_cents, '¥18.40')
+  assert.equal(fields.receipt_amount_cents, '¥149.00')
+  assert.equal(fields.discounted_total_cents, '¥167.00')
+  assert.equal(fields.auxiliary_unit, '件')
+  assert.equal(fields.auxiliary_quantity, '20')
   assert.equal(fields.rebate_total_cents, '¥184.00')
   assert.equal(fields.freight_total_cents, '¥12.00')
   assert.equal(fields.business_type, '正常')
