@@ -742,7 +742,7 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 		Lines:                 lines,
 		FieldTable:            table,
 		HasSplitLines:         hasSplit,
-		HasMappedDetailFields: len(table.RowCustomFields) > 0,
+		HasMappedDetailFields: hasPatchableDetailFields(table),
 		Shipping:              shippingIntent,
 	}
 	return intent, addReq, nil

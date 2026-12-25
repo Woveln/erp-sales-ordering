@@ -149,7 +149,7 @@ func BuildDetailPatchRequest(frozenIntent FrozenIntent, preSend Observation, pri
 		otherFields := map[string]string{}
 		businessValue := ""
 
-		for _, desc := range frozenIntent.FieldTable.RowCustomFields {
+		for _, desc := range patchableDetailFields(frozenIntent.FieldTable) {
 			if !desc.Patchable {
 				continue
 			}
@@ -163,10 +163,10 @@ func BuildDetailPatchRequest(frozenIntent FrozenIntent, preSend Observation, pri
 			}
 			_, okFirst := firstRow.CustomCells[key]
 			_, okPre := preRow.CustomCells[key]
-			if !okFirst || !fillableFreightCell(firstRow, key) {
+			if !okFirst || !fillableDetailCell(firstRow, key, desc) {
 				continue
 			}
-			if !okPre || !fillableFreightCell(preRow, key) {
+			if !okPre || !fillableDetailCell(preRow, key, desc) {
 				continue
 			}
 			if !preRow.AllowMask[key] {

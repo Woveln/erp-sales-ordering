@@ -235,6 +235,76 @@ func TestReceiptAmountAddReceiptRequiresPresentValidValue(t *testing.T) {
 	}
 }
 
+func TestAuxiliaryFieldsBlankFirstReadArePatchedAndConfirmed(t *testing.T) {
+	table := BuildEndpointFieldTable(
+		Object{"detail_unit": "UnitName", "detail_price": "priceAfterTax", "detail_total": "Money1", "detail_discount": "concessions"},
+		Object{},
+		Object{
+			"business_type":      contractBusiness,
+			"receipt_amount":     receiptAmountTestKey,
+			"auxiliary_unit":     "AssistUnit",
+			"auxiliary_quantity": "AssistNum",
+		},
+		Object{},
+	)
+	line := FrozenLineIntent{
+		SnapshotIndex:      0,
+		ProductID:          1,
+		Code:               "A",
+		Name:               "商品A",
+		UnitName:           "件",
+		ExpectedUnitID:     359,
+		QuantityHundredths: 100,
+		PriceCents:         1000,
+		GrossCents:         1000,
+		NetCents:           1000,
+		InvoiceType:        "增值税专用发票",
+		AuxiliaryUnit:      "369",
+		AuxiliaryQuantity:  "1.000000",
+		TargetBusinessType: "正常",
+		TargetFields: map[string]string{
+			contractBusiness:     "正常",
+			receiptAmountTestKey: "10.00",
+		},
+	}
+	intent := makePureTestIntent(table, []FrozenLineIntent{line}, 1000, 0)
+	doc := receiptAmountTestDoc("", "")
+	row := Objects(doc["contractlist"])[0]
+	row["AssistUnit"] = 0
+	row["AssistNum"] = "0.000000"
+	first := EvaluateContract(StageFirst, intent, receiptAmountTestWire(t, doc), nil)
+	if len(first.Blockers) != 0 || !first.CanWriteDetail {
+		t.Fatalf("blank auxiliary fields must remain patchable: blockers=%+v rows=%+v", first.Blockers, first.Rows)
+	}
+	history := BuildPriorObservation(nil, first, nil)
+	pre := EvaluateContract(StagePrePatch, intent, receiptAmountTestWire(t, doc), &history)
+	if len(pre.Blockers) != 0 || !pre.CanWriteDetail {
+		t.Fatalf("pre-patch auxiliary fields must remain patchable: blockers=%+v rows=%+v", pre.Blockers, pre.Rows)
+	}
+	plan := BuildDetailPatchRequest(intent, pre, &history)
+	fields := plan.EffectiveSubset[101]
+	if plan.Skip || len(plan.Blockers) != 0 || fields["AssistUnit"] != "369" || fields["AssistNum"] != "1.000000" || fields[receiptAmountTestKey] != "10.00" {
+		t.Fatalf("auxiliary fields missing from detail patch: %+v", plan)
+	}
+	if encoded, err := json.Marshal(plan.RequestBody); err != nil || !containsText(encoded, "AssistUnit") || !containsText(encoded, "AssistNum") {
+		t.Fatalf("auxiliary fields missing from patch body: %s", encoded)
+	}
+	history = BuildPriorObservation(&history, pre, plan.EffectiveSubset)
+	postDoc := receiptAmountTestDoc("10.00", "正常")
+	postRow := Objects(postDoc["contractlist"])[0]
+	postRow["AssistUnit"] = "369"
+	postRow["AssistNum"] = "1.000000"
+	post := EvaluateContract(StagePostPatch, intent, receiptAmountTestWire(t, postDoc), &history)
+	if len(post.Blockers) != 0 {
+		t.Fatalf("post-patch auxiliary fields should confirm: %+v", post.Blockers)
+	}
+	history = BuildPriorObservation(&history, post, nil)
+	final := EvaluateContract(StageFinal, intent, receiptAmountTestWire(t, postDoc), &history)
+	if len(final.Blockers) != 0 || !final.CanAttach {
+		t.Fatalf("final auxiliary fields should attach: blockers=%+v canAttach=%v", final.Blockers, final.CanAttach)
+	}
+}
+
 func TestContractConfigOldMappingFillsNewDefaultsButPreservesExplicitValues(t *testing.T) {
 	raw, err := json.Marshal(Object{
 		"sort_name": "产品销售", "status_name": "生效执行中", "currency": "人民币",

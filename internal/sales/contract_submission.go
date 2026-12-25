@@ -33,6 +33,14 @@ func fillableFreightCell(row ObservedRow, key string) bool {
 	return key == freightTotalKey && row.SystemFreight != nil && row.SystemFreight.Rows[row.RowID] == (initialFreightCell{Source: "system", Value: "0"}) && row.OriginalFields[key] == "0"
 }
 
+func fillableDetailCell(row ObservedRow, key string, desc EndpointFieldDescriptor) bool {
+	if isAuxiliaryField(desc) {
+		cell, exists := row.CustomCells[key]
+		return exists && (cell.State == FieldStateBlank || cell.State == FieldStateZero)
+	}
+	return fillableFreightCell(row, key)
+}
+
 func initialFromRows(rows []ObservedRow) *initialFreightEvidence {
 	for _, row := range rows {
 		if row.SystemFreight != nil {

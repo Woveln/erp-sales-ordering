@@ -15,7 +15,7 @@ func (intent FrozenIntent) ordinaryDetail() bool {
 }
 
 func rowTargetsConfirmed(row ObservedRow, line FrozenLineIntent, table EndpointFieldTable) bool {
-	for _, field := range table.RowCustomFields {
+	for _, field := range patchableDetailFields(table) {
 		target := lineTargetForCustomField(line, field)
 		if target == "" {
 			continue
