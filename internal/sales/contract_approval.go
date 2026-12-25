@@ -127,6 +127,11 @@ func (proof *approvalEvidence) decision(stage EvaluateStage) (string, bool) {
 }
 
 func numericDetail(table EndpointFieldTable, key string) bool {
+	for _, desc := range table.RowNativeFields {
+		if customFieldWireKey(desc) == key {
+			return desc.Kind == FieldKindNumericCol
+		}
+	}
 	for _, desc := range table.RowCustomFields {
 		if customFieldWireKey(desc) == key {
 			return desc.Kind == FieldKindNumericCol
