@@ -422,7 +422,7 @@ func (service *contractService) capabilityProfileAndShippingCapabilities(ctx con
 }
 
 func freightTarget(line Object) bool {
-	return Int(line["freight_cents"]) != 0 || line["freight_source"] == "manual" || line["freight_source"] == "rule" || line["freight_unit_cents"] != nil
+	return Int(line["freight_cents"]) != 0 || line["freight_source"] == "manual" || line["freight_source"] == "rule" || line["freight_source"] == "inherited" || line["freight_unit_cents"] != nil
 }
 
 const freightUnitKey = "sysIcusIInheritIdIidI4090"

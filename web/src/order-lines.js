@@ -1026,7 +1026,7 @@ export function lineFreightOf(quoteLine, quantity = null) {
     : typeof fallback === 'number' && Number.isFinite(fallback) ? fallback : null)
   const totalCents = pick(quoteLine?.freight_cents, detail?.freight_total_cents)
   const declared = quoteLine?.freight_source
-  const source = declared === 'manual' || declared === 'rule' || declared === 'none'
+  const source = declared === 'manual' || declared === 'rule' || declared === 'inherited' || declared === 'none'
     ? declared
     : (totalCents != null && totalCents > 0 ? 'rule' : 'none')
   const unitCents = source === 'manual' ? pick(quoteLine?.freight_unit_cents, null) : null
@@ -1036,6 +1036,7 @@ export function lineFreightOf(quoteLine, quantity = null) {
 export function freightSourceLabel(source) {
   if (source === 'manual') return '手动'
   if (source === 'rule') return '规则'
+  if (source === 'inherited') return '随来源商品'
   if (source === 'none') return '无规则'
   return ''
 }

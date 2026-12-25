@@ -40,7 +40,7 @@ func TestFreightSalesUnitPricingGiftManualZeroAndSnapshot(t *testing.T) {
 	zeroTax := uint8(0)
 	zero := int64(0)
 	input := orderInput{RequestID: UUID(), CustomerID: 100, Header: orderHeader{InvoiceType: sp("不开票"), InvoiceTaxRate: &zeroTax}, Items: []orderItem{
-		{ProductID: 10, UnitID: &u6, Quantity: 10, BusinessType: &normal, Freight: zero, RowKey: sp("same-a")},
+		{ProductID: 10, UnitID: &u6, Quantity: 10, BusinessType: &normal, Freight: int64(45), RowKey: sp("same-a")},
 		{ProductID: 10, UnitID: &u7, Quantity: 3, BusinessType: &normal, RowKey: sp("same-b")},
 		{ProductID: 11, UnitID: &u6, Quantity: 10, BusinessType: &normal, RowKey: sp("same-c")},
 		{ProductID: 11, UnitID: &u7, Quantity: 1, BusinessType: &gift, RowKey: sp("same-d")},
@@ -62,27 +62,128 @@ func TestFreightSalesUnitPricingGiftManualZeroAndSnapshot(t *testing.T) {
 		}
 		_ = cents
 	}
-	check(0, 1000, 0, "manual", int64(6))
-	check(1, 0, 900, "rule", int64(7))
+	check(0, 1000, 450, "manual", int64(6))
+	check(1, 0, 2700, "inherited", int64(7))
 	check(2, 10000, 2700, "rule", int64(7))
 	check(3, 1000, 150, "rule", int64(6))
 	check(4, 0, 300, "rule", int64(7))
 	check(5, 0, 0, "manual", int64(7))
-	if Int(snapshot["freight_cents"]) != 4050 {
+	if Int(snapshot["freight_cents"]) != 6300 {
 		t.Fatalf("freight sum %#v", snapshot["freight_cents"])
 	}
 	if _, err := db.Exec("UPDATE customer_product_freight SET unit_cents=50 WHERE customer_id=100 AND product_id=10"); err != nil {
 		t.Fatal(err)
 	}
-	again, err := app.calculate(context.Background(), user, input, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if Int(Objects(again["lines"])[2]["freight_cents"]) != 150 || Int(Objects(snapshot["lines"])[2]["freight_cents"]) != 2700 {
-		t.Fatal("snapshot changed", snapshot["lines"], again["lines"])
+	if Int(Objects(snapshot["lines"])[1]["freight_cents"]) != 2700 {
+		t.Fatal("saved order freight snapshot changed", snapshot["lines"])
 	}
 	if Int(snapshot["total_cents"]) != 10*1000+3*10000+10*1000+0+0+0 {
 		t.Fatalf("goods total %#v", snapshot["total_cents"])
+	}
+	conflictingRates, err := app.calculate(context.Background(), user, orderInput{RequestID: UUID(), CustomerID: 100, Header: input.Header, Items: []orderItem{
+		{ProductID: 10, UnitID: &u6, Quantity: 10, BusinessType: &normal, Freight: int64(45), RowKey: sp("conflict-a")},
+		{ProductID: 10, UnitID: &u6, Quantity: 10, BusinessType: &normal, Freight: int64(46), RowKey: sp("conflict-b")},
+	}}, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "多条正常销售行运费不同") {
+		t.Fatalf("different normal-line rates must block trial: %#v %v", conflictingRates, err)
+	}
+	consistent, err := app.calculate(context.Background(), user, orderInput{RequestID: UUID(), CustomerID: 100, Header: input.Header, Items: []orderItem{
+		{ProductID: 10, UnitID: &u6, Quantity: 10, BusinessType: &normal, Freight: int64(45), RowKey: sp("consistent-a")},
+		{ProductID: 10, UnitID: &u7, Quantity: 3, BusinessType: &normal, Freight: int64(900), RowKey: sp("consistent-b")},
+	}}, false, nil)
+	if err != nil || len(Objects(consistent["lines"])) != 3 || Str(Objects(consistent["lines"])[1]["freight_source"]) != "inherited" {
+		t.Fatalf("equal effective main-unit rates should price the automatic gift: %#v %v", consistent, err)
+	}
+}
+
+func TestNormalManualFreightBecomesDefaultAndDrivesAutomaticGift(t *testing.T) {
+	db := policyMigrations(t, "")
+	catalog := freightCatalog()
+	app := &App{DB: db, Catalog: catalog, Contract: coreContract{}}
+	app.Policy = &policyService{app}
+	if _, err := db.Exec(`INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(100,10,900),(100,11,300);
+INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_at)
+VALUES('customer',100,10,0,'[{"buy_quantity":1,"gift_product_id":11,"gift_quantity":1,"label":"满赠","repeat":true}]',1,1,'manual','2026-01-01T00:00:00+08:00')`); err != nil {
+		t.Fatal(err)
+	}
+	u6 := int64(6)
+	normal := "正常"
+	sp := func(value string) *string { return &value }
+	zeroTax := uint8(0)
+	input := orderInput{RequestID: UUID(), CustomerID: 100, Header: orderHeader{InvoiceType: sp("不开票"), InvoiceTaxRate: &zeroTax}, Items: []orderItem{{ProductID: 10, UnitID: &u6, Quantity: 20, BusinessType: &normal, Freight: int64(50), RowKey: sp("sales")}}}
+	quoted, err := app.calculate(context.Background(), policyAdmin(), input, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Expected = viewerSnapshot(quoted, policyAdmin())
+	if _, err = app.createOrder(context.Background(), policyAdmin(), input, false); err != nil {
+		t.Fatal(err)
+	}
+	var stored int64
+	if err = db.QueryRow(`SELECT unit_cents FROM customer_product_freight WHERE customer_id=100 AND product_id=10`).Scan(&stored); err != nil || stored != 1000 {
+		t.Fatalf("主单位运费未更新：%d %v", stored, err)
+	}
+	var auditActor string
+	if err = db.QueryRow(`SELECT actor FROM customer_product_freight_audit WHERE customer_id=100 AND product_id=10 ORDER BY id DESC LIMIT 1`).Scan(&auditActor); err != nil || auditActor != "admin" {
+		t.Fatalf("主单位运费更新未记录操作人：%q %v", auditActor, err)
+	}
+	input.RequestID = UUID()
+	input.Expected = nil
+	input.Items[0].Freight = nil
+	nextDefault, err := app.calculate(context.Background(), policyAdmin(), input, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultLines := Objects(nextDefault["lines"])
+	if len(defaultLines) != 2 || Int(defaultLines[0]["freight_cents"]) != 1000 || Int(defaultLines[1]["freight_cents"]) != 1000 {
+		t.Fatalf("后续订单未应用销售商品默认运费：%#v", defaultLines)
+	}
+	input.RequestID = UUID()
+	input.Items[0].Freight = int64(0)
+	zeroQuote, err := app.calculate(context.Background(), policyAdmin(), input, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Expected = viewerSnapshot(zeroQuote, policyAdmin())
+	if _, err = app.createOrder(context.Background(), policyAdmin(), input, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.QueryRow(`SELECT unit_cents FROM customer_product_freight WHERE customer_id=100 AND product_id=10`).Scan(&stored); err != nil || stored != 0 {
+		t.Fatalf("明确填写的零运费未保存：%d %v", stored, err)
+	}
+	input.RequestID = UUID()
+	input.Expected = nil
+	input.Items[0].Freight = nil
+	next, err := app.calculate(context.Background(), policyAdmin(), input, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := Objects(next["lines"])
+	if len(lines) != 2 || Int(lines[0]["freight_cents"]) != 0 || Int(lines[1]["freight_cents"]) != 0 || lines[1]["freight_source"] != "inherited" {
+		t.Fatalf("明确保存的零运费默认值未作用于自动搭赠：%#v", lines)
+	}
+}
+
+func TestAutomaticGiftInheritsZeroWhenSourceProductHasNoFreightRule(t *testing.T) {
+	db := policyMigrations(t, "")
+	app := &App{DB: db, Catalog: freightCatalog(), Contract: coreContract{}}
+	app.Policy = &policyService{app}
+	if _, err := db.Exec(`INSERT INTO customer_product_freight(customer_id,product_id,unit_cents) VALUES(100,11,300);
+INSERT INTO gift_rules_v2(scope,customer_id,product_id,no_auto_gift,tiers_json,enabled,version,source,updated_at)
+VALUES('customer',100,10,0,'[{"buy_quantity":1,"gift_product_id":11,"gift_quantity":1,"label":"满赠","repeat":true}]',1,1,'manual','2026-01-01T00:00:00+08:00')`); err != nil {
+		t.Fatal(err)
+	}
+	u6 := int64(6)
+	normal := "正常"
+	rowKey := "source"
+	input := orderInput{RequestID: UUID(), CustomerID: 100, Header: orderHeader{}, Items: []orderItem{{ProductID: 10, UnitID: &u6, Quantity: 20, BusinessType: &normal, RowKey: &rowKey}}}
+	snapshot, err := app.calculate(context.Background(), policyAdmin(), input, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := Objects(snapshot["lines"])
+	if len(lines) != 2 || Int(lines[0]["freight_cents"]) != 0 || Str(lines[1]["freight_source"]) != "inherited" || Int(lines[1]["freight_unit_cents"]) != 0 || Int(lines[1]["freight_cents"]) != 0 {
+		t.Fatalf("automatic gift must inherit the source product's zero freight instead of using its own rule: %#v", lines)
 	}
 }
 

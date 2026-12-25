@@ -90,12 +90,66 @@ func policyAllocate(lines []Object, amounts []*big.Rat, field string) (int64, er
 	return rounded, nil
 }
 
+func manualFreightMainUnitRate(line Object) (int64, error) {
+	quantity := policyMainAmount(line)
+	if quantity.Sign() <= 0 {
+		return 0, Bad("手填运费无法按商品主单位换算，请重新试算")
+	}
+	amount := new(big.Int).Mul(big.NewInt(Int(line["freight_unit_cents"])), big.NewInt(Int(line["quantity"])))
+	rate := new(big.Rat).Quo(new(big.Rat).SetInt(amount), quantity)
+	if !rate.IsInt() || !rate.Num().IsInt64() || !policyCents(rate.Num().Int64()) {
+		return 0, Bad("手填运费不能精确换算为商品主单位金额，请调整运费后重试")
+	}
+	return rate.Num().Int64(), nil
+}
+
 func (state *quoteState) allocateFreight() (int64, error) {
 	groups := map[int64][]*big.Rat{}
+	normalRates := map[int64]int64{}
+	normalRateSet := map[int64]bool{}
 	var manual int64
+	for position, line := range state.lines {
+		source := state.lineSource[position]
+		businessType := Str(line["business_type"])
+		if source < 0 || line["gift"] == true || (businessType != "" && businessType != state.normal) || !state.refs[source].Eligible {
+			continue
+		}
+		rate := state.policies.Freight[freightUnit{Int(line["product_id"]), 0}]
+		if line["freight_source"] == "manual" {
+			mainLine := line
+			if line["policy_quantity"] == nil {
+				mainLine = Object{"freight_unit_cents": line["freight_unit_cents"], "quantity": line["quantity"], "policy_quantity": state.sales[source]["policy_quantity"]}
+			}
+			var err error
+			rate, err = manualFreightMainUnitRate(mainLine)
+			if err != nil {
+				return 0, err
+			}
+		}
+		productID := Int(line["product_id"])
+		if normalRateSet[productID] && normalRates[productID] != rate {
+			return 0, Bad(fmt.Sprintf("商品「%s」的多条正常销售行运费不同，请统一后再试算", Str(line["name"])))
+		}
+		normalRates[productID] = rate
+		normalRateSet[productID] = true
+	}
+
 	for index, line := range state.lines {
 		if line["freight_source"] == "manual" {
 			manual += Int(line["freight_cents"])
+			continue
+		}
+		if line["line_origin"] == "rule_gift" {
+			sourceProductID := Int(line["source_product_id"])
+			if rate, exists := normalRates[sourceProductID]; exists {
+				line["freight_source"] = "inherited"
+				line["freight_unit_cents"] = rate
+				productID := Int(line["product_id"])
+				if groups[productID] == nil {
+					groups[productID] = make([]*big.Rat, len(state.lines))
+				}
+				groups[productID][index] = new(big.Rat).Mul(policyMainAmount(line), new(big.Rat).SetInt64(rate))
+			}
 			continue
 		}
 		id := Int(line["product_id"])

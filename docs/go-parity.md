@@ -35,14 +35,14 @@ Orca 的 linked worktree 使用 `.git` 文件，而 Go 的 VCS 戳只识别 `.gi
 
 `scripts/go-parity.sh` 是保留的离线审计入口（基线 `60670bafbef3ebb617911c816660537a56fd2b09`、冻结 #81 `ebe41598b5a7a537bf97815d7c6229c38e84de70`）。正式模式曾由 GitHub Actions 调用，但在本版本已从 CI、发布和缓存链路移除；脚本中的 Actions 校验只属于历史审计。需要时在隔离环境由审计人员显式运行：单独获取两个固定提交、核对除 `tests/parity/` 外无差异、构建冻结 Rust 源码并运行 22 项 `compare` 或本地 `diagnose`，来源与摘要必须真实。升级与回退判断以当前 Go 的实际迁移结果和正式运维流程为准，不用旧 Rust 对照结果替代新版本验收。
 
-## 客户商品运费按销售单位（0025）
+## 客户商品运费按主单位（0028）
 
-Go 直接执行 `migrations/0025_freight_sales_units.sql`，无需更改 Rust 源码。旧 `customer_product_freight` 整表保留为 `legacy_customer_product_freight`，不复制、不推断单位、不参与新列表或计价；旧审计与手填记录保留，新增的 `unit_id` 可空。旧手填记录只供历史单据回看，采纳返回 400；新订单手填记录保存实际销售单位。
+迁移 `0025_freight_sales_units.sql` 曾将原商品规则归档为 `legacy_customer_product_freight`；`0028` 将活动规则固定为客户与商品主单位坐标。旧手填记录只供历史单据回看，采纳返回 400；新订单记录实际销售单位及冻结数量组换算依据。
 
-- 规则接口（0028 之后按客户与商品维护，不再保留运费/返利单位维度）：`PUT,DELETE /api/admin/freight/{customer_id}/{product_id}`。写入在同一 `BEGIN IMMEDIATE` 事务中按 `expected_revision` 核对当前版本，写后读回金额和版本。删除必须带正整数 `expected_revision`。相同金额保存返回当前版本回执，不新增无意义审计行。
-- 采纳与联合保存：`POST /api/admin/freight/manual/{id}/adopt` 必须带 `expected_revision`。`PUT /api/admin/customer-policies/{customer_id}` 的 `freights` 可含同一商品多个销售单位；核对单位不重复、目录单位有效、版本与金额基线一致，整批事务失败回滚并返回 `freights.N` 路径。
-- CSV 与联合模板：独立运费 CSV 固定六列，单位必须唯一匹配具体销售单位；同客户、商品、单位重复报错。预检凭证绑定操作者、文件、覆盖选项、档案与当前规则版本，确认时重新解析并核对，任一变化整批拒绝。联合导入的运费坐标包含单位，同坐标同金额合并、不同金额报错，预检 `new_state` 含 `unit_id` 与 `unit_cents`。
-- 计价：试算按行实际 `unit_id` 精确查规则；无规则按 0，手填含显式 0 优先，不按换算率折算。正常行、自动搭赠和手工赠送使用各自实际单位；修改规则不回写旧快照，合同金额只含商品应收，快照 `freight_cents` 与合同运费参考一致。
+- 规则接口（0028 之后按客户与商品主单位维护）：`PUT,DELETE /api/admin/freight/{customer_id}/{product_id}`。写入在同一 `BEGIN IMMEDIATE` 事务中按 `expected_revision` 核对当前版本，写后读回金额和版本。删除必须带正整数 `expected_revision`。相同金额保存返回当前版本回执，不新增无意义审计行。
+- 采纳与联合保存：`POST /api/admin/freight/manual/{id}/adopt` 必须带 `expected_revision` 和确认后的主单位 `unit_cents`。`PUT /api/admin/customer-policies/{customer_id}` 的 `freights` 每商品至多一项主单位费率；版本与金额基线一致，整批事务失败回滚并返回 `freights.N` 路径。
+- CSV 与联合模板：历史导入模板保留销售单位列以兼容旧格式，但当前运费值按采购主单位解释；预检凭证绑定操作者、文件、覆盖选项、档案与当前规则版本，确认时重新解析并核对，任一变化整批拒绝。联合导入同客户同商品的多个费率不同会报错。
+- 计价：客户商品运费按采购主单位配置，正常销售行按冻结数量组比例精确换算所选单位数量，手填含显式 0 优先并在保存时更新该客户商品的主单位默认值。自动搭赠跟随来源销售商品费率，手工赠送按赠品商品自己的默认值；修改规则不回写旧快照，合同金额只含商品应收，快照 `freight_cents` 与合同运费参考一致。
 
 对应回归位于 `internal/sales/freight_sales_test.go`，并在 `policy_test.go`、`import_batch_test.go`、`integration_test.go` 中覆盖单条版本/同价回执、采纳、列表筛选、组合保存整批回滚、并发保存、直接 CSV 预检改动与旧库升级；`TestBundledSQLiteRuntimeContract` 核对静态 SQLite 版本、`THREADSAFE=1`、JSON、外键、`busy_timeout`、事务回滚与锁竞争恢复，`scripts/upgrade-smoke.mjs` 核对 1–33 迁移 SHA-384、完整性、历史单、旧运费归档、删包保件与重启。日常先跑 `go vet ./...`、`go test -race ./...`；完整静态 musl 非竞态、三层、镜像与运行时门禁使用 `scripts/ci.sh`、`scripts/go-image.sh`、`scripts/runtime-network-check.sh`、`scripts/runtime-compat.sh`。旧 Rust 冻结套件仅作离线对照；它不能覆盖 0025，也不能作为回退到 Rust 的依据。
 
