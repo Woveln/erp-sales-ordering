@@ -1239,8 +1239,8 @@ func (journal *storeJournal) authorize(ctx context.Context, claim *contractClaim
 			return storeInvalid()
 		}
 		for key, value := range req.EffectiveSubset[row.RowID] {
-			target, ok := journal.Intent.Lines[row.SnapshotIndex].TargetFields[key]
-			if !ok || value != target || value == "" || !row.AllowMask[key] || !fillableFreightCell(row, key) || strings.Contains(key, "4637") {
+			target := fillablePlanTarget(journal.Intent, row, key)
+			if value != target || value == "" || !row.AllowMask[key] || strings.Contains(key, "4637") {
 				return storeInvalid()
 			}
 		}

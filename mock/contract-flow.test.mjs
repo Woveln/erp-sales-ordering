@@ -492,6 +492,19 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   const workbook = await ok(sales, '/api/month-end/export', undefined, adminHeaders)
   assert.match(workbook.headers['content-type'], /spreadsheet/)
   assert.equal(workbook.body.subarray(0, 2).toString(), 'PK')
+
+  // 智邦新增可能丢弃辅助两列。用真实服务走完首次授权、补写及最终回读。
+  const zeroAux = { ...fullForm, request_id: crypto.randomUUID(), remark: 'MOCK-ZERO-AUX' }
+  const patched = await api('/sales-contracts', { ...zeroAux, expected: await api('/quote', zeroAux) })
+  assert.equal(patched.order.state, 'approved')
+  const initialLine = (await ok(mock, '/__test/last-detail-save')).body.before.contractlist[0]
+  assert.equal(initialLine.AssistUnit, 0)
+  assert.equal(initialLine.AssistNum, '0.000000000000')
+  const patchedDetail = await ok(mock, paths.contractDetail, { ord: patched.order.zhibang_id }, tokenHeader)
+  const patchedLine = patchedDetail.body.Data.contractlist[0]
+  assert.equal(String(patchedLine.AssistUnit), '106')
+  assert.equal(Number(patchedLine.AssistNum), 14.127907)
+  assert.equal(Number(patchedLine.sysIcusIInheritIdIidI4103), 891.8)
 })
 
 test('customer price, admin member access and normalized fulfillment through HTTP', {

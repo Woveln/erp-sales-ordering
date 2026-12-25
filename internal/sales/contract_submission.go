@@ -33,6 +33,24 @@ func fillableFreightCell(row ObservedRow, key string) bool {
 	return key == freightTotalKey && row.SystemFreight != nil && row.SystemFreight.Rows[row.RowID] == (initialFreightCell{Source: "system", Value: "0"}) && row.OriginalFields[key] == "0"
 }
 
+// Use the same frozen native targets at first read and at the write boundary.
+// Auxiliary columns are stored separately from custom TargetFields.
+func fillablePlanTarget(intent FrozenIntent, row ObservedRow, key string) string {
+	line := intent.Lines[row.SnapshotIndex]
+	for _, desc := range intent.FieldTable.RowNativeFields {
+		if isPatchableNativeField(desc) && customFieldWireKey(desc) == key {
+			if fillableDetailCell(row, key, desc) {
+				return lineTargetForCustomField(line, desc)
+			}
+			return ""
+		}
+	}
+	if fillableFreightCell(row, key) {
+		return line.TargetFields[key]
+	}
+	return ""
+}
+
 func fillableDetailCell(row ObservedRow, key string, desc EndpointFieldDescriptor) bool {
 	if isAuxiliaryField(desc) {
 		cell, exists := row.CustomCells[key]

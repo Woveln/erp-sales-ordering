@@ -286,6 +286,13 @@ func TestAuxiliaryFieldsBlankFirstReadArePatchedAndConfirmed(t *testing.T) {
 	if plan.Skip || len(plan.Blockers) != 0 || fields["AssistUnit"] != "369" || fields["AssistNum"] != "1.000000" || fields[receiptAmountTestKey] != "10.00" {
 		t.Fatalf("auxiliary fields missing from detail patch: %+v", plan)
 	}
+	for _, observed := range []ObservedRow{first.Rows[0], pre.Rows[0]} {
+		for key, value := range fields {
+			if target := fillablePlanTarget(intent, observed, key); target != value {
+				t.Fatalf("write gate target for %s = %q, planned %q", key, target, value)
+			}
+		}
+	}
 	if encoded, err := json.Marshal(plan.RequestBody); err != nil || !containsText(encoded, "AssistUnit") || !containsText(encoded, "AssistNum") {
 		t.Fatalf("auxiliary fields missing from patch body: %s", encoded)
 	}

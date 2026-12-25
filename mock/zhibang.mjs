@@ -118,6 +118,7 @@ const LEGACY_ROW_SEP = '\u0002\u0004'
 // 合同明细自定义列（单件/合计返利、单件/合计运费、物流公司、运费支付方式）与业务类型：
 // 只能经老版「合同修改」页按 dbname 保存，OpenAPI 的 contract/add 会静默忽略。
 const BRIDGED_DETAIL_COLUMNS = [
+  'AssistUnit', 'AssistNum',
   'sysIcusIInheritIdIidI4955', 'sysIcusIInheritIdIidI4962',
   'sysIcusIInheritIdIidI4092', 'sysIcusIInheritIdIidI4093',
   'sysIcusIInheritIdIidI4090', 'sysIcusIInheritIdIidI4091',
@@ -285,6 +286,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
     // 明细行单元格按 dbname 取当前值，让 Bridge 只 patch 传入列、其余列原样回传。
     page.contractlist.rows = items.map(line => columns.map(dbname => {
       if (dbname === BUSINESS_TYPE_COLUMN) return line.businessType ?? ''
+      if (dbname === 'AssistUnit' || dbname === 'AssistNum') return line.detail?.[dbname] ?? line[dbname] ?? 0
       if (BRIDGED_DETAIL_COLUMNS.includes(dbname)) return (line.detail ?? {})[dbname] ?? (['sysIcusIInheritIdIidI4091', 'sysIcusIInheritIdIidI4093'].includes(dbname) ? '0' : '')
       return {
         id: line.Id, ord: contract.id, title: line.ProductName, Order1: line.ProductCode,
@@ -503,6 +505,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
           line.businessType = row[BUSINESS_TYPE_COLUMN]
         }
         for (const dbname of BRIDGED_DETAIL_COLUMNS) {
+          if ((dbname === 'AssistUnit' || dbname === 'AssistNum') && String(line[dbname]) === row[dbname]) continue
           if (row[dbname] !== undefined) {
             line.detail = { ...line.detail, [dbname]: row[dbname] }
           }
@@ -661,6 +664,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       items = items.map(line => ({
         ...Object.fromEntries(Object.entries(line)
           .filter(([key]) => !key.startsWith('sysIcusIInheritIdIidI') && key !== 'IsGift')),
+        ...(remark.includes('MOCK-ZERO-AUX') ? { AssistUnit: 0, AssistNum: '0.000000000000' } : {}),
         Id: nextLineId++,
         detail: { ...(nativeDetailFields ? Object.fromEntries(Object.entries(line).filter(([key]) => /^sysIcusIInheritIdIidI\d+$/.test(key) && !key.endsWith('4637'))) : {}), ...(pendingDetail ?? {}),
           ...(remark.includes('MOCK-EXISTING-4103') ? { sysIcusIInheritIdIidI4103: '99.99' } : {}),
