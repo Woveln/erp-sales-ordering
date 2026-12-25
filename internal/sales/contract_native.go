@@ -738,6 +738,53 @@ func lineTargetForCustomField(line FrozenLineIntent, desc EndpointFieldDescripto
 	return ""
 }
 
+// The add and detail-fields endpoints use the auxiliary unit ID. The real
+// detail endpoint may return the configured unit display name instead. Map a
+// returned name only when it resolves to one unique frozen line target.
+func auxiliaryUnitIDByName(intent FrozenIntent, name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", false
+	}
+	var id string
+	for _, line := range intent.Lines {
+		if strings.TrimSpace(line.AuxiliaryUnitName) != name || strings.TrimSpace(line.AuxiliaryUnit) == "" {
+			continue
+		}
+		if id != "" && id != line.AuxiliaryUnit {
+			return "", false
+		}
+		id = line.AuxiliaryUnit
+	}
+	return id, id != ""
+}
+
+func observedAuxiliaryUnitName(row Object, keys ...string) (string, bool) {
+	var value string
+	for _, key := range keys {
+		raw, ok := row[key]
+		if !ok || raw == nil {
+			continue
+		}
+		text, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
+		}
+		if _, state := parseExactFixed(text, 0); state == FieldStateValid || state == FieldStateZero {
+			continue
+		}
+		if value != "" && value != text {
+			return "", false
+		}
+		value = text
+	}
+	return value, value != ""
+}
+
 func isPatchableNativeField(desc EndpointFieldDescriptor) bool {
 	return desc.Patchable && (desc.LogicalKey == "auxiliary_unit" || desc.LogicalKey == "auxiliary_quantity")
 }
@@ -1224,8 +1271,18 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 			}
 		case "auxiliary_unit":
 			val, st, errMsg := readAliasAuxiliaryID(row, aliases...)
+			if errMsg != "" {
+				if name, ok := observedAuxiliaryUnitName(row, aliases...); ok {
+					if normalized, found := auxiliaryUnitIDByName(intent, name); found {
+						val, st, errMsg = 0, FieldStateValid, ""
+						obs.AuxiliaryUnit = normalized
+					}
+				}
+			}
 			if st == FieldStateValid {
-				obs.AuxiliaryUnit = strconv.FormatInt(val, 10)
+				if obs.AuxiliaryUnit == "" {
+					obs.AuxiliaryUnit = strconv.FormatInt(val, 10)
+				}
 			}
 			obs.NativePresence["auxiliary_unit"] = st
 			if errMsg != "" {
@@ -1253,6 +1310,15 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 			key := customFieldWireKey(desc)
 			if key != "" && key != contractBase {
 				obs.CustomCells[key] = readCustomCellValue(row, desc)
+				if desc.LogicalKey == "auxiliary_unit" && obs.CustomCells[key].State == FieldStateInvalid {
+					if obs.AuxiliaryUnit != "" {
+						obs.CustomCells[key] = ObservedCell{Key: key, State: FieldStateValid, Value: obs.AuxiliaryUnit}
+					} else if name, ok := observedAuxiliaryUnitName(row, aliases...); ok {
+						if normalized, found := auxiliaryUnitIDByName(intent, name); found {
+							obs.CustomCells[key] = ObservedCell{Key: key, State: FieldStateValid, Value: normalized}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1357,6 +1423,9 @@ func parseObservedRow(stage EvaluateStage, row Object, intent FrozenIntent, head
 					cell.State = FieldStateInvalid
 				}
 			}
+		}
+		if desc.LogicalKey == "auxiliary_unit" && cell.State == FieldStateInvalid && obs.AuxiliaryUnit != "" {
+			cell = ObservedCell{Key: wireKey, State: FieldStateValid, Value: obs.AuxiliaryUnit}
 		}
 		obs.CustomCells[wireKey] = cell
 	}
@@ -3668,6 +3737,7 @@ func (service *contractService) buildSingleTreeFrozenIntent(remoteOrd, trustedCu
 				} else {
 					lineIntent.AuxiliaryUnit = ""
 				}
+				lineIntent.AuxiliaryUnitName = strings.TrimSpace(Str(snapLine["contract_auxiliary_unit"]))
 			}
 			if _, mapped := tableStrictDescriptor(table, "auxiliary_quantity"); mapped {
 				lineIntent.AuxiliaryQuantity = Str(snapLine["contract_auxiliary_quantity"])

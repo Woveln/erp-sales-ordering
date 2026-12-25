@@ -581,6 +581,9 @@ func (service *contractService) buildFrozenIntent(ctx context.Context, order, pa
 			lineIntent.TargetBusinessType = service.business(snapLine)
 			lineIntent.TargetFields[table.BusinessTypeKey] = lineIntent.TargetBusinessType
 		}
+		if _, mapped := tableStrictDescriptor(table, "auxiliary_unit"); mapped {
+			lineIntent.AuxiliaryUnitName = strings.TrimSpace(Str(snapLine["contract_auxiliary_unit"]))
+		}
 		for k, v := range service.bridgeValues(snapshot, snapLine, qty) {
 			if k != "" && k != contractBase && v != "" {
 				lineIntent.TargetFields[k] = v

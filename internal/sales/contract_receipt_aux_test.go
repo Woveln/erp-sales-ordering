@@ -116,6 +116,7 @@ func TestReceiptAmountPostPatchDriftFreezes(t *testing.T) {
 	history = BuildPriorObservation(&history, pre, plan.EffectiveSubset)
 	post := EvaluateContract(StagePostPatch, intent, receiptAmountTestWire(t, receiptAmountTestDoc("18.50", "正常")), &history)
 	if len(post.Blockers) != 0 {
+		t.Logf("post row=%+v", post.Rows[0])
 		t.Fatalf("post-patch baseline should confirm: %+v", post.Blockers)
 	}
 	history = BuildPriorObservation(&history, post, nil)
@@ -260,6 +261,7 @@ func TestAuxiliaryFieldsBlankFirstReadArePatchedAndConfirmed(t *testing.T) {
 		NetCents:           1000,
 		InvoiceType:        "增值税专用发票",
 		AuxiliaryUnit:      "369",
+		AuxiliaryUnitName:  "包",
 		AuxiliaryQuantity:  "1.000000",
 		TargetBusinessType: "正常",
 		TargetFields: map[string]string{
@@ -299,7 +301,8 @@ func TestAuxiliaryFieldsBlankFirstReadArePatchedAndConfirmed(t *testing.T) {
 	history = BuildPriorObservation(&history, pre, plan.EffectiveSubset)
 	postDoc := receiptAmountTestDoc("10.00", "正常")
 	postRow := Objects(postDoc["contractlist"])[0]
-	postRow["AssistUnit"] = "369"
+	// Real detail reads return the configured auxiliary unit display name.
+	postRow["AssistUnit"] = "包"
 	postRow["AssistNum"] = "1.000000"
 	post := EvaluateContract(StagePostPatch, intent, receiptAmountTestWire(t, postDoc), &history)
 	if len(post.Blockers) != 0 {
