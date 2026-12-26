@@ -8,9 +8,54 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestOrdinaryDoubleReadPatch(t *testing.T) {
+	for _, mode := range []string{"uncached", "cached", "receipt_cached", "final_duplicate", "final_customer_drift"} {
+		t.Run(mode, func(t *testing.T) { testOrdinaryDoubleReadPatch(t, mode) })
+	}
+}
+
+func TestCrossCheckCacheIdentity(t *testing.T) {
+	intent := makePureTestIntent(makePureTestTable(nil), nil, 0, 88)
+	intent.AddRequestDigest = storeHash("request")
+	key := crossCheckCacheKeyFor(intent, 111)
+	for _, field := range []string{"instance", "order", "number", "request", "local_customer", "remote_customer", "customer_name"} {
+		t.Run(field, func(t *testing.T) {
+			changed := intent
+			switch field {
+			case "instance":
+				changed.Instance += "-other"
+			case "order":
+				changed.OrderID += "-other"
+			case "number":
+				changed.OrderNumber += "-other"
+			case "request":
+				changed.AddRequestDigest = storeHash("other")
+			case "local_customer":
+				changed.Customer.LocalCustomerID++
+			case "remote_customer":
+				changed.Customer.TrustedRemoteCustomerID++
+			case "customer_name":
+				changed.Customer.CustomerName += "-other"
+			}
+			if crossCheckCacheKeyFor(changed, 111) == key {
+				t.Fatal("changed identity shared cache key")
+			}
+		})
+	}
+	if crossCheckCacheKeyFor(intent, 112) == key || crossCheckCacheFor(t.Context()) != nil {
+		t.Fatal("cache scope")
+	}
+	first, second := withCrossCheckCache(t.Context()), withCrossCheckCache(t.Context())
+	crossCheckCacheFor(first).proofs[key] = &contractLookupProof{Ord: 111}
+	if len(crossCheckCacheFor(second).proofs) != 0 {
+		t.Fatal("proof leaked to another submit request")
+	}
+}
+
+func testOrdinaryDoubleReadPatch(t *testing.T, mode string) {
 	line := FrozenLineIntent{ProductID: 2139, Code: "001", UnitName: "件", ExpectedUnitID: 368, QuantityHundredths: 100, PriceCents: 5300, GrossCents: 5300, NetCents: 5300, TargetBusinessType: "正常"}
 	promo := FrozenLineIntent{SnapshotIndex: 1, ProductID: 2140, Code: "002", UnitName: "件", ExpectedUnitID: 368, QuantityHundredths: 100, TargetBusinessType: "促销"}
 	intent := makePureTestIntent(makePureTestTable(nil), []FrozenLineIntent{line, promo}, 5300, 88)
@@ -18,12 +63,23 @@ func TestOrdinaryDoubleReadPatch(t *testing.T) {
 	intent.CrossCheck, intent.DetailProductOrd = true, true
 	intent.ExpectedRemoteOrd, intent.CandidateOrd = 111, 111
 	intent.AddRequestDigest = storeHash("request")
-	var patches, globals, scopes atomic.Int32
+	var patches, globals, scopes, customers, details atomic.Int32
+	var activeLists, maxActiveLists atomic.Int32
+	var duplicate atomic.Bool
+	var customerDrift atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		encoder := json.NewEncoder(writer)
+		if strings.HasSuffix(request.URL.Path, "/contract/billlist.asp") {
+			active := activeLists.Add(1)
+			defer activeLists.Add(-1)
+			for prior := maxActiveLists.Load(); active > prior && !maxActiveLists.CompareAndSwap(prior, active); prior = maxActiveLists.Load() {
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 		switch request.URL.Path {
 		case contractDetailPath:
+			details.Add(1)
 			row := Object{"Id": 204, "Ord": 2139, "Order1": "001", "Unit": 368, "UnitName": "件", "num1": "1.00", "priceAfterTax": "53.00", "concessions": "0.00", "IsGift": "否", "money1": "53.000000000000", "moneyAfterTax": "53.000000000000", contractBusiness: ""}
 			if patches.Load() > 0 {
 				row[contractBusiness] = "正常"
@@ -50,7 +106,12 @@ func TestOrdinaryDoubleReadPatch(t *testing.T) {
 			columns := []Object{{"id": "Htbh"}, {"id": "Khmc"}, {"id": "Id"}}
 			values := []any{"SO-1", "客户", 111}
 			if strings.HasSuffix(request.URL.Path, "/custom/list.asp") {
-				values = []any{"", "客户", 88}
+				customers.Add(1)
+				remoteCustomerID := any(88)
+				if customerDrift.Load() {
+					remoteCustomerID = 89
+				}
+				values = []any{"", "客户", remoteCustomerID}
 			} else if strings.HasSuffix(request.URL.Path, "/contract/billlist.asp") {
 				var body Object
 				json.NewDecoder(request.Body).Decode(&body)
@@ -62,11 +123,15 @@ func TestOrdinaryDoubleReadPatch(t *testing.T) {
 			} else {
 				t.Errorf("unexpected %s", request.URL.Path)
 			}
-			encoder.Encode(Object{"Code": 200, "header": Object{"status": 0}, "body": Object{"source": Object{"table": Object{"cols": columns, "rows": []any{values}, "page": Object{"recordcount": 1}}}}})
+			rows := []any{values}
+			if duplicate.Load() && strings.HasSuffix(request.URL.Path, "/contract/billlist.asp") {
+				rows = append(rows, []any{"SO-1", "客户", 112})
+			}
+			encoder.Encode(Object{"Code": 200, "header": Object{"status": 0}, "body": Object{"source": Object{"table": Object{"cols": columns, "rows": rows, "page": Object{"recordcount": len(rows)}}}}})
 		}
 	}))
 	defer server.Close()
-	reader := &catalogService{origin: server.URL, client: server.Client(), fields: map[string]string{"customer_id": "Id", "customer_name": "Khmc"}}
+	reader := &catalogService{origin: server.URL, client: server.Client(), fields: map[string]string{"customer_id": "Id", "customer_name": "Khmc", "customer_detail_address": "Address"}}
 	reader.switchSource(server.URL)
 	app := &App{Mode: "zhibang", Catalog: reader, Settings: map[string]string{"ZHIBANG_URL": server.URL}}
 	reader.app = app
@@ -74,10 +139,31 @@ func TestOrdinaryDoubleReadPatch(t *testing.T) {
 	service := contractTestService(t)
 	service.app = app
 	intent.Instance = service.claimInstance()
+	ctx := t.Context()
+	if mode != "uncached" {
+		ctx = withCrossCheckCache(ctx)
+	}
+	if mode == "receipt_cached" {
+		if proof, err := service.crossCheck(ctx, intent, -1); err != nil || !proof.valid(intent) {
+			t.Fatalf("receipt proof: %v %v", proof, err)
+		}
+	}
 	journal := storeJournal{ApprovalVersion: approvalVersion, Intent: intent}
 	var history *contractHistoryState
 	for _, stage := range []EvaluateStage{StageFirst, StagePrePatch, StagePostPatch, StagePreAddress, StageFinal} {
-		_, obs, next, err := service.readVerifiedDetail(t.Context(), "", intent, stage, 111, history)
+		if mode == "final_duplicate" && stage == StageFinal {
+			duplicate.Store(true)
+		}
+		if mode == "final_customer_drift" && stage == StageFinal {
+			customerDrift.Store(true)
+		}
+		_, obs, next, err := service.readVerifiedDetail(ctx, "", intent, stage, 111, history)
+		if duplicate.Load() || customerDrift.Load() {
+			if err != nil || !hasBlockerCode(obs, "contract_identity_mismatch") || obs.CanAttach {
+				t.Fatalf("final ownership drift accepted: %v %+v", err, obs)
+			}
+			return
+		}
 		if err != nil || !obs.Identity.LookupProof.valid(intent) {
 			t.Fatal(stage, err, obs.Blockers)
 		}
@@ -123,8 +209,15 @@ func TestOrdinaryDoubleReadPatch(t *testing.T) {
 		}
 		history = &next
 	}
-	if globals.Load() != 10 || scopes.Load() != 10 || patches.Load() != 1 {
-		t.Fatal(globals.Load(), scopes.Load(), patches.Load())
+	wantLists, wantCustomers := int32(10), int32(5)
+	if mode != "uncached" {
+		wantLists, wantCustomers = 4, 2
+	}
+	if globals.Load() != wantLists || scopes.Load() != wantLists || customers.Load() != wantCustomers || details.Load() != 5 || patches.Load() != 1 {
+		t.Fatalf("global=%d scoped=%d customers=%d details=%d patches=%d", globals.Load(), scopes.Load(), customers.Load(), details.Load(), patches.Load())
+	}
+	if mode != "receipt_cached" && maxActiveLists.Load() < 2 {
+		t.Fatalf("global and customer-scoped reads did not overlap: max_active=%d", maxActiveLists.Load())
 	}
 }
 
