@@ -15,7 +15,7 @@ import (
 type coreCatalog struct{ CatalogService }
 
 func (coreCatalog) Customer(_ context.Context, id int64, _ bool) (Object, error) {
-	return Object{"id": id, "name": "演示客户", "address": "演示地址"}, nil
+	return Object{"id": id, "name": "演示客户", "address": "演示地址", "salesperson": "客户销售员"}, nil
 }
 func (coreCatalog) Products(_ context.Context, _ int64, ids []int64, _ bool) ([]Object, error) {
 	result := []Object{}
@@ -79,6 +79,13 @@ func TestOrderRetryAndReturn(test *testing.T) {
 	}
 	if Int(snapshot["rebate_cents"]) != 1 || snapshot["contract_remark"] != "内部备注" || Int(Objects(snapshot["lines"])[0]["rebate_cents"]) != 1 || Int(Objects(snapshot["lines"])[1]["rebate_cents"]) != 0 {
 		test.Fatal(snapshot)
+	}
+	if Str(Obj(snapshot["header"])["salesperson"]) != "客户销售员" {
+		test.Fatalf("staff entry unexpectedly replaced explicit header: %#v", Obj(snapshot["header"]))
+	}
+	customerView, err := app.calculate(ctx, Identity{Username: "customer", CustomerID: 1}, input, false, nil)
+	if err != nil || Str(Obj(customerView["header"])["salesperson"]) != "客户销售员" {
+		test.Fatalf("fixed customer did not receive its catalog salesperson: %#v %v", Obj(customerView["header"]), err)
 	}
 	input.Expected = viewerSnapshot(snapshot, user)
 	var group sync.WaitGroup

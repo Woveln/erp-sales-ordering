@@ -2,6 +2,7 @@
   "customer_id": "ord",
   "customer_name": "name",
   "customer_category": "sortname",
+  "customer_salesperson": "catename",
   "customer_detail_address": "address",
   "customer_detail_code": "khid",
   "product_id": "ord",

@@ -11,6 +11,9 @@ const outdir = path.join(root, '.smoke', `mixed-warehouse-roles-${process.pid}`)
 
 const CUSTOMER_CONFLICT_MSG = '同一商品的出库信息不一致。若本次无需指定出库信息，请清除该商品的出库信息后重新试算。需保留不同出库安排，请联系业务员。'
 const STALE_GIFT_409_MSG = '搭赠归属已变化或已失效，请重新试算并确认后再提交'
+const customerProfileDelays = new Map()
+const customerProfileFailures = new Set()
+let customerProfilesEnabled = false
 
 const reactShimSource = `
 export const Fragment = Symbol.for('test.fragment')
@@ -625,9 +628,22 @@ function createContractServer() {
         addresses: customer_id === '1' ? [{ address_id: 'one', address_version: '1', is_default: true,
           recipient: '合成收件甲', address: '合成路', mobile: '13800000000', phone: null, postal_code: '000000' }] : [] })
     }
-    if (req.method === 'GET' && (url.pathname === '/api/customers' || url.pathname.startsWith('/api/customers/'))) {
-      const record = { id: 1, name: '禾川商贸（模拟）', address: '杭州模拟地址 1 号' }
-      return send(200, url.pathname === '/api/customers' ? [record] : record)
+    if (req.method === 'GET' && url.pathname === '/api/customers') {
+      if (!customerProfilesEnabled) {
+        const record = { id: 1, name: '禾川商贸（模拟）', address: '杭州模拟地址 1 号' }
+        return send(200, [record])
+      }
+      const id = url.searchParams.get('customer_id') ?? '1'
+      const delay = customerProfileDelays.get(id)
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+      if (customerProfileFailures.has(id)) return send(503, { error: 'profile unavailable' })
+      const record = id === '2'
+        ? { id: 2, name: '南浦食品（模拟）', salesperson: '客户销售员乙', address: '上海模拟地址' }
+        : { id: 1, name: '禾川商贸（模拟）', salesperson: '客户销售员甲', address: '杭州模拟地址 1 号' }
+      return send(200, [record])
+    }
+    if (req.method === 'GET' && url.pathname.startsWith('/api/customers/')) {
+      return send(200, { id: 1, name: '禾川商贸（模拟）', address: '杭州模拟地址 1 号' })
     }
     if (req.method === 'GET' && (url.pathname === '/api/catalog/business-types' || url.pathname === '/api/business-type-options')) {
       return send(200, { options: businessTypeOptions })
@@ -639,7 +655,10 @@ function createContractServer() {
       if (url.searchParams.get('kind') === 'products') {
         return send(200, Object.values(PRODUCTS).map(p => ({ id: String(p.id), label: p.name, detail: p.code })))
       }
-      return send(200, [{ id: '1', label: '合成客户甲' }, { id: '2', label: '合成客户乙' }])
+      return send(200, [
+        { id: '1', label: '合成客户甲', salesperson: '客户销售员甲' },
+        { id: '2', label: '合成客户乙', salesperson: '客户销售员乙' },
+      ])
     }
     if (req.method === 'GET' && url.pathname === '/api/rebate-types') {
       return send(200, [])
@@ -1423,6 +1442,63 @@ test('切换客户时只读默认地址不带入空列表或无权客户', async
     await editor.waitFor(() => editor.text().includes('无权读取'))
     assert.doesNotMatch(editor.text(), /合成收件甲/)
   } finally {
+    editor.unmount()
+  }
+})
+
+test('员工开单选客、换客、清空与迟到资料响应只应用当前客户销售人员', async () => {
+  contractServer.setRole('staff')
+  customerProfilesEnabled = true
+  customerProfileDelays.clear()
+  customerProfileFailures.clear()
+  const editor = mountEditor({ canDraft: true, canManual: true, canReadStaffOptions: true, username: 'admin' })
+  const customerChooser = () => editor.findAll(node => node.type === 'input' && node.props.role === 'combobox')[0]
+  const salespersonInput = () => editor.findAll(node => node.type === 'input' && node.props.value !== undefined && !node.props.role && node.props.maxLength === 100).at(-1)
+  const select = async id => {
+    await editor.flush()
+    const chooser = customerChooser()
+    chooser.props.onFocus?.()
+    await editor.flush()
+    await editor.waitFor(() => editor.findAll(node => node.type === 'li').length > 0)
+    const match = editor.findAll(node => node.type === 'li' && textOf(node).includes(id === '1' ? '合成客户甲' : '合成客户乙'))[0]
+    assert.ok(match, 'customer option should be rendered')
+    match.props.onClick?.({ preventDefault() {} })
+    await editor.flush()
+  }
+  try {
+    await select('1')
+    await editor.waitFor(() => salespersonInput()?.props.value === '客户销售员甲')
+    await select('2')
+    await editor.waitFor(() => salespersonInput()?.props.value === '客户销售员乙')
+
+    customerProfileDelays.set('1', 260)
+    customerProfileDelays.set('2', 20)
+    await select('1')
+    await select('2')
+    await editor.waitFor(() => salespersonInput()?.props.value === '客户销售员乙')
+    await new Promise(resolve => setTimeout(resolve, 300))
+    await editor.flush()
+    assert.equal(salespersonInput().props.value, '客户销售员乙', 'late profile response from old customer must not overwrite current customer')
+
+    const clear = editor.findButton('清除订货客户')[0] ?? editor.findButton('清除客户')[0] ?? editor.findAll(node => node.type === 'button' && node.props['aria-label']?.includes('清除订货客户'))[0]
+    assert.ok(clear)
+    clear.props.onClick?.({ preventDefault() {} })
+    await editor.flush()
+    await editor.waitFor(() => salespersonInput()?.props.value === '')
+    assert.notEqual(salespersonInput().props.value, 'admin')
+
+    customerProfileDelays.clear()
+    customerProfileFailures.add('2')
+    await select('1')
+    await editor.waitFor(() => salespersonInput()?.props.value === '客户销售员甲')
+    await select('2')
+    await editor.waitFor(() => /profile unavailable/.test(editor.text()))
+    assert.equal(salespersonInput().props.value, '')
+    assert.notEqual(salespersonInput().props.value, 'admin')
+  } finally {
+    customerProfilesEnabled = false
+    customerProfileDelays.clear()
+    customerProfileFailures.clear()
     editor.unmount()
   }
 })

@@ -446,13 +446,17 @@ func (app *App) calculate(ctx context.Context, user Identity, input orderInput, 
 	if strings.TrimSpace(header.Date) == "" {
 		header.Date = LocalTime().Format(time.DateOnly)
 	}
-	if strings.TrimSpace(header.Salesperson) == "" {
-		header.Salesperson = user.Username
-	}
 	if strings.TrimSpace(header.BusinessType) == "" {
 		header.BusinessType = "正常"
 	}
 	snapshot := Object{"customer_name": customer["name"], "zhibang_name": customer["name"], "customer_category": customer["category"], "address": address, "header": toObject(header), "rebate_bps": int64(0), "discount_cents": int64(0), "total_cents": int64(0), "freight_cents": int64(0), "lines": []Object{}}
+	if salesperson := strings.TrimSpace(Str(customer["salesperson"])); salesperson != "" {
+		if strings.TrimSpace(header.Salesperson) == "" {
+			Obj(snapshot["header"])["salesperson"] = salesperson
+		}
+	} else if strings.TrimSpace(header.Salesperson) == "" {
+		Obj(snapshot["header"])["salesperson"] = ""
+	}
 	if rawCustomerID != "" {
 		snapshot["zhibang_customer_id"] = rawCustomerID
 		if service, ok := app.Contract.(*contractService); ok && service.creationSource != "" {

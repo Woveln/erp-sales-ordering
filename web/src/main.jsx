@@ -310,7 +310,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const priorHeader = draft?.header ?? copyFrom?.snapshot.header ?? {}
   const [header, setHeader] = useState(() => ({
     date: todayDate(), department: priorHeader.department ?? '',
-    salesperson: priorHeader.salesperson ?? username,
+    salesperson: '',
     discount_mode: priorHeader.discount_mode ?? 'amount',
     discount_value: priorHeader.discount_value == null ? '' : (Number(priorHeader.discount_value) / 100).toFixed(2),
     invoice_plan: priorHeader.invoice_plan ?? 'immediate',
@@ -415,8 +415,12 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const selectedId = customerId || customer?.id
   const profile = useResource(selectedId ? '/customers?customer_id=' + selectedId : null)
   const record = profile.value?.[0]
-  const currentCustomer = customerId ? record : customer
+  const currentCustomer = customerId ? record : customer && { ...customer, salesperson: record ? (record.salesperson ?? '') : '' }
   const loadingProfile = !!selectedId && !profile.value && !profile.error
+  const customerSalesperson = currentCustomer?.salesperson ?? ''
+  useEffect(() => {
+    setHeader(previous => previous.salesperson === customerSalesperson ? previous : { ...previous, salesperson: customerSalesperson })
+  }, [selectedId, customerSalesperson])
   const delivery = deliveryMethod === 'delivery'
   const [shipping, setShipping] = useState(() => ({
     ...emptyShippingState(initialShippingHistorical),
@@ -1300,7 +1304,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
               change(() => {
                 lastTrustedQuoteLinesRef.current = null
                 giftContextsRef.current = new Map()
-                setCustomer(selected); setItems([]); setManual(blankTerms); setGiftDetails([])
+                setCustomer(selected); setHeader(previous => ({ ...previous, salesperson: selected?.salesperson ?? '' }));
+                setItems([]); setManual(blankTerms); setGiftDetails([])
               })
               setShippingReload(value => value + 1)
             }} />}

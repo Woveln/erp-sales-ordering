@@ -100,7 +100,7 @@ func TestShippingDirectSelectedAddressVerifiedAndIdempotent(t *testing.T) {
 		t.Fatalf("expected one contract add, got %d", len(added))
 	}
 	sent := added[0]
-	if sent["DeliveryWay"] != "送货" || sent["SeleManName"] != "sales" {
+	if sent["DeliveryWay"] != "送货" || sent["SeleManName"] != nil {
 		t.Fatalf("unexpected contract header: %#v", sent)
 	}
 	for _, key := range []string{"DeliveryAddress", "DeliveryRecipient", "DeliveryPhone"} {

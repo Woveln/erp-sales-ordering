@@ -381,7 +381,7 @@ func (service *catalogService) search(writer http.ResponseWriter, req *http.Requ
 	switch kind {
 	case "customers":
 		for _, row := range snapshot.customers {
-			choice := Object{"id": catalogText(row["id"]), "label": row["name"], "address": row["address"]}
+			choice := Object{"id": catalogText(row["id"]), "label": row["name"], "address": row["address"], "salesperson": Str(row["salesperson"])}
 			parts := []string{}
 			for _, key := range []string{"code", "category"} {
 				if text := Str(row[key]); text != "" {

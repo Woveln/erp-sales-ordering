@@ -20,6 +20,7 @@ const stackScript = join(repo, 'mock/e2e-stack.mjs')
 // 设置 MOCK_TEST_REQUIRE_BRIDGE=1 时改为强制模式：环境起不来直接失败并打印排查提示（不跳过），
 // 供 scripts/ci.sh 在本地强制跑通三层 e2e 使用。
 const requireBridge = process.env.MOCK_TEST_REQUIRE_BRIDGE === '1'
+const dropFirstContractResponse = process.env.MOCK_TEST_DROP_FIRST_CONTRACT_RESPONSE === '1'
 const bridgeBin = process.env.MOCK_TEST_BRIDGE_BIN ||
   join(repo, '..', 'zhibang-bridge', 'target', 'debug', process.platform === 'win32' ? 'zhibang-bridge.exe' : 'zhibang-bridge')
 
@@ -46,7 +47,7 @@ const env = {
 let stackSkip = ''
 if (!env.sales) {
   const dataDir = mkdtempSync(join(tmpdir(), 'sales-e2e-'))
-  const started = spawnSync(process.execPath, [stackScript, 'start', '--data-dir', dataDir, '--drop-first-contract-response'], {
+  const started = spawnSync(process.execPath, [stackScript, 'start', '--data-dir', dataDir], {
     cwd: repo, encoding: 'utf8',
   })
   if (started.status === 0) {
@@ -288,6 +289,8 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   await api(draftPath + '/actions', 'cancel')
 
   const createOrder = async (quantity = 10) => {
+    const customerProfile = (await api('/customers?customer_id=1'))[0]
+    assert.equal(customerProfile.salesperson, '客户销售员甲')
     const input = { request_id: randomUUID(), customer_id: 1,
       header: { invoice_type: '模拟业务票据', invoice_tax_rate: 13 }, items: [{ product_id: 1, quantity }],
       remark: '写入联调 "报价" \\ 核对',
@@ -296,26 +299,81 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
     assert.equal(quote.total_cents, 9200 * quantity)
     assert.equal(quote.rebate_cents, 184 * quantity)
     assert.equal(quote.lines[1]?.quantity, quantity === 10 ? 2 : undefined)
-    const { order } = await api('/orders', { ...input, expected: quote })
+    const { order, snapshot } = await api('/orders', { ...input, expected: quote })
+    assert.equal(snapshot.header.salesperson, '客户销售员甲')
+    assert.equal(order.created_by, 'mock')
     const root = '/orders/' + order.id
     assert.equal((await http(sales, '/api' + root + '/contract-submit', {}, browser)).status, 409)
     return { root, id: order.id, number: order.number, input }
   }
 
   const lost = await createOrder(10)
+  const countersBeforeLost = (await ok(mock, '/__test/counters')).body
+  if (!dropFirstContractResponse) await ok(mock, '/__test/drop-next-add?on=1')
   const firstSubmission = await http(sales, '/api' + lost.root + '/actions', 'approve', browser)
+  const lostApprovalStatus = firstSubmission.status
   assert.equal(firstSubmission.status, 409, JSON.stringify(firstSubmission.body))
   const uncertain = await api(lost.root)
   assert.equal(uncertain.order.state, 'pending')
   assert.equal(uncertain.order.contract_submitted, true)
   assert.equal(uncertain.events.some(event => event.action === 'approved'), false)
+  const lostLedger = (await ok(mock, '/__test/contract-claim?order_id=' + lost.id)).body
+  assert.equal(lostLedger.stage, 'conflict')
+  assert.equal(lostLedger.conflict_reason, 'add_unconfirmed')
+  assert.equal(lostLedger.add_outcome_state, 'uncertain')
+  assert.equal(lostLedger.add_transport_outcome, 'bridge_error')
+  assert.equal(lostLedger.add_http_status, 502)
+  assert.equal(lostLedger.add_outcome_class, 'add_unconfirmed')
+  assert.equal(lostLedger.confirmed_ord, '')
+  assert.equal(lostLedger.observed_ord, '')
+  assert.equal(lostLedger.detail_attempt, 0)
+  const lostWrites = (await ok(mock, '/__test/contract-ledger?order_id=' + lost.id)).body
+  assert.deepEqual(lostWrites.writes.map(write => [write.kind, write.state]), [['add', 'claimed']])
+  assert.equal(lostWrites.writes[0].http_status, 0)
+  assert.equal(lostWrites.claim.stage, 'conflict')
+  assert.equal(lostWrites.claim.conflict_reason, 'add_unconfirmed')
+  assert.equal(lostWrites.claim.confirmed_ord, '')
+  assert.equal(lostWrites.claim.observed_ord, '')
+  assert.equal(lostWrites.linked, undefined)
+  assert.deepEqual(lostWrites.outcomes.map(outcome => [outcome.kind, outcome.state, outcome.http_status]),
+    [['add', 'uncertain', 502]])
+  assert.deepEqual(lostWrites.events, [])
+  assert.equal(lostApprovalStatus, 409)
+  const countersAfterLost = (await ok(mock, '/__test/counters')).body
+  assert.equal(countersAfterLost.addCount - countersBeforeLost.addCount, 1)
+  assert.equal(countersAfterLost.detailFieldsWriteCount - countersBeforeLost.detailFieldsWriteCount, 0)
   assert.equal((await http(sales, '/api' + lost.root + '/actions', 'return', browser)).status, 409)
   assert.equal((await http(sales, '/api' + lost.root + '/actions', 'cancel', browser)).status, 409)
   assert.equal((await http(sales, '/api' + lost.root, undefined, browser, 'DELETE')).status, 409)
   assert.equal((await http(sales, '/api' + lost.root + '/actions', 'approve', browser)).status, 409)
+  assert.equal((await http(sales, '/api' + lost.root + '/contract-submit', {}, browser)).status, 409)
+  assert.equal((await ok(mock, '/__test/counters')).body.addCount, countersAfterLost.addCount)
   const first = await createOrder(10)
   const submitPath = first.root + '/contract-submit'
   const linked = (await api(first.root + '/actions', 'approve')).order
+  const successfulLedger = (await ok(mock, '/__test/contract-ledger?order_id=' + first.id)).body
+  assert.deepEqual(successfulLedger.writes.map(write => [write.kind, write.state]), [
+    ['add', 'claimed'], ['detail_post', 'claimed'],
+  ])
+  assert.equal(successfulLedger.claim.stage, 'confirmed')
+  assert.equal(successfulLedger.claim.confirmed_ord, linked.zhibang_id)
+  assert.equal(successfulLedger.claim.observed_ord, linked.zhibang_id)
+  assert.equal(successfulLedger.linked.zhibang_id, linked.zhibang_id)
+  assert.deepEqual(successfulLedger.outcomes.map(outcome => [outcome.kind, outcome.state, outcome.http_status]), [
+    ['add', 'returned', 200], ['detail_post', 'returned', 200],
+  ])
+  assert.deepEqual(successfulLedger.events.map(event => event.action), ['approved'])
+  const flow = (await ok(mock, '/__test/contract-flow?number=' + encodeURIComponent(first.number))).body.flow
+  const firstDetail = flow.findIndex(entry => entry.step === 'detail')
+  const patchPage = flow.findIndex(entry => entry.step === 'patch-page')
+  const patchRequest = flow.findIndex(entry => entry.step === 'patch')
+  const postPatchDetail = flow.findIndex((entry, index) => index > patchRequest && entry.step === 'detail')
+  assert.equal(flow[0].step, 'add')
+  assert.equal(flow[0].status, 200)
+  assert(firstDetail > 0 && patchPage > firstDetail && patchRequest > patchPage && postPatchDetail > patchRequest, JSON.stringify(flow))
+  assert.equal(flow[patchPage].status, 200)
+  assert.equal(flow[patchRequest].status, 200)
+  assert(flow.filter(entry => entry.step === 'detail').every(entry => entry.status === 200))
   assert.equal(linked.state, 'approved')
   assert.equal(linked.zhibang_number, first.number)
   assert.ok(linked.zhibang_id)
@@ -323,6 +381,9 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert.equal((await api(submitPath, {})).order.zhibang_id, linked.zhibang_id)
   assert.equal((await api(first.root + '/actions', 'approve')).order.zhibang_id, linked.zhibang_id)
   assert.equal((await api(first.root)).events.filter(event => event.action === 'approved').length, 1)
+  const successfulAdd = (await ok(mock, '/__test/last-contract-add')).body.body
+  assert.equal(successfulAdd.SalesPersonName, '客户销售员甲')
+  assert.notEqual(successfulAdd.SalesPersonName, 'mock')
 
   const { contract: firstContract } = await api(first.root + '/contract-preview')
   {
@@ -342,6 +403,8 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   ] })
   const tokenHeader = { 'ZBAPI-Token': header.session }
   const { body: { Data: detail } } = await ok(mock, paths.contractDetail, { ord: linked.zhibang_id }, tokenHeader)
+  assert.equal(detail.SeleManName, '客户销售员甲')
+  assert.equal(detail.CateName, '客户销售员甲')
   assert.equal(detail.Money1, 920)
   assert.equal(detail.Extras, undefined)
   assert.equal(detail.Intro4, '苏州模拟收货点')
@@ -475,6 +538,8 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert(audit.some(row => row.event === 'order.result' && row.data.operation === 'create' &&
     row.data.order_id === first.id && row.data.order_number === first.number))
   const progress = id => audit.filter(row => row.event === "contract.progress" && row.data.order_id === id).map(row => row.data.stage)
+  assert.deepEqual(progress(first.id).filter(stage => ['add', 'patch', 'attach'].includes(stage)), ['add', 'patch', 'attach'])
+  assert.deepEqual(progress(lost.id).filter(stage => ['add', 'patch', 'attach'].includes(stage)), ['add'])
   assert(progress(first.id).includes("attach"))
   assert(!progress(wrong.id).includes("add"))
   assert.deepEqual(progress(tampered.id).filter(stage => ["add", "patch", "attach"].includes(stage)), ["add"])
@@ -553,6 +618,10 @@ test('customer price, admin member access and normalized fulfillment through HTT
   assert.equal(quote.lines[1].policy, null)
   const { order } = await get(customer, '/orders', { ...input, expected: quote })
   assert.equal(order.created_by, undefined)
+  const storedDetail = await get(admin, '/orders/' + order.id)
+  const storedOrder = storedDetail.order
+  assert.equal(storedOrder.created_by, 'customer')
+  assert.equal(storedDetail.snapshot.header.salesperson, '客户销售员甲')
   const root = '/orders/' + order.id
   const otherInput = { ...input, request_id: randomUUID(), customer_id: 2, order_number: 'MOCK-FULFILLMENT-9003' }
   const otherQuote = await get(other, '/quote', otherInput)
@@ -568,11 +637,16 @@ test('customer price, admin member access and normalized fulfillment through HTT
   assert.equal((await get(reviewer, '/orders')).find(row => row.order.id === order.id).can_review, true)
   assert.equal((await call(admin, root + '/actions', 'approve')).status, 403)
   assert.equal((await get(admin, root)).order.state, 'pending')
-  await get(reviewer, root + '/actions', 'approve')
+  const approval = await call(reviewer, root + '/actions', 'approve')
+  assert.equal(approval.status, 200, JSON.stringify(approval.body))
   const reviewed = await get(admin, root)
   assert.equal(reviewed.order.source, 'customer')
   assert.equal(reviewed.order.created_by, 'customer')
+  assert.equal(reviewed.order.state, 'approved')
+  assert.equal(reviewed.snapshot.header.salesperson, '客户销售员甲')
   assert.equal(reviewed.events[0].actor, 'mock')
+  const contractAdd = (await ok(mock, '/__test/last-contract-add')).body.body
+  assert.equal(contractAdd.SalesPersonName, '客户销售员甲')
   assert.equal((await get(reviewer, '/orders?operator=customer&customer_id=1')).length, 1)
   assert.equal((await get(reviewer, '/orders/export?operator=customer&customer_id=1')).subarray(0, 2).toString(), 'PK')
 
