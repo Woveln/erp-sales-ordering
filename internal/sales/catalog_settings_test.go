@@ -120,3 +120,56 @@ func TestCatalogPriceMirrorOrderingPaginationAndRefresh(test *testing.T) {
 		test.Fatal(message)
 	}
 }
+
+func TestCatalogPriceMirrorProtectionBoundaries(t *testing.T) {
+	for _, count := range []int{300, 301, 336, 1000, 1001} {
+		count := count
+		t.Run(fmt.Sprintf("schemes_%d", count), func(t *testing.T) {
+			service := catalogFixtureHTTP(t, func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/v1/price-schemes" {
+					parts := make([]string, count)
+					for i := range parts {
+						id := i + 1
+						parts[i] = fmt.Sprintf("{\"id\":%d,\"title\":\"方案%d\"}", id, id)
+					}
+					fmt.Fprintf(w, "{\"ok\":true,\"refreshed_at\":\"镜像\",\"schemes\":[%s]}", strings.Join(parts, ","))
+					return
+				}
+				var id int
+				if _, err := fmt.Sscanf(req.URL.Path, "/v1/price-schemes/%d", &id); err != nil {
+					t.Fatalf("unexpected path %s", req.URL.Path)
+				}
+				fmt.Fprintf(w, "{\"ok\":true,\"scheme\":{\"id\":%d,\"title\":\"方案%d\",\"items\":[{\"product_id\":%d,\"product_name\":\"商品\",\"price\":\"1.00\",\"unit_id\":7}],\"customers\":[{\"customer_id\":1,\"customer_name\":\"客户\"}]}}", id, id, id)
+			})
+			routes := Routes{}
+			if err := RegisterCatalog(service.app, routes); err != nil {
+				t.Fatal(err)
+			}
+			status := 200
+			if count > maxCatalogSchemes {
+				status = 400
+			}
+			body := catalogHTTP(t, routes, Identity{}, "GET", "/api/price-schemes?page=1&page_size=200", "", status)
+			if count > maxCatalogSchemes {
+				if !strings.Contains(body.(string), "超过查询上限 1000") {
+					t.Fatalf("body=%v", body)
+				}
+				return
+			}
+			page := Obj(body)
+			if Int(page["total"]) != int64(count) {
+				t.Fatalf("count=%d page=%v", count, page)
+			}
+			last := Obj(catalogHTTP(t, routes, Identity{}, "GET", fmt.Sprintf("/api/price-schemes?page=%d&page_size=200", (count+199)/200), "", 200))
+			rows := Objects(last["rows"])
+			if len(rows) == 0 || Int(rows[len(rows)-1]["scheme_id"]) != int64(count) {
+				t.Fatalf("count=%d last=%v", count, last)
+			}
+			found := Obj(catalogHTTP(t, routes, Identity{}, "GET", fmt.Sprintf("/api/price-schemes?query=方案%d", count), "", 200))
+			foundRows := Objects(found["rows"])
+			if Int(found["total"]) != 1 || len(foundRows) != 1 || Int(foundRows[0]["scheme_id"]) != int64(count) {
+				t.Fatalf("count=%d search=%v", count, found)
+			}
+		})
+	}
+}
