@@ -170,6 +170,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   let lastContractAdd = null
   let lastDetailSave = null
   let beforeSave = null
+  const contractFlow = new Map()
   let pendingDetail = null
   // 累计请求计数：最后一次报文/行数会掩盖重复调用，负例用例必须对计数做差。
   const counters = { addCount: 0, detailFieldsWriteCount: 0, detailReadCount: 0 }
@@ -407,9 +408,21 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       })),
       itemCount: items.length,
     }
+    if (path === paths.contractAdd) {
+      const number = compact(body.HTId)
+      contractFlow.set(number, [{ step: 'add', status: null }])
+      request = { ...request, number }
+    }
     if (path === paths.contractDetail) {
       request = { id: integer(body.ord) }
       counters.detailReadCount += 1
+      const contract = [...contracts.values()].find(item => item.id === integer(body.ord))
+      if (contract) contractFlow.get(contract.number)?.push({ step: 'detail', status: null, id: contract.id })
+    }
+    if (path === paths.contractList) {
+      const number = compact(filters.get('htbh'))
+      if (number && contractFlow.has(number) && filters.get('pagesize') === '1') contractFlow.get(number).push({ step: 'list', status: null })
+      request = { number }
     }
     if (path === paths.webLogin) {
       request = { msgid: body.__msgid, user: body.usname, keys: Object.keys(body).length }
@@ -418,6 +431,13 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       request = { datatype: filters.get('datatype'), ord: integer(filters.get('ord')) }
     }
     function reply(status, output, extra = {}) {
+      const number = request?.number ?? [...contracts.values()].find(item => item.id === request?.id)?.number
+      if (number) {
+        const flow = contractFlow.get(number)
+        const pending = flow?.findLast(entry => entry.status === null &&
+          (entry.step !== 'detail' || entry.id === request?.id))
+        if (pending) pending.status = status
+      }
       const response = { status, body: output, ...extra }
       log(JSON.stringify({
         time: new Date().toISOString(), method, path, status,
@@ -481,8 +501,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       const ord = integer(query.get('ord'))
       const contract = [...contracts.values()].find(item => item.id === ord)
       if (!contract) return reply(404, { Msg: 'Mock contract not found' })
+      request = { id: contract.id }
       if (method === 'GET') {
         if (query.get('view') !== 'Modify') return rawReply('<html>不支持的合同页面</html>')
+        contractFlow.get(contract.number)?.push({ step: 'patch-page', status: null, id: contract.id })
         const timestamp = 'ZB' + Date.now() + 'S0089'
         saveTimestamps.set(contract.id, timestamp)
         return rawReply(legacyPage(contract, timestamp))
@@ -497,6 +519,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
         return rawReply('<ajaxscript>(app||parent.app).PopMessage("无法保存，系统检测到重复提交。")</ajaxscript>')
       }
       counters.detailFieldsWriteCount += 1
+      contractFlow.get(contract.number)?.push({ step: 'patch', status: null, id: contract.id })
       beforeSave = structuredClone(detailData(contract))
       lastDetailSave = legacyContractList(body).map(row => ({ id: row.id, ...Object.fromEntries(Object.entries(row).filter(([k]) => k.startsWith('sysIcus'))) }))
       for (const row of legacyContractList(body)) {
@@ -696,6 +719,7 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   }
   // e2e 测试钩子：返回最后一次 contract/add 收到的原始报文。
   handle.lastContractAdd = () => lastContractAdd
+  handle.contractFlow = number => contractFlow.get(String(number)) ?? []
   handle.beforeSave = () => beforeSave
   handle.lastDetailSave = () => lastDetailSave
   // e2e 测试钩子：预置后续新增合同的服务端人工明细列值（如人工 4637），
@@ -785,6 +809,12 @@ function serve() {
       res.end(JSON.stringify({ body: mock.lastContractAdd() }))
       return
     }
+    if (req.method === 'GET' && url.pathname === '/__test/contract-flow') {
+      const number = url.searchParams.get('number') ?? ''
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ flow: mock.contractFlow(number).map(({ step, status }) => ({ step, status })) }))
+      return
+    }
     // e2e 测试钩子：切换合同新增页失败模式（无 PageInitParams），用于 Bridge 502
     // 与开单侧降级用例；GET 不带 on 时只读当前状态。
     if (req.method === 'GET' && url.pathname === '/__test/last-detail-save') {
@@ -816,7 +846,7 @@ function serve() {
       }
       const db = new DatabaseSync(dbPath, { readOnly: true })
       try {
-        const row = db.prepare(`SELECT c.stage,c.add_evidence,c.confirmed_ord,c.observed_ord,c.detail_attempt,c.sticky,
+        const row = db.prepare(`SELECT c.stage,c.conflict_reason,c.add_evidence,c.confirmed_ord,c.observed_ord,c.detail_attempt,c.sticky,
           json_extract(h.detail_json,'$.Outcome.state') AS add_outcome_state,
           json_extract(h.detail_json,'$.Outcome.transport_outcome') AS add_transport_outcome,
           json_extract(h.detail_json,'$.Outcome.http_status') AS add_http_status,
@@ -827,6 +857,31 @@ function serve() {
           WHERE c.order_id=? ORDER BY h.revision DESC LIMIT 1`).get(orderId)
         res.writeHead(row ? 200 : 404, { 'Content-Type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify(row ?? { error: 'claim not found' }))
+      } finally { db.close() }
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/__test/contract-ledger') {
+      const orderId = url.searchParams.get('order_id') ?? ''
+      const dbPath = process.env.MOCK_TEST_SALES_DB_PATH
+      if (!dbPath || !orderId) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ error: 'order_id and isolated sales DB are required' }))
+        return
+      }
+      const db = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        const writes = db.prepare(`SELECT kind,attempt,state,http_status,transport_outcome FROM contract_write_ledger
+          WHERE order_id=? ORDER BY CASE kind WHEN 'add' THEN 1 WHEN 'detail_post' THEN 2 ELSE 3 END,attempt`).all(orderId)
+        const outcomes = db.prepare(`SELECT json_extract(detail_json,'$.Kind') AS kind,
+          json_extract(detail_json,'$.Outcome.state') AS state,
+          json_extract(detail_json,'$.Outcome.http_status') AS http_status
+          FROM contract_claim_history WHERE order_id=? AND reason='outcome'
+          ORDER BY revision`).all(orderId)
+        const events = db.prepare(`SELECT action FROM order_events WHERE order_id=? AND action IN ('approved','returned') ORDER BY id`).all(orderId)
+        const claim = db.prepare('SELECT stage,confirmed_ord,observed_ord,conflict_reason FROM contract_claims WHERE order_id=?').get(orderId)
+        const linked = db.prepare('SELECT zhibang_id FROM contract_exports WHERE order_id=?').get(orderId)
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ writes, outcomes, events, claim, linked }))
       } finally { db.close() }
       return
     }

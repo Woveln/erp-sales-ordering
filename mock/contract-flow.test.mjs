@@ -311,6 +311,7 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   const countersBeforeLost = (await ok(mock, '/__test/counters')).body
   if (!dropFirstContractResponse) await ok(mock, '/__test/drop-next-add?on=1')
   const firstSubmission = await http(sales, '/api' + lost.root + '/actions', 'approve', browser)
+  const lostApprovalStatus = firstSubmission.status
   assert.equal(firstSubmission.status, 409, JSON.stringify(firstSubmission.body))
   const uncertain = await api(lost.root)
   assert.equal(uncertain.order.state, 'pending')
@@ -318,6 +319,7 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert.equal(uncertain.events.some(event => event.action === 'approved'), false)
   const lostLedger = (await ok(mock, '/__test/contract-claim?order_id=' + lost.id)).body
   assert.equal(lostLedger.stage, 'conflict')
+  assert.equal(lostLedger.conflict_reason, 'add_unconfirmed')
   assert.equal(lostLedger.add_outcome_state, 'uncertain')
   assert.equal(lostLedger.add_transport_outcome, 'bridge_error')
   assert.equal(lostLedger.add_http_status, 502)
@@ -325,6 +327,18 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert.equal(lostLedger.confirmed_ord, '')
   assert.equal(lostLedger.observed_ord, '')
   assert.equal(lostLedger.detail_attempt, 0)
+  const lostWrites = (await ok(mock, '/__test/contract-ledger?order_id=' + lost.id)).body
+  assert.deepEqual(lostWrites.writes.map(write => [write.kind, write.state]), [['add', 'claimed']])
+  assert.equal(lostWrites.writes[0].http_status, 0)
+  assert.equal(lostWrites.claim.stage, 'conflict')
+  assert.equal(lostWrites.claim.conflict_reason, 'add_unconfirmed')
+  assert.equal(lostWrites.claim.confirmed_ord, '')
+  assert.equal(lostWrites.claim.observed_ord, '')
+  assert.equal(lostWrites.linked, undefined)
+  assert.deepEqual(lostWrites.outcomes.map(outcome => [outcome.kind, outcome.state, outcome.http_status]),
+    [['add', 'uncertain', 502]])
+  assert.deepEqual(lostWrites.events, [])
+  assert.equal(lostApprovalStatus, 409)
   const countersAfterLost = (await ok(mock, '/__test/counters')).body
   assert.equal(countersAfterLost.addCount - countersBeforeLost.addCount, 1)
   assert.equal(countersAfterLost.detailFieldsWriteCount - countersBeforeLost.detailFieldsWriteCount, 0)
@@ -337,6 +351,29 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   const first = await createOrder(10)
   const submitPath = first.root + '/contract-submit'
   const linked = (await api(first.root + '/actions', 'approve')).order
+  const successfulLedger = (await ok(mock, '/__test/contract-ledger?order_id=' + first.id)).body
+  assert.deepEqual(successfulLedger.writes.map(write => [write.kind, write.state]), [
+    ['add', 'claimed'], ['detail_post', 'claimed'],
+  ])
+  assert.equal(successfulLedger.claim.stage, 'confirmed')
+  assert.equal(successfulLedger.claim.confirmed_ord, linked.zhibang_id)
+  assert.equal(successfulLedger.claim.observed_ord, linked.zhibang_id)
+  assert.equal(successfulLedger.linked.zhibang_id, linked.zhibang_id)
+  assert.deepEqual(successfulLedger.outcomes.map(outcome => [outcome.kind, outcome.state, outcome.http_status]), [
+    ['add', 'returned', 200], ['detail_post', 'returned', 200],
+  ])
+  assert.deepEqual(successfulLedger.events.map(event => event.action), ['approved'])
+  const flow = (await ok(mock, '/__test/contract-flow?number=' + encodeURIComponent(first.number))).body.flow
+  const firstDetail = flow.findIndex(entry => entry.step === 'detail')
+  const patchPage = flow.findIndex(entry => entry.step === 'patch-page')
+  const patchRequest = flow.findIndex(entry => entry.step === 'patch')
+  const postPatchDetail = flow.findIndex((entry, index) => index > patchRequest && entry.step === 'detail')
+  assert.equal(flow[0].step, 'add')
+  assert.equal(flow[0].status, 200)
+  assert(firstDetail > 0 && patchPage > firstDetail && patchRequest > patchPage && postPatchDetail > patchRequest, JSON.stringify(flow))
+  assert.equal(flow[patchPage].status, 200)
+  assert.equal(flow[patchRequest].status, 200)
+  assert(flow.filter(entry => entry.step === 'detail').every(entry => entry.status === 200))
   assert.equal(linked.state, 'approved')
   assert.equal(linked.zhibang_number, first.number)
   assert.ok(linked.zhibang_id)
@@ -501,6 +538,8 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   assert(audit.some(row => row.event === 'order.result' && row.data.operation === 'create' &&
     row.data.order_id === first.id && row.data.order_number === first.number))
   const progress = id => audit.filter(row => row.event === "contract.progress" && row.data.order_id === id).map(row => row.data.stage)
+  assert.deepEqual(progress(first.id).filter(stage => ['add', 'patch', 'attach'].includes(stage)), ['add', 'patch', 'attach'])
+  assert.deepEqual(progress(lost.id).filter(stage => ['add', 'patch', 'attach'].includes(stage)), ['add'])
   assert(progress(first.id).includes("attach"))
   assert(!progress(wrong.id).includes("add"))
   assert.deepEqual(progress(tampered.id).filter(stage => ["add", "patch", "attach"].includes(stage)), ["add"])
