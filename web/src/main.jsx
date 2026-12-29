@@ -26,7 +26,7 @@ import { OrderSnapshotLines } from './order-snapshot-lines.jsx'
 import { ContractPreviewTable } from './contract-preview-table.jsx'
 import { snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orders-inline.js'
 import { OrderEntryHelp } from './order-entry-help.jsx'
-import { isValidOrderDate } from './order-date.js'
+import { automaticDateAfterSync, isValidOrderDate, orderDateSubmitState } from './order-date.js'
 import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
 import { buildSalesLineCandidate, businessTypeOptionsState, DEFAULT_GIFT_BUSINESS_TYPE,
@@ -351,6 +351,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [draftSaved, setDraftSaved] = useState('')
   const [requestId, setRequestId] = useState(() => newId())
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
+  const submitAttemptRef = useRef(false)
   const [error, setError] = useState('')
   const [submitNotice, setSubmitNotice] = useState('')
   const [shippingSubmitBlock, setShippingSubmitBlock] = useState('')
@@ -397,9 +399,11 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   // 自动模式使用北京时间当日，跨日或页面重新聚焦时更新并触发试算。
   useEffect(() => {
     const syncDate = () => {
-      if (dateMode !== 'automatic') return
-      const date = todayDate()
-      setHeader(previous => previous.date === date ? previous : { ...previous, date })
+      const today = todayDate()
+      setHeader(previous => {
+        const date = automaticDateAfterSync({ date: previous.date, mode: dateMode, busy: busyRef.current, today })
+        return previous.date === date ? previous : { ...previous, date }
+      })
     }
     syncDate()
     const timer = window.setInterval(syncDate, 30000)
@@ -855,7 +859,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const currentGiftContext = giftContextKey({ customerId: currentCustomer?.id ?? customerId, items })
   const rememberedGifts = rememberedGiftCount({ lastGiftCount, lastGiftContext, currentGiftContext })
   const needsGiftAssignment = canReadStaffOptions && quoteReady && hasGiftAssignmentConflict(quote.lines)
-  const submitReason = returnedPrivilegeReason || freightError || outboundError || (busy ? '正在处理，请稍候' : shippingBlockReason) || submitBlockReason({
+  const submitReason = dateError || returnedPrivilegeReason || freightError || outboundError || (busy ? '正在处理，请稍候' : shippingBlockReason) || submitBlockReason({
     quoteReady, quoteStatus, unpricedCount, unplacedCount: unplacedLineErrors.length,
     invoiceReady, busy, loadingProfile,
     needsLogistics: !!logisticsBlockReason, logisticsReason: logisticsState.hint,
@@ -1099,13 +1103,26 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     })
   }
   async function submitOrder() {
-    if (dateError) { setError(dateError); return }
+    if (submitAttemptRef.current || busyRef.current) return
+    const dateState = orderDateSubmitState({ date: header.date, mode: dateMode, today: todayDate() })
+    if (dateState === 'invalid') { setError('请选择有效的开单日期（YYYY-MM-DD）'); return }
+    if (dateState === 'refresh') {
+      const nextDate = todayDate()
+      setHeader(previous => ({ ...previous, date: nextDate }))
+      setQuote(null)
+      setQuoteResultKey('')
+      setQuoteStatus('waiting')
+      setError('已进入新的开单日期，正在重新试算，请稍后提交')
+      return
+    }
     if (returnedPrivilegeReason || discount.error || freightError || outboundError) {
       setError(returnedPrivilegeReason || discount.error || freightError || outboundError)
       return
     }
     if (shippingBlockReason) { setError(shippingBlockReason); return }
     if (oldDraftAddress && !window.confirm(draftAddressWarning + '确认无地址提交？')) return
+    submitAttemptRef.current = true
+    busyRef.current = true
     setBusy(true)
     setError('')
     setSubmitNotice('')
@@ -1213,11 +1230,24 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       setQuoteStatus('error')
       applyLineErrors(err)
     }
-    finally { setBusy(false) }
+    finally {
+      submitAttemptRef.current = false
+      busyRef.current = false
+      setBusy(false)
+      if (dateMode === 'automatic') {
+        const today = todayDate()
+        setHeader(previous => {
+          const date = automaticDateAfterSync({ date: previous.date, mode: dateMode, busy: false, today })
+          return previous.date === date ? previous : { ...previous, date }
+        })
+      }
+    }
   }
   async function saveDraft() {
+    if (busyRef.current) return
     if (oldDraftAddress && !window.confirm(draftAddressWarning + '确认清除并保存？')) return
     if (discount.error || freightError || outboundError) { setError(discount.error || freightError || outboundError); return }
+    busyRef.current = true
     setBusy(true)
     setError('')
     setDraftSaved('')
@@ -1254,7 +1284,17 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       // 草稿被其它窗口改过：保留当前输入，同时刷新箱内列表、提示重新打开。
       if (err?.status === 409 || /草稿已变化/.test(err?.message ?? '')) onDraftChanged?.()
     }
-    finally { setBusy(false) }
+    finally {
+      busyRef.current = false
+      setBusy(false)
+      if (dateMode === 'automatic') {
+        const today = todayDate()
+        setHeader(previous => {
+          const date = automaticDateAfterSync({ date: previous.date, mode: dateMode, busy: false, today })
+          return previous.date === date ? previous : { ...previous, date }
+        })
+      }
+    }
   }
   function updateLine(rowKey, rawPatch) {
     // 业务类型改成「赠送」行内就地更新：该行仍留在 items[]，后端按赠送处理，

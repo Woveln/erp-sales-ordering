@@ -331,6 +331,7 @@ function createContractServer() {
   let giftBusinessType = '赠送'
   let businessTypeOptions = ['正常', '赠送', '促销', '样品']
   let heldQuoteQueue = []
+  let heldSubmitQueue = []
   let nextOrderId = 100
   const ordersByRequestId = new Map()
   const orderViews = new Map()
@@ -668,6 +669,7 @@ function createContractServer() {
       return send(200, PRODUCTS[productId] ? [PRODUCTS[productId]] : Object.values(PRODUCTS))
     }
     if (req.method === 'POST' && url.pathname === '/api/quote') {
+      if (jsonBody?.header?.date === '') return send(400, { error: '开单日期格式须为 YYYY-MM-DD' })
       const result = calculate(jsonBody, { isSubmit: false })
       if (heldQuoteQueue.length > 0) {
         const gate = heldQuoteQueue.shift()
@@ -707,6 +709,11 @@ function createContractServer() {
       return send(200, stored)
     }
     if (req.method === 'POST' && url.pathname === '/api/orders') {
+      if (heldSubmitQueue.length > 0) {
+        const gate = heldSubmitQueue.shift()
+        gate.markArrived(jsonBody)
+        await gate.waitRelease
+      }
       if (injectSubmit409Once) {
         injectSubmit409Once = false
         return send(409, { error: STALE_GIFT_409_MSG })
@@ -807,6 +814,14 @@ function createContractServer() {
       })
       return { arrived, release }
     },
+    holdNextSubmit() {
+      let resolveArrived
+      let release
+      const arrived = new Promise(resolve => { resolveArrived = resolve })
+      const waitRelease = new Promise(resolve => { release = resolve })
+      heldSubmitQueue.push({ markArrived: resolveArrived, waitRelease })
+      return { arrived, release }
+    },
     inject409Once() { injectSubmit409Once = true },
     clearLog() { log.length = 0 },
   }
@@ -814,8 +829,12 @@ function createContractServer() {
 
 let contractServer = null
 let baseUrl = ''
+let controlledBeijingDate = ''
+let intervalCallbacks = []
+let windowListeners = new Map()
 const originalFetch = globalThis.fetch
 const originalWindow = globalThis.window
+const originalDateTimeFormat = Intl.DateTimeFormat
 
 before(async () => {
   rmSync(outdir, { recursive: true, force: true })
@@ -848,17 +867,23 @@ before(async () => {
   const address = contractServer.server.address()
   baseUrl = `http://127.0.0.1:${address.port}`
 
+  Intl.DateTimeFormat = class extends originalDateTimeFormat {
+    constructor(locale, options) {
+      super(locale, options)
+      this.dateOptions = options
+    }
+    format(value) {
+      if (controlledBeijingDate && this.dateOptions?.timeZone === 'Asia/Shanghai' && this.dateOptions?.day) return controlledBeijingDate
+      return super.format(value)
+    }
+  }
   globalThis.window = {
     setTimeout: (fn, ms, ...args) => globalThis.setTimeout(fn, ms > 30 ? 25 : ms, ...args),
     clearTimeout: id => globalThis.clearTimeout(id),
-    setInterval: (fn, ms, ...args) => {
-      const timer = globalThis.setInterval(fn, ms, ...args)
-      timer.unref?.()
-      return timer
-    },
-    clearInterval: id => globalThis.clearInterval(id),
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    setInterval: fn => { intervalCallbacks.push(fn); return intervalCallbacks.length },
+    clearInterval: id => { intervalCallbacks[id - 1] = null },
+    addEventListener: (name, fn) => windowListeners.set(name, fn),
+    removeEventListener: name => windowListeners.delete(name),
     confirm: () => true,
   }
   globalThis.fetch = (input, init) => {
@@ -869,10 +894,153 @@ before(async () => {
 
 after(async () => {
   globalThis.fetch = originalFetch
+  Intl.DateTimeFormat = originalDateTimeFormat
+  controlledBeijingDate = ''
+  intervalCallbacks = []
+  windowListeners.clear()
   if (originalWindow === undefined) delete globalThis.window
   else globalThis.window = originalWindow
   if (contractServer) await new Promise(resolve => contractServer.server.close(resolve))
   rmSync(outdir, { recursive: true, force: true })
+})
+
+test('开单日期无效时禁用提交并守住键盘/退回入口，恢复有效日期重新试算', async () => {
+  contractServer.setRole('customer')
+  contractServer.clearLog()
+  let saved = null
+  const returned = {
+    order: { id: 81, number: 'SO-RET-081', customer_id: 1, return_revision: 1, remark: '' },
+    snapshot: { customer_name: '禾川商贸（模拟）', header: baseHeader(), lines: [
+      { row_key: 'returned-line', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10,
+        unit: '箱', quantity: 2, price_cents: 1000, business_type: '正常' },
+    ], address: '', delivery_method: 'pickup', total_cents: 2000, freight_cents: 0 },
+  }
+  contractServer.setOrderView(81, returned)
+  const editor = mountEditor({ returned, canDraft: false, canManual: false, canReadStaffOptions: false,
+    username: 'customer', onSaved: value => { saved = value } })
+  try {
+    await editor.waitFor(() => !editor.findButton(/重新提交审核/)[0]?.props.disabled)
+    const quotesBeforeInvalid = contractServer.log.filter(entry => entry.path === '/api/quote').length
+    const dateInput = editor.findInput('开单日期')[0]
+    dateInput.props.onChange({ target: { value: '' } })
+    await editor.flush()
+    const submit = editor.findButton(/重新提交审核/)[0]
+    assert.equal(submit.props.disabled, true)
+    assert.match(String(submit.props.title), /有效的开单日期/)
+    assert.equal(contractServer.log.filter(entry => entry.path === '/api/quote').length, quotesBeforeInvalid, 'empty date sends no quote request')
+    submit.props.onClick?.()
+    await editor.flush()
+    assert.equal(contractServer.log.filter(entry => entry.path.endsWith('/resubmit')).length, 0)
+    assert.match(editor.text(), /请选择有效的开单日期/)
+    editor.findInput('开单日期')[0].props.onChange({ target: { value: '2026-02-30' } })
+    await editor.flush()
+    assert.equal(editor.findButton(/重新提交审核/)[0].props.disabled, true, 'impossible calendar date stays blocked')
+    editor.findButton(/重新提交审核/)[0].props.onClick?.()
+    await editor.flush()
+    assert.equal(contractServer.log.filter(entry => entry.path === '/api/quote' && entry.body.header.date === '2026-02-30').length, 0)
+    assert.equal(contractServer.log.filter(entry => entry.path.endsWith('/resubmit')).length, 0)
+
+    const staleQuote = contractServer.holdNextQuote()
+    editor.findInput('开单日期')[0].props.onChange({ target: { value: '2026-12-30' } })
+    await editor.flush()
+    const staleRequest = await staleQuote.arrived
+    assert.equal(staleRequest.body.header.date, '2026-12-30')
+    editor.findInput('开单日期')[0].props.onChange({ target: { value: '' } })
+    await editor.flush()
+    staleQuote.release()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    await editor.flush()
+    assert.equal(editor.findButton(/重新提交审核/)[0].props.disabled, true, 'late quote cannot re-enable submit for an empty date')
+    assert.equal(contractServer.log.filter(entry => entry.path.endsWith('/resubmit')).length, 0)
+
+    editor.findInput('开单日期')[0].props.onChange({ target: { value: '2026-12-31' } })
+    await editor.waitFor(() => !editor.findButton(/重新提交审核/)[0]?.props.disabled)
+    assert.equal(contractServer.log.filter(entry => entry.path === '/api/quote').at(-1).body.header.date, '2026-12-31')
+    await editor.clickButton(/重新提交审核/)
+    await editor.waitFor(() => contractServer.log.some(entry => entry.path.endsWith('/resubmit')))
+    const resubmit = contractServer.log.find(entry => entry.path.endsWith('/resubmit'))
+    assert.equal(resubmit.body.input.header.date, '2026-12-31')
+  } finally {
+    editor.unmount()
+  }
+})
+
+test('自动开单跨午夜聚焦在提交期间冻结日期，提交完成后同步并重新试算', async () => {
+  contractServer.setRole('customer')
+  contractServer.clearLog()
+  controlledBeijingDate = '2026-12-29'
+  let saved = null
+  const editor = mountEditor({ repeated: {
+    order: { id: 77, number: 'SO-REPEAT-077', customer_id: 1, remark: '' },
+    snapshot: { customer_name: '禾川商贸（模拟）', header: baseHeader(), lines: [
+      { row_key: 'repeat-line', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10,
+        unit: '箱', quantity: 2, price_cents: 1000, business_type: '正常' },
+    ], address: '', delivery_method: 'pickup', total_cents: 2000, freight_cents: 0 },
+  }, canDraft: false, canManual: false, canReadStaffOptions: false,
+    username: 'customer', onSaved: value => { saved = value } })
+  try {
+    await editor.waitFor(() => !editor.findButton(/提交审核/)[0]?.props.disabled)
+    assert.equal(editor.findInput('开单日期')[0].props.value, '2026-12-29')
+    const quoteAtStart = contractServer.log.filter(entry => entry.path === '/api/quote').at(-1)
+    assert.equal(quoteAtStart.body.header.date, '2026-12-29')
+
+    const delayedSubmit = contractServer.holdNextSubmit()
+    const submitButton = editor.findButton(/提交审核/)[0]
+    submitButton.props.onClick?.()
+    const submitRequest = await delayedSubmit.arrived
+    assert.equal(submitRequest.header.date, '2026-12-29')
+    assert.equal(submitRequest.expected.header.date, '2026-12-29')
+    controlledBeijingDate = '2026-12-30'
+    intervalCallbacks.filter(Boolean).forEach(callback => callback())
+    windowListeners.get('focus')?.()
+    await editor.flush()
+    assert.equal(editor.findInput('开单日期')[0].props.value, '2026-12-29', 'interval and focus must not change in-flight date')
+    delayedSubmit.release()
+    await editor.waitFor(() => saved !== null)
+    await editor.flush()
+    assert.equal(saved.snapshot.header.date, '2026-12-29')
+    assert.equal(editor.findInput('开单日期')[0].props.value, '2026-12-30', 'after completion automatic mode catches up')
+    assert.equal(editor.findButton(/提交审核/)[0].props.disabled, true, 'new date requires its own quote')
+    await editor.waitFor(() => contractServer.log.filter(entry => entry.path === '/api/quote').some(entry => entry.body.header.date === '2026-12-30'))
+    await editor.waitFor(() => !editor.findButton(/提交审核/)[0]?.props.disabled)
+  } finally {
+    editor.unmount()
+    controlledBeijingDate = ''
+  }
+})
+
+test('自动开单在提交前已跨午夜时刷新日期和旧试算，第一次按键提交不发单', async () => {
+  contractServer.setRole('customer')
+  contractServer.clearLog()
+  controlledBeijingDate = '2026-12-29'
+  const repeated = {
+    order: { id: 78, number: 'SO-REPEAT-078', customer_id: 1, remark: '' },
+    snapshot: { customer_name: '禾川商贸（模拟）', header: baseHeader(), lines: [
+      { row_key: 'repeat-line', product_id: 1, code: 'DEMO-001', name: '餐盒 A', unit_id: 10,
+        unit: '箱', quantity: 2, price_cents: 1000, business_type: '正常' },
+    ], address: '', delivery_method: 'pickup', total_cents: 2000, freight_cents: 0 },
+  }
+  const editor = mountEditor({ repeated, canDraft: false, canManual: false, canReadStaffOptions: false, username: 'customer' })
+  try {
+    await editor.waitFor(() => !editor.findButton(/提交审核/)[0]?.props.disabled)
+    controlledBeijingDate = '2026-12-30'
+    intervalCallbacks.filter(Boolean).forEach(callback => callback())
+    await editor.flush()
+    const quotesBefore = contractServer.log.filter(entry => entry.path === '/api/quote').length
+    const submit = editor.findButton(/提交审核/)[0]
+    submit.props.onClick?.()
+    await editor.flush()
+    assert.equal(editor.findInput('开单日期')[0].props.value, '2026-12-30')
+    assert.equal(editor.findButton(/提交审核/)[0].props.disabled, true)
+    assert.match(editor.text(), /正在根据当前开单内容更新价格与搭赠/)
+    assert.equal(contractServer.log.filter(entry => entry.path === '/api/orders').length, 0)
+    await editor.waitFor(() => contractServer.log.filter(entry => entry.path === '/api/quote').length > quotesBefore)
+    assert.equal(contractServer.log.filter(entry => entry.path === '/api/quote').at(-1).body.header.date, '2026-12-30')
+    await editor.waitFor(() => !editor.findButton(/提交审核/)[0]?.props.disabled)
+  } finally {
+    editor.unmount()
+    controlledBeijingDate = ''
+  }
 })
 
 test('订单详情按权限显示未映射提示，字段预览展开和收起不重复', async () => {

@@ -26,7 +26,7 @@ import {
   readCombinedPolicyTemplate, readPolicyCsv,
 } from './src/policy-import-batch.js'
 import { POLICY_ACCESS } from './src/session-refresh.js'
-import { isValidOrderDate } from './src/order-date.js'
+import { automaticDateAfterSync, isValidOrderDate, orderDateSubmitState } from './src/order-date.js'
 
 // SSR 渲染冒烟：页面模块必须在服务端可独立渲染，缺失 import（如 SearchField）
 // 会在这一步以 ReferenceError 暴露，避免上线白屏。
@@ -941,14 +941,25 @@ test('开单日期接受严格日历日期并保留自动与手选语义', () =>
   assert.equal(isValidOrderDate('2024-02-29'), true)
   assert.equal(isValidOrderDate('2026-2-09'), false)
   assert.equal(isValidOrderDate(''), false)
+  assert.equal(orderDateSubmitState({ date: '', mode: 'manual', today: '2026-12-29' }), 'invalid')
+  assert.equal(orderDateSubmitState({ date: '2026-02-30', mode: 'manual', today: '2026-12-29' }), 'invalid')
+  assert.equal(orderDateSubmitState({ date: '2026-12-28', mode: 'manual', today: '2026-12-29' }), 'ready')
+  assert.equal(orderDateSubmitState({ date: '2026-12-28', mode: 'automatic', today: '2026-12-29' }), 'refresh')
+  assert.equal(automaticDateAfterSync({ date: '2026-12-29', mode: 'automatic', busy: true, today: '2026-12-30' }), '2026-12-29')
+  assert.equal(automaticDateAfterSync({ date: '2026-12-29', mode: 'automatic', busy: false, today: '2026-12-30' }), '2026-12-30')
+  assert.equal(automaticDateAfterSync({ date: '2026-12-28', mode: 'manual', busy: false, today: '2026-12-30' }), '2026-12-28')
   const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
   assert.match(source, /date: draft\?\.header\?\.date_mode === 'manual' && isValidOrderDate\(priorHeader\.date\) \? priorHeader\.date : todayDate\(\)/)
-  assert.match(source, /if \(dateMode !== 'automatic'\) return/)
+  assert.match(source, /mode: dateMode, busy: busyRef\.current, today/)
   assert.match(source, /setDateMode\('manual'\)/)
   assert.match(source, /date_mode: dateMode/)
   assert.match(source, /const headerInput = \(\) => \(\{\s*\.\.\.header,/)
   assert.match(source, /aria-invalid=\{!!dateError\}/)
-  assert.match(source, /if \(dateError\) \{ setError\(dateError\); return \}/)
+  assert.match(source, /const submitReason = dateError \|\|/)
+  assert.match(source, /orderDateSubmitState\(\{ date: header\.date, mode: dateMode, today: todayDate\(\) \}\)/)
+  assert.match(source, /submitAttemptRef\.current \|\| busyRef\.current/)
+  assert.match(source, /if \(dateState === 'refresh'\)/)
+  assert.match(source, /automaticDateAfterSync\(\{ date: previous\.date, mode: dateMode, busy: busyRef\.current, today \}\)/)
   assert.match(source, /header: headerInput\(\)/)
 })
 
