@@ -124,6 +124,9 @@ func TestContractPayloadUnitsGiftsAndHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if payload["SignDate"] != "2026-12-15" || payload["BeginDate"] != "2026-12-15" {
+		t.Fatalf("contract dates should follow the frozen order date: SignDate=%v BeginDate=%v", payload["SignDate"], payload["BeginDate"])
+	}
 	items := Objects(payload["contractList"])
 	if len(items) != 3 || items[1]["Intro"] != "手工赠送｜买赠；备注" || items[2]["Intro"] != "搭赠｜活动" {
 		t.Fatalf("intro %+v", items)
