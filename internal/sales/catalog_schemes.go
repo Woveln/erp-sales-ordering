@@ -118,9 +118,6 @@ func (source *catalogSource) fetchMirror(ctx context.Context) (catalogMirror, er
 		return catalogMirror{}, catalogUpstream("智邦 Bridge 价格方案列表格式无效")
 	}
 	list := Objects(doc["schemes"])
-	if len(list) > 300 {
-		return catalogMirror{}, Bad(fmt.Sprintf("价格方案数量达到 %d 个，超过查询上限 300；请先在智邦精简方案或在 Bridge 配置 ZB_SCHEME_IDS 指定要镜像的方案", len(list)))
-	}
 	mirror := catalogMirror{rows: []Object{}, refreshed: doc["refreshed_at"]}
 	groups := make([][]Object, len(list))
 	err = catalogParallel(len(list), func(index int) error {
