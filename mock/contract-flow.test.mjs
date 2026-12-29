@@ -46,7 +46,7 @@ const env = {
 let stackSkip = ''
 if (!env.sales) {
   const dataDir = mkdtempSync(join(tmpdir(), 'sales-e2e-'))
-  const started = spawnSync(process.execPath, [stackScript, 'start', '--data-dir', dataDir, '--drop-first-contract-response'], {
+  const started = spawnSync(process.execPath, [stackScript, 'start', '--data-dir', dataDir], {
     cwd: repo, encoding: 'utf8',
   })
   if (started.status === 0) {
@@ -303,6 +303,7 @@ test('sales service writes, reconciles, verifies and links contracts using HTTP'
   }
 
   const lost = await createOrder(10)
+  await ok(mock, '/__test/drop-next-add?on=1')
   const firstSubmission = await http(sales, '/api' + lost.root + '/actions', 'approve', browser)
   assert.equal(firstSubmission.status, 409, JSON.stringify(firstSubmission.body))
   const uncertain = await api(lost.root)
@@ -553,6 +554,10 @@ test('customer price, admin member access and normalized fulfillment through HTT
   assert.equal(quote.lines[1].policy, null)
   const { order } = await get(customer, '/orders', { ...input, expected: quote })
   assert.equal(order.created_by, undefined)
+  const storedDetail = await get(admin, '/orders/' + order.id)
+  const storedOrder = storedDetail.order
+  assert.equal(storedOrder.created_by, 'customer')
+  assert.equal(storedDetail.snapshot.header.salesperson, '客户销售员甲')
   const root = '/orders/' + order.id
   const otherInput = { ...input, request_id: randomUUID(), customer_id: 2, order_number: 'MOCK-FULFILLMENT-9003' }
   const otherQuote = await get(other, '/quote', otherInput)
@@ -568,11 +573,16 @@ test('customer price, admin member access and normalized fulfillment through HTT
   assert.equal((await get(reviewer, '/orders')).find(row => row.order.id === order.id).can_review, true)
   assert.equal((await call(admin, root + '/actions', 'approve')).status, 403)
   assert.equal((await get(admin, root)).order.state, 'pending')
-  await get(reviewer, root + '/actions', 'approve')
+  const approval = await call(reviewer, root + '/actions', 'approve')
+  assert.equal(approval.status, 200, JSON.stringify(approval.body))
   const reviewed = await get(admin, root)
   assert.equal(reviewed.order.source, 'customer')
   assert.equal(reviewed.order.created_by, 'customer')
+  assert.equal(reviewed.order.state, 'approved')
+  assert.equal(reviewed.snapshot.header.salesperson, '客户销售员甲')
   assert.equal(reviewed.events[0].actor, 'mock')
+  const contractAdd = (await ok(mock, '/__test/last-contract-add')).body.body
+  assert.equal(contractAdd.SalesPersonName, '客户销售员甲')
   assert.equal((await get(reviewer, '/orders?operator=customer&customer_id=1')).length, 1)
   assert.equal((await get(reviewer, '/orders/export?operator=customer&customer_id=1')).subarray(0, 2).toString(), 'PK')
 

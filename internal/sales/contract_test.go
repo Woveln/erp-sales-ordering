@@ -142,6 +142,9 @@ func TestContractPayloadUnitsGiftsAndHeaders(t *testing.T) {
 	if payload["!B__SysCusmf_3"] != json.Number("1.01") || payload["DeliveryWay"] != "送货" && payload["DeliveryWay"] != nil {
 		t.Fatal("policy amount")
 	}
+	if payload["SeleManName"] != "张三" {
+		t.Fatalf("customer salesperson was not mapped to configured contract field: %#v", payload["SeleManName"])
+	}
 	service.AttachDetail(snapshot)
 	detail := Obj(Objects(snapshot["lines"])[0]["contract_detail"])
 	if Int(detail["receipt_amount_cents"]) != 800 {

@@ -238,6 +238,9 @@ func catalogCustomerRows(table catalogTable, fields map[string]string, wanted st
 		if category := strings.TrimSpace(catalogText(row["customer_category"])); category != "" {
 			customer["category"] = category
 		}
+		if salesperson := strings.TrimSpace(catalogText(row["customer_salesperson"])); salesperson != "" {
+			customer["salesperson"] = salesperson
+		}
 		if code := catalogText(row["customer_code"]); code != "" || row["customer_code"] == "" {
 			customer["code"] = code
 		}

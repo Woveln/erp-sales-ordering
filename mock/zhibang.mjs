@@ -31,8 +31,8 @@ export const mockContractFields = {
 }
 
 const customers = [
-  { id: 1, code: 'C001', name: '禾川商贸（模拟）', address: '苏州模拟收货点', category: '经销商' },
-  { id: 2, code: 'C002', name: '南浦食品（模拟）', address: '上海模拟收货点', category: '零售客户' },
+  { id: 1, code: 'C001', name: '禾川商贸（模拟）', address: '苏州模拟收货点', category: '经销商', salesperson: '客户销售员甲' },
+  { id: 2, code: 'C002', name: '南浦食品（模拟）', address: '上海模拟收货点', category: '零售客户', salesperson: '客户销售员乙' },
 ]
 
 const products = [
@@ -553,11 +553,10 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
       if (path === paths.customers) {
         const id = integer(filters.get('telord'))
         const rows = customers.filter(c =>
-          (!id || id === c.id) && matches(search, c.id, c.code, c.name)).map(c => [c.id, c.name, c.address, c.category, c.code])
-        const columns = process.env.MOCK_DEFAULT_CATALOG === '1'
-          ? ['ord', 'name', 'address', 'sortname', 'khid']
-          : ['customer_id', 'customer_name', 'address', 'customer_category', 'customer_code']
-        return reply(200, table(columns, rows, filters))
+          (!id || id === c.id) && matches(search, c.id, c.code, c.name)).map(c => [c.id, c.name, c.address, c.category, c.code, c.salesperson])
+        const columns = ['customer_id', 'customer_name', 'address', 'customer_category', 'customer_code', 'customer_salesperson', 'ord', 'name', 'sortname', 'khid', 'catename']
+        const rowsWithAliases = rows.map(row => [row[0], row[1], row[2], row[3], row[4], row[5], row[0], row[1], row[3], row[4], row[5]])
+        return reply(200, table(columns, rowsWithAliases, filters))
       }
       if (path === paths.products) {
         if (process.env.MOCK_DEFAULT_CATALOG === '1') {

@@ -53,6 +53,7 @@ const PRICE_SCHEMES = {
 
 const CATALOG_FIELDS = {
   customer_id: 'customer_id', customer_name: 'customer_name', customer_code: 'customer_code',
+  customer_salesperson: 'customer_salesperson',
   address: 'address', customer_category: 'customer_category',
   product_id: 'product_id', product_code: 'product_code', product_name: 'product_name',
   product_model: 'product_model', product_stock: 'stock',
@@ -62,7 +63,7 @@ const CATALOG_FIELDS = {
 }
 // 取价镜像要求商品档案映射整数单位键；另带销售单位字典让单位名/单位价也走真实列。
 const MIRROR_CATALOG_FIELDS = {
-  ...CATALOG_FIELDS, product_id: 'ord', unit_id: 'unitjb', unit_names: 'units', unit_prices: 'unitPrices',
+  ...CATALOG_FIELDS, customer_category: 'sortname', product_id: 'ord', unit_id: 'unitjb', unit_names: 'units', unit_prices: 'unitPrices',
 }
 const CONTRACT_LIST_FIELDS = { number: 'htbh', customer: 'CompanyName', id: 'ord' }
 const CONTRACT_POLICY_FIELDS = {
@@ -201,6 +202,7 @@ function startBridge(bin, port, mockBase, stateDir, log, errorLog, extraEnv = {}
 }
 
 function startSales(bin, options) {
+  const catalogFields = options.catalogFields
   const env = {
     ...process.env,
     SALES_PORT: String(options.salesPort ?? 0), SALES_DB_PATH: options.db, SALES_WEB_DIST: join(root, 'web/dist'),
@@ -209,6 +211,7 @@ function startSales(bin, options) {
     SALES_ADMIN_PASSWORD_HASH: options.adminHash,
     ZHIBANG_URL: options.bridgeBase, ZHIBANG_BRIDGE_TOKEN: BRIDGE_TOKEN,
     ZHIBANG_CATALOG_FIELDS: JSON.stringify(options.catalogFields),
+    MOCK_DEFAULT_CATALOG: catalogFields.customer_id === 'ord' && catalogFields.customer_salesperson === 'catename' ? '1' : '0',
     ZHIBANG_CONTRACT_LIST_FIELDS: JSON.stringify(CONTRACT_LIST_FIELDS),
     ZHIBANG_CONTRACT_POLICY_FIELDS: JSON.stringify(CONTRACT_POLICY_FIELDS),
     ZHIBANG_CONTRACT_WRITE: JSON.stringify(options.contractWrite ?? CONTRACT_WRITE),

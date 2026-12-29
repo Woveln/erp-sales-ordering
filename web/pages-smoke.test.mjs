@@ -258,10 +258,23 @@ test('开单说明使用可命名原生弹窗，手工调整收起说明后仍�
   assert.match(help, /开单说明/)
   assert.match(help, /知道了/)
   assert.match(help, /不含运费参考/)
+  assert.match(help, /按智邦客户资料自动带出/)
+  assert.match(help, /资料为空或读取失败时保持空值/)
+  assert.match(help, /实际开单人仍按当前登录账号记录/)
   const compact = ui.renderCompactManualSummary()
   assert.match(compact, /审批原因/)
   assert.match(compact, /演示调整/)
   assert.doesNotMatch(compact, /要改价请移除该行后重新添加/)
+})
+
+test('选客销售人员取当前客户资料，切换与历史恢复不回退到操作员或旧客户', () => {
+  const source = readFileSync(new URL('./src/main.jsx', import.meta.url), 'utf8')
+  assert.match(source, /salesperson: ''/)
+  assert.ok(source.includes("setHeader(previous => ({ ...previous, salesperson: selected?.salesperson ?? '' }))"))
+  assert.ok(source.includes("const customerSalesperson = currentCustomer?.salesperson ?? ''"))
+  assert.ok(source.includes('previous.salesperson === customerSalesperson ? previous : { ...previous, salesperson: customerSalesperson }'))
+  assert.doesNotMatch(source, /salesperson: priorHeader.salesperson ?? username/)
+  assert.doesNotMatch(source, /header.Salespersons*=s*user.Username/)
 })
 
 test('PriceSchemes 渲染数据行、解析失败原因与同步入口', () => {

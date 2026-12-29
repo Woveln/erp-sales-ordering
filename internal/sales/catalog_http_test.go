@@ -11,8 +11,8 @@ import (
 	"testing"
 )
 
-const catalogTestFields = `{"customer_id":"customer_id","customer_name":"customer_name","customer_code":"customer_code","customer_category":"customer_category","address":"address","customer_detail_code":"code","customer_detail_address":"where","product_id":"ord","product_name":"product_name","product_code":"product_code","unit":"unit","price":"price","unit_id":"unitjb","unit_names":"units","unit_prices":"unitPrices"}`
-const catalogTestCustomers = `{"body":{"source":{"table":{"cols":[{"id":"customer_id"},{"id":"customer_name"},{"id":"customer_category"},{"id":"customer_code"}],"rows":[[{"val":"1"},{"value":"模拟客户"},"分销","C1"]],"page":{"total":"1"}}}}}`
+const catalogTestFields = `{"customer_id":"customer_id","customer_name":"customer_name","customer_code":"customer_code","customer_category":"customer_category","customer_salesperson":"customer_salesperson","address":"address","customer_detail_code":"code","customer_detail_address":"where","product_id":"ord","product_name":"product_name","product_code":"product_code","unit":"unit","price":"price","unit_id":"unitjb","unit_names":"units","unit_prices":"unitPrices"}`
+const catalogTestCustomers = `{"body":{"source":{"table":{"cols":[{"id":"customer_id"},{"id":"customer_name"},{"id":"customer_category"},{"id":"customer_code"},{"id":"customer_salesperson"}],"rows":[[{"val":"1"},{"value":"模拟客户"},"分销","C1","客户销售员"]],"page":{"total":"1"}}}}}`
 const catalogTestProducts = `{"data":{"source":{"table":{"cols":[{"id":"ord"},{"id":"product_name"},{"id":"product_code"},{"id":"unit"},{"id":"unitjb"},{"id":"units"},{"id":"unitPrices"}],"rows":[[2,"商品二","P2","",7,"{\"7\":\"箱\",\"8\":\"件\"}",{"8":"2.340"}],[1,"商品一","P1","箱",7,{"7":"箱"},{"7":0}],[3,"商品三"," ","箱",7,{},{}]],"page":{"recordcount":3}}}}}`
 
 func catalogFixture(test *testing.T, handler http.HandlerFunc) (*catalogService, Routes) {
@@ -92,6 +92,21 @@ func TestCatalogDemoAndRoles(test *testing.T) {
 	catalogHTTP(test, routes, staff, "GET", "/api/products/units?product_id=0", "", 400)
 	catalogHTTP(test, routes, staff, "GET", "/api/catalog?kind=products&search="+strings.Repeat("长", 81), "", 400)
 	catalogHTTP(test, routes, Identity{Admin: true}, "POST", "/api/price-schemes/refresh", "", 400)
+}
+
+func TestCatalogConfiguredCustomerSalespersonMissingIsEmpty(test *testing.T) {
+	fields := `{"customer_id":"customer_id","customer_name":"customer_name","customer_salesperson":"customer_salesperson","product_id":"ord","product_code":"product_code","product_name":"product_name","unit":"unit","price":"price"}`
+	service, _ := catalogFixture(test, func(writer http.ResponseWriter, req *http.Request) {
+		fmt.Fprint(writer, `{"body":{"source":{"table":{"cols":[{"id":"customer_id"},{"id":"customer_name"},{"id":"customer_salesperson"}],"rows":[["2","客户二",""]],"page":{"total":1}}}}}`)
+	})
+	service.fields, _ = catalogFields(fields)
+	rows, err := service.Customer(test.Context(), 2, false)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if _, exists := rows["salesperson"]; exists {
+		test.Fatalf("empty customer salesperson was retained: %#v", rows)
+	}
 }
 
 func TestCatalogProductsAndPriceFailures(test *testing.T) {
