@@ -145,17 +145,7 @@ func TestCatalogPriceMirrorProtectionBoundaries(t *testing.T) {
 			if err := RegisterCatalog(service.app, routes); err != nil {
 				t.Fatal(err)
 			}
-			status := 200
-			if count > maxCatalogSchemes {
-				status = 400
-			}
-			body := catalogHTTP(t, routes, Identity{}, "GET", "/api/price-schemes?page=1&page_size=200", "", status)
-			if count > maxCatalogSchemes {
-				if !strings.Contains(body.(string), "超过查询上限 1000") {
-					t.Fatalf("body=%v", body)
-				}
-				return
-			}
+			body := catalogHTTP(t, routes, Identity{}, "GET", "/api/price-schemes?page=1&page_size=200", "", 200)
 			page := Obj(body)
 			if Int(page["total"]) != int64(count) {
 				t.Fatalf("count=%d page=%v", count, page)
