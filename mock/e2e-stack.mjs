@@ -166,7 +166,7 @@ function run(bin, args, input) {
   return result.stdout.trim()
 }
 
-function startMock(port, log, errorLog, dropFirstResponse) {
+function startMock(port, log, errorLog, dropFirstResponse, dbPath) {
   const env = {
     ...process.env,
     MOCK_ZHIBANG_PORT: String(port), MOCK_ZHIBANG_USER: MOCK_USER,
@@ -175,6 +175,7 @@ function startMock(port, log, errorLog, dropFirstResponse) {
     MOCK_ZHIBANG_UPGRADE_DETAIL_SHAPE: '0',
     MOCK_ZHIBANG_NATIVE_DETAIL_FIELDS: process.env.MOCK_ZHIBANG_NATIVE_DETAIL_FIELDS ?? '0',
     MOCK_ZHIBANG_DROP_ADD_RESPONSE_ONCE: dropFirstResponse ? '1' : '0',
+    MOCK_TEST_SALES_DB_PATH: dbPath,
   }
   const child = spawn(process.execPath, [join(root, 'mock/zhibang.mjs')], {
     cwd: root, env, detached: true, stdio: ['ignore', openFd(log), openFd(errorLog)], windowsHide: true,
@@ -263,7 +264,7 @@ async function start(options) {
 
   const started = {}
   try {
-    started.mock = startMock(mockPort, log('mock'), errorLog('mock'), options.dropFirstResponse === true)
+    started.mock = startMock(mockPort, log('mock'), errorLog('mock'), options.dropFirstResponse === true, join(runDir, 'sales.sqlite'))
     await waitFor('mock', async () => (await healthy(mockBase, '/health')).status === 'ok')
 
     const stateDir = join(runDir, 'bridge-state')
@@ -446,7 +447,7 @@ try {
       salesPort: args['sales-port'],
       recordPort: args['record-port'],
       targetDir: args['target-dir'], salesBin: args['sales-bin'], bridgeBin: args['bridge-bin'],
-      dropFirstResponse: args['drop-first-contract-response'] === true,
+      dropFirstResponse: args['drop-first-contract-response'] === true || process.env.MOCK_TEST_DROP_FIRST_CONTRACT_RESPONSE === '1',
       exclusiveWindow: args['exclusive-window'] === true,
       upstreamUniqueHtid: args['upstream-unique-htid'] === true,
       withDefaultSales: args['with-default-sales'] === true,

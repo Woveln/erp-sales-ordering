@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { pathToFileURL } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
 
 export const paths = {
   login: '/webapi/v3/ov1/login',
@@ -310,6 +311,8 @@ export function createMock({ user = 'mock', password = 'mock-password', log = co
   function detailData(contract) {
     return {
       Htid: contract.number, Title: contract.title, CompanyName: contract.customer,
+      SeleManName: contract.headerFields.SalesPersonName ?? '',
+      CateName: contract.headerFields.SalesPersonName ?? '',
       SpStatus: '无需审批', CurSp: '', FkDays: '0',
       Money1: contract.items.reduce((sum, line) => sum + Math.round(Math.round(line.Price * 100) * Math.round(line.Num * 100) / 100) -
         Math.round(line.Concessions * 100), 0) / 100,
@@ -801,6 +804,30 @@ function serve() {
     if (req.method === 'GET' && url.pathname === '/__test/counters') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify(mock.counters()))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/__test/contract-claim') {
+      const orderId = url.searchParams.get('order_id') ?? ''
+      const dbPath = process.env.MOCK_TEST_SALES_DB_PATH
+      if (!dbPath || !orderId) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ error: 'order_id and isolated sales DB are required' }))
+        return
+      }
+      const db = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        const row = db.prepare(`SELECT c.stage,c.add_evidence,c.confirmed_ord,c.observed_ord,c.detail_attempt,c.sticky,
+          json_extract(h.detail_json,'$.Outcome.state') AS add_outcome_state,
+          json_extract(h.detail_json,'$.Outcome.transport_outcome') AS add_transport_outcome,
+          json_extract(h.detail_json,'$.Outcome.http_status') AS add_http_status,
+          CASE WHEN json_extract(h.detail_json,'$.Outcome.transport_outcome')<>'ok' THEN 'add_unconfirmed'
+            ELSE 'other' END AS add_outcome_class
+          FROM contract_claims c LEFT JOIN contract_claim_history h ON h.order_id=c.order_id
+            AND h.reason='outcome' AND json_extract(h.detail_json,'$.Kind')='add'
+          WHERE c.order_id=? ORDER BY h.revision DESC LIMIT 1`).get(orderId)
+        res.writeHead(row ? 200 : 404, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify(row ?? { error: 'claim not found' }))
+      } finally { db.close() }
       return
     }
     if (req.method === 'GET' && url.pathname === '/__test/drop-next-add') {
