@@ -312,7 +312,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [dateMode, setDateMode] = useState(() => draft?.header?.date_mode === 'manual' ? 'manual' : 'automatic')
   const [header, setHeader] = useState(() => ({
     date: draft?.header?.date_mode === 'manual' && isValidOrderDate(priorHeader.date) ? priorHeader.date : todayDate(), department: priorHeader.department ?? '',
-    salesperson: priorHeader.salesperson ?? username,
+    salesperson: '',
     discount_mode: priorHeader.discount_mode ?? 'amount',
     discount_value: priorHeader.discount_value == null ? '' : (Number(priorHeader.discount_value) / 100).toFixed(2),
     invoice_plan: priorHeader.invoice_plan ?? 'immediate',
