@@ -26,6 +26,7 @@ import { OrderSnapshotLines } from './order-snapshot-lines.jsx'
 import { ContractPreviewTable } from './contract-preview-table.jsx'
 import { snapshotMoney, shouldToggleOrderRow, rebateSnapshotLabel } from './orders-inline.js'
 import { OrderEntryHelp } from './order-entry-help.jsx'
+import { automaticDateAfterSync, isValidOrderDate, orderDateSubmitState } from './order-date.js'
 import { parseOrderDiscount } from './order-discount.js'
 import { OrderLinesTable } from './order-lines-table.jsx'
 import { buildSalesLineCandidate, businessTypeOptionsState, DEFAULT_GIFT_BUSINESS_TYPE,
@@ -308,8 +309,9 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   // 首次聚焦后保持展开，避免失焦收缩让下方按钮在点击过程中移位。
   const [remarkExpanded, setRemarkExpanded] = useState(false)
   const priorHeader = draft?.header ?? copyFrom?.snapshot.header ?? {}
+  const [dateMode, setDateMode] = useState(() => draft?.header?.date_mode === 'manual' ? 'manual' : 'automatic')
   const [header, setHeader] = useState(() => ({
-    date: todayDate(), department: priorHeader.department ?? '',
+    date: draft?.header?.date_mode === 'manual' && isValidOrderDate(priorHeader.date) ? priorHeader.date : todayDate(), department: priorHeader.department ?? '',
     salesperson: '',
     discount_mode: priorHeader.discount_mode ?? 'amount',
     discount_value: priorHeader.discount_value == null ? '' : (Number(priorHeader.discount_value) / 100).toFixed(2),
@@ -349,6 +351,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const [draftSaved, setDraftSaved] = useState('')
   const [requestId, setRequestId] = useState(() => newId())
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
+  const submitAttemptRef = useRef(false)
   const [error, setError] = useState('')
   const [submitNotice, setSubmitNotice] = useState('')
   const [shippingSubmitBlock, setShippingSubmitBlock] = useState('')
@@ -392,12 +396,14 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       })
     return () => { active = false; controller.abort() }
   }, [logisticsRefresh, canReadStaffOptions])
-  // 新单、草稿、复制和退回重提均使用北京时间当日；跨日后重新试算。
+  // 自动模式使用北京时间当日，跨日或页面重新聚焦时更新并触发试算。
   useEffect(() => {
-    if (busy) return
     const syncDate = () => {
-      const date = todayDate()
-      setHeader(previous => previous.date === date ? previous : { ...previous, date })
+      const today = todayDate()
+      setHeader(previous => {
+        const date = automaticDateAfterSync({ date: previous.date, mode: dateMode, busy: busyRef.current, today })
+        return previous.date === date ? previous : { ...previous, date }
+      })
     }
     syncDate()
     const timer = window.setInterval(syncDate, 30000)
@@ -406,7 +412,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       window.clearInterval(timer)
       window.removeEventListener('focus', syncDate)
     }
-  }, [busy])
+  }, [dateMode])
   const invoiceCatalog = useResource('/invoice-options')
   const invoiceOptions = invoiceCatalog.value?.options
   const selectedInvoice = findInvoiceOption(invoiceOptions, header.invoice_type, header.invoice_tax_rate)
@@ -824,7 +830,8 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const itemOutboundValidationError = items.map(itemOutboundError).find(Boolean) || ''
   const giftDetailValidationErrorText = giftDetails.map(giftDetailFieldError).find(Boolean) || ''
   const outboundError = itemOutboundValidationError || giftDetailValidationErrorText
-  const canQuote = !!currentCustomer && items.length > 0 && !discount.error && !freightError && !itemOutboundValidationError && !shippingBlockReason
+  const dateError = isValidOrderDate(header.date) ? '' : '请选择有效的开单日期（YYYY-MM-DD）'
+  const canQuote = !!currentCustomer && items.length > 0 && !dateError && !discount.error && !freightError && !itemOutboundValidationError && !shippingBlockReason
   const quoteInput = canQuote ? input({ forQuote: true }) : null
   const quoteKey = quoteInput ? JSON.stringify(quoteInput) : ''
   const quoteTriggerKey = quoteInput ? quoteKey : JSON.stringify({
@@ -852,7 +859,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   const currentGiftContext = giftContextKey({ customerId: currentCustomer?.id ?? customerId, items })
   const rememberedGifts = rememberedGiftCount({ lastGiftCount, lastGiftContext, currentGiftContext })
   const needsGiftAssignment = canReadStaffOptions && quoteReady && hasGiftAssignmentConflict(quote.lines)
-  const submitReason = returnedPrivilegeReason || freightError || outboundError || (busy ? '正在处理，请稍候' : shippingBlockReason) || submitBlockReason({
+  const submitReason = dateError || returnedPrivilegeReason || freightError || outboundError || (busy ? '正在处理，请稍候' : shippingBlockReason) || submitBlockReason({
     quoteReady, quoteStatus, unpricedCount, unplacedCount: unplacedLineErrors.length,
     invoiceReady, busy, loadingProfile,
     needsLogistics: !!logisticsBlockReason, logisticsReason: logisticsState.hint,
@@ -1096,20 +1103,30 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
     })
   }
   async function submitOrder() {
+    if (submitAttemptRef.current || busyRef.current) return
+    const dateState = orderDateSubmitState({ date: header.date, mode: dateMode, today: todayDate() })
+    if (dateState === 'invalid') { setError('请选择有效的开单日期（YYYY-MM-DD）'); return }
+    if (dateState === 'refresh') {
+      const nextDate = todayDate()
+      setHeader(previous => ({ ...previous, date: nextDate }))
+      setQuote(null)
+      setQuoteResultKey('')
+      setQuoteStatus('waiting')
+      setError('已进入新的开单日期，正在重新试算，请稍后提交')
+      return
+    }
     if (returnedPrivilegeReason || discount.error || freightError || outboundError) {
       setError(returnedPrivilegeReason || discount.error || freightError || outboundError)
       return
     }
     if (shippingBlockReason) { setError(shippingBlockReason); return }
     if (oldDraftAddress && !window.confirm(draftAddressWarning + '确认无地址提交？')) return
+    submitAttemptRef.current = true
+    busyRef.current = true
     setBusy(true)
     setError('')
     setSubmitNotice('')
     try {
-      if (header.date !== todayDate()) {
-        change(() => setHeader(previous => ({ ...previous, date: todayDate() })))
-        throw new Error('已进入新的开单日期，正在重新试算，请稍后提交')
-      }
       if (!quoteReady) throw new Error('正在更新订单试算，请稍候')
       if (needsGiftAssignment) throw new Error('请明确选择自动赠品的仓库、库位或出库方式，并确认归属')
       const submission = { ...input(), expected: quote,
@@ -1203,7 +1220,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         setSubmitNotice('订单资料已变化，正在自动更新价格与搭赠…')
         return
       }
-      const localGuard = !err?.status && /正在更新订单试算|已进入新的开单日期/.test(err?.message ?? '')
+      const localGuard = !err?.status && /正在更新订单试算/.test(err?.message ?? '')
       if (!localGuard && (!err?.status || err.status >= 500)) {
         setError('提交结果暂未确认，请先到订单列表或原单详情核对是否已生成订单，不要重复提交；已创建的合同不会重复新增。')
         return
@@ -1213,11 +1230,24 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       setQuoteStatus('error')
       applyLineErrors(err)
     }
-    finally { setBusy(false) }
+    finally {
+      submitAttemptRef.current = false
+      busyRef.current = false
+      setBusy(false)
+      if (dateMode === 'automatic') {
+        const today = todayDate()
+        setHeader(previous => {
+          const date = automaticDateAfterSync({ date: previous.date, mode: dateMode, busy: false, today })
+          return previous.date === date ? previous : { ...previous, date }
+        })
+      }
+    }
   }
   async function saveDraft() {
+    if (busyRef.current) return
     if (oldDraftAddress && !window.confirm(draftAddressWarning + '确认清除并保存？')) return
     if (discount.error || freightError || outboundError) { setError(discount.error || freightError || outboundError); return }
+    busyRef.current = true
     setBusy(true)
     setError('')
     setDraftSaved('')
@@ -1226,6 +1256,7 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
         ? shipping.historical : null
       const draftHeader = {
         ...headerInput(),
+        date_mode: dateMode,
         recipient: shippingBody.recipient || staleHistory?.recipient || '',
         recipient_phone: shippingBody.recipient_phone
           || staleHistory?.mobile || staleHistory?.phone || '',
@@ -1253,7 +1284,17 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
       // 草稿被其它窗口改过：保留当前输入，同时刷新箱内列表、提示重新打开。
       if (err?.status === 409 || /草稿已变化/.test(err?.message ?? '')) onDraftChanged?.()
     }
-    finally { setBusy(false) }
+    finally {
+      busyRef.current = false
+      setBusy(false)
+      if (dateMode === 'automatic') {
+        const today = todayDate()
+        setHeader(previous => {
+          const date = automaticDateAfterSync({ date: previous.date, mode: dateMode, busy: false, today })
+          return previous.date === date ? previous : { ...previous, date }
+        })
+      }
+    }
   }
   function updateLine(rowKey, rawPatch) {
     // 业务类型改成「赠送」行内就地更新：该行仍留在 items[]，后端按赠送处理，
@@ -1283,7 +1324,14 @@ export function OrderEditor({ onSaved, returned, repeated, onCancel, customerId,
   }
   return <div className="order-entry-lite">
     <div className="order-entry-meta">
-      <span>开单日期：{header.date}（北京时间）</span>
+      <label className="order-date-field"><span>开单日期（北京时间）</span><input type="date" aria-label="开单日期"
+        aria-invalid={!!dateError} aria-describedby={dateError ? 'order-date-error' : undefined}
+        value={header.date} disabled={busy} onChange={event => {
+          const value = event.target.value
+          setDateMode('manual')
+          change(() => setHeader(previous => ({ ...previous, date: value })))
+        }} /></label>
+      {dateError && <span id="order-date-error" className="inline-alert error" role="alert">{dateError}</span>}
       <span>{returned ? '原单号：' + carriedNumber + ' · 重提沿用原号'
         : copiedNumber ? '复制自：' + copiedNumber + ' · 新单号提交后生成'
           : carriedNumber ? '草稿历史编号：' + carriedNumber + ' · 提交后生成新编号'

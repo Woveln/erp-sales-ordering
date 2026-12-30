@@ -416,6 +416,8 @@ textarea { block-size: auto; }
   margin: 0 0 1rem; color: var(--muted); font-size: 0.8125rem;
 }
 .order-entry-lite .order-entry-meta { align-items: center; }
+.order-entry-lite .order-date-field { display: inline-flex; align-items: center; gap: 0.5rem; color: var(--muted); }
+.order-entry-lite .order-date-field input { min-block-size: 2rem; padding: 0.2rem 0.4rem; color: var(--ink); }
 .order-entry-lite .order-entry-help-trigger {
   min-block-size: 2rem; padding: 0.25rem 0.625rem; margin-inline-start: auto;
   font-size: 0.8125rem;
