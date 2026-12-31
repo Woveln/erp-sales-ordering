@@ -5,6 +5,39 @@ import (
 	"strings"
 )
 
+// crossCheckCache is scoped to one submit request. The contract list proof is
+// bound to the source, frozen customer, request digest and remote order.
+// Detail reads still run at every observation stage. The final stage bypasses
+// this cache and refreshes customer and contract-list evidence.
+type crossCheckCache struct {
+	proofs map[crossCheckProofKey]*contractLookupProof
+}
+
+type crossCheckCacheKey struct{}
+type bypassCrossCheckCacheKey struct{}
+
+func withCrossCheckCache(ctx context.Context) context.Context {
+	return context.WithValue(ctx, crossCheckCacheKey{}, &crossCheckCache{proofs: make(map[crossCheckProofKey]*contractLookupProof)})
+}
+
+func crossCheckCacheFor(ctx context.Context) *crossCheckCache {
+	if bypass, _ := ctx.Value(bypassCrossCheckCacheKey{}).(bool); bypass {
+		return nil
+	}
+	cache, _ := ctx.Value(crossCheckCacheKey{}).(*crossCheckCache)
+	return cache
+}
+
+type crossCheckProofKey struct {
+	instance, orderID, number, request string
+	customer                           FrozenCustomerIdentity
+	want                               int64
+}
+
+func crossCheckCacheKeyFor(intent FrozenIntent, want int64) crossCheckProofKey {
+	return crossCheckProofKey{instance: intent.Instance, orderID: intent.OrderID, number: intent.OrderNumber, request: intent.AddRequestDigest, customer: intent.Customer, want: want}
+}
+
 type contractLookupProof struct {
 	Ord, Customer                   int64
 	Number, Global, Scoped, Request string
@@ -69,20 +102,42 @@ func (service *contractService) crossCheck(ctx context.Context, intent FrozenInt
 	if !service.canCrossCheck(customer) || intent.Instance != service.claimInstance() {
 		return nil, reject
 	}
-	record, err := service.app.Catalog.Customer(ctx, customer.LocalCustomerID, true)
-	if err != nil || record["name"] != customer.CustomerName || record["zhibang_customer_id"] != formatPositiveOrd(customer.TrustedRemoteCustomerID) {
+	if cache := crossCheckCacheFor(ctx); cache != nil {
+		if proof, ok := cache.proofs[crossCheckCacheKeyFor(intent, want)]; ok {
+			copy := *proof
+			return &copy, nil
+		}
+	}
+	catalog := service.app.Catalog.(*catalogService)
+	source := catalog.current.Load()
+	// Attribution needs identity only. Full Customer also downloads address and
+	// code fields from the customer edit page.
+	records, err := source.customerList(ctx, formatPositiveOrd(customer.LocalCustomerID), "", true)
+	if err != nil || catalog.current.Load() != source || len(records) != 1 || records[0]["name"] != customer.CustomerName || records[0]["zhibang_customer_id"] != formatPositiveOrd(customer.TrustedRemoteCustomerID) {
 		return nil, reject
 	}
 	var verified *contractLookupProof
 	for round := 0; round < 2; round++ {
-		global, _, problem := service.lookupContractPages(ctx, "", intent.OrderID, intent.OrderNumber, customer.CustomerName, -1)
-		if problem != nil {
-			return nil, problem
+		// Both scopes query the same frozen number independently. Wait for both
+		// before starting the next round so the second pair still detects drift.
+		type lookupResult struct {
+			lookup ContractLookupResult
+			err    error
 		}
-		scoped, _, problem := service.lookupContractPages(ctx, "", intent.OrderID, intent.OrderNumber, customer.CustomerName, customer.TrustedRemoteCustomerID)
-		if problem != nil {
-			return nil, problem
+		globalResult := make(chan lookupResult, 1)
+		go func() {
+			lookup, _, err := service.lookupContractPages(ctx, "", intent.OrderID, intent.OrderNumber, customer.CustomerName, -1)
+			globalResult <- lookupResult{lookup: lookup, err: err}
+		}()
+		scoped, _, scopedErr := service.lookupContractPages(ctx, "", intent.OrderID, intent.OrderNumber, customer.CustomerName, customer.TrustedRemoteCustomerID)
+		result := <-globalResult
+		if result.err != nil {
+			return nil, result.err
 		}
+		if scopedErr != nil {
+			return nil, scopedErr
+		}
+		global := result.lookup
 		if want == 0 {
 			if global.Status != LookupNotFound || scoped.Status != LookupNotFound {
 				return nil, reject
@@ -95,6 +150,15 @@ func (service *contractService) crossCheck(ctx context.Context, intent FrozenInt
 			return nil, reject
 		}
 		verified = &proof
+	}
+	if cache := crossCheckCacheFor(ctx); cache != nil && verified != nil {
+		copy := *verified
+		cache.proofs[crossCheckCacheKeyFor(intent, want)] = &copy
+		// The create receipt lookup resolves an initially unknown Ord. Reuse
+		// that proof in the following detail observations for the resolved Ord.
+		if want == -1 && copy.valid(intent) {
+			cache.proofs[crossCheckCacheKeyFor(intent, copy.Ord)] = &copy
+		}
 	}
 	return verified, nil
 }
